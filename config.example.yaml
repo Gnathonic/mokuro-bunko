@@ -207,8 +207,9 @@ ocr:
   # - cuda:     NVIDIA GPUs (the cu130 pack; Turing or newer, driver 580+)
   # - rocm:     AMD GPUs on Linux (the rocm7.1 pack; RX 6000/7000/9000)
   # - cpu:      CPU only
-  # (webgpu, directml and coreml are accepted for old files; no release has
-  # those runtimes, so they leave only the CPU)
+  # (directml and coreml are accepted for old files; no release has those
+  # runtimes, so they leave only the CPU. webgpu, removed in 0.8.0-beta.3, is read
+  # as vulkan: the Vulkan pack's ncnn on every GPU it serves)
   # - skip:     no OCR on THIS machine (the same as local_processing: false);
   #             a processor that logs in runs the queue, which holds until one does
   backend: auto

@@ -37,7 +37,6 @@ nc-models = ["ocr", "bunko-engines/nc-models"]
 # ONNX Runtime GPU execution providers (each implies `ocr`): deferred in 0.7. They keep
 # compiling (CI checks them) but no release ships them; see PACKAGING.md §1.
 cuda = ["ocr", "bunko-engines/cuda"]
-webgpu = ["ocr", "bunko-engines/webgpu"]
 directml = ["ocr", "bunko-engines/directml"]
 coreml = ["ocr", "bunko-engines/coreml"]
 # Test hooks for the interop rig: the `MOKURO_TEST_CLOUD_*` settings that point the

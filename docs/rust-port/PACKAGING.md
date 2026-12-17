@@ -42,8 +42,8 @@ build by *target triple* and *flavor*:
 GPU support is no longer a build flavor: the same `full` binary runs hayai-nova and
 paddle-manga on whatever pack `install-ocr` installed — `cpu`, `cu130` (NVIDIA) or
 `rocm7.1` (AMD, Linux); paddle-manga on the CPU works but is slow. The ONNX Runtime GPU execution providers (`--ep cuda`,
-`directml`, `coreml`, `webgpu` → `full-<ep>`) still compile (CI clippy checks
-`cuda,webgpu`) but are not released.
+`directml`, `coreml` → `full-<ep>`) still compile (CI clippy checks `cuda`) but are
+not released.
 
 Release matrix (`.github/workflows/release-build.yml`, run by `release.yml` and
 `release-check.yml`):
@@ -137,8 +137,46 @@ Why these choices:
 - **arm64 Linux has the lite build only** (owner decision 2026-10-03: no arm64 Linux
   machine to test OCR on; there are no arm64 packs). OCR for an arm64 library comes from
   a remote processor on x86_64, Windows or macOS.
-- **ONNX Runtime is linked statically** from ort's prebuilt binaries
-  (`download-binaries`; ort-sys rc.13 = ONNX Runtime 1.28). Only execution providers that
+- **ONNX Runtime on x86_64 Windows and Linux is Microsoft's official build, carried
+  inside the executable** (since 0.8.0-beta.3). ort's prebuilt static libraries for these
+  targets are compiled for AVX2-class CPUs throughout, and their C++ static initialisers
+  run before `main`: on a CPU without AVX2 or BMI2 the program died before it could print
+  `--version` (Windows: `shlx` in an initialiser; Linux: AVX in protobuf's). Microsoft's
+  release build (`onnxruntime-{linux,win}-x64-1.28.0`, MIT) is compiled for baseline
+  x86-64 and picks its kernels (MLAS) from CPUID at run time. `crates/bunko-ocr/build.rs`
+  fetches the release archive from GitHub, checks it against a pinned sha256 (archive and
+  library), and the library goes into the executable with `include_bytes!`;
+  `bunko_ocr::runtime::library` loads it with ort's `load-dynamic` the first time
+  anything asks for ONNX Runtime: on Linux from a memory file (`memfd_create`, opened
+  through `/proc/self/fd`; where the kernel refuses either, the error says which and OCR
+  with ONNX models is unavailable there, with no fallback), on Windows from
+  `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (held open against writes and deletion
+  from its digest check until it is loaded, loaded first with `LoadLibraryExW` searching
+  only the program's folder and System32 for its C++ runtime DLLs, which the zip bundles
+  beside the program). So
+  the download layout, install.sh, the updater and the Docker images are unchanged, and
+  in-place updates from older releases (whose updaters install only the executables)
+  bring the library along. The Linux library needs glibc 2.27 and the system
+  libstdc++.so.6 (GLIBCXX 3.4.21). `scripts/old-cpu-check.sh` runs a Linux build's
+  `--version` and `doctor` under QEMU's baseline `qemu64` CPU (ci.yml's Linux test job,
+  and the release build's `old-cpu-linux` job on the shipped archive), so start-up code
+  that needs a newer CPU fails CI if it comes back. QEMU gets a container image's system libraries
+  (`QEMU_IMAGE`: `debian:trixie-slim` for the archive, the Ubuntu image of the runner's
+  release for ci.yml's build), not the runner's, which are built for x86-64-v3. The archive is cached per machine in
+  `<user cache>/mokuro-bunko/build/onnxruntime` (`BUNKO_ORT_CACHE` overrides; an offline
+  build puts the archive there by hand). Builds with a GPU execution provider (`--ep`,
+  unreleased) get the same CPU library on these targets.
+- **On x86-64 without AVX2 and FMA no backend pack is used**, whatever the card: the
+  cpu pack and every CUDA and ROCm package are compiled for x86-64-v3
+  (`tools/torch_export/torch_export/targets.py`; their wrappers run on the processor),
+  and the Vulkan pack is not used on such a CPU either. `bunko_ocr::models::cpu_runs_packs`
+  is the one question: `hwdetect` chooses no pack there, `install-ocr` (any `--variant`)
+  installs none, the update's prefetch brings none along, and `EnginePipeline::torch`
+  and `::vulkan` open none, each saying `cpu_pack_refusal`. ppocr-manga, charspot-small
+  and nar-small read on ONNX Runtime; hayai-nova and paddle-manga are refused
+  (`cpu_torch_refusal`) and skipped by model downloads and the install's check.
+- **Elsewhere ONNX Runtime is linked statically** from ort's prebuilt binaries
+  (macOS arm64, Android; `download-binaries`; ort-sys rc.13 = ONNX Runtime 1.28). Only execution providers that
   ONNX Runtime loads as plugins are shared libraries: the CUDA provider
   (`libonnxruntime_providers_cuda.so` / `.dll` + `…_providers_shared`), and DirectML's
   `DirectML.dll`. A release `full` build uses none of them, so **nothing is bundled**;
@@ -616,7 +654,7 @@ cargo run -p xtask -- docker-context --dir dist          # then docker build --b
 - **The updater flavor**: released binaries are `lite` or `full` (GPU support comes from
   packs). `MOKURO_UPDATE_FLAVOR` overrides it (`crate::update_flavor()`); no image sets
   it any more (the 0.7 CUDA image set `full-cuda`; `-cuda` is now a tag of the full image).
-- `mokuro-bunko`'s `ocr`/`cuda`/`directml`/`coreml`/`webgpu` features forward to
+- `mokuro-bunko`'s `ocr`/`cuda`/`directml`/`coreml` features forward to
   `bunko-ocr` (and so to ort): `ocr` brings bunko-ocr, the others reach it and bunko-vlm
   through bunko-engines. `xtask dist` still warns about a full build that links no ONNX
   Runtime.

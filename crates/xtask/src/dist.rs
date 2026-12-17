@@ -201,6 +201,18 @@ pub fn run(args: &DistArgs) -> Result<PathBuf> {
     let mut third_party = report.markdown.clone();
     if build.is_windows() && !args.no_vc_runtime {
         let mut wanted = crate::vcredist::imported_by(&exe)?;
+        // The ONNX Runtime DLL the program carries and writes out loads its C++ runtime
+        // from beside the program too.
+        for dir in &native_dirs {
+            let dll = dir.join("onnxruntime.dll");
+            if dll.is_file() {
+                for name in crate::vcredist::imported_by(&dll)? {
+                    if !wanted.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+                        wanted.push(name);
+                    }
+                }
+            }
+        }
         if let Some(bin) = &window {
             for dll in crate::vcredist::imported_by(bin)? {
                 if !wanted.iter().any(|w| w.eq_ignore_ascii_case(&dll)) {
@@ -313,6 +325,21 @@ fn cargo_build(root: &Path, build: &Build, args: &DistArgs) -> Result<(PathBuf, 
             {
                 exe = msg["executable"].as_str().map(PathBuf::from);
             }
+            // bunko-ocr's build script leaves Microsoft's ONNX Runtime (the library the
+            // program carries on x86_64 Windows and Linux) with its licence and notice
+            // files in `$OUT_DIR/onnxruntime`.
+            Some("build-script-executed")
+                if msg["package_id"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("bunko-ocr")) =>
+            {
+                if let Some(out) = msg["out_dir"].as_str() {
+                    let dir = PathBuf::from(out).join("onnxruntime");
+                    if dir.is_dir() && !native.contains(&dir) {
+                        native.push(dir);
+                    }
+                }
+            }
             Some("build-script-executed")
                 if msg["package_id"]
                     .as_str()
@@ -392,8 +419,8 @@ fn cargo_build_window(root: &Path, build: &Build, args: &DistArgs) -> Result<Pat
 }
 
 /// The ONNX Runtime libraries a build needs next to the executable. ONNX Runtime itself
-/// is linked statically, so a release `full` build (no GPU execution provider) needs
-/// none; only the (unreleased) EP builds load provider libraries at run time. Anything
+/// is linked statically or carried inside the executable, so a release `full` build (no
+/// GPU execution provider) needs none; only the (unreleased) EP builds load provider libraries at run time. Anything
 /// else in ort-sys's link directories is not ours to ship: the DirectML.dll of ort's
 /// Windows binaries, the Xcode sanitizer dylibs a macOS link path holds.
 fn shared_libs(dir: &Path, exclude: &[String], ep: Ep, windows: bool) -> Result<Vec<PathBuf>> {
@@ -406,7 +433,6 @@ fn shared_libs(dir: &Path, exclude: &[String], ep: Ep, windows: bool) -> Result<
                     || (windows && name == "DirectML.dll")
             }
             Ep::Directml => name == "DirectML.dll",
-            Ep::Webgpu => name.contains("webgpu") || name.contains("dawn"),
         }
     };
     let mut libs = Vec::new();

@@ -244,8 +244,7 @@ and it is always there while OCR on this machine is on:
   file; on Windows it is in a job object that kills it when the server goes.
 - **Configuration.** Each worker runs with the OCR settings the server's scheduler runs
   with at its spawn, on its command line (`--settings`: the storage, the backend with
-  `serve --ocr` winning, `ocr.concurrency` as its jobs, `ocr.vulkan_backends`; nothing
-  secret); it reads no configuration file. The server hands them over before each start
+  `serve --ocr` winning, `ocr.concurrency` as its jobs; nothing secret); it reads no configuration file. The server hands them over before each start
   and at each settings apply, so a worker the host starts later gets what was applied.
 
 The scheduler registers the local processor as machine `local` with a few rules of its

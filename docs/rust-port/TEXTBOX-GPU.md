@@ -139,7 +139,7 @@ Owner ruling after the AnimeText gates (2026-11-14):
 **Non-goals**
 
 - A libtorch **CPU** route for these models. The ONNX CPU pool from #106 stays the CPU route.
-- Vulkan (ncnn, WebGPU) and macOS GPUs. Those hosts keep the CPU route.
+- Vulkan (ncnn) and macOS GPUs. Those hosts keep the CPU route.
 - The old 65-slot nar-small. Only the r16 model of PR #102 gets packages.
 - fp16 for charspot-small or AnimeText.
 

@@ -838,7 +838,9 @@ mod tests {
 
     #[test]
     fn backend_variants_are_benchmarked_in_every_mode() {
-        // A Polaris card: fp32 on its default Vulkan runtime, and on WebGPU.
+        // A Polaris card: fp32 on its default Vulkan runtime, and on another. (The
+        // runtime is a processor's word: `fp32@webgpu` is what one older than 0.8.0-beta.3
+        // offers, and it resolves like any other.)
         let polaris = set(&[FP32, "fp32@webgpu"]);
         let r = resolve_mode("hayai-nova", MODE_ACCURACY, Some(&polaris), None, "");
         assert_eq!(r.usable, vec!["fp32", "fp32@webgpu"]);

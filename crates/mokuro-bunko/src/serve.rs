@@ -9,7 +9,7 @@ use bunko_server::app::{self, ServeOptions, Services};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
-pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Result<()> {
+pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Result<()> {
     if let Err(msg) = app::validate_startup(&config) {
         // Logging is not up yet: the config's warnings would otherwise go unsaid.
         for w in &config.warnings {
@@ -21,6 +21,14 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     crate::logging::init_server(&config.storage.base_path, args.verbose);
     for w in &config.warnings {
         warn!("{w}");
+    }
+    // `serve --ocr webgpu`: the runtime is gone, read as the config file's would be.
+    if let Some(b) = args.ocr.take() {
+        let (b, gone) = bunko_core::config::backend_without_webgpu(&b);
+        if gone {
+            warn!("{}", bunko_core::config::WEBGPU_GONE);
+        }
+        args.ocr = Some(b);
     }
     let threads = match config.server.threads {
         0 => std::thread::available_parallelism()

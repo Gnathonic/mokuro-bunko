@@ -371,24 +371,27 @@ mod tests {
         let r =
             |mode, sup: &[&str], pick| resolve("hayai-nova", mode, sup, pick, "").unwrap().unwrap();
         // A Vulkan-only GPU: plain fp32 is its first runtime; a pick moves to another.
-        let polaris = ["fp32", "fp32@webgpu"];
-        let x = r("auto-accuracy", &polaris, None);
+        let two = ["fp32", "fp32@other"];
+        let x = r("auto-accuracy", &two, None);
         assert_eq!((x.precision, x.backend), (Precision::Fp32, None));
         assert!(x.why.contains("not benchmarked yet"), "{}", x.why);
-        let x = r("auto-accuracy", &polaris, Some("fp32@webgpu"));
-        assert_eq!(x.backend.as_deref(), Some("webgpu"));
-        // Beside libtorch: bf16 native wins the accuracy mode, no Vulkan candidate.
-        let rdna4 = ["fp32", "fp16", "bf16", "fp32@ncnn", "fp32@webgpu"];
-        let x = r("auto-accuracy", &rdna4, Some("fp32@ncnn"));
-        assert_eq!((x.precision, x.backend), (Precision::Bf16, None));
+        let x = r("auto-accuracy", &two, Some("fp32@other"));
+        assert_eq!(x.backend.as_deref(), Some("other"));
         // A forced fp32 takes the benchmarked runtime.
-        let x = r("fp32", &rdna4, Some("fp32@ncnn"));
+        let x = r("fp32", &two, Some("fp32@other"));
         assert_eq!(
             (x.precision, x.backend.as_deref()),
-            (Precision::Fp32, Some("ncnn"))
+            (Precision::Fp32, Some("other"))
         );
-        // A pick that is no candidate any more is ignored.
-        let x = r("fp32", &["fp32"], Some("fp32@ncnn"));
-        assert_eq!(x.backend, None);
+        // A pick that is no candidate any more is ignored: a stored `fp32@webgpu` (the
+        // runtime is gone) on a Vulkan-only GPU, or `fp32@ncnn` on a card libtorch's pack
+        // covers (no Vulkan candidate there).
+        let x = r("auto-accuracy", &["fp32"], Some("fp32@webgpu"));
+        assert_eq!((x.precision, x.backend), (Precision::Fp32, None));
+        let rdna4 = ["fp32", "fp16", "bf16"];
+        let x = r("auto-accuracy", &rdna4, Some("fp32@ncnn"));
+        assert_eq!((x.precision, x.backend), (Precision::Bf16, None));
+        let x = r("fp32", &rdna4, Some("fp32@ncnn"));
+        assert_eq!((x.precision, x.backend), (Precision::Fp32, None));
     }
 }

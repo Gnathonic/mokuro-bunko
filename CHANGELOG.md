@@ -2,7 +2,48 @@
 
 ## [Unreleased]
 
+## [0.8.0-beta.3] - 2026-12-17
+
+The full program now starts on older processors without AVX2, such as many Celeron
+and Atom boxes. On AMD graphics cards, OCR no longer slows down at each new page size,
+and its worker no longer stops now and then while it loads a model. A machine
+starts reading after a short estimate instead of waiting for the full benchmark. A
+cloud library no longer fills a small disk. Once every model is measured, the fastest
+run first. The Vulkan pack drops WebGPU, and the server and OCR use less memory.
+An installed beta.2 OCR pack keeps working: updating downloads no new pack. The
+speed-ups inside the pack come with a new one (`mokuro-bunko install-ocr --force`).
+
 ### Changed
+- **The Vulkan pack now carries only ncnn, and only for machines no libtorch pack covers.**
+  - A machine with a GPU that the CUDA or ROCm pack covers now reads with that pack
+    only. It no longer downloads the Vulkan pack or its models, and the Vulkan runtimes
+    are no longer benchmarked or kept as a fallback there. If that pack cannot start,
+    OCR reads on the CPU, as it does on any machine whose GPU route fails. A Vulkan pack
+    already installed there is no longer used.
+  - Such a machine's other GPUs (a Ryzen's integrated graphics beside a covered Radeon,
+    Intel graphics beside a covered GeForce, an older AMD card) stay unused.
+    `ocr.backend: vulkan` reads with ncnn on all of them instead. A model pinned to
+    such a second GPU waits, as for any GPU the machine no longer reports: set its pin
+    to automatic or the CPU, or set `ocr.backend: vulkan`.
+  - A machine with no covered GPU (AMD Polaris, Vega and RX 5000 on Linux, AMD and Intel
+    on Windows, NVIDIA with a driver too old for the CUDA pack) still gets the Vulkan
+    pack automatically, which now runs ncnn alone.
+  - `ocr.backend: vulkan` still forces the Vulkan pack on any GPU it can drive.
+  - Both only on a processor with AVX2 and FMA: on an older one no backend pack is
+    used at all (see "The full program now starts on older x86-64 processors").
+  - WebGPU, the pack's second runtime, is gone, so the pack no longer ships Dawn.
+    A Vulkan pack installed with beta.2 keeps working and is asked for ncnn only; it
+    still carries Dawn and its ONNX Runtime until it is replaced
+    (`mokuro-bunko install-ocr --force`).
+    A config that still says `webgpu` as `ocr.backend` loads, is read as `vulkan`,
+    and logs one line saying so. A benchmark result that picked WebGPU is no longer
+    used: the benchmark runs again, or the default applies.
+  - `ocr.vulkan_backends` is no longer a setting, nor its variables: the library's
+    `MOKURO_OCR_VULKAN_BACKENDS` and the processor's `MOKURO_VULKAN_BACKENDS`. A config
+    that still has it, whatever it lists, loads, logs one line and ignores it.
+  - Where ncnn fails its self-test on a GPU, that GPU reads on the CPU. A read that
+    fails during a volume ends that OCR session without saving the volume, which is
+    tried again later, on the CPU.
 - **Automatic tuning looks at its own results again.** With `ocr.autobench` on (the
   default), a machine's automatic tuning is no longer kept forever. Each case below
   runs the usual automatic benchmark again:
@@ -26,8 +67,9 @@
   automatic table hid the row's value until the row's recipe changed. On this server
   the same was true of a table saved before the row had values of its own. When the
   row sets a device for a stage that the automatic benchmark did not choose for it,
-  none of the automatic worker counts and queue sizes are used there. A table saved for one machine with **Save for …** still replaces the row's
-  table whole, as before. With `ocr.autobench` off, nothing changes.
+  none of the automatic worker counts and queue sizes are used there. A table saved
+  for one machine with **Save for …** still replaces the row's table whole, as before.
+  With `ocr.autobench` off, nothing changes.
 - **Preset cards now compare relative speed and coverage.** The OCR preset picker
   (setup, setup again and the admin page) says what each preset adds and shows its
   processing time on a CPU and on a GPU as steps relative to the other presets; the
@@ -42,10 +84,10 @@
   model. Bunko adds up the speeds of all machines that have measured that model. A
   machine's benchmark counts when it has one, its recent processing speed otherwise,
   and a machine that is offline now still counts with its last known speed. Until
-  every model of the preset is measured, and always for Custom, the models run in the order of the list. Bunko
-  then keeps the current order until a model is about a tenth faster than the one
-  just ahead of it; then it sorts all models by speed again (equal speeds keep the
-  list's order).
+  every model of the preset is measured, and always for Custom, the models run in the
+  order of the list. Bunko then keeps the current order until a model is about a tenth
+  faster than the one just ahead of it; then it sorts all models by speed again (equal
+  speeds keep the list's order).
   - **Behaviour change:** a faster additional model can now run ahead of the main
     one. A volume's main `.mokuro` file, and the character counts that come with
     it, may then arrive after the faster model's file.
@@ -67,11 +109,10 @@
   work, so a pause during those seconds lowers it (the pause between two passes
   over the sample is not part of the measurement). A pipeline too slow or too
   uneven for one gets no estimate, and the pages say so and where full tuning
-  is. A benchmark by hand takes the estimate's place.
-  Behaviour change:
-  the machine drains once for that full benchmark after its first volume (the
-  volumes it has out finish, then the benchmark runs). A benchmark by hand, and
-  any processor of an earlier release, get the full benchmark first, as before.
+  is. A benchmark by hand takes the estimate's place. Behaviour change: the machine
+  drains once for that full benchmark after its first volume (the volumes it has out
+  finish, then the benchmark runs). A benchmark by hand, and any processor of an
+  earlier release, get the full benchmark first, as before.
 - **A benchmark is kept only when its search finished.** A processor says whether
   its search finished and which pools it searched; the server keeps a result only
   when it answers the benchmark it sent, carries the evidence version the server
@@ -91,7 +132,8 @@
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR
   output and the same answers as before. Backend packs keep the same interface, so
-  an installed 0.8.0-beta.2 pack keeps working and an update downloads no new pack.
+  an installed 0.8.0-beta.2 pack (libtorch or Vulkan) keeps working and an update
+  downloads no new pack.
   The speed-ups inside the pack (the libtorch and Vulkan recognizers) reach a pack
   installed with this release: a new install, or `mokuro-bunko install-ocr --force`.
   - CharSpot NMS skips IoU calculation for boxes separated on either axis when all
@@ -138,12 +180,13 @@
   `outbox_hold_mb` and `outbox_max_gb` are no longer fixed at 1 GiB, 4 GiB, 2 GiB and
   8 GiB when not set: each is a share of the disk Bunko's data is on, at most the old
   value, so they fit a 10 GB disk (a disk whose size cannot be read at start keeps
-  the old values; one that cannot be read later keeps the sizes it had). Bunko also keeps 5 % of that disk free (between 256 MiB and 2 GiB): when
-  the store opens and before it writes, it deletes unused cached archives, then
-  cached small files; if that is not enough it serves without caching, holds new
-  OCR work and refuses uploads with `507`. A value equal to the old default counts
-  as not set, and `config set` says so. `mokuro-bunko doctor` checks the disk. See
-  "Disk space for a cloud library" in `docs/configuration.md`.
+  the old values; one that cannot be read later keeps the sizes it had). Bunko also
+  keeps 5 % of that disk free (between 256 MiB and 2 GiB): when the store opens and
+  before it writes, it deletes unused cached archives, then cached small files; if
+  that is not enough it serves without caching, holds new OCR work and refuses
+  uploads with `507`. A value equal to the old default counts as not set, and
+  `config set` says so. `mokuro-bunko doctor` checks the disk. See "Disk space for a
+  cloud library" in `docs/configuration.md`.
 - **Compiling a long series builds volume-cover ownership indexes once per folder**
   instead of rescanning the folder listing and rebuilding ownership for each volume
   (individual cover resolution and stat still run per volume).
@@ -171,6 +214,38 @@
   the libtorch packs are built in.
 
 ### Fixed
+- **AMD GPUs no longer slow down on each new page size.** The ROCm library that runs
+  the convolutions used to try several methods for every new input shape before using
+  one, so the first pages of each new size were slow, and a benchmark on a fresh card
+  could put the work on the CPU. The backend now sets `MIOPEN_FIND_MODE=FAST` unless
+  you set it yourself, and the library uses its own choice for a new shape at once.
+  This works with the pack you have: the program sets it before it loads the ROCm
+  pack, a beta.2 pack included. Some models read slower this way once the card is
+  warmed up; set `MIOPEN_FIND_MODE=NORMAL` to keep the search.
+- **The OCR worker no longer stops now and then on an AMD card while it loads a
+  model.** While a model was being copied to the card, the system could take back
+  memory the copy was still reading. The card then stopped the OCR worker, which
+  started again by itself; nothing was lost. The backend now sets
+  `GPU_PINNED_MIN_XFER_SIZE` unless you set it yourself, so these copies go through
+  the runtime's own buffers, as fast as before. Like the setting above, this works
+  with the pack you have, a beta.2 pack included.
+- **The full program now starts on older x86-64 processors.** On a CPU without
+  AVX2 (for example a Sandy Bridge or older Intel Core, or an Atom or Celeron), the
+  Windows and Linux full builds stopped before printing anything, even for
+  `--version`, because the ONNX Runtime library they were built with needs a newer
+  CPU as soon as the program loads. They now carry Microsoft's own ONNX Runtime build
+  (the same version), which runs on any x86-64 CPU and picks its fast code paths on
+  newer ones, and load it the first time OCR needs it. ppocr-manga, charspot-small and
+  nar-small run on such CPUs. The libtorch backend packs need AVX2 and FMA, the CUDA
+  and ROCm ones too (their code for the processor is built for newer CPUs), and the
+  Vulkan pack is not used on such a CPU either. So there no pack is chosen,
+  suggested, installed or opened, whatever the graphics card, and a forced
+  `ocr.backend` (cuda, rocm or vulkan) or `install-ocr --variant` says why and
+  installs nothing. hayai-nova and paddle-manga, which need a pack, are refused with
+  a sentence that says so: they need a processor on another computer. Their files
+  are not downloaded, and neither the install nor an update waits on them or fails
+  for them. Nothing changes in the downloads, the Docker images or updates. On
+  Windows the library is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`.
 - **A cloud library no longer fills a small server's disk.**
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large
@@ -192,8 +267,8 @@
   still no room, reads go on without caching, OCR waits, and uploads are answered
   with `507 Insufficient Storage` instead of `500` (an upload that states its length
   is refused before the server reads its body, and the message says it is the
-  server's disk, not the library storage). Everything resumes by itself once there is room,
-  without a restart. The admin panel and `mokuro-bunko library status` show the
+  server's disk, not the library storage). Everything resumes by itself once there
+  is room, without a restart. The admin panel and `mokuro-bunko library status` show the
   disk's state.
 - **The admin panel shows an update under way instead of offering it again.** While
   an automatic update waited for running OCR volumes, downloaded or restarted the

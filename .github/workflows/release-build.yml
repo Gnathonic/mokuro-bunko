@@ -275,6 +275,34 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
 
+  # The shipped Linux full binary (and so the full Docker image, which runs it) starts
+  # and loads ONNX Runtime on a baseline x86-64 CPU: QEMU's qemu64 model refuses every
+  # instruction newer than SSE3 (docs/rust-port/PACKAGING.md, "ONNX Runtime on x86_64").
+  old-cpu-linux:
+    needs: build-linux-full
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-x64
+          path: dist
+      # Against Debian's baseline libraries: the runner's own may be built for a newer
+      # CPU (scripts/old-cpu-check.sh).
+      - name: --version and doctor under QEMU -cpu qemu64
+        env:
+          QEMU_IMAGE: debian:trixie-slim
+        run: |
+          set -eux
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user
+          readelf -n /lib/x86_64-linux-gnu/libc.so.6 | grep -i 'isa needed' || true
+          mkdir -p "$RUNNER_TEMP/x"
+          tar -xzf dist/mokuro-bunko-*-linux-x64.tar.gz -C "$RUNNER_TEMP/x"
+          scripts/old-cpu-check.sh "$(echo "$RUNNER_TEMP"/x/mokuro-bunko-*/mokuro-bunko)"
+
   # Bunko's window for Linux x86_64 (docs/rust-port/GUI.md §8): wry on WebKitGTK 4.1,
   # built on the oldest Ubuntu runner that has WebKitGTK 4.1 (22.04: glibc 2.35), so it
   # runs on Ubuntu 22.04+, Debian 12+, Fedora 36+ and other distributions with glibc >=
@@ -488,8 +516,8 @@ jobs:
           compression-level: 0
           retention-days: ${{ inputs.retention-days }}
 
-  # The Vulkan backend pack (docs/rust-port/VULKAN.md): ncnn + ONNX Runtime WebGPU for
-  # the GPUs no libtorch pack covers and as benchmark candidates on every GPU. Linux in
+  # The Vulkan backend pack (docs/rust-port/VULKAN.md): ncnn Vulkan for the GPUs no
+  # libtorch pack covers. Linux in
   # the manylinux_2_28 container (same glibc floor as the binary); Windows natively
   # (MSVC; ncnn built with Ninja). Artifacts pack-<platform>-vulkan join the release
   # like the libtorch packs.
