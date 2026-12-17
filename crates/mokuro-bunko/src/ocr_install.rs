@@ -29,8 +29,8 @@
 //! reach the install through `<backends>/.install-request.json` ([`InstallRequest`]),
 //! removed once an install with them succeeded.
 //!
-//! The Vulkan pack is optional: its runtimes are only more benchmark candidates beside
-//! the libtorch pack, so a machine whose libtorch pack serves never waits for it. It is
+//! The Vulkan pack is optional beside a libtorch pack (only a machine no libtorch pack
+//! covers wants it), so a machine whose libtorch pack serves never waits for it. It is
 //! fetched by its own child (`install-ocr --variant vulkan --no-models`) that publishes
 //! no state while it runs, so a processor stays available and the library keeps giving
 //! it work. A failed fetch is a warning with a retry button and is remembered in
@@ -608,7 +608,7 @@ impl Installer {
         *self.0.extra_failed.lock() = None;
         self.refresh_problems();
         info!(
-            "OCR backend: the optional {} pack is installed now ({pack}); its runtimes are benchmark candidates",
+            "OCR backend: the optional {} pack is installed now ({pack}); its runtimes read on the GPUs it serves",
             a.variant
         );
         if self.0.running.load(Ordering::SeqCst) || self.0.extra_running.load(Ordering::SeqCst) {
@@ -1178,7 +1178,7 @@ impl Installer {
                 *self.0.extra_failed.lock() = None;
                 self.refresh_problems();
                 info!(
-                    "OCR backend: the optional {variant} pack is installed; its runtimes are benchmark candidates now"
+                    "OCR backend: the optional {variant} pack is installed; its runtimes read on the GPUs it serves now"
                 );
                 self.0.extra_running.store(false, Ordering::SeqCst);
                 // An install of the backend that runs meanwhile publishes its own end.
@@ -2643,14 +2643,16 @@ exit 1"#,
         assert!(rx.borrow().is_none(), "the failure is dropped");
     }
 
-    /// The machine of the field report: its cu130 pack in place, the optional Vulkan pack
-    /// missing (NVIDIA on Linux wants it as a benchmark candidate). None where this
-    /// platform has no Vulkan pack.
+    /// A machine no libtorch pack covers with its hand-picked cu130 pack in place and the
+    /// optional Vulkan pack missing. None where this platform has no Vulkan pack.
     #[cfg(unix)]
     fn main_pack_in_place(dir: &Path, script: &str) -> Option<Installer> {
-        use crate::cmd::install_ocr::tests::{fake_pack, nvidia};
+        use crate::cmd::install_ocr::tests::{
+            cu130_picked_by_hand, fake_pack, nvidia_and_polaris as nvidia,
+        };
         crate::hwdetect::vulkan_wanted("auto", &nvidia(), bunko_update::TARGET)?;
         let who = library(dir);
+        cu130_picked_by_hand(&dir.join("storage").join("backends"));
         fake_pack(&dir.join("storage").join("backends"), "cu130");
         Some(
             Installer::with_exe(who, fake_exe(dir, script)).with_probe(|t| Lack {
@@ -2759,7 +2761,7 @@ exit 1"#,
         // A restart remembers it (the backends directory keeps the attempt).
         let again = Installer::with_exe(library(dir.path()), dir.path().join("fake-install-ocr"))
             .with_probe(|t| Lack {
-                need: install_ocr::need(t, &crate::cmd::install_ocr::tests::nvidia()),
+                need: install_ocr::need(t, &crate::cmd::install_ocr::tests::nvidia_and_polaris()),
                 models: false,
                 variant: "cu130".into(),
             });
@@ -2984,8 +2986,8 @@ exit 1"#,
         assert!(!finished.has_changed().unwrap());
     }
 
-    /// The optional pack fetched: the machine registers again once (its runtimes are
-    /// new benchmark candidates), and then nothing is left to fetch.
+    /// The optional pack fetched: the machine registers again once (its runtimes give
+    /// a GPU new formats), and then nothing is left to fetch.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_optional_pack_that_installs_ends_once() {
@@ -3034,13 +3036,14 @@ exit 0"#,
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_optional_pack_follows_the_backend_install() {
-        use crate::cmd::install_ocr::tests::nvidia;
+        use crate::cmd::install_ocr::tests::nvidia_and_polaris as nvidia;
         if crate::hwdetect::vulkan_wanted("auto", &nvidia(), bunko_update::TARGET).is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
         let backends = dir.path().join("storage").join("backends");
+        crate::cmd::install_ocr::tests::cu130_picked_by_hand(&backends);
         let pack = backends.join("torch-cu130-test");
         let json = serde_json::json!({
             "format": 1, "name": "torch-cu130-test", "variant": "cu130", "torch": "2.13.0",

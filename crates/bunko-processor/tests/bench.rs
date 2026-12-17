@@ -2731,16 +2731,16 @@ mod evidence {
     }
 
     /// Processor finding #4: on a GPU the Vulkan runtimes drive alone, ncnn fails its
-    /// first load and WebGPU reads. The first runner says `fp32@webgpu`; the next open,
-    /// for plain `fp32`, finds WebGPU first in the shared verdict store and would call
+    /// first load and the other runtime reads. The first runner says `fp32@other`; the next open,
+    /// for plain `fp32`, finds the other runtime first in the shared verdict store and would call
     /// it `fp32`. One name for two readers: the benchmark ends unverified there, and
     /// neither candidate is credited to the wrong reader nor called unavailable.
     #[test]
     fn a_plain_format_that_names_another_runtime_between_opens_ends_unverified() {
         let mut p = Scripted::new(|_, _| 0.1);
         p.engines = vec!["hayai-nova".into()];
-        p.gpu_formats = Some(vec!["fp32".into(), "fp32@webgpu".into()]);
-        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        p.gpu_formats = Some(vec!["fp32".into(), "fp32@other".into()]);
+        let store = Verdicts::new(&["ncnn", "other"]);
         store.fail_next_load("ncnn");
         p.vulkan = Some(store);
         let seen = bench(
@@ -2757,7 +2757,11 @@ mod evidence {
             !strs(&cov["completed"]).contains(&"fp32"),
             "plain fp32 was never read by ncnn: {cov:#?}"
         );
-        assert_eq!(cov["unavailable"], json!([]), "WebGPU did run: {cov:#?}");
+        assert_eq!(
+            cov["unavailable"],
+            json!([]),
+            "the other runtime did run: {cov:#?}"
+        );
         let opened: Vec<_> = p
             .opened
             .lock()
@@ -2766,16 +2770,16 @@ mod evidence {
             .collect();
         assert_eq!(
             opened,
-            [Some("fp32@webgpu".to_string()), Some("fp32".to_string())],
+            [Some("fp32@other".to_string()), Some("fp32".to_string())],
             "nothing opens after the rename"
         );
 
-        // Another process demotes ncnn before `fp32@webgpu` opens: WebGPU reads it as
+        // Another process demotes ncnn before `fp32@other` opens: the other runtime reads it as
         // asked, but is now called plain `fp32`. It did run: never unavailable.
         let mut p = Scripted::new(|_, _| 0.1);
         p.engines = vec!["hayai-nova".into()];
-        p.gpu_formats = Some(vec!["fp32".into(), "fp32@webgpu".into()]);
-        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        p.gpu_formats = Some(vec!["fp32".into(), "fp32@other".into()]);
+        let store = Verdicts::new(&["ncnn", "other"]);
         p.vulkan = Some(store.clone());
         p.on_open = Some(Arc::new(move |_, i| {
             if i == 1 {
@@ -2793,18 +2797,22 @@ mod evidence {
         let cov = &done["coverage"]["precision"];
         assert_eq!(cov["stop"], "unverified", "{done:#?}");
         assert_eq!(cov["completed"], json!(["fp32"]), "{cov:#?}");
-        assert_eq!(cov["unavailable"], json!([]), "WebGPU did run: {cov:#?}");
+        assert_eq!(
+            cov["unavailable"],
+            json!([]),
+            "the other runtime did run: {cov:#?}"
+        );
     }
 
     /// Processor finding #4: another process demotes ncnn between two clean windows.
-    /// Both runners say `fp32`, but the second reads on WebGPU: the width comparison
+    /// Both runners say `fp32`, but the second reads on the other runtime: the width comparison
     /// (and the detector's, likewise) is between two readers and ends unverified.
     #[test]
     fn a_verdict_that_changes_between_two_windows_never_makes_a_comparison() {
         let width_run = |demote_at: Option<usize>| {
             let mut p = Scripted::new(useful(2));
             p.gpu_formats = Some(vec!["fp32".into()]);
-            let store = Verdicts::new(&["ncnn", "webgpu"]);
+            let store = Verdicts::new(&["ncnn", "other"]);
             p.vulkan = Some(store.clone());
             p.on_open = Some(Arc::new(move |_, i| {
                 if Some(i) == demote_at {
@@ -2850,7 +2858,7 @@ mod evidence {
         // Between the detector's GPU and CPU windows.
         let (mut p, row) = detect_row();
         p.gpu_formats = Some(vec!["fp32".into()]);
-        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        let store = Verdicts::new(&["ncnn", "other"]);
         p.vulkan = Some(store.clone());
         p.on_open = Some(Arc::new(move |k: &mut Key, _| {
             if k.detect_device.as_deref() == Some("cpu") {
@@ -2868,7 +2876,7 @@ mod evidence {
     }
 
     /// Processor finding #17: a precision-only run with `fp32` and `fp32@ncnn`
-    /// advertised, where every open reads on WebGPU. Neither candidate ran, so the
+    /// advertised, where every open reads on the other runtime. Neither candidate ran, so the
     /// contest has no winner: the result is incomplete with none chosen, and a library
     /// that does not check the evidence hears no result at all.
     #[test]
@@ -2879,7 +2887,7 @@ mod evidence {
             p.gpu_formats = Some(vec!["fp32".into(), "fp32@ncnn".into()]);
             p.on_open = Some(Arc::new(|k: &mut Key, _| {
                 if k.engine_device == "gpu:0" {
-                    k.precision = Some("fp32@webgpu".into());
+                    k.precision = Some("fp32@other".into());
                 }
                 Ok(0.0)
             }));
@@ -2924,9 +2932,9 @@ mod evidence {
     }
 
     /// Processor finding #4, round 4: another process demotes ncnn right after the
-    /// catalog is built. The catalog (`fp32` for ncnn, `fp32@webgpu`) and the default it
-    /// pins come from one ranking, so the first runner, which reads WebGPU as plain
-    /// `fp32`, disagrees with it: the benchmark ends unverified, and WebGPU is never
+    /// catalog is built. The catalog (`fp32` for ncnn, `fp32@other`) and the default it
+    /// pins come from one ranking, so the first runner, which reads the other runtime as plain
+    /// `fp32`, disagrees with it: the benchmark ends unverified, and the other runtime is never
     /// called unavailable.
     #[test]
     fn a_verdict_that_changes_as_the_catalog_is_taken_never_splits_its_names() {
@@ -2934,7 +2942,7 @@ mod evidence {
         p.engines = vec!["hayai-nova".into()];
         p.gpu_formats = Some(Vec::new());
         p.ranked_catalog = true;
-        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        let store = Verdicts::new(&["ncnn", "other"]);
         p.vulkan = Some(store.clone());
         *p.after_catalog.lock() = Some(Box::new(move || store.demote("ncnn")));
         let seen = bench(
@@ -2946,9 +2954,13 @@ mod evidence {
         assert_eq!(done["outcome"], "incomplete", "{done:#?}");
         assert_eq!(done["reason"], "unverified");
         let cov = &done["coverage"]["precision"];
-        assert_eq!(cov["expected"], json!(["fp32", "fp32@webgpu"]), "{cov:#?}");
+        assert_eq!(cov["expected"], json!(["fp32", "fp32@other"]), "{cov:#?}");
         assert_eq!(cov["stop"], "unverified", "{cov:#?}");
-        assert_eq!(cov["unavailable"], json!([]), "WebGPU did run: {cov:#?}");
+        assert_eq!(
+            cov["unavailable"],
+            json!([]),
+            "the other runtime did run: {cov:#?}"
+        );
         assert_eq!(cov["completed"], json!([]), "{cov:#?}");
     }
 }
@@ -3269,7 +3281,7 @@ mod quick {
         p.engines = vec!["hayai-nova".into()];
         p.gpu_formats = Some(Vec::new());
         p.ranked_catalog = true;
-        let store = super::evidence::Verdicts::new(&["ncnn", "webgpu"]);
+        let store = super::evidence::Verdicts::new(&["ncnn", "other"]);
         p.vulkan = Some(store.clone());
         *p.after_catalog.lock() = Some(Box::new(move || store.demote("ncnn")));
         let seen = bench(

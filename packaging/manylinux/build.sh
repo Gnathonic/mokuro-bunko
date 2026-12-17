@@ -27,8 +27,7 @@ if ! command -v nasm >/dev/null 2>&1; then
 	dnf -y -q install nasm || yum -y -q install nasm
 fi
 # The same Rust as every workflow, not `stable`: see the note in .github/workflows/ci.yml
-# (Cargo 1.100 and ort-sys 2.0.0-rc.13; here it stops the Vulkan pack, whose ONNX
-# Runtime brings a shared libwebgpu_dawn.so that the build script copies).
+# (Cargo 1.100 and ort-sys 2.0.0-rc.13).
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
 if ! command -v cargo >/dev/null 2>&1; then
 	if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then

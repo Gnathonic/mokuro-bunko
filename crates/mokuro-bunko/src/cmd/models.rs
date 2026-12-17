@@ -351,8 +351,10 @@ pub struct ReportedNeed {
     pub need: Result<NeedFacts, String>,
 }
 
-/// An `EngineNeed` as it travels: `precision` in words, the Vulkan runtimes that run it
-/// when its device is a Vulkan GPU.
+/// An `EngineNeed` as it travels: `precision` in words and, when its device is a Vulkan
+/// GPU, `vulkan_runtimes`: `["ncnn"]` when ncnn runs it there, empty when nothing does
+/// (a list as before 0.8.1, when the pack had two runtimes: a server and a worker of
+/// another release still read each other's reports).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeedFacts {
     pub device: String,
@@ -383,7 +385,11 @@ impl ReportedPackages {
             }
             for &mode in bunko_core::engines::PRECISION_MODES {
                 let need = pipeline.need_for(engine, mode).map(|n| NeedFacts {
-                    vulkan_runtimes: pipeline.vulkan_runtimes_for(&n),
+                    vulkan_runtimes: pipeline.vulkan_runs(&n).map(|runs| {
+                        runs.then(|| bunko_engines::vulkan::RUNTIME.to_string())
+                            .into_iter()
+                            .collect()
+                    }),
                     device: n.device,
                     label: n.label,
                     precision: n.precision.as_str().to_string(),
@@ -436,7 +442,10 @@ impl ReportedPackages {
         Ok(bunko_engines::plan_package(
             store,
             need,
-            facts.vulkan_runtimes.as_deref(),
+            facts
+                .vulkan_runtimes
+                .as_ref()
+                .map(|r| r.iter().any(|rt| rt == bunko_engines::vulkan::RUNTIME)),
         ))
     }
 }
@@ -1019,7 +1028,7 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
         // Without a backend the text-box rows still read on the CPU (their ONNX files):
         // only the other recognizers' packages fail.
         let rows: Vec<(&str, &str)> = match pipeline.torch().map(drop).or_else(|e| {
-            if pipeline.vulkan_pairings().is_empty() {
+            if pipeline.vulkan_gpus().is_empty() {
                 Err(e)
             } else {
                 Ok(())

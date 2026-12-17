@@ -10,7 +10,7 @@ use ash::vk;
 use crate::backend::{DeviceKind, VkDevice};
 
 /// The catalog, in `vkEnumeratePhysicalDevices` order, software rasterizers included
-/// (as [`DeviceKind::Cpu`]: the runtimes skip them).
+/// (as [`DeviceKind::Cpu`]: ncnn skips them).
 pub fn probe() -> Result<Vec<VkDevice>, String> {
     // SAFETY: loads the system Vulkan loader; its initialisers are the loader's.
     let entry = unsafe { ash::Entry::load() }

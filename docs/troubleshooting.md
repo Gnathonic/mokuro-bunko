@@ -192,9 +192,9 @@ shows what it detects without installing anything.
   starting with a negative entry such as `-1`, each hides every GPU it
   applies to; unset them.
 - `ocr.backend` (or `serve --ocr`) limits the devices: `cuda`, `rocm` or
-  `cpu` (the CPU is always allowed). `webgpu`, `directml` and `coreml` are
-  accepted for old configs, but no release has those runtimes, so they leave
-  only the CPU: use `auto`.
+  `cpu` (the CPU is always allowed). `directml` and `coreml` are accepted
+  for old configs, but no release has those runtimes, so they leave only the
+  CPU: use `auto`. `webgpu` (removed in 0.8.1) is read as `vulkan`.
 - In Docker, a GPU the container was not given does not count: NVIDIA
   needs `--gpus all` (or `--runtime=nvidia` with `NVIDIA_VISIBLE_DEVICES`)
   and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` (the image sets it); AMD
