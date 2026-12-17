@@ -481,12 +481,27 @@ fn check_vulkan(
 /// processor: its own storage first, then the library's).
 #[cfg(feature = "ocr")]
 fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
+    check_backend_on(
+        target,
+        &crate::hwdetect::detect(),
+        std::env::var_os(bunko_engines::torch::PACK_ENV)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from),
+    )
+}
+
+/// [`check_backend`] on hardware `hw`, with `pinned` the pack `MOKURO_TORCH_PACK` names.
+#[cfg(feature = "ocr")]
+fn check_backend_on(
+    target: &crate::ocr_target::OcrTarget,
+    hw: &crate::hwdetect::Hardware,
+    pinned: Option<std::path::PathBuf>,
+) -> Check {
     use super::install_ocr::{missing_system_libs, pack_complete};
     use bunko_update::backend::{PACK_JSON, PackManifest};
-    let hw = crate::hwdetect::detect();
     // What `install-ocr` (and the Docker images' automatic install) would pick: the
     // owner's `ocr.backend` on this hardware.
-    let want = crate::hwdetect::preferred(&target.backend_preference(), &hw, bunko_update::TARGET);
+    let want = crate::hwdetect::preferred(&target.backend_preference(), hw, bunko_update::TARGET);
     let dirs = target.backends_dirs();
     let flag = if target.role == crate::ocr_target::Role::Processor {
         " --processor"
@@ -496,7 +511,7 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     // No enabled row needs a pack here (ppocr-manga, and on the CPU the text-box
     // engines, read without it): a pack that will not open is only clutter, and
     // install-ocr would install nothing (or a pack nothing uses).
-    let needed = super::install_ocr::needs_backend(target, want.variant, &hw);
+    let needed = super::install_ocr::needs_backend(target, want.variant, hw);
     // A CPU without AVX2/FMA: no pack is used on it, whatever the card (the ONNX
     // Runtime engines need none).
     let old_cpu = hw.cpu_below_v3;
@@ -515,12 +530,9 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
             )),
         )
     };
-    // The pack the OCR runtime will open: MOKURO_TORCH_PACK, else bunko-engines'
+    // The pack the OCR runtime would open: MOKURO_TORCH_PACK, else bunko-engines'
     // discovery order (directory by directory; a GPU pack whose driver is present,
     // then cpu).
-    let pinned = std::env::var_os(bunko_engines::torch::PACK_ENV)
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
     let Some(dir) = pinned
         .clone()
         .or_else(|| bunko_engines::torch::discover_all(&dirs).into_iter().next())
@@ -552,6 +564,18 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     } else {
         "installed"
     };
+    // A CPU without AVX2 and FMA: the pack is never opened, whatever it is or whether
+    // it is readable, so the CPU says why first (no reinstall advice).
+    if old_cpu {
+        return Check::info(
+            "OCR backend",
+            format!(
+                "{} ({how}) is not used: {}",
+                dir.display(),
+                bunko_ocr::models::cpu_pack_refusal()
+            ),
+        );
+    }
     let m = match std::fs::read(dir.join(PACK_JSON))
         .map_err(|e| e.to_string())
         .and_then(|b| PackManifest::parse(&b).map_err(|e| e.to_string()))
@@ -577,9 +601,6 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     // A pack of a release this build opens (abi::OLDEST_PACK_RELEASE up to this one).
     let opens =
         bunko_engines::torch::abi::release_opens_pack(&m.bunko_version, bunko_core::VERSION);
-    if old_cpu {
-        return unneeded(detail, &dir);
-    }
     if !needed && pinned.is_none() && (!opens || !pack_complete(&dir, &m)) {
         return unneeded(
             format!(
@@ -1331,6 +1352,52 @@ mod library_ocr_tests {
             c.detail
         );
         assert!(c.hint.as_deref().is_some_and(|h| h.contains("install-ocr")));
+    }
+
+    /// Round 3, item 4: on a CPU without AVX2 and FMA a pack `MOKURO_TORCH_PACK` names
+    /// (missing, or readable) gets the CPU refusal first: never "install-ocr --force",
+    /// and a readable one is not called in use.
+    #[test]
+    fn an_old_cpu_refuses_a_pinned_pack_before_judging_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("storage:\n  base_path: {}\n", dir.path().display()),
+        )
+        .unwrap();
+        let target = OcrTarget {
+            role: Role::Library,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            reason: String::new(),
+        };
+        let old = crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..Default::default()
+        };
+        crate::cmd::install_ocr::tests::fake_pack(&target.backends_dir(), "cpu");
+        let readable = target.backends_dir().join("torch-cpu-test");
+        assert!(readable.join(bunko_update::backend::PACK_JSON).is_file());
+        for pinned in [dir.path().join("gone"), readable] {
+            let c = check_backend_on(&target, &old, Some(pinned.clone()));
+            assert!(
+                c.detail.contains(bunko_ocr::models::CPU_REFUSAL),
+                "{pinned:?}: {}",
+                c.detail
+            );
+            assert!(!c.detail.contains("in use"), "{}", c.detail);
+            assert!(c.status != Status::Fail, "{}", c.detail);
+            assert!(
+                !c.hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("install-ocr"),
+                "{:?}",
+                c.hint
+            );
+        }
     }
 
     /// I8: a row this CPU cannot run (no AVX2 and FMA, no GPU) is a skipped note, not a

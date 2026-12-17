@@ -1674,7 +1674,8 @@ pub fn cpu_pack_refusal() -> String {
         "the libtorch backend packs (cpu, CUDA, ROCm) {CPU_REFUSAL}: they need AVX2 and \
          FMA (x86-64-v3), which this CPU does not have, and the Vulkan pack is not used on \
          such a CPU either, so no pack is used, suggested or installed here. ppocr-manga, \
-         charspot-small and nar-small run on the CPU without one."
+         charspot-small and nar-small run on the CPU without one; hayai-nova and \
+         paddle-manga need a processor on another computer."
     )
 }
 
@@ -2010,6 +2011,20 @@ impl ModelStore {
 
 #[cfg(test)]
 mod tests {
+    /// Round 3, item 4: the pack refusal (what a hand-picked variant gets on a CPU
+    /// without AVX2 and FMA) says where hayai-nova and paddle-manga can run, and names
+    /// no GPU.
+    #[test]
+    fn the_pack_refusal_says_where_the_libtorch_engines_run() {
+        let s = super::cpu_pack_refusal();
+        assert!(s.contains(super::CPU_REFUSAL), "{s}");
+        assert!(
+            s.contains("hayai-nova and paddle-manga need a processor on another computer"),
+            "{s}"
+        );
+        assert!(!s.contains("GPU"), "{s}");
+    }
+
     use super::*;
 
     fn tiny_manifest(src: &Path) -> Manifest {

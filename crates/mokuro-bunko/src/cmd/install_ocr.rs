@@ -225,7 +225,9 @@ mod full {
         let target = bunko_update::TARGET;
         let pref = ocr.backend_preference();
         let wanted = hwdetect::preferred(&pref, hw, target);
-        if pref.trim().eq_ignore_ascii_case("auto")
+        // No pack is used on a CPU without AVX2 and FMA: no saved choice either.
+        if !hw.cpu_below_v3
+            && pref.trim().eq_ignore_ascii_case("auto")
             && let Some(rec) = HardwareRecord::read(root)
             && let Some(chosen) = rec.chosen.as_deref()
             && rec.auto_variant == hwdetect::choose(hw, target).variant
@@ -1099,7 +1101,7 @@ mod full {
         for h in &hw.hidden {
             println!("Hidden: {h}");
         }
-        println!("Would install: {} ({})", wanted.variant, wanted.reason);
+        println!("{}", would_install(hw, wanted));
         if let Some(h) = &wanted.hint {
             println!("  {h}");
         }
@@ -1130,6 +1132,18 @@ mod full {
         }
         if !any {
             println!("Installed: none (in {})", root.display());
+        }
+    }
+
+    /// `--list`'s line for the pack `wanted`: none on a CPU without AVX2 and FMA.
+    pub(crate) fn would_install(hw: &hwdetect::Hardware, wanted: &hwdetect::Choice) -> String {
+        if hw.cpu_below_v3 {
+            format!(
+                "Would install: no backend pack ({})",
+                bunko_ocr::models::cpu_pack_refusal()
+            )
+        } else {
+            format!("Would install: {} ({})", wanted.variant, wanted.reason)
         }
     }
 
@@ -2762,6 +2776,49 @@ pub(crate) mod tests {
             assert_eq!(calls.get(), fetched, "{variant} --no-models {no_models}");
             assert!(bunko_update::backend::installed(&target.backends_dir()).is_empty());
         }
+    }
+
+    /// Round 3, item 4: on a CPU without AVX2 and FMA a saved choice (cu130 picked by
+    /// hand when the hardware called for cpu) is not restored, and `--list` says no
+    /// pack is used there instead of "Would install: cpu".
+    #[test]
+    fn an_old_cpu_restores_no_saved_choice_and_lists_no_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backends");
+        HardwareRecord {
+            auto_variant: "cpu".into(),
+            reason: String::new(),
+            chosen: Some("cu130".into()),
+        }
+        .write(&root);
+        let target = crate::ocr_target::OcrTarget {
+            role: crate::ocr_target::Role::Processor,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: None,
+            reason: String::new(),
+        };
+        let newer = crate::hwdetect::Hardware::default();
+        let old = crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..Default::default()
+        };
+        // Where packs run, the hand-picked variant is kept.
+        assert_eq!(wanted_choice(&target, &newer, &root).variant, "cu130");
+        let w = wanted_choice(&target, &old, &root);
+        assert_eq!(w.variant, "cpu");
+        assert!(
+            w.reason.contains(bunko_ocr::models::CPU_REFUSAL),
+            "{}",
+            w.reason
+        );
+        let line = would_install(&old, &w);
+        assert!(line.starts_with("Would install: no backend pack"), "{line}");
+        assert!(line.contains(bunko_ocr::models::CPU_REFUSAL), "{line}");
+        assert_eq!(
+            would_install(&newer, &wanted_choice(&target, &newer, &root)),
+            "Would install: cu130 (cu130 picked at the last install)"
+        );
     }
 
     #[test]
