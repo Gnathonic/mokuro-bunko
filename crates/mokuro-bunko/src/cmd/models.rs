@@ -1009,17 +1009,24 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
         engine,
         &target.engine_config(Backend::Auto).store(),
         !bunko_ocr::models::cpu_runs_packs(),
+        true,
     )
 }
 
 /// [`download`] into `store`, once `refuse` ([`split_refused`]) is known.
+/// `open_backend` false (tests): the model files only, without loading ONNX Runtime
+/// or opening a backend pack; the size is planned without the packages
+/// ([`plan_unopened`]) and no compiled package is fetched.
 fn download_in(
     target: &OcrTarget,
     engine: Option<&str>,
     store: &ModelStore,
     refuse: bool,
+    open_backend: bool,
 ) -> CmdResult {
-    bunko_engines::runtime::init();
+    if open_backend {
+        bunko_engines::runtime::init();
+    }
     let (rows, refused) = split_refused(wanted_rows(target, engine), refuse);
     for e in &refused {
         println!(
@@ -1037,13 +1044,13 @@ fn download_in(
         .filter(|(e, _)| e != models::PPOCR && models::ENGINES.contains(&e.as_str()))
         .map(|(e, m)| (e.as_str(), m.as_str()))
         .collect();
-    let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
+    let gpu = open_backend && bunko_ocr::runtime::ep_compiled().len() > 1;
     let ids = row_files(target, engine, &rows, gpu);
     // The detectors of the rows that run here (their packages, below).
     #[cfg_attr(not(feature = "gpl-models"), allow(unused_variables))]
     let detectors = retained_detectors(target, engine, &rows);
     // The same plan as `models list` and the admin panel: host files and packages.
-    let total = plan(target, &rows, true, gpu).total.to_download;
+    let total = plan(target, &rows, open_backend, gpu).total.to_download;
     println!(
         "Fetching {} into {} ({} to download)",
         engine.unwrap_or("the enabled generations"),
@@ -1126,7 +1133,7 @@ fn download_in(
             }
         }
     }
-    if !recognizer_rows.is_empty() {
+    if open_backend && !recognizer_rows.is_empty() {
         // The compiled libtorch packages depend on this machine's devices: the backend
         // pack (install-ocr) says which, limited to the devices `ocr.backend` allows
         // (`cpu` beside a GPU pack fetches the CPU packages).
@@ -1416,8 +1423,8 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let refused = library_with(tmp.path(), &[(models::HAYAI, None), (models::PADDLE, None)]);
         let offline = store_in(tmp.path(), false);
-        download_in(&refused, None, &offline, true).unwrap();
-        download_in(&refused, Some(models::HAYAI), &offline, true).unwrap();
+        download_in(&refused, None, &offline, true, false).unwrap();
+        download_in(&refused, Some(models::HAYAI), &offline, true, false).unwrap();
         assert!(!wanted_missing_in(
             &refused,
             &store_in(tmp.path(), true),
@@ -1431,7 +1438,7 @@ pub(crate) mod tests {
             &store_in(tmp.path(), true),
             false
         ));
-        assert!(download_in(&empty, None, &offline, false).is_err());
+        assert!(download_in(&empty, None, &offline, false, false).is_err());
     }
 
     /// Round 3, item 3: a runnable PP-OCR row beside a refused paddle-manga row on
@@ -1452,7 +1459,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, b"x").unwrap();
         }
-        download_in(&mixed, None, &offline, true).unwrap();
+        download_in(&mixed, None, &offline, true, false).unwrap();
         // #181 item 2: the missing check skips it as the download does; the files of
         // the row that runs are in place, so nothing is missing.
         let online = store_in(tmp.path(), true);

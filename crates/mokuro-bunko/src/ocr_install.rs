@@ -353,7 +353,7 @@ impl Installer {
 
     /// This target and backends directory instead of the config files' and the
     /// environment's (tests: no `MOKURO_*` setting moves what they write).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_target(
         self,
         backends: PathBuf,
@@ -3279,6 +3279,7 @@ exit 0"#,
     }
 
     /// An x86-64 CPU without AVX2 and FMA: no pack is used there.
+    #[cfg(unix)]
     fn old_cpu() -> crate::hwdetect::Hardware {
         crate::hwdetect::Hardware {
             cpu_below_v3: true,
@@ -3290,10 +3291,12 @@ exit 0"#,
     /// directory are folders of its own temporary directory, handed to the installer
     /// ([`Installer::with_target`]) and to the child (`--dir`), never read from a config
     /// file or `MOKURO_*`; every write and delete below is checked to stay inside it.
+    #[cfg(unix)]
     struct Machine {
         dir: tempfile::TempDir,
     }
 
+    #[cfg(unix)]
     impl Machine {
         fn new() -> Machine {
             Machine {
@@ -3364,6 +3367,7 @@ exit 0"#,
     /// file the rows that run here need ([`crate::cmd::models::row_files`], detectors
     /// included) in the store (of the manifest's size), or fails. It writes only inside
     /// `tmp`.
+    #[cfg(unix)]
     fn fake_models_download<'a>(
         calls: &'a std::cell::Cell<usize>,
         fail: bool,
@@ -3385,6 +3389,7 @@ exit 0"#,
     }
 
     /// Model file `id` in `store` (of the manifest's size), checked to be inside `tmp`.
+    #[cfg(unix)]
     fn put_model(store: &bunko_ocr::models::ModelStore, id: &str, tmp: &Path) {
         let f = store.manifest().get(id).unwrap();
         let p = crate::cmd::install_ocr::tests::inside(tmp, &store.store_path(f));
