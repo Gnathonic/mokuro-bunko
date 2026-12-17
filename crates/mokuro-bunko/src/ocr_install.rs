@@ -254,14 +254,18 @@ type Probe = Arc<dyn Fn(&OcrTarget) -> Lack + Send + Sync>;
 
 /// The machine as it is: its hardware, its packs, its model store.
 fn probe(target: &OcrTarget) -> Lack {
-    let hw = crate::hwdetect::detect();
+    probe_on(target, &crate::hwdetect::detect())
+}
+
+/// [`probe`] on hardware `hw`.
+fn probe_on(target: &OcrTarget, hw: &crate::hwdetect::Hardware) -> Lack {
     let backends = target.backends_dir();
-    let need = install_ocr::need(target, &hw);
+    let need = install_ocr::need(target, hw);
     Lack {
         models: matches!(need, Need::Satisfied(_) | Need::Extra { .. })
             && install_ocr::models_wanted(target, &backends),
         need,
-        variant: install_ocr::wanted_choice(target, &hw, &backends)
+        variant: install_ocr::wanted_choice(target, hw, &backends)
             .variant
             .to_string(),
     }
@@ -3204,5 +3208,164 @@ exit 0"#,
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!inst.running() && !inst.fetching_extra());
         assert!(!ran.exists(), "an install ran");
+    }
+
+    /// An x86-64 CPU without AVX2 and FMA: no pack is used there.
+    fn old_cpu() -> crate::hwdetect::Hardware {
+        crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..Default::default()
+        }
+    }
+
+    /// A stand-in for `mokuro-bunko models download`: counts its calls and puts every
+    /// planned file of the wanted rows in the store (of the manifest's size), or fails.
+    fn fake_models_download(
+        calls: &std::cell::Cell<usize>,
+        fail: bool,
+    ) -> impl Fn(&OcrTarget) -> crate::out::CmdResult + '_ {
+        move |t| {
+            use crate::cmd::models::{planned_ids, runnable_rows, wanted_rows};
+            calls.set(calls.get() + 1);
+            if fail {
+                return Err(crate::out::Fail::msg("1 model file(s) failed to download"));
+            }
+            let store = t.engine_config(bunko_engines::Backend::Auto).store();
+            for id in planned_ids(&runnable_rows(wanted_rows(t, None)).0, false) {
+                let f = store.manifest().get(id).unwrap();
+                let p = store.store_path(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::File::create(&p).unwrap().set_len(f.size).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    /// Round 3, item 1: on a CPU without AVX2 and FMA with an empty model store, the
+    /// background installer's child (`install-ocr --if-needed`) fetched nothing and
+    /// said done, so every registration started it again and setup waited. Now the
+    /// child fetches the models of the rows that run here and stages no pack; then a
+    /// registration with the same wants schedules nothing. A failed fetch is no
+    /// success: the child fails, and the marker makes the next try fetch again. For a
+    /// library server and for a processor.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_cpu_fetches_the_missing_models_once_and_stages_no_pack() {
+        let want = bunko_proto::EngineWant {
+            engine: bunko_engines::models::PPOCR.into(),
+            precision: "auto-accuracy".into(),
+            detector: None,
+        };
+        for processor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = dir.path().join("storage");
+            let who = if processor {
+                let config = dir.path().join("processor.yaml");
+                std::fs::write(
+                    &config,
+                    format!(
+                        "library:\n  url: https://lib.example:8080/\n  username: gpu\n  password: pw\nprocessor:\n  storage: {}\n",
+                        storage.display()
+                    ),
+                )
+                .unwrap();
+                bunko_processor::wants::write(&storage, std::slice::from_ref(&want)).unwrap();
+                Who::Processor { config }
+            } else {
+                let config = dir.path().join("config.yaml");
+                std::fs::write(
+                    &config,
+                    format!(
+                        "storage:\n  base_path: {}\nocr:\n  generations:\n    - {{name: g0, engine: ppocr-manga, primary: true, enabled: true}}\n",
+                        storage.display()
+                    ),
+                )
+                .unwrap();
+                Who::Library {
+                    config_path: config,
+                    backend: None,
+                }
+            };
+            let calls = dir.path().join("calls");
+            let exe = fake_exe(dir.path(), &format!("echo \"$@\" >> {}", calls.display()));
+            let inst = Installer::with_exe(who, exe).with_probe(|t| probe_on(t, &old_cpu()));
+            let target = inst.target().unwrap();
+            let backends = target.backends_dir();
+            let args = crate::cli::InstallOcrArgs {
+                if_needed: true,
+                ..Default::default()
+            };
+            // The empty store: the installer wants the models (a models-only install).
+            assert!(matches!(
+                inst.decide().unwrap(),
+                Decision::Install {
+                    models_only: true,
+                    ..
+                }
+            ));
+            // The child fetches them, and no pack.
+            let downloads = std::cell::Cell::new(0);
+            install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, false),
+            )
+            .unwrap();
+            assert_eq!(downloads.get(), 1, "processor: {processor}");
+            assert!(bunko_update::backend::installed(&backends).is_empty());
+            assert!(!install_ocr::models_incomplete(&backends));
+            // A registration with the same wants: nothing to start.
+            if processor {
+                assert!(
+                    !bunko_processor::wants::write(&storage, std::slice::from_ref(&want)).unwrap()
+                );
+            }
+            assert!(inst.nothing_to_install().unwrap());
+            assert!(!inst.start_if_needed());
+            // A second child (by hand) fetches nothing either.
+            install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, false),
+            )
+            .unwrap();
+            assert_eq!(downloads.get(), 1);
+            // A failed fetch fails the child, and the next try fetches again.
+            std::fs::remove_dir_all(
+                target
+                    .engine_config(bunko_engines::Backend::Auto)
+                    .store()
+                    .options()
+                    .root
+                    .clone(),
+            )
+            .unwrap();
+            let failed = install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, true),
+            );
+            assert!(failed.is_err());
+            assert!(install_ocr::models_incomplete(&backends));
+            assert!(!inst.nothing_to_install().unwrap());
+            install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, false),
+            )
+            .unwrap();
+            assert!(!install_ocr::models_incomplete(&backends));
+            assert!(inst.nothing_to_install().unwrap());
+            assert!(
+                lines(&calls).is_empty(),
+                "a child was started: {:?}",
+                lines(&calls)
+            );
+            assert!(bunko_update::backend::installed(&backends).is_empty());
+        }
     }
 }
