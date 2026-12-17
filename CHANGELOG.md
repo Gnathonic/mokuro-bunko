@@ -4,7 +4,7 @@
 
 ## [0.8.0-beta.3] - 2026-12-17
 
-The full program starts again on older processors without AVX2, such as many Celeron
+The full program now starts on older processors without AVX2, such as many Celeron
 and Atom boxes. AMD graphics cards no longer slow down at each new page size. A machine
 starts reading after a short estimate instead of waiting for the full benchmark. A
 cloud library no longer fills a small disk. Once every model is measured, the fastest
@@ -29,7 +29,7 @@ speed-ups inside the pack come with a new one (`mokuro-bunko install-ocr --force
     pack automatically, which now runs ncnn alone.
   - `ocr.backend: vulkan` still forces the Vulkan pack on any GPU it can drive.
   - Both only on a processor with AVX2 and FMA: on an older one no backend pack is
-    used at all (see "The full program starts on older x86-64 processors again").
+    used at all (see "The full program now starts on older x86-64 processors").
   - WebGPU, the pack's second runtime, is gone, so the pack no longer ships Dawn.
     A Vulkan pack installed with beta.2 keeps working and is asked for ncnn only; it
     still carries Dawn and its ONNX Runtime until it is replaced
@@ -221,7 +221,7 @@ speed-ups inside the pack come with a new one (`mokuro-bunko install-ocr --force
   This works with the pack you have: the program sets it before it loads the ROCm
   pack, a beta.2 pack included. Some models read slower this way once the card is
   warmed up; set `MIOPEN_FIND_MODE=NORMAL` to keep the search.
-- **The full program starts on older x86-64 processors again.** On a CPU without
+- **The full program now starts on older x86-64 processors.** On a CPU without
   AVX2 (for example a Sandy Bridge or older Intel Core, or an Atom or Celeron), the
   Windows and Linux full builds stopped before printing anything, even for
   `--version`, because the ONNX Runtime library they were built with needs a newer

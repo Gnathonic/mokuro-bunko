@@ -47,7 +47,7 @@ fn pipeline(storage: &Path, sessions: u32) -> EnginePipeline {
     config.jobs = sessions.max(1) as usize;
     if std::env::var_os("MOKURO_VULKAN_BACKENDS").is_some() {
         tracing::warn!(
-            "MOKURO_VULKAN_BACKENDS is no longer used (since 0.8.1 the Vulkan pack runs ncnn only): ignored"
+            "MOKURO_VULKAN_BACKENDS is no longer used (since 0.8.0-beta.3 the Vulkan pack runs ncnn only): ignored"
         );
     }
     if webgpu {

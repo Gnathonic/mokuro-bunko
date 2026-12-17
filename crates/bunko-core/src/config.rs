@@ -103,13 +103,11 @@ pub const OCR_BACKENDS: &[&str] = &[
 ];
 /// The WebGPU runtime is gone since 0.8.0-beta.3: a configuration that still names it loads, with
 /// `ocr.backend: webgpu` read as `vulkan`, and this line logged.
-pub const WEBGPU_GONE: &str =
-    "WebGPU is no longer an OCR runtime (removed in 0.8.1): reading it as the Vulkan route (ncnn)";
+pub const WEBGPU_GONE: &str = "WebGPU is no longer an OCR runtime (removed in 0.8.0-beta.3): reading it as the Vulkan route (ncnn)";
 /// `ocr.vulkan_backends` (`MOKURO_OCR_VULKAN_BACKENDS`) is gone since 0.8.0-beta.3: the Vulkan pack
 /// has one runtime. A file that still carries it loads, the key ignored and this line
 /// logged; setting it says so.
-pub const VULKAN_BACKENDS_GONE: &str =
-    "ocr.vulkan_backends is no longer used (since 0.8.1 the Vulkan pack runs ncnn only): ignored";
+pub const VULKAN_BACKENDS_GONE: &str = "ocr.vulkan_backends is no longer used (since 0.8.0-beta.3 the Vulkan pack runs ncnn only): ignored";
 
 /// `ocr.backend` with the retired `webgpu` read as `vulkan`; true when it was.
 pub fn backend_without_webgpu(backend: &str) -> (String, bool) {
