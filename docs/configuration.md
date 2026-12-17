@@ -1254,7 +1254,7 @@ the GPU is there (the Docker image does so on its next start).
 `directml` and `coreml` are still accepted: they name ONNX Runtime GPU providers,
 which 0.7 releases do not include, so on a released build they leave only the CPU (use
 `auto`; `install-ocr` treats them as `auto`). `webgpu` was the Vulkan pack's second
-runtime until 0.8.1, when it was removed: a file that still names it as `ocr.backend`
+runtime until 0.8.0-beta.3, when it was removed: a file that still names it as `ocr.backend`
 loads, reads it as `vulkan` (the pack's ncnn runtime) and says so once in the log.
 `ocr.vulkan_backends` (the order of the Vulkan runtimes) is no longer used: a file that
 still has it loads, says so once in the log and ignores it. `rocm` is the AMD GPU again, as in 0.5.2.

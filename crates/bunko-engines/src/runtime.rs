@@ -28,7 +28,7 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// `auto|cpu|cuda|rocm|directml|coreml|vulkan`; `webgpu`, removed in 0.8.1, is read as
+    /// `auto|cpu|cuda|rocm|directml|coreml|vulkan`; `webgpu`, removed in 0.8.0-beta.3, is read as
     /// `vulkan` (bunko-core `WEBGPU_GONE`). `skip` never reaches here (no local processor
     /// is started).
     pub fn parse(s: &str) -> Backend {

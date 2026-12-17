@@ -43,7 +43,7 @@ pub const PACK_ENV: &str = "MOKURO_VULKAN_PACK";
 /// The verdict cache and crash markers, in the first backends directory.
 pub const STATE_FILE: &str = "vulkan-state.json";
 /// The pack's runtime: what the host asks `bt_load` for (`LoadOptions.backend`) and what
-/// a device's `backends` names when the runtime serves it. A pack from before 0.8.1 also
+/// a device's `backends` names when the runtime serves it. A pack from before 0.8.0-beta.3 also
 /// carries WebGPU, which is never asked for.
 pub const RUNTIME: &str = "ncnn";
 

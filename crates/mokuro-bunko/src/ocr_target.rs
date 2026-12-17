@@ -44,7 +44,7 @@ pub struct OcrTarget {
 }
 
 /// A processor's device preference from `MOKURO_OCR_BACKEND` (`raw`): unset or blank is
-/// `auto`; `webgpu`, removed in 0.8.1, is read as `vulkan` (the bool says so, for the one
+/// `auto`; `webgpu`, removed in 0.8.0-beta.3, is read as `vulkan` (the bool says so, for the one
 /// warning `processor serve` logs). What `processor serve`, `install-ocr`, `doctor` and
 /// `models` all go by.
 pub fn processor_backend(raw: Option<String>) -> (String, bool) {

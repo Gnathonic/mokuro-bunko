@@ -10,7 +10,7 @@
 //! `ocr.backend` picks the devices: `cpu` keeps everything on the CPU, `cuda` / `rocm`
 //! limit the recognizer to the libtorch backend pack's NVIDIA / AMD GPUs
 //! (`directml`/`coreml` are the deferred ONNX Runtime providers; `webgpu`, removed in
-//! 0.8.1, is read as `vulkan`), `auto` takes
+//! 0.8.0-beta.3, is read as `vulkan`), `auto` takes
 //! the first GPU the installed pack can drive. `skip` turns local processing off (the
 //! server never starts the processor then). Each worker runs with the OCR settings the
 //! server's scheduler runs with at its spawn ([`WorkerSettings`] on its command line:
@@ -432,7 +432,7 @@ mod tests {
                 jobs: 3,
             }
         );
-        // Settings written before 0.8.1 (with `vulkan_backends`) still parse.
+        // Settings written before 0.8.0-beta.3 (with `vulkan_backends`) still parse.
         let old: WorkerSettings = serde_json::from_str(
             r#"{"storage":"/s","backend":"auto","jobs":1,"vulkan_backends":["webgpu"]}"#,
         )

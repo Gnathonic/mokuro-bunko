@@ -101,11 +101,11 @@ pub const QUEUE_DISPLAY_LEVELS: &[&str] = &["minimal", "normal", "detailed"];
 pub const OCR_BACKENDS: &[&str] = &[
     "auto", "cuda", "rocm", "vulkan", "webgpu", "directml", "coreml", "cpu", "skip",
 ];
-/// The WebGPU runtime is gone since 0.8.1: a configuration that still names it loads, with
+/// The WebGPU runtime is gone since 0.8.0-beta.3: a configuration that still names it loads, with
 /// `ocr.backend: webgpu` read as `vulkan`, and this line logged.
 pub const WEBGPU_GONE: &str =
     "WebGPU is no longer an OCR runtime (removed in 0.8.1): reading it as the Vulkan route (ncnn)";
-/// `ocr.vulkan_backends` (`MOKURO_OCR_VULKAN_BACKENDS`) is gone since 0.8.1: the Vulkan pack
+/// `ocr.vulkan_backends` (`MOKURO_OCR_VULKAN_BACKENDS`) is gone since 0.8.0-beta.3: the Vulkan pack
 /// has one runtime. A file that still carries it loads, the key ignored and this line
 /// logged; setting it says so.
 pub const VULKAN_BACKENDS_GONE: &str =
@@ -1566,7 +1566,7 @@ impl Config {
         if webgpu {
             c.warnings.push(WEBGPU_GONE.to_string());
         }
-        // Read by nothing since 0.8.1, whatever it says; never written again.
+        // Read by nothing since 0.8.0-beta.3, whatever it says; never written again.
         if s.contains_key("vulkan_backends") {
             c.warnings.push(VULKAN_BACKENDS_GONE.to_string());
         }
@@ -2441,7 +2441,7 @@ mod tests {
         serde_yaml_ng::from_str(s).unwrap()
     }
 
-    /// WebGPU is gone (0.8.1): a file that names it still loads, reads it as the Vulkan
+    /// WebGPU is gone (0.8.0-beta.3): a file that names it still loads, reads it as the Vulkan
     /// route and says so once; `set_by_dotted_key` does the same.
     #[test]
     fn a_config_that_names_webgpu_loads_as_the_vulkan_route() {
@@ -2457,7 +2457,7 @@ mod tests {
         assert_eq!(gone(&c), 1);
     }
 
-    /// `ocr.vulkan_backends` is gone (0.8.1): whatever a file says there, it loads, the key
+    /// `ocr.vulkan_backends` is gone (0.8.0-beta.3): whatever a file says there, it loads, the key
     /// is ignored with one line and never written back; the environment says the same,
     /// and setting it is refused with that line.
     #[test]

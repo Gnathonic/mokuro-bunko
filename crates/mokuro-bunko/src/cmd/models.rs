@@ -353,7 +353,7 @@ pub struct ReportedNeed {
 
 /// An `EngineNeed` as it travels: `precision` in words and, when its device is a Vulkan
 /// GPU, `vulkan_runtimes`: `["ncnn"]` when ncnn runs it there, empty when nothing does
-/// (a list as before 0.8.1, when the pack had two runtimes: a server and a worker of
+/// (a list as before 0.8.0-beta.3, when the pack had two runtimes: a server and a worker of
 /// another release still read each other's reports).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeedFacts {

@@ -1,6 +1,6 @@
 # The Vulkan route: ncnn
 
-Status: shipped in 0.7.1; ncnn only since 0.8.1.
+Status: shipped in 0.7.1; ncnn only since 0.8.0-beta.3.
 
 GPUs that no compiled libtorch package covers (AMD Polaris/Vega/RDNA1 on Linux, AMD and
 Intel on Windows, an NVIDIA card whose driver is too old for CUDA 13; on request any GPU
@@ -8,7 +8,7 @@ with a Vulkan driver) read with **ncnn** Vulkan (`crates/bunko-ncnn`): custom
 GEMM/attention kernels, decode loop and KV cache on the GPU. It is fp32 and
 text-identical to 0.5.2's torch fp32 on every card measured.
 
-Until 0.8.1 the pack also carried a second runtime, ONNX Runtime's WebGPU EP over Dawn.
+Until 0.8.0-beta.3 the pack also carried a second runtime, ONNX Runtime's WebGPU EP over Dawn.
 It was removed under the owner's rule for client-side GPU compilation routes (§4): at best
 within a few percent of ncnn on hayai-nova, well behind it on paddle-manga, it lost the
 machine benchmarks it ran in, reached one GPU per machine, and was the pack's only reason
@@ -35,7 +35,7 @@ It exports the libtorch pack's C ABI (`bunko_torch::abi`, ABI 1) unchanged, so t
 it with the same loader. Additive JSON fields (old packs and hosts ignore them):
 
 * `DeviceEntry.driver`, `.uuid`, `.backends` (`["ncnn"]` on a device ncnn serves; a pack
-  from before 0.8.1 may also list `webgpu`, which the host never asks for);
+  from before 0.8.0-beta.3 may also list `webgpu`, which the host never asks for);
 * `LoadOptions.backend` (unset or `ncnn`; a libtorch pack ignores it).
 
 `bt_devices` lists only GPUs (kind `vulkan`, id `gpu:<catalog index>`, arch = PCI ids
@@ -82,7 +82,7 @@ existing manifest ids. Self-test goldens: `vulkan/selftest/<engine>.json` (§5).
 
 ## 4. Where, candidates, benchmark (host: `crates/bunko-engines/src/vulkan.rs`)
 
-The rule (owner, 0.8.1): a route that compiles GPU code on the client must earn its
+The rule (owner, 0.8.0-beta.3): a route that compiles GPU code on the client must earn its
 complexity. Where a CUDA or ROCm pack covers a card, neither Vulkan runtime came near the
 pack's best format, so there the pack's formats are the only GPU candidates; the Vulkan
 pack serves the machines no libtorch pack covers, where the alternative is the CPU.
@@ -113,7 +113,7 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
 * **Overrides.** `ocr.backend: vulkan` (a processor: `MOKURO_OCR_BACKEND=vulkan`) forces
   ncnn on every GPU the pack serves, covered ones included; `cuda`/`rocm` pin libtorch;
   `cpu` the CPU. `ocr.vulkan_backends` and `MOKURO_VULKAN_BACKENDS` are no
-  longer used (0.8.1): a configuration that still has the key loads, says so once in the
+  longer used (0.8.0-beta.3): a configuration that still has the key loads, says so once in the
   log and ignores it. This server's OCR worker gets `ocr.backend` from the server when it
   starts (the settings the server runs with, not the file's).
 * **Verdicts** are cached in `<backends>/vulkan-state.json` keyed by (runtime, pack release

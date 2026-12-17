@@ -138,7 +138,7 @@ Why these choices:
   machine to test OCR on; there are no arm64 packs). OCR for an arm64 library comes from
   a remote processor on x86_64, Windows or macOS.
 - **ONNX Runtime on x86_64 Windows and Linux is Microsoft's official build, carried
-  inside the executable** (since 0.8.1). ort's prebuilt static libraries for these
+  inside the executable** (since 0.8.0-beta.3). ort's prebuilt static libraries for these
   targets are compiled for AVX2-class CPUs throughout, and their C++ static initialisers
   run before `main`: on a CPU without AVX2 or BMI2 the program died before it could print
   `--version` (Windows: `shlx` in an initialiser; Linux: AVX in protobuf's). Microsoft's
