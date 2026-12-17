@@ -166,6 +166,15 @@ Why these choices:
   `<user cache>/mokuro-bunko/build/onnxruntime` (`BUNKO_ORT_CACHE` overrides; an offline
   build puts the archive there by hand). Builds with a GPU execution provider (`--ep`,
   unreleased) get the same CPU library on these targets.
+- **On x86-64 without AVX2 and FMA no backend pack is used**, whatever the card: the
+  cpu pack and every CUDA and ROCm package are compiled for x86-64-v3
+  (`tools/torch_export/torch_export/targets.py`; their wrappers run on the processor),
+  and the Vulkan pack's code needs it even to load. `bunko_ocr::models::cpu_runs_packs`
+  is the one question: `hwdetect` chooses no pack there, `install-ocr` (any `--variant`)
+  installs none, the update's prefetch brings none along, and `EnginePipeline::torch`
+  and `::vulkan` open none, each saying `cpu_pack_refusal`. ppocr-manga, charspot-small
+  and nar-small read on ONNX Runtime; hayai-nova and paddle-manga are refused
+  (`cpu_torch_refusal`) and skipped by model downloads and the install's check.
 - **Elsewhere ONNX Runtime is linked statically** from ort's prebuilt binaries
   (macOS arm64, Android; `download-binaries`; ort-sys rc.13 = ONNX Runtime 1.28). The
   Vulkan pack's WebGPU build is a library of its own, built apart, and keeps its static

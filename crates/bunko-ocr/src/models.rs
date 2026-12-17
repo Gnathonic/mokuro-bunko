@@ -1653,22 +1653,26 @@ pub fn cpu_runs_packs() -> bool {
 /// update's prefetch, as a precision refusal is.
 pub const CPU_REFUSAL: &str = "cannot run on this CPU";
 
-/// Why `engine` (a libtorch recognizer) cannot run on this machine's CPU, where
-/// [`cpu_runs_packs`] does not hold.
+/// Why `engine` (a libtorch recognizer) cannot run on this machine, where
+/// [`cpu_runs_packs`] does not hold: no backend pack is used there ([`cpu_pack_refusal`]),
+/// whatever the card.
 pub fn cpu_torch_refusal(engine: &str) -> String {
     format!(
         "{engine} {CPU_REFUSAL}: it needs AVX2 and FMA (x86-64-v3), which this CPU \
-         does not have. ppocr-manga, charspot-small and nar-small run here; {engine} needs a \
-         supported GPU or a processor on another computer."
+         does not have. ppocr-manga, charspot-small and nar-small run on the CPU; {engine} \
+         needs a processor on another computer."
     )
 }
 
-/// Why the Vulkan pack is not used on this machine, where [`cpu_runs_packs`] does not
-/// hold (its code needs a newer CPU even to load).
-pub fn cpu_vulkan_refusal() -> String {
+/// Why no backend pack (cpu, CUDA, ROCm or Vulkan) is used on this machine, where
+/// [`cpu_runs_packs`] does not hold: the packs' host code is compiled for x86-64-v3
+/// (the GPU packages' wrappers too, `tools/torch_export`), and the Vulkan pack's needs
+/// it even to load.
+pub fn cpu_pack_refusal() -> String {
     format!(
-        "the Vulkan pack {CPU_REFUSAL}: it needs AVX2 and FMA (x86-64-v3), which this CPU \
-         does not have, so it is not used, suggested or installed here"
+        "the backend packs {CPU_REFUSAL}: they need AVX2 and FMA (x86-64-v3), which this \
+         CPU does not have, so none (cpu, CUDA, ROCm or Vulkan) is used, suggested or \
+         installed here. ppocr-manga, charspot-small and nar-small run on the CPU without one."
     )
 }
 

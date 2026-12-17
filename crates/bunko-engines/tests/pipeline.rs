@@ -636,45 +636,63 @@ fn a_text_box_need_without_a_pack_is_the_cpu() {
     }
 }
 
-/// C1 + I7: on an x86-64 CPU without AVX2 and FMA (`cpu_runs_packs` false) the Vulkan
-/// pack is never opened, even with `ocr.backend: vulkan` (the refusal instead of a
-/// crash while loading its code), and a libtorch row's need is the CPU refusal (which
-/// callers skip) rather than "no pack"; the text-box rows still read on the CPU.
+/// C1 + I7 + round 2: on an x86-64 CPU without AVX2 and FMA (`cpu_runs_packs` false) no
+/// pack is opened, whatever `ocr.backend` asks for (cpu, CUDA, ROCm or Vulkan packs all
+/// need x86-64-v3 host code): the refusal instead of a crash while loading their code,
+/// with packs in the backends folder too. A libtorch row's need is the row's refusal
+/// (which callers skip), naming no GPU; the text-box rows still read on the CPU.
 #[test]
-fn a_cpu_without_avx2_opens_no_vulkan_pack_and_refuses_the_libtorch_rows() {
+fn a_cpu_without_avx2_opens_no_pack_and_refuses_the_libtorch_rows() {
     let tmp = tempfile::tempdir().unwrap();
-    for backend in [Backend::Vulkan, Backend::Auto] {
+    for pack in [
+        "torch-cu130-2.13.0",
+        "torch-rocm7.1-2.13.0",
+        "vulkan-0.8.0-beta.2",
+    ] {
+        let dir = tmp.path().join("backends").join(pack);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pack.json"), "{}").unwrap();
+    }
+    let pack_refusal = bunko_ocr::models::cpu_pack_refusal();
+    for backend in [
+        Backend::Auto,
+        Backend::Cpu,
+        Backend::Cuda,
+        Backend::Rocm,
+        Backend::Vulkan,
+    ] {
         let mut config = EngineConfig::new(tmp.path().join("models"), backend);
         config.cpu_runs_packs = false;
         let p = EnginePipeline::new(config);
-        let Err(err) = p.vulkan() else {
-            panic!("refused");
-        };
-        assert!(err.contains(bunko_ocr::models::CPU_REFUSAL), "{err}");
+        assert_eq!(p.torch().err(), Some(pack_refusal.clone()), "{backend:?}");
+        assert_eq!(p.vulkan().err(), Some(pack_refusal.clone()), "{backend:?}");
         assert!(p.vulkan_pairings().is_empty());
         let report = p.vulkan_report();
-        assert_eq!(report.error.as_deref(), Some(err.as_str()));
+        if report.mode != "off" {
+            assert_eq!(report.error.as_deref(), Some(pack_refusal.as_str()));
+        }
         // The ONNX recognizers of `onnx-vlm` (unreleased) run on any CPU.
         if !cfg!(feature = "onnx-vlm") {
-            let Err(need) = p.need_for("hayai-nova", "auto-accuracy") else {
-                panic!("refused");
-            };
-            assert!(need.contains(bunko_ocr::models::CPU_REFUSAL), "{need}");
+            for engine in ["hayai-nova", "paddle-manga"] {
+                let Err(need) = p.need_for(engine, "auto-accuracy") else {
+                    panic!("refused");
+                };
+                assert_eq!(need, bunko_ocr::models::cpu_torch_refusal(engine));
+                assert!(!need.contains("GPU"), "{need}");
+            }
+        }
+        // A text-box row reads on the CPU here, and why says so (no install advice).
+        #[cfg(feature = "nc-models")]
+        {
+            let need = p.need_for("nar-small", "auto-accuracy").unwrap();
+            assert_eq!(need.device, "cpu");
+            let why = need.fallback.unwrap_or_default();
+            assert!(!why.contains("install-ocr"), "{why}");
         }
     }
     let mut config = EngineConfig::new(tmp.path().join("models"), Backend::Auto);
     config.cpu_runs_packs = false;
     let p = EnginePipeline::new(config);
-    // A text-box row reads on the CPU here; why it is not on libtorch carries no
-    // install advice, since no pack runs on this CPU.
-    #[cfg(all(feature = "nc-models", feature = "torch"))]
-    {
-        let need = p.need_for("nar-small", "auto-accuracy").unwrap();
-        assert_eq!(need.device, "cpu");
-        let why = need.fallback.unwrap_or_default();
-        assert!(why.contains("no libtorch backend pack"), "{why}");
-        assert!(!why.contains("install-ocr"), "{why}");
-    }
     let unknown = match p.need_for("no-such-engine", "auto-accuracy") {
         Err(e) => e,
         Ok(_) => panic!("an unknown engine has no need"),
@@ -683,19 +701,15 @@ fn a_cpu_without_avx2_opens_no_vulkan_pack_and_refuses_the_libtorch_rows() {
         !unknown.contains(bunko_ocr::models::CPU_REFUSAL),
         "{unknown}"
     );
-    // A CPU that runs the packs: the reason is the missing pack, not the CPU.
-    let p = EnginePipeline::new(EngineConfig::new(tmp.path().join("models"), Backend::Auto));
+    // A CPU that runs the packs (no pack in this folder): the reason is the missing
+    // pack, not the CPU.
+    let empty = tempfile::tempdir().unwrap();
+    let p = EnginePipeline::new(EngineConfig::new(
+        empty.path().join("models"),
+        Backend::Auto,
+    ));
     let Err(need) = p.need_for("hayai-nova", "auto-accuracy") else {
         panic!("no pack here");
     };
     assert!(!need.contains(bunko_ocr::models::CPU_REFUSAL), "{need}");
-    #[cfg(all(feature = "nc-models", feature = "torch"))]
-    {
-        let why = p
-            .need_for("nar-small", "auto-accuracy")
-            .unwrap()
-            .fallback
-            .unwrap_or_default();
-        assert!(why.contains("install-ocr"), "{why}");
-    }
 }

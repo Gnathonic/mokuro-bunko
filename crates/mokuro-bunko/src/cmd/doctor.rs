@@ -501,11 +501,11 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     // engines, read without it): a pack that will not open is only clutter, and
     // install-ocr would install nothing (or a pack nothing uses).
     let needed = super::install_ocr::needs_backend(target, want.variant, &hw);
-    // No GPU for a pack here, and a CPU without AVX2/FMA: the cpu pack's code does not
-    // run on it, so a pack would not help (the ONNX Runtime engines need none).
-    let old_cpu = want.variant == "cpu" && hw.cpu_below_v3;
+    // A CPU without AVX2/FMA: no pack's code runs on it, whatever the card (the ONNX
+    // Runtime engines need none).
+    let old_cpu = hw.cpu_below_v3;
     let not_needed = if old_cpu {
-        "of no use on this CPU: it has no AVX2 and FMA, which hayai-nova and paddle-manga need on the CPU; ppocr-manga, charspot-small and nar-small run here without one"
+        "of no use on this CPU: it has no AVX2 and FMA, which every backend pack needs (cpu, CUDA, ROCm or Vulkan); ppocr-manga, charspot-small and nar-small run on the CPU without one"
     } else {
         "not needed by the enabled rows here (ppocr-manga, and on the CPU the text-box engines, read without it)"
     };
@@ -581,7 +581,7 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     // A pack of a release this build opens (abi::OLDEST_PACK_RELEASE up to this one).
     let opens =
         bunko_engines::torch::abi::release_opens_pack(&m.bunko_version, bunko_core::VERSION);
-    if old_cpu && pinned.is_none() {
+    if old_cpu {
         return unneeded(detail, &dir);
     }
     if !needed && pinned.is_none() && (!opens || !pack_complete(&dir, &m)) {

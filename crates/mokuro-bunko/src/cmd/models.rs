@@ -363,18 +363,13 @@ pub struct NeedFacts {
     pub vulkan_runtimes: Option<Vec<String>>,
 }
 
-/// The message for a libtorch backend that does not open. On a CPU the packs' code does
-/// not run on it says so instead of advising an install: only a GPU pack would help.
+/// The message for a libtorch backend that does not open. On a CPU no pack runs on the
+/// refusal is the message ([`bunko_ocr::models::cpu_pack_refusal`]): no install advice.
 fn backend_missing(cpu_runs_packs: bool, e: impl std::fmt::Display) -> String {
     if cpu_runs_packs {
         format!("the OCR backend is not installed here ({e}): run 'mokuro-bunko install-ocr'")
     } else {
-        format!(
-            "no OCR backend here ({}); hayai-nova and paddle-manga {}: they need AVX2 and \
-             FMA (x86-64-v3), and run here only on a supported GPU",
-            bunko_engines::torch::without_install_hint(&e.to_string()),
-            bunko_ocr::models::CPU_REFUSAL
-        )
+        e.to_string()
     }
 }
 
@@ -890,28 +885,13 @@ pub fn wanted_detectors(
     out
 }
 
-/// The device-independent files those rows need: PP-OCR (every engine reads lines with
-/// it) and the host files of the recognizer engines they use (fp32, and fp16 with `gpu`).
-/// `models download` fetches these and `doctor` checks them, so an engine no enabled
-/// generation runs is neither fetched nor missed.
 /// `rows` split into those this machine may run and the engines of those it cannot run
-/// at all (`hwdetect::torch_rows_refused`: hayai-nova and paddle-manga on an x86-64 CPU
-/// without AVX2 and FMA, with no GPU pack here). The refused ones are skipped by the
-/// model downloads (and so by the install and the update's prefetch), as a precision
-/// refusal is.
-pub fn runnable_rows(
-    target: &OcrTarget,
-    rows: Vec<(String, String)>,
-) -> (Vec<(String, String)>, Vec<String>) {
-    let hw = crate::hwdetect::detect();
-    split_refused(
-        rows,
-        crate::hwdetect::torch_rows_refused(
-            &target.backend_preference(),
-            &hw,
-            bunko_update::TARGET,
-        ),
-    )
+/// at all: hayai-nova and paddle-manga on an x86-64 CPU without AVX2 and FMA, where no
+/// backend pack is used (`bunko_ocr::models::cpu_pack_refusal`). The refused ones are
+/// skipped by the model downloads (and so by the install and the update's prefetch), as
+/// a precision refusal is.
+pub fn runnable_rows(rows: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<String>) {
+    split_refused(rows, !bunko_ocr::models::cpu_runs_packs())
 }
 
 /// [`runnable_rows`] once `refused` (the libtorch recognizers cannot run here) is known.
@@ -937,12 +917,16 @@ pub fn split_refused(
 }
 
 /// An error that skips a row here rather than failing it: a precision no device here
-/// runs, or a CPU the row's engine cannot run on (and no GPU here).
+/// runs, or a CPU no pack runs on.
 pub fn skipped_refusal(err: &str) -> bool {
     err.contains(bunko_engines::precision::PRECISION_REFUSAL)
         || err.contains(bunko_ocr::models::CPU_REFUSAL)
 }
 
+/// The device-independent files those rows need: PP-OCR (every engine reads lines with
+/// it) and the host files of the recognizer engines they use (fp32, and fp16 with `gpu`).
+/// `models download` fetches these and `doctor` checks them, so an engine no enabled
+/// generation runs is neither fetched nor missed.
 pub fn planned_ids(rows: &[(String, String)], gpu: bool) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = Vec::new();
     for &e in models::ENGINES {
@@ -966,7 +950,7 @@ pub fn planned_ids(rows: &[(String, String)], gpu: bool) -> Vec<&'static str> {
 pub fn wanted_missing(target: &OcrTarget) -> bool {
     let store = target.engine_config(Backend::Auto).store();
     store.can_download()
-        && planned_ids(&runnable_rows(target, wanted_rows(target, None)).0, false)
+        && planned_ids(&runnable_rows(wanted_rows(target, None)).0, false)
             .iter()
             .any(|id| store.locate(id).is_none())
 }
@@ -981,7 +965,7 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
     }
     let store = target.engine_config(Backend::Auto).store();
     bunko_engines::runtime::init();
-    let (rows, refused) = runnable_rows(target, wanted_rows(target, engine));
+    let (rows, refused) = runnable_rows(wanted_rows(target, engine));
     for e in &refused {
         println!(
             "  {e:<14} skipped: {}",
@@ -1450,19 +1434,12 @@ mod tests {
             "hayai-nova"
         )));
         assert!(!skipped_refusal("no compiled package"));
-        // The backend's own error for a missing pack ends with install advice too.
-        let missing = format!(
-            "no libtorch backend pack in backends{}",
-            bunko_engines::torch::INSTALL_HINT
-        );
-        let old = backend_missing(false, &missing);
-        assert!(!old.contains("install-ocr"), "{old}");
-        assert!(
-            old.contains("no libtorch backend pack in backends"),
-            "{old}"
-        );
-        assert!(old.contains(bunko_ocr::models::CPU_REFUSAL), "{old}");
-        assert!(backend_missing(true, &missing).contains("install-ocr"));
+        // On such a CPU the backend's error is the refusal, and nothing is added to it.
+        let refusal = bunko_ocr::models::cpu_pack_refusal();
+        assert_eq!(backend_missing(false, &refusal), refusal);
+        assert!(!refusal.contains("install-ocr") && !refusal.contains("GPU"));
+        let missing = "no libtorch backend pack in backends";
+        assert!(backend_missing(true, missing).contains("install-ocr"));
     }
 
     /// The server plans a text-box row on its CPU route from what a worker whose

@@ -94,8 +94,8 @@ pub struct EngineConfig {
     pub vulkan_backends: Vec<String>,
     /// Whether this machine's CPU runs the backend packs' code
     /// ([`bunko_ocr::models::cpu_runs_packs`], what [`EngineConfig::new`] sets). Where
-    /// it does not, the Vulkan pack is never opened and the libtorch recognizers run
-    /// only on a GPU.
+    /// it does not, no pack is opened (libtorch or Vulkan, whatever the card), so
+    /// hayai-nova and paddle-manga do not run here.
     pub cpu_runs_packs: bool,
 }
 
@@ -381,6 +381,11 @@ impl EnginePipeline {
     /// The libtorch backend of this process (opened on first use; see [`torch`]).
     #[cfg(feature = "torch")]
     pub fn torch(&self) -> Result<Arc<torch::TorchBackend>, String> {
+        // Its host code (the GPU packages' wrappers too) is compiled for x86-64-v3:
+        // never opened on an older CPU.
+        if !self.config.cpu_runs_packs {
+            return Err(bunko_ocr::models::cpu_pack_refusal());
+        }
         torch::backend_in(
             &self.config.backends_dirs(),
             self.config.backend == Backend::Cpu,
@@ -433,7 +438,7 @@ impl EnginePipeline {
     pub fn vulkan(&self) -> Result<Arc<vulkan::VulkanBackend>, String> {
         // Its code needs AVX2 and FMA even to load: never opened on an older CPU.
         if !self.config.cpu_runs_packs {
-            return Err(bunko_ocr::models::cpu_vulkan_refusal());
+            return Err(bunko_ocr::models::cpu_pack_refusal());
         }
         if !matches!(self.config.backend, Backend::Auto | Backend::Vulkan) {
             return Err(format!(
@@ -979,7 +984,7 @@ impl EnginePipeline {
     /// here or in the release. Only the torch rows' needs ask (`need_for`).
     #[cfg_attr(not(feature = "torch"), allow(dead_code))]
     fn no_package_error(&self, engine: &str, placement: &Placement, label: &str) -> String {
-        if let Some(refusal) = self.cpu_refusal(engine, placement) {
+        if let Some(refusal) = self.cpu_refusal(engine) {
             return refusal;
         }
         #[cfg(feature = "torch")]
@@ -1006,32 +1011,17 @@ impl EnginePipeline {
         )
     }
 
-    /// Why a libtorch recognizer cannot run on `placement` here: on the CPU of an x86-64
-    /// machine without AVX2 and FMA ([`EngineConfig::cpu_runs_packs`]) it runs only on a
-    /// GPU. Only hayai-nova and paddle-manga: None on a GPU, for every other engine
-    /// (ONNX Runtime on any CPU), and with the ONNX recognizers of `onnx-vlm`
-    /// (unreleased). The refusal
+    /// Why a libtorch recognizer cannot run here: an x86-64 CPU without AVX2 and FMA
+    /// ([`EngineConfig::cpu_runs_packs`]) opens no pack, whatever the card. Only
+    /// hayai-nova and paddle-manga: None for every other engine (ONNX Runtime on any
+    /// CPU), and with the ONNX recognizers of `onnx-vlm` (unreleased). The refusal
     /// carries [`bunko_ocr::models::CPU_REFUSAL`]: callers skip such a row, as they skip
     /// a precision refusal.
-    fn cpu_refusal(&self, engine: &str, placement: &Placement) -> Option<String> {
-        (!placement.is_gpu()
-            && !self.config.cpu_runs_packs
+    fn cpu_refusal(&self, engine: &str) -> Option<String> {
+        (!self.config.cpu_runs_packs
             && !cfg!(feature = "onnx-vlm")
             && matches!(engine, models::HAYAI | models::PADDLE))
         .then(|| bunko_ocr::models::cpu_torch_refusal(engine))
-    }
-
-    /// Why the libtorch backend does not open, as shown: without its install advice on a
-    /// CPU the packs' code does not run on ([`EngineConfig::cpu_runs_packs`]), where a
-    /// cpu pack would not help.
-    #[cfg(feature = "torch")]
-    fn torch_error(&self) -> Option<String> {
-        let e = self.torch().err()?;
-        Some(if self.config.cpu_runs_packs {
-            e
-        } else {
-            torch::without_install_hint(&e)
-        })
     }
 
     /// Whether the libtorch backend serves the recognizers in this process.
@@ -1057,17 +1047,14 @@ impl EnginePipeline {
         if !self.vulkan_pairings().is_empty() {
             return None;
         }
+        if let Some(refusal) = self.cpu_refusal(engine) {
+            return Some(refusal);
+        }
         #[cfg(feature = "torch")]
-        let why = self.torch_error().unwrap_or_default();
+        let why = self.torch().err().unwrap_or_default();
         #[cfg(not(feature = "torch"))]
         let why = "this build has no recognizer backend".to_string();
-        // Without the pack no GPU is known here, so the pack may still help (on a GPU);
-        // say that it cannot on this CPU.
-        let cpu = match self.cpu_refusal(engine, &Placement::cpu()) {
-            None => String::new(),
-            Some(refusal) => format!(". {refusal}"),
-        };
-        Some(format!("{engine} needs the libtorch backend: {why}{cpu}"))
+        Some(format!("{engine} needs the libtorch backend: {why}"))
     }
 
     /// Whether the placement's device computes bf16 natively ([`precision::bf16_native`]).
@@ -1192,24 +1179,21 @@ impl EnginePipeline {
         if models::textbox_engine(engine) {
             return self.textbox_need(engine, mode);
         }
-        // Without a libtorch pack the Vulkan pack's GPUs still have a plan.
-        let tb = match self.torch() {
-            Ok(tb) => Some(tb),
-            Err(_) if !self.vulkan_pairings().is_empty() => None,
-            // No GPU known, and a CPU it cannot run on: the refusal, not "no pack".
-            Err(e) => return Err(self.cpu_refusal(engine, &Placement::cpu()).unwrap_or(e)),
-        };
         let engine: &'static str = match engine {
             models::HAYAI => models::HAYAI,
             models::PADDLE => models::PADDLE,
             other => return Err(format!("{other} has no recognizer")),
         };
+        // Without a libtorch pack the Vulkan pack's GPUs still have a plan.
+        let tb = match self.torch() {
+            Ok(tb) => Some(tb),
+            Err(_) if !self.vulkan_pairings().is_empty() => None,
+            // A CPU no pack runs on: the row's refusal, not "no pack".
+            Err(e) => return Err(self.cpu_refusal(engine).unwrap_or(e)),
+        };
         let devices = self.devices();
         let (placement, fallback) =
             runtime::place_runnable(None, &devices, |pl| self.formats(engine, pl));
-        if let Some(refusal) = self.cpu_refusal(engine, &placement) {
-            return Err(refusal);
-        }
         let label = devices
             .iter()
             .find(|d| d.id == placement.device)
@@ -1258,8 +1242,8 @@ impl EnginePipeline {
             runtime::place_runnable(None, &devices, |pl| self.textbox_formats(engine, pl));
         let tb = self.torch();
         match &tb {
-            Err(_) => {
-                fallback.get_or_insert_with(|| self.torch_error().unwrap_or_default());
+            Err(e) => {
+                fallback.get_or_insert_with(|| e.clone());
             }
             Ok(tb) => {
                 fallback = fallback.map(|why| {
@@ -2293,9 +2277,8 @@ impl EnginePipeline {
                 warn!("{engine}: running on the CPU: {why}");
             }
             placement = p;
-            // On the CPU the libtorch recognizers need AVX2/FMA; say so rather than "no
-            // package".
-            if let Some(refusal) = self.cpu_refusal(engine, &placement) {
+            // A CPU no pack runs on: say so rather than "no package".
+            if let Some(refusal) = self.cpu_refusal(engine) {
                 return Err(refusal);
             }
             let runnable = self.formats(engine, &placement);

@@ -178,11 +178,13 @@
   CPU as soon as the program loads. They now carry Microsoft's own ONNX Runtime build
   (the same version), which runs on any x86-64 CPU and picks its fast code paths on
   newer ones, and load it the first time OCR needs it. ppocr-manga, charspot-small and
-  nar-small run on such CPUs; hayai-nova and paddle-manga still need AVX2 and FMA on
-  the CPU, and are now refused with a sentence that says so. On such a CPU no backend
-  pack is chosen, suggested or installed for them (the Vulkan pack is never opened
-  there either: its code needs a newer CPU even to load), their files are not
-  downloaded, and neither the install nor an update waits on them or fails for them.
+  nar-small run on such CPUs. The backend packs need AVX2 and FMA, the CUDA and ROCm
+  ones too (their code for the processor is built for newer CPUs), so on such a CPU no
+  pack is chosen, suggested, installed or opened, whatever the graphics card, and a
+  forced `ocr.backend` (cuda, rocm or vulkan) or `install-ocr --variant` says why
+  instead of crashing. hayai-nova and paddle-manga, which need a pack, are refused with
+  a sentence that says so: they need a processor on another computer. Their files are
+  not downloaded, and neither the install nor an update waits on them or fails for them.
   Nothing changes in the downloads, the Docker images or updates. On Windows the
   library is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`.
 - **A cloud library no longer fills a small server's disk.**
