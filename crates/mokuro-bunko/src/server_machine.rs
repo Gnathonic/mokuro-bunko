@@ -598,14 +598,19 @@ mod full {
         let nvidia = hw.nvidia_driver.is_some() || !hw.nvidia_gpus.is_empty();
         let amd = !hw.amd_gfx.is_empty();
         let vulkan_only = !hw.vulkan_gpus.is_empty();
+        // The Vulkan pack's code needs AVX2 and FMA even to load: not offered on an
+        // older CPU (shown only when it is the configured backend, as not detected).
+        let vulkan = (nvidia || amd || vulkan_only) && !hw.cpu_below_v3;
         if nvidia || current == "cuda" {
             out.push(json!({"id": "cuda", "label": "NVIDIA (CUDA)", "detected": nvidia}));
         }
         if amd || current == "rocm" {
             out.push(json!({"id": "rocm", "label": "AMD (ROCm)", "detected": amd}));
         }
-        if nvidia || amd || vulkan_only || current == "vulkan" {
-            out.push(json!({"id": "vulkan", "label": "Vulkan (ncnn / WebGPU)", "detected": nvidia || amd || vulkan_only}));
+        if vulkan || current == "vulkan" {
+            out.push(
+                json!({"id": "vulkan", "label": "Vulkan (ncnn / WebGPU)", "detected": vulkan}),
+            );
         }
         out
     }
@@ -1259,6 +1264,31 @@ mod full {
                 ["auto", "cpu", "rocm", "vulkan"]
             );
             assert_eq!(ids(choices(&none, "vulkan")), ["auto", "cpu", "vulkan"]);
+            // C1: a CPU without AVX2 and FMA is offered no Vulkan pack for its GPU; the
+            // configured `vulkan` still shows, as not detected.
+            let old = hwdetect::Hardware {
+                vulkan_gpus: vec![hwdetect::Adapter {
+                    vendor_id: hwdetect::VENDOR_INTEL,
+                    name: "Intel(R) HD Graphics 3000".into(),
+                    ..Default::default()
+                }],
+                cpu_below_v3: true,
+                ..Default::default()
+            };
+            assert_eq!(ids(choices(&old, "auto")), ["auto", "cpu"]);
+            let forced = choices(&old, "vulkan");
+            assert_eq!(ids(forced.clone()), ["auto", "cpu", "vulkan"]);
+            assert_eq!(forced[2]["detected"], false);
+            let hint = hwdetect::choose(&old, "x86_64-pc-windows-msvc").hint;
+            assert!(hint.is_none(), "{hint:?}");
+            assert_eq!(
+                uses_text(
+                    &old,
+                    "cpu",
+                    hwdetect::vulkan_wanted("auto", &old, "x86_64-pc-windows-msvc").is_some()
+                ),
+                "the CPU"
+            );
         }
 
         use crate::local_ocr::state::{LoadedPack, WorkerReport, WorkerState};

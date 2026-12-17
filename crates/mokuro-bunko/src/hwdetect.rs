@@ -691,11 +691,12 @@ fn vulkan_only_choice(hw: &Hardware, target: &str) -> Option<Choice> {
             "{}: no libtorch GPU pack for it on Windows",
             labels(&hw.vulkan_gpus)
         ),
-        hint: Some(
+        // Not on a CPU the Vulkan pack's code does not run on ([`vulkan_wanted`]).
+        hint: (!hw.cpu_below_v3).then(|| {
             "The Vulkan pack (ncnn and WebGPU) reads on this GPU; the CPU pack is the floor \
              the machine's benchmark measures it against."
-                .into(),
-        ),
+                .into()
+        }),
     })
 }
 
