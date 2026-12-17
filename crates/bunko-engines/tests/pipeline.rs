@@ -641,8 +641,8 @@ fn a_text_box_need_without_a_pack_is_the_cpu() {
 /// x86-64-v3 host code; the Vulkan pack is not used there either): the refusal instead
 /// of a crash while loading their code, with packs in the backends folder too. A
 /// libtorch row's need is the row's refusal (which callers skip), naming no GPU; the
-/// text-box rows still read on the CPU. The CPU is simulated both ways
-/// (`cpu_runs_packs`), so the test holds on any host.
+/// text-box rows still read on the CPU. The CPU is simulated (`cpu_runs_packs`), so
+/// the test holds on any host, and it opens no backend.
 #[cfg(feature = "torch")]
 #[test]
 fn a_cpu_without_avx2_opens_no_pack_and_refuses_the_libtorch_rows() {
@@ -704,14 +704,6 @@ fn a_cpu_without_avx2_opens_no_pack_and_refuses_the_libtorch_rows() {
         !unknown.contains(bunko_ocr::models::CPU_REFUSAL),
         "{unknown}"
     );
-    // A CPU that runs the packs: never the CPU's refusal. With no pack in this folder
-    // the reason is the missing pack; a pack the environment names
-    // (`MOKURO_TORCH_PACK`, `MOKURO_BACKENDS_DIR`) may serve the row instead.
-    let empty = tempfile::tempdir().unwrap();
-    let mut config = EngineConfig::new(empty.path().join("models"), Backend::Auto);
-    config.cpu_runs_packs = true;
-    let p = EnginePipeline::new(config);
-    if let Err(need) = p.need_for("hayai-nova", "auto-accuracy") {
-        assert!(!need.contains(bunko_ocr::models::CPU_REFUSAL), "{need}");
-    }
+    // The other way (a CPU that runs the packs) is the unit test
+    // `only_a_cpu_that_runs_no_pack_refuses_the_libtorch_rows`: it opens no backend.
 }

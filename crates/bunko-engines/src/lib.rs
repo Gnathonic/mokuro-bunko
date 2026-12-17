@@ -2624,6 +2624,30 @@ static TEXTBOX_CPU_NOTED: std::sync::LazyLock<Mutex<std::collections::HashSet<St
 mod backends_dirs_tests {
     use super::*;
 
+    /// #181 item 6: the CPU's refusal of a libtorch row, both ways, without opening a
+    /// backend: hayai-nova and paddle-manga are refused where `cpu_runs_packs` does not
+    /// hold, never where it does, and no other engine is refused either way.
+    #[test]
+    fn only_a_cpu_that_runs_no_pack_refuses_the_libtorch_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pipeline = |runs: bool| {
+            let mut config = EngineConfig::new(tmp.path().join("models"), Backend::Auto);
+            config.cpu_runs_packs = runs;
+            EnginePipeline::new(config)
+        };
+        let (old, newer) = (pipeline(false), pipeline(true));
+        for engine in [models::HAYAI, models::PADDLE] {
+            let want =
+                (!cfg!(feature = "onnx-vlm")).then(|| bunko_ocr::models::cpu_torch_refusal(engine));
+            assert_eq!(old.cpu_refusal(engine), want, "{engine}");
+            assert_eq!(newer.cpu_refusal(engine), None, "{engine}");
+        }
+        for engine in [models::PPOCR, "no-such-engine"] {
+            assert_eq!(old.cpu_refusal(engine), None, "{engine}");
+            assert_eq!(newer.cpu_refusal(engine), None, "{engine}");
+        }
+    }
+
     /// Round 3, item 7: ONNX Runtime that could not be loaded (a kernel that refuses
     /// memory files) offers no engine and no detector, whatever the store holds; loaded,
     /// the CPU engines are offered.
@@ -2631,7 +2655,11 @@ mod backends_dirs_tests {
     fn a_failed_onnx_runtime_load_offers_no_engine() {
         use bunko_ocr::models::{Manifest, StoreOptions};
         let tmp = tempfile::tempdir().unwrap();
-        let mut p = EnginePipeline::new(EngineConfig::new(tmp.path().join("models"), Backend::Cpu));
+        // No pack is opened (the CPU's refusal): one the environment names
+        // (`MOKURO_TORCH_PACK`, `MOKURO_BACKENDS_DIR`) is never loaded.
+        let mut config = EngineConfig::new(tmp.path().join("models"), Backend::Cpu);
+        config.cpu_runs_packs = false;
+        let mut p = EnginePipeline::new(config);
         p.store = ModelStore::new(
             StoreOptions {
                 root: tmp.path().join("models"),
