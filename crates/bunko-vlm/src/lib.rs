@@ -36,8 +36,6 @@ pub mod warp;
 #[cfg(feature = "onnx-vlm")]
 mod cache;
 #[cfg(feature = "onnx-vlm")]
-mod gpudec;
-#[cfg(feature = "onnx-vlm")]
 mod tensor;
 
 use std::fmt;
@@ -46,9 +44,9 @@ use std::fmt;
 pub use cache::{EngineKey, RecognizerCache};
 pub use crop::Quad;
 pub use device::Device;
+pub use hayai::HayaiAssets;
 #[cfg(feature = "onnx-vlm")]
 pub use hayai::HayaiNova;
-pub use hayai::{HayaiAssets, HayaiGpuGraphs};
 pub use image::{Bgr, Rgb};
 pub use paddle::PaddleAssets;
 #[cfg(feature = "onnx-vlm")]
@@ -211,6 +209,13 @@ pub trait Recognizer: Send + Sync {
     /// read nothing.
     fn verbatim(&self) -> bool {
         false
+    }
+
+    /// Why the recognizer cannot read any more (a GPU route whose read failed), or None
+    /// (the default). The session then ends instead of publishing the pages it could not
+    /// read.
+    fn broken(&self) -> Option<String> {
+        None
     }
 
     /// The first-read crops of one line (spec §3.1).

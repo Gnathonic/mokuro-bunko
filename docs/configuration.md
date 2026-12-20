@@ -1243,6 +1243,7 @@ over it before OCR uses the backend.
 | `auto` | The installed pack's GPUs, else the CPU. `install-ocr` and the background install pick the pack for the GPU found (`cu130` for NVIDIA with driver 580 or newer, `rocm7.1` for AMD, else `cpu`), but keep a variant picked by hand while the hardware stays the same (see [`install-ocr`](#install-ocr)). |
 | `cuda` | NVIDIA GPUs (the `cu130` pack): Turing (GTX 16xx / RTX 20xx) or newer, driver 580 or newer. Nothing else to install: the pack brings the CUDA libraries. |
 | `rocm` | AMD GPUs on Linux (the `rocm7.1` pack): Radeon RX 6000 (gfx1030; RX 6600/6700 too: `HSA_OVERRIDE_GFX_VERSION=10.3.0` is set automatically), RX 7000, RX 9000. Needs `libnuma` from the system (Debian/Ubuntu: `libnuma-dev`). |
+| `vulkan` | Every GPU the Vulkan pack serves, read with ncnn (fp32), even one a CUDA or ROCm pack covers; libtorch's `cpu` pack is the floor. With `auto` the Vulkan pack is only used, and only fetched, on a machine no libtorch pack covers (AMD Polaris, Vega and RX 5000 on Linux, AMD and Intel on Windows, NVIDIA with a driver too old for CUDA 13); a machine with one covered GPU leaves its other GPUs unused unless the backend is `vulkan`. |
 | `cpu` | CPU only (slower). `install-ocr` installs the `cpu` pack even with a GPU present (an installed GPU pack is kept and runs on the CPU). |
 | `skip` | This server runs no OCR of its own, the same as `local_processing: false`. The Docker image then installs nothing. |
 
@@ -1250,10 +1251,13 @@ With `cuda` or `rocm` and no such GPU usable here (none, an old driver, a GPU th
 container was not given), `install-ocr` installs `cpu` and says why; run it again once
 the GPU is there (the Docker image does so on its next start).
 
-`webgpu`, `directml` and `coreml` are still accepted: they name ONNX Runtime GPU
-providers, which 0.7 releases do not include, so on a released build they leave only
-the CPU (use `auto`; `install-ocr` treats them as `auto`). `rocm` is the AMD GPU again,
-as in 0.5.2 (early 0.7 builds read it as `webgpu`, which left an AMD GPU unused).
+`directml` and `coreml` are still accepted: they name ONNX Runtime GPU providers,
+which 0.7 releases do not include, so on a released build they leave only the CPU (use
+`auto`; `install-ocr` treats them as `auto`). `webgpu` was the Vulkan pack's second
+runtime until 0.8.0-beta.3, when it was removed: a file that still names it as `ocr.backend`
+loads, reads it as `vulkan` (the pack's ncnn runtime) and says so once in the log.
+`ocr.vulkan_backends` (the order of the Vulkan runtimes) is no longer used: a file that
+still has it loads, says so once in the log and ignores it. `rocm` is the AMD GPU again, as in 0.5.2.
 `mokuro-bunko install-ocr --list` and `doctor` show which pack this machine wants and
 which is installed. Without a pack, hayai-nova and paddle-manga are not offered on the
 machine (ppocr-manga still is, and remote processors still work).
@@ -1279,8 +1283,8 @@ one, returning its memory, GPU memory included; turning OCR on this machine
 off, removing the backend or stopping the server ends it, and it never
 outlives the server. Its log lines are in the server log. Each worker runs
 with the OCR settings the server runs with when it starts the worker
-(`ocr.backend` or `serve --ocr`, `ocr.concurrency`, `ocr.vulkan_backends`,
-with the `MOKURO_*` overrides): what the server read at its start and what
+(`ocr.backend` or `serve --ocr`, `ocr.concurrency`, with the `MOKURO_*`
+overrides): what the server read at its start and what
 the admin panel applied since; it does not read the config file itself, so a
 hand edit of the file takes effect at the next server start, for the worker
 and the server alike. Choosing another backend in the
@@ -1462,7 +1466,7 @@ ocr:
 | `enabled` | `true` | A disabled row queues nothing and writes nothing. Its name stays reserved. |
 | `engine` | — (required) | One of the [engines](#ocr-engines). |
 | `detector` | `ppocr-manga` | The [text detector](#ocr-detectors) of every engine but `ppocr-manga`: `ppocr-manga`, `ctd-lines`, or (for the engines that read blocks) `animetext-blocks`. Ignored (and stored as `null`) for the `ppocr-manga` engine, which brings its own. |
-| `patch_budget` | `512` | `256`, `384` or `512`: the resolution `hayai-nova` reads each line at, on every backend (libtorch, ncnn, WebGPU, the CPU). 0.8.0 does not load the older backend packs that read 512 only (it installs its own); a development pack that reads 512 only stops a session at another budget with "update the OCR backend pack" (`mokuro-bunko install-ocr --force`). Reaches no other engine. |
+| `patch_budget` | `512` | `256`, `384` or `512`: the resolution `hayai-nova` reads each line at, on every backend (libtorch, ncnn, the CPU). 0.8.0 does not load the older backend packs that read 512 only (it installs its own); a development pack that reads 512 only stops a session at another budget with "update the OCR backend pack" (`mokuro-bunko install-ocr --force`). Reaches no other engine. |
 | `precision` | `auto-accuracy` | The row's [precision mode](#precision-modes), the same on every machine: `auto-accuracy`, `auto-balanced`, `auto-speed`, or `fp32` / `bf16` / `fp16` only. `nar-small` has no `bf16` (a row error). `ppocr-manga` fixes its own and ignores it. |
 | `pools` | `{}` (derive) | Where each stage of this row runs and how wide. See [Pools](#pools-stages-and-devices). |
 
@@ -2175,8 +2179,8 @@ while that runs.
 
 A 0.5 `ocr:` section in the file (`ocr.backend` chose a torch build) is
 accepted and ignored. The processor uses every device its backend pack and
-hardware can run; `MOKURO_OCR_BACKEND` (`cuda`, `rocm`, `cpu`) in its
-environment narrows that (`processor setup --backend` is accepted for 0.5
+hardware can run; `MOKURO_OCR_BACKEND` (`cuda`, `rocm`, `vulkan`, `cpu`) in
+its environment narrows that (`processor setup --backend` is accepted for 0.5
 scripts and only says so). `processor serve` installs a missing pack in the
 background and is not available until it finishes (with
 `MOKURO_OCR_AUTO_INSTALL=false` it reports the pack missing instead).

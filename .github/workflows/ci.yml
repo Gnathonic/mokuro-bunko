@@ -53,7 +53,7 @@ jobs:
       # as `xtask dist --permissive-models` builds it.
       - run: cargo clippy -p mokuro-bunko --all-targets --locked --no-default-features --features ocr,tray -- -D warnings
       # The ONNX Runtime GPU execution providers are not released in 0.7 but must keep compiling.
-      - run: cargo clippy -p mokuro-bunko --locked --features cuda,webgpu -- -D warnings
+      - run: cargo clippy -p mokuro-bunko --locked --features cuda -- -D warnings
       - run: cargo clippy --locked --manifest-path packaging/docker-init/Cargo.toml -- -D warnings
 
   msrv:
@@ -110,6 +110,22 @@ jobs:
       # The whole suite, the extra feature runs and the doc tests, as at a commit
       # (docs/design/0.8.1-test-cycle.md). Report-only here: the time is printed, not enforced.
       - run: cargo run --locked -p xtask -- suite --report-only --fresh
+      # The program starts, and loads ONNX Runtime, on a baseline x86-64 CPU (QEMU's
+      # qemu64 model: no SSE4, AVX, AVX2 or BMI): nothing that needs a newer CPU may run
+      # at start-up (docs/rust-port/PACKAGING.md, "ONNX Runtime on x86_64"). Against the
+      # libraries of the Ubuntu container image of the runner's own release (the same
+      # glibc this build links against, built for baseline x86-64): the runner's own
+      # libc is built for x86-64-v3.
+      - name: old-CPU start-up (QEMU -cpu qemu64)
+        if: runner.os == 'Linux'
+        run: |
+          set -eux
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user
+          readelf -n /lib/x86_64-linux-gnu/libc.so.6 | grep -i 'isa needed' || true
+          cargo build --locked -p mokuro-bunko --bin mokuro-bunko
+          QEMU_IMAGE="ubuntu:$(. /etc/os-release && echo "$VERSION_ID")" \
+            scripts/old-cpu-check.sh target/debug/mokuro-bunko
 
   # The browser OCR package Mokuro Reader vendors (crates/bunko-web, `xtask web-pack`,
   # a file of every release): the wasm32 build with std rebuilt without reference types
@@ -234,7 +250,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
-        run: shellcheck scripts/install.sh scripts/release-links.sh deploy/docker/entrypoint.sh
+        run: shellcheck scripts/install.sh scripts/release-links.sh scripts/old-cpu-check.sh deploy/docker/entrypoint.sh
       - name: PowerShell scripts parse
         shell: pwsh
         run: |

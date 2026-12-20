@@ -96,7 +96,7 @@ pub struct HostInfo {
     pub cpu: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
-    /// Execution provider in use: `cpu`, `cuda`, `webgpu`, `directml`, `coreml`, ...
+    /// Execution provider in use: `cpu`, `cuda`, `directml`, `coreml`, ...
     #[serde(default)]
     pub backend: String,
     /// mokuro-bunko version of the processor.
@@ -132,7 +132,7 @@ pub struct Device {
     /// Precisions this device runs: subset of `fp32`, `fp16`, `bf16`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<String>,
-    /// The execution provider behind a GPU id (`cuda`, `webgpu`, ...).
+    /// The execution provider behind a GPU id (`cuda`, `directml`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// The device's architecture (`sm_89`, `gfx1030`, `x86_64`): with `provider` it
@@ -141,7 +141,7 @@ pub struct Device {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
     /// A format that only some engines run on this device → those engines: a
-    /// backend-qualified one (`fp32@webgpu`) or a plain one (`bf16` that only hayai-nova
+    /// backend-qualified one (`fp32@ncnn`) or a plain one (`bf16` that only hayai-nova
     /// has packages for, `fp32` on a GPU with no nar-small package). A format not listed
     /// runs every engine.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

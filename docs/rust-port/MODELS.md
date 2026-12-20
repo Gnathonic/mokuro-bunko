@@ -516,7 +516,7 @@ Total 6,360,175,075 bytes in 23 files (`models.json` is not uploaded); largest 1
 ### Not covered yet
 
 - Parity was measured on ORT's **CPU EP only** (no usable GPU on the export machine). The
-  fp16 graphs are meant for GPU EPs; re-run on CUDA/DirectML/WebGPU before relying on them.
+  fp16 graphs are meant for GPU EPs; re-run on CUDA/DirectML before relying on them.
 - The hayai crop set has no line long enough to be chunked; paddle's set uses 12%-margin
   upright crops, not the reconciled road's quad crops (spec §8 item 6). Both belong to the
   Rust-host parity suite.
