@@ -1,11 +1,16 @@
-//! Threads that outlive the OCR sessions, for the calls into a CUDA backend pack.
+//! Threads that outlive the OCR sessions, for the calls into a backend pack whose
+//! libraries leave something behind for every thread that called them. A session's stages
+//! run on threads of their own, so every session left:
 //!
-//! libtorch keeps the convolutions it has prepared for cuDNN (about 25 KB each, some 50
-//! for a page) in a cache per thread, and on purpose never frees a finished thread's. A
-//! session's stages run on threads of their own, so every session that ran a convolution
-//! left about 1 MB behind, and prepared the same convolutions again. The calls run here
-//! instead: on the thread used last, or on a new one when all are busy, so there are never
-//! more of them than calls at one time.
+//! * with a CUDA pack: the convolutions libtorch has prepared for cuDNN (about 25 KB each,
+//!   some 50 for a page). It keeps them in a cache per thread and on purpose never frees a
+//!   finished thread's: about 1 MB a thread, and the next one prepared them again;
+//! * on Windows, with any pack: the worker threads of libtorch's OpenMP runtime
+//!   (libiomp5md). It gives each thread that calls it workers of its own and does not end
+//!   them with it: some 20 threads a session, thousands after a few hundred volumes.
+//!
+//! The calls run here instead: on the thread used last, or on a new one when all are busy,
+//! so there are never more of them than calls at one time.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -16,6 +21,11 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// The threads not running a call, the one used last at the end.
 static IDLE: Mutex<Vec<Sender<Job>>> = Mutex::new(Vec::new());
+
+/// Whether calls into the pack `variant` on `device` belong on lasting threads.
+pub(super) fn needed(variant: &str, device: &str) -> bool {
+    cfg!(windows) || (variant.starts_with("cu") && device != "cpu")
+}
 
 /// Runs `f` on a lasting thread and waits for it. A panic in `f` goes on in the caller.
 pub(super) fn run<R: Send>(f: impl FnOnce() -> R + Send) -> R {
@@ -51,7 +61,7 @@ pub(super) fn run<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 fn spawn() -> std::io::Result<Sender<Job>> {
     let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
     std::thread::Builder::new()
-        .name("ocr-gpu".into())
+        .name("ocr-pack".into())
         .spawn(move || {
             for job in rx {
                 job();
@@ -67,7 +77,7 @@ mod tests {
 
     /// Sessions one after another, each on a thread of its own, call on the same threads:
     /// as many as call at one time. (The set is the process's, so another test of this
-    /// binary must not use it; none loads a CUDA pack without being asked to.)
+    /// binary must not use it; none loads a pack without being asked to.)
     #[test]
     fn calls_from_new_threads_share_the_lasting_ones() {
         let mut seen = HashSet::new();
@@ -89,5 +99,13 @@ mod tests {
             assert!(panicked.is_err());
         }
         assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn cuda_packs_and_every_pack_on_windows_need_lasting_threads() {
+        assert!(super::needed("cu130", "gpu:0"));
+        for (variant, device) in [("cu130", "cpu"), ("rocm7.1", "gpu:0"), ("cpu", "cpu")] {
+            assert_eq!(super::needed(variant, device), cfg!(windows), "{variant}");
+        }
     }
 }

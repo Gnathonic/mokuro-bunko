@@ -849,7 +849,7 @@ shootout's 0.64 / 0.95; re-measure on a quiet host.
 ### Memory over many sessions
 
 A worker opens a session (loads an engine) per volume and engine, so anything a load or a
-new thread leaves behind adds up. Five things did; none is a reference our own code held:
+new thread leaves behind adds up. Six things did; none is a reference our own code held:
 
 | What stayed | Where | What we do | Reaches |
 |---|---|---|---|
@@ -857,16 +857,19 @@ new thread leaves behind adds up. Five things did; none is a reference our own c
 | completion signals (and the shared pool behind them, which doubles) and command objects, per blocking copy | HIP runtime of ROCm 7.1 (`HwQueueTracker::ActiveSignal`; fixed upstream in 7.2) | copies run on a HIP stream of ours, replaced every 1,024 copies (`copies.rs`) | a new pack |
 | a record per GPU kernel, per load | the ROCm profiler bundled with libtorch | `ROCPROFILER_REGISTER_ENABLED=0` (`prepare_rocm_env`) | installed packs too |
 | the prepared cuDNN convolutions of a finished thread | libtorch's cache is per thread and never freed, on purpose | calls into a CUDA pack run on threads that outlive the sessions (`bunko-engines` `torch/lasting.rs`) | installed packs too |
+| the OpenMP workers of a finished thread, and its CPU scratch memory (Windows, every pack) | libiomp5md gives each calling thread workers of its own and does not end them with it | on Windows, loads and calls run on the same lasting threads, whatever the pack | installed packs too |
 | the same cache on a thread that stays | libtorch's limit is 10,000 entries | `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=2000` at `bt_init` | a new pack |
 
 `GPU_FORCE_QUEUE_PROFILING=1` also marks the HIP signals done, but keeps every command
 instead: worse as soon as pages are read. With a ROCm 7.2 or later runtime in the pack,
 `copies.rs` can go.
 
-Measure it with live heap bytes (glibc `mallinfo2`: `uordblks`), never with resident memory,
-at quiet points of a loop of small sessions: after the first 50 or so, a session must add
-nothing. Tests without a GPU: `dropped_packages_keep_no_reference_to_their_weights` (run by
-CI's `cpu-pack` job), `calls_from_new_threads_share_the_lasting_ones`,
+Measure it with live heap bytes (glibc `mallinfo2`: `uordblks`; Windows `HeapSummary`:
+`cbAllocated`) and thread and handle counts, never with resident memory, at quiet points of
+a loop of small sessions: after the first 50 or so, a session must add nothing. Tests
+without a GPU: `dropped_packages_keep_no_reference_to_their_weights` (run by CI's
+`cpu-pack` job), `calls_from_new_threads_share_the_lasting_ones`,
+`cuda_packs_and_every_pack_on_windows_need_lasting_threads`,
 `miopen_and_hip_settings_are_set_only_where_the_user_set_none`. The HIP stream has none: it
 needs an AMD card.
 

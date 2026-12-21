@@ -11,10 +11,12 @@
     system;
   - on AMD cards, the ROCm runtime kept a record of each copy to the card, and a
     profiler that comes with libtorch kept one of each model loaded;
-  - on NVIDIA cards, each session left the convolutions it had prepared behind.
+  - on NVIDIA cards, each session left the convolutions it had prepared behind;
+  - on Windows, with a graphics card or without, each session left threads running, and
+    their number only ever rose.
 
-  The fixes for NVIDIA's convolutions and AMD's profiler work with the pack you have. The
-  others come with a new one: `mokuro-bunko install-ocr --force`. An installed beta.2 or
+  The fixes for NVIDIA's convolutions, AMD's profiler and the threads on Windows work with
+  the pack you have. The others come with a new one: `mokuro-bunko install-ocr --force`. An installed beta.2 or
   beta.3 pack keeps working until then.
 
 ## [0.8.0-beta.3] - 2026-12-17

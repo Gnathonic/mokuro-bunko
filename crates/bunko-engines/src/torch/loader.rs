@@ -525,26 +525,33 @@ impl Pack {
         let dev_c = cstring(device, "device")?;
         let opts = serde_json::to_string(opts).map_err(|e| e.to_string())?;
         let opts_c = cstring(&opts, "options")?;
-        let mut err = std::ptr::null_mut();
-        // SAFETY: valid NUL-terminated strings that outlive the call.
-        let h = unsafe {
-            (self.api.load)(
-                engine_c.as_ptr(),
-                dir_c.as_ptr(),
-                prec_c.as_ptr(),
-                dev_c.as_ptr(),
-                opts_c.as_ptr(),
-                &mut err,
-            )
+        let lasting = lasting::needed(&self.manifest.variant, device);
+        let load = || {
+            let mut err = std::ptr::null_mut();
+            // SAFETY: valid NUL-terminated strings that outlive the call.
+            let h = unsafe {
+                (self.api.load)(
+                    engine_c.as_ptr(),
+                    dir_c.as_ptr(),
+                    prec_c.as_ptr(),
+                    dev_c.as_ptr(),
+                    opts_c.as_ptr(),
+                    &mut err,
+                )
+            };
+            let err = take(self.api.free_str, err);
+            // A handle may go from thread to thread (`Loaded` is `Send`), a pointer may not.
+            (h.expose_provenance(), err)
         };
-        let err = take(self.api.free_str, err);
+        let (h, err) = if lasting { lasting::run(load) } else { load() };
+        let h: *mut c_void = std::ptr::with_exposed_provenance_mut(h);
         if h.is_null() {
             return Err(err.unwrap_or_else(|| "bt_load failed".into()));
         }
         let loaded = Loaded {
             api: self.api,
             handle: h,
-            lasting: self.manifest.variant.starts_with("cu") && device != "cpu",
+            lasting,
         };
         Ok(loaded)
     }
@@ -555,7 +562,7 @@ impl Pack {
 pub struct Loaded {
     api: Api,
     handle: *mut c_void,
-    /// Its calls run on [`lasting`] threads: it reads on a CUDA GPU.
+    /// Its calls run on [`lasting`] threads ([`lasting::needed`]).
     lasting: bool,
 }
 
