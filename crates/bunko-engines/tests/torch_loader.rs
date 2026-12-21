@@ -326,11 +326,12 @@ fn note(call: &str) {
 /// Runs the test `name` of this binary again in a process of its own, where `child` is
 /// true; that process has to end within half a minute.
 fn in_child(name: &str) -> bool {
-    in_child_as(name, Duration::from_secs(30), |_| ())
+    in_child_as(name, Some(Duration::from_secs(30)), |_| ())
 }
 
-/// [`in_child`] with `limit` for its time, started as `how` sets it up.
-fn in_child_as(name: &str, limit: Duration, how: impl FnOnce(&mut Command)) -> bool {
+/// [`in_child`] started as `how` sets it up. Killed after `limit`; without one it takes the
+/// time it needs (and removes its temporary folders).
+fn in_child_as(name: &str, limit: Option<Duration>, how: impl FnOnce(&mut Command)) -> bool {
     const CHILD: &str = "BUNKO_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
@@ -345,7 +346,7 @@ fn in_child_as(name: &str, limit: Duration, how: impl FnOnce(&mut Command)) -> b
         if let Some(s) = child.try_wait().unwrap() {
             break s;
         }
-        if start.elapsed() > limit {
+        if limit.is_some_and(|l| start.elapsed() > l) {
             let _ = child.kill();
             let _ = child.wait();
             panic!("{name}: the process does not end");
@@ -382,7 +383,7 @@ fn a_measurement_has_the_programs_settings() {
         }
         return;
     };
-    if !in_child_as(NAME, Duration::from_secs(30), as_the_program) {
+    if !in_child_as(NAME, Some(Duration::from_secs(30)), as_the_program) {
         return;
     }
     assert_eq!(std::env::var_os(VAR), Some(expected));
@@ -837,7 +838,7 @@ fn a_package_is_picked_for_the_device_of_the_report() {
     let without = |c: &mut Command| {
         c.env_remove(bunko_ocr::models::TORCH_MODELS_DIR_ENV);
     };
-    if !in_child_as(name, Duration::from_secs(30), without) {
+    if !in_child_as(name, Some(Duration::from_secs(30)), without) {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -913,7 +914,7 @@ fn real_pack_loads_leave_nothing_behind() {
         return;
     };
     let name = "real_pack_loads_leave_nothing_behind";
-    if !in_child_as(name, Duration::from_secs(240), as_the_program) {
+    if !in_child_as(name, None, as_the_program) {
         return;
     }
     let missing = bunko_torch::abi::missing_gpu_env();

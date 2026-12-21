@@ -33,11 +33,25 @@ pub fn decide(processor_flag: bool, library_configured: bool, has_processor_conf
 
 /// Whose tools a run with this configuration is, `--processor` given or not.
 pub fn role(config_path: &Path, processor_flag: bool) -> Role {
-    decide(
+    let library_configured = machine::library_configured(config_path);
+    role_and_config(
         processor_flag,
-        machine::library_configured(config_path),
-        machine::find_processor_config().is_some(),
+        library_configured,
+        machine::find_processor_config,
     )
+    .0
+}
+
+/// [`decide`] with the `processor.yaml` it went by, if there is one: looked for once, so
+/// that the role and the processor's storage come from the same answer.
+fn role_and_config(
+    processor_flag: bool,
+    library_configured: bool,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> (Role, Option<PathBuf>) {
+    let found = find();
+    let role = decide(processor_flag, library_configured, found.is_some());
+    (role, found)
 }
 
 /// The device preference of `role`, as [`OcrTarget::backend_preference`] says it, before
@@ -187,8 +201,19 @@ fn processor_storage(config: Option<&Path>) -> Result<PathBuf, Fail> {
 
 /// Pick the target for this run.
 pub fn resolve(ctx: &Ctx, processor_flag: bool) -> Result<OcrTarget, Fail> {
-    let found = machine::find_processor_config();
-    match role(&ctx.config_path, processor_flag) {
+    let library_configured = machine::library_configured(&ctx.config_path);
+    let find = machine::find_processor_config;
+    resolve_with(&ctx.config_path, processor_flag, library_configured, find)
+}
+
+fn resolve_with(
+    config_path: &Path,
+    processor_flag: bool,
+    library_configured: bool,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> Result<OcrTarget, Fail> {
+    let (role, found) = role_and_config(processor_flag, library_configured, find);
+    match role {
         Role::Processor => Ok(OcrTarget {
             role: Role::Processor,
             storage: processor_storage(found.as_deref())?,
@@ -201,7 +226,7 @@ pub fn resolve(ctx: &Ctx, processor_flag: bool) -> Result<OcrTarget, Fail> {
             library: None,
         }),
         Role::Library => {
-            let config = cfgfile::load_effective(&ctx.config_path)?;
+            let config = cfgfile::load_effective(config_path)?;
             Ok(OcrTarget {
                 role: Role::Library,
                 storage: config.storage.base_path.clone(),
@@ -228,6 +253,36 @@ mod tests {
         assert_eq!(decide(false, true, true), Role::Library);
         assert_eq!(decide(false, true, false), Role::Library);
         assert_eq!(decide(false, false, false), Role::Library);
+    }
+
+    /// A `processor.yaml` written while a tool starts counts from its next look, whole: never
+    /// as the processor with the default storage.
+    #[test]
+    fn the_role_and_the_storage_come_from_one_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, storage) = (dir.path().join("processor.yaml"), dir.path().join("mine"));
+        let text = format!(
+            "library:\n  url: http://127.0.0.1:1\n  username: u\n  password: p\nprocessor:\n  storage: {}\n",
+            serde_json::to_string(&storage).unwrap()
+        );
+        std::fs::write(&yaml, text).unwrap();
+        let looks = std::cell::Cell::new(0);
+        // It is there from the second look on.
+        let find = || {
+            looks.set(looks.get() + 1);
+            (looks.get() > 1).then(|| yaml.clone())
+        };
+        let resolve = || {
+            resolve_with(&dir.path().join("config.yaml"), false, false, find)
+                .unwrap_or_else(|_| panic!("no target"))
+        };
+        let first = resolve();
+        assert_eq!((first.role, looks.get()), (Role::Library, 1));
+        assert_eq!(first.processor_config, None);
+        let second = resolve();
+        assert_eq!((second.role, looks.get()), (Role::Processor, 2));
+        assert_eq!(second.processor_config, Some(yaml.clone()));
+        assert_eq!(second.storage, storage);
     }
 
     /// Review I2: a processor's `MOKURO_OCR_BACKEND=webgpu` is `vulkan` for every tool
