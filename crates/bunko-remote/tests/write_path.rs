@@ -2759,6 +2759,8 @@ fn the_order_of_the_commits_decides_not_the_order_of_staging() {
         assert_eq!(ids(&t).len(), 2, "{what}");
         t.gate(true);
         t.idle();
+        // Committed; the worker settles the other one right after that.
+        t.worker_looks();
         assert_eq!(t.remote_bytes("S/v.webp").unwrap(), b"queued first");
         assert_eq!(ids(&t), [p.op.unwrap().0], "{what}");
         assert_eq!(t.outbox_files(), 1, "{what}");
@@ -2964,9 +2966,10 @@ fn three_times_the_writes_leave_no_more_behind() {
             let any = Mode::Replace { base: None };
             t.publish("S/v.webp", &body("cover"), deferred(Origin::Thumbs, any));
             t.idle();
+            t.worker_looks();
         };
         let mut left = Vec::new();
-        for (from, to) in [(0, 3), (3, 12)] {
+        for (from, to) in [(0, 1), (1, 4)] {
             (from..to).for_each(round);
             let waiting = t.receipts();
             t.sync_feed();

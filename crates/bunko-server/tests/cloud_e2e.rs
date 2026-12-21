@@ -676,16 +676,21 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
     };
     let server = Server::start_with(&base, &fake, Some(quick), |_| {}, opts).await;
     let store = server.store();
-    let refused = || {
-        let ob = store.outbox().into_iter().filter(|o| o.state == "FAILED");
-        let mut dests: Vec<String> = ob.map(|o| o.dest).collect();
-        dests.sort();
-        dests
+    let refused = |dest: &str| -> Vec<u64> {
+        let ob = store.outbox().into_iter();
+        ob.filter(|o| o.state == "FAILED" && o.dest == dest)
+            .map(|o| o.id)
+            .collect()
     };
-    let both = ["Series/Vol 2.mokuro", "Series/series.json"];
+    let both = || {
+        [
+            refused("Series/Vol 2.mokuro"),
+            refused("Series/series.json"),
+        ]
+    };
     let library = &server.services.library;
     eventually("both refused", Duration::from_secs(60), || {
-        refused() == both
+        both().iter().all(|r| !r.is_empty())
             && node(&fake, "Series/Vol 1.webp").is_some()
             && node(&fake, "Series/Vol 2.webp").is_some()
             && !library.has_pending_pass()
@@ -696,6 +701,9 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
         library.recompile_all_now().await;
     }
     idle(&store).await;
+    // `series.json` more than once where a pass came before the covers it names now.
+    let kept = both();
+    assert_eq!(kept[0].len(), 1, "one OCR result: {kept:?}");
     let uploads = fake.calls(FakeOp::Upload);
     for _ in 0..3 {
         library.recompile_all_now().await;
@@ -703,7 +711,7 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
         assert!(!library.has_pending_pass(), "it asks for the next one");
     }
     assert_eq!(fake.calls(FakeOp::Upload), uploads, "sent again unasked");
-    assert_eq!(refused(), both);
+    assert_eq!(both(), kept);
 
     refuse(None);
     let ocr = server.services.ocr.clone();
@@ -726,6 +734,6 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
         node(&fake, "Series/series.json").is_some()
     })
     .await;
-    assert_eq!(refused(), both, "the refused files are kept as they were");
+    assert_eq!(both(), kept, "the refused files are kept as they were");
     server.stop().await;
 }

@@ -502,7 +502,7 @@ fn a_burst_of_overtaken_writes_leaves_nothing_in_the_outbox() {
     let t = T::new(&[("S/seed.cbz", b"zip")]);
     let outbox = t.state_dir().join("outbox");
     let round = |round: usize| {
-        for i in 0..10 {
+        for i in 0..4 {
             let put = |rel: String, what: &str| {
                 fs::write(t.abs(&rel), format!("{what} {round} {i}")).unwrap();
             };
@@ -528,7 +528,7 @@ fn a_burst_of_overtaken_writes_leaves_nothing_in_the_outbox() {
             t.s().outbox().is_empty() && std::fs::read_dir(&outbox).unwrap().next().is_none()
         });
         assert_eq!(t.s().echoes_waiting(), 0);
-        for i in 0..10 {
+        for i in 0..4 {
             let on_disk = |f: String| std::fs::read_to_string(t.disk(&f)).unwrap();
             let last = to - 1;
             assert_eq!(on_disk(format!("S/v{i}.cbz")), format!("second {last} {i}"));

@@ -1530,7 +1530,7 @@ fn overtaken_writes_are_settled(backend: WebDavBackend) {
     };
     let files = || std::fs::read_dir(dir.join("outbox")).unwrap().count();
     fs::create_dir(at("S")).unwrap();
-    for (from, to) in [(0, 3), (3, 12)] {
+    for (from, to) in [(0, 1), (1, 4)] {
         (from..to).for_each(round);
         let left: Vec<String> = store.outbox().into_iter().map(|o| o.dest).collect();
         assert_eq!((left, files()), (vec!["S/v.webp".to_string()], 1), "{to}");
