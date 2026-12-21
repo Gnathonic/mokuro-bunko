@@ -6,6 +6,8 @@ mod cfgfile;
 mod cli;
 mod cmd;
 mod control;
+#[cfg(feature = "ocr")]
+mod gpu_env;
 mod gui;
 #[cfg(feature = "ocr")]
 mod hwdetect;
@@ -118,6 +120,11 @@ fn main() {
         println!("flavor: {FLAVOR}, target: {}", bunko_update::TARGET);
         return;
     }
+    // SAFETY: still one thread, and no OCR library has started.
+    #[cfg(feature = "ocr")]
+    unsafe {
+        gpu_env::set_defaults(cli.command.as_ref(), cli.config.as_deref())
+    };
     let result = run(cli);
     if let Some(mut child) = both {
         let _ = child.kill();

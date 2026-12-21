@@ -855,33 +855,50 @@ new thread leaves behind adds up. Six things did; none is a reference our own co
 |---|---|---|---|
 | a tensor object per bound weight, per load (every libtorch engine, every platform) | AOTInductor's user-managed constants take a handle and never delete it | the shim lists the container's handles after the bind and deletes them after the container (`own_bound_handles`) | a new pack |
 | completion signals (and the shared pool behind them, which doubles) and command objects, per blocking copy | HIP runtime of ROCm 7.1 (`HwQueueTracker::ActiveSignal`; fixed upstream in 7.2) | copies run on a HIP stream of ours, replaced every 1,024 copies (`copies.rs`) | a new pack |
-| a record per GPU kernel, per load | the ROCm profiler bundled with libtorch | `ROCPROFILER_REGISTER_ENABLED=0` (`prepare_rocm_env`) | installed packs too |
+| a record per GPU kernel, per load | the ROCm profiler bundled with libtorch | `ROCPROFILER_REGISTER_ENABLED=0` at the start of the process | installed packs too |
 | the prepared cuDNN convolutions of a finished thread | libtorch's cache is per thread and never freed, on purpose | calls into a CUDA pack run on threads that outlive the sessions (`bunko-engines` `torch/lasting.rs`) | installed packs too |
 | the OpenMP workers of a finished thread, and its CPU scratch memory (Windows, every pack) | libiomp5md gives each calling thread workers of its own and does not end them with it | on Windows, loads and calls run on the same lasting threads, whatever the pack | installed packs too |
-| the same cache on a thread that stays | libtorch's limit is 10,000 entries | `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=2000` at `bt_init` | a new pack |
+| the same cache on a thread that stays | libtorch's limit is 10,000 entries | `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=2000`: Linux, at the start of the process; Windows, at `bt_init` | Linux: installed packs too; Windows: a new pack |
 
 `GPU_FORCE_QUEUE_PROFILING=1` also marks the HIP signals done, but keeps every command
 instead: worse as soon as pages are read. With a ROCm 7.2 or later runtime in the pack,
 `copies.rs` can go.
 
-Measure it with live heap bytes (glibc `mallinfo2`: `uordblks`; Windows `HeapSummary`:
+The settings (`abi::GPU_ENV_DEFAULTS`) go into the environment in `main`, before the process
+has a second thread, and only for a command that may run OCR on a GPU (`mokuro-bunko`
+`gpu_env.rs`); a value the user set stays. On Linux nothing sets them later: a process that
+opens a pack while other threads run must not write to its environment. A program of its own
+that opens a pack (an example, a test) calls `abi::set_gpu_env_defaults` first; the log warns
+where one did not.
+
+A bind that fails half way: which of the container's handles are new and sound cannot be
+told, so none is deleted, and the pack's count of weight handles is unknown from then on
+(`LiveObjects::weight_handles` is `None`), never 0.
+
+Measure growth with live heap bytes (glibc `mallinfo2`: `uordblks`; Windows `HeapSummary`:
 `cbAllocated`) and thread and handle counts, never with resident memory, at quiet points of
-a loop of small sessions: after the first 50 or so, a session must add nothing. Tests
-without a GPU:
+a loop of small sessions: after the first 50 or so, a session must add nothing. On an AMD card
+the heap rises and falls with the copy stream: compare its low points over at least two
+streams. Tests that need no GPU:
 
-- `dropped_packages_keep_no_reference_to_their_weights`, run by CI's `cpu-pack` job: 40
-  loads of a real package, no live object, a flat C heap;
-- `calls_from_new_threads_share_the_lasting_ones` and
-  `cuda_packs_and_every_pack_on_windows_need_lasting_threads`;
-- `miopen_and_hip_settings_are_set_only_where_the_user_set_none`.
+- `dropped_packages_keep_no_reference_to_their_weights`: 40 loads of a real package on the
+  CPU; no reference left to a weight, no live object, a flat C heap. With
+  `a_bind_that_fails_half_way_leaves_the_count_unknown` run by CI's `cpu-pack` job, which
+  has the libtorch they need.
+- `copies::`: the copy stream against a stand-in HIP runtime. Only a ROCm pack uses it; a busy
+  card holds up no other; a stream is replaced once.
+- `a_packs_calls_run_on_lasting_threads` (bunko-engines `torch_loader`): load, read,
+  read-chars and detect through `Pack`, from threads that end.
+- `gpu_env_cli` (mokuro-bunko): the settings a pack sees in an OCR worker and in a processor
+  whose pack comes after its start.
 
-The HIP stream has none: it needs an AMD card.
-
-A pack from 0.8.0-beta.4 on exports `bt_live_objects`: the engines, compiled packages and
-weight handles alive in it (`abi::LiveObjects`, `Pack::live_objects`), all 0 once every
-engine is freed. `real_pack_loads_leave_nothing_behind` (bunko-engines `torch_loader`, by
-hand) loads hayai-nova 40 times on an installed pack, on any card, and checks both that and
-the heap.
+`real_pack_loads_leave_nothing_behind` (`torch_loader`, by hand) is the check on a card. It
+takes the package for the device the pack reports, loads hayai-nova 130 times and reads
+nothing. It needs a pack that exports `bt_live_objects` (0.8.0-beta.4 on: the engines,
+compiled packages and weight handles alive in it, `Pack::live_objects`), and all three must be
+0 after the loop. The low point of the C heap over loads 71 to 130 is compared with that over
+loads 11 to 70, on Linux with glibc only; elsewhere the test says that the heap was not checked.
+It unpacks into a temporary folder and leaves the models folder as it was.
 
 `GPU_PINNED_MIN_XFER_SIZE=1000000` (set since 0.8.0-beta.3 against a crash; in MiB, unset is
 1) stages every upload, in more and smaller pieces, so on a pack without the copy stream

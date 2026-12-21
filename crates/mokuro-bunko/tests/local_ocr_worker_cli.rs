@@ -492,6 +492,15 @@ fn a_held_volume_runs_in_a_worker_child_not_in_the_server() {
         assert!(threads.is_empty(), "OCR threads in the server: {threads:?}");
         let maps = backend_maps(s.pid());
         assert!(maps.is_empty(), "the server maps an OCR backend: {maps:?}");
+        // The GPU runtimes' settings are the worker's own doing: the server, which hands it
+        // this environment, has none of them in its own.
+        let given = std::fs::read(format!("/proc/{worker}/environ")).unwrap();
+        for var in ["MIOPEN_", "GPU_PINNED_", "ROCPROFILER_", "TORCH_"] {
+            let has = given
+                .split(|b| *b == 0)
+                .any(|v| v.starts_with(var.as_bytes()));
+            assert!(!has, "the server set a {var} variable");
+        }
         // The server turns transparent huge pages off for itself (memory.rs), a setting
         // its children inherit across exec; the worker turns them back on. (A kernel
         // without THP shows both off.)

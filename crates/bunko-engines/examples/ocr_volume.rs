@@ -41,6 +41,8 @@ fn status_mib(field: &str) -> f64 {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: the first thing this process does: one thread.
+    unsafe { bunko_engines::torch::abi::set_gpu_env_defaults() };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

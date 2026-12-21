@@ -16,8 +16,8 @@
     their number only ever rose.
 
   The fixes for NVIDIA's convolutions, AMD's profiler and the threads on Windows work with
-  the pack you have. The others come with a new one: `mokuro-bunko install-ocr --force`. An installed beta.2 or
-  beta.3 pack keeps working until then.
+  the pack you have. The others come with a new one: `mokuro-bunko install-ocr --force`.
+  An installed beta.2 or beta.3 pack keeps working until then.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

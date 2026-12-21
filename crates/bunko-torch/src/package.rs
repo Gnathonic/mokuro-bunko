@@ -555,7 +555,12 @@ pub fn split_decoder_out(
 }
 
 #[cfg(all(test, feature = "libtorch"))]
+#[path = "../tests/support/heap.rs"]
+mod heap;
+
+#[cfg(all(test, feature = "libtorch"))]
 mod tests {
+    use super::heap::heap_in_use;
     use super::*;
 
     /// Writes a safetensors file of `(name, dtype, shape, bytes)` tensors: the 8-byte
@@ -618,7 +623,7 @@ mod tests {
     /// Packages loaded, bound and dropped again and again keep no reference to what they
     /// were bound to: AOTInductor leaves a tensor object per constant behind on each
     /// load, which the shim deletes. A leaked one shows as one more reference, stays in
-    /// the count of `bt_live_objects`, and (Linux) in the C heap.
+    /// the count of `bt_live_objects`, and (glibc) in the C heap.
     ///
     /// Nothing is run, so one-element tensors stand in for the weights (binding checks the
     /// dtypes, not the shapes), and a `*-cpu-*` fp32 package of this system needs no GPU:
@@ -636,7 +641,7 @@ mod tests {
         let mut weights: Vec<(String, Tensor)> = Vec::new();
         let live = crate::runtime::live_objects;
         let before = live();
-        let mut warm = 0;
+        let mut warm = None;
         for cycle in 1..=40 {
             let g = Aoti::load(Path::new(&pkg), -1).unwrap();
             if weights.is_empty() {
@@ -660,7 +665,7 @@ mod tests {
             assert_eq!(now.packages, before.packages + 1);
             assert_eq!(
                 now.weight_handles,
-                before.weight_handles + weights.len() as i64
+                before.weight_handles.map(|n| n + weights.len() as i64)
             );
             drop(g);
             assert_eq!(live(), before, "after {cycle} load(s)");
@@ -675,21 +680,92 @@ mod tests {
                 warm = heap_in_use();
             }
         }
-        let per_load = (heap_in_use() - warm) / 30;
-        println!("{per_load} bytes a load over loads 10 to 40");
-        assert!(per_load <= 1024, "{per_load} bytes a load");
+        match (warm, heap_in_use()) {
+            (Some(warm), Some(now)) => {
+                let per_load = (now - warm) / 30;
+                println!("{per_load} bytes a load over loads 10 to 40");
+                assert!(per_load <= 1024, "{per_load} bytes a load");
+            }
+            _ => println!("the C heap cannot be read here: not checked"),
+        }
     }
 
-    /// Bytes the C heap has handed out (glibc; 0 elsewhere).
-    fn heap_in_use() -> i64 {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            // SAFETY: reads the allocator's own counters.
-            let m = unsafe { libc::mallinfo2() };
-            (m.uordblks + m.hblkhd) as i64
+    /// libtorch failing in the middle of a bind, after its first handle and after its last:
+    /// the handles are not counted as gone, and nothing that is still in use is deleted. A
+    /// failure before the first one leaves the count as it was.
+    ///
+    /// The count stays unknown for the process, so in one of its own: the test runs itself
+    /// again. Needs the package of the test above.
+    #[test]
+    #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
+    fn a_bind_that_fails_half_way_leaves_the_count_unknown() {
+        const CHILD: &str = "BUNKO_TEST_FAIL_AFTER";
+        let Some(after) = std::env::var_os(CHILD) else {
+            for after in ["0", "1", "all"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--include-ignored", "--nocapture"])
+                    .arg("package::tests::a_bind_that_fails_half_way_leaves_the_count_unknown")
+                    .env(CHILD, after)
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && text.contains("1 passed"),
+                    "after {after}: {text}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+        let pkg = std::env::var_os("MOKURO_AOTI_CPU_PACKAGE").expect("MOKURO_AOTI_CPU_PACKAGE");
+        let load = || Aoti::load(Path::new(&pkg), -1).unwrap();
+        let live = crate::runtime::live_objects;
+        let good = load();
+        let weights: Vec<(String, Tensor)> = good
+            .constant_fqns()
+            .unwrap()
+            .into_iter()
+            .map(|fqn| (fqn, Tensor::zeros([1], (Kind::Float, tch::Device::Cpu))))
+            .collect();
+        let bound: Vec<(String, &Tensor)> = weights.iter().map(|(n, t)| (n.clone(), t)).collect();
+        let refs = || -> Vec<i64> {
+            let refs = |(_, t): &(String, Tensor)| crate::aoti::tensor_refs(t) - 1;
+            weights.iter().map(refs).collect()
+        };
+        good.bind(&bound).unwrap();
+        let held = refs();
+        assert!(held.iter().all(|&n| n > 0));
+        let counted = live().weight_handles;
+        assert_eq!(counted, Some(weights.len() as i64));
+
+        let after = match after.to_str().unwrap() {
+            "all" => weights.len(),
+            n => n.parse().unwrap(),
+        };
+        // The survivor goes after the failed package, then before it.
+        for survivor_first in [false, true] {
+            let survivor = load();
+            survivor.bind(&bound).unwrap();
+            let failed = load();
+            let e = failed.bind_failing(&bound, after).unwrap_err().to_string();
+            assert!(e.contains("binding"), "{e}");
+            let unknown = after > 0;
+            assert_eq!(live().weight_handles.is_none(), unknown);
+            if survivor_first {
+                drop(survivor);
+                drop(failed);
+            } else {
+                drop(failed);
+                // Both sound packages still hold every weight.
+                assert!(refs().iter().zip(&held).all(|(now, one)| *now >= 2 * one));
+                drop(survivor);
+            }
+            assert!(refs().iter().zip(&held).all(|(now, one)| now >= one));
+            let left: i64 = refs().iter().sum::<i64>() - held.iter().sum::<i64>();
+            assert_eq!(left > 0, unknown, "{left} references left");
+            assert_eq!(live().weight_handles, if unknown { None } else { counted });
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-        0
+        assert_eq!(live().packages, 1);
     }
 
     /// Binds the package `g` (on gpu:0) to the weights file `w` loaded with `cast`, by

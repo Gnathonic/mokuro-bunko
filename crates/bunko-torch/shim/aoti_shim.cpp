@@ -8,6 +8,7 @@
 #include <ATen/ATen.h>
 #include <ATen/DynamicLibrary.h>
 #include <c10/util/env.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -19,8 +20,10 @@
 
 // What the packages hold now (`bt_aoti_live`): packages, and tensor handles made for the
 // constants bound to them. A bind counts one for each constant, so one that is not taken
-// over (`own_bound_handles`) stays in the count for good, as it does in memory.
+// over (`own_bound_handles`) stays in the count for good, as it does in memory. After a
+// bind that failed half way the handles are not known any more (`handles_unknown`).
 static std::atomic<int64_t> live_packages{0}, live_handles{0};
+static std::atomic<bool> handles_unknown{false};
 
 // One loaded package: libtorch's loader, and the tensor handles its model library made for
 // the constants bound to it (see `own_bound_handles`).
@@ -129,33 +132,54 @@ static std::string dtype_name(c10::ScalarType t) {
   }
 }
 
-// Takes over the tensor handles the container made for its `n` bound constants.
-//
-// AOTInductor's user-managed constants (`MaybeOwningAtenTensorHandle(handle,
-// user_managed=true)`, torch 2.13/2.14) take a new tensor handle on each constant
-// (`aoti_torch_new_tensor_handle`) and never delete it: every load left one tensor object
-// per weight behind, each holding a reference to the weight. The container names them
-// here (borrowed pointers, C ABI, so the Windows packages' other STL does not matter), and
-// `~Package` deletes them after the container.
-//
-// Only when it names exactly the constants bound: anything else (a constant the library
-// owns itself, a library without this entry point) is left alone, which leaks as before.
-static void own_bound_handles(Package* p, at::DynamicLibrary* lib,
-                              AOTInductorModelContainerHandle container, size_t n) {
+// The tensor handles the container holds for its constants, by the container's own order
+// (borrowed pointers, C ABI, so the Windows packages' other STL does not matter). False:
+// the model library cannot say.
+static bool container_handles(at::DynamicLibrary* lib, AOTInductorModelContainerHandle container,
+                              std::vector<AtenTensorHandle>* out) {
   try {
     using EntriesFn = decltype(&AOTInductorModelContainerExtractConstantsMapEntries);
     auto entries_of = reinterpret_cast<EntriesFn>(
         lib->sym("AOTInductorModelContainerExtractConstantsMapEntries"));
     const AOTInductorConstantMapEntry* entries = nullptr;
     size_t count = 0;
-    if (entries_of(container, &entries, &count, false) != AOTI_RUNTIME_SUCCESS || count != n)
-      return;
-    std::vector<AtenTensorHandle> bound;
-    bound.reserve(count);
-    for (size_t i = 0; i < count; i++) bound.push_back(entries[i].handle);
-    p->bound = std::move(bound);
+    if (entries_of(container, &entries, &count, false) != AOTI_RUNTIME_SUCCESS) return false;
+    out->clear();
+    out->reserve(count);
+    for (size_t i = 0; i < count; i++) out->push_back(entries[i].handle);
+    return true;
   } catch (...) {
+    return false;
   }
+}
+
+// Takes over the tensor handles the container made for its `n` bound constants.
+//
+// AOTInductor's user-managed constants (`MaybeOwningAtenTensorHandle(handle,
+// user_managed=true)`, torch 2.13/2.14) take a new tensor handle on each constant
+// (`aoti_torch_new_tensor_handle`) and never delete it: every load left one tensor object
+// per weight behind, each holding a reference to the weight. The container names them
+// here, and `~Package` deletes them after the container.
+//
+// Only when it names exactly the constants bound: anything else (a constant the library
+// owns itself, a library without this entry point) is left alone, which leaks as before.
+static void own_bound_handles(Package* p, at::DynamicLibrary* lib,
+                              AOTInductorModelContainerHandle container, size_t n) {
+  std::vector<AtenTensorHandle> bound;
+  if (container_handles(lib, container, &bound) && bound.size() == n) p->bound = std::move(bound);
+}
+
+// A bind failed inside the model library, which puts the handles in one after another: it
+// may have made some. When the container holds exactly what it held `before` (null: that is
+// not known), it made none (a new one never equals the one it replaces, which is still
+// alive then). Otherwise the count is not known any more. None is deleted: a handle that
+// libtorch could not make (no memory, the likely reason to be here) is in the container as
+// an uninitialised pointer, which looks like a new one.
+static void after_failed_bind(at::DynamicLibrary* lib, AOTInductorModelContainerHandle container,
+                              const std::vector<AtenTensorHandle>* before) {
+  std::vector<AtenTensorHandle> now;
+  if (!before || !container_handles(lib, container, &now) || now != *before)
+    handles_unknown = true;
 }
 
 // Binds the package's constants to caller-owned tensors, given by original FQN (no copy:
@@ -171,7 +195,10 @@ static void own_bound_handles(Package* p, at::DynamicLibrary* lib,
 // names), never libtorch's `load_constants`: that hands the library a
 // `std::unordered_map*`, which a Windows package (MinGW/libc++, cross-built) reads with the
 // wrong STL layout. One path on every platform; the same tensors are bound either way.
-int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int n, char** err) {
+//
+// `fail_after` >= 0 (tests): as if the model library failed once it had put that many in.
+static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int n, int fail_after,
+                          char** err) {
   try {
     auto* runner = loader_of(h)->get_runner();
     if (!runner) {
@@ -216,8 +243,18 @@ int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int
     using PairsFn = decltype(&AOTInductorModelContainerUpdateUserManagedConstantBufferPairs);
     auto bind = reinterpret_cast<PairsFn>(
         lib->sym("AOTInductorModelContainerUpdateUserManagedConstantBufferPairs"));
-    AOTIRuntimeError rc = bind(container, pairs.data(), pairs.size(), false, true);
+    std::vector<AtenTensorHandle> before;
+    const bool known = container_handles(lib, container, &before);
+    AOTIRuntimeError rc;
+    if (fail_after < 0) {
+      rc = bind(container, pairs.data(), pairs.size(), false, true);
+    } else {
+      if (fail_after > 0)
+        bind(container, pairs.data(), std::min<size_t>(fail_after, pairs.size()), false, false);
+      rc = AOTI_RUNTIME_FAILURE;
+    }
     if (rc != AOTI_RUNTIME_SUCCESS) {
+      after_failed_bind(lib, container, known ? &before : nullptr);
       std::string msg = "binding " + std::to_string(pairs.size()) + " constants failed";
       try {
         using LastErrorFn = decltype(&AOTInductorGetLastError);
@@ -241,6 +278,16 @@ int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int
   }
 }
 
+int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int n, char** err) {
+  return load_constants(h, fqns, tensors, n, -1, err);
+}
+
+// A bind that fails after `fail_after` constants (tests).
+int bt_aoti_fail_constants(void* h, const char** fqns, at::Tensor** tensors, int n, int fail_after,
+                           char** err) {
+  return load_constants(h, fqns, tensors, n, fail_after, err);
+}
+
 // Frees the data of `t`'s storage now, whatever else still references that storage.
 //
 // For weights bound with `bt_aoti_load_constants`, once no package uses them. Normally the
@@ -255,10 +302,10 @@ void bt_tensor_release_storage(at::Tensor* t) {
   }
 }
 
-// The packages and the tensor handles alive in this process.
+// The packages and the tensor handles alive in this process (-1: not known).
 void bt_aoti_live(int64_t* packages, int64_t* handles) {
   *packages = live_packages;
-  *handles = live_handles;
+  *handles = handles_unknown ? -1 : live_handles.load();
 }
 
 // How many references the tensor object behind `t` has, `t` itself included (tests).
@@ -278,12 +325,12 @@ void bt_aoti_tf32_off() {
 }
 
 // Bounds libtorch's cache of convolutions prepared for cuDNN, one per thread that runs
-// them: 2,000 entries (about 40 page shapes of the block detector, some 50 MB) instead of
-// 10,000, which it calls "roughly 2 GiB". Read once, at the first convolution; a value the
-// user set is kept. Through libtorch, whose C runtime need not be ours on Windows.
-void bt_bound_cudnn_cache() {
+// them: `limit` entries. Read once, at the first convolution; a value the user set is kept.
+// Windows only (elsewhere this could race a thread that reads the environment): through
+// libtorch, because its C runtime need not be ours there.
+void bt_bound_cudnn_cache(const char* limit) {
   try {
-    c10::utils::set_env("TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT", "2000", /*overwrite=*/false);
+    c10::utils::set_env("TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT", limit, /*overwrite=*/false);
   } catch (...) {
   }
 }

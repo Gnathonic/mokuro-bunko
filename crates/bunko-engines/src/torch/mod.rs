@@ -263,6 +263,15 @@ fn open_backend(backends_dirs: &[PathBuf], cpu_only: bool) -> Result<Arc<TorchBa
                     for (k, v) in pack.env.iter().filter(|(k, _)| k != abi::TMPDIR_VAR) {
                         info!("libtorch backend: set {k}={v}");
                     }
+                    for (k, v) in abi::gpu_env(&pack.manifest.variant) {
+                        match v {
+                            _ if cpu_only => {}
+                            Some(v) => info!("libtorch backend: {k}={v}"),
+                            None => warn!(
+                                "libtorch backend: {k} is not set (this program did not call set_gpu_env_defaults at its start)"
+                            ),
+                        }
+                    }
                     info!(
                         "libtorch backend {} for {} ({}, torch {}) loaded in {:.1}s: {}",
                         pack.manifest.variant,
