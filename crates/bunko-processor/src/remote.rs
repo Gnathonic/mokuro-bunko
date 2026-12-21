@@ -54,7 +54,8 @@ use crate::spool::ArchiveSpool;
 use crate::status::{State, write_status};
 use crate::worker::wire::LibraryLink;
 use crate::worker::{
-    self, HostLink, HostOptions, Library, Recycle, RemoteOptions, Spawn, Whose, in_process, memory,
+    self, Gone, HostLink, HostOptions, Library, Recycle, RemoteOptions, Spawn, Whose, in_process,
+    memory,
 };
 
 pub const BACKOFF_START: Duration = Duration::from_secs(5);
@@ -119,7 +120,8 @@ pub struct ServeOptions {
 pub enum ServeExit {
     /// Shutdown (SIGTERM / Ctrl+C / the control API's stop).
     Stopped,
-    /// An automatic update installed this release: restart into it.
+    /// An automatic update installed this release, or the program was replaced by it:
+    /// restart into it.
     Updated(String),
 }
 
@@ -478,7 +480,12 @@ async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
         if options.shutdown.is_cancelled() {
             return Ok(ServeExit::Stopped);
         }
-        let next = match connect(options, &spawner).await {
+        let connected = match connect(options, &spawner).await {
+            Err(NotConnected::Replaced(version)) => return Ok(restart_into(version)),
+            Err(NotConnected::Refused(e)) => Err(e),
+            Ok(connected) => Ok(connected),
+        };
+        let next = match connected {
             Err(ClientError::LoginRefused(e)) => {
                 write_status(storage, State::Refused, url, None, Some(&e));
                 link_state(
@@ -520,12 +527,15 @@ async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
                 let ended = run_connection(options, connected, &mut track, update).await;
                 write_status(storage, State::Disconnected, url, None, None);
                 let why = match &ended {
-                    Ended::Shutdown | Ended::Updated(_) | Ended::Installed => None,
+                    Ended::Shutdown | Ended::Updated(_) | Ended::Replaced(_) | Ended::Installed => {
+                        None
+                    }
                     Ended::Lost(r) | Ended::Closed(r) => Some(r.as_str()),
                 };
                 link_state(options, bunko_control::LinkPhase::Disconnected, why);
                 match ended {
                     Ended::Shutdown => return Ok(ServeExit::Stopped),
+                    Ended::Replaced(version) => return Ok(restart_into(version)),
                     Ended::Updated(v) => {
                         tracing::info!("Automatic update: installed mokuro-bunko {v}; restarting");
                         return Ok(ServeExit::Updated(v));
@@ -579,15 +589,38 @@ struct Worker {
     pause: watch::Sender<Option<PauseState>>,
     library: watch::Sender<Option<LibraryLink>>,
     /// Why the connection must end ([`Library::lost`]).
-    lost: mpsc::UnboundedReceiver<String>,
+    lost: mpsc::UnboundedReceiver<Gone>,
+}
+
+/// Why there is no connection.
+enum NotConnected {
+    Refused(ClientError),
+    /// The program on disk is this version now ([`Gone::Replaced`]).
+    Replaced(String),
+}
+
+impl From<ClientError> for NotConnected {
+    fn from(e: ClientError) -> NotConnected {
+        NotConnected::Refused(e)
+    }
+}
+
+/// The program was replaced under this process: it restarts into the new one, whose
+/// workers it can use.
+fn restart_into(version: String) -> ServeExit {
+    tracing::warn!("The mokuro-bunko on disk is {version} now: restarting into it");
+    ServeExit::Updated(version)
 }
 
 impl Worker {
     /// Start the host and its first worker, which says what this machine can run.
-    async fn start(options: &ServeOptions, spawner: &Arc<dyn Spawn>) -> Result<Worker, String> {
+    async fn start(
+        options: &ServeOptions,
+        spawner: &Arc<dyn Spawn>,
+    ) -> Result<Worker, NotConnected> {
         let (pause, pause_rx) = watch::channel(owner_pause(options));
         let (library, link) = watch::channel(None);
-        let (lost_tx, lost) = mpsc::unbounded_channel();
+        let (lost_tx, mut lost) = mpsc::unbounded_channel();
         let mut host = options.worker.clone();
         host.pause = Some(pause_rx);
         host.activity = options.control.as_ref().and_then(|c| c.activity().cloned());
@@ -595,7 +628,16 @@ impl Worker {
             link,
             lost: lost_tx,
         });
-        let link = worker::start(spawner.clone(), host, options.shutdown.clone()).await?;
+        let link = match worker::start(spawner.clone(), host, options.shutdown.clone()).await {
+            Ok(link) => link,
+            Err(e) => {
+                return Err(match lost.try_recv() {
+                    Ok(Gone::Replaced(version)) => NotConnected::Replaced(version),
+                    _ => ClientError::Library(format!("this processor's OCR did not start: {e}"))
+                        .into(),
+                });
+            }
+        };
         Ok(Worker {
             link,
             pause,
@@ -633,21 +675,19 @@ fn owner_pause(options: &ServeOptions) -> Option<PauseState> {
 async fn connect(
     options: &ServeOptions,
     spawner: &Arc<dyn Spawn>,
-) -> Result<Connected, ClientError> {
+) -> Result<Connected, NotConnected> {
     let config = &options.config;
     let client = LibraryClient::new(&config.library, &config.processor.name)?;
     let stopping = || ClientError::Library("stopping".into());
     // The login first: no worker is started (a GPU runtime's load) for a library that
     // cannot be reached or refuses the account.
     tokio::select! {
-        _ = options.shutdown.cancelled() => return Err(stopping()),
+        _ = options.shutdown.cancelled() => return Err(stopping().into()),
         r = client.issue_token() => r?,
     };
     // Its own at every registration: models that finished downloading, or another
     // backend, show up.
-    let worker = Worker::start(options, spawner)
-        .await
-        .map_err(|e| ClientError::Library(format!("this processor's OCR did not start: {e}")))?;
+    let worker = Worker::start(options, spawner).await?;
     match register(options, &client, &worker.link.hello).await {
         Ok((reply, ws, install, availability)) => {
             worker.library.send_replace(Some(LibraryLink {
@@ -666,7 +706,7 @@ async fn connect(
         }
         Err(e) => {
             worker.retire().await;
-            Err(e)
+            Err(e.into())
         }
     }
 }
@@ -723,6 +763,17 @@ enum Ended {
     Installed,
     /// The automatic update installed this version.
     Updated(String),
+    /// The program on disk is this version now ([`Gone::Replaced`]).
+    Replaced(String),
+}
+
+impl From<Gone> for Ended {
+    fn from(gone: Gone) -> Ended {
+        match gone {
+            Gone::Lost(reason) => Ended::Lost(reason),
+            Gone::Replaced(version) => Ended::Replaced(version),
+        }
+    }
 }
 
 /// The pause the worker obeys: the update's drain (after the running volumes) whatever
@@ -1157,7 +1208,7 @@ async fn pump(
             // A later worker (after an idle time, or one that grew) runs other engines
             // or devices than this machine registered with.
             Ok(()) = worker.link.changed.changed() => return Ok(Ended::Installed),
-            Some(reason) = worker.lost.recv() => {
+            Some(gone) = worker.lost.recv() => {
                 // What it said before that is still the library's to hear.
                 while let Ok(event) = worker.link.events.try_recv() {
                     if !matches!(event, Event::Availability(_)) {
@@ -1165,7 +1216,7 @@ async fn pump(
                         tell(ws, &event, &mut last_sent).await?;
                     }
                 }
-                return Ok(Ended::Lost(reason));
+                return Ok(gone.into());
             }
             room = worker.link.ops.reserve(), if !waiting.is_empty() => {
                 // A host that ended says why through `lost`, or its events end.
@@ -1175,8 +1226,10 @@ async fn pump(
             }
             event = worker.link.events.recv() => {
                 let Some(event) = event else {
-                    let reason = worker.lost.try_recv();
-                    return Ok(Ended::Lost(reason.unwrap_or_else(|_| "this processor's OCR worker is gone".into())));
+                    return Ok(match worker.lost.try_recv() {
+                        Ok(gone) => gone.into(),
+                        Err(_) => Ended::Lost("this processor's OCR worker is gone".into()),
+                    });
                 };
                 running.event(&event);
                 // The availability is said here, the install's part of it too.

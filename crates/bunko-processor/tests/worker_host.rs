@@ -2069,6 +2069,50 @@ async fn a_volume_cut_by_the_replacement_is_given_again() {
     assert_eq!((activity.sessions(), activity.held()), (1, 1));
 }
 
+/// The scheduler knows a session that was carried over as ready, and blames a volume when
+/// a ready one ends. So when the next worker does not start, or cannot load the models,
+/// the volumes nobody read go back before the session ends.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_cannot_go_on_gives_its_volumes_back_first() {
+    let released = Event::Released {
+        claims: vec!["v2".into()],
+    };
+    for starts in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spawner, mut children, _) = scripted();
+        let (mut options, _) = options(dir.path());
+        let holds = recycling(&mut options);
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        hand(&mut link, &mut child, volume("s1", "v2")).await;
+        grow_old().await;
+        holds.store(20 * GB, Ordering::SeqCst);
+        told(&mut link, &mut child, volume_done("s1", "v1")).await;
+        child.expect(ToWorker::Op(close("s1"))).await;
+        child.say(exit("s1", Some(0))).await;
+        child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+        child.exit(0);
+        if starts {
+            let mut child = next_up(&mut children).await;
+            child.expect(ToWorker::Op(open("s1"))).await;
+            child.expect(ToWorker::Op(volume("s1", "v2"))).await;
+            let fatal = Event::Fatal {
+                sid: "s1".into(),
+                error: "no room on the card".into(),
+            };
+            child.say(fatal.clone()).await;
+            assert_eq!(event(&mut link).await, released);
+            assert_eq!(event(&mut link).await, fatal);
+            told(&mut link, &mut child, exit("s1", Some(1))).await;
+        } else {
+            drop(children.recv().await.unwrap());
+            assert_eq!(event(&mut link).await, released);
+            assert!(matches!(event(&mut link).await, Event::SpawnFailed { .. }));
+            assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+        }
+    }
+}
+
 /// Work that ends while it waits for the next worker ends at once, and no worker is
 /// started for it.
 #[tokio::test(start_paused = true)]

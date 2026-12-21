@@ -346,14 +346,20 @@ mod full {
         }
     }
 
-    /// Testing build: how long a worker with nothing to do stays, and past how many
-    /// sessions it is replaced.
+    /// Testing build: how long a worker with nothing to do stays, how old one must be for
+    /// its memory to replace it, and past how many sessions it is replaced.
     fn test_settings(_options: &mut HostOptions) {
         #[cfg(feature = "testing")]
         {
             let set = |name: &str| std::env::var(name).ok()?.trim().parse::<u64>().ok();
             if let Some(ms) = set("MOKURO_TEST_OCR_WORKER_IDLE_MS") {
                 _options.idle_exit = std::time::Duration::from_millis(ms);
+            }
+            if let (Some(ms), Some(recycle)) = (
+                set("MOKURO_TEST_OCR_WORKER_MIN_AGE_MS"),
+                _options.recycle.as_mut(),
+            ) {
+                recycle.min_age = std::time::Duration::from_millis(ms);
             }
             if let (Some(n), Some(recycle)) = (
                 set("MOKURO_TEST_OCR_WORKER_SESSIONS"),

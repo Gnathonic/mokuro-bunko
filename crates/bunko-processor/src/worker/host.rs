@@ -300,7 +300,16 @@ pub struct Library {
     /// for a download, or the child died with work in hand. In the second case the host
     /// has ended without a word of its sessions: to the library that is a processor that
     /// went away, which takes its volumes back and blames none of them.
-    pub lost: mpsc::UnboundedSender<String>,
+    pub lost: mpsc::UnboundedSender<Gone>,
+}
+
+/// Why a processor's connection has to end ([`Library::lost`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gone {
+    Lost(String),
+    /// The program on disk is this version now (updated by hand under this process):
+    /// where a child is started from the file, none of this version starts any more.
+    Replaced(String),
 }
 
 /// How the host runs.
@@ -396,6 +405,7 @@ pub async fn start(
         done: HashSet::new(),
         wedged_by: HashMap::new(),
         given: HashMap::new(),
+        carried: HashSet::new(),
         opened: 0,
         something_ended: false,
         moving: None,
@@ -844,6 +854,10 @@ struct Host {
     wedged_by: HashMap<String, Instant>,
     /// Per open session, what the child in Up was given of it.
     given: HashMap<String, Given>,
+    /// Sessions carried over from a child that was replaced, until they are `ready` in
+    /// the next one. The scheduler knows them as ready: one that ends before that gives
+    /// its volumes back first ([`Self::give_back`]), or one that nobody read is blamed.
+    carried: HashSet<String>,
     /// Sessions the child in Up opened.
     opened: u32,
     /// A volume, a session or a benchmark ended since the child's size was last looked at.
@@ -1495,6 +1509,11 @@ impl Host {
             None
         };
         if let Some(error) = refused {
+            if hello.version != super::VERSION
+                && let Some(library) = &self.options.library
+            {
+                let _ = library.lost.send(Gone::Replaced(hello.version.clone()));
+            }
             let mut child = child;
             child.kill_for(&error);
             self.start_failed(Some(child), buffer, error).await;
@@ -1559,7 +1578,28 @@ impl Host {
             {
                 self.carry_over(sid.clone());
             }
+            Event::Fatal { sid, .. } | Event::SpawnFailed { sid, .. } => {
+                let sid = sid.clone();
+                self.give_back(&sid, Vec::new()).await;
+                self.say(event).await;
+            }
             _ => self.say(event).await,
+        }
+    }
+
+    /// Before a session ends for what is no volume's doing: if it was carried over and
+    /// did not get ready again, its volumes (`waiting`: those no child was given) go back
+    /// to the scheduler unread.
+    async fn give_back(&mut self, sid: &str, waiting: Vec<String>) {
+        if !self.carried.remove(sid) {
+            return;
+        }
+        let mut claims = waiting;
+        if let Some(given) = self.given.get(sid) {
+            claims.extend(given.volumes.iter().map(|v| v.claim.clone()));
+        }
+        if !claims.is_empty() {
+            self.say(Event::Released { claims }).await;
         }
     }
 
@@ -1573,12 +1613,14 @@ impl Host {
                 self.wedged_by.remove(sid);
                 self.done.retain(|(s, _)| s != sid);
                 self.given.remove(sid);
+                self.carried.remove(sid);
                 if let Some(moving) = &mut self.moving {
                     moving.held.retain(|op| !is_about(op, sid));
                 }
                 self.something_ended = true;
             }
             Event::Ready { sid: id, .. } | Event::BenchReady { bid: id, .. } => {
+                self.carried.remove(id);
                 if self.open_sids.contains(id) || self.open_bids.contains(id) {
                     self.ready.insert(id.clone());
                 }
@@ -1631,7 +1673,7 @@ impl Host {
     /// A processor's connection has to end: whoever holds it is told.
     fn lost(&self, reason: String) {
         if let Some(library) = &self.options.library {
-            let _ = library.lost.send(reason);
+            let _ = library.lost.send(Gone::Lost(reason));
         }
     }
 
@@ -1737,6 +1779,7 @@ impl Host {
                 claims: given.volumes.iter().map(|v| v.claim.clone()).collect(),
             });
         }
+        self.carried.insert(sid.clone());
         let mut held = vec![Op::OpenSession {
             sid,
             generation: given.generation,
@@ -2172,12 +2215,17 @@ impl Host {
         let error = format!("this {whose}'s OCR worker did not start: {error}");
         tracing::error!("{error}");
         self.down().await;
-        for op in buffer {
+        for op in &buffer {
             let id = match op {
-                Op::OpenSession { sid, .. } => sid,
-                Op::Bench(b) => b.bid,
+                Op::OpenSession { sid, .. } => sid.clone(),
+                Op::Bench(b) => b.bid.clone(),
                 _ => continue,
             };
+            let waiting = buffer.iter().filter_map(|op| match op {
+                Op::Volume(v) if v.sid == id => Some(v.claim.clone()),
+                _ => None,
+            });
+            self.give_back(&id, waiting.collect()).await;
             self.say(Event::SpawnFailed {
                 sid: id.clone(),
                 error: error.clone(),
@@ -2294,6 +2342,7 @@ impl Host {
         }
         self.down().await;
         for sid in sids {
+            self.give_back(&sid, Vec::new()).await;
             if blamed(&sid) {
                 self.say(Event::Fatal {
                     sid: sid.clone(),
@@ -2593,6 +2642,7 @@ mod tests {
             done: HashSet::new(),
             wedged_by: [("s1".to_string(), Instant::now())].into(),
             given: HashMap::new(),
+            carried: HashSet::new(),
             opened: 0,
             something_ended: false,
             moving: None,

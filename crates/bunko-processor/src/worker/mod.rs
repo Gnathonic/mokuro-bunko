@@ -22,8 +22,8 @@ pub mod wire;
 
 pub use child::{ChildOptions, RemoteOptions, serve_child};
 pub use host::{
-    EndedBy, ExitInfo, HostLink, HostOptions, Library, Recycle, Spawn, Spawned, Whose, WorkerEnd,
-    start,
+    EndedBy, ExitInfo, Gone, HostLink, HostOptions, Library, Recycle, Spawn, Spawned, Whose,
+    WorkerEnd, start,
 };
 
 /// This build's version: a worker's `hello` says it, and a server refuses a worker of

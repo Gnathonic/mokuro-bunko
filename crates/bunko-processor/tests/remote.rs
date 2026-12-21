@@ -16,8 +16,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use bunko_processor::config::{LibrarySettings, ProcessorSettings, TlsVerify};
 use bunko_processor::worker::in_process::{InProcessSpawner, serving_link};
+use bunko_processor::worker::wire::{FromWorker, Hello, WORKER_PROTOCOL, write_frame};
 use bunko_processor::{
-    BenchConfig, FakeConfig, FakePipeline, ProcessorConfig, ServeError, ServeOptions, remote, serve,
+    BenchConfig, FakeConfig, FakePipeline, ProcessorConfig, ServeError, ServeExit, ServeOptions,
+    remote, serve,
 };
 use bunko_proto::{Event, Op, RegisterRequest, VolumeOp};
 use parking_lot::Mutex;
@@ -927,6 +929,64 @@ async fn a_worker_that_dies_reading_is_a_processor_that_went_away() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// The program was updated by hand under a running processor: where a worker starts from
+/// the file on disk (Windows, macOS), none of this version starts any more. The processor
+/// restarts into the new one, whether it was connecting or connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_program_restarts_the_processor() {
+    for connected in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, lib) = library(Mode::OneVolume, true, 200).await;
+        let config = config(&url, dir.path());
+        let pipeline = Arc::new(FakePipeline::new(FakeConfig::default()));
+        let work = remote::work_dir(&config);
+        let storage = config.processor.storage.clone();
+        let spawner = InProcessSpawner::new(move |n| {
+            if connected && n == 0 {
+                // Replaced after its first volume: the next one is of the new program.
+                let (pipeline, work, storage) = (pipeline.clone(), work.clone(), storage.clone());
+                return Ok(serving_link(
+                    pipeline,
+                    work,
+                    BenchConfig::default(),
+                    Some(remote::remote_options(storage, 0, 2)),
+                ));
+            }
+            Ok(Box::new(|mut io| {
+                Box::pin(async move {
+                    let hello = Hello {
+                        protocol: WORKER_PROTOCOL,
+                        version: "99.0.0".into(),
+                        pid: 1,
+                        catalog: Default::default(),
+                        host: Default::default(),
+                        report: serde_json::Value::Null,
+                    };
+                    let hello = FromWorker::Hello(Box::new(hello));
+                    let _ = write_frame(&mut io.output, &hello).await;
+                    io.killed.cancelled().await;
+                    0
+                })
+            }))
+        });
+        let mut options = ServeOptions::with_workers(config, spawner);
+        options.backoff_start = Duration::from_millis(100);
+        if connected {
+            let recycle = options.worker.recycle.as_mut().expect("on");
+            (recycle.max_sessions, recycle.sessions_age) = (1, Duration::ZERO);
+            lib.0.lock().mode = Mode::TwoVolumes;
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(15), serve(options))
+            .await
+            .unwrap_or_else(|_| panic!("it goes on trying ({connected}): {:?}", lib.0.lock().log));
+        assert_eq!(
+            ended,
+            Ok(ServeExit::Updated("99.0.0".into())),
+            "{connected}"
+        );
+    }
 }
 
 /// The library refuses the account for a download (its token was revoked): the worker says

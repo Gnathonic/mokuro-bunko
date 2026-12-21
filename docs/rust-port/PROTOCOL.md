@@ -215,7 +215,9 @@ and it is always there while OCR on this machine is on:
   `ready` is all that tells). While it waits, an empty `stats` a minute says the session
   is alive. With nothing open the worker is told to `leave`, and the next starts when it
   is gone, by the rules of the idle exit. A crash or a kill meanwhile ends as below, but a
-  session that had finished what it was given is carried over, not blamed.
+  session that had finished what it was given is carried over, not blamed. One that ends
+  before it is `ready` in the next worker (which does not start, or cannot load the
+  models) first gives its volumes back with `released`: nobody read them.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
   protocol: a line over the cap, a second `hello`; it is wedged: its input is not read,
   a cancelled session does not end, or it does not leave in time), takes its sessions
@@ -272,7 +274,9 @@ later worker that offers other engines or devices makes the processor register a
 owner's pause, an update's drain and the background install are kept by the process that
 holds the socket. A worker that dies with work in hand ends the connection without a word,
 as the processor's own death did: the library takes the claims back and blames nothing.
-One that dies or leaves with nothing to do costs nothing. Its limit is
+One that dies or leaves with nothing to do costs nothing. A worker of another version (the
+program was updated by hand, on a system that starts it from the file) makes the
+processor restart into that version. Its limit is
 `processor.worker_memory_mb`.
 
 The scheduler registers the local processor as machine `local` with a few rules of its

@@ -315,7 +315,7 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
     switch: impl FnOnce(S) -> Result<(), InstallFailure> + Send + 'static,
     discard: impl FnOnce(S),
 ) -> Result<(), InstallFailure> {
-    let _no_worker = match worker {
+    let no_worker = match worker {
         Some(w) => match w.lock_out(wait).await {
             Some(locked) => Some(locked),
             None => {
@@ -332,15 +332,20 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
         },
         None => None,
     };
-    bunko_core::mem::spawn_blocking(move || switch(staged))
-        .await
-        .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
+    // Kept by the switch itself: it goes on when whoever waits for it is gone (a
+    // processor whose connection ended meanwhile), and no worker may start under it.
+    bunko_core::mem::spawn_blocking(move || {
+        let _no_worker = no_worker;
+        switch(staged)
+    })
+    .await
+    .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
 }
 
 /// What the switch waits for ([`switch_once_gone`]): this instance's OCR worker gone, and
 /// none started until the guard goes.
 trait WorkerGone: Sync {
-    type Locked: Send;
+    type Locked: Send + 'static;
     fn lock_out(&self, wait: std::time::Duration) -> BoxFuture<'_, Option<Self::Locked>>;
 }
 
