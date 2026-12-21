@@ -169,8 +169,7 @@ mod embedded {
         ];
 
         pub(in super::super) fn load() -> Result<(), String> {
-            let dir = cache_dir()
-                .ok_or("neither MOKURO_RUNTIME_CACHE nor LOCALAPPDATA is set to a full path")?;
+            let dir = cache_dir()?;
             // Held, with writes and deletion shared to nobody, until the library is loaded.
             let (path, held) = cache_file_in(&dir)?;
             restricted_load(&path)?;
@@ -316,8 +315,9 @@ mod embedded {
         }
 
         /// `onnxruntime` in `MOKURO_RUNTIME_CACHE` (a portable copy sets it to a folder of
-        /// its own), else in `%LOCALAPPDATA%\mokuro-bunko`; when that is a full path.
-        fn cache_dir() -> Option<PathBuf> {
+        /// its own), else in `%LOCALAPPDATA%\mokuro-bunko`. Err: the one used is no full
+        /// path (named).
+        fn cache_dir() -> Result<PathBuf, String> {
             cache_dir_from(
                 std::env::var_os("MOKURO_RUNTIME_CACHE"),
                 std::env::var_os("LOCALAPPDATA"),
@@ -327,12 +327,19 @@ mod embedded {
         pub(super) fn cache_dir_from(
             cache: Option<std::ffi::OsString>,
             local: Option<std::ffi::OsString>,
-        ) -> Option<PathBuf> {
-            let base = match cache.filter(|v| !v.is_empty()) {
-                Some(dir) => PathBuf::from(dir),
-                None => PathBuf::from(local?).join("mokuro-bunko"),
+        ) -> Result<PathBuf, String> {
+            let (base, from) = match cache.filter(|v| !v.is_empty()) {
+                Some(dir) => (PathBuf::from(dir), "MOKURO_RUNTIME_CACHE"),
+                None => (
+                    PathBuf::from(local.unwrap_or_default()).join("mokuro-bunko"),
+                    "LOCALAPPDATA",
+                ),
             };
-            base.is_absolute().then(|| base.join("onnxruntime"))
+            if base.is_absolute() {
+                Ok(base.join("onnxruntime"))
+            } else {
+                Err(format!("{from} is not set to a full path"))
+            }
         }
     }
 
@@ -346,7 +353,8 @@ mod embedded {
             assert!(digest_matches(LIB));
         }
 
-        /// Windows: the folder that was asked for comes before the user's.
+        /// Windows: the folder that was asked for comes before the user's, and an error
+        /// names the setting that is wrong.
         #[cfg(windows)]
         #[test]
         fn the_cache_folder_can_be_chosen() {
@@ -363,7 +371,12 @@ mod embedded {
                 std::path::Path::new(r"D:\b\data\runtime\onnxruntime")
             );
             assert_eq!(from(Some(""), user), from(None, user));
-            assert_eq!(from(Some("relative"), user), None);
+            let wrong = |name: &str| -> Result<std::path::PathBuf, String> {
+                Err(format!("{name} is not set to a full path"))
+            };
+            assert_eq!(from(Some("relative"), user), wrong("MOKURO_RUNTIME_CACHE"));
+            assert_eq!(from(None, Some("relative")), wrong("LOCALAPPDATA"));
+            assert_eq!(from(Some(""), None), wrong("LOCALAPPDATA"));
         }
 
         /// Linux: the memory file holds the library; without /proc the error says that
