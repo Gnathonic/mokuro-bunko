@@ -3,9 +3,10 @@ later put in the model store, from the manifests in the release tags and in this
 
 A row: `now` or `old` (no manifest of this checkout names the path, whatever features it is
 built with), sha256, size, the path in the store, and for a package the folder it is
-unpacked to. `mokuro-bunko` deletes a file of an earlier release only when it is an `old`
-row, digest included; the test `the_table_holds_every_model_of_this_release` says when to
-run this again. Run it from the repository, with the release tags fetched.
+unpacked to. `mokuro-bunko models unused` calls a file an earlier release's model only when
+it is an `old` row, digest included; the test `the_table_holds_every_model_of_this_release` says when to
+run this again. Run it from the repository, with the release tags fetched. A row that is in
+the file already is never lost, whatever tags are here.
 """
 
 import json
@@ -19,14 +20,15 @@ JSON = ["torch", "textbox_torch", "detector_torch", "vulkan"]
 
 
 def git(*args):
-    r = subprocess.run(["git", *args], capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else None
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
 
 
 def read(tag, name):
     if tag is None:
         with open(OCR + name, encoding="utf-8") as f:
             return f.read()
+    if not git("ls-tree", "--name-only", tag, OCR + name):
+        return None  # Not in that release.
     return git("show", f"{tag}:{OCR}{name}")
 
 
@@ -75,13 +77,16 @@ def rows(tag):
 
 
 def main():
-    tags = [t for t in (git("tag") or "").split() if re.match(r"v0\.([7-9]|\d\d)\.", t)]
+    tags = [t for t in git("tag").split() if re.match(r"v0\.([7-9]|\d\d)\.", t)]
     if not tags:
         sys.exit("no release tags here: git fetch --tags")
     now = rows(None)
     table = {(p, *r): "now" for p, r in now.items()}
-    for tag in tags:
-        for path, r in rows(tag).items():
+    with open(OUT, encoding="utf-8") as f:
+        known = [line.split(" ") for line in f.read().splitlines()]
+    earlier = [{w[3]: (w[1], int(w[2]), "".join(w[4:]))} for w in known]
+    for release in earlier + [rows(tag) for tag in tags]:
+        for path, r in release.items():
             # The same path with other bytes: the store replaces such a file itself.
             if path not in now:
                 table[(path, *r)] = "old"

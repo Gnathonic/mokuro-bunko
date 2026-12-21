@@ -21,8 +21,6 @@ mod test_server;
 pub mod tools;
 
 use base64::Engine as _;
-use bunko_core::say_once;
-use bunko_core::temp_names::{self, Attempt, UPDATE_ARCHIVE, UPDATE_STAGING};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -89,28 +87,14 @@ impl UpdateError {
     }
 }
 
-/// The files of one attempt at an update, in the program's folder under names of their
-/// own: whoever drops it last (the unpacking may outlive the one who waits for it)
-/// deletes them.
+/// What staging a release writes beside the program. Whoever drops it last (the unpacking
+/// may outlive the one who waits for it) deletes it: a stop in the middle leaves nothing.
 #[derive(Debug)]
 struct StagedFiles {
     /// The downloaded archive.
     archive: PathBuf,
     /// What is unpacked from it.
     dir: PathBuf,
-    /// Held as long as the files are there: a clean-up leaves them alone.
-    _attempt: Attempt,
-}
-
-impl StagedFiles {
-    fn new(dir: &Path, version: &str) -> std::io::Result<StagedFiles> {
-        let attempt = Attempt::new(dir, &UPDATE_STAGING, version)?;
-        Ok(StagedFiles {
-            archive: dir.join(UPDATE_ARCHIVE.name(&attempt.of)),
-            dir: dir.join(UPDATE_STAGING.name(&attempt.of)),
-            _attempt: attempt,
-        })
-    }
 }
 
 impl Drop for StagedFiles {
@@ -121,8 +105,6 @@ impl Drop for StagedFiles {
 }
 
 /// A verified new release unpacked next to the running executable ([`Updater::stage`]).
-/// When nobody installs it any more (discarded, or whoever waited for it is gone) its
-/// files go.
 #[derive(Debug)]
 pub struct Staged {
     pub version: String,
@@ -435,60 +417,16 @@ pub fn resolve_channel(setting: &str, version: &str) -> &'static str {
 
 /// How long a release download may go without a byte before it fails (and is tried
 /// again, or later). Per read, so a slow transfer of gigabytes is not cut short.
-pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The HTTP client for everything that comes from a release (manifests, executables,
-/// backend packs and their libraries). A peer that stays connected and stops sending
-/// ends in an error after `read` ([`READ_TIMEOUT`]), never in a wait for ever.
-pub fn download_client(read: std::time::Duration) -> reqwest::Result<reqwest::Client> {
+/// The HTTP client for manifests and executables. A peer that stays connected and stops
+/// sending ends in an error after [`READ_TIMEOUT`], never in a wait for ever.
+fn download_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
         .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(read)
+        .read_timeout(READ_TIMEOUT)
         .build()
-}
-
-/// Delete what updates that never finished left in the program's folder `dir`: files and
-/// folders with the whole name of an attempt ([`Attempt`]) nobody works on, not written to
-/// for a day. An unpacked release with a name of before 0.8.0-beta.4 stays
-/// ([`old_staging`]): nothing but its name says what it is.
-fn sweep_staging(dir: &Path, now: std::time::SystemTime) -> std::io::Result<()> {
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
-    let old = old_staging(dir)?;
-    for row in [UPDATE_ARCHIVE, UPDATE_STAGING] {
-        for l in row.leftovers(dir)? {
-            if old.contains(&l.path)
-                || temp_names::is_held(dir, &UPDATE_STAGING, &l.of)
-                || !temp_names::untouched_for(&l.path, DAY, now)
-            {
-                continue;
-            }
-            let r = match row.kind {
-                temp_names::Kind::File => std::fs::remove_file(&l.path),
-                temp_names::Kind::Folder => std::fs::remove_dir_all(&l.path),
-            };
-            match r {
-                Ok(()) => tracing::info!("Deleted {} ({})", l.path.display(), row.what),
-                Err(e) => say_once::warn(&l.path, "delete", &e, "tried again at the next start"),
-            }
-        }
-    }
-    temp_names::drop_dead_locks(dir, &UPDATE_STAGING, DAY, now)
-}
-
-/// The unpacked releases in the program's folder `dir` that an update of before
-/// 0.8.0-beta.4 did not finish: kept and reported.
-pub fn old_staging(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let named = |of: &str| {
-        of.rsplit_once('-')
-            .is_some_and(|(_, id)| temp_names::is_id(id))
-    };
-    Ok(UPDATE_STAGING
-        .leftovers(dir)?
-        .into_iter()
-        .filter(|l| !named(&l.of))
-        .map(|l| l.path)
-        .collect())
 }
 
 impl Updater {
@@ -500,7 +438,7 @@ impl Updater {
         flavor: impl Into<String>,
     ) -> Self {
         Self {
-            client: download_client(READ_TIMEOUT).map_err(|e| e.to_string()),
+            client: download_client().map_err(|e| e.to_string()),
             manifest_url: manifest_url.into(),
             public_key: RELEASE_PUBLIC_KEY.into(),
             channel: resolve_channel(&channel.into(), bunko_core::VERSION).into(),
@@ -580,34 +518,29 @@ impl Updater {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(std::env::temp_dir);
-        self.stage_in(&dir, manifest, &artifact, std::time::SystemTime::now())
-            .await
+        if let Err(e) = auto::check_space(&dir, artifact.size.saturating_mul(4)) {
+            return Err(UpdateError::NoSpace(e));
+        }
+        self.stage_in(&dir, manifest, &artifact).await
     }
 
-    /// [`Updater::stage`] of `artifact` into the folder `dir`, first rid of what older
-    /// attempts left there. Every attempt has files of its own, and dropped at any point
-    /// it leaves none.
+    /// [`Updater::stage`] of `artifact` into the folder `dir`.
     async fn stage_in(
         &self,
         dir: &Path,
         manifest: &Manifest,
         artifact: &Artifact,
-        now: std::time::SystemTime,
     ) -> Result<Staged, UpdateError> {
-        if let Err(e) = sweep_staging(dir, now) {
-            say_once::warn(dir, "look through", &e, "nothing was deleted there");
-        }
-        if let Err(e) = auto::check_space(dir, artifact.size.saturating_mul(4)) {
-            return Err(UpdateError::NoSpace(e));
-        }
-        let files = Arc::new(StagedFiles::new(dir, &manifest.version)?);
+        let files = Arc::new(StagedFiles {
+            archive: dir.join(format!(".mokuro-bunko-update-{}.part", manifest.version)),
+            dir: dir.join(format!(".mokuro-bunko-update-{}.d", manifest.version)),
+        });
         self.download_verified(artifact, &files.archive).await?;
         let (f, kind, b) = (
             files.clone(),
             layout::Kind::of(&artifact.url),
             artifact.binary.clone(),
         );
-        // It owns the files too: nobody deletes them under it.
         let unpacked =
             tokio::task::spawn_blocking(move || layout::unpack(&f.archive, kind, &b, &f.dir))
                 .await
@@ -865,6 +798,12 @@ pub fn current_exe() -> std::io::Result<PathBuf> {
     Ok(exe)
 }
 
+/// Where [`backup_running`] keeps the executable an automatic update replaces, until the
+/// new release has proven itself (its backend pack loads).
+pub fn previous_exe_path() -> std::io::Result<PathBuf> {
+    Ok(previous_path_of(&current_exe()?))
+}
+
 fn previous_path_of(exe: &Path) -> PathBuf {
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     dir.join(format!(
@@ -895,77 +834,14 @@ fn companion_backups(plan: &layout::Plan) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-/// The files of one installed copy of the program, for an update and its rollback: this
-/// process's own ([`Installation::running`]), or a test's.
-#[derive(Debug, Clone)]
-pub struct Installation {
-    exe: PathBuf,
+/// Copy the running executable aside ([`previous_exe_path`]) before an update replaces
+/// it, the other copies in this install beside theirs, and Bunko's window beside it
+/// when there is one.
+pub fn backup_running() -> std::io::Result<PathBuf> {
+    backup_install(&current_exe()?)
 }
 
-impl Installation {
-    /// The one this process runs from.
-    pub fn running() -> std::io::Result<Installation> {
-        Ok(Installation {
-            exe: current_exe()?,
-        })
-    }
-
-    /// The one whose program is `exe`.
-    pub fn at(exe: impl Into<PathBuf>) -> Installation {
-        Installation { exe: exe.into() }
-    }
-
-    /// The program's folder.
-    pub fn dir(&self) -> &Path {
-        self.exe.parent().unwrap_or(Path::new("."))
-    }
-
-    /// Delete what updates that never finished left in the program's folder
-    /// ([`sweep_staging`]), if updates by this program install into it at all.
-    pub fn sweep_staging(&self, now: std::time::SystemTime) {
-        if !InstallKind::detect().can_apply() {
-            return;
-        }
-        if let Err(e) = sweep_staging(self.dir(), now) {
-            say_once::warn(self.dir(), "look through", &e, "nothing was deleted there");
-        }
-    }
-
-    /// Copy the program aside before an update replaces it, the other copies in this
-    /// install beside theirs, and Bunko's window beside it when there is one.
-    pub fn back_up(&self) -> std::io::Result<()> {
-        backup_install(&self.exe).map(drop)
-    }
-
-    /// Put the backed-up program (and copies) back in place (a rollback), and Bunko's
-    /// window as it was. A macOS app bundle is sealed again. Err: nothing changed.
-    pub fn restore(&self) -> std::io::Result<()> {
-        let prev = previous_path_of(&self.exe);
-        if !prev.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no previous executable at {}", prev.display()),
-            ));
-        }
-        if current_exe().is_ok_and(|running| running == self.exe) {
-            self_replace::self_replace(&prev)?;
-            let _ = std::fs::remove_file(&prev);
-        } else {
-            layout::replace_file(&prev, &self.exe)?;
-        }
-        let plan = layout::Plan::for_exe(&self.exe);
-        restore_companions(&plan);
-        plan.seal();
-        Ok(())
-    }
-
-    /// The new release proved itself: the backups are not needed any more.
-    pub fn drop_backups(&self) {
-        drop_backups(&layout::Plan::for_exe(&self.exe));
-    }
-}
-
-/// [`Installation::back_up`] of the install whose program is `exe`.
+/// [`backup_running`] for the install whose program is `exe`.
 pub fn backup_install(exe: &Path) -> std::io::Result<PathBuf> {
     let prev = previous_path_of(exe);
     let _ = std::fs::remove_file(&prev);
@@ -989,6 +865,26 @@ pub fn backup_install(exe: &Path) -> std::io::Result<PathBuf> {
     Ok(prev)
 }
 
+/// Put the backed-up executable (and copies) back in place of the running one (a
+/// rollback), and Bunko's window as it was. A macOS app bundle is sealed again.
+pub fn restore_previous() -> std::io::Result<()> {
+    let prev = previous_exe_path()?;
+    if !prev.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no previous executable at {}", prev.display()),
+        ));
+    }
+    self_replace::self_replace(&prev)?;
+    let _ = std::fs::remove_file(&prev);
+    if let Ok(exe) = current_exe() {
+        let plan = layout::Plan::for_exe(&exe);
+        restore_companions(&plan);
+        plan.seal();
+    }
+    Ok(())
+}
+
 /// The rollback of everything but the running program: its other copies, and Bunko's
 /// window: the kept one back in place, or, with none kept (the previous release had
 /// none here, or its copy could not be made), the update's taken away, so no window of
@@ -1010,6 +906,13 @@ fn restore_companions(plan: &layout::Plan) {
     if let Err(e) = r {
         tracing::warn!("rollback: {} not restored: {e}", plan.window.display());
         let _ = layout::retire_file(&plan.window);
+    }
+}
+
+/// The new release proved itself: the backups are not needed any more.
+pub fn drop_previous() {
+    if let Ok(exe) = current_exe() {
+        drop_backups(&layout::Plan::for_exe(&exe));
     }
 }
 
@@ -1288,136 +1191,6 @@ mod tests {
         assert_eq!(names(&dir), ["mokuro-bunko", window]);
     }
 
-    /// A release whose program is a bare file, on disk.
-    fn bare_release(dir: &Path, version: &str) -> (Manifest, Artifact) {
-        let program = dir.join("mokuro-bunko-new");
-        std::fs::write(&program, b"prog-2").unwrap();
-        let artifact = Artifact {
-            url: program.display().to_string(),
-            sha256: backend::sha256_file(&program).unwrap().0,
-            size: 6,
-            binary: "mokuro-bunko".into(),
-        };
-        let manifest = Manifest {
-            version: version.into(),
-            published_at: String::new(),
-            notes_url: String::new(),
-            artifacts: BTreeMap::new(),
-            docker: BTreeMap::new(),
-            backends: BTreeMap::new(),
-        };
-        (manifest, artifact)
-    }
-
-    fn id_names(dir: &Path) -> Vec<String> {
-        let id = |n: &String| n.rsplit_once('-').is_some_and(|(_, e)| e.len() > 16);
-        names(dir).into_iter().filter(id).collect()
-    }
-
-    /// Two attempts at one version have files of their own: one that ends takes nothing of
-    /// the other's, and each leaves nothing.
-    #[tokio::test]
-    async fn attempts_at_one_version_do_not_share_files() {
-        let src = tempfile::tempdir().unwrap();
-        let d = tempfile::tempdir().unwrap();
-        let (manifest, artifact) = bare_release(src.path(), "99.0.0");
-        let u = Updater::new("http://x", "stable", "lite");
-        let now = std::time::SystemTime::now();
-        let stage = || u.stage_in(d.path(), &manifest, &artifact, now);
-        let (a, b) = (stage().await.unwrap(), stage().await.unwrap());
-        assert_ne!(a.binary, b.binary);
-        drop(a);
-        assert_eq!(std::fs::read(&b.binary).unwrap(), b"prog-2");
-        b.discard();
-        assert_eq!(names(d.path()), Vec::<String>::new());
-    }
-
-    /// Dropped while the release is unpacked, the attempt leaves nothing: the unpacking
-    /// owns the files until it ends.
-    #[test]
-    fn a_dropped_attempt_goes_when_its_last_user_is_done() {
-        let d = tempfile::tempdir().unwrap();
-        let files = Arc::new(StagedFiles::new(d.path(), "99.0.0").unwrap());
-        let unpacking = files.clone();
-        std::fs::write(&files.archive, b"x").unwrap();
-        drop(files);
-        std::fs::create_dir_all(unpacking.dir.join("app")).unwrap();
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9 * 24 * 3600);
-        sweep_staging(d.path(), later).unwrap();
-        assert!(unpacking.dir.is_dir() && unpacking.archive.is_file());
-        drop(unpacking);
-        assert_eq!(names(d.path()), Vec::<String>::new());
-    }
-
-    /// What stopped attempts left beside the program goes when the next one is staged: by
-    /// its whole name, a day after the last write, unless somebody works on it. All else
-    /// stays, byte for byte.
-    #[tokio::test]
-    async fn staging_a_release_deletes_what_stopped_attempts_left() {
-        let src = tempfile::tempdir().unwrap();
-        let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
-        // Not one of ours, or not provably: near misses, and the unpacked release of an
-        // older program (whatever is in it).
-        let mine = [
-            "mokuro-bunko",
-            ".mokuro-bunko-previous",
-            "data/library/a.cbz",
-            ".mokuro-bunko-update-notes.part",
-            ".mokuro-bunko-update-2025-notes.d/a.txt",
-            ".mokuro-bunko-update-0.0.1.d/mokuro-bunko",
-            ".mokuro-bunko-update-0.0.1.d/my notes.txt",
-        ];
-        for m in mine {
-            std::fs::create_dir_all(dir.join(m).parent().unwrap()).unwrap();
-            std::fs::write(dir.join(m), m).unwrap();
-        }
-        let attempt = |version: &str| {
-            let f = StagedFiles::new(dir, version).unwrap();
-            std::fs::create_dir_all(f.dir.join("app")).unwrap();
-            std::fs::write(f.dir.join("app/mokuro-bunko"), b"x").unwrap();
-            std::fs::write(&f.archive, b"x").unwrap();
-            f
-        };
-        // Stopped: nobody has the lock any more, the files are there.
-        let stop = |mut f: StagedFiles| {
-            let gone = std::mem::replace(
-                &mut f._attempt,
-                Attempt::new(dir, &UPDATE_STAGING, "0.0.0").unwrap(),
-            );
-            gone.leave();
-            f.archive = dir.join("nothing");
-            f.dir = dir.join("nothing");
-        };
-        stop(attempt("0.0.1"));
-        stop(attempt("v0.0.2"));
-        std::fs::write(dir.join(".mokuro-bunko-update-0.0.1.part"), b"x").unwrap();
-        // A slow one is still at work.
-        let live = attempt("0.0.3");
-        let (manifest, artifact) = bare_release(src.path(), "99.0.0");
-        let u = Updater::new("http://x", "stable", "lite");
-        let now = std::time::SystemTime::now();
-        let staged = u.stage_in(dir, &manifest, &artifact, now).await.unwrap();
-        drop(staged);
-        assert_eq!(id_names(dir).len(), 3 * 3, "minutes old: {:?}", names(dir));
-        let later = now + std::time::Duration::from_secs(2 * 24 * 3600);
-        let staged = u.stage_in(dir, &manifest, &artifact, later).await.unwrap();
-        staged.discard();
-        assert_eq!(id_names(dir).len(), 3, "the live one: {:?}", names(dir));
-        assert!(live.dir.join("app/mokuro-bunko").is_file());
-        drop(live);
-        assert_eq!(id_names(dir), Vec::<String>::new());
-        assert!(!dir.join(".mokuro-bunko-update-0.0.1.part").exists());
-        for m in mine {
-            assert_eq!(std::fs::read(dir.join(m)).unwrap(), m.as_bytes(), "{m}");
-        }
-        assert_eq!(
-            old_staging(dir).unwrap(),
-            [dir.join(".mokuro-bunko-update-0.0.1.d")],
-            "reported"
-        );
-    }
-
     /// The client every updater has gives up on a peer that keeps the connection and
     /// stops sending. No clock is waited for: the time that passes is the runtime's.
     #[tokio::test]
@@ -1441,13 +1214,87 @@ mod tests {
     /// Without that client nothing is fetched, and the reason is said.
     #[tokio::test]
     async fn no_client_is_an_error_not_one_without_the_limit() {
-        let mut u = Updater::new("http://192.0.2.1/release.json", "stable", "lite");
+        let mut u = Updater::new("http://updates.test/release.json", "stable", "lite");
         u.client = Err("no TLS".into());
         let status = u.check().await;
         assert_eq!(
             status.error.as_deref(),
             Some("no HTTP client for downloads: no TLS")
         );
+    }
+
+    /// A slow download is not a stalled one: pieces that keep coming, each within the
+    /// limit, take as long as they take.
+    #[tokio::test]
+    async fn a_slow_download_that_keeps_coming_is_not_cut_short() {
+        use crate::test_server::{PIECES, Reply, Server};
+        let d = tempfile::tempdir().unwrap();
+        let (source, download) = (d.path().join("source"), d.path().join("download"));
+        let body = vec![b'x'; 4096];
+        std::fs::write(&source, &body).unwrap();
+        let server = Server::file(body.clone(), vec![Reply::Pieces]).await;
+        let artifact = Artifact {
+            url: server.url(),
+            sha256: backend::sha256_file(&source).unwrap().0,
+            size: body.len() as u64,
+            binary: "mokuro-bunko".into(),
+        };
+        let u = Updater::new(server.url(), "stable", "lite");
+        let pieces = async {
+            for n in 1..=PIECES {
+                server.next_piece();
+                let so_far = (body.len() / PIECES * n) as u64;
+                while std::fs::metadata(&download).map_or(0, |m| m.len()) < so_far {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                tokio::time::pause();
+                tokio::time::advance(READ_TIMEOUT * 5 / 6).await;
+                tokio::time::resume();
+            }
+        };
+        let (done, ()) = tokio::join!(u.download_verified(&artifact, &download), pieces);
+        done.unwrap();
+        assert_eq!(std::fs::read(&download).unwrap(), body);
+    }
+
+    /// An update given up at any point (the server stops) leaves nothing beside the
+    /// program: what is unpacked goes with the release, or, still unpacking, when that ends.
+    #[tokio::test]
+    async fn an_update_given_up_leaves_nothing_beside_the_program() {
+        let (src, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let program = src.path().join("mokuro-bunko-new");
+        std::fs::write(&program, b"prog-2").unwrap();
+        let artifact = Artifact {
+            url: program.display().to_string(),
+            sha256: backend::sha256_file(&program).unwrap().0,
+            size: 6,
+            binary: "mokuro-bunko".into(),
+        };
+        let manifest = Manifest {
+            version: "99.0.0".into(),
+            published_at: String::new(),
+            notes_url: String::new(),
+            artifacts: BTreeMap::new(),
+            docker: BTreeMap::new(),
+            backends: BTreeMap::new(),
+        };
+        let u = Updater::new("http://updates.test/release.json", "stable", "lite");
+        let staged = u.stage_in(d.path(), &manifest, &artifact).await.unwrap();
+        assert_eq!(std::fs::read(&staged.binary).unwrap(), b"prog-2");
+        drop(staged);
+        assert_eq!(names(d.path()), Vec::<String>::new());
+
+        let files = Arc::new(StagedFiles {
+            archive: d.path().join("a.part"),
+            dir: d.path().join("a.d"),
+        });
+        let unpacking = files.clone();
+        std::fs::write(&files.archive, b"x").unwrap();
+        drop(files);
+        std::fs::create_dir_all(unpacking.dir.join("app")).unwrap();
+        assert!(unpacking.archive.is_file());
+        drop(unpacking);
+        assert_eq!(names(d.path()), Vec::<String>::new());
     }
 
     #[test]

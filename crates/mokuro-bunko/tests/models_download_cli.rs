@@ -112,83 +112,43 @@ fn a_row_this_machine_cannot_run_is_not_a_failure() {
     assert!(!text.contains("FAILED"), "{text}");
 }
 
-/// `models prune`: the dry run and the real run speak of the same files and bytes, what
-/// is not a release's stays and is listed with its size until it is named, `doctor`
-/// counts it, and a server does the same when it starts.
+/// `models unused` names a model of an earlier release, the owner's file and their sizes;
+/// `doctor` points to it and lists what a stopped install left. Neither changes anything.
 #[test]
-fn prune_deletes_a_release_s_file_and_lists_the_owner_s() {
+fn unused_models_and_stopped_installs_are_listed_and_stay() {
     let env = Env::new();
-    env.write_config(
-        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: false\n",
-    );
+    env.write_config("ocr:\n  local_processing: false\n");
     let models = env.storage().join("models");
     let dir = models.join("vulkan").join("paddle-manga").join("webgpu");
     std::fs::create_dir_all(&dir).unwrap();
     // The smallest model file a release dropped, as it was.
     let old = dir.join("paddle-manga_webgpu_vision.json");
-    let put = || {
-        std::fs::create_dir_all(&dir).unwrap();
-        let text = "{\"layers\": 27, \"whole_max\": 1024, \"chunk\": 512}\n";
-        std::fs::write(&old, text).unwrap();
-    };
-    put();
+    let text = "{\"layers\": 27, \"whole_max\": 1024, \"chunk\": 512}\n";
+    std::fs::write(&old, text).unwrap();
     let mine = models.join("vulkan").join("notes.txt");
     std::fs::write(&mine, "mine").unwrap();
-    let run = |args: &[&str]| {
-        let out = env
-            .cmd()
-            .args(["models", "prune"])
-            .args(args)
-            .output()
-            .unwrap();
-        (out.status.success(), stdout(&out))
-    };
+    let staging = env.storage().join("backends").join(".staging-cpu");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("part"), "abcde").unwrap();
 
-    let (ok, dry) = run(&["--dry-run"]);
-    assert!(ok, "{dry}");
-    let line = format!("would delete {} (48 B)", old.display());
-    assert!(
-        dry.contains(&line) && dry.contains("To free: 48 B"),
-        "{dry}"
-    );
-    assert!(dry.contains(&format!("{} (4 B)", mine.display())), "{dry}");
-    assert!(old.is_file());
-    let (ok, real) = run(&[]);
-    assert!(ok, "{real}");
-    assert!(
-        real.contains(&format!("deleted {}", old.display())),
-        "{real}"
-    );
-    assert!(real.contains("Freed: 48 B"), "{real}");
-    assert!(!dir.exists() && mine.is_file());
-
-    let doctor = stdout(&env.cmd().arg("doctor").output().unwrap());
-    assert!(
-        doctor.contains("Left over") && doctor.contains("(4 B)"),
-        "{doctor}"
-    );
-
-    // At a start, off its way.
-    put();
-    let log = env.root().join("serve.log");
-    let mut cmd = env.std_cmd();
-    cmd.arg("serve");
-    let (running, _) = common::serve(cmd, log);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while old.exists() && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let out = env.cmd().args(["models", "unused"]).output().unwrap();
+    let said = stdout(&out);
+    assert!(out.status.success(), "{said}");
+    for line in [
+        format!("48 B  an earlier release's model: {}", old.display()),
+        format!("4 B  unknown file: {}", mine.display()),
+        "Total: 52 B, of it models of earlier releases: 48 B".into(),
+    ] {
+        assert!(said.contains(&line), "{line} is not in\n{said}");
     }
-    assert!(!old.exists(), "{}", running.log());
-    drop(running);
+    let doctor = stdout(&env.cmd().arg("doctor").output().unwrap());
+    assert!(doctor.contains("mokuro-bunko models unused"), "{doctor}");
+    let line = format!(
+        "{} (an unpacked OCR backend, not installed, 5 B, ",
+        staging.display()
+    );
+    assert!(doctor.contains(&line), "{doctor}");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
     assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
-
-    // Only what it lists, by its name.
-    let other = env.root().join("other.txt");
-    std::fs::write(&other, "x").unwrap();
-    let (ok, text) = run(&["--delete", other.to_str().unwrap()]);
-    assert!(!ok && text.contains("was not deleted"), "{text}");
-    assert!(other.is_file());
-    let (ok, text) = run(&["--delete", mine.to_str().unwrap()]);
-    assert!(ok && text.contains("(4 B)"), "{text}");
-    assert!(!mine.exists());
+    assert!(staging.join("part").is_file());
 }

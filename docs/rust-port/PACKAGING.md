@@ -152,7 +152,7 @@ Why these choices:
   with ONNX models is unavailable there, with no fallback), on Windows from
   `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (a portable copy uses its own
   `data\runtime\`, which `main` and `_env.cmd` name in `MOKURO_RUNTIME_CACHE`; copies of
-  other versions go a month after they were written) (held open against writes and deletion
+  other versions go a month after they were written, never through a link) (held open against writes and deletion
   from its digest check until it is loaded, loaded first with `LoadLibraryExW` searching
   only the program's folder and System32 for its C++ runtime DLLs, which the zip bundles
   beside the program). So
@@ -312,7 +312,7 @@ Docker); on Windows and macOS tray-icon + muda on a tao event loop.
 on Windows also the other of the pair (from the zip); on macOS the app bundle around it
 (`Info.plist`, `PkgInfo`, `Resources` from the disk image, mounted `-nobrowse`), sealed
 again with `codesign` once the staging folder is gone, and again when the previous
-release's backup leaves the bundle (`Installation::drop_backups`) or returns (`Installation::restore`).
+release's backup leaves the bundle (`drop_previous`) or returns (`restore_previous`).
 codesign writes the signed program as a new file, so a running copy is not disturbed.
 On every platform Bunko's window (`mokuro-bunko-window`, beside the program; on macOS
 in `Contents/MacOS`) follows the download: installed or replaced when the download has
@@ -561,8 +561,7 @@ worker (which has the pack open) is gone, the binary and the pack switch togethe
 worker starting meanwhile (a worker still running after 90 s fails the attempt with
 nothing switched; it is tried again later), the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
 new release's pack has loaded after the restart (`install-ocr --probe` in a child), and
-rolled back together when it does not. The marker (`.update.json`) stays until that is
-settled, so a start stopped halfway leaves it to the next. Opt-in automatic updates (`update.auto`,
+rolled back together when it does not. Opt-in automatic updates (`update.auto`,
 `processor.auto_update`) do the same unattended at a quiet moment
 (docs/configuration.md "Automatic updates"); a version's manifest is derived from
 `update.manifest_url` (`…/releases/download/v<ver>/release.json`), so a mirror must keep
@@ -960,17 +959,9 @@ with a `processor.yaml` and no library configuration.
    (`releases/download/v<ver>/release.json`; `MOKURO_BACKEND_MANIFEST` overrides), checks
    the signature with the compiled-in key and that it is the same version, downloads
    the parts into `<storage>/backends/.download/` (resuming), unpacks into
-   `.staging-<variant>-<attempt>`, verifies, fetches the `external` wheels from PyPI (resuming,
+   `.staging-<variant>`, verifies, fetches the `external` wheels from PyPI (resuming,
    sha256-checked) and unpacks just the listed files, creates the links, swaps the
-   staging dir into place, removes older packs of the variant and the downloads. What a
-   stopped one leaves is swept at each start and with This server's Remove, under the
-   install lock (`pack_removal::sweep`; the temporary names are one table,
-   `bunko_core::temp_names`). A staging folder has a name and a lock of its own for each
-   attempt, held until the pack is switched in; one nobody holds goes when nothing in it
-   was written for a day. A folder goes only when everything in it is a pack's by its
-   `pack.json`, never a pack an update keeps (`.prev-…`); the rest is kept and listed by
-   `models prune --dry-run` and counted by `doctor`. A `MOKURO_BACKENDS_DIR` without the
-   lock file is not swept: no install ran in it.
+   staging dir into place, removes older packs of the variant and the downloads.
 3. Checks the pack's host libraries (`ldconfig -p` + library dirs) and prints the
    package names for what is missing (Debian/Ubuntu and Arch).
 4. `models download` (skip with `--no-models`): the files of the enabled generations

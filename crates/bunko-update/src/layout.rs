@@ -273,8 +273,7 @@ impl Plan {
 
     /// Seal the bundles again ([`seal_bundle`]): after an update's files are in place
     /// and its staging folder is gone, and again when the previous release's backups
-    /// go ([`crate::Installation::drop_backups`]) or come back
-    /// ([`crate::Installation::restore`]).
+    /// go (`drop_previous`) or come back (`restore_previous`).
     pub fn seal(&self) {
         for b in &self.bundles {
             seal_bundle(b);

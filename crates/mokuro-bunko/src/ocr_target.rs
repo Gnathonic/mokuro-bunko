@@ -107,14 +107,6 @@ impl OcrTarget {
         self.engine_config(Backend::Auto).backends_dirs()
     }
 
-    /// What the OCR commands need to be told to work on this one again.
-    pub fn flag(&self) -> &'static str {
-        match self.role {
-            Role::Library => "",
-            Role::Processor => " --processor",
-        }
-    }
-
     pub fn describe(&self) -> String {
         match self.role {
             Role::Library => format!(
@@ -160,22 +152,6 @@ pub fn library_fallback_backends() -> Vec<PathBuf> {
     dirs.push(bunko_core::storage::default_storage_path().join("backends"));
     dirs.dedup();
     dirs
-}
-
-/// Every storage on this machine that may hold the marker of an update under way
-/// (`own` first, then the library's and the processor's): they may share one backends
-/// folder (`MOKURO_BACKENDS_DIR`), and a pack one of them keeps for a rollback stays.
-pub fn storages_here(own: &Path) -> Vec<PathBuf> {
-    let mut out = vec![own.to_path_buf()];
-    out.extend(
-        library_fallback_backends()
-            .iter()
-            .filter_map(|b| b.parent().map(Path::to_path_buf)),
-    );
-    let processor = machine::find_processor_config();
-    out.extend(processor_storage(processor.as_deref()).ok());
-    out.push(bunko_processor::config::default_storage_path());
-    out
 }
 
 /// The processor's storage from its config (the default storage without one).

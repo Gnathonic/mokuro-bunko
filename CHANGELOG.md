@@ -3,36 +3,15 @@
 ## [Unreleased]
 
 ### Added
-- **`mokuro-bunko models prune` deletes the models of earlier releases.** With
-  `--dry-run` it only lists them, and what else lies in the models, backends and
-  program folders that Bunko does not use and cannot tell for certain to be its own.
-  That stays until you delete it yourself, by name: `models prune --delete <path>`.
-  `doctor` says how much there is.
+- **`mokuro-bunko models unused` lists what in the models folder this release does not
+  use**, with sizes, and says which files are models of an earlier release. Updates on
+  Docker and by hand leave those behind. The command deletes nothing: the documentation
+  says how to free the space by hand.
+- **`doctor` lists what a stopped OCR install or update may have left behind**, with
+  sizes and ages, in the backends folder and beside the program. It deletes nothing
+  either.
 
 ### Fixed
-- **Old models no longer stay on disk after an update.** Model files a new release no
-  longer uses were deleted only when Bunko had installed the update itself. Now every
-  start deletes them, also on Docker and when you replaced the files by hand, on a
-  server and on a processor. A file is deleted only when its name and its content are
-  those of a model an earlier release downloaded; anything else in the models folder
-  stays and is listed. Before, updating could delete a file of your own there.
-- **Unfinished model downloads no longer take space for good.** Partly downloaded or
-  partly unpacked models that nothing goes on with are deleted when they are old.
-- **A stopped OCR install or update no longer leaves its files behind.** The next start
-  deletes them from the backends folder and beside the program, and Remove on the admin
-  page's This server card now deletes and counts them too. Folders that hold anything
-  else, and the pack an update keeps for going back, stay and are reported. If an
-  interrupted install had moved your only working OCR pack away, the next start puts it
-  back.
-- **An update that cannot be undone completely says so.** When the previous program or
-  its OCR pack could not be put back, the update was reported as successful and the
-  copies were deleted. Now they stay, the status says what is wrong, and the next start
-  tries again. A second update no longer replaces the pack another one still keeps for
-  going back.
-- **Stopping the server during the first start after an update is safe.** The next
-  start checks the update again, and can still go back to the previous release. Neither
-  that check nor the one before an update is installed waits for ever when a graphics
-  driver hangs.
 - **A stalled connection no longer blocks updates or stopping the server.** An update
   check or download that gets no more data fails and is tried again later, and the
   server stops without waiting for it. An automatic update that finds no quiet moment

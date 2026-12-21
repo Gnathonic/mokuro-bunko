@@ -69,11 +69,6 @@ fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
         crate::FLAVOR,
         cfg.library.url
     );
-    // Before anything opens a pack: one a stopped install had moved away comes back.
-    let backends =
-        EngineConfig::new(cfg.processor.storage.join("models"), Backend::Auto).backends_dir();
-    let storages = crate::ocr_target::storages_here(&cfg.processor.storage);
-    crate::pack_removal::at_start(&backends, true, &storages);
     // An automatic update the previous run made: check the new release's OCR backend
     // (a rollback restarts into the previous release and does not return).
     let processor_yaml = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
@@ -84,7 +79,9 @@ fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
         crate::autoupdate::after_restart(&cfg.processor.storage, cfg.processor.auto_update, || {
             crate::autoupdate::probe_child(&who)
         });
-    crate::model_prune::in_background(cfg.processor.storage.clone(), backends, true, storages);
+    if started.proven {
+        crate::autoupdate::prune_models(&cfg.processor.storage);
+    }
     // A Docker image or a package-managed install is updated from outside: with the
     // default (on) it must not even try, so it gets no installer.
     let self_updating = bunko_update::InstallKind::detect().can_apply();

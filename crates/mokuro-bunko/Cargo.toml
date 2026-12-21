@@ -115,8 +115,6 @@ mslnk = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
-# autoupdate's tests wait on a paused clock.
-tokio = { workspace = true, features = ["test-util"] }
 # server_machine's tests run a real OcrControl (it takes the DAV write locks).
 bunko-dav.workspace = true
 # processor-fake's test volume

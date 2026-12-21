@@ -6,15 +6,17 @@ mod cfgfile;
 mod cli;
 mod cmd;
 mod control;
+mod folder;
 mod gui;
 #[cfg(feature = "ocr")]
 mod hwdetect;
+mod leftovers;
 mod local_ocr;
 mod logging;
 mod machine;
 mod memory;
 #[cfg(feature = "ocr")]
-mod model_prune;
+mod model_report;
 mod no_args;
 #[cfg(feature = "ocr")]
 mod ocr_install;

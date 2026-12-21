@@ -308,9 +308,9 @@ exits non-zero when anything failed. If it fails:
   `Contents/Resources/ocr-offline`, when it holds a pack archive);
 - `mokuro-bunko models verify` re-checks every file; delete a damaged one
   (`MISMATCH`) and download again;
-- `mokuro-bunko models prune` deletes the models of earlier releases (every start does
-  too). With `--dry-run` it lists them and everything it keeps, such as files you put
-  there yourself; `--delete <path>` deletes one of the kept ones;
+- `mokuro-bunko models unused` lists files that this release does not use, such as
+  models of earlier releases, and `doctor` what a stopped install left:
+  [Freeing disk space by hand](configuration.md#freeing-disk-space-by-hand);
 - `MOKURO_MODELS_DOWNLOAD=0` forbids downloading (unset it); `doctor` then
   says `downloads are off (MOKURO_MODELS_DOWNLOAD)`.
 

@@ -542,9 +542,15 @@ fn portable_copy_keeps_its_data_next_to_it() {
         if let Some(cache) = cache {
             c.env("MOKURO_RUNTIME_CACHE", cache);
         }
-        common::stdout(&c.output().unwrap())
+        let out = common::stdout(&c.output().unwrap());
+        assert!(
+            out.lines()
+                .any(|l| l.contains("ONNX Runtime") && l.contains("providers:")),
+            "{out}"
+        );
     };
-    if doctor(None).contains("ONNX Runtime") {
+    if cfg!(all(feature = "ocr", target_arch = "x86_64")) {
+        doctor(None);
         assert!(data.join("runtime").join("onnxruntime").is_dir());
         assert!(!local.join("mokuro-bunko").join("onnxruntime").exists());
         let mine = env.root().join("mine");

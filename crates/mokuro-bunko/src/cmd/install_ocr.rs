@@ -34,10 +34,6 @@ use super::Ctx;
 use crate::cli::InstallOcrArgs;
 use crate::out::CmdResult;
 
-/// The lock two installs into one backends directory take (a background install of
-/// the server, of a processor on the same storage, a `install-ocr` by hand).
-pub const LOCK_FILE: &str = ".install.lock";
-
 #[cfg(not(feature = "ocr"))]
 pub fn run(ctx: &Ctx, args: InstallOcrArgs) -> CmdResult {
     let _ = (ctx, args);
@@ -55,11 +51,9 @@ mod full {
     use super::*;
     use crate::hwdetect;
     use crate::out::Fail;
-    use bunko_core::temp_names::{self, Attempt, BACKEND_DOWNLOAD, BACKEND_STAGING};
     use bunko_update::backend::{self as pack, BackendArtifact, PackManifest};
     use bunko_update::retry::Retry;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     /// `$MOKURO_BACKEND_MANIFEST`: release.json URL or path to use instead of this
     /// version's GitHub release (mirrors, tests). Its `.sig` must sit next to it.
@@ -74,6 +68,9 @@ mod full {
     /// pack): no Vulkan pack beside it. The background installer fetches that pack on
     /// its own, so a machine never waits for it and its failure is remembered.
     pub const NO_EXTRAS_ENV: &str = "MOKURO_INSTALL_NO_EXTRAS";
+    /// The lock two installs into one backends directory take (a background install of
+    /// the server, of a processor on the same storage, a `install-ocr` by hand).
+    pub const LOCK_FILE: &str = ".install.lock";
     /// Left in the backends directory by an install whose models did not all download
     /// (removed when they do): `--if-needed` then fetches them even though the pack is
     /// in place, so the background installer's retry finishes the job.
@@ -536,7 +533,7 @@ mod full {
                             },
                             variant
                         );
-                        remove_replaced(&root, &other);
+                        let _ = std::fs::remove_dir_all(&other);
                     }
                 }
             }
@@ -1490,7 +1487,7 @@ mod full {
             unsafe { std::env::set_var(bunko_engines::torch::PACK_ENV, dir) };
             let pipeline =
                 bunko_engines::EnginePipeline::new(ocr.engine_config(bunko_engines::Backend::Auto));
-            match probe_in_time(&pipeline) {
+            match probe_pipeline(&pipeline) {
                 Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
                 Err(e) => {
                     return fail(PackFailure::owner(
@@ -1523,12 +1520,6 @@ mod full {
             "Staging the {variant} backend pack of {version} in {}",
             root.display()
         );
-        // Neither an install nor a sweep of the folder's leftovers meanwhile.
-        let _lock = match lock_installs(root) {
-            Ok(l) => l,
-            Err(Fail::Error(e)) => return fail(PackFailure::retry(e)),
-            Err(e) => return fail(PackFailure::retry(format!("{e:?}"))),
-        };
         let rt = match crate::out::runtime() {
             Ok(rt) => rt,
             Err(e) => return fail(PackFailure::retry(format!("{e:?}"))),
@@ -1548,12 +1539,13 @@ mod full {
         };
         // Load it here, in the new release, and fetch the models with it.
         // SAFETY: no other thread reads the environment now (the runtime above is gone).
-        unsafe { std::env::set_var(bunko_engines::torch::PACK_ENV, &staged.staging.path) };
+        unsafe { std::env::set_var(bunko_engines::torch::PACK_ENV, &staged.staging) };
         let pipeline =
             bunko_engines::EnginePipeline::new(ocr.engine_config(bunko_engines::Backend::Auto));
-        match probe_in_time(&pipeline) {
+        match probe_pipeline(&pipeline) {
             Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
             Err(e) => {
+                let _ = std::fs::remove_dir_all(&staged.staging);
                 return fail(PackFailure::owner(
                     format!(
                         "its OCR backend ({variant} for {version}) does not load on this machine: {e}"
@@ -1565,6 +1557,7 @@ mod full {
             }
         }
         if let Err(e) = super::super::models::download(ocr, None) {
+            let _ = std::fs::remove_dir_all(&staged.staging);
             return fail(PackFailure::retry(format!(
                 "its models could not be fetched: {e}"
             )));
@@ -1573,34 +1566,12 @@ mod full {
             ok: true,
             pack: Some(StagedPackInfo {
                 root: root.to_path_buf(),
-                staging: StagingDir::hand_over(staged.staging),
+                staging: staged.staging,
                 name: staged.manifest.name,
                 variant,
             }),
             ..Default::default()
         }
-    }
-
-    /// [`probe_pipeline`], for `update prefetch`: when a driver does not answer, this says
-    /// so to the updater, in the words of a result, and ends this process.
-    fn probe_in_time(pipeline: &bunko_engines::EnginePipeline) -> Result<Vec<String>, String> {
-        use crate::autoupdate::{PROBE_WAIT, PrefetchResult, within};
-        let late = || {
-            let result = PrefetchResult {
-                message: Some(format!(
-                    "its OCR backend does not load on this machine: no answer within {} minutes",
-                    PROBE_WAIT.as_secs() / 60
-                )),
-                needs_owner: true,
-                action: Some(
-                    "This machine stays on its current release. Check 'mokuro-bunko doctor' and the GPU driver.".into(),
-                ),
-                ..Default::default()
-            };
-            println!("{}", serde_json::to_string(&result).unwrap_or_default());
-            std::process::exit(crate::autoupdate::PREFETCH_NEEDS_OWNER);
-        };
-        within(PROBE_WAIT, late, || probe_pipeline(pipeline))
     }
 
     /// `install-ocr --probe`: open the pack this role would use (or `dir`) here and
@@ -1652,9 +1623,6 @@ mod full {
         }
         Ok(lines)
     }
-
-    /// Every [`pack_platform`] packs are made for.
-    pub const PACK_PLATFORMS: [&str; 3] = ["linux-x64", "windows", "macos"];
 
     /// The pack platform of `target` in the archive names (`linux-x64`, `windows`,
     /// `macos`; xtask's `names::pack_platform`).
@@ -1767,76 +1735,31 @@ mod full {
         activate_staged(root, &staged).map_err(PackFailure::retry)
     }
 
-    /// The folder one attempt at an install unpacks into: `<root>/.staging-<variant>-<id>`,
-    /// its own, and held ([`Attempt`]) until the last one who works in it is done. It is
-    /// deleted then, unless the pack was switched in or handed over.
-    #[derive(Debug)]
-    pub struct StagingDir {
-        pub path: PathBuf,
-        attempt: Option<Attempt>,
-    }
-
-    impl StagingDir {
-        fn new(root: &Path, variant: &str) -> std::io::Result<StagingDir> {
-            let attempt = Attempt::new(root, &BACKEND_STAGING, variant)?;
-            Ok(StagingDir {
-                path: root.join(BACKEND_STAGING.name(&attempt.of)),
-                attempt: Some(attempt),
-            })
-        }
-
-        /// The pack stays for the process that waits for this one: its path.
-        fn hand_over(dir: Arc<StagingDir>) -> PathBuf {
-            let path = dir.path.clone();
-            // Nobody else works in it any more: this is the only one.
-            if let Some(attempt) = Arc::into_inner(dir).and_then(|mut d| d.attempt.take()) {
-                attempt.leave();
-            }
-            path
-        }
-    }
-
-    impl Drop for StagingDir {
-        fn drop(&mut self) {
-            if self.attempt.is_some() && self.path.exists() {
-                temp_names::delete_folder(&self.path);
-            }
-        }
-    }
-
-    /// A verified pack waiting in its [`StagingDir`].
+    /// A verified pack waiting in `<root>/.staging-<variant>`.
     #[derive(Debug, Clone)]
     pub struct StagedPack {
-        pub staging: Arc<StagingDir>,
+        pub staging: PathBuf,
         pub manifest: PackManifest,
     }
 
     /// Put a staged pack in place as `<root>/<name>` and remove the other packs of its
     /// variant (older releases).
     pub fn activate_staged(root: &Path, staged: &StagedPack) -> Result<PathBuf, String> {
-        let dir = pack::activate(&staged.staging.path, root, &staged.manifest.name)
+        let dir = pack::activate(&staged.staging, root, &staged.manifest.name)
             .map_err(|e| e.to_string())?;
         for (other, m) in pack::installed(root) {
             if m.variant == staged.manifest.variant && other != dir {
                 println!("Removing the old {}", other.display());
-                remove_replaced(root, &other);
+                let _ = std::fs::remove_dir_all(&other);
             }
         }
-        let _ = std::fs::remove_dir_all(root.join(BACKEND_DOWNLOAD.name("")));
+        let _ = std::fs::remove_dir_all(root.join(".download"));
         Ok(dir)
-    }
-
-    /// Delete a pack another one replaced: whole, or it stays whole and installed
-    /// ([`temp_names::remove_folder`]).
-    fn remove_replaced(root: &Path, dir: &Path) {
-        if let Err(e) = temp_names::remove_folder(root, dir) {
-            println!("Warning: {} could not be removed: {e}", dir.display());
-        }
     }
 
     /// Download (or take from `from`) release `version`'s pack for `variant`, check it
     /// (signature, sha256, every file, the host's requirements, the disk space) and
-    /// unpack it into a [`StagingDir`], without touching the installed packs.
+    /// unpack it into `<root>/.staging-<variant>`, without touching the installed packs.
     pub async fn stage(
         root: &Path,
         variant: &str,
@@ -1847,12 +1770,16 @@ mod full {
     ) -> Result<StagedPack, PackFailure> {
         let io = |e: std::io::Error| PackFailure::retry(format!("{}: {e}", root.display()));
         std::fs::create_dir_all(root).map_err(io)?;
-        let downloads = root.join(BACKEND_DOWNLOAD.name(""));
+        let downloads = root.join(".download");
         std::fs::create_dir_all(&downloads).map_err(io)?;
         // A stalled connection fails (and `pack::download` tries again) instead of
         // hanging. The read timeout is per read: no `.timeout()`, which would cap the
         // whole multi-gigabyte transfer.
-        let client = bunko_update::download_client(bunko_update::READ_TIMEOUT)
+        let client = reqwest::Client::builder()
+            .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .build()
             .map_err(PackFailure::retry)?;
         // The attempts of the release reads: the signed manifest, the pack's parts, the
         // NVIDIA wheels.
@@ -1954,14 +1881,17 @@ mod full {
             }
         };
 
-        let staging = Arc::new(StagingDir::new(root, variant).map_err(io)?);
+        let staging = root.join(format!(".staging-{variant}"));
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging).map_err(io)?;
+        }
         println!("Unpacking and verifying...");
         let staging2 = staging.clone();
         let manifest = bunko_core::mem::spawn_blocking(move || {
             pack::unpack_archive_progress(
                 &parts,
                 whole.as_ref().map(|(s, n)| (s.as_str(), *n)),
-                &staging2.path,
+                &staging2,
                 progress_in("unpacking".into(), Some(("unpacking", 0, 0))),
             )
         })
@@ -1969,6 +1899,7 @@ mod full {
         .map_err(PackFailure::retry)?
         .map_err(PackFailure::retry)?;
         if manifest.variant != variant || manifest.target != target {
+            let _ = std::fs::remove_dir_all(&staging);
             return Err(PackFailure::owner(
                 format!(
                     "the archive holds a {} pack for {}, not {variant} for {target}",
@@ -1978,6 +1909,7 @@ mod full {
             ));
         }
         if !bunko_engines::torch::abi::release_opens_pack(&manifest.bunko_version, version) {
+            let _ = std::fs::remove_dir_all(&staging);
             return Err(PackFailure::owner(
                 format!(
                     "the archive holds the backend pack of mokuro-bunko {}; release {version} opens the packs of {} to {version}",
@@ -1988,6 +1920,7 @@ mod full {
             ));
         }
         if let Some(f) = unmet_requirements(&manifest.requires, &hw) {
+            let _ = std::fs::remove_dir_all(&staging);
             return Err(f);
         }
 
@@ -2006,7 +1939,7 @@ mod full {
         for ext in &manifest.external {
             let (e2, st, inst) = (ext.clone(), staging.clone(), installed.clone());
             let reused =
-                bunko_core::mem::spawn_blocking(move || pack::reuse_external(&inst, &e2, &st.path))
+                bunko_core::mem::spawn_blocking(move || pack::reuse_external(&inst, &e2, &st))
                     .await
                     .map_err(PackFailure::retry)?
                     .unwrap_or(false);
@@ -2060,7 +1993,7 @@ mod full {
             .await
             .map_err(PackFailure::retry)?;
             let (e2, st) = (ext.clone(), staging.clone());
-            bunko_core::mem::spawn_blocking(move || pack::unpack_external(&dest, &e2, &st.path))
+            bunko_core::mem::spawn_blocking(move || pack::unpack_external(&dest, &e2, &st))
                 .await
                 .map_err(PackFailure::retry)?
                 .map_err(PackFailure::retry)?;

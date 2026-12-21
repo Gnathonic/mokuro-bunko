@@ -670,12 +670,12 @@ impl UpdateService {
             Vec::new(),
         );
         // A stop does not wait for the download: what it has so far goes (or, a switch
-        // that has begun, completes) and the next start begins again.
+        // that has begun, completes) and the next start begins again. New OCR work stays
+        // held for the rest of the stop: a switch may be moving the backend pack.
         let installed = tokio::select! {
             biased;
             r = deps.installer.install(latest.to_string()) => r,
             _ = stop.cancelled() => {
-                deps.quiet.drain(false).await;
                 info!("Automatic update to {latest}: called off, the server stops");
                 self.set_state("available", Some(latest), None, Vec::new());
                 return false;
@@ -1311,7 +1311,7 @@ mod tests {
         assert!(view.message.unwrap().contains("no quiet moment"));
     }
 
-    /// A stop does not wait for an install under way: it is dropped, with what it held.
+    /// A stop does not wait for an install under way: it is dropped.
     #[tokio::test(start_paused = true)]
     async fn a_stop_does_not_wait_for_an_install() {
         let (svc, log, _d) = stuck_service(false);
@@ -1322,17 +1322,25 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), svc.stop())
             .await
             .expect("the stop waited for the install");
-        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        assert_eq!(
+            log.get(),
+            ["drain true", "install 99.0.0"],
+            "still held: a switch may be under way"
+        );
         assert!(!svc.is_applying());
     }
 
     /// Nor for a check whose answer does not come.
     #[tokio::test(start_paused = true)]
     async fn a_stop_does_not_wait_for_a_check() {
-        struct Silent;
+        #[derive(Default)]
+        struct Silent(std::sync::atomic::AtomicUsize);
         impl UpdateSource for Silent {
             fn check(&self) -> BoxFuture<'_, UpdateStatus> {
-                Box::pin(std::future::pending())
+                Box::pin(async {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending().await
+                })
             }
             fn apply(&self) -> BoxFuture<'_, Result<String, String>> {
                 Box::pin(std::future::pending())
@@ -1340,12 +1348,22 @@ mod tests {
         }
         let mut config = Config::default();
         config.update.check = true;
-        let svc = UpdateService::new(Arc::new(Silent), Arc::new(RwLock::new(config)));
+        let source = Arc::new(Silent::default());
+        let svc = UpdateService::new(source.clone(), Arc::new(RwLock::new(config)));
         svc.start(CancellationToken::new());
         tokio::time::sleep(FIRST_CHECK_AFTER * 2).await;
+        assert_eq!(source.0.load(Ordering::SeqCst), 1, "asked, not answered");
+        assert!(
+            svc.inner.checking.try_lock().is_err(),
+            "one check at a time"
+        );
         tokio::time::timeout(Duration::from_secs(10), svc.stop())
             .await
             .expect("the stop waited for the check");
+        assert!(
+            svc.inner.checking.try_lock().is_ok(),
+            "the check is dropped"
+        );
     }
 
     /// "Update now" whose request goes away mid-install (the client closed the tab or a

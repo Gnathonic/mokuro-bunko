@@ -604,16 +604,9 @@ pub enum ModelsCmd {
         #[command(flatten)]
         target: OcrTargetArgs,
     },
-    /// Delete the models of earlier releases, which this one no longer uses. (A server or
-    /// a processor does the same when it starts.) What is not known to be one stays.
-    Prune {
-        /// Only say what would be deleted, and what else is there and stays
-        #[arg(long)]
-        dry_run: bool,
-        /// Delete this file or folder, one that --dry-run lists as kept (repeat for more);
-        /// nothing else is deleted then
-        #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
-        delete: Vec<std::path::PathBuf>,
+    /// List what is in <storage>/models that no build of this release uses, with whether
+    /// it is a model of an earlier release (reads those files whole). Deletes nothing.
+    Unused {
         #[command(flatten)]
         target: OcrTargetArgs,
     },

@@ -1215,10 +1215,7 @@ mod full {
         let config = m.config();
         let t = target(m, &config);
         let root = t.backends_dir();
-        let r = crate::pack_removal::remove_installed(
-            &root,
-            &crate::ocr_target::storages_here(&t.storage),
-        );
+        let r = crate::pack_removal::remove_installed(&root, super::dir_size);
         if !r.removed.is_empty() {
             // What the last worker said of its backend was about these packs.
             m.worker.clear_report();
@@ -1231,17 +1228,6 @@ mod full {
         for (name, why) in &r.failed {
             notes.push(format!(
                 "{name} could not be removed ({why}); it is left as it was."
-            ));
-        }
-        if !r.kept.is_empty() {
-            let name = |k: &crate::pack_removal::Kept| {
-                let name = k.path.file_name().unwrap_or_default().to_string_lossy();
-                format!("{name} ({})", crate::cmd::models::size(k.size))
-            };
-            notes.push(format!(
-                "Left in {} for you to look at: {}.",
-                root.display(),
-                r.kept.iter().map(name).collect::<Vec<_>>().join(", ")
             ));
         }
         Ok(json!({

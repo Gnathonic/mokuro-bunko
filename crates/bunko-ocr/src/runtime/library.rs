@@ -96,8 +96,10 @@ mod embedded {
 
     /// The copies of other versions in the cache folder `dir` last written over a month
     /// before `now`, and temporary copies over a day old that a stopped process left.
-    /// `current` is this version's file name. By age, so that two installed versions used
-    /// in turn do not write theirs again at every start.
+    /// `current` is this version's file name. Only names this program writes, and a
+    /// finished copy only when its bytes have the digest in its name: a changed one
+    /// stays. By age, so that two installed versions used in turn do not write theirs
+    /// again at every start.
     #[cfg(any(test, windows))]
     fn old_copies(
         dir: &std::path::Path,
@@ -105,31 +107,33 @@ mod embedded {
         now: std::time::SystemTime,
     ) -> Vec<std::path::PathBuf> {
         const DAY: u64 = 24 * 3600;
-        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        // `onnxruntime-<x.y.z>-<16 hex digits>.dll`
+        // As this program prints a number below `end`: no sign, no leading zero.
+        let number = |s: &str, end: u64| {
+            s.parse::<u64>()
+                .is_ok_and(|n| n < end && n.to_string() == s)
+        };
+        // The digest in `onnxruntime-<x.y.z>-<16 hex digits>.dll`.
         let library = |n: &str| {
-            n.strip_prefix("onnxruntime-")
-                .and_then(|n| n.strip_suffix(".dll"))
-                .and_then(|n| n.rsplit_once('-'))
-                .is_some_and(|(v, digest)| {
-                    v.split('.').count() == 3
-                        && v.split('.').all(number)
-                        && digest.len() == 16
-                        && digest
-                            .bytes()
-                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
+            let n = n.strip_prefix("onnxruntime-")?.strip_suffix(".dll")?;
+            let (version, digest) = n.rsplit_once('-')?;
+            (version.split('.').count() == 3
+                && version.split('.').all(|n| number(n, 1 << 32))
+                && digest.len() == 16
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| digest.to_string())
         };
         // `.<library>.<pid>.<nanoseconds>`
         let temporary = |n: &str| {
             let mut parts = n.rsplitn(3, '.');
             let (nanos, pid) = (parts.next(), parts.next());
-            nanos.is_some_and(number)
-                && pid.is_some_and(number)
+            nanos.is_some_and(|n| number(n, 1_000_000_000))
+                && pid.is_some_and(|n| number(n, 1 << 32))
                 && parts
                     .next()
                     .and_then(|n| n.strip_prefix('.'))
-                    .is_some_and(library)
+                    .is_some_and(|n| library(n).is_some())
         };
         let mut out: Vec<_> = std::fs::read_dir(dir)
             .into_iter()
@@ -137,7 +141,8 @@ mod embedded {
             .flatten()
             .filter(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let days = if name != current && library(&name) {
+                let digest = library(&name).filter(|_| name != current);
+                let days = if digest.is_some() {
                     30
                 } else if temporary(&name) {
                     1
@@ -150,6 +155,8 @@ mod embedded {
                             now.duration_since(t)
                                 .is_ok_and(|d| d.as_secs() >= days * DAY)
                         })
+                }) && digest.is_none_or(|digest| {
+                    std::fs::read(e.path()).is_ok_and(|b| sha256(&b).starts_with(&digest))
                 })
             })
             .map(|e| e.path())
@@ -159,9 +166,14 @@ mod embedded {
     }
 
     #[cfg(any(test, windows))]
-    fn digest_matches(bytes: &[u8]) -> bool {
+    fn sha256(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(bytes)) == SHA256
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    #[cfg(any(test, windows))]
+    fn digest_matches(bytes: &[u8]) -> bool {
+        sha256(bytes) == SHA256
     }
 
     #[cfg(target_os = "linux")]
@@ -242,11 +254,41 @@ mod embedded {
             ort::init_from(&path).map(drop).map_err(|e| e.to_string())?;
             drop(held);
             tracing::debug!(path = %path.display(), "ONNX Runtime {VERSION} loaded");
-            // One that another process runs with cannot be deleted: Windows refuses it.
-            for old in old_copies(&dir, &file_name(), std::time::SystemTime::now()) {
+            sweep(&dir, std::time::SystemTime::now());
+            Ok(())
+        }
+
+        /// Delete the [`old_copies`] in the cache folder `dir`, unless it or the folder
+        /// it is in is a link: both are held open meanwhile, so neither can be replaced
+        /// under it. A copy another process runs with cannot be deleted: Windows refuses.
+        pub(super) fn sweep(dir: &Path, now: std::time::SystemTime) {
+            let Some(_parent) = dir.parent().and_then(real_folder) else {
+                return;
+            };
+            let Some(_dir) = real_folder(dir) else {
+                return;
+            };
+            for old in old_copies(dir, &file_name(), now) {
                 let _ = std::fs::remove_file(old);
             }
-            Ok(())
+        }
+
+        /// The folder at `path`, open and not to be renamed or deleted while it is; none
+        /// when that is a link (a junction, a symbolic link).
+        fn real_folder(path: &Path) -> Option<File> {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .ok()?;
+            // Of the link itself, which is no folder.
+            f.metadata().is_ok_and(|m| m.is_dir()).then_some(f)
         }
 
         pub(super) fn file_name() -> String {
@@ -417,43 +459,76 @@ mod embedded {
         }
 
         /// Another version's copy goes after a month, a stopped write's after a day; this
-        /// version's never, and nothing else in the folder either.
+        /// version's never, and neither does anything else in the folder: a copy that was
+        /// changed, a name this program does not write.
         #[test]
-        fn old_copies_are_found_by_name_and_age() {
+        fn old_copies_are_found_by_name_digest_and_age() {
             let dir = tempfile::tempdir().unwrap();
-            let current = "onnxruntime-1.28.0-00112233445566ff.dll";
+            let digest = &sha256(b"x")[..16];
+            let current = format!("onnxruntime-1.28.0-{digest}.dll");
+            let old = format!("onnxruntime-1.27.0-{digest}.dll");
+            let temp = format!(".{current}.1234.5678");
             for n in [
-                current,
-                "onnxruntime-1.27.0-aaaaaaaaaaaaaaaa.dll",
-                ".onnxruntime-1.28.0-00112233445566ff.dll.1234.5678",
+                &current,
+                &old,
+                &temp,
+                "onnxruntime-1.26.0-aaaaaaaaaaaaaaaa.dll",
                 "onnxruntime-mine.dll",
-                "onnxruntime-1-backup.dll",
-                "onnxruntime-1-backup-aaaaaaaaaaaaaaaa.dll",
-                "onnxruntime-1.27-aaaaaaaaaaaaaaaa.dll",
-                "onnxruntime-1.27.0-AAAAAAAAAAAAAAAA.dll",
+                &format!("onnxruntime-1-backup-{digest}.dll"),
+                &format!("onnxruntime-1.27-{digest}.dll"),
+                &format!("onnxruntime-1.027.0-{digest}.dll"),
+                &format!("onnxruntime-1.27.0-{}.dll", digest.to_uppercase()),
+                &format!(".{current}.1234.1000000000"),
+                &format!(".{current}.4294967296.5678"),
+                &format!(".{current}.01234.5678"),
+                &format!(".{current}.5678"),
                 "onnxruntime.dll",
                 "notes.1.2",
             ] {
                 std::fs::write(dir.path().join(n), b"x").unwrap();
             }
+            std::fs::create_dir(dir.path().join(format!(".{current}.1.1"))).unwrap();
             let after = |days: u64| {
                 let now = std::time::SystemTime::now()
                     + std::time::Duration::from_secs(days * 24 * 3600 + 60);
-                old_copies(dir.path(), current, now)
+                old_copies(dir.path(), &current, now)
             };
-            let temp = dir
-                .path()
-                .join(".onnxruntime-1.28.0-00112233445566ff.dll.1234.5678");
+            let (old, temp) = (dir.path().join(old), dir.path().join(temp));
             assert!(after(0).is_empty());
             assert_eq!(after(1), std::slice::from_ref(&temp));
             assert_eq!(after(29), std::slice::from_ref(&temp));
-            assert_eq!(
-                after(30),
-                [
-                    temp,
-                    dir.path().join("onnxruntime-1.27.0-aaaaaaaaaaaaaaaa.dll")
-                ]
-            );
+            assert_eq!(after(30), [temp, old]);
+        }
+
+        /// Windows: a cache folder that is a link, or is in one, is left alone, whatever
+        /// the files behind it are called; the same files in a real one go.
+        #[cfg(windows)]
+        #[test]
+        fn a_linked_cache_folder_is_not_swept() {
+            let d = tempfile::tempdir().unwrap();
+            let name = format!("onnxruntime-1.27.0-{}.dll", &sha256(b"x")[..16]);
+            let real = d.path().join("real").join("onnxruntime");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join(&name), b"x").unwrap();
+            let junction = |link: &std::path::Path, to: &std::path::Path| {
+                let out = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .args([link, to])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            };
+            let later =
+                std::time::SystemTime::now() + std::time::Duration::from_secs(40 * 24 * 3600);
+            let linked = d.path().join("linked");
+            std::fs::create_dir(&linked).unwrap();
+            junction(&linked.join("onnxruntime"), &real);
+            windows::sweep(&linked.join("onnxruntime"), later);
+            junction(&d.path().join("parent"), &d.path().join("real"));
+            windows::sweep(&d.path().join("parent").join("onnxruntime"), later);
+            assert!(real.join(&name).is_file());
+            windows::sweep(&real, later);
+            assert!(!real.join(&name).exists());
         }
 
         /// Windows: the names written are the names swept, and the portable launcher's
@@ -462,7 +537,7 @@ mod embedded {
         #[test]
         fn the_cache_folder_and_its_names() {
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(windows::file_name()), b"x").unwrap();
+            std::fs::write(dir.path().join(windows::file_name()), LIB).unwrap();
             let later =
                 std::time::SystemTime::now() + std::time::Duration::from_secs(40 * 24 * 3600);
             assert_eq!(old_copies(dir.path(), "another", later).len(), 1);

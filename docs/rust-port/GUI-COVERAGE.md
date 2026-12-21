@@ -196,10 +196,8 @@ front (`--config`).
 | `models download` | [OCR hardware](/_admin#server) → Engines and models → Download missing; [OCR & models](/app/settings/ocr) → Download |
 | `models download --engine` | [OCR & models](/app/settings/ocr) → Engine; a server fetches what its enabled generations use |
 | `models download --processor` | [OCR & models](/app/settings/ocr) → Download |
-| `models prune` | Automatic at every start; by hand CLI-only because it only repeats that |
-| `models prune --dry-run` | CLI-only because it lists what `models prune` would delete and what it keeps |
-| `models prune --delete` | CLI-only because it deletes what nothing proves to be Bunko's: the owner names each path |
-| `models prune --processor` | Automatic at every start; by hand CLI-only because it only repeats that |
+| `models unused` | CLI-only because it only lists; what to delete is decided and done by hand |
+| `models unused --processor` | CLI-only because it only lists; what to delete is decided and done by hand |
 | `models verify` | [OCR hardware](/_admin#server) → Engines and models → Verify; [OCR & models](/app/settings/ocr) → Verify them |
 | `models verify --processor` | [OCR & models](/app/settings/ocr) → Verify them |
 
