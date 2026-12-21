@@ -83,7 +83,8 @@ async fn the_report_counts_names_and_removes_nothing() {
     let library = dir.path().join("library");
     let later = SystemTime::now() + 2 * LEFTOVER_AGE;
     let file = |rel: String| -> PathBuf {
-        let path = dir.path().join(rel);
+        // The host's own separators, as the report shows them.
+        let path = dir.path().join(rel.split('/').collect::<PathBuf>());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [0u8; 100_000]).unwrap();
         path

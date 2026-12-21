@@ -921,10 +921,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = cloud_config(dir.path(), LibraryBackend::Local);
         let left = [
-            dir.path().join("library/S/.V.cbz.upload-0123456789ab.tmp"),
-            dir.path()
-                .join("users/ann/.goals.json.upload-0123456789ab.tmp"),
-        ];
+            ["library", "S", ".V.cbz.upload-0123456789ab.tmp"],
+            ["users", "ann", ".goals.json.upload-0123456789ab.tmp"],
+        ]
+        .map(|rel| dir.path().join(rel.iter().collect::<std::path::PathBuf>()));
         let row = || {
             let mut rows = checks(&c).into_iter();
             rows.find(|r| r.label == "Interrupted uploads")

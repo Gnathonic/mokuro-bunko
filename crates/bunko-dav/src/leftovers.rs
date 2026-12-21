@@ -73,7 +73,8 @@ pub fn find(roots: &[PathBuf], now: SystemTime) -> Leftovers {
                 Ok(t)
                     if t.is_file() && entry.file_name().to_str().is_some_and(is_staged_upload) =>
                 {
-                    match entry.metadata() {
+                    // Not the listing's: on Windows that can be behind the file.
+                    match fs::symlink_metadata(&path) {
                         Ok(meta) => {
                             let old = meta.modified().is_ok_and(|t| {
                                 now.duration_since(t).is_ok_and(|a| a >= LEFTOVER_AGE)
