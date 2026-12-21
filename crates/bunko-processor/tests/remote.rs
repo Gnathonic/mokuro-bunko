@@ -1190,7 +1190,12 @@ async fn a_volume_that_never_reached_the_runner_of_a_closed_session_goes_back_on
 async fn a_volume_still_downloaded_as_the_runner_dies_is_not_its_failure() {
     let dir = tempfile::tempdir().unwrap();
     let (url, lib) = library(Mode::Backlog(2), true, 200).await;
-    lib.0.lock().stalled_get = Some(2);
+    {
+        let mut l = lib.0.lock();
+        // (One page: the hold is before it, and so before the runner dies.)
+        l.archive = common::volume(1, 10_000);
+        l.stalled_get = Some(2);
+    }
     let (hold, fatal) = (Arc::new(AtomicBool::new(true)), "v1".to_string());
     let fake = FakeConfig {
         hold: Some(hold.clone()),
