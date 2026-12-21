@@ -18,11 +18,7 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
         println!("Startup validation failed: {msg}");
         std::process::exit(2);
     }
-    crate::logging::init_server(
-        &config.storage.base_path,
-        args.verbose,
-        bunko_control::console::from_env(),
-    );
+    crate::logging::init_server(&config.storage.base_path, args.verbose);
     for w in &config.warnings {
         warn!("{w}");
     }

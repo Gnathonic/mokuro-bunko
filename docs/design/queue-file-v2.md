@@ -241,8 +241,7 @@ This replaces "a done entry never precedes its sidecar".
 
 A job that is no longer owed is removed from series S only when S is **settled**:
 - no live Deferred `Ocr` or `Compiler` op under S is left in the outbox; and
-- no `schedule_series_regeneration` timer is pending for S (`library/runtime.rs:517`). This needs a new accessor `series_regeneration_pending(title)`; and
-- the last publication of S's `series.json` did not fail: it was written, found unchanged, or found to be gone with its volumes. A failure (a refused path, a library that could not be read) holds S until the retry succeeds, and no other series.
+- no `schedule_series_regeneration` timer is pending for S (`library/runtime.rs:517`). This needs a new accessor `series_regeneration_pending(title)`.
 
 Until then the job renders as `r`, with its published `t0` and `e = max(published e, now)`. The reader shows "finishing".
 
@@ -260,7 +259,7 @@ So by the time a job disappears, the store already has the sidecar **and** the `
 
 ### 5.4 Over HTTP on a local library
 
-There is no outbox, so settled means that no regeneration timer is pending for S and that its last publication did not fail.
+There is no outbox, so settled means only that no regeneration timer is pending for S.
 
 ---
 

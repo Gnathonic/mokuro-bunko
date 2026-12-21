@@ -1,15 +1,15 @@
 //! Logging: console (INFO, DEBUG with `-v`) plus `<storage>/logs/server.log` rotated at
-//! 2 MiB with 5 backups (0.5.2 `logging_setup.py`). An instance whose console is a file
-//! ([`bunko_control::console`]) logs only warnings there, and the rest too for as long as
-//! `server.log` cannot be written.
+//! 2 MiB with 5 backups (0.5.2 `logging_setup.py`). An instance whose starter put its
+//! console in a file ([`CONSOLE_LOG_ENV`]) logs only warnings there, and the rest for as
+//! long as `server.log` cannot be written.
 
-use std::fs::File;
+use bunko_control::types::CONSOLE_LOG_ENV;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -30,19 +30,18 @@ struct Rotating {
 }
 
 impl RotatingFile {
-    /// The writer of the file at `path`, and whether it could be opened. One that could
-    /// not is tried again with every line.
-    pub fn new(path: PathBuf) -> (Self, io::Result<()>) {
-        let mut rotating = Rotating {
-            path,
-            file: None,
-            size: 0,
-        };
-        let opened = rotating.open();
-        let file = Self {
-            inner: Arc::new(Mutex::new(rotating)),
-        };
-        (file, opened)
+    pub fn new(path: PathBuf) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Rotating {
+                path,
+                file: None,
+                size,
+            })),
+        })
     }
 }
 
@@ -60,22 +59,17 @@ impl Rotating {
         Ok(())
     }
 
-    fn open(&mut self) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = bunko_control::console::append(&self.path)?;
-        self.size = file.metadata()?.len();
-        self.file = Some(file);
-        Ok(())
-    }
-
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.size + buf.len() as u64 > MAX_BYTES && self.size > 0 {
             self.rotate()?;
         }
         if self.file.is_none() {
-            self.open()?;
+            self.file = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
         }
         let n = self
             .file
@@ -145,21 +139,11 @@ pub fn init_worker(verbose: bool) {
         .try_init();
 }
 
-/// The console's filter when `MOKURO_LOG` names none. `duplicate`: the console is a file
-/// nobody watches, and `server.log` has every line already.
-fn console_filter(verbose: bool, duplicate: bool) -> &'static str {
-    match (verbose, duplicate) {
-        (true, _) => "debug,hyper=warn,h2=warn,ort=warn",
-        (false, false) => "info,hyper=warn,h2=warn,ort=warn",
-        (false, true) => "warn",
-    }
-}
-
-/// `server.log`, with the console for the lines it does not take. `fallback`: where a
-/// line goes that the file refused and that the console does not show by itself.
+/// `server.log`, with the console for the lines it does not take.
 #[derive(Clone)]
 struct LogFile<W> {
     file: RotatingFile,
+    /// Where a line goes that the file refused and the console does not show by itself.
     fallback: Option<W>,
 }
 
@@ -169,10 +153,7 @@ struct Line<W> {
     fallback: Option<W>,
 }
 
-impl<'a, W> MakeWriter<'a> for LogFile<W>
-where
-    W: MakeWriter<'a> + Clone + 'a,
-{
+impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for LogFile<W> {
     type Writer = Line<W::Writer>;
 
     fn make_writer(&'a self) -> Self::Writer {
@@ -184,13 +165,10 @@ where
 
     fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
         // A warning is on the console already.
-        let fallback = self
-            .fallback
-            .as_ref()
-            .filter(|_| *meta.level() > tracing::Level::WARN);
+        let shown = *meta.level() <= tracing::Level::WARN;
         Line {
+            fallback: self.make_writer().fallback.filter(|_| !shown),
             file: self.file.make_writer(),
-            fallback: fallback.map(|w| w.make_writer_for(meta)),
         }
     }
 }
@@ -211,73 +189,68 @@ impl<W: Write> Write for Line<W> {
     }
 }
 
-/// Console + rotating file for `serve` / `processor serve`. `console_file`: the file this
-/// process's stdout and stderr go to, when it was started without a terminal by
-/// something that says so ([`bunko_control::console::from_env`]); never merely "stdout is
-/// no terminal", which holds under Docker and systemd too, where the console is the log.
-pub fn init_server(storage: &Path, verbose: bool, console_file: Option<PathBuf>) {
-    let (file, opened) = RotatingFile::new(storage.join("logs").join(SERVER_LOG_NAME));
-    let asked = EnvFilter::try_from_env("MOKURO_LOG").ok();
-    // A console file gets stderr: launchd keeps only that one.
-    let (writer, ansi) = match &console_file {
-        Some(_) => (BoxMakeWriter::new(io::stderr), false),
-        None => (
-            BoxMakeWriter::new(io::stdout),
-            std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
-        ),
-    };
-    let quiet = console_file.is_some();
-    let _ = tracing_subscriber::registry()
-        .with(layers(
-            file,
-            writer,
-            io::stderr,
-            ansi,
-            asked,
-            verbose,
-            quiet,
-        ))
-        .try_init();
-    if let Err(e) = opened {
-        tracing::warn!(
-            "Could not open the log file under {}: {e} (its lines go to the console until it can be written)",
-            storage.display()
-        );
-    }
-}
-
-/// The two logs. `asked`: `MOKURO_LOG`, which decides alone what the console shows, as
-/// `verbose` does. `quiet`: else it shows warnings only, and through `fallback` what the
-/// file did not take.
-fn layers<S, C, F>(
+/// `server.log`'s layer and the console's. `asked`: `MOKURO_LOG`, which decides alone what
+/// the console shows, as `verbose` does. `captured`: else the console shows warnings, and
+/// what the file did not take.
+fn file_and_console<S, W>(
     file: RotatingFile,
-    console: C,
-    fallback: F,
-    ansi: bool,
+    console: W,
     asked: Option<EnvFilter>,
     verbose: bool,
-    quiet: bool,
+    captured: bool,
 ) -> impl tracing_subscriber::Layer<S>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + Send + Sync,
-    C: for<'a> MakeWriter<'a> + Send + Sync + 'static,
-    F: for<'a> MakeWriter<'a> + Clone + Send + Sync + 'static,
+    W: for<'a> MakeWriter<'a> + Clone + Send + Sync + 'static,
 {
-    let file = LogFile {
-        file,
-        fallback: (quiet && !verbose && asked.is_none()).then_some(fallback),
-    };
-    let console_filter = asked.unwrap_or_else(|| EnvFilter::new(console_filter(verbose, quiet)));
-    let console = tracing_subscriber::fmt::layer()
-        .with_target(true)
-        .with_ansi(ansi)
-        .with_writer(console)
-        .with_filter_reload_free(console_filter);
+    let quiet = captured && !verbose && asked.is_none();
     let file = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(file)
+        .with_writer(LogFile {
+            file,
+            fallback: quiet.then(|| console.clone()),
+        })
         .with_filter_reload_free(EnvFilter::new("info,hyper=warn,ort=warn"));
+    let console_filter = match asked {
+        _ if quiet => EnvFilter::new("warn"),
+        asked => asked.unwrap_or_else(|| default_console(verbose)),
+    };
+    let console = tracing_subscriber::fmt::layer()
+        .with_target(true)
+        .with_writer(console)
+        .with_filter_reload_free(console_filter);
     tracing_subscriber::Layer::and_then(console, file)
+}
+
+fn default_console(verbose: bool) -> EnvFilter {
+    let console_level = if verbose { "debug" } else { "info" };
+    EnvFilter::new(format!("{console_level},hyper=warn,h2=warn,ort=warn"))
+}
+
+/// Console + rotating file for `serve` / `processor serve`.
+pub fn init_server(storage: &Path, verbose: bool) {
+    let asked = EnvFilter::try_from_env("MOKURO_LOG").ok();
+    // Never merely "stdout is no terminal": that holds under Docker and systemd too,
+    // where the console is the log.
+    let captured = std::env::var_os(CONSOLE_LOG_ENV).is_some_and(|v| !v.is_empty());
+    let path = storage.join("logs").join(SERVER_LOG_NAME);
+    match RotatingFile::new(path) {
+        Ok(file) => {
+            let _ = tracing_subscriber::registry()
+                .with(file_and_console(file, io::stdout, asked, verbose, captured))
+                .try_init();
+        }
+        Err(e) => {
+            let console = tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_filter_reload_free(asked.unwrap_or_else(|| default_console(verbose)));
+            let _ = tracing_subscriber::registry().with(console).try_init();
+            tracing::warn!(
+                "Could not create log file under {}: {e} (console logging only)",
+                storage.display()
+            );
+        }
+    }
 }
 
 trait FilterExt<S>: Sized {
@@ -318,7 +291,7 @@ mod tests {
         }
     }
 
-    /// Log through [`layers`] into `path` and a console; how often each has each word
+    /// Log through [`file_and_console`] into `path` and a console; how often each has each word
     /// `log` was asked to write.
     struct Logged {
         path: PathBuf,
@@ -327,20 +300,18 @@ mod tests {
     }
 
     impl Logged {
-        fn new(path: &Path, asked: Option<&str>, verbose: bool, quiet: bool) -> Logged {
+        fn new(path: &Path, asked: Option<&str>, verbose: bool, captured: bool) -> Logged {
             let console = Console::default();
             let writer = {
                 let console = console.clone();
                 move || console.clone()
             };
-            let layers = layers(
-                RotatingFile::new(path.to_path_buf()).0,
-                writer.clone(),
+            let layers = file_and_console(
+                RotatingFile::new(path.to_path_buf()).unwrap(),
                 writer,
-                false,
                 asked.map(EnvFilter::new),
                 verbose,
-                quiet,
+                captured,
             );
             Logged {
                 path: path.to_path_buf(),
@@ -444,8 +415,7 @@ mod tests {
     fn rotates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.log");
-        let (rf, opened) = RotatingFile::new(path.clone());
-        opened.unwrap();
+        let rf = RotatingFile::new(path.clone()).unwrap();
         let mut w = rf.make_writer();
         let chunk = vec![b'x'; 512 * 1024];
         for _ in 0..12 {
