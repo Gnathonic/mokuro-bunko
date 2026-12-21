@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use bunko_dav::leftovers::{self, LEFTOVER_AGE};
+use bunko_dav::leftovers::{self, Inventory, LEFTOVER_AGE};
 use bunko_dav::{DavConfig, HistoryLimits, corrections_without_volume};
 use common::Env;
+use futures_util::StreamExt;
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const VOL: &str = "/mokuro-reader/series/vol1.cbz";
@@ -24,6 +25,52 @@ fn old(path: PathBuf, age: Duration) -> PathBuf {
     let file = std::fs::File::options().write(true).open(&path).unwrap();
     file.set_modified(SystemTime::now() - age).unwrap();
     path
+}
+
+/// As if Bunko had been writing `temp` when it stopped.
+fn on_record(env: &Env, temp: &Path) {
+    let users = env.base.join("users");
+    Inventory::new(env.base.join("unfinished"), env.lib(""), users)
+        .record(temp)
+        .keep();
+}
+
+fn records(env: &Env) -> usize {
+    std::fs::read_dir(env.base.join("unfinished")).map_or(0, |d| d.count())
+}
+
+/// A PUT whose body stops half way, and then the whole server: its future is never
+/// polled nor dropped again. The new server, and the staging file left.
+async fn hard_stop(env: Env, user: &str, path: &str) -> (Env, PathBuf) {
+    let before = files(&env.base);
+    let body = futures_util::stream::iter([Ok::<_, std::io::Error>("half")])
+        .chain(futures_util::stream::pending());
+    let req = http::Request::builder()
+        .method("PUT")
+        .uri(path)
+        .header("host", "localhost")
+        .header("content-length", "10")
+        .body(axum::body::Body::from_stream(body))
+        .unwrap();
+    let ctx = env.ctx(Some(user));
+    let mut put = Box::pin(async { env.dav.handle(req, ctx).await });
+    let temp = loop {
+        assert!(futures_util::poll!(&mut put).is_pending(), "{path}");
+        let new = files(&env.base);
+        if let Some((temp, _)) = new
+            .iter()
+            .find(|(p, bytes)| !before.contains_key(*p) && *bytes == b"half")
+        {
+            break temp.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    std::mem::forget(put);
+    let Env { dir, base, .. } = env;
+    let env = Env::with_base(dir, base);
+    let file = std::fs::File::options().write(true).open(&temp).unwrap();
+    file.set_modified(SystemTime::now() - 2 * DAY).unwrap();
+    (env, temp)
 }
 
 fn start(env: &Env) {
@@ -60,8 +107,6 @@ async fn a_start_removes_what_cut_short_writes_left_and_nothing_else() {
             env.lib(&upload("top.cbz", round)),
             env.lib(".catalog.json.compile-abcd1234.tmp"),
             series.join(upload("vol2.cbz", round)),
-            series.join(leftovers::ocr_rename_name("vol1.mokuro")),
-            series.join(leftovers::ocr_upgrade_name("vol1.mokuro")),
             series.join(leftovers::cover_name([round; 8])),
             series.join(".series.json.compile-abcd1234.tmp"),
             users.join(upload("volume-data.json", round)),
@@ -71,9 +116,22 @@ async fn a_start_removes_what_cut_short_writes_left_and_nothing_else() {
                 .join(upload("vol1.edit.mokuro", round)),
         ]
     };
+    // Not on record: Bunko cannot know that it made them.
+    old(series.join(upload("vol2.cbz", 99)), 9 * DAY);
+    old(users.join(upload("volume-data.json", 99)), 9 * DAY);
+    old(
+        series.join(leftovers::ocr_rename_name("vol1.mokuro")),
+        9 * DAY,
+    );
+    old(
+        series.join(leftovers::ocr_upgrade_name("vol1.mokuro")),
+        9 * DAY,
+    );
     // In progress: a minute old, or a copy that carries the time of its source.
-    old(series.join(upload("vol4.cbz", 0)), Duration::from_secs(60));
-    old(series.join(leftovers::copy_name("vol3.cbz")), 9 * DAY);
+    let young = upload("vol4.cbz", 0);
+    on_record(&env, &old(series.join(young), Duration::from_secs(60)));
+    let copy = leftovers::copy_name("vol3.cbz");
+    on_record(&env, &old(series.join(copy), 9 * DAY));
     old(
         series.join(leftovers::ocr_result_name("vol1.mokuro")),
         9 * DAY,
@@ -115,8 +173,15 @@ async fn a_start_removes_what_cut_short_writes_left_and_nothing_else() {
             .join(leftovers::ocr_upgrade_name("vol1.edit.mokuro")),
     ];
     for path in elsewhere {
-        old(path, 9 * DAY);
+        on_record(&env, &old(path, 9 * DAY));
     }
+    // A record that names a file of the owner's, or one outside.
+    on_record(&env, &series.join("vol1.cbz"));
+    let unfinished = env.base.join("unfinished");
+    let entry = |n: u8| unfinished.join(format!("{n:016x}"));
+    std::fs::write(entry(1), "library/../library/manga1.cbz\n").unwrap();
+    std::fs::write(entry(2), "users/../../elsewhere\n").unwrap();
+    std::fs::write(unfinished.join("notes.txt"), "mine").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -131,23 +196,87 @@ async fn a_start_removes_what_cut_short_writes_left_and_nothing_else() {
     let kept = files(env.dir.path());
 
     for rounds in [1, 3] {
-        let mut made = 0;
+        let (mut made, mut recorded) = (0, 0);
         for round in 1..=rounds {
             for path in ours(round) {
                 made += usize::from(!path.exists());
-                old(path, LEFTOVER_AGE + Duration::from_secs(60));
+                let path = old(path, LEFTOVER_AGE + Duration::from_secs(60));
+                let name = path.file_name().unwrap().to_string_lossy();
+                if name.contains(".upload-") {
+                    on_record(&env, &path);
+                    recorded += 1;
+                }
             }
         }
         // A walk that only counts (a cloud library, doctor) removes nothing.
         env.dav.overlays().start_walk(false);
-        let found = leftovers::in_library(&env.lib("")).len()
-            + leftovers::in_users(&env.base.join("users")).len();
-        assert_eq!(found, made);
-        assert_eq!(files(env.dir.path()).len(), kept.len() + made);
+        assert_eq!(files(env.dir.path()).len(), kept.len() + made + recorded);
         start(&env);
         assert_eq!(files(env.dir.path()), kept);
     }
     assert_eq!(env.dav.write_locks().held_count(), 0);
+}
+
+/// An upload the server was stopped in the middle of, in each place that takes one: the
+/// next start removes its file and its record, and nothing without one.
+#[tokio::test]
+async fn a_start_removes_the_uploads_a_hard_stop_cut_short() {
+    let mut env = Env::new();
+    std::fs::create_dir_all(env.base.join("users/reader/history/dev")).unwrap();
+    let kept = files(&env.base);
+    let paths = [
+        ("admin", "/mokuro-reader/top.cbz"),
+        ("admin", "/mokuro-reader/series/vol2.cbz"),
+        ("reader", "/mokuro-reader/volume-data.json"),
+        ("reader", "/mokuro-reader/history/dev/a.events"),
+        ("reader", EDIT),
+    ];
+    for rounds in [1, 3] {
+        let mut temps = Vec::new();
+        for _ in 0..rounds {
+            for (user, path) in paths {
+                let (next, temp) = hard_stop(env, user, path).await;
+                env = next;
+                temps.push(temp);
+            }
+        }
+        assert_eq!(records(&env), temps.len());
+        start(&env);
+        assert_eq!(files(&env.base), kept);
+    }
+}
+
+/// Uploads and copies that end, well or not, leave neither a file nor a record.
+#[tokio::test]
+async fn a_write_that_ends_leaves_no_record() {
+    let env = Env::new();
+    let to = [("destination", "/mokuro-reader/series/copy.cbz")];
+    for rounds in [1, 3] {
+        for _ in 0..rounds {
+            let send = |method: &'static str, path: &'static str, headers, body: Vec<u8>| {
+                let env = &env;
+                async move { env.req(Some("admin"), method, path, headers, &body).await }
+            };
+            let ok = send("PUT", "/mokuro-reader/series/n.cbz", &[], common::cbz_ab());
+            assert_eq!(ok.await.code() / 100, 2);
+            let bad = send(
+                "PUT",
+                "/mokuro-reader/series/m.cbz",
+                &[],
+                b"no zip".to_vec(),
+            );
+            assert_eq!(bad.await.code(), 422);
+            let copied = send("COPY", VOL, &to, vec![]);
+            assert_eq!(copied.await.code() / 100, 2);
+            assert_eq!(records(&env), 0);
+        }
+    }
+    let dots = [env.lib(""), env.base.join("users")]
+        .iter()
+        .flat_map(|root| files(root).into_keys())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .count();
+    assert_eq!(dots, 0);
 }
 
 /// Nothing is removed from a case-variant group, which is frozen until the owner has
@@ -160,10 +289,10 @@ async fn a_start_leaves_a_frozen_group_alone() {
         old(env.lib(name), Duration::ZERO);
     }
     let temp = |dir: &str, name: &str| {
-        old(
-            env.lib(dir).join(leftovers::upload_name(name, [7; 6])),
-            9 * DAY,
-        )
+        let name = leftovers::upload_name(name, [7; 6]);
+        let path = old(env.lib(dir).join(name), 9 * DAY);
+        on_record(&env, &path);
+        path
     };
     temp("Two", "x.cbz");
     temp("two", "x.cbz");
@@ -177,8 +306,8 @@ async fn a_start_leaves_a_frozen_group_alone() {
 /// A writer that is there holds the write lock of the file it makes.
 #[tokio::test]
 async fn a_start_leaves_the_temporary_file_of_a_name_being_written() {
-    let env = Env::new();
-    let temp = old(env.lib("series/.vol2.cbz.upload-0123456789ab.tmp"), 2 * DAY);
+    let path = "/mokuro-reader/series/vol2.cbz";
+    let (env, temp) = hard_stop(Env::new(), "admin", path).await;
     let writing = env
         .dav
         .write_locks()
@@ -186,29 +315,29 @@ async fn a_start_leaves_the_temporary_file_of_a_name_being_written() {
         .unwrap();
     start(&env);
     assert!(temp.exists());
+    assert_eq!(records(&env), 1);
     drop(writing);
     start(&env);
     assert!(!temp.exists());
+    assert_eq!(records(&env), 0);
 }
 
 /// What an upload left counted against the account's reading history for good.
 #[tokio::test]
 async fn a_start_gives_the_history_its_room_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("storage");
+    let env = Env::new();
+    std::fs::create_dir_all(env.base.join("users/reader/history/dev")).unwrap();
+    let cut = "/mokuro-reader/history/dev/a.events";
+    let (env, _) = hard_stop(env, "reader", cut).await;
     let config = DavConfig {
         history: HistoryLimits {
             max_file_bytes: 100,
-            max_total_bytes: 15,
+            max_total_bytes: 12,
         },
         ..Default::default()
     };
+    let Env { dir, base, .. } = env;
     let env = Env::with_config(dir, base, config);
-    old(
-        env.base
-            .join("users/reader/history/dev/.a.events.upload-0123456789ab.tmp"),
-        2 * DAY,
-    );
     let put = || {
         env.req(
             Some("reader"),

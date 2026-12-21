@@ -975,7 +975,7 @@ fn move_personal(
         }
         effects.touch_personal(inner, src_v, src);
     } else {
-        copy_one(src, dest)?;
+        copy_one(&inner.inventory, src, dest)?;
     }
     effects.touch_personal(inner, dest_v, dest);
     audit(
@@ -1010,7 +1010,7 @@ fn copy_file(
     } else {
         archive_name_held(inner, dest, None)?
     };
-    copy_one(src, dest)?;
+    copy_one(&inner.inventory, src, dest)?;
     effects.note_arrived(inner, dest);
     forget_ocr_records(req, inner.roots.library_rel(dest).as_deref(), false);
     effects.touch(dest_v, Some(dest));
@@ -1026,12 +1026,13 @@ fn copy_file(
 /// Copy bytes, permissions and times (Python `shutil.copy2`), atomically. A failed read
 /// of the source is answered as a GET's is ([`DavError::from_read_io`]: a file changed
 /// behind the index is a retry, not a 412).
-fn copy_one(src: &Path, dest: &Path) -> DavResult<()> {
+fn copy_one(inventory: &crate::leftovers::Inventory, src: &Path, dest: &Path) -> DavResult<()> {
     let dir = dest
         .parent()
         .ok_or_else(|| std::io::Error::other("no parent"))?;
     fs::create_dir_all(dir)?;
     let temp = dir.join(crate::leftovers::copy_name(&paths::file_name(dest)));
+    let mut record = inventory.record(&temp);
     let result = (|| -> DavResult<()> {
         fs::copy(src, &temp).map_err(|e| DavError::from_read_io(&e))?;
         let meta = fs::metadata(src)?;
@@ -1047,8 +1048,10 @@ fn copy_one(src: &Path, dest: &Path) -> DavResult<()> {
         drop(file);
         Ok(fs::rename(&temp, dest)?)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if result.is_err()
+        && fs::remove_file(&temp).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+    {
+        record.keep();
     }
     result
 }

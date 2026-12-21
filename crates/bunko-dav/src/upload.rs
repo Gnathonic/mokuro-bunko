@@ -279,6 +279,8 @@ pub struct Staging {
     recheck: Option<Recheck>,
     /// Asked last, under the lock of its key, held through the publish.
     name_check: Option<(crate::AccountWriteLocks, PathBuf, NameCheck)>,
+    /// Its place in the inventory: given up after the drop below, or the publish.
+    record: crate::leftovers::Record,
 }
 
 impl Drop for Staging {
@@ -287,6 +289,7 @@ impl Drop for Staging {
             && let Err(e) = fs::remove_file(&self.temp)
             && e.kind() != io::ErrorKind::NotFound
         {
+            self.record.keep();
             tracing::warn!(
                 "[DAV] a cut-off upload stays at {} until a start removes it: {e}",
                 self.temp.display()
@@ -364,6 +367,7 @@ impl Staging {
                         before_publish: None,
                         recheck: None,
                         name_check: None,
+                        record: crate::leftovers::Record::default(),
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -379,6 +383,16 @@ impl Staging {
             "The server failed writing the upload: no staging name.",
             true,
         ))
+    }
+
+    /// Put the staged file, nothing of which is written yet, on record.
+    pub async fn put_on_record(
+        &mut self,
+        inventory: &crate::leftovers::Inventory,
+    ) -> Result<(), crate::response::DavError> {
+        let (inventory, temp) = (inventory.clone(), self.temp.clone());
+        self.record = crate::methods::blocking(move || inventory.record(&temp)).await?;
+        Ok(())
     }
 
     /// At commit, leave an existing destination alone when the body equals its bytes

@@ -395,6 +395,7 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     } else {
         Staging::create(&dest, expected, digest).await?
     };
+    staging.put_on_record(&inner.inventory).await?;
     // Admitted by a series owner rule: asked again under this path's write lock, once
     // the body is in, so an archive that landed meanwhile and governs it refuses it.
     if let Some(recheck) = req.ctx.ownership_recheck.clone() {

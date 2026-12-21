@@ -241,12 +241,22 @@ async fn a_start_removes_the_uploads_a_hard_stop_left() {
             .storage
             .join("users/alice/history/d/.a.upload-0123456789ab.tmp")),
     ];
+    let inventory = bunko_dav::leftovers::Inventory::new(
+        e.storage.join("unfinished"),
+        lib.clone(),
+        e.storage.join("users"),
+    );
+    for temp in &left {
+        inventory.record(temp).keep();
+    }
+    // The same kind of name, but nothing says that Bunko made it.
+    let unsure = old(lib.join("S/.Z.cbz.upload-0123456789ab.tmp"));
     let renaming = old(lib.join("S/.bunko-case-0123456789ab-X.cbz"));
     let fresh = lib.join("S/.Y.cbz.upload-0123456789ab.tmp");
     write(&fresh, b"being uploaded");
     let _running = start_library_services(&e.services, e.stop.clone());
     eventually("the sweep", || left.iter().all(|p| !p.exists())).await;
-    assert!(renaming.exists() && fresh.exists());
+    assert!(renaming.exists() && fresh.exists() && unsure.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

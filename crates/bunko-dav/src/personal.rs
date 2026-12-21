@@ -320,14 +320,21 @@ pub struct PersonalOverlays {
     library: PathBuf,
     users: PathBuf,
     locks: PathWriteLocks,
+    inventory: crate::leftovers::Inventory,
 }
 
 impl PersonalOverlays {
-    pub(crate) fn new(library: PathBuf, users: PathBuf, locks: PathWriteLocks) -> Self {
+    pub(crate) fn new(
+        library: PathBuf,
+        users: PathBuf,
+        locks: PathWriteLocks,
+        inventory: crate::leftovers::Inventory,
+    ) -> Self {
         Self {
             library,
             users,
             locks,
+            inventory,
         }
     }
 
@@ -460,11 +467,12 @@ impl PersonalOverlays {
     pub fn start_walk(&self, sweep: bool) -> Vec<String> {
         let sweep = sweep && !bunko_store::mount::is_remote(&self.library);
         let mut out = Vec::new();
+        let mut left = Vec::new();
         walk_library(&self.library, &mut |dir, top, entries, groups| {
             if sweep {
-                for found in crate::leftovers::in_library_folder(dir, top, entries, groups) {
-                    crate::leftovers::remove(&self.locks, &found);
-                }
+                left.extend(crate::leftovers::in_library_folder(
+                    dir, top, entries, groups,
+                ));
             }
             let names: Vec<String> = entries
                 .iter()
@@ -486,6 +494,8 @@ impl PersonalOverlays {
                 }
             }
         });
+        self.inventory
+            .clear(&self.locks, &left, std::time::SystemTime::now());
         out.sort();
         out
     }
@@ -493,9 +503,10 @@ impl PersonalOverlays {
     /// Remove what cut-short writes left in the accounts' own folders, which are on this
     /// disk whatever the library is ([`crate::leftovers`]). Blocking.
     pub fn sweep_users(&self) {
-        for found in crate::leftovers::in_users(&self.users) {
-            crate::leftovers::remove(&self.locks, &found);
-        }
+        let left = crate::leftovers::in_users(&self.users);
+        self.inventory
+            .clear(&self.locks, &left, std::time::SystemTime::now());
+        self.inventory.forget_gone();
     }
 
     /// Give the physical correction `rel` to `username`: it moves to the same place in
@@ -879,6 +890,12 @@ pub fn corrections_without_volume(library: &Path, users: &Path) -> Vec<(String, 
 mod tests {
     use super::*;
 
+    fn overlays_of(library: PathBuf, users: PathBuf) -> PersonalOverlays {
+        let dir = users.with_file_name("unfinished");
+        let inventory = crate::leftovers::Inventory::new(dir, library.clone(), users.clone());
+        PersonalOverlays::new(library, users, PathWriteLocks::new(), inventory)
+    }
+
     #[test]
     fn layer_bodies() {
         assert!(is_layer_body(br#"{"pages": []}"#));
@@ -910,7 +927,7 @@ mod tests {
         std::fs::write(library.join("S/V.cbz"), b"x").unwrap();
         std::fs::write(library.join("S/V.edit.mokuro"), b"{}").unwrap();
         std::os::unix::fs::symlink("..", library.join("S/all")).unwrap();
-        let overlays = PersonalOverlays::new(library, users, PathWriteLocks::new());
+        let overlays = overlays_of(library, users);
         assert_eq!(overlays.physical_corrections(), ["S/V.edit.mokuro"]);
     }
 
@@ -934,7 +951,7 @@ mod tests {
             .create_new(true)
             .open(library.join("S/v.cbz"))
             .is_ok();
-        let overlays = PersonalOverlays::new(library.clone(), users, PathWriteLocks::new());
+        let overlays = overlays_of(library.clone(), users);
         if two {
             assert_eq!(overlays.physical_corrections(), ["T/W.edit.mokuro"]);
             assert!(!overlays.adopt("S/V.edit.mokuro", "alice"));

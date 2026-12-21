@@ -14,9 +14,10 @@
   Bunko no longer waits for such a folder either.
 - **Interrupted uploads no longer leave hidden files in the library.** A power cut in the
   middle of an upload, a copy or an OCR result left a temporary file that no listing
-  showed. Bunko now removes the ones it can recognise as its own when it starts, once
-  they are a day old, and `mokuro-bunko doctor` counts them. In an account's reading
-  history they no longer use up its space.
+  showed. Bunko now keeps a record of the uploads and copies it is writing, and when it
+  starts it removes those left unfinished for a day. It leaves every file it is not sure
+  about, such as those from earlier versions: `mokuro-bunko doctor` lists them with
+  their size, so that you can delete them.
 - **Locks, properties and corrections have limits.** A WebDAV lock ends after a week at
   most, and one account can no longer take all of them. A moved file's old name keeps no
   properties. One account's corrections have a total size limit, the folders of deleted

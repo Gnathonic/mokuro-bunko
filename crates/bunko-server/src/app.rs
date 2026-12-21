@@ -1022,8 +1022,8 @@ pub fn start_library_services(
                 crate::library::adopt_series_folder_owners(&db, &lib);
                 crate::thumbs::remove_corrupt_sidecars(&lib, Some(&db));
                 crate::thumbs::clear_jxl_nocovers(&lib);
-                corrections.run(true);
                 corrections.overlays.sweep_users();
+                corrections.run(true);
             });
             // A first try that could not adopt is tried again (F4).
             let (lib, db, stop) = (library_dir.clone(), services.db.clone(), stop.clone());

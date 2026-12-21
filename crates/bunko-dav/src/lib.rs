@@ -202,6 +202,8 @@ pub(crate) struct Inner {
     pub damage: DamageMemory,
     pub cache: Arc<PropfindCache>,
     pub path_case: PathCase,
+    /// The uploads and copies being written ([`leftovers::Inventory`]).
+    pub inventory: leftovers::Inventory,
 }
 
 impl Inner {
@@ -211,6 +213,7 @@ impl Inner {
             self.roots.library.clone(),
             self.roots.users.clone(),
             self.write_locks.clone(),
+            self.inventory.clone(),
         )
     }
 }
@@ -238,6 +241,11 @@ impl Dav {
             history: config.history,
             max_edits_bytes: config.max_edits_bytes,
         };
+        let inventory = leftovers::Inventory::new(
+            layout.unfinished(),
+            roots.library.clone(),
+            roots.users.clone(),
+        );
         let cache = PropfindCache::new(config.propfind_cache, roots.clone());
         let path_case = PathCase::new(LibraryPathCanonicalizer::new(roots.library.clone()));
         Ok(Dav {
@@ -251,6 +259,7 @@ impl Dav {
                 damage: DamageMemory::default(),
                 cache,
                 path_case,
+                inventory,
             }),
         })
     }
