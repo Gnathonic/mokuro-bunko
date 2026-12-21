@@ -395,12 +395,14 @@ stored path is decoded, cut to 256 characters and has no query.
     is never just dropped: what it adds to is kept and every view answers as before.
     An anonymous visitor goes whole, once its last day is out of every shorter range
     (366 days; 731 for its downloads, because the popular series compare a year with the
-    year before; never while its salt lives): its traffic into `anon_daily`, one more
+    year before; never while its salt lives). A fold cannot be undone, so the server must
+    also have recorded traffic on that many later days and 30 more: a clock that runs
+    ahead for a while folds nothing. Its traffic goes into `anon_daily`, one more
     visitor of its days in `anon_days`, its downloads into `old_downloads` with the
     distinct downloaders counted at that moment (`old_downloaders`). The 500 heaviest
     visitors of all time keep their rows, because the list of visitors shows that many.
-    Origins older than 366 days become one row each (`old_origins`, the 500 most used;
-    the rest are `(other)`). Accounts' and processors' rows are not folded.
+    Origins older than 366 days become one row each (`old_origins`). Accounts' and
+    processors' rows are not folded.
   - **Built:** gives the disk back what a prune freed (`VACUUM`), when more than half of
     the file, and at least 16 MiB, is free.
 - **Built:** analytics that live in memory (the file could not be opened) keep every kind

@@ -66,6 +66,22 @@ fn every_table_says_how_long_it_keeps_a_row() {
     }
 }
 
+/// Traffic was recorded on each of `days`.
+fn recorded(db: &AnalyticsDb, days: std::ops::Range<i64>) {
+    db.write(|tx| {
+        for day in days {
+            tx.conn.execute(
+                "INSERT OR IGNORE INTO traffic_daily \
+                 (day, protocol, method, category, detail, status_class) \
+                 VALUES (?1, 'dav', 'GET', 'volume', '', 2)",
+                [day],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// What a year and more of traffic writes on `day`: accounts, a processor, the shared
 /// `a:other`, and `visitors` new anonymous ones who come back some days later.
 fn a_day(tx: &AnalyticsTx<'_>, day: i64, visitors: i64) -> Result<()> {
@@ -170,6 +186,7 @@ fn folding_old_days_changes_no_answer() {
         for db in [&db, &kept] {
             db.write(|tx| a_day(tx, day, PER_DAY)).unwrap();
         }
+        recorded(&db, day..day + 1);
         // Some days the server is off.
         if day % 7 == 0 {
             folded += db.maintain(day * 86_400 + 3600, &KEEP_ALL).unwrap().pruned;
@@ -234,6 +251,7 @@ fn an_old_days_rows_do_not_grow_with_its_visitors() {
         })
         .unwrap();
         let at = |days: i64| (START + days) * 86_400;
+        recorded(&db, START..START + 800);
         // Not while a range still lists them.
         db.maintain(at(366), &KEEP_ALL).unwrap();
         assert_eq!(int_of(&db, "SELECT COUNT(*) FROM principal_daily"), n);
@@ -268,7 +286,7 @@ fn an_old_days_rows_do_not_grow_with_its_visitors() {
         );
     }
     let listed = LISTED_MAX as i64;
-    let origins = ORIGINS_PER_DAY + 1;
+    let origins = super::super::clients::ORIGINS_PER_DAY + 1;
     assert_eq!(rows[0], [listed, listed, 0, 0, 1, 1, 20, 2, origins]);
     assert_eq!(rows[1], rows[0]);
 }
@@ -278,6 +296,7 @@ fn an_old_days_rows_do_not_grow_with_its_visitors() {
 fn a_visitor_is_not_folded_while_its_salt_lives() {
     let (_d, db) = temp_db();
     db.write(|tx| a_day(tx, START, 600)).unwrap();
+    recorded(&db, START..START + 1100);
     let before = dump(&db, "SELECT * FROM principal_daily");
     let long = Retention {
         ip_days: 1000,
@@ -288,6 +307,38 @@ fn a_visitor_is_not_folded_while_its_salt_lives() {
     assert_eq!(int_of(&db, "SELECT COUNT(*) FROM old_downloads"), 0);
     db.maintain((START + 1002) * 86_400, &long).unwrap();
     assert!(dump(&db, "SELECT * FROM principal_daily").len() < before.len());
+}
+
+/// A clock that runs years ahead for some weeks folds nothing, and the lists are whole
+/// when it is right again; a server that is seldom on folds later, not never.
+#[test]
+fn a_clock_that_runs_ahead_folds_nothing() {
+    let (_d, db) = temp_db();
+    for day in START..START + 400 {
+        db.write(|tx| a_day(tx, day, 3)).unwrap();
+    }
+    recorded(&db, START..START + 366);
+    let tables = [
+        "principal_daily",
+        "principal_seen",
+        "volume_downloads",
+        "origins_daily",
+    ];
+    let all = || tables.map(|t| dump(&db, &format!("SELECT * FROM {t}")));
+    let before = all();
+    let ahead = START + 5_000;
+    for day in ahead..ahead + 30 {
+        recorded(&db, day..day + 1);
+        db.maintain(day * 86_400, &KEEP_ALL).unwrap();
+        assert!(all() == before, "day {}", day - ahead);
+    }
+    // Real days go on; the first one's rows are old by both counts.
+    recorded(&db, START + 366..START + 400);
+    db.maintain((START + 400) * 86_400, &KEEP_ALL).unwrap();
+    assert!(all() != before);
+    let left = "SELECT COUNT(*) FROM origins_daily WHERE day <";
+    assert_eq!(int_of(&db, &format!("{left} {}", START + 33)), 0);
+    assert_eq!(int_of(&db, &format!("{left} {}", START + 34)), 2);
 }
 
 /// A file a release before this wrote is changed in place, and its rows count on.
@@ -319,6 +370,7 @@ fn an_older_file_is_upgraded_where_it_is() {
     let (_k, kept) = temp_db();
     kept.write(|tx| a_day(tx, START, 700)).unwrap();
     let db = AnalyticsDb::open(&path).unwrap();
+    recorded(&db, START..START + 800);
     db.maintain((START + 800) * 86_400, &KEEP_ALL).unwrap();
     assert!(int_of(&db, "SELECT COUNT(*) FROM old_downloads") > 0);
     assert_eq!(

@@ -25,7 +25,7 @@ use crate::pytime::{fromisoformat, isoformat, local_now};
 use crate::tokens::token_urlsafe;
 use bunko_core::Role;
 use chrono::{Duration, NaiveDateTime};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::str::FromStr;
@@ -43,10 +43,6 @@ const INVITABLE_ROLES_TEXT: &str = "['editor', 'inviter', 'registered', 'uploade
 /// The registration API's answer for an unusable invite (0.5.2's wording; register.js
 /// routes it to the invite field).
 pub const INVALID_INVITE_MESSAGE: &str = "Invalid or expired invite code";
-
-/// Days a used or expired invite stays in the admin page's list: as long as the audit
-/// log keeps who made it and who used it.
-pub const INVITES_KEPT_DAYS: i64 = crate::audit::AUDIT_RETENTION_DAYS as i64;
 
 /// 0.5.2 `InviteDict`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -204,7 +200,6 @@ fn parse_py_int(text: &str) -> Option<i64> {
 
 impl Database {
     /// Create an invite; returns its code. Logs `invite_created` (actor = `invited_by`).
-    /// Forgets the invites that ended [`INVITES_KEPT_DAYS`] ago.
     pub fn create_invite(
         &self,
         role: Role,
@@ -227,7 +222,6 @@ impl Database {
             .ok_or_else(|| DbError::Invalid(format!("Invalid duration format: {expires}")))?;
         let expires_text = isoformat(&expires_at);
         self.write(|conn| {
-            prune_invites(conn, Duration::days(INVITES_KEPT_DAYS))?;
             conn.execute(
                 "INSERT INTO invites (code, role, invited_by, expires_at) VALUES (?, ?, ?, ?)",
                 params![code, role.as_str(), invited_by, expires_text],
@@ -412,50 +406,35 @@ impl Database {
         self.write(|conn| Ok(conn.execute("DELETE FROM invites WHERE code = ?", [code])? > 0))
     }
 
-    /// Delete unused invites whose (local-naive) expiry has passed; how many. Kept as a
-    /// library function: the server lets them show as expired for a while first
-    /// ([`Database::create_invite`]).
+    /// Delete unused invites whose (local-naive) expiry has passed; how many. Never
+    /// scheduled by 0.5.2; kept as a library function.
     pub fn cleanup_expired_invites(&self) -> Result<usize> {
-        self.write(|conn| delete_expired(conn, local_now()))
+        let now = local_now();
+        self.write(|conn| {
+            let rows: Vec<(i64, Option<String>)> = conn
+                .prepare("SELECT id, expires_at FROM invites WHERE used_by IS NULL")?
+                .query_map([], |r| Ok((r.get(0)?, crate::series::opt_text(r, 1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let expired: Vec<i64> = rows
+                .into_iter()
+                .filter(|(_, at)| {
+                    at.as_deref()
+                        .and_then(fromisoformat)
+                        .filter(|p| p.offset_seconds.is_none())
+                        .is_some_and(|p| p.naive < now)
+                })
+                .map(|(id, _)| id)
+                .collect();
+            if expired.is_empty() {
+                return Ok(0);
+            }
+            let sql = format!(
+                "DELETE FROM invites WHERE id IN ({})",
+                vec!["?"; expired.len()].join(",")
+            );
+            Ok(conn.execute(&sql, rusqlite::params_from_iter(expired.iter()))?)
+        })
     }
-}
-
-/// Unused invites that expired before `before` (local time, as they store it; compared
-/// here because the text does not compare with SQLite's UTC `datetime('now')`). A row
-/// whose expiry cannot be read is left alone.
-fn delete_expired(conn: &Connection, before: NaiveDateTime) -> Result<usize> {
-    let rows: Vec<(i64, Option<String>)> = conn
-        .prepare("SELECT id, expires_at FROM invites WHERE used_by IS NULL")?
-        .query_map([], |r| Ok((r.get(0)?, crate::series::opt_text(r, 1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut delete = conn.prepare_cached("DELETE FROM invites WHERE id = ?")?;
-    let mut n = 0;
-    for (id, at) in rows {
-        let expired = at
-            .as_deref()
-            .and_then(fromisoformat)
-            .filter(|p| p.offset_seconds.is_none())
-            .is_some_and(|p| p.naive < before);
-        if expired {
-            n += delete.execute([id])?;
-        }
-    }
-    Ok(n)
-}
-
-/// Forget the invites that ended `keep` ago: expired unused, or used (`used_at` is
-/// SQLite's own UTC text). An invite that still opens an account never goes.
-fn prune_invites(conn: &Connection, keep: Duration) -> Result<usize> {
-    let used = conn
-        .prepare_cached(
-            "DELETE FROM invites WHERE used_by IS NOT NULL AND used_at < datetime('now', ?)",
-        )?
-        .execute([format!("-{} seconds", keep.num_seconds())])?;
-    let expired = match local_now().checked_sub_signed(keep) {
-        Some(before) => delete_expired(conn, before)?,
-        None => 0,
-    };
-    Ok(used + expired)
 }
 
 #[cfg(test)]
@@ -700,60 +679,5 @@ mod tests {
         let mut got = keys.clone();
         got.sort();
         assert_eq!(got, want);
-    }
-
-    /// Used and expired invites leave the table a while after they ended, when the next
-    /// one is made; a list of a month's invites, and any that still works, stay whole.
-    #[test]
-    fn ended_invites_go_after_a_grace_period() {
-        let (_dir, db) = temp_db();
-        let old_but_open = db.create_invite(Role::Registered, "365d", None).unwrap();
-        let round = |n: usize, ended_days_ago: i64| {
-            for i in 0..n {
-                let past = isoformat(&(local_now() - D::days(ended_days_ago)));
-                db.with_writer_connection(|c| {
-                    c.execute(
-                        "INSERT INTO invites (code, role, expires_at) VALUES (?, 'registered', ?)",
-                        params![format!("expired-{ended_days_ago}-{i}"), past],
-                    )
-                    .unwrap();
-                    c.execute(
-                        "INSERT INTO invites (code, role, expires_at, used_by, used_at) \
-                         VALUES (?, 'registered', ?, 'someone', datetime('now', ?))",
-                        params![
-                            format!("used-{ended_days_ago}-{i}"),
-                            isoformat(&(local_now() + D::days(300))),
-                            format!("-{ended_days_ago} days")
-                        ],
-                    )
-                    .unwrap();
-                });
-            }
-        };
-        let codes = || -> Vec<String> {
-            let mut v: Vec<_> = db
-                .list_invites(true)
-                .unwrap()
-                .into_iter()
-                .map(|i| i.code)
-                .collect();
-            v.sort();
-            v
-        };
-        round(1, 29);
-        for (n, ended) in [(5, 31), (15, 400)] {
-            round(n, ended);
-            let new = db.create_invite(Role::Registered, "7d", None).unwrap();
-            let mut want = vec![
-                old_but_open.clone(),
-                "expired-29-0".into(),
-                "used-29-0".into(),
-                new.clone(),
-            ];
-            want.sort();
-            assert_eq!(codes(), want, "after {n} that ended {ended} days ago");
-            db.delete_invite(&new).unwrap();
-        }
-        assert!(db.validate_invite(&old_but_open).unwrap().is_some());
     }
 }

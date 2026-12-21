@@ -15,14 +15,15 @@
 //!   each volume, of each series and of the server counted at that moment
 //!   (`old_downloaders`). An id is folded once, with every row it has, so no visitor is
 //!   counted twice.
-//! - **Origins** older than [`ORIGIN_DAYS`] become one row per origin (`old_origins`), at
-//!   most [`super::clients::ORIGINS_PER_DAY`] of them.
+//! - **Origins** older than [`ORIGIN_DAYS`] become one row per origin (`old_origins`).
+//!
+//! A folded row cannot be taken apart again, so the clock's word alone is not enough
+//! ([`cut`]): one that runs ahead for a while folds nothing.
 
-use super::clients::{ORIGINS_PER_DAY, OTHER_ORIGIN};
 use super::traffic::ANON_OTHER;
 use super::{AnalyticsDb, AnalyticsTx, uint};
 use crate::error::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Most principals the admin's usage lists show.
 pub const LISTED_MAX: usize = 500;
@@ -31,6 +32,9 @@ const VISITOR_DAYS: i64 = 366;
 const ORIGIN_DAYS: i64 = 366;
 /// The popular series compare a range with the one before it: 730 days.
 const DOWNLOAD_DAYS: i64 = 731;
+
+/// Recorded days asked for beyond the ones a fold waits for ([`cut`]).
+const CLOCK_MARGIN_DAYS: i64 = 30;
 
 /// Distinct anonymous visitors folded so far.
 pub(crate) const OLD_VISITORS: &str = "old_visitors";
@@ -195,7 +199,10 @@ pub(crate) const RULES: &[Rule] = &[
     rule("reading_daily", "day", Unit::Day, READING),
     state("old_downloads", "the volumes ever downloaded"),
     state("old_downloaders", "the series ever downloaded"),
-    state("old_origins", "at most ORIGINS_PER_DAY origins"),
+    state(
+        "old_origins",
+        "the origins ever seen, ORIGINS_PER_DAY new ones a day at most",
+    ),
     // Rows the file no longer lists go after POSITIONS_KEEP_MS (`ingest_positions`).
     state("read_positions", "each account's positions.json"),
     // What keeps an upload seen before from counting twice: a device's month may be
@@ -223,11 +230,32 @@ pub(crate) fn fold(conn: &Connection, now_s: i64, ip_days: u32) -> Result<u64> {
     }
     // An id can come back while the salt that made it lives.
     let salt_days = i64::from(ip_days) + 1;
-    let mut n = fold_visitors(&tx, today - VISITOR_DAYS.max(salt_days))?;
-    n += fold_downloads(&tx, today - DOWNLOAD_DAYS.max(salt_days))?;
-    n += fold_origins(&tx, today - ORIGIN_DAYS)?;
+    let mut n = 0;
+    if let Some(cut) = cut(conn, today, VISITOR_DAYS.max(salt_days))? {
+        n += fold_visitors(&tx, cut)?;
+    }
+    if let Some(cut) = cut(conn, today, DOWNLOAD_DAYS.max(salt_days))? {
+        n += fold_downloads(&tx, cut)?;
+    }
+    if let Some(cut) = cut(conn, today, ORIGIN_DAYS)? {
+        n += fold_origins(&tx, cut)?;
+    }
     tx.meta_set(FOLDED_ON, &today.to_string())?;
     Ok(n)
+}
+
+/// Rows before this day are more than `days` old by the clock, and the server has
+/// recorded traffic on that many later days and [`CLOCK_MARGIN_DAYS`] more. A clock that
+/// jumps ahead adds one recorded day per real day, so it must stay wrong for a month
+/// before a row could go early. `None`: not that many days are recorded yet.
+fn cut(conn: &Connection, today: i64, days: i64) -> Result<Option<i64>> {
+    let recorded: Option<i64> = conn
+        .prepare_cached(
+            "SELECT DISTINCT day FROM traffic_daily ORDER BY day DESC LIMIT 1 OFFSET ?1",
+        )?
+        .query_row([days + CLOCK_MARGIN_DAYS], |r| r.get(0))
+        .optional()?;
+    Ok(recorded.map(|day| day.min(today - days)))
 }
 
 /// How many of the visitors of days `from..=to` are no longer kept one by one (one with
@@ -375,23 +403,7 @@ fn fold_origins(tx: &AnalyticsTx<'_>, cut: i64) -> Result<u64> {
         ),
         [cut],
     )?;
-    let n = conn.execute("DELETE FROM origins_daily WHERE day < ?1", [cut])? as u64;
-    // The list shows the most used ones; the rest add to the row a day's rest adds to.
-    const REST: &str = "origin != ?1 AND origin NOT IN (SELECT origin FROM old_origins \
-         WHERE origin != ?1 ORDER BY requests DESC, origin ASC LIMIT ?2)";
-    conn.execute(
-        &format!(
-            "INSERT INTO old_origins (origin, requests, first_day, last_day) \
-             SELECT ?1, SUM(requests), MIN(first_day), MAX(last_day) FROM old_origins \
-             WHERE {REST} HAVING COUNT(*) > 0 {ADD}"
-        ),
-        params![OTHER_ORIGIN, ORIGINS_PER_DAY],
-    )?;
-    conn.execute(
-        &format!("DELETE FROM old_origins WHERE {REST}"),
-        params![OTHER_ORIGIN, ORIGINS_PER_DAY],
-    )?;
-    Ok(n)
+    Ok(conn.execute("DELETE FROM origins_daily WHERE day < ?1", [cut])? as u64)
 }
 
 /// Free space worth rewriting the file for.

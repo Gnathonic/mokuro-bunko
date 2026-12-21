@@ -10,8 +10,6 @@
 - **Open sign-up can no longer be used to fill the server.** Accounts opened without an
   invite are limited per client address and for the whole server, and in `approval` mode
   no more than 100 accounts wait for you at a time. No account is ever removed by this.
-- **Used and expired invites leave the list** 30 days after they ended, when the next
-  invite is made. An invite that still works stays.
 - **Signing in with very long made-up names no longer takes memory** until the attempts
   are forgotten.
 - **The analytics file no longer grows without end.** A flood of made-up addresses,
