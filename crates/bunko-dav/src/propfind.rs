@@ -86,15 +86,6 @@ pub struct DeadProps {
 
 pub const MAX_DEAD_RESOURCES: usize = 10_000;
 pub const MAX_DEAD_PER_RESOURCE: usize = 64;
-/// What one resource's properties come to together, as XML: a client's own notes
-/// (Windows keeps four short values on each file).
-pub const MAX_DEAD_BYTES: usize = 4096;
-
-fn xml_len(e: &Element) -> usize {
-    let mut s = String::new();
-    e.to_xml(&mut s);
-    s.len()
-}
 
 impl DeadProps {
     pub fn get(&self, key: &str, ns: Option<&str>, local: &str) -> Option<Element> {
@@ -106,31 +97,24 @@ impl DeadProps {
             .cloned()
     }
 
-    /// Set (`true`) or remove (`false`) properties, in order: all of them, or none and
-    /// the index of the first there is no room for.
-    pub fn patch(&self, key: &str, changes: &[(Element, bool)]) -> Result<(), usize> {
+    /// Set (`Some`) or remove (`None`) one property. `false` when the store is full.
+    pub fn set(&self, key: &str, ns: Option<&str>, local: &str, value: Option<Element>) -> bool {
         let mut map = self.map.lock();
-        let room = map.contains_key(key) || map.len() < MAX_DEAD_RESOURCES;
-        let mut list = map.get(key).cloned().unwrap_or_default();
-        let mut bytes: usize = list.iter().map(xml_len).sum();
-        for (n, (e, set)) in changes.iter().enumerate() {
-            if let Some(at) = list.iter().position(|o| o.ns == e.ns && o.local == e.local) {
-                bytes -= xml_len(&list.remove(at));
+        if value.is_some() && !map.contains_key(key) && map.len() >= MAX_DEAD_RESOURCES {
+            return false;
+        }
+        let list = map.entry(key.to_string()).or_default();
+        list.retain(|e| !(e.ns.as_deref() == ns && e.local == local));
+        if let Some(v) = value {
+            if list.len() >= MAX_DEAD_PER_RESOURCE {
+                return false;
             }
-            if *set {
-                bytes += xml_len(e);
-                if !room || list.len() >= MAX_DEAD_PER_RESOURCE || bytes > MAX_DEAD_BYTES {
-                    return Err(n);
-                }
-                list.push(e.clone());
-            }
+            list.push(v);
         }
         if list.is_empty() {
             map.remove(key);
-        } else {
-            map.insert(key.to_string(), list);
         }
-        Ok(())
+        true
     }
 
     pub fn remove_tree(&self, key: &str) {
@@ -138,6 +122,11 @@ impl DeadProps {
         self.map
             .lock()
             .retain(|k, _| k != key && !k.starts_with(&prefix));
+    }
+
+    pub fn can_hold(&self, key: &str) -> bool {
+        let map = self.map.lock();
+        map.contains_key(key) || map.len() < MAX_DEAD_RESOURCES
     }
 }
 

@@ -379,10 +379,13 @@ async fn propfind_single_resource_and_depth_header_parity() {
         )
         .await;
     assert_eq!(locked.code(), 200, "{}", locked.text());
+    let text = locked.text();
+    let left = text.split("<D:timeout>Second-").nth(1);
+    let left = left.and_then(|s| s.split('<').next()?.parse::<u32>().ok());
+    // A week, less what the test took.
     assert!(
-        locked.text().contains("<D:timeout>Second-6047"),
-        "{}",
-        locked.text()
+        left.is_some_and(|s| (604_000..=604_800).contains(&s)),
+        "{text}"
     );
     let token = locked.header("lock-token").expect("lock-token").to_string();
 

@@ -180,17 +180,23 @@ pub fn leftovers_row(layout: &bunko_core::StorageLayout) -> Option<Row> {
     if left.is_empty() {
         return None;
     }
-    let hint = match left.count {
-        0 => left.listed(),
-        _ => format!(
-            "Bunko does not remove them: check each one before you delete it. {}",
-            left.listed()
+    let (detail, hint) = match left.count {
+        0 => (
+            "not every folder could be searched for leftovers of interrupted uploads".to_string(),
+            left.listed(),
+        ),
+        _ => (
+            format!("{} may be left over from interrupted uploads", left.total()),
+            format!(
+                "Bunko does not remove them: check each one before you delete it. {}",
+                left.listed()
+            ),
         ),
     };
     Some(row(
         Verdict::Info,
         "Interrupted uploads",
-        format!("{} may be left over from interrupted uploads", left.total()),
+        detail,
         Some(hint),
     ))
 }

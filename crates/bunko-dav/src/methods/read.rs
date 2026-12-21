@@ -917,7 +917,11 @@ mod tests {
             .ok()
             .expect("acquire infinite lock");
         let dead_elem = crate::xml::parse(br#"<x:note xmlns:x="urn:test">hello</x:note>"#).unwrap();
-        assert!(inner.dead.patch(&key, &[(dead_elem, true)]).is_ok());
+        assert!(
+            inner
+                .dead
+                .set(&key, Some("urn:test"), "note", Some(dead_elem))
+        );
 
         let dctx =
             crate::DavContext::user("admin", bunko_core::Role::Admin, Arc::new(crate::NoHooks));

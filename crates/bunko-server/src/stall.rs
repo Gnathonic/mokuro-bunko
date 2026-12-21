@@ -3,13 +3,16 @@
 //! task and whatever the response has open (a file, a cloud volume's spool file) until
 //! the server stops.
 //!
-//! Both limits count time WITHOUT progress, never the time a transfer takes: what moves
-//! starts them again, so a phone on a slow link has as long as it needs for a volume of
-//! any size.
+//! Both limits count time without progress they can see, never the time a transfer takes:
+//! - a request body moves when a piece of it reaches the handler; under TLS that is a
+//!   whole record, so a client that needs longer than the limit for one is cut off;
+//! - a response moves when a write to the connection goes through, or, where the system
+//!   tells how much it still holds ([`Untaken`]), when that has become less. Elsewhere a
+//!   client that takes data too slowly for a single write to go through is cut off.
 //!
-//! The client is whoever is connected here. Behind a proxy that is the proxy, which may
-//! take a response faster than its own client does, and lets go of that one by its own
-//! rules.
+//! The client is whoever is connected here. Behind a proxy that is the proxy: it may take
+//! a response faster than its own client does or keep it for a client that is gone, so
+//! nothing here holds for what is behind one.
 
 use std::io::{self, IoSlice};
 use std::pin::Pin;
@@ -27,11 +30,10 @@ use tokio::time::{Instant, Sleep};
 /// had. The client is told (408, or a retryable 422 for an upload) and sends it again.
 pub const BODY_STALL: Duration = Duration::from_secs(120);
 
-/// The longest time a response may wait for a client that takes none of it. What it is
-/// for is a response held for good, so it is generous: a phone that sleeps or loses its
-/// network for minutes goes on where it was. It also covers the hosts that say nothing
-/// but "writable again" ([`Untaken`]): they do once a few hundred KiB at most have
-/// gone, for which ten minutes are enough at 1 KiB a second.
+/// The longest a response may wait for a write to go through. What it is for is a response
+/// held for good, so it is generous: a phone that sleeps or loses its network for minutes
+/// goes on where it was. On Linux a queue that has drained since the last look
+/// ([`Untaken`]) gives it another ten minutes. A client slower than that is cut off.
 pub const SEND_STALL: Duration = Duration::from_secs(600);
 
 /// The longest wait for a request's head, from the first byte on or from the connection
@@ -163,7 +165,7 @@ where
 
 /// What is written to a stream and not yet taken by the other end.
 pub(crate) trait Untaken {
-    /// `None` where the platform does not say.
+    /// `None` where the platform does not say, or the question fails.
     fn untaken(&self) -> Option<usize>;
 }
 
@@ -197,8 +199,9 @@ impl Untaken for tokio::io::DuplexStream {
 
 /// A connection whose writes fail when the client has taken nothing for too long. It
 /// wraps the socket below TLS, so an encrypted connection is held to the same limit.
-/// Progress is looked at once per limit, so a client that stops is cut off after one
-/// limit, or two when it still took something early in the first.
+/// Where the system tells what it still holds, that is looked at once per limit, so a
+/// client that stops is cut off after one limit, or nearly two when it still took
+/// something early in the first.
 ///
 /// There is no limit on reads here: hyper keeps a read open during every handler and
 /// every download to notice a client that leaves, so silence there is ordinary.
@@ -367,6 +370,45 @@ mod tests {
         }
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        }
+    }
+
+    /// A client that takes a little all the time, but never enough for a write to go
+    /// through, goes on for as long as the system tells of it. Where it does not, or
+    /// cannot, the client is cut off at the limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_drain_goes_on_only_where_the_system_tells_of_it() {
+        for (told, cut_off) in [(true, false), (false, true)] {
+            let (near, _far) = tokio::io::duplex(1);
+            let held = Arc::new(AtomicUsize::new(1_000_000));
+            let drain = tokio::spawn({
+                let held = held.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        held.fetch_sub(100, Ordering::SeqCst);
+                    }
+                }
+            });
+            let write = async {
+                if told {
+                    let mut conn = SendStall::new(Pipe(near, held), SEND_STALL);
+                    conn.write_all(b"xx").await
+                } else {
+                    // Of this kind of stream nothing is known.
+                    let mut conn = SendStall::new(near, SEND_STALL);
+                    conn.write_all(b"xx").await
+                }
+            };
+            let t0 = Instant::now();
+            let got = tokio::time::timeout(SEND_STALL * 5, write).await;
+            drain.abort();
+            if cut_off {
+                assert!(matches!(got, Ok(Err(_))), "{got:?}");
+                assert_eq!(t0.elapsed(), SEND_STALL);
+            } else {
+                assert!(got.is_err(), "still going on: {got:?}");
+            }
         }
     }
 

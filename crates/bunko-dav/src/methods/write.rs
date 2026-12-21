@@ -794,8 +794,6 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
         if is_move {
             let key = resource_key(&src, req2.username());
             inner2.locks.remove_tree(&key);
-            // Nor do its dead properties stay behind, for a later file of that name.
-            inner2.dead.remove_tree(&key);
         }
         effects.fire(&inner2, &req2);
         Ok(status)

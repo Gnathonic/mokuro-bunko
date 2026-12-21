@@ -319,9 +319,8 @@ fn direct_writer_is_byte_identical_to_the_old_writer() {
                 }],
                 text: gen_name(&mut rng),
             };
-            dead.patch(&key, &[(el.clone(), true)]).unwrap();
-            dead.patch(&resource_key(&res, None), &[(el, true)])
-                .unwrap();
+            dead.set(&key, Some("urn:x"), "dead", Some(el.clone()));
+            dead.set(&resource_key(&res, None), Some("urn:x"), "dead", Some(el));
         }
         if rng.below(20) == 0 {
             let key = resource_key(&res, None);

@@ -641,68 +641,94 @@ fn measure_read_costs() {
     round(&store, "after a restart");
 }
 
-/// A download of a cloud volume holds the volume's spool file while it lasts. A client
-/// that stops reading lets go of it at the send limit, so the next volume finds room.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_client_that_stops_reading_gives_its_spool_file_back() {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
+/// A download of a cloud volume keeps its spool file, and the spool has room for no other
+/// volume. Its client stops reading: the next volume waits, until the send limit lets go
+/// of the download.
+#[test]
+fn a_client_that_stops_reading_gives_its_spool_file_back() {
     let ((a, _), (b, _)) = (volume(700), volume(800));
     let room = a.len() as u64 + b.len() as u64 / 2;
-    let t = bunko_core::mem::block_in_place(|| {
-        T::start_with(&[("S/a.cbz", &a), ("S/b.cbz", &b)], |cfg| {
-            cfg.spool_bytes = Some(room);
-            cfg.spool_wait = Duration::from_secs(45);
-        })
+    // Outside the runtime below, whose clock the store does not see.
+    let t = T::start_with(&[("S/a.cbz", &a), ("S/b.cbz", &b)], |cfg| {
+        cfg.spool_bytes = Some(room);
+        cfg.spool_wait = WAIT;
     });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(next_volume_waits_for_the_send_limit(&t));
+}
+
+async fn next_volume_waits_for_the_send_limit(t: &T) {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::timeout;
+
+    // Told of each chunk of the download; closed when the download is let go.
+    let (tell, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+    let tell = Arc::new(std::sync::Mutex::new(Some(tell)));
     let first = t.root.join("S/a.cbz");
-    let (tell, mut begun) = tokio::sync::mpsc::unbounded_channel();
-    let spools = t.store.clone();
     let app = axum::Router::new().route(
         "/a",
         axum::routing::get(move || async move {
             let file = bunko_store::afs::File::open(&first).await.unwrap();
             let len = bunko_store::afs::metadata(&first).await.unwrap().len();
-            let chunks = file.into_stream(0, len).inspect(move |_| {
-                let _ = tell.send(spools.cache_stats().spools);
+            let tell = tell.lock().unwrap().take().unwrap();
+            let body = file.into_stream(0, len).inspect(move |chunk| {
+                let _ = tell.send(chunk.is_ok());
             });
-            axum::body::Body::from_stream(chunks)
+            axum::body::Body::from_stream(body)
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = tokio_util::sync::CancellationToken::new();
-    let limits = bunko_server::stall::ClientLimits {
-        send: Duration::from_secs(1),
-        ..Default::default()
-    };
-    let grace = Duration::from_secs(1);
+    let limits = bunko_server::stall::ClientLimits::default();
     let server = tokio::spawn(bunko_server::serve::serve_limited(
         listener,
         app,
         None,
         stop.clone(),
-        grace,
+        Duration::from_secs(1),
         None,
         limits,
     ));
-    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // It reads nothing, and its system takes in little.
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(16 * 1024).unwrap();
+    let mut client = client.connect(addr).await.unwrap();
     client
         .write_all(b"GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n")
         .await
         .unwrap();
-    assert_eq!(begun.recv().await, Some(1), "the download spools");
+    assert_eq!(timeout(WAIT, chunks.recv()).await, Ok(Some(true)));
+    // The server has sent what it can once no further chunk is asked for.
+    while let Ok(chunk) = timeout(Duration::from_millis(200), chunks.recv()).await {
+        assert_eq!(chunk, Some(true), "the download goes on");
+    }
+    assert_eq!(t.store.cache_stats().spools, 1, "the download spools");
 
-    // The client reads nothing. The other volume waits for room, and gets it.
     let (store, second) = (t.store.clone(), t.root.join("S/b.cbz"));
-    let spooled =
-        bunko_core::mem::spawn_blocking(move || store.local_path(&second, None).map(|_| ()))
-            .await
-            .unwrap();
+    let next = bunko_core::mem::spawn_blocking(move || store.local_path(&second, None).map(|_| ()));
+    // Real time: nothing but the send limit makes room.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!next.is_finished(), "there is no room for it");
+    assert!(!chunks.is_closed(), "the download is still held");
+
+    // The send limit passes, on this runtime's clock (again if the client's system had
+    // taken a little more meanwhile). Without it `next` gives up after `WAIT`.
+    while !next.is_finished() {
+        tokio::time::pause();
+        tokio::time::advance(limits.send).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let spooled = next.await.unwrap();
     assert!(spooled.is_ok(), "{spooled:?}");
+    let let_go = async { while chunks.recv().await.is_some() {} };
+    assert_eq!(timeout(WAIT, let_go).await, Ok(()), "the download went");
     drop(client);
     stop.cancel();
     server.await.unwrap().unwrap();
-    bunko_core::mem::block_in_place(|| drop(t));
 }

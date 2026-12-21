@@ -213,23 +213,29 @@ fn processor_checks(ctx: &Ctx, flag: bool) -> Vec<Check> {
     results
 }
 
+/// A check as `doctor` prints it, with what to do about it unless it passed.
+fn lines(r: &Check) -> String {
+    let (word, color) = match r.status {
+        Status::Pass => ("PASS", Color::Green),
+        Status::Info => ("INFO", Color::Cyan),
+        Status::Warn => ("WARN", Color::Yellow),
+        Status::Fail => ("FAIL", Color::Red),
+    };
+    let mut out = format!(
+        " {}  {}: {}",
+        style(&format!("{word:<4}"), color, true),
+        r.label,
+        r.detail
+    );
+    if let (Some(hint), true) = (&r.hint, r.status != Status::Pass) {
+        out.push_str(&format!("\n        -> {hint}"));
+    }
+    out
+}
+
 fn report(results: &[Check]) -> CmdResult {
     for r in results {
-        let (word, color) = match r.status {
-            Status::Pass => ("PASS", Color::Green),
-            Status::Info => ("INFO", Color::Cyan),
-            Status::Warn => ("WARN", Color::Yellow),
-            Status::Fail => ("FAIL", Color::Red),
-        };
-        println!(
-            " {}  {}: {}",
-            style(&format!("{word:<4}"), color, true),
-            r.label,
-            r.detail
-        );
-        if let (Some(hint), false) = (&r.hint, matches!(r.status, Status::Pass | Status::Info)) {
-            println!("        -> {hint}");
-        }
+        println!("{}", lines(r));
     }
 
     let failures = results.iter().filter(|r| r.status == Status::Fail).count();
@@ -1116,6 +1122,67 @@ fn tray_check(host: &TrayHost, desktop: &str) -> Check {
             "no StatusNotifier host in this session: the tray icon cannot show".to_string(),
             Some(hint),
         ),
+    }
+}
+
+#[cfg(test)]
+mod leftover_tests {
+    use super::*;
+
+    /// The row on interrupted uploads as `doctor` prints it, which never fails the check.
+    fn printed(config: &Config) -> String {
+        let mut rows = storage_checks(config);
+        rows.retain(|r| r.label == "Interrupted uploads");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].status == Status::Info);
+        assert!(report(&rows).is_ok());
+        lines(&rows[0])
+    }
+
+    /// `doctor` shows what the report found: each file with its size, how many more there
+    /// are, what to do, and what could not be searched, with the reason.
+    #[test]
+    fn what_uploads_may_have_left_is_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.base_path = dir.path().to_path_buf();
+        // A file where the accounts' folders should be: it cannot be listed.
+        let users = config.storage.layout().users();
+        std::fs::write(&users, b"").unwrap();
+        let series = config.storage.layout().library().join("S");
+        std::fs::create_dir_all(&series).unwrap();
+        let not_searched = format!("Could not be read: {} (", users.display());
+
+        // Nothing found, and not everything searched.
+        let text = printed(&config);
+        assert!(
+            text.contains("not every folder could be searched"),
+            "{text}"
+        );
+        assert!(text.contains(&not_searched), "{text}");
+        assert!(text.to_lowercase().contains("not a directory"), "{text}");
+        assert!(!text.contains("0 file(s)"), "{text}");
+        assert!(!text.contains("before you delete"), "{text}");
+
+        let made = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        let paths: Vec<_> = (10..=30)
+            .map(|n| series.join(format!(".v.cbz.upload-copy{n}.tmp")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, vec![0u8; 100_000]).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(made).unwrap();
+        }
+        let text = printed(&config);
+        assert!(text.contains("21 file(s) (2.1 MB) may be left"), "{text}");
+        assert!(text.contains("before you delete"), "{text}");
+        for path in &paths[..20] {
+            let named = format!("{} (0.1 MB)", path.display());
+            assert!(text.contains(&named), "{named}: {text}");
+        }
+        assert!(text.contains(", and 1 more."), "{text}");
+        assert!(text.contains(&not_searched), "{text}");
+        assert!(text.to_lowercase().contains("not a directory"), "{text}");
     }
 }
 

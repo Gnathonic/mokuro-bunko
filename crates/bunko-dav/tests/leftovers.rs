@@ -1,4 +1,4 @@
-//! What a client leaves behind: files of cut-short uploads, locks and properties.
+//! What a client leaves behind: files of cut-short uploads, and locks.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -9,33 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use bunko_dav::leftovers::{self, LEFTOVER_AGE, SHOWN};
 use common::{Env, request};
-use futures_util::future::{Either, select};
-use tokio::sync::{mpsc, oneshot};
 
 const VOL: &str = "/mokuro-reader/series/vol1.cbz";
-
-/// A request body that arrives when the test sends it.
-struct SlowBody {
-    send: mpsc::UnboundedSender<Vec<u8>>,
-    /// Told once the server has asked for the body.
-    asked: oneshot::Receiver<()>,
-}
-
-fn slow_body() -> (SlowBody, axum::body::Body) {
-    let (send, mut rx) = mpsc::unbounded_channel();
-    let (tell, asked) = oneshot::channel();
-    let mut tell = Some(tell);
-    let body = futures_util::stream::poll_fn(move |cx| {
-        if let Some(tell) = tell.take() {
-            let _ = tell.send(());
-        }
-        rx.poll_recv(cx).map(|b| b.map(Ok::<_, std::io::Error>))
-    });
-    (
-        SlowBody { send, asked },
-        axum::body::Body::from_stream(body),
-    )
-}
 
 /// The staging file of an upload that is under way has the name the report looks for,
 /// in the library and in an account's own folder; one that ends leaves none.
@@ -48,10 +23,14 @@ async fn an_upload_under_way_has_a_name_the_report_knows() {
         ("admin", "/mokuro-reader/series/vol2.cbz"),
         ("reader", "/mokuro-reader/volume-data.json"),
     ] {
-        let (slow, body) = slow_body();
-        slow.send.send(b"half".to_vec()).unwrap();
+        // Half a body, and the rest when the test ends it.
+        let (half, rx) = tokio::sync::mpsc::unbounded_channel::<Result<_, std::io::Error>>();
+        half.send(Ok("half")).unwrap();
+        let body = futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        });
         let mut req = request("PUT", path, &[("content-length", "10")], b"");
-        *req.body_mut() = body;
+        *req.body_mut() = axum::body::Body::from_stream(body);
         let mut put = Box::pin(env.send(Some(user), req));
         let seen = async {
             loop {
@@ -69,7 +48,7 @@ async fn an_upload_under_way_has_a_name_the_report_knows() {
         assert_eq!(left.count, 1);
         // Young, it is an upload in progress.
         assert!(leftovers::find(&roots, SystemTime::now()).is_empty());
-        drop(slow);
+        drop(half);
         put.await;
         assert!(leftovers::find(&roots, later).is_empty(), "{path}");
     }
@@ -90,7 +69,7 @@ async fn the_report_counts_names_and_removes_nothing() {
         path
     };
     let first = file("library/A/.v.cbz.upload-0123456789ab.tmp".into());
-    for n in 0..SHOWN {
+    for n in 1..=SHOWN {
         file(format!("library/B/C/.v{n}.cbz.upload-copy{n}.tmp"));
     }
     file("library/B/notes.tmp".into());
@@ -149,101 +128,4 @@ async fn a_lock_ends_and_no_account_takes_every_place() {
     }
     assert_eq!(lock("admin", "me".into()).await.code(), 507);
     assert_eq!(lock("editor", "me".into()).await.code(), 200);
-}
-
-/// `PROPPATCH` of [`VOL`]: `ops` are `set` or `remove`, a name and a value.
-async fn patch(env: &Env, ops: &[(&str, &str, String)]) -> String {
-    let body = property_update(ops);
-    let r = env.req(Some("admin"), "PROPPATCH", VOL, &[], body.as_bytes());
-    r.await.text()
-}
-
-fn property_update(ops: &[(&str, &str, String)]) -> String {
-    let ops = ops.iter().map(|(op, name, value)| {
-        format!("<D:{op}><D:prop><x:{name}>{value}</x:{name}></D:prop></D:{op}>")
-    });
-    format!(
-        r#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:x">{}</D:propertyupdate>"#,
-        ops.collect::<String>()
-    )
-}
-
-/// The properties `one` and `two` of [`VOL`], as a client sees them.
-async fn properties(env: &Env) -> String {
-    let ask = br#"<D:propfind xmlns:D="DAV:" xmlns:x="urn:x"><D:prop><x:one/><x:two/></D:prop></D:propfind>"#;
-    let r = env.req(Some("admin"), "PROPFIND", VOL, &[("depth", "0")], ask);
-    r.await.text()
-}
-
-#[tokio::test]
-async fn a_property_is_short_and_leaves_with_its_file() {
-    let env = Env::new();
-    let long = patch(&env, &[("set", "one", "x".repeat(5000))]).await;
-    assert!(long.contains("507"), "{long}");
-    let short = patch(&env, &[("set", "one", "mine".into())]).await;
-    assert!(short.contains("200 OK"), "{short}");
-    assert!(properties(&env).await.contains("mine"));
-
-    let to = [("destination", "/mokuro-reader/series/vol9.cbz")];
-    let moved = env.req(Some("admin"), "MOVE", VOL, &to, b"").await;
-    assert_eq!(moved.code(), 204, "{}", moved.text());
-    std::fs::write(env.lib("series/vol1.cbz"), b"another").unwrap();
-    let found = properties(&env).await;
-    assert!(!found.contains("mine"), "{found}");
-}
-
-/// Two values that fit one by one and not together: the whole request is refused, and
-/// what it would have removed or replaced first is still there.
-#[tokio::test]
-async fn a_refused_property_update_changes_nothing() {
-    let env = Env::new();
-    let first = [("set", "one", "mine".into()), ("set", "two", "too".into())];
-    assert!(patch(&env, &first).await.contains("200 OK"));
-    let refused = patch(
-        &env,
-        &[
-            ("remove", "one", String::new()),
-            ("set", "two", "y".repeat(3000)),
-            ("set", "three", "z".repeat(3000)),
-        ],
-    )
-    .await;
-    let at = |what: &str| {
-        refused
-            .find(what)
-            .unwrap_or_else(|| panic!("{what}: {refused}"))
-    };
-    assert!(!refused.contains("200 OK"), "{refused}");
-    // The two before failed with the one there was no room for.
-    assert!(at("two") < at("424") && at("424") < at("three") && at("three") < at("507"));
-    let still = properties(&env).await;
-    assert!(still.contains("mine") && still.contains("too"), "{still}");
-}
-
-/// A PROPPATCH whose body takes longer than a MOVE of its file leaves nothing at the old
-/// name for the next file there.
-#[tokio::test]
-async fn a_property_update_that_a_move_overtakes_leaves_nothing() {
-    let env = Env::new();
-    let (slow, body) = slow_body();
-    let mut req = request("PROPPATCH", VOL, &[("transfer-encoding", "chunked")], b"");
-    *req.body_mut() = body;
-    let mut update = Box::pin(env.send(Some("admin"), req));
-    let asked = select(&mut update, slow.asked);
-    let asked = tokio::time::timeout(Duration::from_secs(60), asked).await;
-    assert!(
-        matches!(asked, Ok(Either::Right(_))),
-        "its body is not read"
-    );
-    let to = [("destination", "/mokuro-reader/series/vol9.cbz")];
-    let moved = env.req(Some("admin"), "MOVE", VOL, &to, b"").await;
-    assert_eq!(moved.code(), 204, "{}", moved.text());
-    let value = property_update(&[("set", "one", "mine".into())]);
-    slow.send.send(value.into_bytes()).unwrap();
-    drop(slow.send);
-    let late = update.await;
-    assert_eq!(late.code(), 404, "{}", late.text());
-    std::fs::write(env.lib("series/vol1.cbz"), b"another").unwrap();
-    let found = properties(&env).await;
-    assert!(!found.contains("mine"), "{found}");
 }

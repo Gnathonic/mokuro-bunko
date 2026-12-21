@@ -370,8 +370,10 @@ mod tests {
             ("POST", admin.as_str(), 408),
             ("LOCK", "/mokuro-reader/volume-data.json", 408),
             ("PROPFIND", "/mokuro-reader/", 408),
-            ("PUT", "/mokuro-reader/S/series.json", 408),
-            // An upload keeps its own answer, which says that it can be sent again.
+            ("PUT", "/mokuro-reader/S/series.json", 400),
+            // Every PUT there answers as it did before this limit: an upload's says that
+            // it can be sent again.
+            ("PUT", "/mokuro-reader/volume-data.json", 422),
             ("PUT", "/mokuro-reader/S/v.cbz", 422),
         ] {
             let (mut client, conn) = connect(&app, None);
@@ -391,7 +393,7 @@ mod tests {
                 "{method} {path}: {answer}"
             );
             assert!(
-                status == 408 || answer.contains(r#""retry": true"#),
+                status != 422 || answer.contains(r#""retry": true"#),
                 "{answer}"
             );
             assert_eq!(t0.elapsed().as_secs(), 120, "{method} {path}");
@@ -444,9 +446,10 @@ mod tests {
         assert_eq!(t0.elapsed().as_secs(), 6 * 570 + 600);
     }
 
-    /// A client may take a download as slowly as it likes. One that stops, but stays
-    /// connected, is let go after ten minutes: the response, and the file it has open,
-    /// goes with the connection. The same over TLS: the limit sits below the encryption.
+    /// Each write that goes through gives a client the whole limit again. One that stops,
+    /// but stays connected, is let go after ten minutes: the response, and the file it has
+    /// open, goes with the connection. The same over TLS: the limit sits below the
+    /// encryption.
     #[tokio::test(start_paused = true)]
     async fn a_client_that_stops_reading_is_let_go() {
         let (app, dropped) = endless();

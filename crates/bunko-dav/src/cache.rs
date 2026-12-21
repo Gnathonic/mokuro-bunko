@@ -960,15 +960,17 @@ mod tests {
     /// go of what it holds. One that joins between them still finds the entry.
     #[test]
     fn two_that_leave_a_listing_together_leave_no_flight() {
-        use std::mem::ManuallyDrop;
         let flights = Flights::default();
-        let join = || ManuallyDrop::new(Flight::join(&flights, "/a"));
+        let join = || Flight::join(&flights, "/a");
         let (first, second) = (join(), join());
-        first.leave();
+        // As if neither had let go of it yet.
+        let held = [first.turn.clone(), second.turn.clone()];
+        drop(first);
         let third = join();
-        assert!(Arc::ptr_eq(&second.turn, &third.turn));
-        second.leave();
-        third.leave();
+        assert!(Arc::ptr_eq(&held[0], &third.turn));
+        drop(second);
+        assert_eq!(flights.lock().len(), 1, "the third still waits");
+        drop(third);
         assert_eq!(flights.lock().len(), 0);
     }
 }

@@ -2465,8 +2465,12 @@ mod tests {
         assert_eq!(thumbs.scan_once(&lib, &CancellationToken::new()), 0);
         assert_eq!(thumbnail_candidates(&lib).len(), 1);
         // Replaced by a good archive: tried again.
-        std::thread::sleep(Duration::from_millis(20));
-        cbz(&series.join("Vol 4.cbz"), &[("p.png", &png(300, 200))]);
+        let again = series.join("Vol 4.cbz");
+        cbz(&again, &[("p.png", &png(300, 200))]);
+        let file = std::fs::File::options().write(true).open(&again).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        file.set_modified(later).unwrap();
+        drop(file);
         // Somebody's own file, of the name an older version wrote each cover to.
         std::fs::write(series.join("Vol 4.webp.tmp"), b"mine").unwrap();
         assert_eq!(thumbs.scan_once(&lib, &CancellationToken::new()), 1);

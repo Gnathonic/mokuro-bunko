@@ -4,19 +4,19 @@
 
 ### Fixed
 - **A client that goes silent no longer holds on to the server.** A request whose body
-  stops arriving is ended after two minutes and told so, and a processor then sends its
-  result again. A download that nobody reads any more is let go once its client has taken
-  nothing for ten minutes, together with its file and, on a cloud library, the copy of the
-  volume kept on disk for it. A slow transfer that still moves goes on, however long it
-  takes. Behind a proxy, the proxy decides when to give up on its own clients.
+  stops arriving is ended after two minutes, and a processor then sends its result again.
+  A response that nobody reads is let go after ten minutes in which nothing more could be
+  sent, together with its file and, on a cloud library, the copy of the volume kept on
+  disk for it. On Linux, a client that still takes what was sent before gets more time. A
+  link slower than that can still be cut off, and the download has to be started again.
+  This is about whoever is connected to Bunko: behind a proxy, that is the proxy.
 - **What interrupted uploads may have left can be seen.** A power cut in the middle of an
   upload can leave a hidden temporary file that no listing shows. `mokuro-bunko doctor`
-  and the log at the start now name such files older than a day, with their size. Bunko
-  does not remove them: check each one before you delete it.
-- **WebDAV locks and properties have limits.** A lock ends after a week at most, and one
-  account can no longer take all of them. The properties of a file no longer stay behind
-  at its old name when it moves, and a change to them is made as a whole or not at all.
-  Mokuro Reader uses neither.
+  and the log at the start now name such files older than a day, with their size, and the
+  folders that could not be searched. Bunko does not remove them: check each one before
+  you delete it.
+- **WebDAV locks have limits.** A lock ends after a week at most, and one account can no
+  longer take all of them. Mokuro Reader uses none.
 
 ## [0.8.0-beta.3] - 2026-12-17
 
