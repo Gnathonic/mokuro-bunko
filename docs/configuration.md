@@ -118,7 +118,7 @@ base_path/
 ├── users/                   # Per-user reading progress
 │   └── alice/volume-data.json, profiles.json, goals.json, positions.json,
 │       history/<device>/…   # reading history (≤ 16 MiB a file, 256 MiB an account)
-├── logs/                    # server.log (rotated to .1–.5), *-console.log (at most ~4 MiB and one .1) from the desktop app/tray
+├── logs/                    # server.log (rotated to .1–.5), *-console.log (over 4 MiB, renamed to .1 at the next start) from the desktop app/tray
 ├── processors/              # Per-machine OCR profiles (remote processors)
 ├── backends/                # OCR backend pack: libtorch for CUDA / ROCm / CPU (install-ocr; full build)
 ├── models/                  # Downloaded OCR models: compiled libtorch packages, PP-OCR ONNX (full build)
@@ -2284,12 +2284,20 @@ cache them on size/mtime.
 A series folder that loses its last `.cbz` loses its `series.json` too (the folder
 itself stays), so readers stop showing a series that is gone. The series' facts stay
 in the database, and the next upload into the folder compiles the file again with
-them. A `series.json` placed there by hand, carrying facts Bunko has no record of,
-is left alone. In a cloud library the file goes to the provider's trash (a version
+them. A `series.json` placed there by hand, carrying facts Bunko has no record of
+or anything else it would not write itself, is left alone. In a cloud library the file goes to the provider's trash (a version
 Bunko wrote itself is deleted), and only while the library is online and in step:
 not during a full sync, not while it waits for removals to be confirmed, not while
 another Bunko holds the library. A pass held back that way looks again a minute
-later, and keeps doing so until the library is back in step.
+later, then less and less often until the library is back in step.
+
+A file that cannot be written, or a library folder that cannot be read, is logged once
+for each kind of failure and tried again after 5 seconds, then after twice as long each
+time, up to the 6-hour rescan. A change in the series, or any other pass over the whole
+library, tries it at once. Repairing only the permissions of a folder is no change
+Bunko can see: after a long failure the file may take up to 6 hours to appear, unless
+something in that series changes or the server is restarted. A finished OCR job of the
+series stays in its queue file for as long.
 
 Each volume entry may also carry `mokuro_size`/`mokuro_modified` and
 `cover_size`/`cover_modified`: the byte size and integer epoch-second mtime of the
@@ -2323,6 +2331,9 @@ volume without `offset` has its offset cleared, an unlisted one keeps it), and a
 top-level `spine_offset` replaces the stored one (`0` or `null` clears it; a body
 without the key keeps it). Offsets apply whatever the
 `updated_at` stamp, so a client sends back the offsets it read, or no volume list.
+An offset for a `volume_uuid` that is no volume of the series is kept for its return, but
+an update that adds one beyond 5,000 of them in a series, or one for an id longer than
+128 characters, is refused as a whole with 413; the series' own volumes are not limited.
 A body carrying only facts, with no volume list at
 all, is an equally valid update. Writing `catalog.json`, or deleting/moving either
 file, is refused for every account. Submitting an update is ownership-gated, not a

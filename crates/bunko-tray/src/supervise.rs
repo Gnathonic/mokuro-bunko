@@ -456,7 +456,7 @@ fn spawn(
     role: &str,
 ) -> std::io::Result<Child> {
     // stdout/stderr: the instance logs to its own files; this catches what happens
-    // before its logging starts (a bad config, a panic). The instance keeps it short.
+    // before its logging starts (a bad config, a panic).
     let console = std::path::absolute(log_dir.join(format!("tray-{role}-console.log")))?;
     let out = console::open(&console)?;
     let err = out.try_clone()?;
@@ -689,11 +689,12 @@ exec sleep 30",
         let cli = fake_cli(
             dir.path(),
             &format!(
-                "echo run >> '{c}'\necho \"to $MOKURO_CONSOLE_LOG\"\nn=$(wc -l < '{c}')\n[ \"$n\" -le 2 ] && exit 3\nexec sleep 30",
+                // It has said all it says before it counts as run.
+                "echo \"to $MOKURO_CONSOLE_LOG\"\necho run >> '{c}'\nn=$(wc -l < '{c}')\n[ \"$n\" -le 2 ] && exit 3\nexec sleep 30",
                 c = count.display()
             ),
         );
-        // Left by a release that never looked at the file while the instance ran.
+        // Left by a release that let the file grow for ever.
         let console = dir.path().join("logs/tray-processor-console.log");
         std::fs::create_dir(dir.path().join("logs")).unwrap();
         std::fs::File::create(&console)
@@ -737,13 +738,14 @@ exec sleep 30",
         );
         assert_eq!(slot.state(), SlotState::Stopped);
         assert_eq!(runs(), 3);
-        // The instance is told which file its console is (it keeps it short itself).
+        // The instance is told which file its console is, a new one: the long file was
+        // moved away whole when the first run's was opened.
         assert_eq!(
             std::fs::read_to_string(&console).unwrap(),
             format!("to {}\n", console.display()).repeat(3)
         );
         let backup = std::fs::metadata(console::backup_of(&console)).unwrap();
-        assert_eq!(backup.len(), console::MAX_BYTES);
+        assert_eq!(backup.len(), 3 * console::MAX_BYTES);
     }
 
     #[cfg(unix)]

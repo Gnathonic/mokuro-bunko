@@ -42,7 +42,8 @@ fn is_v7_row(row: &Value) -> bool {
         || row[2].as_str() == Some("sidecar_facts")
 }
 
-/// [`all_schema_rows`] without the version 7 tables: what Python 0.5.3 compares.
+/// [`all_schema_rows`] without the version 7 tables and column: what Python 0.5.3
+/// compares.
 fn schema_rows(path: &Path) -> Value {
     let rows = all_schema_rows(path);
     Value::Array(
@@ -51,6 +52,12 @@ fn schema_rows(path: &Path) -> Value {
             .iter()
             .filter(|r| !is_v7_row(r))
             .cloned()
+            .map(|mut r| {
+                if r[1].as_str() == Some("community_details") {
+                    r[3] = json!(s(&r[3]).replacen(", absent_since REAL", "", 1));
+                }
+                r
+            })
             .collect(),
     )
 }

@@ -1025,12 +1025,27 @@ impl Roots {
             std::collections::HashSet::new()
         };
         let base_trimmed = vpath.trim_end_matches('/');
+        // The compiled file this folder has: the library root its catalog, a series
+        // folder (`/mokuro-reader/<Series>`) its series file.
+        let compiled_here = match kind {
+            FileKind::Library if reader_root => Some("catalog.json"),
+            FileKind::Library if base_trimmed.matches('/').count() == 2 => Some("series.json"),
+            _ => None,
+        };
         let mut out: Vec<Resource> = Vec::with_capacity(raw.len());
         for (name, _, is_dir, is_symlink, entry) in raw {
             if !shadowed.is_empty() && shadowed.contains(&name) {
                 continue;
             }
             if paths::is_staging_name(&name) {
+                continue;
+            }
+            // The temp file of a compile, where Bunko writes one.
+            if !is_dir
+                && !is_symlink
+                && let Some(target) = compiled_here
+                && bunko_core::names::is_compile_temp_name(&name, target)
+            {
                 continue;
             }
             // A series' OCR queue file (a cloud store's copy, in any spelling) is never

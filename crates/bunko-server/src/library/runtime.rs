@@ -105,8 +105,8 @@ struct Timers {
     generation: u64,
     full: Slot,
     /// The retry of what the disk or the store refused, and when it fires. Apart from
-    /// `full`: it may be hours away, holds no change anyone waits for
-    /// ([`LibraryRuntime::series_regeneration_pending`]) and any full pass replaces it.
+    /// `full`: it may be hours away, concerns only the series that failed
+    /// ([`LibraryRuntime::series_regeneration_pending`]), and any full pass replaces it.
     retry: Slot,
     retry_at: Option<tokio::time::Instant>,
     /// Per series key: the slot and the latest raw title scheduled for it.
@@ -549,7 +549,11 @@ impl LibraryRuntime {
         let (Some(handle), Some(rt)) = (self.handle(), self.arc()) else {
             return;
         };
-        let at = tokio::time::Instant::now() + delay;
+        // Asked for from the metadata thread: on the runtime's clock, not that thread's.
+        let at = {
+            let _in_runtime = handle.enter();
+            tokio::time::Instant::now() + delay
+        };
         let mut timers = self.timers.lock();
         if timers.stopped || timers.retry_at.is_some_and(|armed| armed <= at) {
             return;
@@ -736,11 +740,12 @@ impl LibraryRuntime {
     }
 
     /// Whether series `title`'s compiled metadata may still change from work already
-    /// asked for: its own recompile (or a full pass) is armed, queued or running. An
-    /// armed retry of refused paths does not count: it may be hours away, and what it
-    /// waits for is not a finished job. The
-    /// queue file v2's settle rule (§5.4): a finished job leaves the file only once
-    /// this is false, so a reader that sees it gone finds the new `series.json`.
+    /// asked for: its own recompile (or a full pass) is armed, queued or running, or its
+    /// last publication failed and waits for a retry
+    /// ([`MetadataService::publication_pending`]). An armed retry alone does not count: it
+    /// is for the series that failed, and no other's job waits for it. The queue file
+    /// v2's settle rule (§5.4): a finished job leaves the file only once this is false,
+    /// so a reader that sees it gone finds the new `series.json`.
     pub fn series_regeneration_pending(&self, title: &str) -> bool {
         let key = normalize_volume_title_key(title);
         let armed = {
@@ -754,8 +759,14 @@ impl LibraryRuntime {
         if armed {
             return true;
         }
-        let queue = self.worker.queue.lock();
-        queue.running || queue.full || queue.retry || queue.series.contains_key(&key)
+        {
+            let queue = self.worker.queue.lock();
+            if queue.running || queue.full || queue.retry || queue.series.contains_key(&key) {
+                return true;
+            }
+        }
+        // After the queue: a pass records what it could not publish before it ends.
+        self.service.publication_pending(title)
     }
 
     /// Whether a timer (full, retry or any series) is armed. For tests and diagnostics.

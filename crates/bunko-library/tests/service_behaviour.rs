@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bunko_library::index::LibraryIndexCache;
-use bunko_library::pyjson::JsonObject;
+use bunko_library::pyjson::{JsonNum, JsonObject};
 use bunko_library::service::{
     DebouncePolicy, MetadataHooks, MetadataService, NoPathLocks, PathWriteLocks, SeriesUpdate,
     UpdateError,
@@ -53,16 +53,33 @@ impl MetadataHooks for RecordingHooks {
     }
 }
 
-/// A store that can be made slow, to hold the pass lock.
+/// A store that can be made slow, to hold the pass lock, or to fail, and that notes the
+/// scans it is told of.
 struct SlowStore {
     inner: SqliteStore,
     slow: AtomicBool,
+    broken: AtomicBool,
+    scans: Mutex<Vec<(f64, std::collections::HashSet<String>)>>,
+}
+
+impl SlowStore {
+    fn over(inner: SqliteStore) -> SlowStore {
+        SlowStore {
+            inner,
+            slow: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+            scans: Mutex::default(),
+        }
+    }
 }
 
 impl MetadataStore for SlowStore {
     fn series_facts(&self, key: &str) -> StoreResult<Option<SeriesFactsRow>> {
         if self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(300));
+        }
+        if self.broken.load(Ordering::SeqCst) {
+            return Err("disk I/O error".into());
         }
         self.inner.series_facts(key)
     }
@@ -86,6 +103,14 @@ impl MetadataStore for SlowStore {
     }
     fn prune_catalog_series(&self, keep: &std::collections::HashSet<String>) -> StoreResult<usize> {
         self.inner.prune_catalog_series(keep)
+    }
+    fn track_community_absence(
+        &self,
+        now: f64,
+        unsure: &std::collections::HashSet<String>,
+    ) -> StoreResult<usize> {
+        self.scans.lock().push((now, unsure.clone()));
+        Ok(0)
     }
 }
 
@@ -190,10 +215,7 @@ fn a_cloud_submission_keeps_the_facts_of_a_folder_without_volumes() {
 #[test]
 fn a_put_waiting_too_long_for_the_pass_lock_is_busy() {
     let (_temp, root) = fixture_library();
-    let store = Arc::new(SlowStore {
-        inner: SqliteStore::new(&schema()),
-        slow: AtomicBool::new(false),
-    });
+    let store = Arc::new(SlowStore::over(SqliteStore::new(&schema())));
     let policy = DebouncePolicy {
         update_lock_timeout: Duration::from_millis(20),
         ..DebouncePolicy::default()
@@ -380,7 +402,148 @@ fn an_unreadable_root_is_retried_with_growing_waits_and_logged_once() {
         *hooks.scheduled.lock(),
         [secs(5), secs(10), secs(20), secs(40)]
     );
-    assert_eq!(warnings.take().len(), 1);
+    let logged = warnings.take();
+    assert_eq!(logged.len(), 1, "{logged:#?}");
+    assert!(logged[0].contains("os error"), "says why: {logged:#?}");
+}
+
+/// Another kind of error, or another operation, on a path that is refused already is
+/// news: logged, and tried again soon. Going back to one of those met before is not.
+#[test]
+fn a_different_failure_of_the_same_path_is_logged_again() {
+    use std::io::ErrorKind;
+    let (_temp, root) = fixture_library();
+    let gated = Arc::new(GatedStore::over(&root));
+    let _mount = bunko_store::mount(gated.clone());
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    service.recompile_all().unwrap();
+    let series = root.join("Dr Stone/series.json");
+    let warnings = Warnings::default();
+    // One pass that has the file to write (or to remove) while the store fails so.
+    let pass = |fails: Option<ErrorKind>| {
+        *gated.fails.lock() = fails.map(|kind| (series.clone(), kind));
+        warnings.during(|| assert_ok(&service));
+        let delay = hooks.scheduled.lock().pop().flatten();
+        (warnings.take().len(), delay.map_or(0, |d| d.as_secs()))
+    };
+    std::fs::write(&series, b"stale").unwrap();
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (1, 5));
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (0, 10));
+    assert_eq!(pass(Some(ErrorKind::StorageFull)), (1, 5));
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (0, 10));
+    assert_eq!(pass(Some(ErrorKind::StorageFull)), (0, 20));
+    // Written, then refused as at first.
+    assert_eq!(pass(None), (0, 0));
+    std::fs::write(&series, b"stale").unwrap();
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (1, 5));
+    // The same error where the file is to go: the series lost its archives.
+    service
+        .store()
+        .put_series_facts(&facts_row("dr stone", "Dr Stone"))
+        .unwrap();
+    for entry in std::fs::read_dir(root.join("Dr Stone")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (1, 5));
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (0, 10));
+}
+
+/// Whether a series' own `series.json` is out: not while its publication is refused or
+/// its folder cannot be listed, nor after a pass the database failed or the store was
+/// not steady for; and only that series.
+#[test]
+fn a_series_is_pending_until_its_own_file_is_out() {
+    use bunko_store::Health;
+    let (_temp, root) = fixture_library();
+    let gated = Arc::new(GatedStore::over(&root));
+    let _mount = bunko_store::mount(gated.clone());
+    let store = Arc::new(SlowStore::over(SqliteStore::new(&schema())));
+    let service = plain_service(&root, store.clone());
+    let pending = || ["Dr Stone", "Nested", "Gone"].map(|s| service.publication_pending(s));
+    let batch = || service.recompile_series_batch(&["Dr Stone".into(), "Gone".into()]);
+    assert_eq!(pending(), [false; 3]);
+    *gated.fails.lock() = Some((
+        root.join("Dr Stone/series.json"),
+        std::io::ErrorKind::PermissionDenied,
+    ));
+    std::fs::write(root.join("Dr Stone/series.json"), b"stale").unwrap();
+    batch().unwrap();
+    assert_eq!(pending(), [true, false, false]);
+    service.recompile_all().unwrap();
+    assert_eq!(pending(), [true, false, false]);
+    *gated.fails.lock() = None;
+    batch().unwrap();
+    assert_eq!(pending(), [false; 3]);
+
+    // The database: nothing the pass was asked for is confirmed.
+    store.broken.store(true, Ordering::SeqCst);
+    assert!(batch().is_err());
+    assert_eq!(pending(), [true, false, true]);
+    assert!(service.recompile_all().is_err());
+    assert_eq!(pending(), [true; 3]);
+    store.broken.store(false, Ordering::SeqCst);
+    batch().unwrap();
+    assert_eq!(pending(), [false, true, false]);
+    service.recompile_all().unwrap();
+    assert_eq!(pending(), [false; 3]);
+
+    // A folder that only looks empty while the store is not in step.
+    std::fs::create_dir(root.join("Gone")).unwrap();
+    std::fs::write(root.join("Gone/series.json"), b"{}").unwrap();
+    *gated.health.lock() = Health::Suspect;
+    batch().unwrap();
+    assert_eq!(pending(), [false, false, true]);
+    *gated.health.lock() = Health::Online;
+    batch().unwrap();
+    assert_eq!(pending(), [false; 3]);
+}
+
+/// Only a scan that saw the whole library says which series are gone, and none of those
+/// whose folder it could not list.
+#[test]
+fn an_uncertain_scan_does_not_count_as_absence() {
+    use bunko_store::Health;
+    let (_temp, root) = fixture_library();
+    let gated = Arc::new(GatedStore::over(&root));
+    let _mount = bunko_store::mount(gated.clone());
+    let store = Arc::new(SlowStore::over(SqliteStore::new(&schema())));
+    let service = plain_service(&root, store.clone()).with_clock(|| 1234.0);
+    let scan = || {
+        service.recompile_all().unwrap();
+        std::mem::take(&mut *store.scans.lock())
+    };
+    let nobody = std::collections::HashSet::new();
+    assert_eq!(scan(), [(1234.0, nobody.clone())]);
+    *gated.health.lock() = Health::Syncing { done: 1, total: 9 };
+    assert_eq!(scan(), []);
+    *gated.health.lock() = Health::Online;
+    *gated.unlistable.lock() = Some(root.join("Dr Stone"));
+    let unsure = std::collections::HashSet::from(["dr stone".to_owned()]);
+    assert_eq!(scan(), [(1234.0, unsure)]);
+    assert!(service.publication_pending("Dr Stone"));
+    *gated.unlistable.lock() = Some(root.clone());
+    assert_eq!(scan(), []);
+    *gated.unlistable.lock() = None;
+    let away = root.with_file_name("away");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert_eq!(scan(), [], "an empty mount point");
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    assert_eq!(scan(), [(1234.0, nobody)]);
 }
 
 /// A busy path frees itself: asked for again after the same 5 s however often it is met.
@@ -401,38 +564,49 @@ fn a_busy_path_keeps_the_short_retry() {
     assert_eq!(*hooks.scheduled.lock(), [Some(Duration::from_secs(5)); 5]);
 }
 
+/// Write `root/rel` and make it two hours old (or not). The path.
+fn put_temp(root: &Path, rel: &str, old: bool) -> PathBuf {
+    let path = root.join(rel);
+    let file = std::fs::File::create(&path).unwrap();
+    if old {
+        let at = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        file.set_modified(at).unwrap();
+    }
+    path
+}
+
 /// What a process killed between writing and renaming leaves in the library goes at the
-/// next full pass; a young one, and any name that is not exactly ours, stays.
+/// next full pass, where Bunko writes it: a `series.json`'s in a series folder, one that
+/// lost its last archive since included, `catalog.json`'s at the root. Everything else
+/// stays: a young one, a name that is not exactly ours, one of ours in the other place.
 #[test]
 fn a_full_pass_removes_the_temp_files_of_a_killed_write() {
     let (_temp, root) = fixture_library();
-    let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
-    let put = |rel: &str, old_file: bool| {
-        let file = std::fs::File::create(root.join(rel)).unwrap();
-        if old_file {
-            file.set_modified(old).unwrap();
-        }
-        root.join(rel)
-    };
+    std::fs::create_dir(root.join("Former")).unwrap();
+    std::fs::create_dir(root.join("Dr Stone/inner")).unwrap();
+    std::fs::create_dir(root.join("Dr Stone/.series.json.compile-a_folder.tmp")).unwrap();
+    let old = |rel: &str| put_temp(&root, rel, true);
     let gone = [
-        put("Dr Stone/.series.json.compile-abcdefgh.tmp", true),
-        put("Dr Stone/.Series.JSON.compile-0_9zyxwv.tmp", true),
-        put(".catalog.json.compile-abcdefgh.tmp", true),
+        old("Dr Stone/.series.json.compile-abcdefgh.tmp"),
+        old("Dr Stone/.Series.JSON.compile-0_9zyxwv.tmp"),
+        old("Former/.series.json.compile-abcdefgh.tmp"),
+        old(".catalog.json.compile-abcdefgh.tmp"),
     ];
     let kept = [
-        put("Dr Stone/.series.json.compile-younger1.tmp", false),
-        put("Dr Stone/.series.json.compile-abc.tmp", true),
-        put("Dr Stone/.notes.json.compile-abcdefgh.tmp", true),
-        put("Dr Stone/series.json.compile-abcdefgh.tmp", true),
-        put("Dr Stone/.v1.cbz.upload-abcdefgh.tmp", true),
+        put_temp(&root, "Dr Stone/.series.json.compile-younger1.tmp", false),
+        put_temp(&root, "Former/.series.json.compile-younger1.tmp", false),
+        old("Dr Stone/.series.json.compile-abc.tmp"),
+        old("Dr Stone/.notes.json.compile-abcdefgh.tmp"),
+        old("Dr Stone/series.json.compile-abcdefgh.tmp"),
+        old("Dr Stone/.v1.cbz.upload-abcdefgh.tmp"),
+        root.join("Dr Stone/.series.json.compile-a_folder.tmp"),
+        // The other file's, where Bunko writes no such file.
+        old(".series.json.compile-abcdefgh.tmp"),
+        old("Dr Stone/.catalog.json.compile-abcdefgh.tmp"),
+        old("Former/.catalog.json.compile-abcdefgh.tmp"),
+        old("Dr Stone/inner/.series.json.compile-abcdefgh.tmp"),
     ];
-    let service = MetadataService::new(
-        &root,
-        Arc::new(SqliteStore::new(&schema())),
-        Arc::new(RecordingHooks::default()),
-        Arc::new(NoPathLocks),
-        DebouncePolicy::default(),
-    );
+    let service = plain_service(&root, Arc::new(SqliteStore::new(&schema())));
     service.recompile_all().unwrap();
     for path in gone {
         assert!(!path.exists(), "{} was left", path.display());
@@ -442,63 +616,337 @@ fn a_full_pass_removes_the_temp_files_of_a_killed_write() {
     }
 }
 
-/// Shelf offsets for volumes nobody has do not add up without end; those of the volumes
-/// the series holds stay, and so do absent ones below the limit.
+/// A link under such a name is not followed and not removed.
+#[cfg(unix)]
 #[test]
-fn made_up_volume_offsets_do_not_pile_up() {
-    use bunko_library::update::MAX_VOLUME_OFFSETS;
+fn a_link_named_like_a_temp_file_is_left_alone() {
+    let (temp, root) = fixture_library();
+    let target = put_temp(temp.path(), "outside.txt", true);
+    let link = root.join("Dr Stone/.series.json.compile-abcdefgh.tmp");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // The link itself as old as a leftover.
+    let aged = std::process::Command::new("touch")
+        .args(["-h", "-t", "202001010000"])
+        .arg(&link)
+        .status();
+    assert!(aged.unwrap().success());
+    let service = plain_service(&root, Arc::new(SqliteStore::new(&schema())));
+    service.recompile_all().unwrap();
+    assert!(target.is_file());
+    assert!(std::fs::symlink_metadata(&link).is_ok());
+}
+
+/// Nothing a case-variant group holds is swept: neither two spellings of one temp file
+/// nor one in a folder that has a second spelling, the listed winner included.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_frozen_group_keeps_its_temp_files() {
     let (_temp, root) = fixture_library();
-    let store = Arc::new(SqliteStore::new(&schema()));
-    let service = MetadataService::new(
-        &root,
-        store.clone(),
+    for folder in ["Twin", "TWIN"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("v1.cbz"), b"").unwrap();
+    }
+    let kept = [
+        "Twin/.series.json.compile-abcdefgh.tmp",
+        "TWIN/.series.json.compile-abcdefgh.tmp",
+        "Dr Stone/.series.json.compile-abcdefgh.tmp",
+        "Dr Stone/.Series.json.compile-abcdefgh.tmp",
+        ".catalog.json.compile-abcdefgh.tmp",
+        ".Catalog.json.compile-abcdefgh.tmp",
+    ]
+    .map(|rel| put_temp(&root, rel, true));
+    let service = plain_service(&root, Arc::new(SqliteStore::new(&schema())));
+    service.recompile_all().unwrap();
+    for path in kept {
+        assert!(path.exists(), "{} was removed", path.display());
+    }
+}
+
+/// A remote store clears its own staging files: the pass removes none there.
+#[test]
+fn a_remote_library_keeps_its_temp_files() {
+    let (_temp, root) = fixture_library();
+    std::fs::create_dir(root.join("Former")).unwrap();
+    let kept = [
+        "Dr Stone/.series.json.compile-abcdefgh.tmp",
+        "Former/.series.json.compile-abcdefgh.tmp",
+        ".catalog.json.compile-abcdefgh.tmp",
+    ]
+    .map(|rel| put_temp(&root, rel, true));
+    let gated = Arc::new(GatedStore::over(&root));
+    let _mount = bunko_store::mount(gated.clone());
+    let service = plain_service(&root, Arc::new(SqliteStore::new(&schema())));
+    service.recompile_all().unwrap();
+    for path in kept {
+        assert!(path.exists(), "{} was removed", path.display());
+    }
+    assert!(gated.removed.lock().is_empty());
+}
+
+/// A `series.json` update that lists `volumes` (id, offset; `None` = listed only).
+fn update_of(volumes: &[(String, Option<i32>)]) -> Vec<u8> {
+    let volumes: Vec<String> = volumes
+        .iter()
+        .map(|(id, offset)| match offset {
+            Some(offset) => format!(r#"{{"volume_uuid":"{id}","offset":{offset}}}"#),
+            None => format!(r#"{{"volume_uuid":"{id}"}}"#),
+        })
+        .collect();
+    format!(
+        r#"{{"version":2,"updated_at":"2026-08-18T19:36:24.324Z","volumes":[{}]}}"#,
+        volumes.join(",")
+    )
+    .into_bytes()
+}
+
+fn offsets(ids: impl Iterator<Item = String>) -> Vec<(String, Option<i32>)> {
+    ids.map(|id| (id, Some(3))).collect()
+}
+
+/// A service over `root` with default timing and nothing listening.
+fn plain_service(root: &Path, store: Arc<dyn MetadataStore>) -> MetadataService {
+    MetadataService::new(
+        root,
+        store,
         Arc::new(RecordingHooks::default()),
         Arc::new(NoPathLocks),
         DebouncePolicy::default(),
-    );
+    )
+}
+
+/// The ids and offsets `Dr Stone/series.json` carries now.
+fn published_offsets(root: &Path, series: &str) -> Vec<(String, Option<i64>)> {
+    let bytes = std::fs::read(root.join(series).join("series.json")).unwrap();
+    let file = bunko_library::pyjson::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let volumes = common::obj(&file).get("volumes").unwrap();
+    volumes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|volume| {
+            let volume = common::obj(volume);
+            let offset = volume.get("offset").and_then(|v| v.as_num()).map(|n| {
+                let JsonNum::Int(n) = n else { panic!("{n:?}") };
+                *n
+            });
+            let id = volume.get("volume_uuid").and_then(|v| v.as_str()).unwrap();
+            (id.to_owned(), offset)
+        })
+        .collect()
+}
+
+/// Shelf offsets for volumes nobody has do not add up without end: a PUT that would
+/// store too many is refused, visibly, and changes nothing. What is stored stays.
+#[test]
+fn a_put_that_adds_too_many_made_up_offsets_is_refused() {
+    use bunko_library::update::MAX_UNKNOWN_OFFSETS;
+    let (_temp, root) = fixture_library();
+    let store = Arc::new(SqliteStore::new(&schema()));
+    let service = plain_service(&root, store.clone());
     service.recompile_all().unwrap();
-    let compiled = std::fs::read_to_string(root.join("Dr Stone/series.json")).unwrap();
-    let at = compiled.find(r#""volume_uuid":""#).unwrap() + 15;
-    let real = compiled[at..].split('"').next().unwrap().to_owned();
-    let put = |ids: &mut dyn Iterator<Item = String>| {
-        let volumes: Vec<String> = ids
-            .map(|id| format!(r#"{{"volume_uuid":"{id}","offset":3}}"#))
-            .collect();
-        let body = format!(
-            r#"{{"version":2,"updated_at":"2026-08-18T19:36:24.324Z","volumes":[{}]}}"#,
-            volumes.join(",")
-        );
+    let real = published_offsets(&root, "Dr Stone")[0].0.clone();
+    let put = |volumes: Vec<(String, Option<i32>)>| {
+        let answer = service.apply_series_update("Dr Stone", &update_of(&volumes), None);
+        let row = store.series_facts("dr stone").unwrap().unwrap();
+        (answer, row.volume_offsets.len())
+    };
+    let made_up = |from: usize, n: usize| offsets((from..from + n).map(|i| format!("made-up-{i}")));
+
+    let (answer, stored) = put(offsets([real.clone(), "absent".into()].into_iter()));
+    assert!(answer.unwrap());
+    assert_eq!(stored, 2);
+    // Up to the limit: "absent" is one of them, the volume's own is not.
+    let (answer, stored) = put(made_up(0, MAX_UNKNOWN_OFFSETS - 1));
+    assert!(answer.unwrap());
+    assert_eq!(stored, MAX_UNKNOWN_OFFSETS + 1);
+    for refused in [
+        made_up(9000, 1),
+        made_up(9000, 3 * MAX_UNKNOWN_OFFSETS),
+        // The volume's own in the same request: refused whole, never in part.
+        [made_up(9000, 1), vec![(real.clone(), Some(-9))]].concat(),
+        offsets(["x".repeat(129)].into_iter()),
+    ] {
+        let (answer, stored) = put(refused);
+        assert!(matches!(answer, Err(UpdateError::TooManyOffsets)));
+        assert_eq!(stored, MAX_UNKNOWN_OFFSETS + 1);
+    }
+    assert!(published_offsets(&root, "Dr Stone").contains(&(real.clone(), Some(3))));
+    // Changing and clearing stored ones is no addition, and makes room again.
+    let mut change = made_up(0, 2);
+    change[0].1 = None;
+    change.push((real.clone(), Some(-9)));
+    let (answer, stored) = put(change);
+    assert!(answer.unwrap());
+    assert_eq!(stored, MAX_UNKNOWN_OFFSETS);
+    assert!(put(made_up(9000, 1)).0.unwrap());
+    assert!(published_offsets(&root, "Dr Stone").contains(&(real, Some(-9))));
+}
+
+/// The volumes a series has are not under that limit, however many there are and
+/// whatever their ids look like, in one PUT or in several.
+#[test]
+fn an_offset_of_a_volume_the_series_has_is_never_refused_or_dropped() {
+    const LIMIT: usize = 20;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let folder = root.join("Long");
+    std::fs::create_dir(&folder).unwrap();
+    for n in 0..=LIMIT {
+        std::fs::write(folder.join(format!("{n:05}.cbz")), b"").unwrap();
+    }
+    let long_id = "l".repeat(300);
+    std::fs::write(
+        folder.join("00007.mokuro"),
+        format!(
+            r#"{{"version":"0.2.1","title":"Long","title_uuid":"t","volume":"00007","volume_uuid":"{long_id}","pages":[]}}"#
+        ),
+    )
+    .unwrap();
+    let store = Arc::new(SqliteStore::new(&schema()));
+    let service = plain_service(&root, store.clone()).with_max_unknown_offsets(LIMIT);
+    service.recompile_all().unwrap();
+    let ids: Vec<String> = published_offsets(&root, "Long")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), LIMIT + 1);
+    assert!(ids.contains(&long_id));
+    let (first, second) = ids.split_at(LIMIT);
+    for batch in [first, second] {
+        let update = update_of(&offsets(batch.iter().cloned()));
+        assert!(service.apply_series_update("Long", &update, None).unwrap());
+    }
+    // The same limit does hold for ids that are no volume's.
+    let made_up = update_of(&offsets((0..=LIMIT).map(|n| format!("made-up-{n}"))));
+    assert!(matches!(
+        service.apply_series_update("Long", &made_up, None),
+        Err(UpdateError::TooManyOffsets)
+    ));
+    let row = store.series_facts("long").unwrap().unwrap();
+    assert_eq!(row.volume_offsets.len(), LIMIT + 1);
+    assert!(
+        published_offsets(&root, "Long")
+            .iter()
+            .all(|(_, offset)| *offset == Some(3))
+    );
+}
+
+/// A row an earlier version let grow over the limit is left as it is: by a pass, by an
+/// update that adds nothing made up, and by a refused one.
+#[test]
+fn a_stored_map_over_the_limit_is_left_as_it_is() {
+    use bunko_library::pyjson::JsonValue;
+    use bunko_library::update::MAX_UNKNOWN_OFFSETS;
+    let (_temp, root) = fixture_library();
+    let store = Arc::new(SqliteStore::new(&schema()));
+    let mut row = facts_row("dr stone", "Dr Stone");
+    let seeded = MAX_UNKNOWN_OFFSETS + 700;
+    for n in 0..seeded {
+        row.volume_offsets
+            .0
+            .push((format!("old-{n}"), JsonValue::from(5)));
+    }
+    store.put_series_facts(&row).unwrap();
+    let service = plain_service(&root, store.clone());
+    let stored = || {
+        store
+            .series_facts("dr stone")
+            .unwrap()
+            .unwrap()
+            .volume_offsets
+    };
+    service.recompile_all().unwrap();
+    assert_eq!(stored().len(), seeded);
+    let real = published_offsets(&root, "Dr Stone")[0].0.clone();
+    // Facts only; then the volume's own offset and one that was stored before.
+    for update in [
+        update_of(&[]),
+        update_of(&offsets([real.clone(), "old-1".to_owned()].into_iter())),
+    ] {
         assert!(
             service
-                .apply_series_update("Dr Stone", body.as_bytes(), None)
+                .apply_series_update("Dr Stone", &update, None)
                 .unwrap()
         );
-        let row = store.series_facts("dr stone").unwrap().unwrap();
-        (
-            row.volume_offsets.len(),
-            row.volume_offsets.contains_key(&real),
-            row.volume_offsets.contains_key("absent"),
-        )
-    };
-    assert_eq!(
-        put(&mut [real.clone(), "absent".into(), "x".repeat(129)].into_iter()),
-        (2, true, true)
-    );
-    let round = |n: usize| put(&mut (0..2000).map(|i| format!("made-up-{n}-{i}")));
-    assert_eq!(round(0), (2002, true, true));
-    assert_eq!(round(1), (4002, true, true));
-    assert_eq!(
-        round(2),
-        (1, true, false),
-        "over the limit: the real one stays"
-    );
-    for n in 3..9 {
-        let (stored, kept, _) = round(n);
-        assert!(stored <= MAX_VOLUME_OFFSETS && kept, "{stored}");
     }
-    // One request alone.
-    let (stored, kept, _) = put(&mut (0..3 * MAX_VOLUME_OFFSETS).map(|i| format!("one-{i}")));
-    assert!(stored <= MAX_VOLUME_OFFSETS && kept, "{stored}");
+    let one_more = update_of(&offsets(["new".to_owned()].into_iter()));
+    assert!(matches!(
+        service.apply_series_update("Dr Stone", &one_more, None),
+        Err(UpdateError::TooManyOffsets)
+    ));
+    assert_eq!(stored().len(), seeded + 1);
+    assert!(stored().contains_key("old-5699"));
+    assert!(published_offsets(&root, "Dr Stone").contains(&(real, Some(3))));
+}
+
+/// A `series.json` found in the cloud library is the user's own: merged whole, however
+/// many volumes it lists and whatever their ids, and stored before it counts as applied.
+#[test]
+fn a_cloud_submission_keeps_every_offset() {
+    use bunko_library::pyjson::JsonValue;
+    use bunko_library::update::MAX_UNKNOWN_OFFSETS;
+    let (_temp, root) = fixture_library();
+    let long_id = "l".repeat(300);
+    std::fs::create_dir(root.join("Long Id")).unwrap();
+    std::fs::write(root.join("Long Id/v1.cbz"), b"").unwrap();
+    std::fs::write(
+        root.join("Long Id/v1.mokuro"),
+        format!(
+            r#"{{"version":"0.2.1","title":"Long Id","title_uuid":"t","volume":"v1","volume_uuid":"{long_id}","pages":[]}}"#
+        ),
+    )
+    .unwrap();
+    let store = Arc::new(SqliteStore::new(&schema()));
+    let service = plain_service(&root, store.clone());
+    let ingest = |title: &str, body: &[u8]| {
+        let answer = service.ingest_series_submission(title, body, Some("cloud"));
+        assert_eq!(answer.unwrap(), SeriesUpdate::Applied);
+    };
+    service.recompile_all().unwrap();
+    let real = published_offsets(&root, "Dr Stone")[0].0.clone();
+
+    // First adoption: one adjustment, on the last of 5,001 listed volumes.
+    let mut listed: Vec<_> = (0..MAX_UNKNOWN_OFFSETS)
+        .map(|n| (format!("v-{n}"), None))
+        .collect();
+    listed.push((real.clone(), Some(3)));
+    ingest("Dr Stone", &update_of(&listed));
+    let row = store.series_facts("dr stone").unwrap().unwrap();
+    assert!(row.volume_offsets.contains_key(&real));
+    assert!(published_offsets(&root, "Dr Stone").contains(&(real, Some(3))));
+
+    ingest(
+        "Long Id",
+        &update_of(&offsets([long_id.clone()].into_iter())),
+    );
+    let row = store.series_facts("long id").unwrap().unwrap();
+    assert!(row.volume_offsets.contains_key(&long_id));
+    assert_eq!(published_offsets(&root, "Long Id"), [(long_id, Some(3))]);
+
+    // Offsets of volumes that are not here (yet), more than a PUT may leave: no request
+    // of anyone's, so nothing to refuse.
+    let mut absent = offsets((0..=MAX_UNKNOWN_OFFSETS).map(|n| format!("elsewhere-{n}")));
+    absent.push(("e".repeat(300), Some(3)));
+    ingest("Long Id", &update_of(&absent));
+    let row = store.series_facts("long id").unwrap().unwrap();
+    assert_eq!(row.volume_offsets.len(), 1 + absent.len());
+
+    // After an upgrade: a row over the limit, and a facts-only submission that arrives
+    // before the folder's files are listed.
+    let mut row = facts_row("not yet", "Not Yet");
+    for n in 0..MAX_UNKNOWN_OFFSETS + 700 {
+        row.volume_offsets
+            .0
+            .push((format!("old-{n}"), JsonValue::from(5)));
+    }
+    store.put_series_facts(&row).unwrap();
+    ingest(
+        "Not Yet",
+        br#"{"version":2,"updated_at":"2026-08-18T19:36:24.324Z","tag":"new"}"#,
+    );
+    let row = store.series_facts("not yet").unwrap().unwrap();
+    assert_eq!(row.volume_offsets.len(), MAX_UNKNOWN_OFFSETS + 700);
+    assert_eq!(row.tag.as_deref(), Some("new"));
 }
 
 #[cfg(unix)]
@@ -769,6 +1217,66 @@ fn a_folder_without_archives_loses_its_series_file() {
     );
 }
 
+/// Files without a facts row that say something Bunko would not compile again.
+fn files_with_their_own_say() -> Vec<(&'static str, Vec<u8>)> {
+    let stamped = |rest: &str| {
+        format!(r#"{{"version":2,"updated_at":"2026-01-01T00:00:00Z"{rest}}}"#).into_bytes()
+    };
+    let mut last_of_many: Vec<_> = (0..5000).map(|n| (format!("v-{n}"), None)).collect();
+    last_of_many.push(("mine".to_owned(), Some(3)));
+    vec![
+        (
+            "Long Id",
+            update_of(&offsets(["x".repeat(129)].into_iter())),
+        ),
+        ("Last Of Many", update_of(&last_of_many)),
+        ("Unknown Key", stamped(r#","notes":"mine""#)),
+        ("Unknown Site", stamped(r#","external_ids":{"other":5}"#)),
+        (
+            "Unknown Volume Key",
+            stamped(r#","volumes":[{"volume_uuid":"u","read":true}]"#),
+        ),
+        (
+            "Odd Offset",
+            stamped(r#","volumes":[{"volume_uuid":"u","offset":"3"}]"#),
+        ),
+        (
+            "No Id",
+            stamped(r#","volumes":[{"volume_uuid":"","offset":3}]"#),
+        ),
+        (
+            "Twice",
+            stamped(r#","volumes":[{"volume_uuid":"u"},{"volume_uuid":"u","offset":3}]"#),
+        ),
+        ("Odd Volumes", stamped(r#","volumes":{"u":3}"#)),
+    ]
+}
+
+fn put_files_with_their_own_say(root: &Path) {
+    for (series, bytes) in files_with_their_own_say() {
+        std::fs::create_dir(root.join(series)).unwrap();
+        std::fs::write(root.join(series).join("series.json"), bytes).unwrap();
+    }
+}
+
+fn assert_their_own_say_is_kept(root: &Path) {
+    for (series, bytes) in files_with_their_own_say() {
+        let left = std::fs::read(root.join(series).join("series.json"));
+        assert!(left.is_ok_and(|left| left == bytes), "{series}");
+    }
+}
+
+/// Only a file that was read whole may go: one that says anything the parser leaves
+/// aside keeps its bytes.
+#[test]
+fn a_series_file_that_says_more_than_bunko_reads_is_kept() {
+    let (_temp, root) = fixture_library();
+    put_files_with_their_own_say(&root);
+    let service = plain_service(&root, Arc::new(SqliteStore::new(&schema())));
+    service.recompile_all().unwrap();
+    assert_their_own_say_is_kept(&root);
+}
+
 /// The path the DELETE/MOVE hooks drive: one series lost its last volume.
 #[test]
 fn a_series_batch_retires_the_series_that_emptied_and_a_reupload_brings_it_back() {
@@ -837,6 +1345,29 @@ fn a_busy_orphan_series_file_is_kept_and_retried() {
 struct GatedStore {
     inner: bunko_store::LocalStore,
     health: Mutex<bunko_store::Health>,
+    removed: Mutex<Vec<PathBuf>>,
+    /// Writing over or removing this path fails so.
+    fails: Mutex<Option<(PathBuf, std::io::ErrorKind)>>,
+    unlistable: Mutex<Option<PathBuf>>,
+}
+
+impl GatedStore {
+    fn over(root: &Path) -> GatedStore {
+        GatedStore {
+            inner: bunko_store::LocalStore::new(root),
+            health: Mutex::new(bunko_store::Health::Online),
+            removed: Mutex::default(),
+            fails: Mutex::default(),
+            unlistable: Mutex::default(),
+        }
+    }
+
+    fn check(&self, path: &Path) -> std::io::Result<()> {
+        match &*self.fails.lock() {
+            Some((refused, kind)) if refused == path => Err((*kind).into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 mod gated {
@@ -868,6 +1399,9 @@ mod gated {
             self.inner.symlink_metadata(p)
         }
         fn read_dir(&self, p: &Path) -> io::Result<ReadDir> {
+            if self.unlistable.lock().as_deref() == Some(p) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             self.inner.read_dir(p)
         }
         fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
@@ -886,6 +1420,7 @@ mod gated {
             self.inner.open_with(p, o)
         }
         fn publish(&self, staged: &Path, dest: &Path, w: &WriteIntent) -> io::Result<Published> {
+            self.check(dest)?;
             self.inner.publish(staged, dest, w)
         }
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -895,6 +1430,8 @@ mod gated {
             self.inner.copy(from, to)
         }
         fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.check(p)?;
+            self.removed.lock().push(p.to_path_buf());
             self.inner.remove_file(p)
         }
         fn remove_dir(&self, p: &Path) -> io::Result<()> {
@@ -923,14 +1460,12 @@ fn a_remote_library_retires_only_while_online() {
     use bunko_store::Health;
 
     let (_temp, root) = fixture_library();
+    put_files_with_their_own_say(&root);
     std::fs::create_dir(root.join("Gone")).unwrap();
     std::fs::write(root.join("Gone/series.json"), b"{}").unwrap();
     let store = Arc::new(SqliteStore::new(&schema()));
     store.put_series_facts(&facts_row("gone", "Gone")).unwrap();
-    let gated = Arc::new(GatedStore {
-        inner: bunko_store::LocalStore::new(&root),
-        health: Mutex::new(Health::Syncing { done: 3, total: 0 }),
-    });
+    let gated = Arc::new(GatedStore::over(&root));
     let _mount = bunko_store::mount(gated.clone());
     let hooks = Arc::new(RecordingHooks::default());
     let service = MetadataService::new(
@@ -976,4 +1511,7 @@ fn a_remote_library_retires_only_while_online() {
         hooks.scheduled.lock().is_empty(),
         "retired, nothing to retry"
     );
+    // The only one: a file that says more than Bunko reads is not asked to go.
+    assert_eq!(*gated.removed.lock(), [root.join("Gone/series.json")]);
+    assert_their_own_say_is_kept(&root);
 }

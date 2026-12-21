@@ -8,7 +8,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const STARTED: &str = "Starting mokuro-bunko server on";
-const LIMIT: u64 = 4 * 1024 * 1024;
 
 fn env() -> Env {
     let env = Env::new();
@@ -30,45 +29,48 @@ fn read(path: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
 }
 
-/// Started into a file: that file gets warnings only (it was a second copy of the whole
-/// log, with no limit), and the server shortens it, under its own open handle.
+/// Started into a file, for each of what its file log can be: that file gets warnings
+/// only (it was a second copy of the whole log), or everything while there is no other.
+/// The server never moves nor cuts it, whatever its length.
 #[test]
-fn a_named_console_file_gets_no_second_copy_of_the_log_and_is_kept_short() {
-    let env = env();
-    let console = env.root().join("serve-console.log");
-    let out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&console)
-        .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&console)
-        .unwrap()
-        .set_len(LIMIT + 1000)
-        .unwrap();
-    let mut cmd = env.std_cmd();
-    cmd.arg("serve")
-        .env("MOKURO_CONSOLE_LOG", &console)
-        .stdout(out.try_clone().unwrap())
-        .stderr(out)
-        .stdin(std::process::Stdio::null());
-    let server = common::Running {
-        child: cmd.spawn().unwrap(),
-        log: env.storage().join("logs/server.log"),
-    };
-    wait_for("the server did not start", || {
-        server.log().contains(STARTED)
-    });
-    let len = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
-    wait_for("the console file was not shortened", || {
-        len(&console) < 100_000
-    });
-    let backup = env.root().join("serve-console.log.1");
-    assert!((LIMIT..LIMIT + 100_000).contains(&len(&backup)));
-    let said = read(&console);
-    assert!(!said.contains(" INFO "), "{said}");
-    assert!(server.log().contains(" INFO "));
+fn a_named_console_file_gets_what_the_log_does_not_have() {
+    for log_works in [true, false] {
+        let env = env();
+        let console = env.root().join("serve-console.log");
+        let before = vec![b'\n'; 5 * 1024 * 1024];
+        std::fs::write(&console, &before).unwrap();
+        let log = env.storage().join("logs/server.log");
+        if !log_works {
+            std::fs::create_dir_all(&log).unwrap();
+        }
+        let out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&console)
+            .unwrap();
+        let mut cmd = env.std_cmd();
+        cmd.arg("serve")
+            .env("MOKURO_CONSOLE_LOG", &console)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .stdin(std::process::Stdio::null());
+        let (its_log, other) = if log_works {
+            (log, &console)
+        } else {
+            (console.clone(), &log)
+        };
+        let server = common::Running {
+            child: cmd.spawn().unwrap(),
+            log: its_log,
+        };
+        wait_for("the server did not start", || {
+            server.log().contains(STARTED)
+        });
+        assert!(server.log().contains(" INFO "));
+        let other = read(other);
+        assert!(!other.contains(" INFO "), "{other}");
+        assert!(read(&console).as_bytes().starts_with(&before));
+        assert!(!env.root().join("serve-console.log.1").exists());
+    }
 }
 
 /// Not a terminal, but nobody named a file: the whole log, as `docker logs` and the

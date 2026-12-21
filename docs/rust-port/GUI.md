@@ -422,7 +422,9 @@ instance when a service-managed one is running.
   once, never counted as a crash; on Linux/macOS it execs the new program in place, same
   pid, verified with a tray-run server 0.7.0-alpha.1 → alpha.2 and a rollback); console output goes to
   `<logs>/tray-<role>-console.log`, named to the child in `MOKURO_CONSOLE_LOG` (the child then
-  logs only warnings there and keeps the file short). Backoff 1, 2, 4 … 60 s, reset after 60 s up. A role is
+  logs only warnings there, and everything while its `server.log` cannot be written). The
+  tray renames a file over 4 MiB to `.1` when it opens it for a start; nothing cuts it during
+  a run, in-place updates included. Backoff 1, 2, 4 … 60 s, reset after 60 s up. A role is
   not started while an instance of it answers or `systemctl [--user] is-active` /
   `launchctl print gui/<uid>/<label>` says its service runs. Quit: `POST /control/stop`, then
   SIGTERM, then kill after 30 s. Linux children get `PR_SET_PDEATHSIG(SIGTERM)`, so a tray

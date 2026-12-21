@@ -254,11 +254,52 @@ pub fn launchd_log() -> PathBuf {
 }
 
 /// [`launchd_log`] when this process is the launchd agent (launchd names the agent in
-/// `XPC_SERVICE_NAME`). launchd never shortens that file, so the agent does.
+/// `XPC_SERVICE_NAME`).
 pub fn launchd_console() -> Option<PathBuf> {
     (cfg!(target_os = "macos")
         && std::env::var_os("XPC_SERVICE_NAME").is_some_and(|name| name == LAUNCHD_LABEL))
     .then(launchd_log)
+}
+
+/// The launchd agent's first act: launchd appends to that file for ever, so the agent
+/// moves a long one out of the way ([`bunko_control::console`]) before anything can
+/// fail, a config that does not load included (launchd starts it again and again).
+pub fn rotate_launchd_console() {
+    #[cfg(unix)]
+    if let Some(path) = launchd_console() {
+        let _ = rotate_own_console(&path, bunko_control::console::MAX_BYTES);
+    }
+}
+
+/// Rotate the file at `path` if it is the one this process's stderr goes to, and go on
+/// in the new one: whoever opened it for this process never looks at its length.
+#[cfg(unix)]
+fn rotate_own_console(path: &Path, max: u64) -> std::io::Result<bool> {
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+    use std::os::unix::fs::MetadataExt;
+    let of = |fd: BorrowedFd| {
+        let file = std::fs::File::from(fd.try_clone_to_owned()?);
+        file.metadata().map(|meta| (meta.dev(), meta.ino()))
+    };
+    let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+    let ours = of(stderr.as_fd())?;
+    let stdout_too = of(stdout.as_fd()).is_ok_and(|id| id == ours);
+    if !bunko_control::console::rotate(path, max, |meta| (meta.dev(), meta.ino()) == ours)? {
+        return Ok(false);
+    }
+    // Without a new file this run goes on in the backup: nothing is lost either way.
+    let new = bunko_control::console::append(path)?;
+    let mut outputs = vec![stderr.as_raw_fd()];
+    if stdout_too {
+        outputs.push(stdout.as_raw_fd());
+    }
+    for fd in outputs {
+        // SAFETY: both are open descriptors of this process; dup2 replaces the second.
+        if unsafe { libc::dup2(new.as_raw_fd(), fd) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(true)
 }
 
 /// The macOS launchd agent. Its stdout goes nowhere: the processor's own log
@@ -511,5 +552,68 @@ mod tests {
     #[test]
     fn only_the_launchd_agent_has_a_launchd_console() {
         assert_eq!(launchd_console(), None);
+    }
+
+    const OWN: &str = "BUNKO_TEST_OWN_CONSOLE";
+    const LIMIT: u64 = 100_000;
+
+    /// Not a test of its own: the agent [`an_agent_that_never_starts_keeps_its_log_short`]
+    /// starts (this executable again), whose config does not load.
+    #[cfg(unix)]
+    #[test]
+    fn failing_agent() {
+        use std::io::Write;
+        let Some(path) = std::env::var_os(OWN) else {
+            return;
+        };
+        let run = std::env::var("BUNKO_TEST_RUN").unwrap();
+        rotate_own_console(Path::new(&path), LIMIT).unwrap();
+        // Past the test harness's capture: the real stderr.
+        writeln!(
+            std::io::stderr(),
+            "{}\nrun {run}: bad config",
+            "x".repeat(9000)
+        )
+        .unwrap();
+        std::process::exit(1);
+    }
+
+    /// launchd starts an agent whose config does not load every ten seconds, into one
+    /// file it only ever appends to. Neither that file nor its backup grows past the
+    /// limit and one run, a file an earlier release let grow goes, and the last failure
+    /// is there.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_never_starts_keeps_its_log_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.log");
+        let backup = bunko_control::console::backup_of(&path);
+        let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let start = |run: usize, console: &Path| {
+            let out = bunko_control::console::append(console).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "service::tests::failing_agent"])
+                .env(OWN, &path)
+                .env("BUNKO_TEST_RUN", run.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(out)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(1));
+        };
+        std::fs::write(&path, vec![b'o'; 10 * LIMIT as usize]).unwrap();
+        for run in 0..30 {
+            start(run, &path);
+            assert!(len(&path) <= LIMIT + 10_000, "run {run}: {}", len(&path));
+            let said = std::fs::read_to_string(&path).unwrap();
+            assert!(said.ends_with(&format!("run {run}: bad config\n")), "{run}");
+        }
+        assert!((LIMIT..=LIMIT + 10_000).contains(&len(&backup)));
+
+        // Its stderr goes elsewhere: the file under that name is not its to move.
+        let elsewhere = dir.path().join("elsewhere.log");
+        std::fs::write(&path, vec![b'o'; 2 * LIMIT as usize]).unwrap();
+        start(99, &elsewhere);
+        assert_eq!(len(&path), 2 * LIMIT);
     }
 }

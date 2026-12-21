@@ -90,6 +90,28 @@ pub fn orphan_series_files_where(
     library_path: &Path,
     wanted: impl Fn(&str) -> bool,
 ) -> Vec<(String, PathBuf)> {
+    empty_folders_where(library_path, wanted)
+        .into_iter()
+        .filter_map(|folder| Some((folder.title, folder.series_file?)))
+        .collect()
+}
+
+/// A top-level folder without an archive, or one that cannot be read.
+pub(crate) struct EmptyFolder {
+    pub title: String,
+    pub series_file: Option<PathBuf>,
+    /// Temp files of a `series.json`, by name alone.
+    pub temps: Vec<PathBuf>,
+    /// It could not be listed: not known to be without an archive.
+    pub unreadable: bool,
+}
+
+/// The folders [`orphan_series_files_where`] looks through, with what Bunko itself
+/// may have left in them.
+pub(crate) fn empty_folders_where(
+    library_path: &Path,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<EmptyFolder> {
     let Ok(mut entries) = fsutil::list_dir_reachable(library_path) else {
         return Vec::new();
     };
@@ -103,14 +125,33 @@ pub fn orphan_series_files_where(
                 && fsutil::is_dir(path)
         })
         .filter_map(|(title, path)| {
-            let children = fsutil::list_dir_reachable(&path).ok()?;
+            let mut folder = EmptyFolder {
+                title,
+                series_file: None,
+                temps: Vec::new(),
+                unreadable: false,
+            };
+            let Ok(children) = fsutil::list_dir_reachable(&path) else {
+                folder.unreadable = true;
+                return Some(folder);
+            };
             let archive = children
                 .iter()
                 .any(|(name, child)| is_cbz_name(name) && fsutil::is_file(child));
-            let series_file = children.into_iter().find(|(name, child)| {
-                bunko_core::sidecar_names::fold(name) == SERIES_FILE_NAME && fsutil::is_file(child)
-            })?;
-            (!archive).then_some((title, series_file.1))
+            if archive {
+                return None;
+            }
+            for (name, child) in children {
+                if bunko_core::names::is_compile_temp_name(&name, SERIES_FILE_NAME) {
+                    folder.temps.push(child);
+                } else if folder.series_file.is_none()
+                    && bunko_core::sidecar_names::fold(&name) == SERIES_FILE_NAME
+                    && fsutil::is_file(&child)
+                {
+                    folder.series_file = Some(child);
+                }
+            }
+            Some(folder)
         })
         .collect()
 }

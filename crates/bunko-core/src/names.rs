@@ -108,10 +108,12 @@ pub fn compile_temp_name(name: &str, suffix: &str) -> String {
     format!(".{name}.compile-{suffix}.tmp")
 }
 
-/// Is `name` exactly a name [`compile_temp_name`] makes for a compiled file (in any
-/// spelling the file is listed in), and nothing looser: such a file may be deleted.
-pub fn is_compile_temp_name(name: &str) -> bool {
-    let Some((target, suffix)) = name
+/// Is `name` exactly a name [`compile_temp_name`] makes for the compiled file `target`
+/// (in any spelling the file is listed in), and nothing looser: such a file may be
+/// deleted. The caller says which file its folder has: `catalog.json` only the library
+/// root, `series.json` only a series folder.
+pub fn is_compile_temp_name(name: &str, target: &str) -> bool {
+    let Some((made_for, suffix)) = name
         .strip_prefix('.')
         .and_then(|rest| rest.strip_suffix(".tmp"))
         .and_then(|rest| rest.rsplit_once(".compile-"))
@@ -120,7 +122,7 @@ pub fn is_compile_temp_name(name: &str) -> bool {
     };
     suffix.len() == COMPILE_TEMP_LEN
         && suffix.bytes().all(|b| COMPILE_TEMP_ALPHABET.contains(&b))
-        && (is_fixed_name(target, "series.json") || is_fixed_name(target, "catalog.json"))
+        && is_fixed_name(made_for, target)
 }
 
 /// Stack-allocated buffer size for [`FoldKey::Ascii`] hashing.
@@ -212,8 +214,16 @@ mod tests {
     fn only_the_compilers_own_temp_names_are_compile_temps() {
         let made = super::compile_temp_name("series.json", "abc_0129");
         assert_eq!(made, ".series.json.compile-abc_0129.tmp");
-        for name in [made.as_str(), ".Catalog.json.compile-abcdefgh.tmp"] {
-            assert!(super::is_compile_temp_name(name), "{name:?}");
+        for (name, target, other) in [
+            (made.as_str(), "series.json", "catalog.json"),
+            (
+                ".Catalog.json.compile-abcdefgh.tmp",
+                "catalog.json",
+                "series.json",
+            ),
+        ] {
+            assert!(super::is_compile_temp_name(name, target), "{name:?}");
+            assert!(!super::is_compile_temp_name(name, other), "{name:?}");
         }
         for name in [
             "series.json.compile-abcdefgh.tmp",
@@ -224,7 +234,10 @@ mod tests {
             ".series.json.upload-abcdefgh.tmp",
             ".compile-abcdefgh.tmp",
         ] {
-            assert!(!super::is_compile_temp_name(name), "{name:?}");
+            assert!(
+                !super::is_compile_temp_name(name, "series.json"),
+                "{name:?}"
+            );
         }
     }
 

@@ -711,8 +711,9 @@ pub(crate) async fn hand_to_tray_at(
         // The page that hands over is the wizard: the tray opens no second one.
         let envs = [(tray::FROM_SETUP_ENV, "1")];
         match spawn::spawn_detached_env(&cmd.0, &cmd.1, &log, &envs) {
-            Ok(pid) => Some(format!(
-                "started the tray (pid {pid}); it runs the {}",
+            Ok(started) => Some(format!(
+                "started the tray (pid {}); it runs the {}",
+                started.pid,
                 role.as_str()
             )),
             Err(e) => {
@@ -974,9 +975,8 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
     } else {
         &[]
     };
-    let mark = spawn::file_len(&log);
-    let pid = match spawn::spawn_detached_env(&state.exe, &args, &log, envs) {
-        Ok(p) => p,
+    let mut started = match spawn::spawn_detached_env(&state.exe, &args, &log, envs) {
+        Ok(started) => started,
         Err(e) => {
             return (
                 false,
@@ -988,11 +988,11 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
     let tail = if up {
         String::new()
     } else {
-        spawn::start_output(&log, mark, 30)
+        started.output.tail(30)
     };
     (
         up,
-        json!({"url": url, "in_app": in_app, "pid": pid, "up": up, "log": log, "output": tail}),
+        json!({"url": url, "in_app": in_app, "pid": started.pid, "up": up, "log": log, "output": tail}),
     )
 }
 
@@ -1135,9 +1135,9 @@ pub(crate) async fn start_processor(
     } else {
         &[]
     };
-    let mark = spawn::file_len(&log);
-    let pid = spawn::spawn_detached_env(exe, &args, &log, envs)
+    let mut started = spawn::spawn_detached_env(exe, &args, &log, envs)
         .map_err(|e| format!("could not start the processor: {e}"))?;
+    let pid = started.pid;
     let end = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut status = serde_json::Map::new();
     while tokio::time::Instant::now() < end {
@@ -1162,7 +1162,7 @@ pub(crate) async fn start_processor(
     let output = if state_s == "connected" {
         String::new()
     } else {
-        spawn::start_output(&log, mark, 30)
+        started.output.tail(30)
     };
     Ok(json!({"pid": pid, "state": state_s, "status": status,
               "running": spawn::pid_alive(pid), "log": log, "output": output}))

@@ -4,20 +4,23 @@
 //! failed start, a panic, a print of a native library.
 //!
 //! Whoever starts the instance [`open`]s the file and names it in [`CONSOLE_LOG_ENV`].
-//! The instance then logs only warnings there (the rest is in its `server.log`) and
-//! [`shorten`]s it while it runs: nobody else may, since a starter can be gone long
-//! before the instance is, and two at once could lose lines.
+//! The instance then logs only warnings there (the rest is in its `server.log`).
+//!
+//! The file is rotated when it is opened for a new run and never while one runs: over
+//! [`MAX_BYTES`] it is renamed to `<file>.1`, replacing the one before, and a new file
+//! starts. So each of the two is bounded by the limit plus what one run prints. No file
+//! is ever cut, emptied or copied: a crash at any moment, two starters at once or an
+//! unrelated file under one of the names loses nothing. What cannot be renamed (Windows,
+//! while another program holds `<file>.1`) is appended to until a later start can.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The file an instance's stdout and stderr go to, set by whoever started it.
 pub const CONSOLE_LOG_ENV: &str = "MOKURO_CONSOLE_LOG";
-/// Over this, the file's end moves to `<file>.1` and the file starts empty again.
+/// A file longer than this is renamed to `<file>.1` at the next start.
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// What stays when `<file>.1` cannot be written.
-const KEPT_WITHOUT_BACKUP: u64 = 64 * 1024;
 
 /// [`CONSOLE_LOG_ENV`], when set.
 pub fn from_env() -> Option<PathBuf> {
@@ -28,166 +31,255 @@ pub fn from_env() -> Option<PathBuf> {
 
 /// `<path>.1`.
 pub fn backup_of(path: &Path) -> PathBuf {
+    with_suffix(path, ".1")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".1");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
-/// The file at `path` for a child's stdout and stderr (append; its folder is made),
-/// shortened first. One that cannot be shortened now is opened all the same.
+/// The file at `path` for a new child's stdout and stderr (append; its folder is made),
+/// [rotated](rotate) first. One that cannot be rotated now is opened all the same.
 pub fn open(path: &Path) -> io::Result<File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let _ = shorten(path, MAX_BYTES);
-    // Earlier releases moved a whole run here, of any length.
-    let _ = keep_end(&backup_of(path), MAX_BYTES);
+    let _ = rotate(path, MAX_BYTES, |_| true);
+    append(path)
+}
+
+/// Open `path` to append to it, making it when there is none.
+pub fn append(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
-/// Move the last `max` bytes of the file at `path` to its [`backup_of`] and empty it, if
-/// it is longer than `max`; whether it was. Safe while a process has it as its stdout: a
-/// rename would take that process's handle along, but every handle here appends, so its
-/// next write lands at the new end.
+/// Rename the file at `path` to its [`backup_of`] when it is longer than `max`; whether
+/// it was. Only a regular file under one name: a link leads to a file that is not ours to
+/// move, so that one is left as it is, whatever its length. `is_it`: the file is the one
+/// the caller means.
 ///
-/// Its lines are in the backup before they leave the file, so a crash at any moment
-/// leaves them in one of the two. While the backup cannot be written (a full disk;
-/// Windows, where another program can lock it) the file is left alone up to twice `max`,
-/// then only its own end is kept.
-pub fn shorten(path: &Path, max: u64) -> io::Result<bool> {
-    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        opened => opened?,
+/// One caller at a time, across processes: a second would rename the first one's new
+/// file over the backup just made. It finds nothing to do instead.
+pub fn rotate(path: &Path, max: u64, is_it: impl Fn(&Metadata) -> bool) -> io::Result<bool> {
+    let due = || match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && only_name(&meta) && meta.len() > max && is_it(&meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     };
-    let len = file.metadata()?.len();
-    if len <= max {
+    if !due()? {
         return Ok(false);
     }
-    match save_from(&mut file, len - max, &backup_of(path)) {
-        Ok(()) => file.set_len(0)?,
-        Err(e) if len <= max.saturating_mul(2) => return Err(e),
-        Err(_) => {
-            let mut end = Vec::new();
-            file.seek(SeekFrom::Start(len - KEPT_WITHOUT_BACKUP.min(len)))?;
-            file.read_to_end(&mut end)?;
-            file.set_len(0)?;
-            OpenOptions::new()
-                .append(true)
-                .open(path)?
-                .write_all(&end)?;
-        }
+    // Empty, and left there: removing it could take it from under the next one.
+    // Opened to write, since Windows does not lock a file that is open only for append.
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(with_suffix(path, ".lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
     }
+    // Another starter may have been here since.
+    if !due()? {
+        return Ok(false);
+    }
+    std::fs::rename(path, backup_of(path))?;
     Ok(true)
 }
 
-/// Copy `file` from `start` on to `backup`, what is written meanwhile included.
-fn save_from(file: &mut File, start: u64, backup: &Path) -> io::Result<()> {
-    let mut out = File::create(backup)?;
-    file.seek(SeekFrom::Start(start))?;
-    // The process may be writing: go on until a read finds nothing new (a few times at
-    // most, so a flood cannot hold this up).
-    for _ in 0..8 {
-        if io::copy(file, &mut out)? == 0 {
-            break;
-        }
-    }
-    Ok(())
+#[cfg(unix)]
+fn only_name(meta: &Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(meta) == 1
 }
 
-/// Cut a file no process writes any more down to its last `max` bytes.
-fn keep_end(path: &Path, max: u64) -> io::Result<()> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let len = file.metadata()?.len();
-    if len > max {
-        let mut end = Vec::new();
-        file.seek(SeekFrom::Start(len - max))?;
-        file.read_to_end(&mut end)?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&end)?;
-    }
-    Ok(())
+/// Not asked on Windows. The rename moves one name and touches no content, so a file
+/// with a second one keeps it, and its bytes.
+#[cfg(not(unix))]
+fn only_name(_: &Metadata) -> bool {
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
-    fn len(path: &Path) -> u64 {
-        std::fs::metadata(path).map_or(0, |m| m.len())
+    /// A file over the limit whose last line is `last`.
+    fn write_long(path: &Path, last: &str) -> Vec<u8> {
+        let mut bytes = vec![b'x'; MAX_BYTES as usize];
+        bytes.extend_from_slice(format!("\n{last}\n").as_bytes());
+        std::fs::write(path, &bytes).unwrap();
+        bytes
     }
 
-    /// A handle that appends (a child's stdout) goes on at the new end, and nothing it
-    /// wrote is in neither file.
+    /// Over the limit the whole file becomes the backup, its last line included, and the
+    /// new run's file is its own. Below it, the next run goes on in the same file.
     #[test]
-    fn a_file_in_use_is_shortened_under_its_writer() {
+    fn a_long_file_becomes_the_backup_when_the_next_run_opens_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("logs/c.log");
-        let mut out = open(&path).unwrap();
-        let mut n = 0;
-        for _ in 0..5 {
-            while len(&path) <= 1000 {
-                writeln!(out, "line {n}").unwrap();
-                n += 1;
-            }
-            assert!(shorten(&path, 1000).unwrap());
-            assert_eq!(len(&path), 0);
-            assert!(len(&backup_of(&path)) <= 1000);
-            let kept = std::fs::read_to_string(backup_of(&path)).unwrap();
-            assert!(kept.ends_with(&format!("line {}\n", n - 1)), "{kept}");
-            writeln!(out, "line {n}").unwrap();
-            n += 1;
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                format!("line {}\n", n - 1)
-            );
+        writeln!(open(&path).unwrap(), "first").unwrap();
+        writeln!(open(&path).unwrap(), "second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+        assert!(!backup_of(&path).exists());
+        for last in ["one run's last words", "the next one's"] {
+            let long = write_long(&path, last);
+            writeln!(open(&path).unwrap(), "new").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+            assert!(std::fs::read(backup_of(&path)).unwrap() == long, "{last}");
         }
-        assert!(!shorten(&path, 1000).unwrap());
     }
 
-    /// The backup cannot be written: nothing is dropped until the file is twice as long,
-    /// and then its last lines stay in it.
+    /// Nothing is cut or moved under a run: what it holds open is still its file.
     #[test]
-    fn without_a_backup_the_end_stays_in_the_file() {
+    fn a_running_writer_loses_nothing_to_the_next_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.log");
-        std::fs::create_dir(backup_of(&path)).unwrap();
-        let mut out = open(&path).unwrap();
-        out.write_all(&vec![b'x'; 150_000]).unwrap();
-        out.write_all(b"\nlast\n").unwrap();
-        assert!(shorten(&path, 100_000).is_err());
-        assert_eq!(len(&path), 150_006);
-        out.write_all(&vec![b'y'; 60_000]).unwrap();
-        out.write_all(b"\nlast\n").unwrap();
-        assert!(shorten(&path, 100_000).unwrap());
-        assert_eq!(len(&path), KEPT_WITHOUT_BACKUP);
-        out.write_all(b"after\n").unwrap();
+        let mut running = open(&path).unwrap();
+        running
+            .write_all(&vec![b'x'; MAX_BYTES as usize + 1])
+            .unwrap();
+        writeln!(open(&path).unwrap(), "new").unwrap();
+        running.write_all(b"\nstill here\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
         assert!(
-            std::fs::read_to_string(&path)
+            std::fs::read(backup_of(&path))
                 .unwrap()
-                .ends_with("\nlast\nafter\n")
+                .ends_with(b"x\nstill here\n")
         );
     }
 
-    /// What an earlier release let grow is cut at the next start, the backup too.
+    /// Starters that all saw the long file before any of them moved it: it is moved
+    /// once, so what it ended with is not replaced by a new, short file.
     #[test]
-    fn opening_cuts_what_an_earlier_run_left() {
+    fn starters_at_once_move_it_once() {
+        const STARTERS: usize = 8;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.log");
-        for p in [path.clone(), backup_of(&path)] {
-            std::fs::File::create(&p)
-                .unwrap()
-                .set_len(3 * MAX_BYTES)
-                .unwrap();
+        for round in 0..20 {
+            let last = format!("last of {round}");
+            let long = write_long(&path, &last);
+            let looked = std::sync::Barrier::new(STARTERS);
+            let first_look = std::sync::Mutex::new(std::collections::HashSet::new());
+            let moved: usize = std::thread::scope(|s| {
+                let starters: Vec<_> = (0..STARTERS)
+                    .map(|n| {
+                        let (path, looked, first_look) = (&path, &looked, &first_look);
+                        s.spawn(move || {
+                            let moved = rotate(path, MAX_BYTES, |_| {
+                                if first_look.lock().unwrap().insert(n) {
+                                    looked.wait();
+                                }
+                                true
+                            });
+                            writeln!(append(path).unwrap(), "starter {n}").unwrap();
+                            usize::from(moved.unwrap())
+                        })
+                    })
+                    .collect();
+                starters.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert_eq!(moved, 1);
+            let kept = std::fs::read(backup_of(&path)).unwrap();
+            assert!(kept.starts_with(&long), "{round}");
+            // One that opened it just before the move wrote behind the last line.
+            let all = [&kept[long.len()..], &std::fs::read(&path).unwrap()].concat();
+            let all = String::from_utf8(all).unwrap();
+            assert_eq!(all.lines().count(), STARTERS, "{all}");
+            std::fs::remove_file(&path).unwrap();
         }
-        drop(open(&path).unwrap());
-        assert_eq!((len(&path), len(&backup_of(&path))), (0, MAX_BYTES));
-        // An old backup alone is cut too.
-        std::fs::File::create(backup_of(&path))
-            .unwrap()
-            .set_len(3 * MAX_BYTES)
-            .unwrap();
-        drop(open(&path).unwrap());
-        assert_eq!(len(&backup_of(&path)), MAX_BYTES);
+    }
+
+    /// An unrelated file under either name, by a link of either kind, keeps every byte.
+    #[cfg(unix)]
+    #[test]
+    fn files_linked_in_under_these_names_keep_their_bytes() {
+        type Link = fn(&Path, &Path) -> io::Result<()>;
+        let links: [Link; 2] = [
+            |to, at| std::os::unix::fs::symlink(to, at),
+            |to, at| std::fs::hard_link(to, at),
+        ];
+        for link in links {
+            let dir = tempfile::tempdir().unwrap();
+            let sentinel = dir.path().join("sentinel");
+            let bytes = write_long(&sentinel, "mine");
+            let untouched = || std::fs::read(&sentinel).unwrap() == bytes;
+
+            // As the file itself: not moved, not cut.
+            let live = dir.path().join("live.log");
+            link(&sentinel, &live).unwrap();
+            drop(open(&live).unwrap());
+            assert!(untouched());
+            assert!(std::fs::read(&live).unwrap() == bytes);
+            assert!(!backup_of(&live).exists());
+
+            // As the backup: its name goes to the new backup, the file stays.
+            let path = dir.path().join("c.log");
+            link(&sentinel, &backup_of(&path)).unwrap();
+            let long = write_long(&path, "ours");
+            drop(open(&path).unwrap());
+            assert!(untouched());
+            assert!(std::fs::read(backup_of(&path)).unwrap() == long);
+
+            // Put there while a run writes to the file it opened: both stay whole.
+            let mut running = open(&path).unwrap();
+            running.write_all(b"before\n").unwrap();
+            std::fs::rename(&path, dir.path().join("moved.log")).unwrap();
+            link(&sentinel, &path).unwrap();
+            running.write_all(b"after\n").unwrap();
+            drop(open(&path).unwrap());
+            assert!(untouched());
+            assert_eq!(
+                std::fs::read(dir.path().join("moved.log")).unwrap(),
+                b"before\nafter\n"
+            );
+        }
+    }
+
+    /// The backup cannot be replaced (a folder here; on Windows a file another program
+    /// holds): the new run goes on in the long file, and nothing is dropped.
+    #[test]
+    fn a_file_that_cannot_be_moved_is_appended_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.log");
+        std::fs::create_dir(backup_of(&path)).unwrap();
+        std::fs::write(backup_of(&path).join("x"), b"x").unwrap();
+        let long = write_long(&path, "last");
+        writeln!(open(&path).unwrap(), "new").unwrap();
+        assert!(std::fs::read(&path).unwrap() == [long, b"new\n".to_vec()].concat());
+        std::fs::remove_dir_all(backup_of(&path)).unwrap();
+        writeln!(open(&path).unwrap(), "newer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer\n");
+    }
+
+    /// A program that does not let go of the backup: nothing is lost meanwhile, and the
+    /// first start after it closed the file moves the long one.
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_held_open_puts_the_rotation_off() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_AND_WRITE_BUT_NOT_DELETE: u32 = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.log");
+        std::fs::write(backup_of(&path), b"held").unwrap();
+        for share in [0, READ_AND_WRITE_BUT_NOT_DELETE] {
+            let holder = OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(backup_of(&path))
+                .unwrap();
+            let long = write_long(&path, "last");
+            writeln!(open(&path).unwrap(), "meanwhile").unwrap();
+            let all = [long, b"meanwhile\n".to_vec()].concat();
+            assert!(std::fs::read(&path).unwrap() == all);
+            drop(holder);
+            writeln!(open(&path).unwrap(), "after").unwrap();
+            assert!(std::fs::read(backup_of(&path)).unwrap() == all);
+            assert_eq!(std::fs::read(&path).unwrap(), b"after\n");
+        }
     }
 }

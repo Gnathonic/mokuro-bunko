@@ -78,6 +78,11 @@ fn main() {
     // keeps its value.
     // SAFETY: the first thing `main` does: one thread, nothing reads the environment.
     unsafe { bunko_server::accounts::take_admin_password_env() };
+    // Before anything can fail and say so there.
+    #[cfg(feature = "ocr")]
+    if ["processor", "serve"].map(|word| std::env::args_os().any(|a| a == word)) == [true; 2] {
+        bunko_processor::service::rotate_launchd_console();
+    }
     // Old macOS versions pass -psn_… to apps the Finder starts.
     let args: Vec<std::ffi::OsString> = std::env::args_os()
         .enumerate()

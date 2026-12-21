@@ -1715,6 +1715,42 @@ async fn physical_path_mapping() {
     assert_eq!(dav.physical_path("/foo", alice), None);
 }
 
+/// A compile's temp file is hidden where Bunko writes one and sweeps it, and nowhere
+/// else: under any other name or in any other place it is the user's.
+#[tokio::test]
+async fn listings_hide_compile_temp_files_in_their_own_places_only() {
+    const SERIES: &str = ".series.json.compile-abcdefgh.tmp";
+    const CATALOG: &str = ".catalog.json.compile-abcdefgh.tmp";
+    let env = Env::new();
+    std::fs::create_dir(env.lib("series/deep")).unwrap();
+    for folder in ["", "series/", "series/deep/"] {
+        for name in [SERIES, CATALOG] {
+            std::fs::write(env.lib(&format!("{folder}{name}")), b"x").unwrap();
+        }
+    }
+    std::fs::create_dir(env.lib("series/.series.json.compile-a_folder.tmp")).unwrap();
+    std::fs::write(env.lib("series/.v.cbz.compile-abcdefgh.tmp"), b"x").unwrap();
+    for (path, hidden, shown) in [
+        ("/mokuro-reader", vec![CATALOG], vec![SERIES]),
+        (
+            "/mokuro-reader/series",
+            vec![SERIES],
+            vec![CATALOG, "compile-a_folder.tmp", ".v.cbz.compile-abcdefgh"],
+        ),
+        ("/mokuro-reader/series/deep", vec![], vec![SERIES, CATALOG]),
+    ] {
+        let r = env
+            .req(None, "PROPFIND", path, &[("depth", "1")], b"")
+            .await;
+        for name in hidden {
+            assert!(!r.text().contains(name), "{path}: {name}");
+        }
+        for name in shown {
+            assert!(r.text().contains(name), "{path}: {name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn listings_hide_staging_files_and_symlinks_stay_contained() {
     let env = Env::new();

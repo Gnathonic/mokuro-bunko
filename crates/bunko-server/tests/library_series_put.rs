@@ -15,7 +15,8 @@ use std::time::Duration;
 
 const UPDATE: &str = r#"{"version":2,"series_title":"ignored","updated_at":"2026-08-18T19:36:24.324Z","external_ids":{"anilist":98416,"mal":103897},"titles":{"native":"Dr.STONE","romaji":"Dr. STONE"},"synonyms":["ドクターストーン"],"tag":" HD Scan ","unit":"volumes","spine_offset":12.5}"#;
 
-fn put(uri: &str, user: Option<&str>, body: &'static str) -> http::Request<Body> {
+fn put(uri: &str, user: Option<&str>, body: impl Into<String>) -> http::Request<Body> {
+    let body = body.into();
     let mut b = req("PUT", uri).header("content-length", body.len().to_string());
     if let Some(user) = user {
         b = b.header("authorization", basic(user));
@@ -98,6 +99,51 @@ async fn an_accepted_update_republishes_the_series_and_catalog() {
         std::fs::metadata(&series_file).unwrap().modified().unwrap(),
         before
     );
+}
+
+/// Offsets for volumes the series does not have, one more than are kept: refused whole,
+/// with an answer that says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_made_up_offsets_are_refused() {
+    use bunko_library::update::MAX_UNKNOWN_OFFSETS;
+    let env = library_env().await;
+    let uri = "/mokuro-reader/Dr%20Stone/series.json";
+    let offsets = |n: usize| {
+        let volumes: Vec<_> = (0..n)
+            .map(|i| serde_json::json!({"volume_uuid": format!("made-up-{i}"), "offset": 3}))
+            .collect();
+        serde_json::json!({
+            "version": 2,
+            "updated_at": "2026-08-18T19:36:24.324Z",
+            "volumes": volumes,
+        })
+        .to_string()
+    };
+    let stored = || {
+        let facts = env.db.get_series_facts("dr stone").unwrap();
+        facts.map_or(0, |row| row.volume_offsets.len())
+    };
+
+    let refused = env
+        .send(put(uri, Some("editor"), offsets(MAX_UNKNOWN_OFFSETS + 1)))
+        .await;
+    assert_eq!(
+        (refused.status, refused.text().as_str()),
+        (
+            413,
+            "Too many shelf offsets for volumes this series does not have"
+        )
+    );
+    assert_eq!(stored(), 0);
+    let audited = audit_actions(&env);
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0].0, "metadata_rejected");
+
+    let taken = env
+        .send(put(uri, Some("editor"), offsets(MAX_UNKNOWN_OFFSETS)))
+        .await;
+    assert_eq!(taken.status, 204, "{}", taken.text());
+    assert_eq!(stored(), MAX_UNKNOWN_OFFSETS);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

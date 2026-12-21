@@ -205,8 +205,8 @@ impl MetadataStore for DbMetadataStore {
         Ok(self.db.prune_catalog_series(keep)?)
     }
 
-    fn prune_community_details(&self) -> StoreResult<usize> {
-        Ok(self.db.prune_community_details()?)
+    fn track_community_absence(&self, now: f64, unsure: &HashSet<String>) -> StoreResult<usize> {
+        Ok(self.db.track_community_absence(now, unsure)?)
     }
 }
 

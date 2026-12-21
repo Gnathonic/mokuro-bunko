@@ -7,23 +7,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Start `exe args...` in the background, with the extra environment variables
-/// `envs`; returns its pid.
+/// An instance [`spawn_detached_env`] started.
+pub struct Started {
+    pub pid: u32,
+    pub output: StartOutput,
+}
+
+/// Start `exe args...` in the background, with the extra environment variables `envs`
+/// and `log` as its console file.
 pub fn spawn_detached_env(
     exe: &Path,
     args: &[String],
     log: &Path,
     envs: &[(&str, &str)],
-) -> std::io::Result<u32> {
+) -> std::io::Result<Started> {
     let log = std::path::absolute(log)?;
     let out = console::open(&log)?;
+    // After the rotation that was due, before it can say anything.
+    let output = StartOutput::from_here(&log);
     let err = out.try_clone()?;
     let mut cmd = Command::new(exe);
     // Its output goes to a file that a page may show, never to a terminal: no colour
     // codes (the console log honours NO_COLOR).
     cmd.args(args)
         .env("NO_COLOR", "1")
-        // An instance keeps the file short itself: this process may be gone long before.
         .env(console::CONSOLE_LOG_ENV, &log)
         // A tray marks the setup app it started as its own (it stops it on Quit); what
         // the setup app starts is not the tray's child.
@@ -50,7 +57,7 @@ pub fn spawn_detached_env(
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(pid)
+    Ok(Started { pid, output })
 }
 
 /// The URL that reaches the library server on this machine.
@@ -126,45 +133,93 @@ pub fn pid_alive(pid: u32) -> bool {
 
 /// The last `n` lines of a text file (bounded read from the end).
 pub fn tail_file(path: &Path, n: usize) -> std::io::Result<String> {
-    tail_bytes(path, n, u64::MAX)
+    tail_after(&mut std::fs::File::open(path)?, 0, n)
 }
 
-/// [`tail_file`] of the last `bytes` bytes only.
-fn tail_bytes(path: &Path, n: usize, bytes: u64) -> std::io::Result<String> {
+/// [`tail_file`] of what follows the first `skip` bytes only.
+fn tail_after(f: &mut std::fs::File, skip: u64, n: usize) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX: u64 = 512 * 1024;
-    let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
-    let start = len.saturating_sub(bytes.min(MAX));
+    let start = skip.max(len.saturating_sub(MAX));
     f.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::with_capacity((len - start) as usize);
-    f.read_to_end(&mut buf)?;
+    let mut buf = Vec::new();
+    f.take(MAX).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<&str> = text.lines().collect();
-    if start > 0 && bytes > MAX && !lines.is_empty() {
+    if start > skip && !lines.is_empty() {
         lines.remove(0); // a partial first line
     }
     let from = lines.len().saturating_sub(n);
     Ok(lines[from..].join("\n"))
 }
 
-/// What to show of an instance that did not come up: the last `n` lines its console file
-/// `log` got since it was `mark` bytes long, or, when it said nothing there (only
-/// warnings and crashes go there), those of its own log beside it.
-pub fn start_output(log: &Path, mark: u64, n: usize) -> String {
-    let len = file_len(log);
-    // Shorter than before: it was started afresh.
-    let new = if len < mark { len } else { len - mark };
-    let said = tail_bytes(log, n, new).unwrap_or_default();
-    if !said.trim().is_empty() {
-        return said;
-    }
-    tail_file(&log.with_file_name(crate::logging::SERVER_LOG_NAME), n).unwrap_or_default()
+/// What an instance says from its start on, in its console file and in its own log
+/// (`server.log` beside it): what both held before is another run's.
+pub struct StartOutput {
+    console: Marked,
+    log: Marked,
 }
 
-/// The length of the file at `path` (0 when there is none).
-pub fn file_len(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |m| m.len())
+impl StartOutput {
+    fn from_here(console: &Path) -> StartOutput {
+        StartOutput {
+            console: Marked::at_the_end_of(console),
+            log: Marked::at_the_end_of(&console.with_file_name(crate::logging::SERVER_LOG_NAME)),
+        }
+    }
+
+    /// The last `n` lines of its console file, or, when it said nothing there (only
+    /// warnings and crashes go there), of its own log. Empty when it said nothing.
+    pub fn tail(&mut self, n: usize) -> String {
+        let said = self.console.tail(n);
+        if !said.trim().is_empty() {
+            return said;
+        }
+        self.log.tail(n)
+    }
+}
+
+/// A place in a file that is appended to and may be renamed for a new one.
+struct Marked {
+    path: PathBuf,
+    /// The file and its length then. The handle goes with it when it is renamed.
+    before: Option<(std::fs::File, u64)>,
+}
+
+impl Marked {
+    fn at_the_end_of(path: &Path) -> Marked {
+        let before = std::fs::File::open(path)
+            .and_then(|f| f.metadata().map(|meta| (f, meta.len())))
+            .ok();
+        Marked {
+            path: path.to_path_buf(),
+            before,
+        }
+    }
+
+    /// The last `n` lines written since.
+    fn tail(&mut self, n: usize) -> String {
+        let Some((before, mark)) = &mut self.before else {
+            return tail_file(&self.path, n).unwrap_or_default();
+        };
+        let mut said = tail_after(before, *mark, n).unwrap_or_default();
+        // The marked file was renamed when a new one is in its place: that one starts
+        // empty, and is a long way behind (a file is renamed for its length).
+        let here = |f: &std::fs::File| f.metadata().map_or(0, |meta| meta.len());
+        let was = here(before);
+        if let Ok(mut now) = std::fs::File::open(&self.path)
+            && here(&now) < was
+        {
+            let newer = tail_after(&mut now, 0, n).unwrap_or_default();
+            if !said.is_empty() && !newer.is_empty() {
+                said.push('\n');
+            }
+            said.push_str(&newer);
+        }
+        let lines: Vec<&str> = said.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
+    }
 }
 
 /// `<logs>/<name>` for a started instance's own output.
@@ -215,85 +270,67 @@ mod tests {
         assert_eq!(out, "NO_COLOR=1.");
     }
 
-    const FLOOD_LIMIT: u64 = 256 * 1024;
-
-    /// Not a test of its own: the child [`a_detached_childs_console_file_stays_short`]
-    /// starts (this executable again). It prints 10 MiB to its stdout as an instance
-    /// that never stops talking would, keeping its console file short like one.
+    /// The page shows what this start said, wherever it said it, and nothing older.
     #[test]
-    fn flood_child() {
+    fn the_output_of_a_start_is_its_own() {
         use std::io::Write;
-        let Some(done) = std::env::var_os("BUNKO_TEST_FLOOD_DONE") else {
-            return;
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("serve-console.log");
+        let log = dir.path().join("server.log");
+        let say = |path: &Path, text: &str| {
+            let mut file = console::append(path).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
         };
-        let console = console::from_env().unwrap();
-        crate::logging::keep_short(console.clone(), FLOOD_LIMIT, Duration::from_millis(5));
-        // Past the test harness's capture: the real stdout.
-        let mut out = std::io::stdout();
-        let line = [b'x'; 1024];
-        let end = std::time::Instant::now() + Duration::from_secs(40);
-        for _ in 0..160 {
-            for _ in 0..64 {
-                out.write_all(&line).unwrap();
-            }
-            out.flush().unwrap();
-            // The minute between two looks at a real instance's file.
-            while file_len(&console) > FLOOD_LIMIT && std::time::Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        out.write_all(b"\nthe last line\n").unwrap();
-        out.flush().unwrap();
-        std::fs::write(done, b"").unwrap();
-        std::process::exit(1);
+        // Nothing there yet.
+        let mut first = StartOutput::from_here(&console);
+        assert_eq!(first.tail(5), "");
+        say(&log, "an old line\n");
+        assert_eq!(first.tail(5), "an old line");
+        say(&console, "an old crash\n");
+        assert_eq!(first.tail(5), "an old crash");
+
+        // It says nothing at all: not what others said before it.
+        let mut start = StartOutput::from_here(&console);
+        assert_eq!(start.tail(5), "");
+        say(&log, "a\nb\n");
+        assert_eq!(start.tail(5), "a\nb");
+        assert_eq!(start.tail(1), "b");
+        say(&console, "Port in use\n");
+        assert_eq!(start.tail(5), "Port in use");
+
+        // Its log was rotated meanwhile, with its only words in the file that went.
+        let mut start = StartOutput::from_here(&console);
+        say(&log, "its last words\n");
+        std::fs::rename(&log, dir.path().join("server.log.1")).unwrap();
+        assert_eq!(start.tail(5), "its last words");
+        say(&log, "more\n");
+        assert_eq!(start.tail(5), "its last words\nmore");
+        assert_eq!(start.tail(1), "more");
     }
 
-    /// Detached, with nobody left to look after it: the file it prints to stays short,
-    /// and what it printed last is there.
+    /// A long console file is moved away before the start is marked: neither its lines
+    /// nor their backup show up as this start's.
+    #[cfg(unix)]
     #[test]
-    fn a_detached_childs_console_file_stays_short() {
+    fn a_start_that_says_nothing_shows_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("logs/serve-console.log");
-        let done = dir.path().join("done");
-        let args = ["--exact", "--nocapture", "gui::spawn::tests::flood_child"].map(String::from);
-        let done_s = done.display().to_string();
-        let envs = [("BUNKO_TEST_FLOOD_DONE", done_s.as_str())];
-        spawn_detached_env(&std::env::current_exe().unwrap(), &args, &log, &envs).unwrap();
-        let backup = console::backup_of(&log);
-        let mut largest = 0;
-        let end = std::time::Instant::now() + Duration::from_secs(50);
-        while !done.exists() {
-            assert!(std::time::Instant::now() < end, "the child did not finish");
-            largest = largest.max(file_len(&log)).max(file_len(&backup));
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(
-            largest <= FLOOD_LIMIT + 65 * 1024,
-            "a file reached {largest} bytes"
-        );
-        assert!(file_len(&backup) > 0);
-        assert!(
-            [&log, &backup].iter().any(|p| {
-                String::from_utf8_lossy(&std::fs::read(p).unwrap()).contains("the last line")
-            }),
-            "its last line is gone"
-        );
-    }
-
-    #[test]
-    fn the_output_of_a_failed_start_is_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("serve-console.log");
-        assert_eq!(start_output(&log, 0, 5), "");
-        std::fs::write(&log, "an old crash\n").unwrap();
-        std::fs::write(dir.path().join("server.log"), "a\nb\n").unwrap();
-        let mark = file_len(&log);
-        // It said nothing there: its own log does.
-        assert_eq!(start_output(&log, mark, 1), "b");
-        std::fs::write(&log, "an old crash\nPort in use\n").unwrap();
-        assert_eq!(start_output(&log, mark, 5), "Port in use");
-        // The file was started afresh meanwhile.
-        assert_eq!(start_output(&log, 9999, 5), "an old crash\nPort in use");
+        let console = dir.path().join("serve-console.log");
+        std::fs::write(&console, vec![b'\n'; console::MAX_BYTES as usize + 1]).unwrap();
+        std::fs::write(dir.path().join("server.log"), "yesterday\n").unwrap();
+        let started = |script: &str| {
+            let args = ["-c".to_string(), script.to_string()];
+            let started = spawn_detached_env(Path::new("sh"), &args, &console, &[]).unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while pid_alive(started.pid) {
+                assert!(std::time::Instant::now() < end, "it did not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            started
+        };
+        assert_eq!(started("exit 1").output.tail(30), "");
+        assert!(console::backup_of(&console).exists());
+        assert_eq!(started("echo no port >&2").output.tail(30), "no port");
+        assert_eq!(started("exit 1").output.tail(30), "");
     }
 
     #[test]

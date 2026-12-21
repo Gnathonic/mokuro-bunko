@@ -58,6 +58,8 @@ fn submission_answer(r: Result<SeriesUpdate, UpdateError>) -> SubmissionResult {
         Err(UpdateError::Busy(_)) => {
             SubmissionResult::Later("a metadata pass holds the library".into())
         }
+        // Only a client PUT is held to that limit; if it ever came here, the version waits.
+        Err(e @ UpdateError::TooManyOffsets) => SubmissionResult::Later(e.to_string()),
         // The server's own store failed (disk full, an SQLite I/O error): that says
         // nothing about the version, and a refusal is final (a duplicate merge trashes
         // a refused losing copy), so it is asked again.

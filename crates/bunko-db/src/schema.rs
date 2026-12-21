@@ -18,8 +18,9 @@
 //! Version 7 (0.8) adds the series folder owners (`series_folder_owners`, and the
 //! one-row `series_folder_adoption` that says the existing folders were given theirs),
 //! `idx_volume_uploads_uploader_nocase`, `idx_volume_identities_uuid` and the OCR
-//! census's per-file cache `sidecar_facts`. Additive: a 0.7 build opens a version 7 file
-//! and ignores the tables and the indexes.
+//! census's per-file cache `sidecar_facts`, and the column `community_details.absent_since`.
+//! Additive: a 0.7 build opens a version 7 file and ignores the tables, the indexes and
+//! the column.
 
 use crate::database::column_exists;
 use crate::error::Result;
@@ -344,6 +345,14 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     }
     if !column_exists(conn, "invites", "invited_by")? {
         conn.execute("ALTER TABLE invites ADD COLUMN invited_by TEXT", [])?;
+    }
+    // Since when a full scan has not found the series (0.8, seconds since 1970; NULL: it
+    // is there, or was never looked for). A build without it ignores the column.
+    if !column_exists(conn, "community_details", "absent_since")? {
+        conn.execute(
+            "ALTER TABLE community_details ADD COLUMN absent_since REAL",
+            [],
+        )?;
     }
 
     // 6. Indexes.
