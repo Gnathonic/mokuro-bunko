@@ -442,6 +442,10 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["storage", "conflicts", id, "resolve"] if post => {
             storage::resolve_conflict(s, &req, id).await
         }
+        ["storage", "conflicts", id, "dismiss"] if post => {
+            storage::dismiss_conflict(s, &req, id).await
+        }
+        ["storage", "conflicts", id, "retry"] if post => storage::retry_conflict(s, &req, id).await,
         ["storage", "readers"] if put => storage::readers(s, &req).await,
         ["storage", "folder"] if get => storage::folder(s, &req).await,
         ["fs"] if get => storage::fs(&req).await,

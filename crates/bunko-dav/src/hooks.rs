@@ -105,6 +105,9 @@ pub trait DavHooks: Send + Sync + 'static {
     /// Library paths (a `.cbz`, or a whole folder) a successful DELETE or MOVE took away:
     /// cancel their OCR.
     fn archives_removed(&self, _paths: &[PathBuf]) {}
+    /// The OCR result this server put at the library path `sidecar` will never land there
+    /// (a cloud library's provider refused it), for `reason`.
+    fn ocr_result_refused(&self, _sidecar: &Path, _reason: &str) {}
     /// A library `.cbz` is now in place (PUT, or MOVE/COPY into place): queue its OCR.
     fn archive_arrived(&self, _cbz: &Path) {}
     /// A file MOVE is about to rename the library `.cbz` `from` to the library `.cbz`

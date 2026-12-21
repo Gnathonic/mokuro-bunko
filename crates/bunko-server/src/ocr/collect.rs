@@ -277,7 +277,7 @@ pub fn volume_uuid_for(
 /// library on another filesystem: the rename's `CrossesDevices`). `intent` is what the
 /// store is told about the write.
 ///
-/// A store that refused the write itself ([`refused_now`], or a conflict) is answered
+/// A store that refused the write itself (for now, for good, or a conflict) is answered
 /// with that refusal: a copy would be refused the same way, and its error would hide
 /// the real one. Neither is a copy tried when `from` is gone after the publish.
 pub fn move_into_place(from: &Path, to: &Path, intent: &WriteIntent) -> std::io::Result<()> {
@@ -285,7 +285,11 @@ pub fn move_into_place(from: &Path, to: &Path, intent: &WriteIntent) -> std::io:
         Ok(_) => return Ok(()),
         Err(e) => e,
     };
-    if refused_now(&first) || bunko_store::is_conflict(&first) || !fs::is_file(from) {
+    if refused_now(&first)
+        || bunko_store::is_conflict(&first)
+        || bunko_store::is_refused(&first)
+        || !fs::is_file(from)
+    {
         return Err(first);
     }
     let tmp = to.with_file_name(format!(
@@ -521,7 +525,11 @@ fn install(req: &CollectRequest) -> Outcome {
             durability,
         );
         if let Err(e) = move_into_place(&req.result, &dest, &intent) {
-            if bunko_store::store_for(&dest).is_some_and(|s| s.caps().remote) {
+            // Refused for good, the same result is refused again: a failed job, which
+            // waits longer each time.
+            if !bunko_store::is_refused(&e)
+                && bunko_store::store_for(&dest).is_some_and(|s| s.caps().remote)
+            {
                 return Outcome::Held(format!(
                     "the cloud library did not take the {} sidecar: {e}",
                     row.name

@@ -2180,8 +2180,11 @@ impl<B: Backend> RemoteStore<B> {
                     .dir
                     .join("staging")
                     .join(format!("merge-{}", random_id()));
-                std::fs::write(&tmp, bytes)?;
-                let (name, size, sha) = self.core.take_bytes(&tmp, id)?;
+                let (name, size, sha) = std::fs::write(&tmp, bytes)
+                    .and_then(|()| self.core.take_bytes(&tmp, id))
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_file(&tmp);
+                    })?;
                 op.staged = Some(name);
                 op.size = size;
                 op.sha256 = Some(sha);
@@ -2193,7 +2196,10 @@ impl<B: Backend> RemoteStore<B> {
                 };
             }
             op.state = OpState::Held;
-            self.core.save_op(&op)?;
+            if let Err(e) = self.core.save_op(&op) {
+                self.core.drop_op(&op, false);
+                return Err(e);
+            }
         }
         Ok(gid)
     }

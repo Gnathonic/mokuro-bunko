@@ -509,3 +509,99 @@ async fn corrections_of_a_trashed_identical_copy_move_to_the_kept_one() {
         (200, b"{\"pages\":[]}".to_vec())
     );
 }
+
+/// The admin's side of refused writes and reports: a refused upload can be sent again, a
+/// report that was read can go, one or all of them, and the list has an end. Only the
+/// choice between two copies had a way out; every other report stayed for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reports_are_dismissed_and_refused_uploads_sent_again_through_the_admin_api() {
+    use bunko_store::{Durability, Mode, Origin, WriteIntent};
+    let fake = Arc::new(FakeBackend::drive_like());
+    fake.reader_put(&format!("{ROOT}/Aria/Vol 1.cbz"), b"no archive");
+    fake.refuse_uploads(".webp", Some(bunko_remote::BErr::Fatal("no".into())));
+    let env = env_with(fake.clone(), |_| {}).await;
+    let store = env
+        .services
+        .storage
+        .as_ref()
+        .unwrap()
+        .fake_store()
+        .unwrap()
+        .clone();
+    let until = Instant::now() + Duration::from_secs(20);
+    while bunko_store::fs::read_dir(env.library().join("Aria")).is_err() {
+        assert!(Instant::now() < until, "the library is listed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // More refusals than one page lists.
+    let dir = env.library().join("Aria");
+    let covers = 103;
+    let put = dir.clone();
+    bunko_core::mem::spawn_blocking(move || {
+        let cover = tempfile::tempdir().unwrap();
+        let cover = cover.path().join("cover");
+        for i in 0..covers {
+            // Not in the library: the file a publish moves in.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::write(&cover, b"cover").unwrap();
+            let intent = WriteIntent::new(Mode::CreateNew, Origin::Thumbs, Durability::Deferred);
+            bunko_store::fs::publish(&cover, put.join(format!("c{i}.webp")), &intent).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    eventually("every refusal on record", || {
+        store.conflicts().len() == covers
+    })
+    .await;
+
+    let (_, st) = env.call("GET", "/_admin/api/storage", None).await;
+    let listed = st["conflicts"].as_array().unwrap();
+    assert_eq!(
+        (listed.len(), st["conflicts_total"].as_u64()),
+        (100, Some(103))
+    );
+    let first = &listed[0];
+    assert_eq!(first["retryable"], true, "{first}");
+    assert_eq!(first["dismissable"], true, "{first}");
+    assert_eq!(first["resolvable"], false, "{first}");
+    let act = |id: &Value, what: &str| format!("/_admin/api/storage/conflicts/{id}/{what}");
+    let empty = || Some(serde_json::json!({}));
+
+    // Sent again: it lands, and its report goes.
+    fake.refuse_uploads(".webp", None);
+    let (code, body) = env.call("POST", &act(&first["id"], "retry"), empty()).await;
+    assert_eq!(code, 200, "{body}");
+    eventually("it lands", || {
+        fake.node_at(&format!("{ROOT}/{}", first["path"].as_str().unwrap()))
+            .is_some()
+            && store.conflicts().len() == covers - 1
+    })
+    .await;
+    // One read, and a second time there is nothing.
+    let second = &listed[1];
+    for code in [200, 409] {
+        let (got, body) = env
+            .call("POST", &act(&second["id"], "dismiss"), empty())
+            .await;
+        assert_eq!(got, code, "{body}");
+    }
+    assert_eq!(store.conflicts().len(), covers - 2);
+    let (code, body) = env
+        .call("POST", "/_admin/api/storage/conflicts/all/dismiss", empty())
+        .await;
+    assert_eq!(
+        (code, body["dismissed"].as_u64()),
+        (200, Some(101)),
+        "{body}"
+    );
+    let (_, st) = env.call("GET", "/_admin/api/storage", None).await;
+    assert_eq!(st["conflicts"], serde_json::json!([]));
+    assert_eq!(st["conflicts_total"], 0);
+    let refused = store.outbox().into_iter().filter(|o| o.state == "FAILED");
+    assert_eq!(refused.count(), 0);
+    let (code, _) = env
+        .call("POST", "/_admin/api/storage/conflicts/x/dismiss", empty())
+        .await;
+    assert_eq!(code, 400);
+}

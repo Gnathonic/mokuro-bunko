@@ -117,10 +117,41 @@ impl<B: Backend> Core<B> {
         op.staged = Some(name);
         op.size = size;
         op.sha256 = Some(sha);
-        self.save_op(&op)?;
+        if matches!(op.origin, Origin::Ocr { .. }) && self.archive_beside(&op.dest) {
+            op.extra = Some(crate::outbox::WITH_ARCHIVE.into());
+        }
         op.state = OpState::Staged;
-        self.save_op(&op)?;
+        if let Err(e) = self.save_op(&op) {
+            // Nothing would ever send, count or delete a file without a row.
+            if let Some(name) = &op.staged {
+                self.give_back(name, src);
+            }
+            return Err(e);
+        }
         Ok(op)
+    }
+
+    /// [`Core::stage_deferred`] of the write `op` that took `src`: on an error (a full
+    /// disk) the write is taken back, and the file is `src` again.
+    pub(crate) fn stage_taken(&self, op: Op, src: &Path) -> io::Result<Op> {
+        let id = op.id;
+        self.stage_deferred(op).inspect_err(|_| {
+            let taken = {
+                let mut ops = self.ops.lock();
+                // One the worker is sending already is on its way all the same.
+                if self.running.load(Ordering::Acquire) == id {
+                    None
+                } else {
+                    ops.remove(&id)
+                }
+            };
+            if let Some(op) = taken {
+                if let Some(name) = &op.staged {
+                    self.give_back(name, src);
+                }
+                self.drop_op(&op, true);
+            }
+        })
     }
 
     /// Stage a series' queue file (queue file v2 §6.5): `bytes` at
@@ -135,20 +166,18 @@ impl<B: Backend> Core<B> {
             .dir
             .join("staging")
             .join(format!("series-queue-{}", random_id()));
-        std::fs::write(&tmp, bytes)?;
         let w = WriteIntent::new(
             Mode::Replace { base: None },
             Origin::Status,
             Durability::Deferred,
         );
-        let op = match self.stage_put(&tmp, rel, &w) {
-            Ok(op) => op,
-            Err(e) => {
+        std::fs::write(&tmp, bytes)
+            .and_then(|()| self.stage_put(&tmp, rel, &w))
+            .and_then(|op| self.stage_taken(op, &tmp))
+            .map(|op| op.id)
+            .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        Ok(self.stage_deferred(op)?.id)
+            })
     }
 
     /// Delete a status file Bunko keeps (a series' queue file, a stray spelling of
@@ -315,7 +344,16 @@ impl<B: Backend> RemoteStore<B> {
             if let Some(op) = e.pending_op.as_deref().and_then(|id| self.pending(id))
                 && let Some(path) = self.core.staged_path(&op)
             {
-                let f = std::fs::File::open(path)?;
+                let f = match std::fs::File::open(path) {
+                    // It landed since the look at the outbox, and its bytes went.
+                    Err(gone)
+                        if gone.kind() == io::ErrorKind::NotFound
+                            && self.pending(&op.op_id()).is_none() =>
+                    {
+                        return Ok(None);
+                    }
+                    f => f?,
+                };
                 return Ok(Some(File::Remote(Box::new(crate::file::PendingFile::new(
                     f,
                     self.meta(&e),
@@ -514,9 +552,19 @@ impl<B: Backend> RemoteStore<B> {
         // outage cannot fill the disk; the caller keeps its bytes.
         if w.durability == Durability::Deferred {
             let size = std::fs::metadata(&src)?.len();
+            // The provider refused these very bytes there for good: taken, and not sent
+            // again until they change, a day has passed or the admin says so.
+            if let Some((id, sha)) = self.core.refused_already(&rel, size, &src)? {
+                let _ = std::fs::remove_file(&src);
+                forget_staging(self);
+                return Ok(Published {
+                    version: None,
+                    sha256: Some(sha),
+                    op: Some(OpId(id)),
+                });
+            }
             let held = self.core.outbox_disk_bytes();
             if held.saturating_add(size) > self.core.outbox_max {
-                self.core.ask_feed_for_room(held);
                 return Err(kind_err(
                     io::ErrorKind::StorageFull,
                     dest,
@@ -555,10 +603,10 @@ impl<B: Backend> RemoteStore<B> {
             .injected("upload")
             .and_then(|()| self.core.stage_put(&src, rel, w))
             .map_err(no_room)?;
-        forget_staging(self);
         match w.durability {
             Durability::Deferred => {
-                let op = self.core.stage_deferred(op).map_err(no_room)?;
+                let op = self.core.stage_taken(op, &src).map_err(no_room)?;
+                forget_staging(self);
                 self.core.fail_at("STAGED")?;
                 Ok(Published {
                     version: None,
@@ -567,6 +615,7 @@ impl<B: Backend> RemoteStore<B> {
                 })
             }
             Durability::Sync => {
+                forget_staging(self);
                 self.core.fail_at("STAGED")?;
                 let core = self.core.clone();
                 self.block_on("publish", async move { core.run_sync(op).await })
@@ -797,8 +846,11 @@ impl<B: Backend> RemoteStore<B> {
             for mut o in doomed {
                 // Deleting the pending file itself is intended; anything under a deleted
                 // folder is a lost write, unless Bunko makes the file again by itself
-                // whenever its volume or series is there.
-                if o.dest != *rel && !crate::outbox::remade(&o.origin) {
+                // whenever its volume or series is there, or the volume went with it.
+                if o.dest != *rel
+                    && !crate::outbox::remade(&o.origin)
+                    && !matches!(o.origin, Origin::Ocr { .. })
+                {
                     self.core.state.conflict_add(
                         ConflictRow::LostWrite,
                         &o.dest.to_string(),

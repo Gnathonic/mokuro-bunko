@@ -1,7 +1,7 @@
 //! Settling claims (spec ocr-scheduling §11.3, §15, §16): finish, release, collection
 //! hand-off, returned claims and the download breaker, WebDAV arrivals and removals.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bunko_sched::breaker::{
     DOWNLOAD_RETURN_LIMIT, DownloadBreaker, JobReturns, return_counts_for_job,
@@ -53,6 +53,10 @@ pub fn read_own_copy(path: &Path) -> Option<String> {
     }
 }
 
+/// How long a cloud library's provider may take to refuse a result (an outage counts) for
+/// the failures before it to count on.
+const UNLANDED_SECONDS: f64 = 86_400.0;
+
 impl Scheduler {
     fn label_of(&self, pid: &str) -> String {
         self.machines
@@ -86,7 +90,13 @@ impl Scheduler {
         if ok {
             self.forget_candidate(job);
             let key = self.failure_key_of(job, &row);
-            if self.failures.shift_remove(&key).is_some() {
+            if let Some(record) = self.failures.shift_remove(&key) {
+                if self.remote_library() {
+                    let now = self.now();
+                    self.unlanded
+                        .retain(|_, (at, _)| now - *at < UNLANDED_SECONDS);
+                    self.unlanded.insert(key, (now, record));
+                }
                 self.save_failures();
             }
             if let Some(record) = congestion {
@@ -160,6 +170,58 @@ impl Scheduler {
             &record.error,
         ));
         self.save_failures();
+    }
+
+    /// The result installed at `sidecar` in a cloud library never landed there: its volume
+    /// failed after all, though it counted as done when the store took the result. An
+    /// ordinary failure from here on: a longer wait each time, up to a week, unless an admin
+    /// asks for a retry. The attempts before the install still count.
+    pub fn result_refused(&mut self, sidecar: &Path, reason: &str) {
+        let Some((job, row)) = self.job_of_sidecar(sidecar) else {
+            return;
+        };
+        let key = self.failure_key_of(&job, &row);
+        if let Some((_, record)) = self.unlanded.remove(&key) {
+            self.failures.entry(key).or_insert(record);
+        }
+        // The machine that read it is not to blame, and is not known any more.
+        let release = self.deps.version.clone();
+        let error = format!("the cloud library did not take the result: {reason}");
+        self.record_failure(&job, &row, Some(&error), &release);
+        self.bump();
+        self.bump_page();
+    }
+
+    /// The volume and generation a sidecar belongs to: the archive beside it whose name
+    /// it carries, the longest suffix of a configured generation first.
+    fn job_of_sidecar(&self, sidecar: &Path) -> Option<(Job, bunko_core::generations::Generation)> {
+        let name = sidecar.file_name()?.to_str()?;
+        let mut rows: Vec<_> = self
+            .settings
+            .rows
+            .iter()
+            .map(|r| (r.sidecar_suffix(), r))
+            .collect();
+        rows.sort_by_key(|(suffix, _)| std::cmp::Reverse(suffix.len()));
+        let listed: Vec<PathBuf> = bunko_store::fs::read_dir(sidecar.parent()?)
+            .ok()?
+            .filter_map(|e| Some(e.ok()?.path()))
+            .collect();
+        rows.into_iter().find_map(|(suffix, row)| {
+            let stem = name.strip_suffix(&suffix)?;
+            let cbz = listed.iter().find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(bunko_core::sidecar_names::cbz_stem)
+                    == Some(stem)
+            })?;
+            let job = Job {
+                rel: rel_of(&self.library(), cbz)?.into(),
+                gid: row.id.as_str().into(),
+                upgrade: false,
+            };
+            Some((job, row.clone()))
+        })
     }
 
     /// An admin's "retry": drop the failure records of `rel` (every row's, any case) or
@@ -374,6 +436,7 @@ impl Scheduler {
                 // unmounted: the result's `.processing` spool directory.
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_dir_all(&dir);
+                self.drop_empty_session_dir(sid);
                 let reason = format!(
                     "its sidecar arrived as {}, not {}",
                     bunko_sched::py::py_repr(&Value::String(name.chars().take(80).collect())),
@@ -395,6 +458,7 @@ impl Scheduler {
                 // unmounted: the result's `.processing` spool directory.
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_dir_all(&dir);
+                self.drop_empty_session_dir(sid);
             }
         }
     }

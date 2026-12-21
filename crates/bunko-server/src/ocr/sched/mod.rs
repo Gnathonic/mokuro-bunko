@@ -219,6 +219,11 @@ pub enum Msg {
     },
     ArchiveArrived(PathBuf),
     ArchiveRemoved(PathBuf),
+    /// A result installed in a cloud library that its provider never took.
+    ResultRefused {
+        sidecar: PathBuf,
+        reason: String,
+    },
     /// A remote store's arrival, judged on a helper thread (spec §8): what it is owed
     /// when it had the version `stamp`.
     ArrivalJudged {
@@ -278,6 +283,7 @@ impl Msg {
             Msg::OwnCopyRead { .. } => "OwnCopyRead",
             Msg::ArchiveArrived(_) => "ArchiveArrived",
             Msg::ArchiveRemoved(_) => "ArchiveRemoved",
+            Msg::ResultRefused { .. } => "ResultRefused",
             Msg::ArrivalJudged { .. } => "ArrivalJudged",
             Msg::PageSuffixesRead(_) => "PageSuffixesRead",
             Msg::Spooled { .. } => "Spooled",
@@ -405,6 +411,9 @@ pub struct Scheduler {
     pub congestion: CongestionHistory,
     pub failure_store: FailureStore,
     pub failures: Map<String, Value>,
+    /// In a cloud library: the failure records of volumes whose result was installed since,
+    /// until the provider had time to take it ([`settle::UNLANDED_SECONDS`]).
+    unlanded: HashMap<String, (f64, Value)>,
     pub owed: OwedIndex,
     pub walk_epoch: u64,
     walk_cancel: CancellationToken,
@@ -547,6 +556,7 @@ impl Scheduler {
             congestion: CongestionHistory::new(&storage),
             failure_store,
             failures,
+            unlanded: HashMap::new(),
             rates,
             settings,
             owed: OwedIndex::default(),
@@ -781,6 +791,7 @@ impl Scheduler {
             Msg::OwnCopyRead { job, error, then } => self.own_copy_read(job, error, *then),
             Msg::ArchiveArrived(path) => self.archive_arrived(&path),
             Msg::ArchiveRemoved(path) => self.archive_removed(&path),
+            Msg::ResultRefused { sidecar, reason } => self.result_refused(&sidecar, &reason),
             Msg::ArrivalJudged { rel, stamp, entry } => self.arrival_judged(rel, stamp, entry),
             Msg::PageSuffixesRead(read) => self.page_suffixes_read(read),
             Msg::Spooled { sid, job, result } => self.spooled(&sid, &job, result),

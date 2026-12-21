@@ -218,6 +218,8 @@ struct State {
     /// Change pages answered, counted as each one copies the log.
     change_pages: usize,
     fail: HashMap<FakeOp, VecDeque<BErr>>,
+    /// Uploads of names with this ending are refused, always.
+    refuse: Vec<(String, BErr)>,
     latency: Duration,
     /// Nodes `find_named` leaves out: a provider's name search lagging behind its
     /// files (Drive's `files.list` with a `q`).
@@ -505,6 +507,14 @@ impl FakeBackend {
     /// The next call of `op` fails with `e` (queued: several calls fail in order).
     pub fn fail_next(&self, op: FakeOp, e: BErr) {
         self.state.lock().fail.entry(op).or_default().push_back(e);
+    }
+
+    /// From now on every upload of a file whose name ends in `ending` fails with `e`
+    /// (`None`: none does any more).
+    pub fn refuse_uploads(&self, ending: &str, e: Option<BErr>) {
+        let mut st = self.state.lock();
+        st.refuse.retain(|(s, _)| s != ending);
+        st.refuse.extend(e.map(|e| (ending.to_string(), e)));
     }
 
     /// Every call fails with `Throttled(remaining)` for `d`.
@@ -1718,23 +1728,33 @@ impl Backend for FakeBackend {
         _op: &mut OpCtx,
     ) -> Result<RNode, BErr> {
         self.enter(FakeOp::Upload).await?;
+        let name = match &to {
+            UploadTarget::New { name, .. } => name.as_bytes().to_vec(),
+            UploadTarget::Replace { pid, .. } => self
+                .state
+                .lock()
+                .nodes
+                .get(*pid)
+                .map(|n| n.name.clone())
+                .unwrap_or_default(),
+        };
         let hold = self.marker_hold.lock().clone();
-        if let Some(hold) = hold {
-            let name = match &to {
-                UploadTarget::New { name, .. } => name.as_bytes().to_vec(),
-                UploadTarget::Replace { pid, .. } => self
-                    .state
-                    .lock()
-                    .nodes
-                    .get(*pid)
-                    .map(|n| n.name.clone())
-                    .unwrap_or_default(),
-            };
-            if name == b".mokuro-bunko.json" {
-                *hold.cut.lock() = true;
-                hold.cut_cv.notify_all();
-                hold.wait_released().await;
-            }
+        if let Some(hold) = hold
+            && name == b".mokuro-bunko.json"
+        {
+            *hold.cut.lock() = true;
+            hold.cut_cv.notify_all();
+            hold.wait_released().await;
+        }
+        let refused = self
+            .state
+            .lock()
+            .refuse
+            .iter()
+            .find(|(ending, _)| name.ends_with(ending.as_bytes()))
+            .map(|(_, e)| e.clone());
+        if let Some(e) = refused {
+            return Err(e);
         }
         let mut data = load_source(src)?;
         self.mutate(FakeOp::Upload, |st, prof, now| {

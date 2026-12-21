@@ -26,21 +26,28 @@
 //! - `conflict`: everything that reads conflicts reads the unresolved ones, so a resolved
 //!   row goes (all but the newest, so that an id is never given out twice). An unresolved
 //!   one is the only report of what happened and stays.
-//! - `outbox`: a CONFLICT op gave up, its bytes are gone and the `conflict` table says why.
-//!   Its row is read for one purpose, telling a harmless series.json race from a lost
-//!   write (`StateDb::resolve_series_create_races`), and goes after `prune_after` when
-//!   there is no such report left to settle.
-//! - `submissions/<id>.json`: the bytes are kept until the server has answered. An applied
-//!   version's are merged; a refused one's stay (they were not).
+//! - `outbox`: how an op leaves is `outbox::exit`'s to say. What is looked for here is the
+//!   two kinds that stay after their run: a refused cover or compiled file whose folder is
+//!   gone, and a `series.json` that gave up once its report is settled. A file in `outbox/`
+//!   without a row (it could not be deleted with its op) goes at the second look.
+//! - `submission`: an answered row speaks for one version of one `series.json`: whether a
+//!   compile may be written over it. It goes as a `ledger` row does, unless a report of the
+//!   file is unsettled.
+//! - `submissions/<id>.json`: the bytes are kept until the server has answered.
+//!
+//! **Files without a row**, once after a start: blobs of the small-file cache that a stop
+//! left between the file and its row.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::backend::{Backend, Pid};
 use crate::cache::now_ms;
 use crate::feed::EngineState;
-use crate::outbox::{Op, OpState};
+use crate::outbox::{Exit, Op, exit};
 use crate::state::ConflictRow;
 use crate::store::Core;
 
@@ -59,6 +66,25 @@ pub(crate) struct Pruned {
     rows_at: Option<tokio::time::Instant>,
     /// The nodes without a folder at the last look, and the feed's rounds by then.
     stranded: (HashSet<Pid>, u64),
+    /// The outbox files without an op at the last look.
+    strays: HashSet<OsString>,
+    blobs_swept: bool,
+}
+
+/// Remove what a stop left of files that were being written: nothing resumes them. Only
+/// before the store writes any.
+pub(crate) fn sweep_unfinished(dir: &Path) {
+    for (sub, part) in [("lease", false), ("submissions", true)] {
+        let Ok(files) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let path = f.path();
+            if (!part || path.extension().is_some_and(|e| e == "part")) && path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 impl<B: Backend> Core<B> {
@@ -70,6 +96,10 @@ impl<B: Backend> Core<B> {
             at.rows_at = Some(tokio::time::Instant::now());
             self.prune_stranded(&mut at.stranded);
             self.prune_rows();
+            self.prune_strays(&mut at.strays);
+            if !std::mem::replace(&mut at.blobs_swept, true) {
+                self.blobs.sweep_strays();
+            }
         }
     }
 
@@ -123,14 +153,16 @@ impl<B: Backend> Core<B> {
         let cutoff = now_ms() - i64::try_from(self.prune_after.as_millis()).unwrap_or(i64::MAX);
         let ledger = self.prune_ledger(cutoff);
         let conflicts = self.state.conflicts_prune();
-        let ops = self.prune_conflict_ops(cutoff);
+        let ops = self.prune_ops();
+        let subs = self.prune_submissions(cutoff);
         let files = self.prune_submission_files();
-        if ledger + conflicts + ops + files > 0 {
-            tracing::debug!(ledger, conflicts, ops, files, "state: pruned");
+        if ledger + conflicts + ops + subs + files > 0 {
+            tracing::debug!(ledger, conflicts, ops, subs, files, "state: pruned");
         }
     }
 
-    fn prune_ledger(&self, cutoff: i64) -> usize {
+    /// The files and versions the outbox's ops name.
+    fn named_by_ops(&self) -> (HashSet<Pid>, HashSet<String>) {
         let (mut pids, mut bases) = (HashSet::new(), HashSet::new());
         for o in self.ops.lock().values() {
             pids.extend(
@@ -143,6 +175,11 @@ impl<B: Backend> Core<B> {
                 bases.insert(b.as_str().to_string());
             }
         }
+        (pids, bases)
+    }
+
+    fn prune_ledger(&self, cutoff: i64) -> usize {
+        let (pids, bases) = self.named_by_ops();
         let (mut after, mut gone) = (0, 0);
         loop {
             // The index lock over the look and the delete: no page brings a version back
@@ -168,33 +205,69 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    fn prune_conflict_ops(&self, cutoff: i64) -> usize {
-        let open: HashSet<String> = self
-            .state
-            .conflicts()
-            .into_iter()
-            .filter(|(kind, _, _)| kind == ConflictRow::LostWrite.as_str())
-            .map(|(_, path, _)| path)
-            .collect();
-        let dead: Vec<Op> = self
+    /// The ops that stay after their run and wait for nothing any more ([`exit`]).
+    fn prune_ops(&self) -> usize {
+        let stay: Vec<Op> = self
             .ops
             .lock()
             .values()
-            .filter(|o| {
-                o.state == OpState::Conflict
-                    && o.group.is_none()
-                    && o.created_at < cutoff
-                    && !(o.series_compile() && open.contains(&o.dest.to_string()))
-            })
+            .filter(|o| matches!(exit(o), Exit::Refused | Exit::Race))
             .cloned()
             .collect();
-        for op in &dead {
-            self.drop_op(op, false);
+        let mut gone = 0;
+        for op in stay {
+            if exit(&op) == Exit::Race {
+                if !self.race_open(&op) {
+                    self.drop_op(&op, false);
+                    gone += 1;
+                }
+            } else if self.parent_pid_of(&op.dest).is_none() {
+                gone += self.drop_refused(|o| o.id == op.id);
+            }
         }
-        dead.len()
+        gone
     }
 
-    /// The kept bytes of submissions that were applied, or whose row is gone (a version
+    fn prune_strays(&self, last: &mut HashSet<OsString>) {
+        let Ok(dir) = std::fs::read_dir(self.outbox_dir()) else {
+            return;
+        };
+        let names: Vec<OsString> = dir.flatten().map(|f| f.file_name()).collect();
+        // Read after the folder: a file whose op ended in between is no stray yet.
+        let known: HashSet<OsString> = self
+            .ops
+            .lock()
+            .values()
+            .filter_map(|o| o.staged.clone().map(OsString::from))
+            .collect();
+        let mut now: HashSet<OsString> = names.into_iter().filter(|n| !known.contains(n)).collect();
+        // A file is there for a moment before its op is: only one seen twice.
+        now.retain(|n| {
+            !(last.contains(n) && std::fs::remove_file(self.outbox_dir().join(n)).is_ok())
+        });
+        *last = now;
+    }
+
+    fn prune_submissions(&self, cutoff: i64) -> usize {
+        let (pids, _) = self.named_by_ops();
+        let mut gone = 0;
+        for (id, path, pid, cver) in self.state.submissions_answered(cutoff) {
+            // The index lock over the look and the delete, as for the ledger.
+            let idx = self.index.lock();
+            let dead = !pids.contains(&pid)
+                && idx
+                    .version_of(&pid)
+                    .is_ok_and(|v| v.as_deref() != Some(cver.as_str()))
+                && !self.state.conflict_open(ConflictRow::LostWrite, &path);
+            if dead {
+                self.state.submission_delete(id);
+                gone += 1;
+            }
+        }
+        gone
+    }
+
+    /// The kept bytes of submissions that were answered, or whose row is gone (a version
     /// superseded before it was answered).
     pub(crate) fn prune_submission_files(&self) -> usize {
         let Ok(dir) = std::fs::read_dir(self.dir.join("submissions")) else {

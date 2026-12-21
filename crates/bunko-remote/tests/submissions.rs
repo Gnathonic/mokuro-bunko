@@ -206,6 +206,7 @@ impl T {
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
         cfg.retry_base = Duration::from_millis(20);
+        cfg.prune_every = Duration::from_millis(50);
         let store = RemoteStore::open_shared(cfg, self.fake.clone()).unwrap();
         self.mount = Some(bunko_store::mount(store.clone() as Arc<dyn LibraryStore>));
         if let Some(f) = before_hooks {
@@ -733,10 +734,9 @@ fn kept_files(t: &T) -> usize {
     std::fs::read_dir(t.tmp.path().join("cloud/s/submissions")).map_or(0, |d| d.count())
 }
 
-/// The bytes of a reader's version are kept until the server has answered: a merged one's
-/// go, a refused one's stay.
+/// The bytes of a reader's version are kept until the server has answered.
 #[test]
-fn the_kept_bytes_of_an_applied_submission_go() {
+fn the_kept_bytes_of_an_answered_submission_go() {
     let a = series("2026-01-01T00:00:00.000Z", json!({"unit": "volumes"}));
     let mut t = T::new(
         FakeBackend::drive_like(),
@@ -756,7 +756,16 @@ fn the_kept_bytes_of_an_applied_submission_go() {
     t.sync_feed();
     let refused = || t.s().submissions().iter().any(|r| r.2 == "refused");
     wait_until("the refusal", refused);
-    wait_until("only the refused bytes", || kept_files(&t) == 1);
+    wait_until("the refused bytes to go", || kept_files(&t) == 0);
+    // The answered rows go once they are old, but for what the library holds now (the
+    // refused version, and the newest row).
+    let rows = |t: &T, sql: &str| {
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(20)).unwrap();
+        db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let all = rows(&t, "SELECT COUNT(*) FROM submission");
+    assert!(all >= 6, "{all}");
     // What an older build left goes too.
     let applied: i64 = {
         let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
@@ -772,7 +781,33 @@ fn the_kept_bytes_of_an_applied_submission_go() {
     for id in [applied, 9999] {
         std::fs::write(dir.join(format!("{id}.json")), &v).unwrap();
     }
+    // Half a file: a stop as it was written.
+    std::fs::write(dir.join("7.part"), &v).unwrap();
     assert_eq!(kept_files(&t), 3);
     t.start(None);
-    wait_until("the leftovers to go", || kept_files(&t) == 1);
+    wait_until("the leftovers to go", || kept_files(&t) == 0);
+    // Every row is a day old and more.
+    rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite"))
+        .unwrap()
+        .execute_batch("UPDATE submission SET seen_at = 1")
+        .unwrap();
+    wait_until("the old answers to go", || {
+        rows(&t, "SELECT COUNT(*) FROM submission") < all
+    });
+    // Those of the file whose refusal the admin has not read stay with the report.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(rows(&t, "SELECT COUNT(*) FROM submission"), 2);
+    t.s().dismiss_conflicts(None).unwrap();
+    wait_until("only what the library holds", || {
+        rows(&t, "SELECT COUNT(*) FROM submission") == 1
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        rows(
+            &t,
+            "SELECT COUNT(*) FROM submission WHERE state = 'refused'"
+        ),
+        1,
+        "what the library holds is still known to be refused"
+    );
 }

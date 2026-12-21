@@ -422,6 +422,23 @@ impl CloudHooks for ServerCloudHooks {
         }
     }
 
+    fn ocr_failed(&self, path: &Path, reason: &str) {
+        let rel = self.rel(path);
+        if let Some(rel) = &rel {
+            // Written as the result was taken: it describes a file that is not there.
+            self.dav.forget_ocr_sidecar(rel);
+        }
+        let target = rel.unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let event = NewAuditEvent::new("ocr_sidecar_refused")
+            .target_type("sidecar")
+            .target_path(&target)
+            .details(AuditDetails::new().with("reason", reason));
+        if let Err(e) = self.db.log_audit_event(&event) {
+            tracing::warn!("could not audit a refused OCR result: {e}");
+        }
+        self.dav.ocr_result_refused(path, reason);
+    }
+
     fn has_series_facts(&self, series_dir: &Path) -> bool {
         let Some(title) = series_dir.file_name().map(|n| n.to_string_lossy()) else {
             return true;

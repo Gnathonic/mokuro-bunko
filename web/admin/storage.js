@@ -222,7 +222,11 @@ async function loadStorage() {
         const sub = st.submissions || {};
         stText('so-submissions', sub.waiting || 0);
         const conflicts = st.conflicts || [];
+        const conflictsTotal = st.conflicts_total ?? conflicts.length;
         stEl('so-conflicts-none').hidden = conflicts.length > 0;
+        stEl('so-conflicts-more').hidden = conflictsTotal <= conflicts.length;
+        stText('so-conflicts-more', 'The newest ' + conflicts.length + ' of ' + conflictsTotal + ' are listed.');
+        stEl('so-conflicts-dismiss').hidden = conflicts.filter((k) => k.dismissable).length < 2;
         stEl('so-conflicts-hint').hidden = !conflicts.some(({ kind }) =>
             ['dup-file', 'dup-recreated', 'case-merge-blocked'].includes(kind));
         stEl('so-conflicts').replaceChildren(...conflicts.map((k) => {
@@ -239,6 +243,20 @@ async function loadStorage() {
                     return b;
                 };
                 row.append(keep('this', k.this || []), keep('that', k.that || []));
+                li.appendChild(row);
+            } else if (k.dismissable) {
+                const row = document.createElement('div');
+                row.className = 'connectivity-section__actions';
+                const act = (label, what) => {
+                    const b = document.createElement('button');
+                    b.className = 'btn btn--secondary btn--sm';
+                    b.textContent = label;
+                    b.setAttribute('aria-label', label + ': ' + k.path);
+                    b.onclick = () => storageConflict(k.id, what);
+                    return b;
+                };
+                if (k.retryable) row.append(act('Send again', 'retry'));
+                row.append(act('Dismiss', 'dismiss'));
                 li.appendChild(row);
             }
             return li;
@@ -602,6 +620,22 @@ async function storagePairingChange() {
     stEl('sc-reader-select').value = other;
     stEl('storage-connect').hidden = false;
     showToast('Disconnected. Connect with ' + stPairing(other) + ' once the server is back.', 'info');
+}
+
+// `what`: "dismiss" (a report that has been read) or "retry" (a refused upload is sent again).
+async function storageConflict(id, what) {
+    try {
+        await apiPost('/storage/conflicts/' + encodeURIComponent(id) + '/' + what, {});
+        showToast(what === 'retry' ? 'Bunko sends the file again.' : 'Dismissed.', 'success');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+    loadStorage();
+}
+
+async function storageDismissAll() {
+    if (!confirm('Dismiss every conflict that needs no choice? Files the library refused are not sent again until they change.')) return;
+    await storageConflict('all', 'dismiss');
 }
 
 async function storageKeepCopy(k, choice) {

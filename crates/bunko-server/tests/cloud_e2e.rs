@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use bunko_core::Config;
 use bunko_core::config::LibraryBackend;
 use bunko_remote::Backend as _;
-use bunko_remote::fake::FakeBackend;
+use bunko_remote::fake::{FakeBackend, FakeOp};
+use bunko_server::admin::ocr::OcrAdmin as _;
 use bunko_server::app::{ServeOptions, Services, start_library_services};
 use tokio_util::sync::CancellationToken;
 
@@ -151,8 +152,19 @@ impl Server {
         before: impl FnOnce(&Services),
         opts: ServeOptions,
     ) -> Server {
-        bunko_server::storage::testing::register_tuned(base, fake.clone(), tune);
-        let services = Services::new(config(base.to_path_buf()), None, &opts).unwrap();
+        Server::start_config(config(base.to_path_buf()), fake, tune, before, opts).await
+    }
+
+    async fn start_config(
+        config: Config,
+        fake: &Arc<FakeBackend>,
+        tune: Option<bunko_server::storage::testing::Tune>,
+        before: impl FnOnce(&Services),
+        opts: ServeOptions,
+    ) -> Server {
+        let base = config.storage.base_path.clone();
+        bunko_server::storage::testing::register_tuned(&base, fake.clone(), tune);
+        let services = Services::new(config, None, &opts).unwrap();
         before(&services);
         let stop = CancellationToken::new();
         let running = start_library_services(&services, stop.clone());
@@ -648,5 +660,145 @@ async fn ocr_running_turns_the_cloud_feed_to_its_active_interval() {
         || node(&fake, "Series/Vol 2.mokuro").is_some(),
     )
     .await;
+    server.stop().await;
+}
+
+/// What the store keeps in its outbox folder.
+fn outbox_files(base: &std::path::Path) -> usize {
+    walk(base)
+        .into_iter()
+        .filter(|p| p.parent().and_then(|d| d.file_name()) == Some("outbox".as_ref()))
+        .count()
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(walk(&e.path()));
+        } else {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// The provider refuses every sidecar for good. The volume counts as failed then, as if
+/// its OCR had: one record whose attempts add up and whose waits get longer, and nothing
+/// stays in the outbox. It used to count as done, so every scan read it again, and each
+/// round left a dead write with its bytes.
+async fn a_refused_result_is_a_failure(e: bunko_remote::BErr) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let fake = fake_library();
+    fake.refuse_uploads(".mokuro", Some(e.clone()));
+    let mut c = config(base.clone());
+    c.ocr.poll_interval = 1;
+    let server = Server::start_config(c, &fake, Some(quick), |_| {}, options()).await;
+    let store = server.store();
+    let failures = base.join(".ocr-failures.json");
+    let attempts = || {
+        let records: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&failures).unwrap_or_default())
+                .unwrap_or_default();
+        records["Series/Vol 2.cbz"]["attempts"]
+            .as_i64()
+            .unwrap_or(0)
+    };
+    // The second try follows after a second, the third four later, the fourth sixteen.
+    eventually("three attempts on record", Duration::from_secs(30), || {
+        attempts() >= 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(attempts(), 3, "{e}: the wait gets longer");
+    idle(&store).await;
+    let dead = |o: &bunko_remote::outbox::OpSummary| o.dest.ends_with(".mokuro");
+    assert!(!store.outbox().iter().any(dead), "{:?}", store.outbox());
+    assert_eq!(outbox_files(&base), 0);
+    let audit = server.services.db.list_audit_events(1000, None).unwrap();
+    let told = audit.iter().filter(|a| a.action == "ocr_sidecar_refused");
+    assert_eq!(told.count(), 3, "{audit:?}");
+
+    // The provider takes it again: an admin's retry reads the volume once more.
+    fake.refuse_uploads(".mokuro", None);
+    let ocr = server.services.ocr.clone();
+    let (_, cleared) = bunko_core::mem::spawn_blocking(move || {
+        let path = ["ocr", "failures", "retry"];
+        let c = Config::default();
+        ocr.other(&c, &http::Method::POST, &path, "", &serde_json::json!({}))
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(cleared["cleared"], 1);
+    eventually("the result in the cloud", Duration::from_secs(30), || {
+        node(&fake, "Series/Vol 2.mokuro").is_some()
+    })
+    .await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_the_cloud_refuses_backs_off_like_any_failure() {
+    a_refused_result_is_a_failure(bunko_remote::BErr::Fatal("no".into())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_whose_name_is_taken_out_of_sight_backs_off_like_any_failure() {
+    a_refused_result_is_a_failure(bunko_remote::BErr::NameConflict).await;
+}
+
+/// The provider refuses every `series.json`. One refusal is kept with its report, and
+/// Bunko's own writes ask for no compile: it used to stage the file again every time the
+/// refusal took it out of the listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_series_file_is_not_written_again_and_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let fake = fake_library();
+    fake.refuse_uploads("series.json", Some(bunko_remote::BErr::Fatal("no".into())));
+    let opts = ServeOptions {
+        library_policy: Some(bunko_library::DebouncePolicy {
+            debounce: Duration::from_millis(100),
+            startup_delay: Duration::from_millis(50),
+            ..Default::default()
+        }),
+        ..options()
+    };
+    let server = Server::start_with(&base, &fake, Some(quick), |_| {}, opts).await;
+    let store = server.store();
+    eventually(
+        "everything else in the cloud",
+        Duration::from_secs(60),
+        || {
+            node(&fake, "Series/Vol 2.mokuro").is_some()
+                && node(&fake, "Series/Vol 2.webp").is_some()
+                && node(&fake, "Series/Vol 1.webp").is_some()
+                && !store.conflicts().is_empty()
+        },
+    )
+    .await;
+    // The passes those writes asked for.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    idle(&store).await;
+    let before = fake.calls(FakeOp::Upload);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(fake.calls(FakeOp::Upload), before, "sent again unasked");
+    for _ in 0..3 {
+        server.services.library.recompile_all_now().await;
+    }
+    idle(&store).await;
+    let refused: Vec<_> = store
+        .outbox()
+        .into_iter()
+        .filter(|o| o.dest.ends_with("series.json"))
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(outbox_files(&base), 1);
+    let told = store.conflicts();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].1, "Series/series.json");
     server.stop().await;
 }

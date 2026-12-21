@@ -2090,6 +2090,21 @@ fn bunkos_own_older_revision_at_the_destination_is_replaced_in_place() {
     assert!(rejected_reasons(&h).is_empty());
 }
 
+/// A session that ends with a volume in hand takes its folder with it: only the volume's
+/// went, and the session's stood empty in `.processing` for good.
+#[test]
+fn a_session_that_ended_leaves_no_folder() {
+    let mut h = harness(vec![primary()]);
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let (p, sid, claim, _) = first_job(&mut h, 2);
+    let session = h.storage().join(".processing").join(&sid);
+    std::fs::create_dir_all(session.join(&claim)).unwrap();
+    h.event(&p, exit(&sid, Some(1)));
+    assert!(h.s.claims.is_empty());
+    assert!(!session.exists());
+}
+
 // --- a large queue, and processors that come and go -------------------------------------
 
 /// The ids of the benchmarks queued or running on `machine`, in line order.

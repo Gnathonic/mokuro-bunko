@@ -779,7 +779,22 @@ impl LibraryRuntime {
         }
         self.archive_event(&event);
         match event.path() {
-            Some(path) => self.on_library_change(path),
+            // A cloud library's store tells of every change, its own writes of what the
+            // compiler makes among them: those must not ask for another compile, or a
+            // series.json the provider refuses is made again and again.
+            Some(path) => {
+                let is_dir = matches!(
+                    event,
+                    WatchEvent::Added { is_dir: true, .. }
+                        | WatchEvent::Removed { is_dir: true, .. }
+                );
+                if bunko_library::paths::is_relevant_change(path, is_dir) {
+                    self.on_library_change(path);
+                } else {
+                    self.index.invalidate();
+                    self.propfind_refresh();
+                }
+            }
             None => {
                 self.index.invalidate();
                 self.propfind_refresh();

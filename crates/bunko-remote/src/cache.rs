@@ -170,6 +170,9 @@ pub struct BlobCache {
     room: Arc<Room>,
 }
 
+/// How old a blob file without a row must be to be a leftover.
+const STRAY_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
 impl BlobCache {
     /// Open the blob cache at `dir`, evicting down to `budget` (which may have
     /// shrunk since the last run).
@@ -308,6 +311,37 @@ impl BlobCache {
         })?;
         self.evict(&sha);
         Ok(())
+    }
+
+    /// Delete the files here that no row names: what a stop left between a blob and its
+    /// row, or between a temporary name and the blob's. Not the young ones, which may be
+    /// on their way in.
+    pub(crate) fn sweep_strays(&self) {
+        let Some(known) = self.db.with("blobs", |c| {
+            c.prepare("SELECT sha256 FROM blob")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+        }) else {
+            return;
+        };
+        let Ok(dirs) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for f in dirs
+            .flatten()
+            .filter_map(|d| std::fs::read_dir(d.path()).ok())
+            .flat_map(|d| d.flatten())
+        {
+            let old = f
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= STRAY_AFTER);
+            if old && !f.file_name().to_str().is_some_and(|n| known.contains(n)) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
     }
 
     /// Drop the least recently used blob (free-space floor). `false`: there is none,

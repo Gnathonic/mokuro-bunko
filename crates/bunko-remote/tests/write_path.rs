@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker, MarkerState};
-use bunko_remote::{Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
+use bunko_remote::{BErr, Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
 use bunko_store::{
     Durability, Health, LibraryStore, Mode, MountGuard, Origin, WatchEvent, WriteIntent, fs,
 };
@@ -39,6 +39,8 @@ struct Rec {
     submissions: Mutex<Vec<(PathBuf, Vec<u8>)>>,
     moved: Mutex<Vec<(PathBuf, PathBuf)>>,
     removed: Mutex<Vec<PathBuf>>,
+    /// OCR results the store gave up on, and why.
+    failed: Mutex<Vec<(PathBuf, String)>>,
 }
 
 impl CloudHooks for Rec {
@@ -60,9 +62,19 @@ impl CloudHooks for Rec {
     fn ocr_discarded(&self, path: &Path) {
         self.discarded.lock().push(path.to_path_buf());
     }
+    fn ocr_failed(&self, path: &Path, reason: &str) {
+        self.failed
+            .lock()
+            .push((path.to_path_buf(), reason.to_string()));
+    }
 }
 
 fn no_tune(_: &mut RemoteStoreConfig) {}
+
+/// An OCR result is dropped at once when its archive is gone.
+fn no_grace(c: &mut RemoteStoreConfig) {
+    c.orphaned_after = Duration::ZERO;
+}
 
 fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     let t0 = Instant::now();
@@ -436,7 +448,7 @@ fn an_interrupted_sync_write_is_reconciled_never_duplicated() {
 
 #[test]
 fn replay_never_recreates_a_missing_parent() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/a.cbz", b"zip")]);
+    let t = T::with(FakeBackend::drive_like(), &[("S/a.cbz", b"zip")], no_grace);
     t.wait_steady();
     t.gate(false);
     t.publish("S/a.mokuro", b"sidecar", deferred(ocr(), Mode::CreateNew));
@@ -448,7 +460,9 @@ fn replay_never_recreates_a_missing_parent() {
     assert!(t.fake.node_at(&format!("{FOLDER}/S")).is_none());
     assert_eq!(t.fake.calls(FakeOp::Mkdir), 0);
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
-    assert_eq!(t.s().outbox()[0].state, "CONFLICT");
+    // The volume went too: its result is worth nothing, and no loss.
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+    assert!(t.s().conflicts().is_empty() && t.hooks.failed.lock().is_empty());
     assert!(!fs::exists(t.abs("S/a.mokuro")));
 }
 
@@ -1681,24 +1695,24 @@ fn staged_bytes_changed_after_staging_fail_the_op() {
     let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
     t.wait_steady();
     t.gate(false);
-    t.publish(
-        "S/v.mokuro",
-        b"ocr result",
-        deferred(ocr(), Mode::CreateNew),
-    );
-    let outbox = t.tmp.path().join("cloud/s/outbox");
-    let staged = std::fs::read_dir(&outbox)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    std::fs::write(&staged, b"tampered!!").unwrap();
+    let new = |o| deferred(o, Mode::CreateNew);
+    t.publish("S/v.mokuro", b"ocr result", new(ocr()));
+    t.publish("S/v.webp", b"the cover!", new(Origin::Thumbs));
+    for f in std::fs::read_dir(t.tmp.path().join("cloud/s/outbox")).unwrap() {
+        std::fs::write(f.unwrap().path(), b"tampered!!").unwrap();
+    }
     t.gate(true);
     t.idle();
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
-    assert_eq!(t.s().outbox()[0].state, "FAILED");
-    assert!(t.s().conflicts().iter().any(|c| c.0 == "failed-op"));
+    // The server hears of the result, and the cover's op tells the admin.
+    wait_until("word of the result", || t.hooks.failed.lock().len() == 1);
+    assert_eq!(t.hooks.failed.lock()[0].0, t.abs("S/v.mokuro"));
+    let ob = t.s().outbox();
+    assert_eq!(ob.len(), 1, "{ob:?}");
+    assert_eq!((ob[0].state, ob[0].dest.as_str()), ("FAILED", "S/v.webp"));
+    let told = t.s().conflicts();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, "failed-op");
 }
 
 #[test]
@@ -1723,19 +1737,33 @@ fn a_write_response_with_other_bytes_is_not_own_and_is_retried() {
 
 #[test]
 fn a_queued_write_never_lands_in_a_replacement_folder() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
-    t.wait_steady();
-    t.gate(false);
-    t.publish("S/v.mokuro", b"sidecar", deferred(ocr(), Mode::CreateNew));
-    // The reader deletes the folder and makes a new one by the same name.
-    t.fake.reader_delete(&format!("{FOLDER}/S"));
-    t.fake.reader_mkdir(&format!("{FOLDER}/S"));
-    t.sync_feed();
-    t.gate(true);
-    t.idle();
-    assert_eq!(t.fake.calls(FakeOp::Upload), 0);
-    assert_eq!(t.s().outbox()[0].state, "CONFLICT");
-    assert!(t.fake.node_at(&format!("{FOLDER}/S/v.mokuro")).is_none());
+    // The reader deletes the folder and makes a new one by the same name; `back`: with
+    // the archive in it.
+    for back in [false, true] {
+        let t = T::with(
+            FakeBackend::drive_like(),
+            &[("S/v.cbz", b"zip")],
+            if back { no_tune } else { no_grace },
+        );
+        t.wait_steady();
+        t.gate(false);
+        t.publish("S/v.mokuro", b"sidecar", deferred(ocr(), Mode::CreateNew));
+        t.fake.reader_delete(&format!("{FOLDER}/S"));
+        t.fake.reader_mkdir(&format!("{FOLDER}/S"));
+        if back {
+            t.fake.reader_put(&format!("{FOLDER}/S/v.cbz"), b"zip");
+        }
+        t.sync_feed();
+        t.gate(true);
+        t.idle();
+        assert_eq!(t.fake.calls(FakeOp::Upload), 0, "{back}");
+        assert!(t.s().outbox().is_empty(), "{back}: {:?}", t.s().outbox());
+        assert!(t.fake.node_at(&format!("{FOLDER}/S/v.mokuro")).is_none());
+        // The volume that is there needs a result: the server hears that this one failed.
+        let told = usize::from(back);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(t.hooks.failed.lock().len(), told, "{back}");
+    }
 }
 
 // ---- The Status fast path (queue file v2 §6.6) ----------------------------------
@@ -1911,8 +1939,9 @@ fn a_write_superseded_while_it_was_staged_stays_superseded() {
 }
 
 /// An op whose staged bytes are gone can never be sent. A Status file is dropped (its
-/// writer stages it again); any other write is a lost write, reported with its path as
-/// a `lost-write` conflict. None sits FAILED with attempts 0 for good.
+/// writer stages it again), an OCR result is told to the server as failed; any other
+/// write is a lost write, reported with its path as a `lost-write` conflict. None sits
+/// FAILED with attempts 0 for good.
 #[test]
 fn an_op_whose_staged_bytes_are_gone_is_dropped_or_reported_lost_by_origin() {
     let t = T::new(FakeBackend::drive_like(), &[("S/S 1.cbz", b"zip")]);
@@ -1940,11 +1969,7 @@ fn an_op_whose_staged_bytes_are_gone_is_dropped_or_reported_lost_by_origin() {
     t.gate(true);
     t.idle();
     let ob = t.s().outbox();
-    assert!(ob.iter().all(|o| o.state != "FAILED"), "{ob:?}");
-    assert!(
-        ob.iter().all(|o| o.dest != status),
-        "the status file is dropped: {ob:?}"
-    );
+    assert!(ob.is_empty(), "{ob:?}");
     let conflicts = t.s().conflicts();
     assert!(
         conflicts.iter().all(|(kind, _, _)| kind == "lost-write"),
@@ -1952,7 +1977,9 @@ fn an_op_whose_staged_bytes_are_gone_is_dropped_or_reported_lost_by_origin() {
     );
     let mut lost: Vec<&str> = conflicts.iter().map(|(_, p, _)| p.as_str()).collect();
     lost.sort_unstable();
-    assert_eq!(lost, ["S/S 1.mokuro", "catalog.json"], "{conflicts:?}");
+    assert_eq!(lost, ["catalog.json"], "{conflicts:?}");
+    wait_until("word of the result", || !t.hooks.failed.lock().is_empty());
+    assert_eq!(t.hooks.failed.lock()[0].0, t.abs("S/S 1.mokuro"));
     assert!(
         conflicts
             .iter()
@@ -1969,7 +1996,7 @@ fn an_op_whose_staged_bytes_are_gone_is_dropped_or_reported_lost_by_origin() {
 /// error, too many open files) were taken for gone. An OCR result, a compiled file or a
 /// reader's write then ended CONFLICT and its bytes were deleted, so a passing error
 /// cost the write for good. Only a staged file that does not exist is a lost write; one
-/// that cannot be read fails the op, which keeps it for a retry or the export.
+/// that cannot be read stays and is tried again.
 #[cfg(unix)]
 #[test]
 fn staged_bytes_that_cannot_be_read_are_kept() {
@@ -1993,31 +2020,25 @@ fn staged_bytes_that_cannot_be_read_are_kept() {
         return;
     }
     t.gate(true);
-    t.idle();
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).unwrap();
+    wait_until("a few tries", || {
+        t.s().outbox().iter().any(|o| o.attempts >= 2)
+    });
     let ob = t.s().outbox();
-    let op = ob
-        .iter()
-        .find(|o| o.dest == "S/S 1.mokuro")
-        .expect("the op stays");
-    assert_eq!(op.state, "FAILED", "{ob:?}");
-    assert_eq!(
-        std::fs::read(&staged).unwrap(),
-        b"{\"ocr\":1}",
-        "its bytes are kept"
-    );
-    let conflicts = t.s().conflicts();
     assert!(
-        conflicts
-            .iter()
-            .any(|(kind, path, _)| kind == "failed-op" && path == "S/S 1.mokuro"),
-        "{conflicts:?}"
+        ob[0]
+            .last_error
+            .as_ref()
+            .unwrap()
+            .contains("cannot be read"),
+        "{ob:?}"
     );
-    assert!(
-        conflicts.iter().all(|(kind, _, _)| kind != "lost-write"),
-        "{conflicts:?}"
-    );
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+    // The error passes: the write lands.
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).unwrap();
+    t.idle();
+    assert_eq!(t.remote_bytes("S/S 1.mokuro").unwrap(), b"{\"ocr\":1}");
+    assert!(t.hooks.failed.lock().is_empty());
 }
 
 // ---- A change page cut before an own write and applied after it ------------------
@@ -2617,7 +2638,8 @@ impl T {
         let ob = self.s().outbox();
         assert_eq!(ob.len(), n, "{what}: {ob:?}");
         assert!(ob.iter().all(|o| o.state == "COMMITTED"), "{what}: {ob:?}");
-        assert_eq!(self.outbox_files(), n, "{what}");
+        // Their bytes are the provider's.
+        assert_eq!(self.outbox_files(), 0, "{what}");
     }
 }
 
@@ -2796,39 +2818,48 @@ fn outbox_on_disk(t: &T) -> u64 {
 }
 
 #[test]
-fn the_outbox_part_counts_uploaded_writes_whose_files_are_still_there() {
+fn the_disk_report_counts_the_files_that_are_there() {
     let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
     t.wait_steady();
+    // An uploaded write holds none, though the feed has yet to show it.
     for i in 0..3 {
         fs::write(t.abs(&format!("S/{i}.cbz")), vec![7u8; 1000]).unwrap();
     }
-    assert_eq!(outbox_on_disk(&t), 3000);
-    assert_eq!(t.s().disk_report().outbox.bytes, 3000);
-    // None is owed to the provider: new OCR work is not held up by them.
+    assert_eq!((t.s().outbox().len(), outbox_on_disk(&t)), (3, 0));
+    assert_eq!(t.s().disk_report().outbox.bytes, 0);
+    // A cover the provider refuses holds its bytes, and owes nothing: new OCR work is not
+    // held up by it.
+    t.fake.fail_next(FakeOp::Upload, BErr::Fatal("no".into()));
+    let new = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/v.webp", &[7u8; 500], new.clone());
+    t.idle();
+    assert_eq!(outbox_on_disk(&t), 500);
+    assert_eq!(t.s().disk_report().outbox.bytes, 500);
+    assert_eq!(t.s().outbox_disk_bytes(), 500);
     assert_eq!(t.s().outbox_bytes(), 0);
     assert!(t.s().accepting_claims());
-    t.assert_outbox_empties("three writes");
-    assert_eq!(t.s().disk_report().outbox.bytes, 0);
+    // The store's own records and the files it is writing count too.
+    let records = t.s().disk_report().records.bytes;
+    assert!(records > 0);
+    std::fs::write(t.tmp.path().join("cloud/s/staging/x"), [0u8; 3000]).unwrap();
+    assert!(t.s().disk_report().records.bytes >= records + 3000);
 }
 
 #[test]
-fn uploaded_writes_count_against_the_outbox_limit_until_the_feed_shows_them() {
+fn an_uploaded_write_takes_no_room_in_the_outbox() {
     let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], |c| {
         c.outbox_max_bytes = Some(30);
     });
     t.wait_steady();
-    // A Sync write (an upload by a client) is not refused, and it counts.
-    fs::write(t.abs("S/v.cbz"), [1u8; 20]).unwrap();
-    let src = t.local("late", &[2u8; 20]);
-    let w = deferred(ocr(), Mode::CreateNew);
-    let e = fs::publish(&src, t.abs("S/v.mokuro"), &w).unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
-    assert!(src.exists(), "the caller keeps its bytes");
-    // The refusal asked the feed, an hour before its next poll: there is room again.
-    wait_until("room in the outbox", || t.outbox_files() == 0);
-    fs::publish(&src, t.abs("S/v.mokuro"), &w).unwrap();
-    t.idle();
-    assert_eq!(t.remote_bytes("S/v.mokuro").unwrap(), [2u8; 20]);
+    // The feed polls once an hour here: nothing waits for it to make room.
+    for i in 0..5 {
+        fs::write(t.abs(&format!("S/{i}.cbz")), [i; 20]).unwrap();
+        let rel = format!("S/{i}.mokuro");
+        t.publish(&rel, &[i; 20], deferred(ocr(), Mode::CreateNew));
+        t.idle();
+        assert_eq!(t.remote_bytes(&rel).unwrap(), [i; 20]);
+        assert_eq!(t.outbox_files(), 0, "after {rel}");
+    }
 }
 
 // ---- what the store lets go of while it runs (prune.rs) -------------------------------
@@ -3042,7 +3073,7 @@ fn the_index_forgets_what_was_in_a_deleted_folder() {
 }
 
 #[test]
-fn covers_and_compiled_files_of_a_deleted_folder_are_no_lost_writes() {
+fn what_bunko_makes_again_or_of_a_deleted_volume_is_no_lost_write() {
     let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
     t.wait_steady();
     t.gate(false);
@@ -3066,18 +3097,23 @@ fn covers_and_compiled_files_of_a_deleted_folder_are_no_lost_writes() {
             )
             .unwrap();
         }
+        db.execute(
+            "INSERT INTO conflict(kind, path, detail, first_seen) \
+             VALUES('lost-write', 'Real/v.json', 'the file is gone', 1)",
+            [],
+        )
+        .unwrap();
     }
     fs::remove_dir_all(t.abs("S")).unwrap();
     wait_until("the settled rows to go", || {
-        t.rows("SELECT COUNT(*) FROM conflict") == 2
+        t.rows("SELECT COUNT(*) FROM conflict") == 1
     });
-    let paths: Vec<String> = t.s().conflicts().into_iter().map(|c| c.1).collect();
-    assert_eq!(paths, ["Old/v.mokuro", "S/v.mokuro"], "real losses stay");
-    // The same loss again is the same report.
-    fs::create_dir(t.abs("S")).unwrap();
-    t.publish("S/v.mokuro", b"ocr", new(ocr()));
-    fs::remove_dir_all(t.abs("S")).unwrap();
-    assert_eq!(t.s().conflicts().len(), 2, "{:?}", t.s().conflicts());
+    // Another kind of loss stays.
+    let told = t.s().conflicts();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].1, "Real/v.json");
+    assert!(t.s().outbox().is_empty());
+    assert!(t.hooks.failed.lock().is_empty());
 }
 
 /// The same when the folder is found gone only as the file is sent.
@@ -3092,40 +3128,528 @@ fn a_derived_file_whose_folder_is_gone_when_it_is_sent_is_no_lost_write() {
     t.fake.reader_delete(&format!("{FOLDER}/S"));
     t.gate(true);
     t.idle();
-    wait_until("both to be given up", || {
-        t.s().outbox().iter().all(|o| o.state == "CONFLICT")
-    });
-    let told: Vec<String> = t.s().conflicts().into_iter().map(|c| c.1).collect();
-    assert_eq!(told, ["S/v.mokuro"], "{:?}", t.s().conflicts());
-    assert_eq!(t.s().outbox().len(), 1, "{:?}", t.s().outbox());
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+    assert!(t.hooks.failed.lock().is_empty());
+}
+
+/// The row of a `series.json` that gave up is read by the look for a harmless race: it
+/// stands as long as its report does, one per file, across a restart.
+#[test]
+fn the_row_of_a_compile_that_gave_up_goes_with_its_report() {
+    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
+    t.wait_steady();
+    for _ in 0..3 {
+        t.gate(false);
+        t.publish(
+            "S/series.json",
+            b"{}",
+            deferred(Origin::Compiler, Mode::Replace { base: None }),
+        );
+        // The feed has not told of the folder that takes the name.
+        t.fake.reader_mkdir(&format!("{FOLDER}/S/series.json"));
+        t.gate(true);
+        t.idle();
+        let ob = t.s().outbox();
+        assert_eq!(ob.len(), 1, "{ob:?}");
+        assert_eq!(ob[0].state, "CONFLICT");
+        assert_eq!(t.outbox_files(), 0);
+        t.fake.reader_delete(&format!("{FOLDER}/S/series.json"));
+    }
+    t.stop();
+    t.start();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(t.s().outbox().len(), 1);
+    assert_eq!(t.s().conflicts().len(), 1, "{:?}", t.s().conflicts());
+    assert_eq!(t.s().dismiss_conflicts(None).unwrap(), 1);
+    wait_until("the row to go", || t.s().outbox().is_empty());
+}
+
+// ---- every write leaves the outbox (`outbox::exit`) -----------------------------------
+
+const TOO_LARGE: BErr = BErr::TooLarge;
+
+fn refusal() -> BErr {
+    BErr::Fatal("no such thing here".into())
+}
+
+/// What grows when something has no way out: `(name, count)`.
+fn counts(t: &T) -> Vec<(&'static str, i64)> {
+    let dir = t.tmp.path().join("cloud/s");
+    let files = |d: &str| std::fs::read_dir(dir.join(d)).unwrap().count() as i64;
+    vec![
+        ("ops", t.s().outbox().len() as i64),
+        ("outbox rows", t.rows("SELECT COUNT(*) FROM outbox")),
+        ("outbox files", files("outbox")),
+        ("staging files", files("staging")),
+        ("submission files", files("submissions")),
+        ("local rows", t.rows("SELECT COUNT(*) FROM local_row")),
+        ("echoes", t.s().echoes_waiting() as i64),
+        ("conflicts", t.s().conflicts().len() as i64),
+        ("outbox bytes", t.s().outbox_disk_bytes() as i64),
+    ]
+}
+
+/// One round of everything that ends a write, over the same few names.
+fn churn(t: &T, round: usize) {
+    let new = |o| deferred(o, Mode::CreateNew);
+    let any = |o| deferred(o, Mode::Replace { base: None });
+    // Every round's bytes are others of the same length.
+    let body = |what: &str| format!("{what} {round:04}").into_bytes();
+    let refused = |e: BErr, rel: &str, w: WriteIntent| {
+        t.fake.fail_next(FakeOp::Upload, e);
+        t.publish(rel, &body(rel), w);
+        t.idle();
+    };
+    // Landed: overtaken, the same bytes again, moved, deleted.
+    fs::write(t.abs("S/v.cbz"), body("one")).unwrap();
+    fs::write(t.abs("S/v.cbz"), body("two")).unwrap();
+    fs::write(t.abs("S/v.cbz"), body("two")).unwrap();
+    fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+    fs::remove_file(t.abs("S/w.cbz")).unwrap();
+    // A folder with writes under way in it, deleted.
+    fs::create_dir(t.abs("R")).unwrap();
+    fs::write(t.abs("R/a.cbz"), body("a")).unwrap();
+    t.gate(false);
+    t.publish("R/a.mokuro", &body("a"), new(ocr()));
+    t.publish("R/a.webp", &body("a"), new(Origin::Thumbs));
+    t.publish("R/series.json", &body("a"), any(Origin::Compiler));
+    fs::remove_dir_all(t.abs("R")).unwrap();
+    // A result whose archive a reader deletes, and one whose sidecar a reader makes.
+    t.fake
+        .reader_put(&format!("{FOLDER}/S/gone.cbz"), &body("g"));
+    t.sync_feed();
+    t.publish("S/gone.mokuro", &body("g"), new(ocr()));
+    t.publish("S/theirs.mokuro", &body("o"), new(ocr()));
+    t.fake.reader_delete(&format!("{FOLDER}/S/gone.cbz"));
+    t.fake
+        .reader_put(&format!("{FOLDER}/S/theirs.mokuro"), &body("t"));
+    t.gate(true);
+    t.idle();
+    t.fake.reader_delete(&format!("{FOLDER}/S/theirs.mokuro"));
+    t.sync_feed();
+    // Refused for good: a client's upload, a result, a cover, a compiled file.
+    t.fake.fail_next(FakeOp::Upload, TOO_LARGE);
+    fs::write(t.abs("S/big.cbz"), body("big")).unwrap_err();
+    refused(refusal(), "S/r.mokuro", new(ocr()));
+    refused(BErr::NameConflict, "S/r.mokuro", new(ocr()));
+    refused(refusal(), "S/r.webp", new(Origin::Thumbs));
+    refused(refusal(), "S/series.json", any(Origin::Compiler));
+    // A folder takes the name of a compiled file.
+    t.gate(false);
+    t.publish("Q/series.json", &body("q"), any(Origin::Compiler));
+    t.fake.reader_mkdir(&format!("{FOLDER}/Q/series.json"));
+    t.gate(true);
+    t.idle();
+    t.fake.reader_delete(&format!("{FOLDER}/Q/series.json"));
+}
+
+/// Nothing a write leaves behind grows with the number of writes: a mix of everything
+/// that ends one leaves as much after three times the rounds.
+#[test]
+fn three_times_the_writes_leave_no_more_behind() {
+    on_every_provider_tuned(
+        |c| {
+            prune_often(c);
+            no_grace(c);
+        },
+        |what, t| {
+            t.fake.reader_mkdir(&format!("{FOLDER}/Q"));
+            t.sync_feed();
+            let settled = |t: &T| {
+                t.sync_feed();
+                wait_until(&format!("{what}: the landed writes to settle"), || {
+                    t.s().outbox().iter().all(|o| o.state != "COMMITTED")
+                        && t.s().echoes_waiting() == 0
+                });
+                counts(t)
+            };
+            (0..3).for_each(|i| churn(&t, i));
+            let first = settled(&t);
+            (3..9).for_each(|i| churn(&t, i));
+            let then = settled(&t);
+            assert_eq!(first, then, "{what}: {:?}", t.s().outbox());
+            // What stays: the refused cover and compiled file, one each, and the compile
+            // that gave up on the folder.
+            let mut left: Vec<_> = t
+                .s()
+                .outbox()
+                .into_iter()
+                .map(|o| (o.dest, o.state))
+                .collect();
+            left.sort_unstable();
+            let want = [
+                ("Q/series.json", "CONFLICT"),
+                ("S/r.webp", "FAILED"),
+                ("S/series.json", "FAILED"),
+            ];
+            let left: Vec<_> = left.iter().map(|(d, s)| (d.as_str(), *s)).collect();
+            assert_eq!(left, want, "{what}");
+        },
+    );
 }
 
 #[test]
-fn the_row_of_a_write_that_gave_up_goes_once_it_is_old() {
+fn an_upload_refused_for_good_leaves_nothing() {
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    for e in [TOO_LARGE, refusal(), BErr::InvalidName] {
+        t.fake.fail_next(FakeOp::Upload, e);
+        fs::write(t.abs("S/v.cbz"), vec![1u8; 1 << 20]).unwrap_err();
+        assert_eq!((t.outbox_files(), t.s().outbox().len()), (0, 0));
+    }
+    // The client had the error: nothing for the admin to read.
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    t.stop();
+    t.start();
+    assert_eq!((t.outbox_files(), t.s().outbox().len()), (0, 0));
+}
+
+/// The bytes a write was given go back when the write cannot be recorded (a full disk).
+#[test]
+fn a_write_that_cannot_be_recorded_leaves_the_bytes_with_its_writer() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    let index = rusqlite::Connection::open(t.tmp.path().join("cloud/s/index.sqlite")).unwrap();
+    index.busy_timeout(WAIT).unwrap();
+    let fail = |table: &str| {
+        format!(
+            "CREATE TRIGGER full BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'full'); END"
+        )
+    };
+    let sync = WriteIntent::new(Mode::CreateNew, Origin::Admin, Durability::Sync);
+    let late = deferred(ocr(), Mode::CreateNew);
+    for (db, table, w) in [
+        (t.state_db(), "outbox", &sync),
+        (t.state_db(), "outbox", &late),
+        (index, "entry", &late),
+    ] {
+        db.execute_batch(&fail(table)).unwrap();
+        let src = t.local("result", b"an hour of work");
+        fs::publish(&src, t.abs("S/v.mokuro"), w).unwrap_err();
+        assert_eq!(std::fs::read(&src).unwrap(), b"an hour of work", "{table}");
+        assert_eq!((t.outbox_files(), t.s().outbox().len()), (0, 0), "{table}");
+        assert_eq!(t.rows("SELECT COUNT(*) FROM outbox"), 0, "{table}");
+        db.execute_batch("DROP TRIGGER full").unwrap();
+    }
+    let src = t.local("result", b"an hour of work");
+    fs::publish(&src, t.abs("S/v.mokuro"), &late).unwrap();
+    t.idle();
+    assert_eq!(t.remote_bytes("S/v.mokuro").unwrap(), b"an hour of work");
+}
+
+/// A result that was taken and never lands is told to the server, which redoes the volume
+/// at its own pace. Nothing of it stays.
+#[test]
+fn a_result_the_provider_refuses_is_told_and_forgotten() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    // Refused outright, and a name taken by something no listing shows.
+    for (n, e) in [refusal(), TOO_LARGE, BErr::NameConflict]
+        .into_iter()
+        .enumerate()
+    {
+        t.fake.fail_next(FakeOp::Upload, e);
+        t.publish("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
+        t.idle();
+        wait_until("word of it", || t.hooks.failed.lock().len() == n + 1);
+        assert_eq!(t.hooks.failed.lock()[n].0, t.abs("S/v.mokuro"));
+        assert_eq!((t.outbox_files(), t.s().outbox().len()), (0, 0));
+        assert!(!fs::exists(t.abs("S/v.mokuro")));
+        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    }
+}
+
+/// What older builds kept: a start lets it go, but for the newest refusal of a file that
+/// is still of use.
+#[test]
+fn a_start_drops_the_dead_writes_of_older_builds() {
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    t.stop();
+    {
+        let db = t.state_db();
+        let rows = [
+            ("S/v.mokuro", "ocr:c1", "deferred", "FAILED"),
+            ("S/v.mokuro", "ocr:c2", "deferred", "FAILED"),
+            ("S/v.mokuro", "ocr:c3", "deferred", "CONFLICT"),
+            ("S/v.cbz", "dav:u", "sync", "FAILED"),
+            ("S/v.cbz", "dav:u", "sync", "CONFLICT"),
+            ("S/v.webp", "thumbs", "deferred", "FAILED"),
+            ("S/v.webp", "thumbs", "deferred", "FAILED"),
+            ("S/series.json", "compiler", "deferred", "CONFLICT"),
+        ];
+        for (i, (dest, origin, durability, state)) in rows.into_iter().enumerate() {
+            let id = 1000 + i as i64;
+            db.execute(
+                "INSERT INTO outbox(op_id, seq, kind, dest, mode, origin, durability, staged, sha256, \
+                 size, state, created_at) VALUES(?1, ?2, 'put', ?3, 'create', ?4, ?5, ?1, ?6, 3, ?7, 1)",
+                rusqlite::params![
+                    id.to_string(),
+                    id,
+                    dest,
+                    origin,
+                    durability,
+                    "0".repeat(64),
+                    state
+                ],
+            )
+            .unwrap();
+            if state == "FAILED" {
+                std::fs::write(t.tmp.path().join(format!("cloud/s/outbox/{id}")), b"old").unwrap();
+                db.execute(
+                    "INSERT INTO conflict(kind, path, detail, first_seen) VALUES('failed-op', ?1, 'no', 1)",
+                    [dest],
+                )
+                .unwrap();
+            }
+        }
+    }
+    t.start();
+    let ob = t.s().outbox();
+    assert_eq!(ob.len(), 1, "{ob:?}");
+    assert_eq!((ob[0].id, ob[0].dest.as_str()), (1006, "S/v.webp"));
+    assert_eq!(t.outbox_files(), 1);
+    assert!(
+        t.s().conflicts().iter().all(|c| c.1 == "S/v.webp"),
+        "{:?}",
+        t.s().conflicts()
+    );
+    // The file goes up after all: that is the end of it.
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/v.webp", b"old", w);
+    t.idle();
+    assert_eq!(t.remote_bytes("S/v.webp").unwrap(), b"old");
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    t.assert_outbox_empties("the cover landed");
+}
+
+/// The provider refuses a cover or a compiled file for good: the same bytes are not sent
+/// over and over, one row and one report stand for the file, and the admin can send it
+/// again or be done with it.
+#[test]
+fn a_refused_file_is_sent_again_only_when_it_changes_or_is_asked_for() {
+    let mut t = T::with(
+        FakeBackend::drive_like(),
+        &[("S/v.cbz", b"zip")],
+        prune_often,
+    );
+    t.wait_steady();
+    let w = deferred(Origin::Compiler, Mode::Replace { base: None });
+    let uploads = |t: &T| t.fake.calls(FakeOp::Upload);
+    let one = |t: &T| {
+        let (ob, told) = (t.s().outbox(), t.s().conflicts());
+        assert_eq!((ob.len(), t.outbox_files(), told.len()), (1, 1, 1));
+        assert_eq!((ob[0].state, told[0].0.as_str()), ("FAILED", "failed-op"));
+    };
+    for _ in 0..3 {
+        t.fake.fail_next(FakeOp::Upload, refusal());
+        t.publish("S/series.json", b"{\"a\":1}", w.clone());
+        t.idle();
+        one(&t);
+        assert_eq!(uploads(&t), 1);
+    }
+    // Other bytes are worth a try.
+    t.publish("S/series.json", b"{\"a\":2}", w.clone());
+    t.idle();
+    assert_eq!(uploads(&t), 2);
+    one(&t);
+    // The admin asks: refused once more, then taken.
+    let id = |t: &T| t.s().conflict_page(9).1[0].id;
+    assert!(t.s().refused_paths().contains("S/series.json"));
+    t.s().retry_conflict(id(&t)).unwrap();
+    t.idle();
+    assert_eq!(uploads(&t), 3);
+    one(&t);
+    t.s().retry_conflict(id(&t)).unwrap();
+    t.idle();
+    assert_eq!(t.remote_bytes("S/series.json").unwrap(), b"{\"a\":2}");
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    t.assert_outbox_empties("it landed");
+    // Dismissed, it is forgotten: the next write of it is a new one.
+    t.fake.fail_next(FakeOp::Upload, refusal());
+    t.publish("S/v.webp", b"cover", deferred(Origin::Thumbs, w.mode));
+    t.idle();
+    one(&t);
+    assert_eq!(t.s().dismiss_conflicts(Some(id(&t))).unwrap(), 1);
+    assert_eq!((t.outbox_files(), t.s().outbox().len()), (0, 0));
+    assert!(t.s().conflicts().is_empty());
+    // A restart gives the file another chance; with its folder gone it goes too.
+    let any = deferred(Origin::Thumbs, Mode::Replace { base: None });
+    t.fake.fail_next(FakeOp::Upload, refusal());
+    t.publish("S/v.webp", b"cover", any.clone());
+    t.idle();
+    t.stop();
+    t.start();
+    t.wait_steady();
+    one(&t);
+    let n = uploads(&t);
+    t.fake.fail_next(FakeOp::Upload, refusal());
+    t.publish("S/v.webp", b"cover", any);
+    t.idle();
+    assert_eq!(uploads(&t), n + 1);
+    one(&t);
+    fs::remove_dir_all(t.abs("S")).unwrap();
+    t.sync_feed();
+    wait_until("the cover to go with its folder", || {
+        t.s().outbox().is_empty() && t.s().conflicts().is_empty()
+    });
+    assert_eq!(t.outbox_files(), 0);
+}
+
+// ---- an OCR result and its archive ----------------------------------------------------
+
+/// The archive goes while the result waits: the waiting write is dropped, though nothing
+/// may be sent yet.
+#[test]
+fn a_waiting_result_goes_with_its_archive() {
+    on_every_provider_tuned(no_grace, |what, t| {
+        for v in ["v", "kept"] {
+            t.fake
+                .reader_put(&format!("{FOLDER}/S/{v}.cbz"), v.as_bytes());
+        }
+        t.sync_feed();
+        t.gate(false);
+        for v in ["v", "kept"] {
+            let rel = format!("S/{v}.mokuro");
+            t.publish(&rel, b"ocr", deferred(ocr(), Mode::CreateNew));
+        }
+        t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz"));
+        t.sync_feed();
+        wait_until(&format!("{what}: the result to go"), || {
+            t.s().outbox().len() == 1
+        });
+        assert_eq!(t.outbox_files(), 1, "{what}");
+        assert!(!fs::exists(t.abs("S/v.mokuro")), "{what}");
+        t.gate(true);
+        t.idle();
+        assert_eq!(t.remote_bytes("S/kept.mokuro").unwrap(), b"ocr", "{what}");
+        assert!(t.remote_bytes("S/v.mokuro").is_none(), "{what}");
+        assert!(t.s().conflicts().is_empty(), "{what}");
+        assert!(t.hooks.failed.lock().is_empty(), "{what}");
+    });
+}
+
+/// The archive went while Bunko was away: the outbox and the feed start together, and the
+/// result must not be sent before the feed has told.
+#[test]
+fn a_result_is_not_sent_before_the_feed_has_caught_up() {
+    for (what, fake) in every_provider() {
+        let mut t = T::with(fake, &[("S/v.cbz", b"zip")], no_grace);
+        t.wait_steady();
+        t.gate(false);
+        t.publish("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
+        t.stop();
+        t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz"));
+        t.gate(true);
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = open.clone();
+        t.fake.set_call_hook(Some(Arc::new(move |op: FakeOp| {
+            let t0 = Instant::now();
+            while op == FakeOp::Changes && !gate.load(Ordering::Acquire) && t0.elapsed() < WAIT {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+        t.start();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(t.fake.calls(FakeOp::Upload), 0, "{what}");
+        assert_eq!(t.s().outbox().len(), 1, "{what}: it waits");
+        open.store(true, Ordering::Release);
+        t.fake.set_call_hook(None);
+        wait_until(&format!("{what}: the result to go"), || {
+            t.s().outbox().is_empty()
+        });
+        assert_eq!(t.fake.calls(FakeOp::Upload), 0, "{what}");
+        assert!(t.remote_bytes("S/v.mokuro").is_none(), "{what}");
+    }
+}
+
+/// An archive that is away for a moment (a rename: the sidecar's follows) costs no result.
+#[test]
+fn a_result_waits_for_an_archive_that_comes_back() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    t.gate(false);
+    t.publish("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
+    fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+    t.gate(true);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+    assert_eq!(t.s().outbox().len(), 1);
+    fs::rename(t.abs("S/w.cbz"), t.abs("S/v.cbz")).unwrap();
+    t.idle();
+    assert_eq!(t.remote_bytes("S/v.mokuro").unwrap(), b"ocr");
+}
+
+// ---- records and strays ---------------------------------------------------------------
+
+/// Where a replace makes a new node, the version before is deleted for good only if the
+/// ledger still says Bunko wrote it: pruning keeps that row however old it is.
+#[test]
+fn a_pruned_ledger_still_knows_the_version_a_replace_removes() {
+    let t = T::with(
+        FakeBackend::mega_like().replace_keeps_old().without_push(),
+        &[("S/", b"")],
+        prune_often,
+    );
+    t.wait_steady();
+    let status = format!("S/{QUEUE_FILE}");
+    let mut old = Vec::new();
+    for i in 0..3 {
+        let w = deferred(Origin::Status, Mode::Replace { base: None });
+        t.publish(&status, format!("{{\"v\":{i}}}").as_bytes(), w);
+        t.idle();
+        old.push(t.remote_version(&status).0);
+        t.sync_feed();
+        t.age_rows();
+        // Several looks at rows that are old enough now.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    old.pop();
+    assert_eq!(t.fake.deleted_log(), old);
+    assert!(t.fake.trashed_log().is_empty());
+    assert_eq!(t.rows("SELECT COUNT(*) FROM ledger"), 1);
+}
+
+/// Files no row names: what a stop left between a file and its row.
+#[test]
+fn strays_of_a_stop_are_swept() {
     let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
     t.wait_steady();
-    t.fake
-        .reader_put(&format!("{FOLDER}/S/v.mokuro"), b"theirs");
-    let w = deferred(ocr(), Mode::CreateNew);
-    t.publish("S/v.mokuro", b"ours", w);
-    wait_until("the write to give up", || {
-        t.s().outbox().iter().any(|o| o.state == "CONFLICT")
-    });
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(
-        t.rows("SELECT COUNT(*) FROM outbox"),
-        1,
-        "a young row stays"
-    );
-    let reported = t.s().conflicts();
-    assert_eq!(reported.len(), 1, "{reported:?}");
-    // Its age is read at a start.
+    fs::write(t.abs("S/v.mokuro"), b"cached").unwrap();
     t.stop();
-    t.age_rows();
+    let dir = t.tmp.path().join("cloud/s");
+    let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+    let put = |rel: &str, at: Option<std::time::SystemTime>| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let f = std::fs::File::create(&p).unwrap();
+        if let Some(at) = at {
+            f.set_modified(at).unwrap();
+        }
+        p
+    };
+    let blob = put(&format!("blobs/ab/{}", "ab".repeat(32)), Some(old));
+    let temp = put("blobs/ab/x.tmp", Some(old));
+    let young = put(&format!("blobs/cd/{}", "cd".repeat(32)), None);
+    let lease = put("lease/marker-1", None);
+    let kept = std::fs::read_dir(dir.join("blobs"))
+        .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .count()
+        - 2;
     t.start();
-    wait_until("the row to go", || {
-        t.rows("SELECT COUNT(*) FROM outbox") == 0
+    assert!(!lease.exists());
+    wait_until("the blobs without a row to go", || {
+        !blob.exists() && !temp.exists()
     });
-    assert_eq!(t.s().conflicts(), reported, "the report stays");
-    assert_eq!(t.remote_bytes("S/v.mokuro").unwrap(), b"theirs");
+    assert!(young.exists(), "one that may be on its way in stays");
+    let left = std::fs::read_dir(dir.join("blobs"))
+        .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .count();
+    assert_eq!(left, kept, "and every one with a row");
+    // A file that could not be deleted with its op.
+    let stray = put("outbox/4242", None);
+    wait_until("the stray upload to go", || !stray.exists());
 }

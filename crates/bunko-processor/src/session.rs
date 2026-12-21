@@ -325,9 +325,15 @@ impl Link {
             Link::Remote(r) => {
                 let _ = tokio::fs::remove_dir_all(r.work.join(sid)).await;
             }
-            // Only if empty: finished sidecars wait there for the server.
+            // Only what is empty: finished sidecars wait there for the server.
             Link::Local(l) => {
-                let _ = tokio::fs::remove_dir(l.results_dir.join(sid)).await;
+                let dir = l.results_dir.join(sid);
+                if let Ok(mut claims) = tokio::fs::read_dir(&dir).await {
+                    while let Ok(Some(claim)) = claims.next_entry().await {
+                        let _ = tokio::fs::remove_dir(claim.path()).await;
+                    }
+                }
+                let _ = tokio::fs::remove_dir(dir).await;
             }
         }
     }
@@ -1290,6 +1296,7 @@ impl Session {
         if self.is_released(&claim) {
             tracing::info!("volume {claim}: never fed: the pause gave it back");
             self.settle(&claim);
+            self.drop_unfed(delivered, &claim_dir);
             return;
         }
         let mut intake = self.intake.lock();
@@ -1301,6 +1308,7 @@ impl Session {
                 self.sid
             );
             self.settle(&claim);
+            self.drop_unfed(delivered, &claim_dir);
             return;
         };
         let seq = intake.next_seq;
@@ -1330,6 +1338,21 @@ impl Session {
                 self.sid
             );
             self.settle(&claim);
+            let _ = std::fs::remove_dir_all(&claim_dir);
+        }
+    }
+
+    /// A volume that never reached the runner: its archive is let go, then its folder
+    /// goes. The session may have ended before the folder was made, so nothing else would
+    /// remove it.
+    fn drop_unfed(&self, delivered: Delivered, claim_dir: &Path) {
+        drop(delivered);
+        let _ = std::fs::remove_dir_all(claim_dir);
+        // While the session runs, another claim's folder may be on its way in here.
+        if self.stopping.is_cancelled()
+            && let Some(session) = claim_dir.parent()
+        {
+            let _ = std::fs::remove_dir(session);
         }
     }
 }

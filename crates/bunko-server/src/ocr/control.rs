@@ -1195,6 +1195,15 @@ impl OcrControl {
         }
     }
 
+    /// A result this server installed in a cloud library never landed there
+    /// ([`sched::Scheduler::result_refused`]).
+    pub fn result_refused(&self, sidecar: &Path, reason: &str) {
+        self.send(Msg::ResultRefused {
+            sidecar: sidecar.to_path_buf(),
+            reason: reason.to_string(),
+        });
+    }
+
     /// The PUT follow-up headers: `(X-Mokuro-Manifest, X-Mokuro-Recheck-After)` when
     /// OCR is owed. Call after `archive_arrived` (the scheduler handles messages in
     /// order, so it has seen the arrival).
@@ -1418,6 +1427,10 @@ impl bunko_dav::DavHooks for OcrControl {
 
     fn archives_removed(&self, paths: &[PathBuf]) {
         OcrControl::archives_removed(self, paths);
+    }
+
+    fn ocr_result_refused(&self, sidecar: &Path, reason: &str) {
+        OcrControl::result_refused(self, sidecar, reason);
     }
 
     fn put_follow_up(

@@ -179,6 +179,9 @@ impl DavHooks for ServerDavHooks {
     fn archives_removed(&self, paths: &[PathBuf]) {
         self.each(|l| l.archives_removed(paths));
     }
+    fn ocr_result_refused(&self, sidecar: &Path, reason: &str) {
+        self.each(|l| l.ocr_result_refused(sidecar, reason));
+    }
     fn archive_arrived(&self, cbz: &Path) {
         self.each(|l| l.archive_arrived(cbz));
     }

@@ -7,17 +7,31 @@
   process's memory as the system counts it, and the memory the server has allocated and
   not freed. Only growth of the second means the server holds on to more.
 - The Storage status names the part of the outbox that is still waiting to upload
-  (`outbox_owed_bytes`).
+  (`outbox_owed_bytes`), and the disk part of the store's own records (`records`).
+- **Storage conflicts can be dismissed**, one or all of them, once they have been read. A
+  file the library refused can be sent again from there. Only a conflict that waits for a
+  choice between two copies stays until it is made. The page lists the newest 100 and says
+  how many there are.
 
 ### Fixed
 - **A library's outbox empties while Bunko runs.** A file that was replaced, deleted or
   moved within seconds of its upload stayed in the outbox folder until the next restart,
   with a second copy of its bytes, and took a little memory. Bunko now drops it as soon as
   the library shows what became of it. Nothing is dropped on a timer alone, and a write
-  the library does not have yet is never dropped.
+  the library does not have yet is never dropped. The bytes go as soon as they are
+  uploaded.
+- **A result the library refuses for good counts as a failed volume.** When a cloud or
+  folder library would not take the text of a volume (a folder Bunko may not write, a name
+  too long), Bunko counted the volume as done and read it again at the next scan, over and
+  over, and kept every copy. The volume now shows as failed, and Bunko waits longer
+  after each try.
+- **A refused cover or `series.json` is kept once.** Bunko made the file again after every
+  change and every start and kept each refused copy with a report of its own. Refused
+  copies that older versions kept are removed at the next start.
+- A volume deleted in the library while its result waited to upload no longer comes back
+  as a text file without a volume.
 - `outbox_max_gb` and the Storage page now count every file in the outbox folder, also one
-  that is uploaded and waits for the library to show it. When the outbox is full of such
-  files, Bunko asks the library at once instead of at its next check.
+  no upload is waiting for.
 - The local copy of a whole cloud archive is removed when the archive is deleted, moved or
   replaced in the library, once nothing reads it, instead of only when room runs short.
 - Records of old writes no longer pile up in the store's database: what Bunko wrote and
@@ -28,7 +42,12 @@
   is reported once.
 - After a crash or a kill, the next start removes the unfinished results and half-written
   status files the old process left behind.
-- The local copy of a reader's `series.json` is removed once its details are merged.
+- The local copy of a reader's `series.json` is removed once its details are merged or
+  refused, and its record after a day.
+- A write that could not be recorded (a full disk) gives its bytes back to whoever wrote
+  it. They stayed in the outbox folder with nothing to upload them.
+- An OCR session that ends early no longer leaves an empty folder in `.processing`, and a
+  start removes the folder of a benchmark that was cut short.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

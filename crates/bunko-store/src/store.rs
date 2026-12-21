@@ -311,6 +311,9 @@ pub enum StoreError {
     /// quota, or an interactive call during a longer pause (spec §3.5
     /// `Unavailable{retry_after}`; bridge: 503 with `Retry-After`).
     UnavailableFor { msg: String, retry_after: Duration },
+    /// The provider refused the write itself, for good (a name or a size it does not
+    /// take, a folder Bunko may not write): the same write fails again.
+    Refused(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -318,6 +321,7 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::Conflict(m) => write!(f, "conflict: {m}"),
             StoreError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            StoreError::Refused(m) => f.write_str(m),
             StoreError::UnavailableFor { msg, retry_after } => {
                 write!(
                     f,
@@ -347,6 +351,16 @@ pub fn unavailable_for(msg: impl Into<String>, retry_after: Duration) -> io::Err
         msg: msg.into(),
         retry_after,
     })
+}
+
+/// An `io::Error` carrying [`StoreError::Refused`].
+pub fn refused(msg: impl Into<String>) -> io::Error {
+    io::Error::other(StoreError::Refused(msg.into()))
+}
+
+/// Whether the provider refused the write for good.
+pub fn is_refused(e: &io::Error) -> bool {
+    matches!(store_error(e), Some(StoreError::Refused(_)))
 }
 
 /// How long `e` says to wait before trying again, when it says.
@@ -384,7 +398,9 @@ pub const LEASE_CLAIMING: &str = "storage-lease-claiming";
 /// caller that shows it to a client; any other error as it displays.
 pub fn error_message(e: &io::Error) -> String {
     match store_error(e) {
-        Some(StoreError::Conflict(m) | StoreError::Unavailable(m)) => m.clone(),
+        Some(StoreError::Conflict(m) | StoreError::Unavailable(m) | StoreError::Refused(m)) => {
+            m.clone()
+        }
         Some(StoreError::UnavailableFor { msg, .. }) => msg.clone(),
         None => e.to_string(),
     }
@@ -465,6 +481,7 @@ pub fn classify(e: &io::Error) -> ErrorClass {
                 }
             };
         }
+        Some(StoreError::Refused(_)) => return ErrorClass::Other,
         None => {}
     }
     if let Some(inner) = e.get_ref() {

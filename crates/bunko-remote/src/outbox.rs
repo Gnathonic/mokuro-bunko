@@ -44,10 +44,22 @@
 //!
 //! Retries back off exponentially with jitter (`Retry-After` honoured); attempts
 //! count only while the feed is steady. FAILED is for permanent errors only
-//! (invalid name, too large, unsupported, fatal): the op keeps its bytes and records
-//! a `failed-op` conflict. An op whose staged bytes are gone can never be sent: a
-//! Status file's is dropped (its writer writes it again), any other is a `lost-write`
-//! conflict.
+//! (invalid name, too large, unsupported, fatal). An op whose staged bytes are gone can
+//! never be sent: a Status file's is dropped (its writer writes it again), an OCR
+//! result's is told to the server, any other is a `lost-write` conflict.
+//!
+//! **Exits.** Every state has one way out of the outbox, and [`exit`] is the list: what
+//! ends the op, and whether it holds bytes until then. A write that was refused for good
+//! goes at once where somebody has heard of it: the caller of a Sync write has the error,
+//! the server records an OCR result as a failed job ([`CloudHooks::ocr_failed`]
+//! (crate::CloudHooks::ocr_failed)), and a status file is written again when due. A cover
+//! or a compiled file stays FAILED, one per file, until it is written after all, its
+//! folder goes, or the admin dismisses it or tries it again. That row is what keeps the
+//! same bytes from being staged over and over ([`Core::refused_already`]).
+//!
+//! **OCR results and their archive.** A result staged beside its archive is sent only
+//! while the folder still has one it belongs to, as the feed has it, and is dropped when
+//! the archive stays away (`drop_orphaned_results`).
 //!
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
 //! root `.mokuro-queue.json` (a 0.8 pre-release's status writer; queue file v2 writes
@@ -90,6 +102,9 @@ pub type Failpoint = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub const BARRIER: Duration = Duration::from_secs(30);
 /// Overwrite attempts of a Compiler or Status op against foreign versions.
 const MAX_OVERWRITES: u32 = 3;
+/// Tries of a Deferred op whose staged file is there and cannot be read (about half an
+/// hour with the back-off).
+const READ_ATTEMPTS: u32 = 12;
 /// Inline attempts of a Sync op.
 const SYNC_ATTEMPTS: u32 = 3;
 
@@ -193,6 +208,79 @@ impl OpState {
     }
 }
 
+/// How an op leaves the outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// Its run takes it to another state: the worker's, the Sync caller's, its merge's.
+    /// A start drops a PREPARED one, and a Sync one that never left.
+    Runs,
+    /// COMMITTED: the provider has it, the bytes went with the commit, and the row goes
+    /// when the provider has said what became of the version
+    /// ([`Core::settle_committed`]) or at the next start.
+    Settles,
+    /// A cover or compiled file the provider refuses for good. One per file, with its
+    /// bytes, until a later write of the file lands, its folder is gone, or the admin
+    /// dismisses it or tries again.
+    Refused,
+    /// A `series.json` that gave up on a name taken meanwhile, which may turn out a
+    /// harmless race: no bytes, one per file, until its report is settled
+    /// (`StateDb::resolve_series_create_races` reads the row).
+    Race,
+    /// Nothing waits for it: row and bytes go as soon as it gets there.
+    Now,
+}
+
+impl Exit {
+    /// The op's file is still there for a reason (`outbox_max` counts it).
+    fn holds_bytes(self) -> bool {
+        matches!(self, Exit::Runs | Exit::Settles | Exit::Refused)
+    }
+}
+
+/// The one rule for how an op of each state leaves the outbox. [`Core::finish`] and the
+/// start ([`Core::replay`]) act on it, and the byte count reads it.
+pub(crate) fn exit(op: &Op) -> Exit {
+    if op.group.is_some() {
+        // Its merge drops it, whatever it came to.
+        return Exit::Runs;
+    }
+    let deferred = op.durability == Durability::Deferred;
+    match op.state {
+        OpState::Prepared
+        | OpState::Staged
+        | OpState::Held
+        | OpState::Preflight
+        | OpState::Uploading
+        | OpState::SupersedeOld => Exit::Runs,
+        OpState::Committed => Exit::Settles,
+        OpState::Failed
+            if deferred
+                && op.kind == OpKind::Put
+                && matches!(op.origin, Origin::Compiler | Origin::Thumbs) =>
+        {
+            Exit::Refused
+        }
+        OpState::Conflict if deferred && op.series_compile() && op.target_pid.is_none() => {
+            Exit::Race
+        }
+        OpState::Failed
+        | OpState::Conflict
+        | OpState::Confirmed
+        | OpState::Discarded
+        | OpState::Superseded => Exit::Now,
+    }
+}
+
+/// Why a write ends whose folder is another one of the same name by now.
+const FOLDER_REPLACED: &str = "the destination folder was replaced";
+/// What `Op::extra` says of an OCR result staged while its archive was there.
+pub(crate) const WITH_ARCHIVE: &str = "archive";
+/// How long an archive must be away before the waiting results for it are dropped (a
+/// rename takes it away for the moment between the archive's and the sidecar's).
+pub(crate) const ORPHANED_AFTER: Duration = Duration::from_secs(60);
+/// How long the refusal of a file's bytes stands before the same bytes are tried again.
+const REFUSED_FOR: Duration = Duration::from_secs(24 * 3600);
+
 fn origin_str(o: &Origin) -> String {
     match o {
         Origin::Compiler => "compiler".into(),
@@ -205,9 +293,6 @@ fn origin_str(o: &Origin) -> String {
         Origin::Admin => "admin".into(),
     }
 }
-
-/// How often a full outbox may ask the feed to poll.
-const ASK_FEED_EVERY: Duration = Duration::from_secs(5);
 
 /// A file Bunko derives and writes again whenever it is due (a cover, a compiled file, a
 /// queue file): one that was not written is no loss to report.
@@ -267,7 +352,8 @@ pub(crate) struct Op {
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
     pub group: Option<String>,
-    /// The merge step's own fields (JSON, `merge.rs`).
+    /// The merge step's own fields (JSON, `merge.rs`); of an OCR result,
+    /// [`WITH_ARCHIVE`].
     pub extra: Option<String>,
 }
 
@@ -323,6 +409,12 @@ impl Op {
         self.kind == OpKind::Put
             && self.durability == Durability::Deferred
             && matches!(self.origin, Origin::Compiler | Origin::Status)
+    }
+
+    fn ocr_result(&self) -> bool {
+        self.kind == OpKind::Put
+            && self.durability == Durability::Deferred
+            && matches!(self.origin, Origin::Ocr { .. })
     }
 
     pub(crate) fn series_compile(&self) -> bool {
@@ -965,30 +1057,15 @@ impl<B: Backend> Core<B> {
     }
 
     /// Bytes the outbox holds on this disk (§5.11, `outbox_max`): of every write whose
-    /// file is still there, also a Sync one under way, one that is uploaded and waits for
-    /// the feed to show it, and a FAILED one that keeps its bytes. A CONFLICT one's are
-    /// deleted.
+    /// file is still there ([`exit`]), also a Sync one under way and a FAILED one that
+    /// keeps its bytes.
     pub(crate) fn outbox_disk_bytes(&self) -> u64 {
         self.ops
             .lock()
             .values()
-            .filter(|o| o.staged.is_some() && o.state != OpState::Conflict)
+            .filter(|o| o.staged.is_some() && exit(o).holds_bytes())
             .map(|o| o.size)
             .sum()
-    }
-
-    /// The outbox is full with `held` bytes. If part of them is uploaded already and waits
-    /// only for the feed to show it, ask the feed now, not at its next poll (every
-    /// [`ASK_FEED_EVERY`] at most, however often a caller tries).
-    pub(crate) fn ask_feed_for_room(&self, held: u64) {
-        if held <= self.outbox_bytes() {
-            return;
-        }
-        let mut asked = self.asked_feed.lock();
-        if asked.is_none_or(|t| t.elapsed() >= ASK_FEED_EVERY) {
-            *asked = Some(std::time::Instant::now());
-            self.feed.poll_now();
-        }
     }
 
     /// Bytes of Deferred writes still owed to the provider (§5.11, `outbox_hold`: what
@@ -1038,6 +1115,11 @@ impl<B: Backend> Core<B> {
         };
         let name = last_name(&op.dest);
         match (&op.origin, name) {
+            // Not before the feed has caught up: what it brings may be the archive's
+            // removal. One that may have landed is looked up either way.
+            (Origin::Ocr { .. }, _) if op.state != OpState::Uploading => {
+                self.feed_known() && self.has_archive(op)
+            }
             // INGEST_FACTS first (§9.4): no compile write before the adoption.
             (Origin::Compiler, _) if !self.adopted() => false,
             (Origin::Compiler, _) if op.series_compile() => {
@@ -1062,6 +1144,174 @@ impl<B: Backend> Core<B> {
             }
             _ => true,
         }
+    }
+
+    // ---- an OCR result and its archive ---------------------------------------------------
+
+    /// The index is the library as the provider last told it: the feed has caught up since
+    /// the store opened (or since its last full sync) and is not cut off.
+    fn feed_known(&self) -> bool {
+        self.feed.rounds() > 0
+            && matches!(
+                self.feed.state(),
+                EngineState::Steady | EngineState::Suspect { .. }
+            )
+    }
+
+    /// The folder of the sidecar `dest` holds the archive it belongs to (rule v1).
+    pub(crate) fn archive_beside(&self, dest: &RelPath) -> bool {
+        self.index
+            .lock()
+            .archive_names(&parent_of(dest))
+            .is_none_or(|names| {
+                let stems =
+                    bunko_core::sidecar_names::volume_stems(names.iter().map(String::as_str));
+                !matches!(
+                    bunko_core::sidecar_names::classify(last_name(dest), &stems),
+                    bunko_core::sidecar_names::SidecarClass::Orphan
+                )
+            })
+    }
+
+    /// [`Self::archive_beside`] for an OCR result that was staged beside its archive;
+    /// `true` for any other op.
+    fn has_archive(&self, op: &Op) -> bool {
+        !op.ocr_result()
+            || op.extra.as_deref() != Some(WITH_ARCHIVE)
+            || self.archive_beside(&self.current_dest(op))
+    }
+
+    /// Drop the waiting OCR results whose archive has been gone for
+    /// [`ORPHANED_AFTER`]: sent, each would be a sidecar of nothing. No loss to report,
+    /// and none the worker is sending.
+    fn drop_orphaned_results(&self, since: &mut HashMap<u64, tokio::time::Instant>) {
+        if !self.feed_known() {
+            return;
+        }
+        let waiting: Vec<Op> = {
+            let ops = self.ops.lock();
+            let running = self.running.load(Ordering::Acquire);
+            ops.values()
+                .filter(|o| {
+                    o.id != running
+                        && o.ocr_result()
+                        && matches!(
+                            o.state,
+                            OpState::Staged | OpState::Held | OpState::Preflight
+                        )
+                })
+                .cloned()
+                .collect()
+        };
+        let gone: HashSet<u64> = waiting
+            .iter()
+            .filter(|o| !self.has_archive(o))
+            .map(|o| o.id)
+            .collect();
+        since.retain(|id, _| gone.contains(id));
+        for id in gone {
+            if since
+                .entry(id)
+                .or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                < self.orphaned_after
+            {
+                continue;
+            }
+            since.remove(&id);
+            // Out of the map under the lock the worker claims an op under.
+            let taken = {
+                let mut ops = self.ops.lock();
+                if self.running.load(Ordering::Acquire) == id {
+                    None
+                } else {
+                    ops.remove(&id)
+                }
+            };
+            if let Some(mut op) = taken {
+                tracing::info!(
+                    op = op.id,
+                    dest = %op.dest,
+                    "outbox: an OCR result is dropped: its archive is gone"
+                );
+                self.finish(&mut op, OpState::Superseded);
+            }
+        }
+    }
+
+    // ---- refused files ---------------------------------------------------------------
+
+    /// The provider refused these very bytes at `dest` for good within
+    /// [`REFUSED_FOR`] (and since this start): the op that says so. Staged again they
+    /// would only fail again.
+    pub(crate) fn refused_already(
+        &self,
+        dest: &RelPath,
+        size: u64,
+        src: &Path,
+    ) -> io::Result<Option<(u64, [u8; 32])>> {
+        let since = now_ms() - REFUSED_FOR.as_millis() as i64;
+        let found = self
+            .ops
+            .lock()
+            .values()
+            .find(|o| {
+                exit(o) == Exit::Refused && o.dest == *dest && o.size == size && o.next_at >= since
+            })
+            .and_then(|o| Some((o.id, o.sha256?)));
+        let Some((id, sha)) = found else {
+            return Ok(None);
+        };
+        Ok((digest_file(src)?.sha256 == sha).then_some((id, sha)))
+    }
+
+    /// Drop the refused writes `which` picks, and their reports.
+    pub(crate) fn drop_refused(&self, which: impl Fn(&Op) -> bool) -> usize {
+        let gone: Vec<Op> = {
+            let ops = self.ops.lock();
+            ops.values()
+                .filter(|o| exit(o) == Exit::Refused && which(o))
+                .cloned()
+                .collect()
+        };
+        for op in &gone {
+            self.state
+                .conflicts_resolve_at(&[ConflictRow::FailedOp], &op.dest.to_string());
+            self.drop_op(op, false);
+        }
+        gone.len()
+    }
+
+    /// Send a refused write again (the admin's word). `false`: there is none at `dest`.
+    pub(crate) fn retry_refused(&self, dest: &str) -> io::Result<bool> {
+        let found = self
+            .ops
+            .lock()
+            .values()
+            .find(|o| exit(o) == Exit::Refused && o.dest.to_string() == dest)
+            .cloned();
+        let Some(mut op) = found else {
+            return Ok(false);
+        };
+        op.state = OpState::Staged;
+        op.attempts = 0;
+        op.next_at = 0;
+        op.overwrites = 0;
+        self.save_op(&op)?;
+        self.state
+            .conflicts_resolve_at(&[ConflictRow::FailedOp], dest);
+        // A write of the file staged since is newer: this one is superseded by it.
+        let newer = self
+            .ops
+            .lock()
+            .values()
+            .any(|o| o.id > op.id && o.dest == op.dest && o.state.live());
+        if newer {
+            self.finish(&mut op, OpState::Superseded);
+        } else {
+            self.stage_deferred(op)?;
+        }
+        Ok(true)
     }
 
     // ---- staging a Deferred op ---------------------------------------------------------
@@ -1232,17 +1482,36 @@ impl<B: Backend> Core<B> {
         {
             self.emit_changes(&ch);
         }
-        match state {
-            OpState::Failed | OpState::Conflict => {
-                let _ = self.save_op(op);
-                if state == OpState::Conflict {
-                    // The bytes of a conflicting op are of no use any more.
-                    if let Some(p) = self.staged_path(op) {
-                        let _ = std::fs::remove_file(p);
+        let how = exit(op);
+        match how {
+            Exit::Refused | Exit::Race => {
+                let same: Vec<Op> = {
+                    let ops = self.ops.lock();
+                    ops.values()
+                        .filter(|o| o.id != op.id && exit(o) == how && o.dest == op.dest)
+                        .cloned()
+                        .collect()
+                };
+                if how == Exit::Race {
+                    // The first one's age is what a submission is compared with.
+                    if !same.is_empty() {
+                        return self.drop_op(op, false);
+                    }
+                    if self.unstage(op) {
+                        op.staged = None;
+                    }
+                } else {
+                    // The newest speaks for the file ([`Self::refused_already`]).
+                    op.next_at = now_ms();
+                    for old in &same {
+                        self.drop_op(old, false);
                     }
                 }
+                if self.save_op(op).is_err() {
+                    self.ops.lock().insert(op.id, op.clone());
+                }
             }
-            _ => self.drop_op(op, false),
+            Exit::Runs | Exit::Settles | Exit::Now => self.drop_op(op, false),
         }
     }
 
@@ -1271,14 +1540,27 @@ impl<B: Backend> Core<B> {
     fn give_up(&self, op: &mut Op, msg: String) -> Step {
         tracing::warn!(op = op.id, dest = %op.dest, "outbox op failed: {msg}");
         op.last_error = Some(msg.clone());
-        self.state.conflict_add(
-            ConflictRow::FailedOp,
-            &op.dest.to_string(),
-            op.target_pid.as_deref(),
-            &msg,
-        );
+        if op.ocr_result() {
+            self.ocr_failed(op, &msg);
+        } else if op.durability == Durability::Deferred {
+            self.state.conflict_replace(
+                ConflictRow::FailedOp,
+                &op.dest.to_string(),
+                op.target_pid.as_deref(),
+                &msg,
+            );
+        }
         self.finish(op, OpState::Failed);
-        Step::Gave(io::Error::other(msg))
+        Step::Gave(bunko_store::refused(msg))
+    }
+
+    /// A staged OCR result will never land: the server, which counted the volume as done
+    /// when the result was staged, records it as a failed job (tried again after a
+    /// back-off that grows), so there is nothing here for the admin to settle. Before
+    /// the op ends, so the record stands before the folder shows the sidecar missing.
+    fn ocr_failed(&self, op: &Op, why: &str) {
+        self.hooks
+            .ocr_failed(&self.abs(&self.current_dest(op)), why);
     }
 
     /// Handle a backend error of an upload or call (`None`: try another round).
@@ -1328,12 +1610,12 @@ impl<B: Backend> Core<B> {
                     "discarded: a sidecar appeared in the cloud",
                 );
                 self.hooks.ocr_discarded(&path);
-                self.finish(op, OpState::Conflict);
+                self.finish(op, OpState::Discarded);
                 Some(Step::Done(Published::default()))
             }
             (Origin::Thumbs, _) if op.kind == OpKind::Put => {
                 // Keep the reader's cover.
-                self.finish(op, OpState::Conflict);
+                self.finish(op, OpState::Discarded);
                 Some(Step::Done(Published::default()))
             }
             (Origin::Compiler | Origin::Status, Some(n))
@@ -1346,9 +1628,22 @@ impl<B: Backend> Core<B> {
                 };
                 None
             }
-            _ if op.kind == OpKind::Put && why == PARENT_GONE && remade(&op.origin) => {
+            _ if op.kind == OpKind::Put
+                && (why == PARENT_GONE || why == FOLDER_REPLACED)
+                && remade(&op.origin) =>
+            {
                 // Made again whenever its folder is there: nothing is lost.
                 self.finish(op, OpState::Superseded);
+                Some(Step::Gave(conflict(format!("{dest}: {why}"))))
+            }
+            _ if op.ocr_result() => {
+                // A result whose archive went too is worth nothing any more.
+                if self.archive_beside(&self.current_dest(op)) {
+                    self.ocr_failed(op, &why);
+                    self.finish(op, OpState::Failed);
+                } else {
+                    self.finish(op, OpState::Superseded);
+                }
                 Some(Step::Gave(conflict(format!("{dest}: {why}"))))
             }
             _ => {
@@ -1506,9 +1801,7 @@ impl<B: Backend> Core<B> {
             && let Some(was) = &op.parent_pid
             && *was != parent
         {
-            return Ok(self
-                .on_conflict(op, "the destination folder was replaced".into(), None)
-                .await);
+            return Ok(self.on_conflict(op, FOLDER_REPLACED.into(), None).await);
         }
         if !uncertain && let Some(step) = self.status_fast_put(op, &dest, &parent).await? {
             return Ok(step);
@@ -1573,6 +1866,13 @@ impl<B: Backend> Core<B> {
             return Ok(Some(Step::Gave(io::Error::other(
                 "the interrupted write did not land",
             ))));
+        }
+        if !self.has_archive(op) {
+            // The archive went since the worker took the op: wait to see whether it
+            // stays away (`drop_orphaned_results`).
+            op.state = OpState::Held;
+            let _ = self.save_op(op);
+            return Ok(Some(Step::Blocked));
         }
         let target = match (&current, &op.mode) {
             (None, Mode::CreateNew | Mode::Replace { base: None }) => None,
@@ -1716,6 +2016,14 @@ impl<B: Backend> Core<B> {
                 // another reason (permissions, an I/O error, too many open files) may
                 // still hold the bytes, and is kept with them.
                 let gone = e.kind() == io::ErrorKind::NotFound;
+                if !gone && op.durability == Durability::Deferred && op.attempts < READ_ATTEMPTS {
+                    // It may pass, and the bytes are the only copy.
+                    return Err(self.retry(
+                        op,
+                        format!("the staged bytes cannot be read: {e}"),
+                        None,
+                    ));
+                }
                 Err(self.bytes_lost(op, format!("the staged bytes cannot be read: {e}"), gone))
             }
         }
@@ -1725,10 +2033,10 @@ impl<B: Backend> Core<B> {
     /// file), so it can never be sent. A Status file is dropped: its writer stages it
     /// again (the series-file sink hears the op failed and marks its series again, and
     /// no Bunko writes the root queue file any more), so a FAILED op would only stand
-    /// in the outbox for good. Anything else is reported: without bytes, as a
-    /// `lost-write` conflict naming its path (the op ends CONFLICT, as an op whose
-    /// destination went does); with other bytes, or a file that is there but cannot be
-    /// read, FAILED with a `failed-op` conflict, keeping it for the Disconnect export.
+    /// in the outbox for good. An OCR result is made again too, once the server hears it
+    /// failed. Anything else is reported: without bytes, as a `lost-write` conflict naming
+    /// its path; with other bytes, or a file that is there but cannot be read, FAILED with
+    /// a `failed-op` conflict.
     fn bytes_lost(&self, op: &mut Op, why: String, gone: bool) -> Step {
         if op.origin == Origin::Status {
             tracing::info!(
@@ -1740,7 +2048,7 @@ impl<B: Backend> Core<B> {
             self.finish(op, OpState::Discarded);
             return Step::Gave(io::Error::other(why));
         }
-        if !gone {
+        if !gone || op.ocr_result() {
             return self.give_up(op, why);
         }
         tracing::warn!(op = op.id, dest = %op.dest, "outbox: a write is lost: {why}");
@@ -1951,14 +2259,28 @@ impl<B: Backend> Core<B> {
         if op.series_compile() {
             self.state.resolve_series_create_races(&rel.to_string());
         }
+        if op.group.is_none() && remade(&op.origin) {
+            // The file is there after all: an older refusal of it is history.
+            self.drop_refused(|o| o.dest == op.dest);
+            self.state
+                .conflicts_resolve_at(&[ConflictRow::FailedOp], &op.dest.to_string());
+        }
         // Last: whoever waits for the op to stop being live sees all of the above.
         op.state = OpState::Committed;
         op.result_pid = Some(node.pid.clone());
         op.result_cver = Some(node.cver.clone());
         if self.save_op(op).is_err() {
             // Not saved (a full disk): it is committed all the same, and must not stand
-            // as an upload in flight until the next start.
+            // as an upload in flight until the next start. That start finds it uploading
+            // and compares its bytes with what is there, so they stay.
             self.ops.lock().insert(op.id, op.clone());
+        } else if self.unstage(op) {
+            // The provider has the bytes, and the row that says so is on the disk: a
+            // start between the two drops both.
+            op.staged = None;
+            if let Some(o) = self.ops.lock().get_mut(&op.id) {
+                o.staged = None;
+            }
         }
         self.fail_at("COMMITTED")?;
         Ok(Step::Done(Published {
@@ -2345,9 +2667,9 @@ impl<B: Backend> Core<B> {
     /// COMMITTED ops whose outcome is known: CONFIRMED, row and bytes deleted.
     ///
     /// A COMMITTED write is on the provider and in the ledger (the provider answered with
-    /// its version), so its bytes are owed to nobody: a start drops every such row
-    /// ([`Self::replay`]). While running, one stays until the provider has said what
-    /// became of its version, never for a length of time:
+    /// its version), so its bytes are owed to nobody (they went with the commit) and a
+    /// start drops every such row ([`Self::replay`]). While running, one stays until the
+    /// provider has said what became of its version, never for a length of time:
     ///
     /// - the feed or a listing showed that version ([`Echoes`]), at the path it was
     ///   written to or, renamed since, at another;
@@ -2383,7 +2705,9 @@ impl<B: Backend> Core<B> {
             .values()
             .filter(|o| o.state == OpState::Committed)
             .fold((0, 0), |(n, _), o| (n + 1, o.id));
-        if count == 0 {
+        // Without a write that waits there may still be versions a merge step or a write
+        // that ended otherwise expected.
+        if count == 0 && self.echoes.len() == 0 {
             return;
         }
         let now = Seen {
@@ -2500,12 +2824,14 @@ impl<B: Backend> Core<B> {
     pub(crate) async fn worker(self: Arc<Self>) {
         let mut settled_at = None;
         let mut pruned = crate::prune::Pruned::default();
+        let mut orphaned = HashMap::new();
         loop {
             if self.crashed.load(Ordering::Acquire) {
                 return;
             }
             self.settle_committed(&mut settled_at).await;
             self.prune(&mut pruned);
+            self.drop_orphaned_results(&mut orphaned);
             let Ok(next) = self.next_ready() else {
                 return;
             };
@@ -2582,7 +2908,8 @@ impl<B: Backend> Core<B> {
     /// Apply the startup table to the persisted ops and load the survivors.
     pub(crate) fn replay(&self) {
         let ops = self.load_ops();
-        let mut keep = std::collections::HashSet::new();
+        let mut keep = HashSet::new();
+        let mut raced = HashSet::new();
         let root_queue = ops.iter().filter(|o| is_root_queue_put(o)).count();
         if root_queue > 0 {
             // What the pre-release's writes left for the admin: FAILED ops' `failed-op`
@@ -2600,8 +2927,14 @@ impl<B: Backend> Core<B> {
                 "outbox: the root queue file's writes are dropped (queue file v2 writes none)"
             );
         }
+        // The newest refusal of a file speaks for it (older builds kept every one).
+        let refused: HashMap<RelPath, u64> = ops
+            .iter()
+            .filter(|o| exit(o) == Exit::Refused)
+            .map(|o| (o.dest.clone(), o.id))
+            .collect();
         for mut op in ops {
-            if op.state == OpState::Conflict && op.series_compile() && op.target_pid.is_none() {
+            if exit(&op) == Exit::Race {
                 self.state.resolve_series_create_races(&op.dest.to_string());
             }
             if is_root_queue_put(&op) {
@@ -2640,19 +2973,41 @@ impl<B: Backend> Core<B> {
                 | OpState::Confirmed
                 | OpState::Discarded
                 | OpState::Superseded => self.drop_op(&op, false),
-                OpState::SupersedeOld | OpState::Conflict | OpState::Failed => {
-                    keep.extend(op.staged.clone());
-                    if op.state == OpState::SupersedeOld {
-                        // A restart tries a failed removal again at once.
-                        op.next_at = 0;
-                        // Its write is settled by this start, as a COMMITTED one's is
-                        // above: only the removal is left.
-                        if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver) {
-                            self.echoes.expect(p, c, true);
-                        }
+                OpState::SupersedeOld => {
+                    // A restart tries a failed removal again at once.
+                    op.next_at = 0;
+                    // Its write is settled by this start, as a COMMITTED one's is above:
+                    // only the removal is left.
+                    if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver) {
+                        self.echoes.expect(p, c, true);
                     }
+                    op.staged = None;
                     self.ops.lock().insert(op.id, op);
                 }
+                OpState::Conflict | OpState::Failed => match exit(&op) {
+                    Exit::Refused if refused.get(&op.dest) == Some(&op.id) => {
+                        keep.extend(op.staged.clone());
+                        // After a restart the file may be tried again.
+                        op.next_at = 0;
+                        self.ops.lock().insert(op.id, op);
+                    }
+                    Exit::Race if !raced.contains(&op.dest) && self.race_open(&op) => {
+                        raced.insert(op.dest.clone());
+                        op.staged = None;
+                        self.ops.lock().insert(op.id, op);
+                    }
+                    how => {
+                        // Older builds kept these, an OCR result's or an upload's with
+                        // its bytes. Nobody can do anything about their report.
+                        if how == Exit::Now && op.state == OpState::Failed {
+                            self.state.conflicts_resolve_at(
+                                &[ConflictRow::FailedOp],
+                                &op.dest.to_string(),
+                            );
+                        }
+                        self.drop_op(&op, false);
+                    }
+                },
             }
         }
         // Unreferenced outbox files.
@@ -2666,10 +3021,16 @@ impl<B: Backend> Core<B> {
         }
     }
 
+    /// The report of this [`Exit::Race`] op is not settled yet.
+    pub(crate) fn race_open(&self, op: &Op) -> bool {
+        self.state
+            .conflict_open(ConflictRow::LostWrite, &op.dest.to_string())
+    }
+
     // ---- staging bytes ------------------------------------------------------------
 
     /// Take `src` into `outbox/<id>` (a rename where possible), fsync it, and return
-    /// its name, size and sha256.
+    /// its name, size and sha256. On an error the file is `src` again.
     pub(crate) fn take_bytes(&self, src: &Path, id: u64) -> io::Result<(String, u64, [u8; 32])> {
         let dir = self.outbox_dir();
         std::fs::create_dir_all(&dir)?;
@@ -2689,26 +3050,55 @@ impl<B: Backend> Core<B> {
                 let _ = std::fs::remove_file(&dst);
                 return Err(e);
             }
-            std::fs::remove_file(src)?;
-        }
-        let mut f = std::fs::File::open(&dst)?;
-        let mut h = Sha256::new();
-        let mut buf = vec![0u8; 256 << 10];
-        let mut size = 0u64;
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
+            // The copy is complete before the original goes.
+            let read = read_back(&dst).and_then(|d| std::fs::remove_file(src).map(|()| d));
+            if read.is_err() {
+                let _ = std::fs::remove_file(&dst);
             }
-            size += n as u64;
-            h.update(&buf[..n]);
+            return read.map(|(size, sha)| (name, size, sha));
         }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&dst)?
-            .sync_all()?;
-        Ok((name, size, h.finalize().into()))
+        match read_back(&dst) {
+            Ok((size, sha)) => Ok((name, size, sha)),
+            Err(e) => {
+                self.give_back(&name, src);
+                Err(e)
+            }
+        }
     }
+
+    /// The staged file `name` goes back to `src`, where its writer had it: the write was
+    /// not taken after all, and the writer answers for the bytes. A file that cannot go
+    /// back is deleted, not left without a row.
+    pub(crate) fn give_back(&self, name: &str, src: &Path) {
+        let staged = self.outbox_dir().join(name);
+        if std::fs::rename(&staged, src).is_err() {
+            if std::fs::copy(&staged, src).is_err() {
+                let _ = std::fs::remove_file(src);
+            }
+            let _ = std::fs::remove_file(&staged);
+        }
+    }
+}
+
+/// The size and sha256 of `p`, once it is on the disk for good.
+fn read_back(p: &Path) -> io::Result<(u64, [u8; 32])> {
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 << 10];
+    let mut size = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        h.update(&buf[..n]);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(p)?
+        .sync_all()?;
+    Ok((size, h.finalize().into()))
 }
 
 #[cfg(test)]

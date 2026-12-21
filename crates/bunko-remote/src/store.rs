@@ -155,6 +155,9 @@ pub struct RemoteStoreConfig {
     /// must be (`prune.rs`; tests shorten them).
     pub prune_every: Duration,
     pub prune_after: Duration,
+    /// How long the archive of an OCR result that waits to be sent must be gone before
+    /// the result is dropped (tests shorten it).
+    pub orphaned_after: Duration,
     /// The series queue files' batch window W (queue file v2 §6.4); `None`: per
     /// provider (a local folder 15 s, WebDAV 30 s, Drive and OneDrive 120 s, MEGA
     /// 300 s).
@@ -252,6 +255,7 @@ impl RemoteStoreConfig {
             retry_base: Duration::from_secs(1),
             prune_every: crate::prune::PRUNE_EVERY,
             prune_after: crate::prune::PRUNE_AFTER,
+            orphaned_after: crate::outbox::ORPHANED_AFTER,
             queue_floor: None,
             status_files: true,
             series_queue_timing: SeriesQueueTiming::default(),
@@ -417,6 +421,7 @@ enum Pending {
     Removed(PathBuf, bool),
     Sidecar(PathBuf),
     Discarded(PathBuf),
+    Failed(PathBuf, String),
 }
 
 impl Pending {
@@ -427,6 +432,7 @@ impl Pending {
             Pending::Removed(a, d) => h.removed(&a, d),
             Pending::Sidecar(a) => h.sidecar_overwritten(&a),
             Pending::Discarded(a) => h.ocr_discarded(&a),
+            Pending::Failed(a, why) => h.ocr_failed(&a, &why),
         }
     }
 }
@@ -512,6 +518,10 @@ impl CloudHooks for HookSlot {
         self.dispatch(Pending::Discarded(path.into()));
     }
 
+    fn ocr_failed(&self, path: &Path, reason: &str) {
+        self.dispatch(Pending::Failed(path.into(), reason.into()));
+    }
+
     fn has_series_facts(&self, series_dir: &Path) -> bool {
         let Some(h) = self.hooks() else {
             return true;
@@ -581,8 +591,7 @@ pub(crate) struct Core<B: Backend> {
     pub retry_base: Duration,
     pub prune_every: Duration,
     pub prune_after: Duration,
-    /// When a full outbox last asked the feed to poll.
-    pub asked_feed: Mutex<Option<std::time::Instant>>,
+    pub orphaned_after: Duration,
     pub instance_id: String,
     /// The series queue files' window W.
     pub queue_floor: Duration,
@@ -1175,7 +1184,7 @@ impl<B: Backend> RemoteStore<B> {
             retry_base: cfg.retry_base,
             prune_every: cfg.prune_every,
             prune_after: cfg.prune_after,
-            asked_feed: Mutex::new(None),
+            orphaned_after: cfg.orphaned_after,
             instance_id,
             queue_floor,
             series_queue,
@@ -1208,6 +1217,7 @@ impl<B: Backend> RemoteStore<B> {
             });
         }
         core.replay();
+        crate::prune::sweep_unfinished(&cfg.dir);
         crate::write::load_staging(&core);
         {
             let weak = Arc::downgrade(&core);
@@ -1336,6 +1346,82 @@ impl<B: Backend> RemoteStore<B> {
     /// Unresolved conflict rows `(kind, path, detail)`.
     pub fn conflicts(&self) -> Vec<(String, String, String)> {
         self.core.state.conflicts()
+    }
+
+    /// Up to `max` unresolved conflicts (those that wait for a choice first, then the
+    /// newest), and how many there are in all.
+    pub fn conflict_page(&self, max: usize) -> (usize, Vec<crate::state::Conflict>) {
+        self.core.state.conflict_page(max)
+    }
+
+    /// The library paths of the files the provider refused for good, which
+    /// [`RemoteStore::retry_conflict`] can send again.
+    pub fn refused_paths(&self) -> std::collections::HashSet<String> {
+        self.core
+            .ops
+            .lock()
+            .values()
+            .filter(|o| crate::outbox::exit(o) == crate::outbox::Exit::Refused)
+            .map(|o| o.dest.to_string())
+            .collect()
+    }
+
+    /// The admin has read the conflict `id` (`None`: every one): its report goes, and with
+    /// it the refused write it is about. One that waits for a choice
+    /// ([`RemoteStore::resolve_conflict`]) stays. Returns how many went.
+    pub fn dismiss_conflicts(&self, id: Option<i64>) -> io::Result<usize> {
+        use crate::state::ConflictRow;
+        let rows = self.core.state.conflict_rows();
+        if let Some(id) = id {
+            let row = rows
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such conflict"))?;
+            if row.kind == ConflictRow::CaseMergeBlocked.as_str() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "this conflict waits for a choice between two copies",
+                ));
+            }
+        }
+        let mut gone = 0;
+        for row in rows {
+            if row.kind == ConflictRow::CaseMergeBlocked.as_str() || id.is_some_and(|i| i != row.id)
+            {
+                continue;
+            }
+            if row.kind == ConflictRow::FailedOp.as_str() {
+                self.core.drop_refused(|o| o.dest.to_string() == row.path);
+            }
+            self.core.state.conflict_resolve(row.id);
+            gone += 1;
+        }
+        Ok(gone)
+    }
+
+    /// Send the refused write the conflict `id` reports again.
+    pub fn retry_conflict(&self, id: i64) -> io::Result<()> {
+        let row = self
+            .core
+            .state
+            .conflict_rows()
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such conflict"))?;
+        if row.kind == crate::state::ConflictRow::FailedOp.as_str()
+            && self.core.retry_refused(&row.path)?
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "there is nothing kept to send again",
+        ))
+    }
+
+    /// How many submissions wait for an answer, and how many there are.
+    pub fn submission_counts(&self) -> (usize, usize) {
+        self.core.state.submission_counts()
     }
 
     /// Submission rows `(path, cver, state)`.
@@ -1597,6 +1683,15 @@ impl<B: Backend> RemoteStore<B> {
         let (state, space) = self.core.room.state();
         let index_path = self.cfg.dir.join("index.sqlite");
         let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let folder = |name: &str| {
+            std::fs::read_dir(self.cfg.dir.join(name)).map_or(0, |d| {
+                d.flatten()
+                    .filter_map(|f| f.metadata().ok())
+                    .filter(std::fs::Metadata::is_file)
+                    .map(|m| m.len())
+                    .sum()
+            })
+        };
         let index_file = len(&index_path) + len(&self.cfg.dir.join("index.sqlite-wal"));
         crate::room::DiskReport {
             total: space.map(|s| s.total),
@@ -1621,8 +1716,16 @@ impl<B: Backend> RemoteStore<B> {
                 budget: None,
             },
             outbox: Part {
-                bytes: self.core.outbox_disk_bytes(),
+                bytes: folder("outbox"),
                 budget: Some(b.outbox_max),
+            },
+            records: Part {
+                bytes: len(&self.cfg.dir.join("state.sqlite"))
+                    + len(&self.cfg.dir.join("state.sqlite-wal"))
+                    + folder("staging")
+                    + folder("submissions")
+                    + folder("lease"),
+                budget: None,
             },
             outbox_owed: self.core.outbox_bytes(),
             outbox_hold: b.outbox_hold,

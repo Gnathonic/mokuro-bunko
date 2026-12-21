@@ -999,17 +999,35 @@ fn no_lease(c: &mut bunko_remote::RemoteStoreConfig) {
 /// claim spools the archive before it is submitted, and the result lands in the cloud.
 #[test]
 fn local_claims_spool_the_cloud_archive_and_install_into_the_cloud() {
-    run_local_claim(false);
+    run_local_claim(Cloud::Takes);
 }
 
 /// The same, with the store refusing the install (it stopped): the claim goes back to
 /// the queue, the volume is neither lost nor recorded as failed.
 #[test]
 fn an_install_the_cloud_store_refuses_is_held() {
-    run_local_claim(true);
+    run_local_claim(Cloud::Stopped);
 }
 
-fn run_local_claim(refuse: bool) {
+/// The result replaces Bunko's own older one and the provider refuses it for good: a
+/// failed job, whose wait gets longer. It used to go back unrecorded, so every scan read
+/// the volume again.
+#[test]
+fn a_replace_the_provider_refuses_for_good_is_a_failed_job() {
+    run_local_claim(Cloud::Refuses);
+}
+
+/// What the cloud library does with a result.
+#[derive(Clone, Copy, PartialEq)]
+enum Cloud {
+    Takes,
+    /// The store stopped before it could tell.
+    Stopped,
+    /// The provider refuses the file for good.
+    Refuses,
+}
+
+fn run_local_claim(cloud: Cloud) {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("storage");
     let (fake, lib) = fake_library();
@@ -1117,7 +1135,31 @@ fn run_local_claim(refuse: bool) {
         .expect("the claim is held");
     assert!(sched.claims[&job].spool.is_some(), "pinned while claimed");
 
-    if refuse {
+    let result_json = |revision: u32| {
+        let mut v: serde_json::Value = serde_json::from_slice(&mokuro("vol-2-uuid", 3)).unwrap();
+        v["ocr_engine"] = serde_json::json!({
+            "id": "hayai-nova", "revision": revision, "detector": "ppocr-manga",
+        });
+        v.to_string()
+    };
+    let mut result_bytes = mokuro("vol-2-uuid", 3);
+    if cloud == Cloud::Refuses {
+        let sidecar = "Series/Vol 2.mokuro";
+        let older = ocr_common::sealed(&result_json(1));
+        remote
+            .backend()
+            .reader_put(&format!("{ROOT}/{sidecar}"), older.as_bytes());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while bunko_store::fs::metadata(layout.library().join(sidecar)).is_err() {
+            assert!(std::time::Instant::now() < until, "the feed tells of it");
+            remote.feed().poll_now();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        result_bytes = result_json(2).into_bytes();
+        let no = bunko_remote::BErr::Fatal("no".into());
+        remote.backend().refuse_uploads(".mokuro", Some(no));
+    }
+    if cloud == Cloud::Stopped {
         // The store stops at STAGED, where the op is already in the outbox: the gate
         // is shut first, so the worker cannot send it before the store has stopped.
         remote.set_lease_gate(Arc::new(|| false));
@@ -1142,7 +1184,7 @@ fn run_local_claim(refuse: bool) {
     let result_dir = base.join(".processing").join(&sid).join(&vol.claim);
     std::fs::create_dir_all(&result_dir).unwrap();
     let result = result_dir.join(bunko_proto::RESULT_FILE);
-    std::fs::write(&result, mokuro("vol-2-uuid", 3)).unwrap();
+    std::fs::write(&result, result_bytes).unwrap();
     let sha = bunko_server::ocr::collect::sha256_file(&result).unwrap();
     event(
         &mut sched,
@@ -1159,8 +1201,15 @@ fn run_local_claim(refuse: bool) {
         },
     );
     assert!(sched.claims.is_empty(), "the claim ended");
+    if cloud == Cloud::Refuses {
+        let record = &sched.failures["Series/Vol 2.cbz"];
+        assert_eq!(record["attempts"], 1, "{record}");
+        assert!(remote.outbox().is_empty(), "{:?}", remote.outbox());
+        assert!(remote.conflicts().is_empty(), "{:?}", remote.conflicts());
+        return;
+    }
     assert!(sched.failures.is_empty(), "no failure recorded");
-    if !refuse {
+    if cloud == Cloud::Takes {
         assert!(!sched.owed.volumes.contains_key("Series/Vol 2.cbz"));
         assert!(remote.wait_outbox_idle(Duration::from_secs(20)));
         let node = remote

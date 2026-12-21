@@ -460,6 +460,23 @@ impl StorageControl {
         }
     }
 
+    /// Dismiss a conflict that is only a report (`None`: every one). Blocking. Returns how
+    /// many went.
+    pub fn dismiss_conflicts(&self, id: Option<i64>) -> Result<usize, String> {
+        match &self.handle {
+            Some(h) => h.dismiss_conflicts(id).map_err(|e| e.to_string()),
+            None => Err("the library is on this disk".into()),
+        }
+    }
+
+    /// Send the refused write a conflict reports again. Blocking.
+    pub fn retry_conflict(&self, id: i64) -> Result<(), String> {
+        match &self.handle {
+            Some(h) => h.retry_conflict(id).map_err(|e| e.to_string()),
+            None => Err("the library is on this disk".into()),
+        }
+    }
+
     /// Disconnect the cloud library (§7). Blocking. The mounted store when one runs;
     /// otherwise the store on file (a pairing change, a server that could not open
     /// it), opened here to drain it. Afterwards a restart is pending.

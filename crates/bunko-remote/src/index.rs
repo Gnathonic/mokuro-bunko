@@ -830,6 +830,25 @@ impl Index {
         .unwrap_or(true)
     }
 
+    /// The volume archives (`*.cbz` in any case) of the folder `dir`; none when there is
+    /// no such folder. `None`: the index cannot answer.
+    pub fn archive_names(&self, dir: &RelPath) -> Option<Vec<String>> {
+        let Some(d) = self.lookup(dir).filter(|e| e.is_dir) else {
+            return Some(Vec::new());
+        };
+        soft(
+            self.conn
+                .prepare_cached(
+                    "SELECT name FROM entry WHERE parent_eid = ?1 AND kind = ?2 AND fold LIKE '%.cbz'",
+                )
+                .and_then(|mut s| {
+                    s.query_map(params![d.eid, KIND_FILE], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                }),
+            "archive_names",
+        )
+    }
+
     /// Every `(parent_eid, fold)` that more than one entry shares: the case-variant
     /// sets a case merge looks at (§5.9), by parent then fold.
     pub fn fold_collisions(&self) -> Vec<(i64, String)> {

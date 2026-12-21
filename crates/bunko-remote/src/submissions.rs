@@ -327,12 +327,12 @@ impl<B: Backend> Core<B> {
         let path = self.submission_file(id);
         std::fs::create_dir_all(self.dir.join("submissions"))?;
         let tmp = path.with_extension("part");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(data)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)?;
+        std::fs::File::create(&tmp)
+            .and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
         self.state
             .submission_fetched(id, &hex::encode(Sha256::digest(data)));
         Ok(())
@@ -340,6 +340,9 @@ impl<B: Backend> Core<B> {
 
     fn refuse(&self, row: &SubmissionRow, why: &str) {
         self.state.submission_set(row.id, "refused");
+        // Nothing reads the bytes of an answered version: the file itself is still the
+        // library's, until Bunko's own is written over it.
+        let _ = std::fs::remove_file(self.submission_file(row.id));
         self.state
             .conflict_add(ConflictRow::LostWrite, &row.path, Some(&row.pid), why);
         self.wake.notify_one();

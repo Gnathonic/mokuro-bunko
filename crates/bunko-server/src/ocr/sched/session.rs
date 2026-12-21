@@ -895,6 +895,17 @@ impl Scheduler {
         }
         let dir = self.storage().join(".processing").join(sid).join(claim);
         let _ = std::fs::remove_dir_all(dir);
+        self.drop_empty_session_dir(sid);
+    }
+
+    /// The folder of a session that has ended goes with the last claim's in it. While a
+    /// session runs it stays: a claim's folder may be on its way into it.
+    // unmounted: the `.processing` spool, beside the library.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn drop_empty_session_dir(&self, sid: &str) {
+        if !self.sessions.contains_key(sid) && bunko_proto::valid_id(sid) {
+            let _ = std::fs::remove_dir(self.storage().join(".processing").join(sid));
+        }
     }
 
     fn on_ready(&mut self, sid: &str, startup_seconds: f64, pipeline: &str) {
@@ -1079,6 +1090,7 @@ impl Scheduler {
         let Some(s) = self.sessions.remove(sid) else {
             return;
         };
+        self.drop_empty_session_dir(sid);
         let now = self.now();
         self.ended_sessions.insert(sid.to_string(), now);
         if let Some(l) = self.lanes.iter_mut().find(|l| l.id == s.lane) {

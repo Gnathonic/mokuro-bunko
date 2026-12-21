@@ -165,6 +165,10 @@ pub trait CloudHooks: Send + Sync {
     fn series_submission(&self, series_dir: &Path, bytes: &[u8]) -> SubmissionResult;
     /// A foreign sidecar found at install time (task 8).
     fn ocr_discarded(&self, path: &Path);
+    /// The OCR result staged at `path` (a Deferred write, which the store had taken) will
+    /// never land there, for `reason`: refused for good, or its bytes are gone. The store
+    /// forgets it; called while the sidecar still shows as pending.
+    fn ocr_failed(&self, _path: &Path, _reason: &str) {}
     /// The series at `series_dir` has a facts row (D18). A `series.json` that lands
     /// in a folder without one is reported as foreign even when its bytes are
     /// Bunko's own (a reader's folder rename carries its facts).

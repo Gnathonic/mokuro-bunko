@@ -329,6 +329,46 @@ pub(super) async fn resolve_conflict(s: &AdminState, req: &ApiRequest, id: &str)
     }
 }
 
+/// `POST /api/storage/conflicts/{id}/dismiss` (`all`: every one): the report has been read
+/// and goes, with the refused write it is about. One that waits for a choice between two
+/// copies stays.
+pub(super) async fn dismiss_conflict(s: &AdminState, req: &ApiRequest, id: &str) -> Response {
+    let which = match id {
+        "all" => None,
+        id => match id.parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => return error(400, "a conflict id is a number"),
+        },
+    };
+    tracing::info!(
+        "admin: {} dismisses storage conflict {id}",
+        req.actor().unwrap_or_default()
+    );
+    let c = control(s);
+    match blocking(move || c.dismiss_conflicts(which)).await {
+        Ok(Ok(n)) => ok(json!({"success": true, "dismissed": n})),
+        Ok(Err(e)) => error(409, e),
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/storage/conflicts/{id}/retry`: a write the provider refused is sent again.
+pub(super) async fn retry_conflict(s: &AdminState, req: &ApiRequest, id: &str) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return error(400, "a conflict id is a number");
+    };
+    tracing::info!(
+        "admin: {} sends the write of storage conflict {id} again",
+        req.actor().unwrap_or_default()
+    );
+    let c = control(s);
+    match blocking(move || c.retry_conflict(id)).await {
+        Ok(Ok(())) => ok(json!({"success": true})),
+        Ok(Err(e)) => error(409, e),
+        Err(r) => r,
+    }
+}
+
 /// `PUT /api/storage/readers` `{serve_readers: bool, progress_user?: string|null,
 /// admin_password?: string, admin_username?: string}`: whether readers connect to this
 /// Bunko, and (bridge) whose progress files are the cloud root's. Read per request: no

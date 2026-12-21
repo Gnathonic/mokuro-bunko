@@ -265,6 +265,42 @@ async fn watcher_events_in_the_per_user_tree_are_not_library_changes() {
     env.runtime.stop().await;
 }
 
+/// A cloud library's store tells of every change, what the compiler and the queue wrote
+/// among them: only what a compile reads asks for one, whoever tells of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn news_of_bunkos_own_files_asks_for_no_compile() {
+    use bunko_store::WatchEvent;
+    let env = Env::new(|_| {});
+    let dir = env.series_dir("Aria");
+    write_cbz(&dir.join("Aria 01.cbz"), 1);
+    assert_eq!(env.runtime.recompile_all_now().await, 2);
+    for path in [
+        dir.join("series.json"),
+        dir.join(bunko_core::names::SERIES_QUEUE_FILE),
+        env.library.join("catalog.json"),
+    ] {
+        for event in [
+            WatchEvent::Added {
+                path: path.clone(),
+                is_dir: false,
+            },
+            WatchEvent::Removed {
+                path: path.clone(),
+                is_dir: false,
+            },
+        ] {
+            env.runtime.on_watch_event(event);
+            assert!(!env.runtime.has_pending_pass(), "{}", path.display());
+        }
+    }
+    env.runtime.on_watch_event(WatchEvent::Removed {
+        path: dir.join("Aria 01.webp"),
+        is_dir: false,
+    });
+    assert!(env.runtime.has_pending_pass());
+    env.runtime.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dav_writes_schedule_the_series_without_the_watcher() {
     let env = Env::new(|_| {});

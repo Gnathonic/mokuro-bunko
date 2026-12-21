@@ -613,6 +613,39 @@ impl StateDb {
         });
     }
 
+    /// Report a conflict of which one per path stands: an unresolved row of that kind
+    /// and path says `detail` from now on, else a new row does.
+    pub fn conflict_replace(&self, kind: ConflictRow, path: &str, pid: Option<&str>, detail: &str) {
+        let _ = self.with("conflict_replace", |c| {
+            let tx = c.transaction()?;
+            let n = tx.execute(
+                "UPDATE conflict SET detail = ?3, pid = ?4 \
+                 WHERE kind = ?1 AND path = ?2 AND resolved = 0",
+                params![kind.as_str(), path, detail, pid],
+            )?;
+            if n == 0 {
+                tx.execute(
+                    "INSERT INTO conflict(kind, path, pid, detail, first_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![kind.as_str(), path, pid, detail, now_ms()],
+                )?;
+            }
+            tx.commit()
+        });
+    }
+
+    /// An unresolved conflict of `kind` at `path` exists (also when the table cannot say).
+    pub(crate) fn conflict_open(&self, kind: ConflictRow, path: &str) -> bool {
+        self.with("conflict_open", |c| {
+            c.query_row(
+                "SELECT 1 FROM conflict WHERE kind = ?1 AND path = ?2 AND resolved = 0 LIMIT 1",
+                params![kind.as_str(), path],
+                |_| Ok(()),
+            )
+            .optional()
+        })
+        .map_or(true, |r| r.is_some())
+    }
+
     /// [`StateDb::conflict_add`], unless an unresolved row of that kind and path
     /// exists; returns the row's id (new or existing).
     pub fn conflict_once(
@@ -644,13 +677,36 @@ impl StateDb {
 
     /// Every unresolved conflict with its id.
     pub fn conflict_rows(&self) -> Vec<Conflict> {
+        self.conflict_list("ORDER BY c.id", -1)
+    }
+
+    /// Up to `max` unresolved conflicts, those that wait for a choice first, then the
+    /// newest; and how many there are in all.
+    pub fn conflict_page(&self, max: usize) -> (usize, Vec<Conflict>) {
+        let all = self
+            .with("conflict_page", |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM conflict WHERE resolved = 0",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .map_or(0, |n| usize::try_from(n).unwrap_or(0));
+        let page = self.conflict_list(
+            "ORDER BY c.kind = 'case-merge-blocked' DESC, c.id DESC",
+            i64::try_from(max).unwrap_or(i64::MAX),
+        );
+        (all, page)
+    }
+
+    fn conflict_list(&self, order: &str, max: i64) -> Vec<Conflict> {
         self.with("conflict_rows", |c| {
-            c.prepare(
+            c.prepare(&format!(
                 "SELECT c.id, c.kind, c.path, c.pid, c.detail, c.first_seen, b.this, b.that \
                  FROM conflict c LEFT JOIN merge_block b ON b.conflict_id = c.id \
-                 WHERE c.resolved = 0 ORDER BY c.id",
-            )?
-            .query_map([], |r| {
+                 WHERE c.resolved = 0 {order} LIMIT ?1",
+            ))?
+            .query_map([max], |r| {
                 let list = |s: Option<String>| -> Vec<String> {
                     s.and_then(|j| serde_json::from_str(&j).ok())
                         .unwrap_or_default()
@@ -717,15 +773,14 @@ impl StateDb {
 
     /// Delete the resolved rows, which nothing reads, but the newest row of all (its id
     /// must not be given to another conflict). Reports an older build made of lost files
-    /// that Bunko makes again by itself (covers, compiled files) are resolved first: this
-    /// one no longer makes them ([`crate::outbox::remade`]). Returns how many went.
+    /// that Bunko makes again by itself, or that went with their volume, are resolved first:
+    /// this one no longer makes them. Returns how many went.
     pub(crate) fn conflicts_prune(&self) -> usize {
         self.with("conflicts_prune", |c| {
             let tx = c.transaction()?;
             tx.execute(
                 "UPDATE conflict SET resolved = 1 WHERE resolved = 0 AND kind = 'lost-write' \
-                 AND detail IN (?1, ?2) AND (path LIKE '%.webp' OR path LIKE '%/series.json' \
-                 OR path LIKE '%/.mokuro-series-queue.json')",
+                 AND detail IN (?1, ?2)",
                 [LOST_WITH_FOLDER, PARENT_GONE],
             )?;
             let old = "resolved = 1 AND id < (SELECT MAX(id) FROM conflict)";
@@ -889,12 +944,13 @@ impl StateDb {
         });
     }
 
-    /// The kept bytes of submission `id` are of no more use: it was applied, or its row is
+    /// The kept bytes of submission `id` are of no more use: it was answered, or its row is
     /// gone.
     pub(crate) fn submission_bytes_done(&self, id: i64) -> bool {
         self.with("submission_bytes_done", |c| {
             c.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM submission WHERE id = ?1 AND state != 'applied')",
+                "SELECT NOT EXISTS(SELECT 1 FROM submission WHERE id = ?1 \
+                 AND state NOT IN ('applied', 'refused'))",
                 [id],
                 |r| r.get(0),
             )
@@ -902,7 +958,42 @@ impl StateDb {
         .unwrap_or(false)
     }
 
-    /// Forget a row whose version was superseded before its bytes were read.
+    /// `(id, path, pid, cver)` of the answered rows from before `before` (unix ms), but the
+    /// newest row of all (its id, which names the kept bytes, must not be given out again).
+    pub(crate) fn submissions_answered(&self, before: i64) -> Vec<(i64, String, String, String)> {
+        self.with("submissions_answered", |c| {
+            c.prepare(
+                "SELECT id, coalesce(path, ''), coalesce(pid, ''), coalesce(cver, '') \
+                 FROM submission WHERE state IN ('applied', 'refused') AND seen_at < ?1 \
+                 AND id < (SELECT MAX(id) FROM submission)",
+            )?
+            .query_map([before], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// How many submissions wait for an answer, and how many there are.
+    pub fn submission_counts(&self) -> (usize, usize) {
+        self.with("submission_counts", |c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(state NOT IN ('applied', 'refused')), 0), COUNT(*) \
+                 FROM submission",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+        })
+        .map_or((0, 0), |(w, n)| {
+            (
+                usize::try_from(w).unwrap_or(0),
+                usize::try_from(n).unwrap_or(0),
+            )
+        })
+    }
+
+    /// Forget a submission.
     pub fn submission_delete(&self, id: i64) {
         let _ = self.with("submission_delete", |c| {
             c.execute("DELETE FROM submission WHERE id = ?1", [id])

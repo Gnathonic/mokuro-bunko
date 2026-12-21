@@ -25,7 +25,8 @@ pub use store::{
     Activity, Blocked, Capacity, Caps, Classifier, Durability, ErrorClass, FoldedChild, Health,
     LEASE_CLAIMING, LibraryStore, LocalDiskFull, LocalPath, Mode, OpId, Origin, Published,
     SpoolPin, StoreError, WatchEvent, WatchGuard, WatchSink, WriteIntent, classify, conflict,
-    crosses_devices, error_message, is_conflict, is_local_disk_full, is_unavailable,
-    local_disk_full, register_classifier, retry_after, store_error, unavailable, unavailable_for,
+    crosses_devices, error_message, is_conflict, is_local_disk_full, is_refused, is_unavailable,
+    local_disk_full, refused, register_classifier, retry_after, store_error, unavailable,
+    unavailable_for,
 };
 pub use watch::Translate;
