@@ -86,6 +86,7 @@ impl Homes {
     /// not deleted.
     pub fn make_tmp(&self) -> Result<()> {
         let tmp = &self.tmp;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut new = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
