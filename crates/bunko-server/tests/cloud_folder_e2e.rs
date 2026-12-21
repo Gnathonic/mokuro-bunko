@@ -129,6 +129,13 @@ fn options() -> ServeOptions {
     });
     ServeOptions {
         local: Some(Arc::new(FakeLocal(pipeline))),
+        // A finished job stays in the series' queue file until the metadata passes have
+        // run, the start-up pass among them: 20 s after the start, 10 s after a change.
+        library_policy: Some(bunko_library::DebouncePolicy {
+            debounce: Duration::from_secs(1),
+            startup_delay: Duration::from_secs(2),
+            ..Default::default()
+        }),
         ..ServeOptions::default()
     }
 }

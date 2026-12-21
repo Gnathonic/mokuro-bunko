@@ -1542,7 +1542,9 @@ impl<B: Backend> Core<B> {
         op.last_error = Some(msg.clone());
         if op.ocr_result() {
             self.ocr_failed(op, &msg);
-        } else if op.durability == Durability::Deferred {
+        } else if op.durability == Durability::Deferred && op.origin != Origin::Status {
+            // A status file is written again within seconds, so its report would be back
+            // as soon as it was dismissed.
             self.state.conflict_replace(
                 ConflictRow::FailedOp,
                 &op.dest.to_string(),

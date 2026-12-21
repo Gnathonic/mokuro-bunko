@@ -634,7 +634,7 @@ async function storageConflict(id, what) {
 }
 
 async function storageDismissAll() {
-    if (!confirm('Dismiss every conflict that needs no choice? Files the library refused are not sent again until they change.')) return;
+    if (!confirm('Dismiss every conflict that needs no choice? A file the library refused is tried again the next time Bunko writes it.')) return;
     await storageConflict('all', 'dismiss');
 }
 

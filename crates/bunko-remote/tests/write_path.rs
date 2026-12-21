@@ -2614,7 +2614,15 @@ fn every_provider() -> Vec<(&'static str, FakeBackend)> {
 impl T {
     /// The files in the outbox folder.
     fn outbox_files(&self) -> usize {
-        std::fs::read_dir(self.tmp.path().join("cloud/s/outbox")).map_or(0, |d| d.count())
+        let count =
+            || std::fs::read_dir(self.tmp.path().join("cloud/s/outbox")).map_or(0, |d| d.count());
+        // An op leaves the list a moment before its file goes.
+        let t0 = Instant::now();
+        let ops = || self.store.as_ref().map_or(0, |s| s.outbox().len());
+        while count() > ops() && t0.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        count()
     }
 
     /// The feed runs, then the worker: no op is left, and no file of one.
@@ -3360,6 +3368,21 @@ fn a_result_the_provider_refuses_is_told_and_forgotten() {
     }
 }
 
+/// A refused status file is written again when due, so it leaves neither its bytes nor a
+/// report, which would be back seconds after it was dismissed.
+#[test]
+fn a_refused_status_file_leaves_nothing() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    t.fake.fail_next(FakeOp::Upload, refusal());
+    let queue = deferred(Origin::Status, Mode::Replace { base: None });
+    t.publish("S/.mokuro-series-queue.json", b"{}", queue);
+    t.idle();
+    assert_eq!(t.fake.calls(FakeOp::Upload), 1);
+    assert_eq!((t.outbox_files(), t.s().outbox().len()), (0, 0));
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+}
+
 /// What older builds kept: a start lets it go, but for the newest refusal of a file that
 /// is still of use.
 #[test]
@@ -3540,6 +3563,8 @@ fn a_result_is_not_sent_before_the_feed_has_caught_up() {
         t.gate(false);
         t.publish("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
         t.stop();
+        // Its worker still asks the gate until it has ended.
+        wait_until("the first store's end", || Arc::strong_count(&t.open) == 1);
         t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz"));
         t.gate(true);
         let open = Arc::new(AtomicBool::new(false));
@@ -3599,6 +3624,9 @@ fn a_pruned_ledger_still_knows_the_version_a_replace_removes() {
         let w = deferred(Origin::Status, Mode::Replace { base: None });
         t.publish(&status, format!("{{\"v\":{i}}}").as_bytes(), w);
         t.idle();
+        wait_until("the version before to go", || {
+            t.fake.deleted_log().len() + t.fake.trashed_log().len() == i
+        });
         old.push(t.remote_version(&status).0);
         t.sync_feed();
         t.age_rows();
@@ -3608,7 +3636,9 @@ fn a_pruned_ledger_still_knows_the_version_a_replace_removes() {
     old.pop();
     assert_eq!(t.fake.deleted_log(), old);
     assert!(t.fake.trashed_log().is_empty());
-    assert_eq!(t.rows("SELECT COUNT(*) FROM ledger"), 1);
+    wait_until("the others' rows to go", || {
+        t.rows("SELECT COUNT(*) FROM ledger") == 1
+    });
 }
 
 /// Files no row names: what a stop left between a file and its row.
