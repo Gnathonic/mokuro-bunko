@@ -62,36 +62,12 @@ pub struct Homes {
 
 /// The temp folder of the tests of the worktree building into `target`:
 /// `<system temp>/bunko-suite-<hash>`. A test that is killed (the time limits, Ctrl-C)
-/// never drops its scratch folder; here the next run finds it. In the system's temp
+/// never drops its scratch folder; here it can be found. In the system's temp
 /// folder, not under `target`: that may be RAM, and its short path fits a socket's name.
 fn scratch_dir(target: &Path) -> PathBuf {
     use sha2::Digest as _;
     let id = hex::encode(sha2::Sha256::digest(target.to_string_lossy().as_bytes()));
     std::env::temp_dir().join(format!("bunko-suite-{}", &id[..8]))
-}
-
-/// Delete `path` and what is in it, never following a link. A test killed half way can
-/// leave a folder it had made read-only: those are opened first.
-fn remove_tree(path: &Path) -> std::io::Result<()> {
-    let Err(first) = std::fs::remove_dir_all(path) else {
-        return Ok(());
-    };
-    #[cfg(unix)]
-    if first.kind() == std::io::ErrorKind::PermissionDenied {
-        use std::os::unix::fs::PermissionsExt;
-        let mut dirs = vec![path.to_path_buf()];
-        while let Some(d) = dirs.pop() {
-            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
-            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                // The entry's own type: a link to a folder is not one.
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    dirs.push(e.path());
-                }
-            }
-        }
-        return std::fs::remove_dir_all(path);
-    }
-    Err(first)
 }
 
 impl Homes {
@@ -105,39 +81,17 @@ impl Homes {
         }
     }
 
-    /// Make the tests' temp folder and empty it of what an earlier run's killed tests
-    /// left. Only with the worktree's run lock held: a run uses it from start to end. The
-    /// folder itself stays, since a build tool's server started by a run may outlive it.
-    pub fn empty_tmp(&self) -> Result<()> {
-        let tmp = &self.tmp;
-        match std::fs::create_dir(tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(e).with_context(|| format!("creating {}", tmp.display()));
-            }
-            _ => {}
-        }
-        let meta = std::fs::symlink_metadata(tmp)?;
-        #[cfg(unix)]
-        let ours = {
-            use std::os::unix::fs::MetadataExt;
-            // SAFETY: geteuid cannot fail.
-            meta.uid() == unsafe { libc::geteuid() }
-        };
-        #[cfg(not(unix))]
-        let ours = true;
-        if !meta.is_dir() || !ours {
-            bail!("{} is not this user's folder: remove it", tmp.display());
-        }
-        for e in std::fs::read_dir(tmp)?.flatten() {
-            let path = e.path();
-            let removed = if e.file_type()?.is_dir() {
-                remove_tree(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if let Err(e) = removed {
-                eprintln!("suite: note: {} was not removed: {e}", path.display());
-            }
+    /// Make the tests' temp folder. What earlier runs' tests left there is said,
+    /// not deleted.
+    pub fn make_tmp(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.tmp)
+            .with_context(|| format!("creating {}", self.tmp.display()))?;
+        let left = std::fs::read_dir(&self.tmp).map_or(0, |d| d.count());
+        if left > 0 {
+            eprintln!(
+                "suite: note: tests of earlier runs left {left} folder(s) or file(s) in {}: delete them when no run is going",
+                self.tmp.display()
+            );
         }
         Ok(())
     }
@@ -287,15 +241,17 @@ fn install_with(root: &Path, mut cmd: Command) -> Result<()> {
         util::run(&mut cmd)?;
     }
     let dir = find_in(&homes, std::slice::from_ref(&bin))?;
-    // The runner is there: what it was compiled from and into is not needed again (a
-    // failed install keeps both, for the next try).
-    for left in ["tools-build", "tools-cargo-home"] {
-        let left = util::target_dir(root).join(left);
-        // Never through a link.
-        if std::fs::symlink_metadata(&left).is_ok_and(|m| m.is_dir())
-            && let Err(e) = remove_tree(&left)
-        {
-            eprintln!("suite: note: {} was not removed: {e}", left.display());
+    // The runner is there: what this install compiled it from and into is not needed again
+    // (a failed one keeps both, for the next try).
+    if force.is_some() {
+        for left in ["tools-build", "tools-cargo-home"] {
+            let left = util::target_dir(root).join(left);
+            // Never through a link.
+            if std::fs::symlink_metadata(&left).is_ok_and(|m| m.is_dir())
+                && let Err(e) = std::fs::remove_dir_all(&left)
+            {
+                eprintln!("suite: note: {} was not removed: {e}", left.display());
+            }
         }
     }
     println!("cargo-nextest {NEXTEST_VERSION} is in {}", dir.display());
@@ -954,55 +910,21 @@ mod tests {
     }
 
     /// A test cut at the time limit never removes its scratch folder: it is in the
-    /// worktree's own temp folder, which the next run empties.
+    /// worktree's own temp folder, where the next run reports it.
     #[cfg(unix)]
     #[test]
-    fn what_a_killed_test_leaves_is_gone_at_the_next_run() {
-        use std::os::unix::fs::PermissionsExt;
+    fn what_a_killed_test_leaves_is_in_the_worktrees_temp_folder() {
         let target = tempfile::tempdir().unwrap();
         let homes = Homes::under(target.path());
-        homes.empty_tmp().unwrap();
+        std::fs::create_dir(&homes.tmp).unwrap();
         let mut cmd = Command::new("sh");
         homes.apply(&mut cmd, Purpose::Run);
-        cmd.args([
-            "-c",
-            "mkdir -p \"$TMPDIR/.tmpA/ro\" && echo x > \"$TMPDIR/.tmpA/ro/f\" && \
-             chmod 555 \"$TMPDIR/.tmpA/ro\"; echo x > \"$TMPDIR/file\"; exec sleep 30",
-        ]);
+        cmd.args(["-c", "mktemp -d; exec sleep 30"]);
         let p = run_phase(&mut cmd, Some(Instant::now() + Duration::from_secs(2))).unwrap();
         assert!(p.cut);
-        let left = || {
-            let names = std::fs::read_dir(&homes.tmp).unwrap().flatten();
-            let mut v: Vec<_> = names.map(|e| e.file_name()).collect();
-            v.sort();
-            v
-        };
-        assert_eq!(left(), [".tmpA", "file"]);
-        // A link in there goes; what it names stays as it is.
-        let elsewhere = tempfile::tempdir().unwrap();
-        std::fs::write(elsewhere.path().join("keep"), "mine").unwrap();
-        std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
-        for link in ["link", ".tmpA/link"] {
-            std::os::unix::fs::symlink(elsewhere.path(), homes.tmp.join(link)).unwrap();
-        }
-        homes.empty_tmp().unwrap();
-        assert!(left().is_empty(), "{:?}", left());
-        assert_eq!(
-            std::fs::read(elsewhere.path().join("keep")).unwrap(),
-            b"mine"
-        );
-        let mode = std::fs::metadata(elsewhere.path())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o750);
-
-        // The folder's name taken by a link: refused, not followed.
-        std::fs::remove_dir(&homes.tmp).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), &homes.tmp).unwrap();
-        assert!(homes.empty_tmp().is_err());
-        std::fs::remove_file(&homes.tmp).unwrap();
-        assert!(elsewhere.path().join("keep").exists());
+        let left = std::fs::read_dir(&homes.tmp).unwrap().count();
+        std::fs::remove_dir_all(&homes.tmp).unwrap();
+        assert_eq!(left, 1);
     }
 
     #[cfg(unix)]

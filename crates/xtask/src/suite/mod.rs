@@ -428,7 +428,7 @@ fn run_locked(
 ) -> Result<(Times, Verdict)> {
     let runner_dir = runner::find(root)?;
     let homes = runner::Homes::create(root)?;
-    homes.empty_tmp()?;
+    homes.make_tmp()?;
     let full = packages.is_empty();
     let scope: Vec<&str> = if full {
         vec!["--workspace"]

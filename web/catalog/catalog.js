@@ -441,7 +441,7 @@ function startOcrStatusPolling() {
     if (ocrStatusPoll) ocrStatusPoll.stop();
     // Only a series' cards show it.
     ocrStatusPoll = mokuroPoll(refreshOcrStatus, {
-        every: 2000, when: () => currentView === 'series', timeout: 10000,
+        every: 2000, when: () => currentView === 'series',
     });
 }
 

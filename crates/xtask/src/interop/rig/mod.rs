@@ -409,7 +409,13 @@ pub fn run(a: &RigArgs) -> Result<()> {
             &cache.join("stamps"),
             &paths.out.join("reader-build.log"),
         )?;
-        reader::prune_checkouts(&cache, &co);
+        let others = reader::other_checkouts(&cache, &co.head);
+        if others > 0 {
+            eprintln!(
+                "reader: {others} checkout(s) of other commits in {}: delete those you no longer need",
+                cache.display()
+            );
+        }
         playwright::ensure_installed(&interop)?;
         let port = super::server::free_port()?;
         let preview = reader::Preview::start(&co.dir, port, &paths.out.join("reader-preview.log"))?;

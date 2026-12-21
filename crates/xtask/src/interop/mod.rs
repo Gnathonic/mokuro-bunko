@@ -59,10 +59,6 @@ struct CatalogPerfArgs {
 }
 
 pub fn run(args: &InteropArgs) -> Result<()> {
-    // Not the sign-in: it starts nothing that serves, and it reads the terminal.
-    if !matches!(args.suite, Suite::LiveAuth(_)) {
-        crate::children::stop_with_us();
-    }
     match &args.suite {
         Suite::CatalogPerf(a) => catalog_perf(a),
         Suite::Rig(a) => rig::run(a),

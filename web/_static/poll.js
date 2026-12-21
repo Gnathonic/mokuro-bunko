@@ -17,7 +17,7 @@
   // `timeout` ms (an Error), or by stop() (an AbortError: nobody waits, show nothing).
   // options: `every` ms between rounds, or a function giving it; `first` ms before the
   // first one (default `every`); `when()`: false skips a round; `whileHidden: true`;
-  // `timeout` ms (default 30000); `maxEvery` ms, the longest wait after failures.
+  // `timeout` ms (default 2 minutes: long enough for a slow connection); `maxEvery` ms, the longest wait after failures.
   window.mokuroPoll = function (run, options) {
     let timer = null;
     let out = null; // the AbortController of the round that is out
@@ -45,7 +45,7 @@
       if (options.when && !options.when()) { arm(every()); return; }
       const mine = new AbortController();
       out = mine;
-      const limit = setTimeout(() => mine.abort(new Error('no answer from the server')), options.timeout || 30000);
+      const limit = setTimeout(() => mine.abort(new Error('no answer from the server')), options.timeout || 120000);
       let ok;
       try {
         ok = (await run(mine.signal)) !== false;
