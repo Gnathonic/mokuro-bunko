@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- An automatic update whose OCR backend does not load, and which then cannot be undone,
+  is no longer reported as a successful update. The update status says it could not be
+  undone, and nothing is deleted: both OCR packs and the kept copy of the previous
+  program stay, and the problem it raises lists where they are.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron
