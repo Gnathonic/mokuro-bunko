@@ -81,11 +81,34 @@ impl Homes {
         }
     }
 
-    /// Make the tests' temp folder. What earlier runs' tests left there is said,
+    /// Make the tests' temp folder, for this user alone. Its name can be guessed and the
+    /// system's temp folder is shared: one that is a link or another user's is refused. What earlier runs' tests left there is said,
     /// not deleted.
     pub fn make_tmp(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.tmp)
-            .with_context(|| format!("creating {}", self.tmp.display()))?;
+        let tmp = &self.tmp;
+        let mut new = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+        if let Err(e) = new.create(tmp)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e).with_context(|| format!("creating {}", tmp.display()));
+        }
+        let meta = std::fs::symlink_metadata(tmp)?;
+        #[cfg(unix)]
+        let ours = {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid cannot fail.
+            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+        };
+        #[cfg(not(unix))]
+        let ours = true;
+        if !meta.is_dir() || !ours {
+            bail!(
+                "{} is not a folder only this user can write to: remove it",
+                tmp.display()
+            );
+        }
         let left = std::fs::read_dir(&self.tmp).map_or(0, |d| d.count());
         if left > 0 {
             eprintln!(
@@ -916,7 +939,7 @@ mod tests {
     fn what_a_killed_test_leaves_is_in_the_worktrees_temp_folder() {
         let target = tempfile::tempdir().unwrap();
         let homes = Homes::under(target.path());
-        std::fs::create_dir(&homes.tmp).unwrap();
+        homes.make_tmp().unwrap();
         let mut cmd = Command::new("sh");
         homes.apply(&mut cmd, Purpose::Run);
         cmd.args(["-c", "mktemp -d; exec sleep 30"]);
@@ -925,6 +948,29 @@ mod tests {
         let left = std::fs::read_dir(&homes.tmp).unwrap().count();
         std::fs::remove_dir_all(&homes.tmp).unwrap();
         assert_eq!(left, 1);
+    }
+
+    /// The name can be guessed: a link or an open folder put there first is not used.
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_folder_somebody_else_could_have_made_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let target = tempfile::tempdir().unwrap();
+        let homes = Homes::under(target.path());
+        let mode = |m| std::fs::set_permissions(&homes.tmp, PermissionsExt::from_mode(m)).unwrap();
+        symlink(target.path(), &homes.tmp).unwrap();
+        let link = homes.make_tmp();
+        std::fs::remove_file(&homes.tmp).unwrap();
+        homes.make_tmp().unwrap();
+        let made = std::fs::metadata(&homes.tmp).unwrap().permissions().mode();
+        mode(0o777);
+        let open = homes.make_tmp();
+        mode(0o700);
+        let again = homes.make_tmp();
+        std::fs::remove_dir(&homes.tmp).unwrap();
+        assert!(link.is_err() && open.is_err());
+        assert_eq!(made & 0o777, 0o700);
+        again.unwrap();
     }
 
     #[cfg(unix)]

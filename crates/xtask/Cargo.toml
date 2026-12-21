@@ -44,8 +44,8 @@ tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rpassword = { version = "7", optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Children that end with xtask (src/children.rs).
+[target.'cfg(unix)'.dependencies]
+# Children that end with xtask (src/children.rs); the owner of the suite's temp folder.
 libc = "0.2"
 
 [dev-dependencies]
