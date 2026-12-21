@@ -447,6 +447,10 @@ async fn a_repaired_folder_does_not_leave_the_long_retry_armed() {
 #[tokio::test(start_paused = true)]
 async fn a_retired_file_does_not_leave_the_long_retry_armed() {
     use std::os::unix::fs::PermissionsExt;
+    if !read_only_folders_hold() {
+        eprintln!("skipped: this process may remove files from a read-only folder");
+        return;
+    }
     let remove = |env: &Env| {
         let dir = env.library.join("Sealed");
         std::fs::remove_file(dir.join("s1.cbz")).unwrap();
@@ -457,6 +461,20 @@ async fn a_retired_file_does_not_leave_the_long_retry_armed() {
         }
     };
     long_retry_ends_soon(remove, false).await;
+}
+
+/// Whether a folder's permissions keep this process from removing a file there: not when
+/// it may bypass them (root, say).
+#[cfg(unix)]
+fn read_only_folders_hold() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let held = std::fs::remove_file(&file).is_err();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    held
 }
 
 /// A `series.json` as Bunko compiles it for a series nobody gave facts to.

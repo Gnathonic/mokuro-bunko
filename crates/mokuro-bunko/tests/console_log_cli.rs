@@ -11,9 +11,10 @@ const STARTED: &str = "Starting mokuro-bunko server on";
 
 fn env() -> Env {
     let env = Env::new();
-    env.write_config(
-        "server:\n  host: 127.0.0.1\n  port: 0\nocr:\n  local_processing: false\nupdate:\n  check: false\n  auto: false\n",
-    );
+    env.write_config(&format!(
+        "server:\n  host: {}\n  port: 0\nocr:\n  local_processing: false\nupdate:\n  check: false\n  auto: false\n",
+        std::net::Ipv4Addr::LOCALHOST
+    ));
     env
 }
 

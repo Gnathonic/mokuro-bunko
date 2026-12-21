@@ -366,29 +366,6 @@ impl MetadataService {
         pass.recovered |= self.refused.lock().known.remove(path).is_some();
     }
 
-    /// Accept the refused `series.json` files of the series `only` that are gone (removed
-    /// by hand, say): no pass meets them again.
-    fn accept_gone(&self, pass: &mut Refusals, only: &HashSet<String>) {
-        let refused: Vec<PathBuf> = self.refused.lock().known.keys().cloned().collect();
-        for path in refused {
-            let Some(folder) = path.parent() else {
-                continue;
-            };
-            let asked = folder
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| only.contains(&normalize_volume_title_key(name)));
-            if asked
-                && !pass.paths.contains(&path)
-                && !pass.busy.contains(&path)
-                && fs::symlink_metadata(fsutil::spelled(folder, SERIES_FILE_NAME))
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                self.accepted(pass, &path);
-            }
-        }
-    }
-
     /// Ask for the retry `pass` needs. The wait doubles with every full pass in a row
     /// that met a refusal (a folder of another user stays unwritable for months, and
     /// every retry walks the whole library) and starts over when something new is
@@ -665,9 +642,6 @@ impl MetadataService {
         pass: &mut Refusals,
         only: Option<&HashSet<String>>,
     ) -> Result<usize, StoreError> {
-        if let Some(only) = only {
-            self.accept_gone(pass, only);
-        }
         let orphans = orphan_series_files_where(&self.library_path, |key| {
             only.is_none_or(|only| only.contains(key))
         });

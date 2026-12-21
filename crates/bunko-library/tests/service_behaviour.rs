@@ -53,23 +53,16 @@ impl MetadataHooks for RecordingHooks {
     }
 }
 
-/// A store that can be made slow, to hold the pass lock, and that says which series a
-/// pass comes to (under that lock).
+/// A store that can be made slow, to hold the pass lock.
 struct SlowStore {
     inner: SqliteStore,
     slow: AtomicBool,
-    visit: Mutex<Option<Visit>>,
 }
-
-type Visit = Box<dyn Fn(&str) + Send + Sync>;
 
 impl MetadataStore for SlowStore {
     fn series_facts(&self, key: &str) -> StoreResult<Option<SeriesFactsRow>> {
         if self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(300));
-        }
-        if let Some(visit) = &*self.visit.lock() {
-            visit(key);
         }
         self.inner.series_facts(key)
     }
@@ -200,7 +193,6 @@ fn a_put_waiting_too_long_for_the_pass_lock_is_busy() {
     let store = Arc::new(SlowStore {
         inner: SqliteStore::new(&schema()),
         slow: AtomicBool::new(false),
-        visit: Mutex::default(),
     });
     let policy = DebouncePolicy {
         update_lock_timeout: Duration::from_millis(20),
@@ -760,6 +752,7 @@ fn a_different_failure_of_the_same_path_is_logged_again() {
         inner: bunko_store::LocalStore::new(&root),
         health: Mutex::new(bunko_store::Health::Online),
         fails: Mutex::default(),
+        listing: Mutex::default(),
     });
     let _mount = bunko_store::mount(gated.clone());
     let hooks = Arc::new(RecordingHooks::default());
@@ -849,6 +842,7 @@ fn a_busy_pass_does_not_forget_a_refusal() {
         inner: bunko_store::LocalStore::new(&root),
         health: Mutex::new(bunko_store::Health::Online),
         fails: Mutex::default(),
+        listing: Mutex::default(),
     });
     let _mount = bunko_store::mount(gated.clone());
     let hooks = Arc::new(RecordingHooks::default());
@@ -882,66 +876,50 @@ fn a_busy_pass_does_not_forget_a_refusal() {
     assert_eq!(pass(false, true), (1, 5));
 }
 
-/// A PUT is refused while a full pass runs that has been to its folder already: that
+/// A PUT is refused while a full pass runs, at a folder that pass does not come to: the
 /// pass, which met no refusal, does not make it news again.
 #[test]
 fn a_full_pass_does_not_forget_a_newer_refusal() {
     let (_temp, root) = fixture_library();
-    // Room for the PUT between two folders.
-    for n in 0..40 {
-        let dir = root.join(format!("Z{n:02}"));
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("v1.cbz"), b"").unwrap();
-    }
-    let store = Arc::new(SlowStore {
-        inner: SqliteStore::new(&schema()),
-        slow: AtomicBool::new(false),
-        visit: Mutex::default(),
+    let gated = Arc::new(GatedStore {
+        inner: bunko_store::LocalStore::new(&root),
+        health: Mutex::new(bunko_store::Health::Online),
+        fails: Mutex::default(),
+        listing: Mutex::default(),
     });
+    let _mount = bunko_store::mount(gated.clone());
     let hooks = Arc::new(RecordingHooks::default());
     let service = Arc::new(MetadataService::new(
         &root,
-        store.clone(),
+        Arc::new(SqliteStore::new(&schema())),
         hooks.clone(),
         Arc::new(NoPathLocks),
         DebouncePolicy::default(),
     ));
     service.recompile_all().unwrap();
-    let series = root.join("Dr Stone/series.json");
-    let (done, is_done) = std::sync::mpsc::channel();
-    let put = Arc::new(Mutex::new(None));
-    *store.visit.lock() = Some(Box::new({
-        let (service, series, put) = (service.clone(), series.clone(), put.clone());
-        let full_pass = std::thread::current().id();
-        let finished = AtomicBool::new(false);
-        let is_done = Mutex::new(is_done);
-        move |key| {
-            if std::thread::current().id() != full_pass || !key.starts_with('z') {
-                return;
-            }
-            let mut put = put.lock();
-            if put.is_none() {
-                std::fs::remove_file(&series).unwrap();
-                std::fs::create_dir(&series).unwrap();
-                let (service, done) = (service.clone(), done.clone());
-                *put = Some(std::thread::spawn(move || {
-                    let answer = service.apply_series_update("Dr Stone", PUT, None);
-                    done.send(()).unwrap();
-                    answer.unwrap()
-                }));
-            } else if !finished.load(Ordering::SeqCst) {
-                // Hold this folder until the PUT is done, or waits for its turn.
-                let wait = Duration::from_millis(50);
-                let is_done = is_done.lock().recv_timeout(wait).is_ok();
-                finished.store(is_done, Ordering::SeqCst);
-            }
-            assert!(key != "z39" || finished.load(Ordering::SeqCst), "no PUT");
+    let warnings = Warnings::default();
+    // The pass has begun and listed the library, and holds no series' lock: the PUT is
+    // over before it goes on, however long it takes.
+    *gated.listing.lock() = Some(Box::new({
+        let (service, gated, warnings) = (service.clone(), gated.clone(), warnings.clone());
+        let late = root.join("Late");
+        move || {
+            std::fs::create_dir(&late).unwrap();
+            std::fs::write(late.join("v1.cbz"), b"").unwrap();
+            let refused = (
+                late.join("series.json"),
+                std::io::ErrorKind::PermissionDenied,
+            );
+            *gated.fails.lock() = Some(refused);
+            let put = std::thread::spawn(move || {
+                warnings.during(|| service.apply_series_update("Late", PUT, None))
+            });
+            assert!(put.join().unwrap().unwrap(), "accepted");
         }
     }));
     assert_ok(&service);
-    store.visit.lock().take();
-    assert!(put.lock().take().unwrap().join().unwrap(), "accepted");
-    let warnings = Warnings::default();
+    assert!(gated.listing.lock().is_none(), "the PUT ran");
+    assert_eq!(warnings.take().len(), 1, "the PUT's");
     warnings.during(|| assert_ok(&service));
     assert_eq!(warnings.take(), Vec::<String>::new());
     let secs = |s| Some(Duration::from_secs(s));
@@ -949,11 +927,11 @@ fn a_full_pass_does_not_forget_a_newer_refusal() {
 }
 
 /// The `series.json` of a series without volumes could not be removed. A pass over that
-/// series alone that removes it, or finds it gone, asks for a full pass soon: the retry
-/// that is armed may be hours away. Refused again, it is news again.
+/// series alone that removes it, or finds it gone when it removes it, asks for a full
+/// pass soon: the retry that is armed may be hours away. Refused again, it is news again.
 #[test]
 fn a_retired_file_is_no_longer_refused() {
-    use std::io::ErrorKind::PermissionDenied;
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
     // Spelled as Bunko writes it, and as a cloud library may hold it.
     for name in ["series.json", "Series.json"] {
         let (_temp, root) = fixture_library();
@@ -963,6 +941,7 @@ fn a_retired_file_is_no_longer_refused() {
             inner: bunko_store::LocalStore::new(&root),
             health: Mutex::new(bunko_store::Health::Online),
             fails: Mutex::default(),
+            listing: Mutex::default(),
         });
         let _mount = bunko_store::mount(gated.clone());
         let hooks = Arc::new(RecordingHooks::default());
@@ -985,7 +964,8 @@ fn a_retired_file_is_no_longer_refused() {
                 .collect::<Vec<_>>()
         };
         let batch = || service.recompile_series_batch(&["Emptied".into()]).unwrap();
-        for by_hand in [false, true, false] {
+        // Or found gone: removed by someone else since the listing.
+        for gone in [false, true, false] {
             std::fs::write(&file, b"{}").unwrap();
             *gated.fails.lock() = Some((file.clone(), PermissionDenied));
             warnings.during(|| (0..4).for_each(|_| assert_ok(&service)));
@@ -993,15 +973,15 @@ fn a_retired_file_is_no_longer_refused() {
             assert_eq!(warnings.take().len(), 1, "news, {name}");
             warnings.during(batch);
             assert_eq!(delays(), [40], "still refused");
-            *gated.fails.lock() = None;
-            if by_hand {
-                std::fs::remove_file(&file).unwrap();
-            }
+            *gated.fails.lock() = gone.then(|| (file.clone(), NotFound));
             warnings.during(batch);
-            assert!(!file.exists());
+            assert_eq!(file.exists(), gone);
             assert_eq!(delays(), [5]);
+            *gated.fails.lock() = None;
             warnings.during(|| assert_ok(&service));
+            assert!(!file.exists());
             assert_eq!(delays(), [0; 0]);
+            assert_eq!(warnings.take(), Vec::<String>::new());
         }
     }
 }
@@ -1059,6 +1039,8 @@ struct GatedStore {
     health: Mutex<bunko_store::Health>,
     /// Writing over or removing this path fails so.
     fails: Mutex<Option<(PathBuf, std::io::ErrorKind)>>,
+    /// Runs at the first listing of a folder below the root, before it.
+    listing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl GatedStore {
@@ -1099,6 +1081,12 @@ mod gated {
             self.inner.symlink_metadata(p)
         }
         fn read_dir(&self, p: &Path) -> io::Result<ReadDir> {
+            if p != self.inner.root() {
+                let listing = self.listing.lock().take();
+                if let Some(listing) = listing {
+                    listing();
+                }
+            }
             self.inner.read_dir(p)
         }
         fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
@@ -1164,6 +1152,7 @@ fn a_remote_library_retires_only_while_online() {
         inner: bunko_store::LocalStore::new(&root),
         health: Mutex::new(Health::Syncing { done: 3, total: 0 }),
         fails: Mutex::default(),
+        listing: Mutex::default(),
     });
     let _mount = bunko_store::mount(gated.clone());
     let hooks = Arc::new(RecordingHooks::default());
