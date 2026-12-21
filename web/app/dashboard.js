@@ -189,14 +189,17 @@
     $('dash-live').textContent = on ? 'live' : 'refreshing every 2 s';
   }
 
-  function startPolling() {
+  // `first`: ms before the first read.
+  function startPolling(first) {
     if (polling) return;
     live(false);
-    polling = window.mokuroPoll(poll, { every: 2000, maxEvery: 10000 });
+    polling = window.mokuroPoll(poll, { every: 2000, first: first, maxEvery: 10000 });
   }
 
   function connect() {
-    if (!window.EventSource) { startPolling(); return; }
+    // The page's first read; the first live status stops it.
+    startPolling(0);
+    if (!window.EventSource) return;
     es = new EventSource('/control/events');
     es.addEventListener('status', (ev) => {
       try { render(JSON.parse(ev.data)); } catch (_) { return; }
@@ -248,7 +251,6 @@
         toast(r && r.installing ? 'Installing the OCR backend in the background.' : 'Nothing to install.');
       } catch (e) { toast(e.message, 'error'); } finally { $('install-retry').disabled = false; }
     };
-    poll();
     connect();
   });
 })();

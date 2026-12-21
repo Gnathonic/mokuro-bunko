@@ -759,20 +759,19 @@ and start it with `docker compose -f deploy/docker-compose.processor.yml up -d`.
 `processor serve` installs the backend pack for the GPU the container is given
 (`gpus: all` for NVIDIA, with the container toolkit and a driver 580 or newer;
 `devices: [/dev/kfd, /dev/dri]` for AMD; neither: the CPU), with the models, in
-the background once it runs. Both go in the `/data` volume, under
-`/data/mokuro-bunko-processor`, so later starts and recreated containers reuse
-them. The processor ignores `MOKURO_STORAGE`; `processor.storage` in
-`processor.yaml` moves its storage, and one that says `/data` keeps working.
+the background once it runs. The compose file keeps them on its volume, in
+`/data/mokuro-bunko-processor` (`XDG_DATA_HOME=/data`), so later starts and
+recreated containers reuse them. The processor ignores `MOKURO_STORAGE`.
 
-Up to 0.8.0-beta.3 the default was a folder inside the container itself, which
-every image update threw away with the container. Nothing has to be changed: with
-the compose file you have, the next image keeps its storage in the volume and
-downloads the backend and models once more. A volume you mounted at the old
-folder (`/tmp/.local/share/mokuro-bunko-processor`) stays in use. From the
-compose file here take `hostname:` too, or set `processor.name`: otherwise the
-processor's name is the container's id, a new machine to the library after every
-update.
-
+A container made from an older copy of that file, without `processor.storage` in
+`processor.yaml`, keeps its storage inside the container: every new image starts
+with an empty one. To move it to the volume, put
+`storage: /data/mokuro-bunko-processor` under `processor:` in `processor.yaml` and
+recreate the container; it downloads the backend and the models once more. Give it
+a folder nothing else uses: a processor empties `work` and `archives` in its
+storage at every start. With `storage: /data` there is nothing to do: it wins over
+`XDG_DATA_HOME`. If you mounted a volume at the old place inside the container,
+leave the `XDG_DATA_HOME` line out of your compose file.
 `MOKURO_OCR_BACKEND` (`cpu`, `cuda`, `rocm`) overrides the choice. The password
 can come from the environment instead of the file: `MOKURO_PROCESSOR_PASSWORD`.
 
@@ -1041,11 +1040,7 @@ processor elsewhere). `latest*` follow stable releases; `beta` and
 
 Everything lives under `/data` (library, database, `config.yaml`, the OCR
 backend in `/data/backends`, the models in `/data/models`), so mount a volume
-there. `/data/.home` is the home directory of the server's user: caches of the GPU
-libraries, which a backup can leave out. An auto-generated certificate
-(`ssl.auto_cert`) is in `/data/mokuro-bunko/certs`; delete it and restart for a
-new one. A container that already has Bunko's files in the old home (`/tmp`, from a
-volume mounted there) goes on using it. `MOKURO_CONFIG` defaults to `/data/config.yaml` (the Unraid template
+there. `MOKURO_CONFIG` defaults to `/data/config.yaml` (the Unraid template
 sets `/config/config.yaml`). All images start as root and `bunko-init` drops to
 `PUID:PGID` (1000:1000 by default; the Unraid template passes 99:100), keeping
 the groups that own GPU device nodes passed in, sets `UMASK` (002) and chowns
@@ -1180,11 +1175,12 @@ volumes:
   the host: they show at `storage.library.poll.idle_s` (300 s by default). On Linux
   a bind mount passes changes on at once.
 
-Docker keeps a container's whole log unless told otherwise. The compose files and
-Unraid templates here keep three files of 10 MB; with `docker run`, or a compose
-file of your own, set the same:
-`--log-driver=json-file --log-opt max-size=10m --log-opt max-file=3` (`logging:` in
-compose). A container takes new log options when it is recreated.
+Docker keeps a container's whole log unless told otherwise. To limit it, take the
+comment marks off `logging:` in the compose file, or add
+`--log-driver=json-file --log-opt max-size=10m --log-opt max-file=3` to
+`docker run` (on Unraid: to `Extra Parameters`), and recreate the container. This
+is for Docker's json-file driver: it replaces a driver set for the whole daemon,
+such as journald or a log collector, and lines beyond the limit are dropped.
 
 ### Docker Compose
 
@@ -1213,8 +1209,7 @@ move the server to `127.0.0.1:MOKURO_BACKEND_PORT` (8081); nginx then serves
 library downloads itself through `X-Accel-Redirect`, which is the fastest way
 to hand out large volumes. It is **off by default** (the async server does not
 need it for ordinary use). The nginx in the image already carries the
-processor WebSocket settings. It writes errors to the container's log, not a
-line per request; `MOKURO_DEBUG=1` has the server log each request. The lite image has no nginx and drops the
+processor WebSocket settings. The lite image has no nginx and drops the
 variable with a warning, so a carried-over `MOKURO_NGINX_ACCEL=1` never
 produces empty downloads.
 
@@ -1260,10 +1255,7 @@ branch (`TemplateURL`).
 1. For an NVIDIA GPU, install the Unraid NVIDIA driver plugin (a driver of 580
    or newer for the CUDA 13 pack) and keep `--runtime=nvidia` in
    `Extra Parameters`. For an AMD GPU, replace it with
-   `--device=/dev/kfd --device=/dev/dri`. Without a GPU, remove it. Leave the
-   `--log-driver` and `--log-opt` options there: they limit the container's log. A
-   container added from an older template keeps its own Extra Parameters: add them
-   by hand.
+   `--device=/dev/kfd --device=/dev/dri`. Without a GPU, clear it.
 2. Import the template.
 3. Map:
    - `/data` -> `/mnt/user/appdata/mokuro-bunko/data`

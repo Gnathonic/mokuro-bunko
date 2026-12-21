@@ -123,20 +123,22 @@ fn page_state_reads_nothing_declared_after_it() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// The word that lets a line keep its `setInterval`: it draws again from what the page
-/// already has and asks the server for nothing.
-const REPAINT_ONLY: &str = "// repaint only";
+/// What lets a `setInterval` stay, on its own line, with the reason after it.
+const INTERVAL_OK: &str = "// interval ok: ";
 
-/// Lines of a script or page that start a `setInterval` without saying so.
+/// Lines that call `setInterval` (however the call is spaced) without saying why.
 fn bare_intervals(text: &str) -> Vec<usize> {
-    (1..)
-        .zip(text.lines())
-        .filter(|(_, line)| {
-            let code = line.split("//").next().unwrap_or_default();
-            code.contains("setInterval(") && !line.contains(REPAINT_ONLY)
-        })
-        .map(|(n, _)| n)
-        .collect()
+    let mut found = Vec::new();
+    for (at, name) in text.match_indices("setInterval") {
+        if !text[at + name.len()..].trim_start().starts_with('(') {
+            continue;
+        }
+        let line = text[at..].lines().next().unwrap_or_default();
+        if !line.contains(INTERVAL_OK) {
+            found.push(text[..at].matches('\n').count() + 1);
+        }
+    }
+    found
 }
 
 /// A bare `setInterval` asks again whether or not the last answer came, also in a
@@ -146,9 +148,11 @@ fn bare_intervals(text: &str) -> Vec<usize> {
 fn pages_poll_with_the_shared_helper() {
     assert_eq!(
         bare_intervals(
-            "// no setInterval(\nsetInterval(load, 1000);\nsetInterval(paint, 250); // repaint only\n"
+            "setInterval(a, 1);\nwindow.setInterval (b, 1);\nsetInterval\n  (c, 1);\n\
+             x('http://h'); setInterval(d, 1);\nsetInterval(e, 1); // interval ok: repaint only\n\
+             // never a setInterval here\n"
         ),
-        [2]
+        [1, 2, 3, 5]
     );
     let mut found = Vec::new();
     for name in WebAssets::iter() {
@@ -164,8 +168,8 @@ fn pages_poll_with_the_shared_helper() {
     }
     assert!(
         found.is_empty(),
-        "poll with mokuroPoll (web/_static/poll.js), or mark a timer that makes no request \
-         `{REPAINT_ONLY}`:\n{}",
+        "poll with mokuroPoll (web/_static/poll.js), or say on the line why not \
+         (`{INTERVAL_OK}<reason>`):\n{}",
         found.join("\n")
     );
 }

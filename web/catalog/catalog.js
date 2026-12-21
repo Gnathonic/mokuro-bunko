@@ -404,15 +404,12 @@ async function logout() {
 async function loadCatalog() {
     try {
         // Fetch config and library in parallel
-        const [configRes, libraryRes, ocrRes] = await Promise.all([
+        const [configRes, libraryRes] = await Promise.all([
             fetch(API_BASE + '/config'),
             fetch(API_BASE + '/library'),
-            fetch(API_BASE + '/ocr-status'),
         ]);
         const config = await configRes.json();
         const data = await libraryRes.json();
-        ocrStatus = ocrRes.ok ? await ocrRes.json() : { active: false };
-        lastOcrStatusReceivedAtMs = Date.now();
         serverReaderUrl = config.reader_url || serverReaderUrl;
         // User override from localStorage takes priority
         const userOverride = localStorage.getItem('mokuro_reader_url');
@@ -447,7 +444,7 @@ function startOcrStatusPolling() {
 
 function startEtaTicker() {
     if (ocrEtaTickTimer) clearInterval(ocrEtaTickTimer);
-    ocrEtaTickTimer = setInterval(() => { // repaint only
+    ocrEtaTickTimer = setInterval(() => { // interval ok: repaint only
         if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
             updateVolumeOcrBadges();
         }

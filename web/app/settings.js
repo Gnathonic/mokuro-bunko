@@ -194,6 +194,7 @@
     const pre = $('log-text');
     try {
       const t = await get('/app/api/logs/tail?lines=400&id=' + encodeURIComponent(id), signal);
+      if ($('log-file').value !== id) return; // another log was picked meanwhile
       const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
       pre.textContent = t.text || '(empty)';
       if (atEnd || !pre.dataset.seen) pre.scrollTop = pre.scrollHeight;
@@ -282,7 +283,7 @@
     $('log-refresh').onclick = loadLogs;
     $('log-follow').onchange = () => {
       if (follow) { follow.stop(); follow = null; }
-      if ($('log-follow').checked) follow = window.mokuroPoll(tail, { every: 3000 });
+      if ($('log-follow').checked) follow = window.mokuroPoll(tail, { every: 3000, whileHidden: true });
     };
     $('update-check').onclick = loadUpdate;
     $('update-auto-proc').onchange = saveAutoProcessor;

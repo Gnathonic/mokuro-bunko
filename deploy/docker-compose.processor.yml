@@ -13,16 +13,15 @@ services:
   processor:
     image: ghcr.io/gnathonic/mokuro-bunko:latest
     container_name: mokuro-bunko-processor
-    # The name the library shows for this processor when processor.yaml sets none. Without
-    # it that is the container's id: a new machine to the library at every image update.
-    hostname: mokuro-bunko-processor
     restart: unless-stopped
-    # What `docker logs` keeps: at most three files of 10 MB.
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    # Optional: limit what `docker logs` keeps. Docker's json-file driver then replaces a
+    # driver set for the whole daemon (journald, a log collector), and older lines are
+    # dropped.
+    # logging:
+    #   driver: json-file
+    #   options:
+    #     max-size: "10m"
+    #     max-file: "3"
     command: ["processor", "serve", "--config", "/config/processor.yaml"]
     volumes:
       - ./processor:/config
@@ -30,7 +29,10 @@ services:
     environment:
       - PUID=1000
       - PGID=1000
-      # The storage goes in the volume: a processor does not read MOKURO_STORAGE.
+      # The processor's storage: /data/mokuro-bunko-processor, on the volume above. It holds
+      # the backend, the models and the logs, and is not MOKURO_STORAGE. processor.storage in
+      # processor.yaml wins over this. Without either it is inside the container, and gone
+      # with it.
       - XDG_DATA_HOME=/data
     # The processor only dials out; no ports. No healthcheck needed.
     healthcheck:

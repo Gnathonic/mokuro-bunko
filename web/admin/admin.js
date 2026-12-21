@@ -195,8 +195,11 @@ function openTab(id) {
 let activityTimer;
 let lastActivity = '';
 let activityRevision = 0;
+let utilizationPoll = null;
 function followActivity(tab) {
     clearTimeout(activityTimer);
+    if (utilizationPoll) utilizationPoll.stop();
+    utilizationPoll = null;
     const revision = ++activityRevision;
     const section = { overview: 'library', ocr: 'ocr', server: 'computer' }[tab];
     if (!section) return;
@@ -205,20 +208,20 @@ function followActivity(tab) {
     const progress = panel.querySelector('progress');
     const job = panel.querySelector('.activity-job');
     const recent = panel.querySelector('.activity-recent');
-    async function loadUtilization() {
+    async function loadUtilization(signal) {
         try {
-            const data = await apiGet('/machine/utilization');
-            if (revision !== activityRevision) return;
+            const data = await apiGet('/machine/utilization', signal);
             const readings = [];
             if (Number.isFinite(data.cpu_cores_busy)) readings.push(data.cpu_cores_busy.toFixed(1) + ' CPU cores busy');
             if (Number.isFinite(data.gpu_busy_percent)) readings.push('GPU ' + Math.round(data.gpu_busy_percent) + '% busy');
             summary.textContent = readings.join(' · ');
             if (readings.length) panel.hidden = false;
-        } catch (_) { /* Not all builds report hardware utilization. */ }
+        } catch (_) {
+            return false; // Not all builds report hardware utilization.
+        }
     }
     async function tick() {
         if (!document.hidden) {
-            if (section === 'computer') loadUtilization();
             try {
                 const res = await fetch('queue/api/status', { headers: getAuthHeaders(), cache: 'no-store' });
                 if (!res.ok) throw new Error('Queue unavailable');
@@ -252,6 +255,7 @@ function followActivity(tab) {
         if (revision === activityRevision) activityTimer = setTimeout(tick, 5000);
     }
     tick();
+    if (section === 'computer') utilizationPoll = mokuroPoll(loadUtilization, { every: 5000, first: 0 });
     if (section === 'library') {
         summary.textContent = '';
         apiGet('/ocr/generations/stats').then((data) => {
@@ -346,13 +350,11 @@ function initTabs() {
                 try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) { /* ignore */ }
             }
             if (tabId === 'overview') {
-                loadStorage();
                 startStoragePolling();
             } else if (typeof stopStoragePolling === 'function') {
                 stopStoragePolling();
             }
             if (tabId === 'status') {
-                loadStatus();
                 loadUpdate(false);
                 startStatusRefresh();
             } else {
@@ -614,8 +616,19 @@ function apiError(response, data) {
     return error;
 }
 
-// `signal`: a poll's (_static/poll.js).
+// `signal`: a poll's (_static/poll.js). Once it is aborted this throws its reason, also
+// when the answer's body was already on its way: nothing is painted from it.
 async function apiGet(path, signal) {
+    try {
+        const data = await apiRead(path, signal);
+        if (signal) signal.throwIfAborted();
+        return data;
+    } catch (e) {
+        throw signal && signal.aborted ? signal.reason : e;
+    }
+}
+
+async function apiRead(path, signal) {
     const response = await fetch(API_BASE + path, {
         headers: { ...getAuthHeaders() }, signal,
     });
@@ -5414,7 +5427,7 @@ function stopUpdatePoll() {
 
 function startStatusRefresh() {
     stopStatusRefresh();
-    statusRefreshPoll = mokuroPoll(loadStatus, { every: 30000 });
+    statusRefreshPoll = mokuroPoll(loadStatus, { every: 30000, first: 0 });
     scheduleUpdatePoll();
 }
 
@@ -5899,13 +5912,13 @@ function getBadgeClass(status) {
 // models, the doctor and the server log (`/_admin/api/machine/*`).
 
 let machineData = null;
-let machineInstallPoll = null;
-let machineJobPoll = null;
+let machinePollTimer = null;
+let machineJobTimer = null;
 let machineRestarting = false;
 
 function stopMachinePolling() {
-    if (machineInstallPoll) { machineInstallPoll.stop(); machineInstallPoll = null; }
-    if (machineJobPoll) { machineJobPoll.stop(); machineJobPoll = null; }
+    if (machinePollTimer) { clearInterval(machinePollTimer); machinePollTimer = null; }
+    if (machineJobTimer) { clearInterval(machineJobTimer); machineJobTimer = null; }
 }
 
 function machineGpus(hw) {
@@ -6118,22 +6131,25 @@ function renderMachineInstall(i) {
 }
 
 function startMachineInstallPolling() {
-    if (machineInstallPoll) return;
-    const end = (then) => { poll.stop(); machineInstallPoll = null; then(); };
-    const poll = mokuroPoll(async (signal) => {
-        let r;
+    if (machinePollTimer) return;
+    machinePollTimer = setInterval(async () => { // interval ok: follows an install to its end
         try {
-            r = await apiGet('/ocr/install', signal);
-        } catch (e) {
+            const r = await apiGet('/ocr/install');
+            renderMachineInstall(r.install);
+            if (!r.install || r.install.state !== 'running') {
+                clearInterval(machinePollTimer);
+                machinePollTimer = null;
+                if (machineRestarting) waitForRestart(); else loadMachine();
+            }
+        } catch (_) {
             // A restart: wait for the server to answer again.
-            if (machineRestarting && !poll.stopped) end(waitForRestart);
-            throw e;
+            if (machineRestarting) {
+                clearInterval(machinePollTimer);
+                machinePollTimer = null;
+                waitForRestart();
+            }
         }
-        if (poll.stopped) return;
-        renderMachineInstall(r.install);
-        if (!r.install || r.install.state !== 'running') end(machineRestarting ? waitForRestart : loadMachine);
-    }, { every: 1500, maxEvery: 10000 });
-    machineInstallPoll = poll;
+    }, 1500);
 }
 
 async function waitForRestart() {
@@ -6228,35 +6244,24 @@ async function machineJob(kind) {
     };
     show(job);
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    if (machineJobPoll) machineJobPoll.stop();
-    machineJobPoll = null;
+    if (machineJobTimer) clearInterval(machineJobTimer);
     if (job.state !== 'running') return;
-    const poll = mokuroPoll(async (signal) => {
-        let j;
+    machineJobTimer = setInterval(async () => { // interval ok: a job's output, read in the background too
         try {
-            j = await apiGet('/machine/jobs/' + job.id + '?from=' + next, signal);
-        } catch (e) {
-            // Jobs live in the server's memory: after a restart it knows no such job.
-            if (e.status === 404 && !poll.stopped) {
-                poll.stop();
-                state.textContent = 'This job can no longer be followed: the server restarted.';
+            const j = await apiGet('/machine/jobs/' + job.id + '?from=' + next);
+            if (j.output && j.output.length) {
+                out.textContent += (out.textContent ? '\n' : '') + j.output.join('\n');
+                out.scrollTop = out.scrollHeight;
             }
-            throw e;
-        }
-        // Another job, or another tab, took over while this answer was on its way.
-        if (poll.stopped) return;
-        if (j.output && j.output.length) {
-            out.textContent += (out.textContent ? '\n' : '') + j.output.join('\n');
-            out.scrollTop = out.scrollHeight;
-        }
-        next = j.next;
-        show(j);
-        if (j.state !== 'running') {
-            poll.stop();
-            if (kind.startsWith('models')) loadMachine();
-        }
-    }, { every: 1000, maxEvery: 10000 });
-    machineJobPoll = poll;
+            next = j.next;
+            show(j);
+            if (j.state !== 'running') {
+                clearInterval(machineJobTimer);
+                machineJobTimer = null;
+                if (kind.startsWith('models')) loadMachine();
+            }
+        } catch (_) { /* next tick */ }
+    }, 1000);
 }
 
 async function loadMachineLog() {

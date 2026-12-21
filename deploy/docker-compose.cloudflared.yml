@@ -12,12 +12,14 @@ services:
     image: ghcr.io/gnathonic/mokuro-bunko:latest
     container_name: mokuro-bunko
     restart: unless-stopped
-    # What `docker logs` keeps: at most three files of 10 MB.
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    # Optional: limit what `docker logs` keeps. Docker's json-file driver then replaces a
+    # driver set for the whole daemon (journald, a log collector), and older lines are
+    # dropped.
+    # logging:
+    #   driver: json-file
+    #   options:
+    #     max-size: "10m"
+    #     max-file: "3"
     volumes:
       - mokuro-data:/data
     environment:
@@ -34,12 +36,14 @@ services:
     image: cloudflare/cloudflared:latest
     container_name: mokuro-cloudflared
     restart: unless-stopped
-    # What `docker logs` keeps: at most three files of 10 MB.
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    # Optional: limit what `docker logs` keeps. Docker's json-file driver then replaces a
+    # driver set for the whole daemon (journald, a log collector), and older lines are
+    # dropped.
+    # logging:
+    #   driver: json-file
+    #   options:
+    #     max-size: "10m"
+    #     max-file: "3"
     command: tunnel --no-autoupdate run
     environment:
       - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}

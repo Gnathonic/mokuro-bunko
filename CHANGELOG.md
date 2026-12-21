@@ -3,29 +3,17 @@
 ## [Unreleased]
 
 ### Changed
-- **The Docker log is limited.** The compose files and Unraid templates now keep three
-  log files of 10 MB per container, and the nginx in the full image no longer writes a
-  line for every request. A container you already have takes the limit when you add the
-  options and recreate it (see
-  [Basic Docker](docs/deployment.md#basic-docker)).
-- **A crash no longer leaves a core file in the storage.** On Linux systems that write
-  them straight to disk, `serve` and `processor serve` turn core files off.
-  `MOKURO_CORE_DUMPS=1` keeps them.
+- **The compose file for a processor keeps the backend and models on its volume.** They
+  were inside the container unless `processor.storage` was set, so each new image
+  downloaded them again. A container you already have does not change;
+  [the Docker section](docs/deployment.md#docker) says how to move its storage.
+- **The compose files show how to limit a container's log,** commented out.
 
 ### Fixed
-- **A processor in Docker keeps its backend and models when its image is updated.** They
-  were inside the container unless `processor.storage` was set, so each update downloaded
-  them again. They are now in the `/data` volume. With the compose file you have, the
-  next update downloads them once more, then never again for that reason.
-- **The Docker images keep caches in the `/data` volume.** The home folder of the server's
-  user was inside the container: what the GPU libraries kept there, and an
-  auto-generated certificate, were lost with every update.
 - **A page left open no longer piles up requests.** The catalog, admin panel and
-  dashboard ask for one update at a time, pause while the tab is hidden and ask less
-  often while the server does not answer. The catalog's front page no longer asks for OCR
-  progress it does not show.
-- **The admin panel says so when it can no longer follow a job** because the server
-  restarted, instead of showing it as running for ever.
+  dashboard ask for one status update at a time, pause while the tab is hidden and ask
+  less often while the server does not answer. The catalog's front page no longer waits
+  for OCR progress it does not show.
 - **A queue page in a hidden tab no longer keeps growing** in memory.
 
 ## [0.8.0-beta.3] - 2026-12-17

@@ -1480,7 +1480,7 @@
   });
 
   function init() {
-    setInterval(tick, TICK_MS); // repaint only
+    setInterval(tick, TICK_MS); // interval ok: repaint only
     fetch("queue/api/config")
       .then(function (r) { return r.json(); })
       .then(function (cfg) {
