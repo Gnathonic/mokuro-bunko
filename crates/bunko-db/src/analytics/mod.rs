@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(again.salt(), salt);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_open_waits_out_a_predecessor_that_is_still_ending() {
         let dir = tempfile::tempdir().unwrap();

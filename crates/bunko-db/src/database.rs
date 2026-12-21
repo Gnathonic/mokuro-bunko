@@ -537,7 +537,7 @@ pub(crate) mod tests {
     }
 
     /// How often an open of this thread waited.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn waits() -> u32 {
         IN_THE_WAY.with_borrow(|w| w.1)
     }
@@ -546,7 +546,10 @@ pub(crate) mod tests {
     /// be cut to a size), until an open waited for it three times: what a server that
     /// starts while its predecessor is still ending meets on Windows, where cutting the
     /// predecessor's `-shm` fails until that process is gone.
-    #[cfg(unix)]
+    ///
+    /// Linux only: macOS cuts a FIFO but takes no lock on one, which SQLite asks for first
+    /// and reports as an error that is not retried.
+    #[cfg(target_os = "linux")]
     pub(crate) fn shm_in_the_way(db: &Path) {
         let mut shm = db.as_os_str().to_owned();
         shm.push("-shm");
@@ -555,7 +558,7 @@ pub(crate) mod tests {
         IN_THE_WAY.set((Some(shm.into()), 0));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_open_waits_out_a_predecessor_that_is_still_ending() {
         let dir = tempfile::tempdir().unwrap();
