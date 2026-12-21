@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use bunko_core::Config;
 use bunko_core::config::LibraryBackend;
 use bunko_remote::Backend as _;
-use bunko_remote::fake::{FakeBackend, FakeOp};
+use bunko_remote::fake::FakeBackend;
 use bunko_server::admin::ocr::OcrAdmin as _;
 use bunko_server::app::{ServeOptions, Services, start_library_services};
 use tokio_util::sync::CancellationToken;
