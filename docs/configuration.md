@@ -947,8 +947,9 @@ toward popularity once most of the file (95 %) was sent that day, so a one-byte 
 probe is no download. If `analytics.sqlite` is damaged (SQLite or its `quick_check`
 says so) it is moved aside as `analytics.sqlite.broken-<time>` and a new one is made.
 The server never deletes such a file, which can hold raw IPs older than
-`retention.ip_days`: `mokuro-bunko doctor` lists what is there by name, with its size.
-Check a file, with its `-wal` and `-shm` if there are any, before you delete it.
+`retention.ip_days`: `mokuro-bunko doctor` lists every file with such a name, with its
+size. The name does not prove where a file came from: check the main file and its `-wal`
+and `-shm` together before you delete any of them.
 0.8.0-beta.3 and earlier do delete them, and anything else with such a name, once
 `retention.ip_days` have passed since the time in the name: move them somewhere else
 before you go back to one of those versions. If `analytics.sqlite` is healthy but cannot

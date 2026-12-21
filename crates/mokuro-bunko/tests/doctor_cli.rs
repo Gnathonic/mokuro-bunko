@@ -53,7 +53,8 @@ fn healthy_storage_passes_core_checks() {
     assert!(!env.storage().join(".mokuro-doctor-probe").exists());
 }
 
-/// What looks moved aside is listed with its size, says what to check first, and stays.
+/// What looks moved aside is listed with its size, as something that may be that and no
+/// more, says what to check first, and stays.
 #[test]
 fn analytics_files_moved_aside_are_listed() {
     let env = Env::new();
@@ -63,31 +64,42 @@ fn analytics_files_moved_aside_are_listed() {
     let wal = env
         .storage()
         .join("analytics.sqlite.broken-1700000000-1-wal");
-    // Not made by a server: a name proves nothing, so the words must hold for it too.
+    // Not made by a server, one of them with a name it never gives (`-01`): the words
+    // must hold for these too, and for a `-wal`, which may be fine by itself.
     let mine = env.storage().join("analytics.sqlite.broken-1");
+    let odd = env.storage().join("analytics.sqlite.broken-1700000000-01");
     let other = env.storage().join("analytics.sqlite.broken-1700000000.txt");
-    let files = [(&main, 3 << 20), (&wal, 5 << 10), (&mine, 7), (&other, 9)];
+    let files = [
+        (&main, 3 << 20),
+        (&wal, 5 << 10),
+        (&mine, 7),
+        (&odd, 8),
+        (&other, 9),
+    ];
     for (f, size) in files {
         std::fs::write(f, vec![7u8; size]).unwrap();
     }
     let out = env.cmd().arg("doctor").output().unwrap();
     let s = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{s}");
-    for (f, size) in &files[..3] {
+    for (f, size) in &files[..4] {
         let size = bunko_server::storage::human_bytes(*size as u64);
-        let start = format!(" INFO  Moved aside: {} ({size}): ", f.display());
+        let start = format!(" INFO  Possibly moved aside: {} ({size}): ", f.display());
         let line = s.lines().find(|l| l.contains(&start));
         let line = line.unwrap_or_else(|| panic!("{start}\n{s}"));
         for said in [
-            "by its name",
-            "check it, with its -wal and -shm",
+            "its name resembles an analytics database that was moved aside, or a part of one",
+            "does not know what it is",
+            "check the main file and its -wal and -shm together before you delete",
             "addresses",
         ] {
             assert!(line.contains(said), "{line}");
         }
-        assert!(!line.contains("not used"), "{line}");
+        for claimed in ["not used", "could not read", "the server moved"] {
+            assert!(!line.contains(claimed), "{line}");
+        }
     }
-    assert_eq!(s.matches("Moved aside").count(), 3, "{s}");
+    assert_eq!(s.matches("oved aside: ").count(), 4, "{s}");
     for (f, size) in files {
         assert_eq!(std::fs::read(f).unwrap(), vec![7u8; size]);
     }

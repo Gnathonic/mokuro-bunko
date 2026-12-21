@@ -979,12 +979,13 @@ fn check_failures(storage: &Path) -> Check {
     )
 }
 
-/// The files that look like analytics files the server moved aside because it could not
-/// read them. It never deletes one, so here is what there is and how much it holds.
+/// The files named like an analytics file the server moved aside, or a part of one. The
+/// server never deletes one, so here is what there is and how much it holds. The name is
+/// all that is known: the words claim no more.
 fn moved_aside(config: &Config) -> Vec<Check> {
     bunko_server::analytics::moved_aside(&config.storage.layout().database())
         .into_iter()
-        .map(|m| Check::info("Moved aside", moved_aside_text(&m)))
+        .map(|m| Check::info("Possibly moved aside", moved_aside_text(&m)))
         .collect()
 }
 
@@ -992,15 +993,15 @@ fn moved_aside_text(m: &bunko_server::analytics::MovedAside) -> String {
     let path = m.path.display();
     match &m.size {
         Ok(size) => format!(
-            "{path} ({}): by its name an analytics file the server could not read and moved \
-             aside. The server deletes none of these. It may hold visitors' addresses, and \
-             data you want back: check it, with its -wal and -shm if there are any, before \
-             you delete it",
+            "{path} ({}): its name resembles an analytics database that was moved aside, or a \
+             part of one. The server does not know what it is and never deletes it. It may \
+             hold visitors' addresses, or data you want back: check the main file and its \
+             -wal and -shm together before you delete any of them",
             bunko_server::storage::human_bytes(*size)
         ),
         Err(e) => format!(
-            "{path} cannot be read ({e}): there may be analytics files moved aside that are \
-             not listed here, or not with their size"
+            "{path} cannot be read ({e}): files that may be analytics databases moved aside \
+             can be missing here, or their size"
         ),
     }
 }
