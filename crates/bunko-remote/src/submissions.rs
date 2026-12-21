@@ -11,7 +11,7 @@
 //! must still show the cver), keeps its bytes under `<dir>/submissions/<id>.json`
 //! (`queued`), and hands them to [`CloudHooks::series_submission`](crate::feed::CloudHooks::series_submission) on the events
 //! thread: `applied` (the kept bytes go), or `refused` with a `lost-write` conflict row
-//! (they stay). A version
+//! (they stay until the admin dismisses it). A version
 //! superseded before it could be read is dropped (the newer one has its own row). A
 //! merge's losing copy, submitted before its trash (a duplicate merge's, which readers
 //! do not see at its path, or a case merge's losing spelling's), is applied as its
@@ -129,7 +129,7 @@ enum Outcome {
 }
 
 impl<B: Backend> Core<B> {
-    fn submission_file(&self, id: i64) -> PathBuf {
+    pub(crate) fn submission_file(&self, id: i64) -> PathBuf {
         self.dir.join("submissions").join(format!("{id}.json"))
     }
 
@@ -339,12 +339,19 @@ impl<B: Backend> Core<B> {
     }
 
     fn refuse(&self, row: &SubmissionRow, why: &str) {
+        // The report first: the kept bytes stay as long as it does (`prune.rs`).
+        let kept = if self.submission_file(row.id).is_file() {
+            "; that version is kept on this server until this is dismissed"
+        } else {
+            ""
+        };
+        self.state.conflict_add(
+            ConflictRow::LostWrite,
+            &row.path,
+            Some(&row.pid),
+            &format!("{why}{kept}"),
+        );
         self.state.submission_set(row.id, "refused");
-        // Nothing reads the bytes of an answered version: the file itself is still the
-        // library's, until Bunko's own is written over it.
-        let _ = std::fs::remove_file(self.submission_file(row.id));
-        self.state
-            .conflict_add(ConflictRow::LostWrite, &row.path, Some(&row.pid), why);
         self.wake.notify_one();
     }
 

@@ -567,6 +567,7 @@ pub(crate) struct Core<B: Backend> {
     pub root: PathBuf,
     pub ops: Arc<Mutex<BTreeMap<u64, Op>>>,
     pub seq: AtomicU64,
+    pub looks: crate::prune::Looks,
     /// The id of the op the worker took (0: none); set and read under `ops`, so a
     /// newer write never supersedes the op being sent (outbox.rs `stage_deferred`).
     pub running: AtomicU64,
@@ -1169,6 +1170,7 @@ impl<B: Backend> RemoteStore<B> {
             root: cfg.root.clone(),
             ops,
             seq: AtomicU64::new(0),
+            looks: crate::prune::Looks::default(),
             running: AtomicU64::new(0),
             exec: tokio::sync::Mutex::new(()),
             commit_gate,
@@ -1392,6 +1394,7 @@ impl<B: Backend> RemoteStore<B> {
             }
             if row.kind == ConflictRow::FailedOp.as_str() {
                 self.core.drop_refused(|o| o.dest.to_string() == row.path);
+                self.core.drop_failed_uploads(&row.path);
             }
             self.core.state.conflict_resolve(row.id);
             gone += 1;
@@ -1442,6 +1445,7 @@ impl<B: Backend> RemoteStore<B> {
             .filter(|o| {
                 o.group.is_none()
                     && (o.state.live()
+                        || crate::outbox::exit(o) == crate::outbox::Exit::Upload
                         || matches!(
                             o.state,
                             crate::outbox::OpState::Failed | crate::outbox::OpState::Prepared
@@ -1736,6 +1740,22 @@ impl<B: Backend> RemoteStore<B> {
     #[doc(hidden)]
     pub fn set_disk_fault(&self, f: Option<crate::room::DiskFault>) {
         self.core.room.set_fault(f);
+    }
+
+    /// How often the store's housekeeping came round, and how often it looked at the rows.
+    #[doc(hidden)]
+    pub fn housekeeping(&self) -> (u64, u64) {
+        let l = &self.core.looks;
+        (
+            l.rounds.load(Ordering::Acquire),
+            l.rows.load(Ordering::Acquire),
+        )
+    }
+
+    /// Have the worker come round now.
+    #[doc(hidden)]
+    pub fn wake_worker(&self) {
+        self.core.wake.notify_one();
     }
 
     /// What the caches hold.

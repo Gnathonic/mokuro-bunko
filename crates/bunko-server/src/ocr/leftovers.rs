@@ -7,16 +7,21 @@
 //! at again after [`super::Waits::leftovers`]. By then the worker process of a killed
 //! server has ended (it follows the server within seconds). A folder goes only when
 //!
-//! - its name is a session's or a benchmark's id, and not one of this scheduler's sessions or claims;
-//! - nothing in it changed in between: whatever still writes into it keeps it, until a
-//!   later start;
+//! - its name is exactly a session's or a benchmark's id, a session's holds nothing but
+//!   claims' folders, and there is no link in it or on the way from `.processing`;
+//! - it is not one of this scheduler's sessions or claims;
+//! - nothing in it changed in between (whatever still writes into it keeps it, until a
+//!   later start) or for [`super::Waits::leftovers_age`]: a younger one waits for that;
 //! - no other live instance has this storage.
+//!
+//! Being wrong would cost a volume read twice: a result is only on its way here, and is
+//! in the library once it was taken.
 //!
 //! Everything else in `.processing` (`archives`, `work`, `serve.lock`) belongs to a
 //! processor on the same storage and is not looked at.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// One thing found, and what it held.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +64,10 @@ fn is_bench_dir(name: &str) -> bool {
 // unmounted: the `.processing` spool, beside the library.
 #[allow(clippy::disallowed_methods)]
 fn look(path: &Path, seen: &mut Seen) -> std::io::Result<()> {
-    // Not through a link: what it points at is not ours.
     let m = std::fs::symlink_metadata(path)?;
+    if m.is_symlink() {
+        return Err(std::io::Error::other("a link: no server made this"));
+    }
     seen.entries += 1;
     seen.newest = seen.newest.max(m.modified().ok());
     if m.is_dir() {
@@ -82,19 +89,43 @@ fn seen(path: &Path) -> Option<Seen> {
     look(path, &mut s).ok().map(|()| s)
 }
 
-/// The session folders and samples under `processing` now.
+/// A claim's folder in a session's: `v<n>` (`claim_seq`).
+fn is_claim(name: &str) -> bool {
+    name.strip_prefix('v')
+        .is_some_and(|n| n.parse::<u64>().is_ok_and(|v| v.to_string() == n))
+}
+
+/// The session's folder holds claims' folders and nothing else.
+// unmounted: the `.processing` spool, beside the library.
+#[allow(clippy::disallowed_methods)]
+fn only_claims(session: &Path) -> bool {
+    std::fs::read_dir(session).is_ok_and(|mut d| {
+        d.all(|e| {
+            e.is_ok_and(|e| {
+                e.file_type().is_ok_and(|t| t.is_dir())
+                    && e.file_name().to_str().is_some_and(is_claim)
+            })
+        })
+    })
+}
+
+/// The session folders and samples under `processing` now, by name.
 // unmounted: the `.processing` spool, beside the library.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn find(processing: &Path) -> Vec<Leftover> {
-    std::fs::read_dir(processing)
+    if !std::fs::symlink_metadata(processing).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    let mut found: Vec<Leftover> = std::fs::read_dir(processing)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let dir = e.file_type().ok()?.is_dir();
-            let session = dir && is_sid(&name);
-            if !(session || dir && is_bench_dir(&name) || !dir && is_sample(&name)) {
+            let kind = e.file_type().ok()?;
+            let dir = kind.is_dir();
+            let session = dir && is_sid(&name) && only_claims(&e.path());
+            if !(session || dir && is_bench_dir(&name) || kind.is_file() && is_sample(&name)) {
                 return None;
             }
             Some(Leftover {
@@ -104,30 +135,37 @@ pub(super) fn find(processing: &Path) -> Vec<Leftover> {
                 dir,
             })
         })
-        .collect()
+        .collect();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
 }
 
-/// Remove those of `found` nothing changed since. Returns how many went.
+/// Remove those of `found` nothing changed since, nor for `age`. Returns how many went,
+/// and those that are only too young yet.
 // unmounted: the `.processing` spool, beside the library.
 #[allow(clippy::disallowed_methods)]
-pub(super) fn remove(found: &[Leftover]) -> usize {
-    found
-        .iter()
-        .filter(|l| {
-            if seen(&l.path) != Some(l.seen) {
-                return false;
-            }
-            let gone = if l.dir {
-                std::fs::remove_dir_all(&l.path)
-            } else {
-                std::fs::remove_file(&l.path)
-            };
-            if let Err(e) = &gone {
-                tracing::debug!("{}: a leftover was not removed: {e}", l.path.display());
-            }
-            gone.is_ok()
-        })
-        .count()
+pub(super) fn remove(found: Vec<Leftover>, age: Duration) -> (usize, Vec<Leftover>) {
+    let (mut gone, mut young) = (0, Vec::new());
+    for l in found {
+        if seen(&l.path) != Some(l.seen) {
+            continue;
+        }
+        let old = |t: SystemTime| t.elapsed().is_ok_and(|e| e >= age);
+        if !l.seen.newest.is_some_and(old) {
+            young.push(l);
+            continue;
+        }
+        let r = if l.dir {
+            std::fs::remove_dir_all(&l.path)
+        } else {
+            std::fs::remove_file(&l.path)
+        };
+        match r {
+            Ok(()) => gone += 1,
+            Err(e) => tracing::debug!("{}: a leftover was not removed: {e}", l.path.display()),
+        }
+    }
+    (gone, young)
 }
 
 #[cfg(test)]
@@ -138,47 +176,72 @@ mod tests {
     #[test]
     fn only_untouched_session_folders_and_samples_go() {
         let tmp = tempfile::tempdir().unwrap();
-        let at = |p: &str| tmp.path().join(p);
-        let put = |p: &str, b: &[u8]| {
+        let root = tmp.path().join(".processing");
+        let at = |p: &str| root.join(p);
+        let put = |p: &str| {
             std::fs::create_dir_all(at(p).parent().unwrap()).unwrap();
-            std::fs::write(at(p), b).unwrap();
+            std::fs::write(at(p), p).unwrap();
         };
-        put("0123456789ab/c1/result.mokuro", b"left");
-        put("abcdefabcdef/c1/result.mokuro.part", b"wri");
-        std::fs::create_dir_all(at("ffffffffffff")).unwrap();
-        put("bench-0123456789ab.cbz", b"zip");
-        put("bench-abcdef012345/result.mokuro", b"left");
-        // A processor's own, and what is no session's.
-        put("archives/a.cbz", b"zip");
-        put("work/0123456789ab/x", b"x");
-        put("serve.lock", b"");
-        put("s-1/c1/result.mokuro", b"x");
-        put("0123456789AB/x", b"x");
-        put("0123456789abc/x", b"x");
-        put("bench-mine.cbz", b"x");
-        put("bench-mine/x", b"x");
-        let found = find(tmp.path());
-        assert_eq!(found.len(), 5, "{found:?}");
-        // One is still written to.
-        put("abcdefabcdef/c1/result.mokuro.part", b"written");
-        assert_eq!(remove(&found), 4);
-        let mut left: Vec<String> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        let mut want = vec![
-            "0123456789AB",
-            "0123456789abc",
-            "abcdefabcdef",
-            "archives",
-            "bench-mine",
-            "bench-mine.cbz",
-            "s-1",
-            "serve.lock",
-            "work",
+        let gone = [
+            "0123456789ab/v1/result.mokuro",
+            "bench-0123456789ab.cbz",
+            "bench-abcdef012345/result.mokuro",
         ];
-        want.sort();
-        assert_eq!(left, want);
+        // A processor's own, and what no server names so or fills so.
+        let kept = [
+            "archives/a.cbz",
+            "work/0123456789ab/v1/x",
+            "serve.lock",
+            "s-1/v1/result.mokuro",
+            "0123456789AB/v1/x",
+            "0123456789abc/v1/x",
+            "aaaaaaaaaaaa/v1/result.mokuro",
+            "aaaaaaaaaaaa/notes.txt",
+            "bbbbbbbbbbbb/mine/x",
+            "cccccccccccc/v01/x",
+            "dddddddddddd",
+            "bench-mine.cbz",
+            "bench-mine/x",
+            "bench-0123456789ab.zip",
+        ];
+        gone.iter().chain(&kept).for_each(|p| put(p));
+        std::fs::create_dir_all(at("ffffffffffff")).unwrap();
+        std::fs::create_dir_all(at("bench-ffffffffffff.cbz")).unwrap();
+        // One is still written to.
+        put("abcdefabcdef/v1/result.mokuro.part");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(at("aaaaaaaaaaaa"), at("eeeeeeeeeeee")).unwrap();
+            symlink(at("archives/a.cbz"), at("bench-eeeeeeeeeeee.cbz")).unwrap();
+            std::fs::create_dir_all(at("eeeeeeeeeeef/v1")).unwrap();
+            symlink(at("archives"), at("eeeeeeeeeeef/v1/a")).unwrap();
+        }
+        let found = find(&root);
+        assert_eq!(found.len(), 5, "{found:?}");
+        let (n, young) = remove(found, Duration::from_secs(3600));
+        assert_eq!((n, young.len()), (0, 5), "too young, all of them");
+        std::fs::write(at("abcdefabcdef/v1/result.mokuro.part"), b"more").unwrap();
+        let (n, young) = remove(young, Duration::ZERO);
+        assert_eq!((n, young.len()), (4, 0));
+        assert!(at("abcdefabcdef/v1/result.mokuro.part").exists());
+        assert!(!at("ffffffffffff").exists());
+        assert!(at("bench-ffffffffffff.cbz").is_dir());
+        for p in gone {
+            assert!(!root.join(p.split('/').next().unwrap()).exists(), "{p}");
+        }
+        for p in kept {
+            assert_eq!(std::fs::read(at(p)).unwrap(), p.as_bytes(), "{p}");
+        }
+        #[cfg(unix)]
+        {
+            assert!(at("eeeeeeeeeeee").is_symlink() && at("bench-eeeeeeeeeeee.cbz").is_symlink());
+            assert!(at("eeeeeeeeeeef/v1/a").is_symlink());
+            // The folder itself reached through a link: somebody else's place.
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            put("0123456789ab/v1/result.mokuro");
+            assert!(find(&link).is_empty());
+        }
     }
 }

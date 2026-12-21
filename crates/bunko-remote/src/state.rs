@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS merge_block(conflict_id INTEGER PRIMARY KEY, this TEX
 CREATE TABLE IF NOT EXISTS series_queue(series_fold TEXT PRIMARY KEY, folder TEXT NOT NULL,
   rev INTEGER NOT NULL, content_sha TEXT NOT NULL, jobs TEXT NOT NULL, done TEXT NOT NULL,
   last_write_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS absent(pid TEXT NOT NULL, cver TEXT NOT NULL, since INTEGER NOT NULL,
+  PRIMARY KEY(pid, cver)) WITHOUT ROWID;
 ";
 
 /// The `lost-write` detail of a queued write whose folder was deleted before it was sent.
@@ -468,25 +470,65 @@ impl StateDb {
         Ok(())
     }
 
-    /// `(rowid, pid, cver)` of up to `limit` rows older than `before` (unix ms), after
-    /// rowid `after` (`prune.rs`).
-    pub(crate) fn ledger_older(
-        &self,
-        before: i64,
-        after: i64,
-        limit: usize,
-    ) -> Vec<(i64, String, String)> {
-        self.with("ledger_older", |c| {
+    /// `(rowid, (pid, cver))` of up to `limit` rows after rowid `after` (`prune.rs`).
+    pub(crate) fn ledger_page(&self, after: i64, limit: usize) -> Vec<(i64, (String, String))> {
+        self.with("ledger_page", |c| {
             c.prepare(
-                "SELECT rowid, pid, cver FROM ledger WHERE at < ?1 AND rowid > ?2 \
-                 ORDER BY rowid LIMIT ?3",
+                "SELECT rowid, pid, cver FROM ledger WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
             )?
-            .query_map(params![before, after, limit as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            .query_map(params![after, limit as i64], |r| {
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
             })?
             .collect()
         })
         .unwrap_or_default()
+    }
+
+    /// One look at the library: the versions `gone` are not in it, the versions `here`
+    /// are. Returns those of `gone` that every look since `before` (unix ms) found gone.
+    /// The time counts from the first of those looks and starts over when the version is
+    /// back.
+    pub(crate) fn absent(
+        &self,
+        gone: &[(String, String)],
+        here: &[(String, String)],
+        before: i64,
+    ) -> Vec<(String, String)> {
+        self.with("absent", |c| {
+            let tx = c.transaction()?;
+            let mut long = Vec::new();
+            {
+                let mut back = tx.prepare("DELETE FROM absent WHERE pid = ?1 AND cver = ?2")?;
+                for k in here {
+                    back.execute([&k.0, &k.1])?;
+                }
+                let mut first = tx
+                    .prepare("INSERT OR IGNORE INTO absent(pid, cver, since) VALUES(?1, ?2, ?3)")?;
+                let mut since =
+                    tx.prepare("SELECT since FROM absent WHERE pid = ?1 AND cver = ?2")?;
+                for k in gone {
+                    first.execute(params![k.0, k.1, now_ms()])?;
+                    if since.query_row([&k.0, &k.1], |r| r.get::<_, i64>(0))? < before {
+                        long.push(k.clone());
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(long)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Forget the absences of versions no `ledger` or `submission` row names any more.
+    pub(crate) fn absent_prune(&self) {
+        let _ = self.with("absent_prune", |c| {
+            c.execute(
+                "DELETE FROM absent WHERE (pid, cver) NOT IN (SELECT pid, cver FROM ledger) \
+                 AND (pid, cver) NOT IN (SELECT pid, cver FROM submission \
+                                         WHERE pid IS NOT NULL AND cver IS NOT NULL)",
+                [],
+            )
+        });
     }
 
     /// Delete the rows `dead` that are still older than `before` (one written again since
@@ -944,13 +986,16 @@ impl StateDb {
         });
     }
 
-    /// The kept bytes of submission `id` are of no more use: it was answered, or its row is
-    /// gone.
+    /// The kept bytes of submission `id` have served: it was merged, or refused and the
+    /// admin has dismissed the report. Until then a refused version may be nowhere else
+    /// (Bunko's own file is written over it, and not every provider keeps old versions).
+    /// Bytes no row names are not known to have served.
     pub(crate) fn submission_bytes_done(&self, id: i64) -> bool {
         self.with("submission_bytes_done", |c| {
             c.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM submission WHERE id = ?1 \
-                 AND state NOT IN ('applied', 'refused'))",
+                "SELECT EXISTS(SELECT 1 FROM submission s WHERE id = ?1 AND (state = 'applied' \
+                 OR state = 'refused' AND NOT EXISTS (SELECT 1 FROM conflict c \
+                 WHERE c.kind = 'lost-write' AND c.path = s.path AND c.resolved = 0)))",
                 [id],
                 |r| r.get(0),
             )
@@ -958,21 +1003,22 @@ impl StateDb {
         .unwrap_or(false)
     }
 
-    /// `(id, path, pid, cver)` of the answered rows from before `before` (unix ms), but the
-    /// newest row of all (its id, which names the kept bytes, must not be given out again).
-    pub(crate) fn submissions_answered(&self, before: i64) -> Vec<(i64, String, String, String)> {
+    /// `(id, (pid, cver))` of the answered rows whose bytes have served
+    /// ([`StateDb::submission_bytes_done`]), but the newest row of all (its id, which names
+    /// the kept bytes, must not be given out again).
+    pub(crate) fn submissions_answered(&self) -> Vec<(i64, (String, String))> {
         self.with("submissions_answered", |c| {
             c.prepare(
-                "SELECT id, coalesce(path, ''), coalesce(pid, ''), coalesce(cver, '') \
-                 FROM submission WHERE state IN ('applied', 'refused') AND seen_at < ?1 \
-                 AND id < (SELECT MAX(id) FROM submission)",
+                "SELECT id, coalesce(pid, ''), coalesce(cver, '') FROM submission \
+                 WHERE state IN ('applied', 'refused') AND id < (SELECT MAX(id) FROM submission)",
             )?
-            .query_map([before], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect()
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<Vec<(i64, _)>>>()
         })
         .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, _)| self.submission_bytes_done(*id))
+        .collect()
     }
 
     /// How many submissions wait for an answer, and how many there are.

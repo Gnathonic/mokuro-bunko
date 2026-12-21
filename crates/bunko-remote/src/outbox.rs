@@ -226,12 +226,17 @@ pub(crate) enum Exit {
     /// harmless race: no bytes, one per file, until its report is settled
     /// (`StateDb::resolve_series_create_races` reads the row).
     Race,
+    /// An upload that failed for good, by its user or by the admin. One that ends here
+    /// goes at once, with an error to its caller. One an older build kept with its bytes
+    /// may be the only copy: it stays, reported, until the admin dismisses it.
+    Upload,
     /// Nothing waits for it: row and bytes go as soon as it gets there.
     Now,
 }
 
 impl Exit {
-    /// The op's file is still there for a reason (`outbox_max` counts it).
+    /// The op's file is still there for a reason (`outbox_max` counts it). Not an older
+    /// build's failed upload: it waits for the admin, and must not stop the writes of now.
     fn holds_bytes(self) -> bool {
         matches!(self, Exit::Runs | Exit::Settles | Exit::Refused)
     }
@@ -263,6 +268,12 @@ pub(crate) fn exit(op: &Op) -> Exit {
         OpState::Conflict if deferred && op.series_compile() && op.target_pid.is_none() => {
             Exit::Race
         }
+        OpState::Failed | OpState::Conflict
+            if op.kind == OpKind::Put
+                && matches!(op.origin, Origin::Dav { .. } | Origin::Admin) =>
+        {
+            Exit::Upload
+        }
         OpState::Failed
         | OpState::Conflict
         | OpState::Confirmed
@@ -273,6 +284,9 @@ pub(crate) fn exit(op: &Op) -> Exit {
 
 /// Why a write ends whose folder is another one of the same name by now.
 const FOLDER_REPLACED: &str = "the destination folder was replaced";
+/// The report of an upload an older build kept after it had failed ([`Exit::Upload`]).
+const FAILED_BEFORE: &str =
+    "an upload that failed for good; its bytes are kept until this is dismissed";
 /// What `Op::extra` says of an OCR result staged while its archive was there.
 pub(crate) const WITH_ARCHIVE: &str = "archive";
 /// How long an archive must be away before the waiting results for it are dropped (a
@@ -1186,6 +1200,8 @@ impl<B: Backend> Core<B> {
     /// and none the worker is sending.
     fn drop_orphaned_results(&self, since: &mut HashMap<u64, tokio::time::Instant>) {
         if !self.feed_known() {
+            // No look, and no time that counts.
+            since.clear();
             return;
         }
         let waiting: Vec<Op> = {
@@ -1280,6 +1296,20 @@ impl<B: Backend> Core<B> {
             self.drop_op(op, false);
         }
         gone.len()
+    }
+
+    /// Drop the failed uploads to `dest` an older build kept (the admin's word).
+    pub(crate) fn drop_failed_uploads(&self, dest: &str) {
+        let gone: Vec<Op> = {
+            let ops = self.ops.lock();
+            ops.values()
+                .filter(|o| exit(o) == Exit::Upload && o.dest.to_string() == dest)
+                .cloned()
+                .collect()
+        };
+        for op in &gone {
+            self.drop_op(op, false);
+        }
     }
 
     /// Send a refused write again (the admin's word). `false`: there is none at `dest`.
@@ -1511,7 +1541,7 @@ impl<B: Backend> Core<B> {
                     self.ops.lock().insert(op.id, op.clone());
                 }
             }
-            Exit::Runs | Exit::Settles | Exit::Now => self.drop_op(op, false),
+            Exit::Runs | Exit::Settles | Exit::Upload | Exit::Now => self.drop_op(op, false),
         }
     }
 
@@ -2910,7 +2940,6 @@ impl<B: Backend> Core<B> {
     /// Apply the startup table to the persisted ops and load the survivors.
     pub(crate) fn replay(&self) {
         let ops = self.load_ops();
-        let mut keep = HashSet::new();
         let mut raced = HashSet::new();
         let root_queue = ops.iter().filter(|o| is_root_queue_put(o)).count();
         if root_queue > 0 {
@@ -2956,11 +2985,9 @@ impl<B: Backend> Core<B> {
                 }
                 OpState::Uploading if sync => {
                     op.reconcile_only = true;
-                    keep.extend(op.staged.clone());
                     self.ops.lock().insert(op.id, op);
                 }
                 OpState::Staged | OpState::Held | OpState::Preflight | OpState::Uploading => {
-                    keep.extend(op.staged.clone());
                     // A restart retries at once.
                     op.next_at = 0;
                     // A case-merge step shows nothing early: it applies at COMMITTED.
@@ -2983,25 +3010,37 @@ impl<B: Backend> Core<B> {
                     if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver) {
                         self.echoes.expect(p, c, true);
                     }
-                    op.staged = None;
+                    if self.unstage(&op) {
+                        op.staged = None;
+                    }
                     self.ops.lock().insert(op.id, op);
                 }
                 OpState::Conflict | OpState::Failed => match exit(&op) {
                     Exit::Refused if refused.get(&op.dest) == Some(&op.id) => {
-                        keep.extend(op.staged.clone());
                         // After a restart the file may be tried again.
                         op.next_at = 0;
                         self.ops.lock().insert(op.id, op);
                     }
                     Exit::Race if !raced.contains(&op.dest) && self.race_open(&op) => {
                         raced.insert(op.dest.clone());
-                        op.staged = None;
+                        if self.unstage(&op) {
+                            op.staged = None;
+                        }
+                        self.ops.lock().insert(op.id, op);
+                    }
+                    Exit::Upload if self.staged_path(&op).is_some_and(|p| p.is_file()) => {
+                        self.state.conflict_once(
+                            ConflictRow::FailedOp,
+                            &op.dest.to_string(),
+                            None,
+                            FAILED_BEFORE,
+                        );
                         self.ops.lock().insert(op.id, op);
                     }
                     how => {
-                        // Older builds kept these, an OCR result's or an upload's with
-                        // its bytes. Nobody can do anything about their report.
-                        if how == Exit::Now && op.state == OpState::Failed {
+                        // Older builds kept these, an OCR result's with its bytes (the
+                        // volume is read again). Nobody can do anything about their report.
+                        if matches!(how, Exit::Now | Exit::Upload) && op.state == OpState::Failed {
                             self.state.conflicts_resolve_at(
                                 &[ConflictRow::FailedOp],
                                 &op.dest.to_string(),
@@ -3012,15 +3051,44 @@ impl<B: Backend> Core<B> {
                 },
             }
         }
-        // Unreferenced outbox files.
-        if let Ok(rd) = std::fs::read_dir(self.outbox_dir()) {
-            for f in rd.flatten() {
-                let name = f.file_name().to_string_lossy().into_owned();
-                if !keep.contains(&name) {
-                    let _ = std::fs::remove_file(f.path());
-                }
-            }
+        for name in self.strays() {
+            let _ = std::fs::remove_file(self.outbox_dir().join(name));
         }
+    }
+
+    /// The files in `outbox/` that belong to no write: plain files (no links) with a number
+    /// this store gave out for a name, which neither an op nor a row names. A row this
+    /// build cannot read keeps its file, and rows that cannot be read at all keep them all.
+    pub(crate) fn strays(&self) -> Vec<std::ffi::OsString> {
+        let Ok(dir) = std::fs::read_dir(self.outbox_dir()) else {
+            return Vec::new();
+        };
+        let last = self.seq.load(Ordering::Acquire);
+        let mut found: Vec<std::ffi::OsString> = dir
+            .flatten()
+            .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+            .map(|f| f.file_name())
+            .filter(|n| {
+                n.to_str()
+                    .and_then(crate::prune::number)
+                    .is_some_and(|n| n <= last)
+            })
+            .collect();
+        if found.is_empty() {
+            return found;
+        }
+        // Read after the folder: a file whose op ended in between is no stray yet.
+        let named = self.state.with("staged files", |c| {
+            c.prepare("SELECT staged FROM outbox WHERE staged IS NOT NULL")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<String>>>()
+        });
+        let Ok(mut named) = named else {
+            return Vec::new();
+        };
+        named.extend(self.ops.lock().values().filter_map(|o| o.staged.clone()));
+        found.retain(|n| !n.to_str().is_some_and(|n| named.contains(n)));
+        found
     }
 
     /// The report of this [`Exit::Race`] op is not settled yet.

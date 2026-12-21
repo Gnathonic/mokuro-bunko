@@ -3006,8 +3006,8 @@ async fn a_start_sweeps_what_a_killed_server_left_and_no_live_session() {
         |storage| {
             let p = storage.join(".processing");
             for f in [
-                "0123456789ab/c1/result.mokuro",
-                "abcdefabcdef/c1/result.mokuro.part",
+                "0123456789ab/v1/result.mokuro",
+                "abcdefabcdef/v1/result.mokuro.part",
                 "archives/a.cbz",
                 "work/0123456789ab/a.cbz",
                 "bench-0123456789ab.cbz",
@@ -3015,7 +3015,7 @@ async fn a_start_sweeps_what_a_killed_server_left_and_no_live_session() {
                 std::fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
                 std::fs::write(p.join(f), b"left").unwrap();
             }
-            let part = p.join("abcdefabcdef/c1/result.mokuro.part");
+            let part = p.join("abcdefabcdef/v1/result.mokuro.part");
             let done = done.clone();
             writer = Some(std::thread::spawn(move || {
                 let mut text = Vec::new();
@@ -3028,6 +3028,7 @@ async fn a_start_sweeps_what_a_killed_server_left_and_no_live_session() {
         },
         Waits {
             leftovers: Duration::from_millis(300),
+            leftovers_age: Duration::ZERO,
             ..Waits::default()
         },
     )
@@ -3039,7 +3040,7 @@ async fn a_start_sweeps_what_a_killed_server_left_and_no_live_session() {
         .await
         .unwrap();
     assert_eq!(live.len(), 1);
-    let mine = p.join(&live[0]).join("c1/result.mokuro.part");
+    let mine = p.join(&live[0]).join("v1/result.mokuro.part");
     std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
     std::fs::write(&mine, b"mine").unwrap();
     eventually("the killed server's leftovers go", 10, || {
@@ -3047,9 +3048,9 @@ async fn a_start_sweeps_what_a_killed_server_left_and_no_live_session() {
         async move { gone }
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The sweep goes by name: it is past the folder that is written to.
     assert!(mine.exists(), "a live session's folder");
-    assert!(p.join("abcdefabcdef/c1/result.mokuro.part").exists());
+    assert!(p.join("abcdefabcdef/v1/result.mokuro.part").exists());
     assert!(p.join("archives/a.cbz").exists() && p.join("work/0123456789ab/a.cbz").exists());
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     writer.unwrap().join().unwrap();

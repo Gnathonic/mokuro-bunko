@@ -27,7 +27,9 @@
   after each try.
 - **A refused cover or `series.json` is kept once.** Bunko made the file again after every
   change and every start and kept each refused copy with a report of its own. Refused
-  copies that older versions kept are removed at the next start.
+  copies that older versions kept are removed at the next start. An upload of a reader's
+  that failed for good and whose copy an older version kept stays, listed under the
+  library's conflicts, until you dismiss it there.
 - A volume deleted in the library while its result waited to upload no longer comes back
   as a text file without a volume.
 - `outbox_max_gb` and the Storage page now count every file in the outbox folder, also one
@@ -41,9 +43,9 @@
   longer reported as lost writes: Bunko makes those files again by itself. The same loss
   is reported once.
 - After a crash or a kill, the next start removes the unfinished results and half-written
-  status files the old process left behind.
-- The local copy of a reader's `series.json` is removed once its details are merged or
-  refused, and its record after a day.
+  status files the old process left behind, once they are an hour old.
+- The local copy of a reader's `series.json` is removed once its details are merged. A
+  version Bunko refused is kept until you dismiss its conflict.
 - A write that could not be recorded (a full disk) gives its bytes back to whoever wrote
   it. They stayed in the outbox folder with nothing to upload them.
 - An OCR session that ends early no longer leaves an empty folder in `.processing`, and a

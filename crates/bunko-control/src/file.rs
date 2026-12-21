@@ -59,9 +59,12 @@ pub fn live_instance(storage: &Path) -> Option<ControlFile> {
         .map(|_| file)
 }
 
+/// How old a temp file must be to be what a stop left, not one being written.
+const TEMP_LEFT_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Remove the temp files ([`write_atomic`]) an earlier process that was killed in the
-/// middle of a write left beside the files this crate keeps in `storage`. Call it once no
-/// other live instance has the storage. Returns how many went.
+/// middle of a write left beside the files this crate keeps in `storage`: by their exact
+/// name, plain files only, and an hour old, which no write takes. Returns how many went.
 pub(crate) fn sweep_temp_files(storage: &Path) -> usize {
     use crate::types::{PAUSE_FILE, STATS_FILE, UPDATE_FILE};
     let ours = [
@@ -71,19 +74,31 @@ pub(crate) fn sweep_temp_files(storage: &Path) -> usize {
         UPDATE_FILE,
         crate::http::RESUME_FILE,
     ];
-    let left = |name: &str| {
-        let Some((of, pid)) = name.strip_suffix(".tmp").and_then(|n| n.rsplit_once('.')) else {
-            return false;
-        };
-        // This process may be writing one now.
-        ours.contains(&of) && pid.parse::<u32>().is_ok_and(|p| p != std::process::id())
+    let named = |name: &str| {
+        name.strip_suffix(".tmp")
+            .and_then(|n| n.rsplit_once('.'))
+            .is_some_and(|(of, pid)| {
+                ours.contains(&of) && pid.parse::<u32>().is_ok_and(|p| p.to_string() == pid)
+            })
+    };
+    // Not through a link.
+    let left = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= TEMP_LEFT_AFTER)
+        })
     };
     std::fs::read_dir(storage)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| {
-            e.file_name().to_str().is_some_and(left) && std::fs::remove_file(e.path()).is_ok()
+            e.file_name().to_str().is_some_and(named)
+                && left(&e.path())
+                && std::fs::remove_file(e.path()).is_ok()
         })
         .count()
 }
@@ -106,31 +121,48 @@ mod tests {
     use crate::types::Role;
 
     #[test]
-    fn temp_files_of_dead_processes_go_and_nothing_else() {
+    fn old_temp_files_of_this_crate_go_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
-        let own = format!(".stats.json.{}.tmp", std::process::id());
+        let at = |n: &str| dir.path().join(n);
+        let old = std::time::SystemTime::now() - 2 * TEMP_LEFT_AFTER;
+        let put = |n: &str| {
+            std::fs::write(at(n), n).unwrap();
+            let f = std::fs::File::options().write(true).open(at(n)).unwrap();
+            f.set_modified(old).unwrap();
+        };
         let gone = [
             ".stats.json.99999999.tmp",
             ".pause.json.1.tmp",
             ".control-resume.json.77.tmp",
         ];
         let kept = [
-            own.as_str(),
             ".stats.json",
             ".stats.json.tmp",
             ".stats.json.x.tmp",
+            ".stats.json.007.tmp",
+            ".stats.json.+7.tmp",
+            "stats.json.7.tmp",
             "library.99999999.tmp",
+            "sub/.stats.json.7.tmp",
         ];
-        for n in gone.iter().chain(&kept) {
-            std::fs::write(dir.path().join(n), "{}").unwrap();
-        }
+        std::fs::create_dir(at("sub")).unwrap();
+        gone.iter().chain(&kept).for_each(|n| put(n));
+        // One another process may be writing now, whether or not that process lives.
+        std::fs::write(at(".stats.json.8.tmp"), "young").unwrap();
+        std::fs::create_dir(at(".stats.json.9.tmp")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(at("library.99999999.tmp"), at(".stats.json.10.tmp")).unwrap();
         assert_eq!(sweep_temp_files(dir.path()), gone.len());
         for n in gone {
-            assert!(!dir.path().join(n).exists(), "{n}");
+            assert!(!at(n).exists(), "{n}");
         }
         for n in kept {
-            assert!(dir.path().join(n).exists(), "{n}");
+            assert_eq!(std::fs::read(at(n)).unwrap(), n.as_bytes(), "{n}");
         }
+        assert_eq!(std::fs::read(at(".stats.json.8.tmp")).unwrap(), b"young");
+        assert!(at(".stats.json.9.tmp").is_dir());
+        #[cfg(unix)]
+        assert!(at(".stats.json.10.tmp").is_symlink());
     }
 
     #[test]

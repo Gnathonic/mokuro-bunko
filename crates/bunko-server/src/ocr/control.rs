@@ -214,10 +214,14 @@ pub struct Waits {
     /// How long after the start what a killed server left in `.processing` is removed
     /// (`leftovers.rs`). Set before [`OcrControl::start`].
     pub leftovers: Duration,
+    /// How long nothing in it must have changed. Set before [`OcrControl::start`].
+    pub leftovers_age: Duration,
 }
 
 /// [`Waits::leftovers`]: the worker process of a killed server ends within seconds.
 const LEFTOVERS_AFTER: Duration = Duration::from_secs(30);
+/// [`Waits::leftovers_age`].
+const LEFTOVERS_AGE: Duration = Duration::from_secs(3600);
 
 impl Default for Waits {
     fn default() -> Self {
@@ -225,6 +229,7 @@ impl Default for Waits {
             ask: ASK_WAIT,
             socket_precheck: api::SOCKET_PRECHECK_WAIT,
             leftovers: LEFTOVERS_AFTER,
+            leftovers_age: LEFTOVERS_AGE,
         }
     }
 }
@@ -557,37 +562,46 @@ impl OcrControl {
         mut found: Vec<super::leftovers::Leftover>,
         stop: CancellationToken,
     ) {
-        let wait = self.0.waits.lock().leftovers;
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = tokio::time::sleep(wait) => {}
-        }
-        let ours = self
-            .ask(|s| {
-                let mut ours: HashSet<String> = s.sessions.keys().cloned().collect();
-                ours.extend(s.claims.values().filter_map(|c| c.sid.clone()));
-                ours
-            })
-            .await;
-        let Some(ours) = ours else {
-            return; // Stopped, or too busy to say: the next start looks again.
+        let (mut wait, age) = {
+            let w = self.0.waits.lock();
+            (w.leftovers, w.leftovers_age)
         };
-        found.retain(|l| !l.sid.as_ref().is_some_and(|sid| ours.contains(sid)));
-        let storage = self.0.storage.clone();
-        let gone = bunko_core::mem::spawn_blocking(move || {
-            // The setup app runs no OCR.
-            let other = bunko_control::file::live_instance(&storage)
-                .is_some_and(|f| f.role != bunko_control::types::Role::Gui);
-            if other {
-                0
-            } else {
-                super::leftovers::remove(&found)
+        while !found.is_empty() {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
             }
-        })
-        .await
-        .unwrap_or(0);
-        if gone > 0 {
-            tracing::info!("Removed {gone} unfinished result folder(s) of an earlier run");
+            // Those that were too young are looked at once more, when they are old enough.
+            wait = age;
+            let ours = self
+                .ask(|s| {
+                    let mut ours: HashSet<String> = s.sessions.keys().cloned().collect();
+                    ours.extend(s.claims.values().filter_map(|c| c.sid.clone()));
+                    ours
+                })
+                .await;
+            let Some(ours) = ours else {
+                return; // Stopped, or too busy to say: the next start looks again.
+            };
+            found.retain(|l| !l.sid.as_ref().is_some_and(|sid| ours.contains(sid)));
+            let storage = self.0.storage.clone();
+            let list = std::mem::take(&mut found);
+            let (gone, young) = bunko_core::mem::spawn_blocking(move || {
+                // The setup app runs no OCR.
+                let other = bunko_control::file::live_instance(&storage)
+                    .is_some_and(|f| f.role != bunko_control::types::Role::Gui);
+                if other {
+                    (0, Vec::new())
+                } else {
+                    super::leftovers::remove(list, age)
+                }
+            })
+            .await
+            .unwrap_or_default();
+            if gone > 0 {
+                tracing::info!("Removed {gone} unfinished result folder(s) of an earlier run");
+            }
+            found = young;
         }
     }
 

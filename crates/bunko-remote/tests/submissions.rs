@@ -734,7 +734,8 @@ fn kept_files(t: &T) -> usize {
     std::fs::read_dir(t.tmp.path().join("cloud/s/submissions")).map_or(0, |d| d.count())
 }
 
-/// The bytes of a reader's version are kept until the server has answered.
+/// The bytes of a reader's version are kept until the server has merged them, or the
+/// admin has read that it refused them: Bunko writes its own file over that version.
 #[test]
 fn the_kept_bytes_of_an_answered_submission_go() {
     let a = series("2026-01-01T00:00:00.000Z", json!({"unit": "volumes"}));
@@ -756,58 +757,68 @@ fn the_kept_bytes_of_an_answered_submission_go() {
     t.sync_feed();
     let refused = || t.s().submissions().iter().any(|r| r.2 == "refused");
     wait_until("the refusal", refused);
-    wait_until("the refused bytes to go", || kept_files(&t) == 0);
-    // The answered rows go once they are old, but for what the library holds now (the
-    // refused version, and the newest row).
+    let dir = t.tmp.path().join("cloud/s/submissions");
+    let kept = |t: &T| -> Vec<Vec<u8>> {
+        let d = t.tmp.path().join("cloud/s/submissions");
+        let files = std::fs::read_dir(d).unwrap().flatten();
+        files.map(|f| std::fs::read(f.path()).unwrap()).collect()
+    };
+    wait_until("the merged bytes to go", || kept_files(&t) == 1);
+    assert_eq!(kept(&t), std::slice::from_ref(&v), "the refused version");
+    let told = t.s().conflicts();
+    assert!(told[0].2.contains("kept on this server"), "{told:?}");
+    let sql = |t: &T, sql: &str| {
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(20)).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
     let rows = |t: &T, sql: &str| {
         let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
         db.busy_timeout(Duration::from_secs(20)).unwrap();
         db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
     };
+    let looks = |t: &T| {
+        let n = t.s().housekeeping().1;
+        wait_until("looks at the rows", || t.s().housekeeping().1 > n + 2);
+    };
     let all = rows(&t, "SELECT COUNT(*) FROM submission");
     assert!(all >= 6, "{all}");
-    // What an older build left goes too.
-    let applied: i64 = {
-        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
-        db.query_row(
-            "SELECT MIN(id) FROM submission WHERE state = 'applied'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap()
-    };
+    // What an older build left of a merged one goes too. Bytes nothing is known of stay.
+    let applied = rows(&t, "SELECT MIN(id) FROM submission WHERE state = 'applied'");
     t.stop();
-    let dir = t.tmp.path().join("cloud/s/submissions");
-    for id in [applied, 9999] {
-        std::fs::write(dir.join(format!("{id}.json")), &v).unwrap();
-    }
-    // Half a file: a stop as it was written.
-    std::fs::write(dir.join("7.part"), &v).unwrap();
-    assert_eq!(kept_files(&t), 3);
+    std::fs::write(dir.join(format!("{applied}.json")), &v).unwrap();
+    std::fs::write(dir.join("9999.json"), b"whose?").unwrap();
     t.start(None);
-    wait_until("the leftovers to go", || kept_files(&t) == 0);
-    // Every row is a day old and more.
-    rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite"))
-        .unwrap()
-        .execute_batch("UPDATE submission SET seen_at = 1")
-        .unwrap();
+    wait_until("the leftover to go", || kept_files(&t) == 2);
+    // However old a row is: it goes when its version has been missing for long.
+    sql(&t, "UPDATE submission SET seen_at = 1");
+    looks(&t);
+    assert_eq!(rows(&t, "SELECT COUNT(*) FROM submission"), all);
+    sql(&t, "UPDATE absent SET since = 1");
     wait_until("the old answers to go", || {
         rows(&t, "SELECT COUNT(*) FROM submission") < all
     });
-    // Those of the file whose refusal the admin has not read stay with the report.
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(rows(&t, "SELECT COUNT(*) FROM submission"), 2);
+    // Another version, refused too, then the first is overtaken by it.
+    let w = series("2026-07-01T00:00:00.000Z", json!({"n": 7}));
+    t.fake.reader_put(&format!("{FOLDER}/B/series.json"), &w);
+    t.sync_feed();
+    wait_until("the second refusal", || kept(&t).contains(&w));
+    looks(&t);
+    sql(&t, "UPDATE absent SET since = 1");
+    looks(&t);
+    let refused = "SELECT COUNT(*) FROM submission WHERE state = 'refused'";
+    assert_eq!(rows(&t, refused), 2, "the admin has not read of them");
+    assert!(kept(&t).contains(&v) && kept(&t).contains(&w));
     t.s().dismiss_conflicts(None).unwrap();
-    wait_until("only what the library holds", || {
-        rows(&t, "SELECT COUNT(*) FROM submission") == 1
-    });
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until("the refused bytes to go", || kept_files(&t) == 1);
+    looks(&t);
+    sql(&t, "UPDATE absent SET since = 1");
+    wait_until("only what the library holds", || rows(&t, refused) == 1);
+    looks(&t);
     assert_eq!(
-        rows(
-            &t,
-            "SELECT COUNT(*) FROM submission WHERE state = 'refused'"
-        ),
+        rows(&t, refused),
         1,
         "what the library holds is still known to be refused"
     );
+    assert_eq!(kept(&t), [b"whose?".to_vec()]);
 }

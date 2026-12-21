@@ -704,21 +704,25 @@ async fn a_refused_result_is_a_failure(e: bunko_remote::BErr) {
     let server = Server::start_config(c, &fake, Some(quick), |_| {}, options()).await;
     let store = server.store();
     let failures = base.join(".ocr-failures.json");
-    let attempts = || {
+    // When each attempt was made: the second follows the first after a second, the third
+    // four later, the fourth sixteen.
+    let mut made = std::collections::BTreeMap::new();
+    eventually("three attempts on record", Duration::from_secs(30), || {
         let records: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&failures).unwrap_or_default())
                 .unwrap_or_default();
-        records["Series/Vol 2.cbz"]["attempts"]
-            .as_i64()
-            .unwrap_or(0)
-    };
-    // The second try follows after a second, the third four later, the fourth sixteen.
-    eventually("three attempts on record", Duration::from_secs(30), || {
-        attempts() >= 3
+        let r = &records["Series/Vol 2.cbz"];
+        if let (Some(n), Some(at)) = (r["attempts"].as_i64(), r["last_attempt_at"].as_f64()) {
+            made.insert(n, at);
+        }
+        made.contains_key(&3)
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!(attempts(), 3, "{e}: the wait gets longer");
+    assert!(made.len() <= 3, "{e}: {made:?}");
+    assert!(
+        made[&3] - made[&2] >= 4.0,
+        "{e}: the wait gets longer: {made:?}"
+    );
     idle(&store).await;
     let dead = |o: &bunko_remote::outbox::OpSummary| o.dest.ends_with(".mokuro");
     assert!(!store.outbox().iter().any(dead), "{:?}", store.outbox());
@@ -788,15 +792,22 @@ async fn a_refused_series_file_is_not_written_again_and_again() {
     )
     .await;
     // The passes those writes asked for.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    idle(&store).await;
-    let before = fake.calls(FakeOp::Upload);
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(fake.calls(FakeOp::Upload), before, "sent again unasked");
+    let library = &server.services.library;
+    eventually("no pass to come", Duration::from_secs(60), || {
+        !library.has_pending_pass() && store.outbox_bytes() == 0
+    })
+    .await;
     for _ in 0..3 {
-        server.services.library.recompile_all_now().await;
+        library.recompile_all_now().await;
     }
     idle(&store).await;
+    let before = fake.calls(FakeOp::Upload);
+    for _ in 0..3 {
+        library.recompile_all_now().await;
+        idle(&store).await;
+        assert!(!library.has_pending_pass(), "it asks for the next one");
+    }
+    assert_eq!(fake.calls(FakeOp::Upload), before, "sent again unasked");
     let refused: Vec<_> = store
         .outbox()
         .into_iter()
