@@ -601,10 +601,11 @@ fn real_pack_reads_hayai_nova_at_every_patch_budget() {
     budgets_read(&p, &device);
 }
 
-/// hayai-nova loaded and freed 40 times on a real libtorch pack leaves nothing behind: no
-/// live object in the pack, and (Linux) a flat C heap over loads 10 to 40. Run it alone,
-/// with `MOKURO_TORCH_PACK=<pack> MOKURO_MODELS_ROOT=<models dir>
-/// [MOKURO_TEST_DEVICE=gpu:0] cargo test -p bunko-engines --test torch_loader -- --ignored
+/// hayai-nova loaded and freed 130 times on a real libtorch pack leaves nothing behind: no
+/// live object in the pack, and (Linux) a C heap whose low points stay level. The low
+/// points, because on an AMD card the heap climbs until the pack replaces its copy stream
+/// (every 50 loads or so) and then falls back. Run it alone, with
+/// `MOKURO_TORCH_PACK=<pack> MOKURO_MODELS_ROOT=<models dir> [MOKURO_TEST_DEVICE=gpu:0] cargo test -p bunko-engines --test torch_loader -- --ignored
 /// --exact real_pack_loads_leave_nothing_behind --nocapture`; the models must be there.
 #[test]
 #[ignore = "needs a real backend pack in MOKURO_TORCH_PACK and hayai-nova's models"]
@@ -647,8 +648,9 @@ fn real_pack_loads_leave_nothing_behind() {
 
     let pack = Pack::open(&PathBuf::from(pack), device == "cpu").unwrap_or_else(|e| panic!("{e}"));
     let live = || pack.live_objects().expect("the pack counts").unwrap();
-    let mut warm = 0;
-    for n in 1..=40 {
+    // The lowest reading of loads 11 to 70, and of loads 71 to 130.
+    let mut low = [i64::MAX; 2];
+    for n in 1..=130 {
         let h = pack
             .load("hayai-nova", &package, precision, &device, &opts)
             .unwrap();
@@ -657,12 +659,13 @@ fn real_pack_loads_leave_nothing_behind() {
         assert!(held.packages > 0 && held.weight_handles > 0, "{held:?}");
         drop(h);
         assert_eq!(live(), Default::default(), "after load {n}");
-        if n == 10 {
-            warm = heap();
+        if n > 10 {
+            let half = &mut low[(n - 11) / 60];
+            *half = heap().min(*half);
         }
     }
-    let per_load = (heap() - warm) / 30;
-    println!("{per_load} bytes a load over loads 10 to 40");
+    let per_load = (low[1] - low[0]) / 60;
+    println!("{per_load} bytes a load over loads 11 to 130");
     assert!(per_load <= 4096, "{per_load} bytes a load");
 }
 
