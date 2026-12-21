@@ -154,6 +154,22 @@ pub fn library_fallback_backends() -> Vec<PathBuf> {
     dirs
 }
 
+/// Every storage on this machine that may hold the marker of an update under way
+/// (`own` first, then the library's and the processor's): they may share one backends
+/// folder (`MOKURO_BACKENDS_DIR`), and a pack one of them keeps for a rollback stays.
+pub fn storages_here(own: &Path) -> Vec<PathBuf> {
+    let mut out = vec![own.to_path_buf()];
+    out.extend(
+        library_fallback_backends()
+            .iter()
+            .filter_map(|b| b.parent().map(Path::to_path_buf)),
+    );
+    let processor = machine::find_processor_config();
+    out.extend(processor_storage(processor.as_deref()).ok());
+    out.push(bunko_processor::config::default_storage_path());
+    out
+}
+
 /// The processor's storage from its config (the default storage without one).
 fn processor_storage(config: Option<&Path>) -> Result<PathBuf, Fail> {
     match config {

@@ -20,14 +20,16 @@
 //!    one takes its place, the executable is replaced, and `<storage>/.update.json`
 //!    ([`Marker`]) says what happened. The caller restarts.
 //!
-//! At the next start [`after_restart`] reads the marker. Release X checks its pack in a
-//! child process (`install-ocr --probe`, the pack this role will really open). If it
-//! does not load, X rolls back BOTH (the previous executable and pack come back), marks
+//! At the next start [`after_restart`] reads the marker, which stays until the update is
+//! settled, so a start that is stopped halfway leaves it to the next one. Release X
+//! checks its pack in a child process (`install-ocr --probe`, the pack this role will
+//! really open; at most [`PROBE_WAIT`]). If it does not load, X rolls back BOTH (the previous executable and pack come back), marks
 //! X blocked (`.update-blocked.json`: no automatic retry of X) and restarts into the
 //! previous release, which raises a `fail` problem ("update to X rolled back: …"). If
 //! it loads, the kept copies are deleted and the status says "Updated to X".
 
 use bunko_control::{Problem, UpdateView};
+use bunko_core::temp_names::{BACKEND_DOWNLOAD, BACKEND_FAILED, BACKEND_PREVIOUS};
 use bunko_update::auto::{Blocked, InstallFailure, Marker, ReleaseInstaller};
 use bunko_update::tools::Windowless;
 use futures_util::future::BoxFuture;
@@ -41,6 +43,14 @@ use std::sync::Arc;
 /// happen: Windows cannot move a pack whose libraries a process has loaded, and
 /// elsewhere the worker would read files of a pack moved away.
 pub const WORKER_GONE_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// How long the check of a new release's pack may take before it counts as failed. The
+/// prefetch loaded the same pack on this machine minutes before.
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The starts that may be stopped during that check. The next one rolls back without
+/// checking: a pack that takes the machine down with it would do so at every start.
+const MAX_CHECKS: u32 = 3;
 
 /// Exit code of `update prefetch` when only the owner can fix what failed.
 pub const PREFETCH_NEEDS_OWNER: i32 = 3;
@@ -176,12 +186,19 @@ impl Installer {
         #[cfg(not(feature = "ocr"))]
         let worker: Option<&()> = None;
         let storage = i.storage.clone();
-        switch_once_gone(
-            worker,
-            WORKER_GONE_WAIT,
-            staged,
-            move |staged| switch(staged, prefetch.pack.as_ref(), &storage),
-            bunko_update::Staged::discard,
+        let pack = prefetch.pack.clone();
+        or_drop_pack(
+            pack.as_ref(),
+            switch_once_gone(
+                worker,
+                WORKER_GONE_WAIT,
+                staged,
+                move |staged| {
+                    let _switching = no_switch();
+                    switch(staged, prefetch.pack.as_ref(), &storage)
+                },
+                bunko_update::Staged::discard,
+            ),
         )
         .await?;
         Ok(to)
@@ -303,6 +320,19 @@ pub fn update_failure(e: bunko_update::UpdateError) -> InstallFailure {
     }
 }
 
+/// The result of `switched`; when it failed, the unpacked `pack` it was to switch in goes
+/// (gigabytes; the next attempt unpacks it again from its download).
+async fn or_drop_pack(
+    pack: Option<&StagedPackInfo>,
+    switched: impl Future<Output = Result<(), InstallFailure>>,
+) -> Result<(), InstallFailure> {
+    let r = switched.await;
+    if let (Err(_), Some(p)) = (&r, pack) {
+        let _ = std::fs::remove_dir_all(&p.staging);
+    }
+    r
+}
+
 /// Run `switch` (on a blocking thread) once this server's OCR worker is gone, none
 /// starting until it is done (`worker`: none for a processor, which has no worker).
 /// Still running after `wait`, the worker has the pack open: nothing is switched, the
@@ -420,6 +450,7 @@ fn switch(
         prev_pack: prev_name,
         pack_root: pack.map(|p| p.root.clone()),
         reason: None,
+        checks: 0,
     };
     if let Err(e) = marker.write(storage) {
         undo_pack(&moved, &placed, pack);
@@ -432,7 +463,7 @@ fn switch(
     }
     if let Err(e) = staged.commit() {
         undo_pack(&moved, &placed, pack);
-        let _ = std::fs::remove_file(Marker::path(storage));
+        Marker::clear(storage);
         bunko_update::drop_previous();
         return Err(InstallFailure::retry(format!(
             "could not replace the executable: {e}"
@@ -440,7 +471,7 @@ fn switch(
     }
     if let Some(p) = pack {
         // The downloaded archive is unpacked and switched in: not needed any more.
-        let _ = std::fs::remove_dir_all(p.root.join(".download"));
+        let _ = std::fs::remove_dir_all(p.root.join(BACKEND_DOWNLOAD.name("")));
     }
     tracing::info!(
         "Update: switched to mokuro-bunko {to}{} (kept {from} until it has loaded)",
@@ -464,7 +495,7 @@ fn switch_pack(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let kept = p.root.join(format!(".prev-{name}"));
+        let kept = p.root.join(BACKEND_PREVIOUS.name(&name));
         let _ = std::fs::remove_dir_all(&kept);
         std::fs::rename(&dir, &kept)?;
         moved = Some((dir, kept));
@@ -488,38 +519,21 @@ fn installed_pack_of(root: &Path, variant: &str) -> Option<PathBuf> {
         .map(|(d, _)| d)
 }
 
+/// Held while an update's files are switched: see [`no_switch`].
+static SWITCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Wait for a switch in progress (a few renames and a copy of the executable) and let
+/// none begin while the guard lives: for the end of this process, which must not come
+/// between the pack and the executable.
+pub fn no_switch() -> std::sync::MutexGuard<'static, ()> {
+    SWITCHING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// What [`after_restart`] found, for the status.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StartReport {
     pub view: Option<UpdateView>,
     pub problems: Vec<Problem>,
-    /// An update was switched to and its pack loads: the old release's model files may
-    /// go ([`prune_models`]).
-    pub proven: bool,
-}
-
-/// After a proven update: delete the model files this release's manifest no longer
-/// names from the role's store (`<storage>/models`). Full build only.
-pub fn prune_models(storage: &Path) {
-    #[cfg(feature = "ocr")]
-    {
-        let store = bunko_ocr::models::ModelStore::new(
-            bunko_ocr::models::StoreOptions {
-                root: storage.join("models"),
-                override_dir: None,
-                download: false,
-            },
-            bunko_ocr::models::Manifest::builtin(),
-        );
-        for p in store.prune() {
-            tracing::info!(
-                "Automatic update: removed {} (no longer part of this release)",
-                p.display()
-            );
-        }
-    }
-    #[cfg(not(feature = "ocr"))]
-    let _ = storage;
 }
 
 fn view(
@@ -560,8 +574,9 @@ pub fn after_restart(
     auto: bool,
     probe: impl FnOnce() -> Result<(), String>,
 ) -> StartReport {
+    bunko_update::sweep_staging();
     let blocked = Blocked::read(storage);
-    let Some(m) = Marker::take(storage) else {
+    let Some(mut m) = Marker::read(storage) else {
         return match blocked {
             Some(b) if bunko_update::auto::is_newer(&b.version, bunko_core::VERSION) => {
                 StartReport {
@@ -573,7 +588,6 @@ pub fn after_restart(
                         auto,
                     )),
                     problems: vec![blocked_problem(&b)],
-                    proven: false,
                 }
             }
             Some(_) => {
@@ -587,7 +601,7 @@ pub fn after_restart(
     match m.kind.as_str() {
         "binary" if m.took(bunko_core::VERSION) => {
             if m.pack.is_some()
-                && let Err(reason) = probe()
+                && let Err(reason) = check(storage, &mut m, probe)
             {
                 tracing::error!(
                     "Automatic update: mokuro-bunko {} cannot load its OCR backend here ({reason}); rolling back to {}",
@@ -597,10 +611,11 @@ pub fn after_restart(
                 rollback(storage, &m, &reason);
             }
             if let (Some(root), Some(prev)) = (&m.pack_root, &m.prev_pack) {
-                let _ = std::fs::remove_dir_all(root.join(format!(".prev-{prev}")));
+                let _ = std::fs::remove_dir_all(root.join(BACKEND_PREVIOUS.name(prev)));
             }
             bunko_update::drop_previous();
             Blocked::clear(storage);
+            Marker::clear(storage);
             tracing::info!(
                 "Automatic update: now running mokuro-bunko {} (was {}){}",
                 m.to,
@@ -620,7 +635,6 @@ pub fn after_restart(
                     auto,
                 )),
                 problems: Vec::new(),
-                proven: true,
             }
         }
         "binary" => {
@@ -636,10 +650,15 @@ pub fn after_restart(
                 at: bunko_update::auto::now_rfc3339(),
             };
             let _ = b.write(storage);
+            // This is the release the kept pack belongs to: the pair is whole again.
+            if m.from.trim_start_matches('v') == bunko_core::VERSION {
+                restore_pack(&m);
+            }
+            bunko_update::drop_previous();
+            Marker::clear(storage);
             StartReport {
                 view: Some(view("blocked", &m.to, None, Some(reason), auto)),
                 problems: vec![blocked_problem(&b)],
-                proven: false,
             }
         }
         "rollback" => {
@@ -653,6 +672,7 @@ pub fn after_restart(
                 at: bunko_update::auto::now_rfc3339(),
             };
             let _ = b.write(storage);
+            Marker::clear(storage);
             tracing::error!(
                 "Automatic update: the update to {} was rolled back ({reason}); running {} again",
                 m.from,
@@ -667,11 +687,53 @@ pub fn after_restart(
                     auto,
                 )),
                 problems: vec![blocked_problem(&b)],
-                proven: false,
             }
         }
-        _ => StartReport::default(),
+        _ => {
+            Marker::clear(storage);
+            StartReport::default()
+        }
     }
+}
+
+/// `probe` of the update `m`, counted in its marker first: Err after [`MAX_CHECKS`]
+/// starts that were stopped before their check was done.
+fn check(
+    storage: &Path,
+    m: &mut Marker,
+    probe: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if m.checks >= MAX_CHECKS {
+        return Err(format!(
+            "the check of it was cut short at {} starts",
+            m.checks
+        ));
+    }
+    m.checks += 1;
+    if let Err(e) = m.write(storage) {
+        tracing::warn!("could not write {}: {e}", Marker::path(storage).display());
+    }
+    probe()
+}
+
+/// Put the pack the update `m` replaced back in place of the one it brought. Nothing to
+/// do when none is kept: there was none, or it is back already (a rollback that was
+/// stopped after this step).
+fn restore_pack(m: &Marker) {
+    let (Some(root), Some(pack), Some(prev)) = (&m.pack_root, &m.pack, &m.prev_pack) else {
+        return;
+    };
+    let kept = root.join(BACKEND_PREVIOUS.name(prev));
+    if !kept.is_dir() {
+        return;
+    }
+    let failed = root.join(BACKEND_FAILED.name(pack));
+    let _ = std::fs::remove_dir_all(&failed);
+    let _ = std::fs::rename(root.join(pack), &failed);
+    if let Err(e) = std::fs::rename(&kept, root.join(prev)) {
+        tracing::error!("could not restore the backend pack {prev}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&failed);
 }
 
 /// Undo the switch `m` describes (pack and executable), leave a `rollback` marker and
@@ -679,16 +741,12 @@ pub fn after_restart(
 /// keeps running, without OCR, and says so).
 fn rollback(storage: &Path, m: &Marker, reason: &str) {
     let reason = format!("its OCR backend failed to load on this machine: {reason}");
-    if let (Some(root), Some(pack)) = (&m.pack_root, &m.pack) {
-        let failed = root.join(format!(".failed-{pack}"));
-        let _ = std::fs::remove_dir_all(&failed);
-        let _ = std::fs::rename(root.join(pack), &failed);
-        if let Some(prev) = &m.prev_pack
-            && let Err(e) = std::fs::rename(root.join(format!(".prev-{prev}")), root.join(prev))
-        {
-            tracing::error!("rollback: could not restore the backend pack {prev}: {e}");
+    match (&m.pack_root, &m.pack, &m.prev_pack) {
+        // Nothing was replaced: the new pack goes all the same.
+        (Some(root), Some(pack), None) => {
+            let _ = std::fs::remove_dir_all(root.join(pack));
         }
-        let _ = std::fs::remove_dir_all(&failed);
+        _ => restore_pack(m),
     }
     let back = Marker {
         kind: "rollback".into(),
@@ -699,6 +757,7 @@ fn rollback(storage: &Path, m: &Marker, reason: &str) {
         prev_pack: None,
         pack_root: m.pack_root.clone(),
         reason: Some(reason.clone()),
+        checks: 0,
     };
     let _ = Blocked {
         version: m.to.clone(),
@@ -734,19 +793,14 @@ pub fn probe_child(who: &Who) -> Result<(), String> {
         cmd.arg("--processor")
             .env("MOKURO_PROCESSOR_CONFIG", config);
     }
-    let out = cmd
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run the probe: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    cmd.env("NO_COLOR", "1");
+    let (loads, stdout, stderr) = output_within(&mut cmd, PROBE_WAIT)?;
     for line in stdout.lines() {
         tracing::info!("backend probe: {line}");
     }
-    if out.status.success() {
+    if loads {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
     Err(stderr
         .lines()
         .rev()
@@ -756,6 +810,54 @@ pub fn probe_child(who: &Who) -> Result<(), String> {
         .trim_start_matches("Error: ")
         .trim_start_matches("the OCR backend does not load: ")
         .to_string())
+}
+
+/// Run `cmd`: whether it succeeded, its stdout and its stderr. After `wait` it is stopped
+/// and that is an error (a driver can hang while a pack loads, and the start with it).
+fn output_within(
+    cmd: &mut std::process::Command,
+    wait: std::time::Duration,
+) -> Result<(bool, String, String), String> {
+    use std::io::Read;
+    fn read(mut from: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            let _ = tx.send(all);
+        });
+        rx
+    }
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run the probe: {e}"))?;
+    let out = child.stdout.take().map(read);
+    let err = child.stderr.take().map(read);
+    let until = std::time::Instant::now() + wait;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no answer within {} s", wait.as_secs()));
+            }
+            Err(e) => return Err(format!("could not wait for the probe: {e}")),
+        }
+    };
+    // Its output ends with it, unless something it started holds the pipe open.
+    let text = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
+        rx.and_then(|rx| rx.recv_timeout(std::time::Duration::from_secs(5)).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    Ok((status.success(), text(out), text(err)))
 }
 
 #[cfg(test)]
@@ -945,6 +1047,7 @@ mod tests {
             prev_pack: None,
             pack_root: None,
             reason: Some("its OCR backend failed to load on this machine: no GPU".into()),
+            checks: 0,
         }
         .write(dir.path())
         .unwrap();
@@ -975,6 +1078,7 @@ mod tests {
             prev_pack: Some("torch-cpu-2.13.0".into()),
             pack_root: Some(root.clone()),
             reason: None,
+            checks: 0,
         }
         .write(dir.path())
         .unwrap();
@@ -988,5 +1092,153 @@ mod tests {
         assert_eq!(v.state, "updated");
         assert_eq!(v.from.as_deref(), Some("0.0.1"));
         assert!(!root.join(".prev-torch-cpu-2.13.0").exists());
+    }
+
+    /// An update of the pack `torch-cpu-2.13.0` in `<storage>/backends`: the new one in
+    /// place, the old one kept (each with a file that says which).
+    fn updated_pack(storage: &Path, from: &str, to: &str) -> (PathBuf, PathBuf) {
+        let root = storage.join("backends");
+        let name = "torch-cpu-2.13.0";
+        let (new, kept) = (root.join(name), root.join(BACKEND_PREVIOUS.name(name)));
+        for (dir, text) in [(&new, "new"), (&kept, "old")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("which"), text).unwrap();
+        }
+        Marker {
+            kind: "binary".into(),
+            from: from.into(),
+            to: to.into(),
+            at: "x".into(),
+            pack: Some(name.into()),
+            prev_pack: Some(name.into()),
+            pack_root: Some(root),
+            reason: None,
+            checks: 0,
+        }
+        .write(storage)
+        .unwrap();
+        (new, kept)
+    }
+
+    fn which(pack: &Path) -> String {
+        std::fs::read_to_string(pack.join("which")).unwrap()
+    }
+
+    /// A start that is stopped during the check leaves the update, and the way back, to
+    /// the next one.
+    #[test]
+    fn a_start_stopped_during_the_check_leaves_it_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, kept) = updated_pack(dir.path(), "0.0.1", bunko_core::VERSION);
+        for _ in 0..MAX_CHECKS - 1 {
+            let stopped = std::panic::catch_unwind(|| {
+                after_restart(dir.path(), true, || panic!("the process is stopped here"))
+            });
+            assert!(stopped.is_err());
+            assert!(kept.is_dir(), "the previous pack is still there");
+        }
+        let r = after_restart(dir.path(), true, || Ok(()));
+        assert_eq!(r.view.unwrap().state, "updated");
+        assert_eq!(which(&new), "new");
+        assert!(!kept.exists());
+        assert!(Marker::read(dir.path()).is_none());
+    }
+
+    /// A check that ends every start is not made for ever: the previous pack comes back.
+    #[test]
+    fn a_check_that_ends_every_start_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pack, kept) = updated_pack(dir.path(), "0.0.1", bunko_core::VERSION);
+        for _ in 0..MAX_CHECKS {
+            let _ = std::panic::catch_unwind(|| {
+                after_restart(dir.path(), true, || panic!("the process is stopped here"))
+            });
+        }
+        // (No previous executable here, so this release runs on.)
+        after_restart(dir.path(), true, || panic!("checked once more"));
+        assert_eq!(which(&pack), "old");
+        assert!(!kept.exists());
+        assert!(Marker::read(dir.path()).is_none());
+    }
+
+    /// The previous executable started again: the pack it needs is put back, not deleted.
+    #[test]
+    fn an_update_that_did_not_take_gets_its_pack_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pack, kept) = updated_pack(dir.path(), bunko_core::VERSION, "99.0.0");
+        let r = after_restart(dir.path(), true, || panic!("nothing to check"));
+        assert_eq!(r.view.unwrap().state, "blocked");
+        assert_eq!(which(&pack), "old");
+        assert!(!kept.exists());
+        assert_eq!(
+            std::fs::read_dir(pack.parent().unwrap()).unwrap().count(),
+            1
+        );
+        assert!(Marker::read(dir.path()).is_none());
+        // a second look at the same update finds nothing to undo
+        restore_pack(&Marker {
+            kind: "binary".into(),
+            from: bunko_core::VERSION.into(),
+            to: "99.0.0".into(),
+            at: "x".into(),
+            pack: Some("torch-cpu-2.13.0".into()),
+            prev_pack: Some("torch-cpu-2.13.0".into()),
+            pack_root: pack.parent().map(Path::to_path_buf),
+            reason: None,
+            checks: 0,
+        });
+        assert_eq!(which(&pack), "old");
+    }
+
+    /// An update given up because the worker does not leave takes the pack it unpacked
+    /// with it, each time.
+    #[cfg(feature = "ocr")]
+    #[tokio::test]
+    async fn an_update_given_up_leaves_no_unpacked_pack() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Arc::new(crate::local_ocr::state::WorkerState::new());
+        worker.spawned(42);
+        let pack = StagedPackInfo {
+            root: dir.path().to_path_buf(),
+            staging: dir.path().join(".staging-cpu"),
+            name: "torch-cpu-2.13.0".into(),
+            variant: "cpu".into(),
+        };
+        for _ in 0..3 {
+            std::fs::create_dir_all(pack.staging.join("lib")).unwrap();
+            or_drop_pack(
+                Some(&pack),
+                switch_once_gone(
+                    Some(worker.as_ref()),
+                    Duration::from_millis(20),
+                    7,
+                    |_: u32| -> Result<(), InstallFailure> { panic!("switched") },
+                    |_: u32| {},
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// The check has a time limit; one that ends in time gives its output.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_hangs_is_stopped() {
+        use std::time::{Duration, Instant};
+        let sh = |script: &str, wait| {
+            let mut cmd = std::process::Command::new("sh");
+            output_within(cmd.arg("-c").arg(script), wait)
+        };
+        let t = Instant::now();
+        let e = sh("exec sleep 50", Duration::from_millis(200)).unwrap_err();
+        assert!(e.contains("no answer within"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(20));
+        assert_eq!(
+            sh("echo out; echo err >&2; exit 3", Duration::from_secs(20)).unwrap(),
+            (false, "out\n".into(), "err\n".into())
+        );
     }
 }

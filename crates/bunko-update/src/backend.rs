@@ -870,7 +870,7 @@ pub fn activate(staging: &Path, root: &Path, name: &str) -> Result<PathBuf> {
     safe_rel_path(name)?;
     let dest = root.join(name);
     if dest.exists() {
-        let old = root.join(format!(".old-{name}"));
+        let old = root.join(bunko_core::temp_names::BACKEND_OLD.name(name));
         let _ = std::fs::remove_dir_all(&old);
         std::fs::rename(&dest, &old)?;
         std::fs::rename(staging, &dest)?;

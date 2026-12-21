@@ -13,6 +13,8 @@ mod local_ocr;
 mod logging;
 mod machine;
 mod memory;
+#[cfg(feature = "ocr")]
+mod model_prune;
 mod no_args;
 #[cfg(feature = "ocr")]
 mod ocr_install;

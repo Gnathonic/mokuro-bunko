@@ -187,8 +187,8 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// `<storage>/.update.json`: written just before an update restarts the process, read
-/// (and removed) by the next start.
+/// `<storage>/.update.json`: written just before an update restarts the process, read by
+/// the next start and removed once that has settled what became of the update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marker {
     /// `binary`: a new release (binary + its pack) was switched to; `rollback`: the
@@ -211,6 +211,14 @@ pub struct Marker {
     /// Kind `rollback`: why the update to `from` was undone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Kind `binary`: the starts that began to check this update. More than one: the
+    /// earlier ones were stopped before they were done.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub checks: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Marker {
@@ -223,12 +231,20 @@ impl Marker {
         std::fs::write(Self::path(storage), text)
     }
 
-    /// The marker left by the previous run, removed as it is read.
-    pub fn take(storage: &Path) -> Option<Marker> {
-        let path = Self::path(storage);
-        let text = std::fs::read_to_string(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
-        serde_json::from_str(&text).ok()
+    /// The marker left by the previous run. It stays (it alone names the pack kept for
+    /// a rollback) until [`Marker::clear`]; one that does not read goes at once.
+    pub fn read(storage: &Path) -> Option<Marker> {
+        let text = std::fs::read_to_string(Self::path(storage)).ok()?;
+        let marker = serde_json::from_str(&text).ok();
+        if marker.is_none() {
+            Self::clear(storage);
+        }
+        marker
+    }
+
+    /// The update is settled.
+    pub fn clear(storage: &Path) {
+        let _ = std::fs::remove_file(Self::path(storage));
     }
 
     /// Whether this process is what the update meant to start.
@@ -482,11 +498,18 @@ mod tests {
             prev_pack: None,
             pack_root: None,
             reason: None,
+            checks: 0,
         };
         m.write(dir.path()).unwrap();
-        let back = Marker::take(dir.path()).unwrap();
+        let back = Marker::read(dir.path()).unwrap();
         assert_eq!(back, m);
-        assert!(Marker::take(dir.path()).is_none(), "taken once");
+        assert!(Marker::read(dir.path()).is_some(), "it stays until settled");
+        Marker::clear(dir.path());
+        assert!(Marker::read(dir.path()).is_none());
+        // One that does not read is no record of anything.
+        std::fs::write(Marker::path(dir.path()), "{").unwrap();
+        assert!(Marker::read(dir.path()).is_none());
+        assert!(!Marker::path(dir.path()).exists());
         assert!(back.took("0.7.1"));
         assert!(!back.took("0.7.0"));
     }

@@ -21,6 +21,7 @@ pub mod reader_tree;
 pub mod roles;
 pub mod sidecar_names;
 pub mod storage;
+pub mod temp_names;
 
 pub use config::{Config, ConfigError, LibraryBackend};
 pub use roles::{Perm, Role, has_perm};

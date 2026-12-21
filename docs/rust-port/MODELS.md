@@ -194,7 +194,7 @@ from memory under the name the graph gives them
 (the store keeps it as `nar-small/r16_model.safetensors`; an override folder or
 `MOKURO_MODELS_MIRROR` may hold it as `nar-small_r16_model.safetensors`). The first
 release's 213 MB ONNX file is no file of the manifest any more, so a store prune
-removes it, and `nar-small` output is at engine revision 2.
+(at the first start of a release, or `models prune`) removes it, and `nar-small` output is at engine revision 2.
 
 The release's assets: the graph, `NOTICE.md` (source, commit, the weights' sha256 and
 size, "contains no trained weights", both licences) and `nar-small_r16_LICENSE` (the

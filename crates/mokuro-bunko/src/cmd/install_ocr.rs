@@ -51,6 +51,7 @@ mod full {
     use super::*;
     use crate::hwdetect;
     use crate::out::Fail;
+    use bunko_core::temp_names::{BACKEND_DOWNLOAD, BACKEND_STAGING};
     use bunko_update::backend::{self as pack, BackendArtifact, PackManifest};
     use bunko_update::retry::Retry;
     use std::path::{Path, PathBuf};
@@ -308,14 +309,25 @@ mod full {
         }
     }
 
-    /// Hold `<root>/.install.lock` for the install (blocking while another holds it).
-    fn lock_installs(root: &Path) -> Result<std::fs::File, Fail> {
-        std::fs::create_dir_all(root).map_err(|e| Fail::msg(format!("{}: {e}", root.display())))?;
-        let file = std::fs::OpenOptions::new()
+    fn open_lock(root: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
             .open(root.join(LOCK_FILE))
+    }
+
+    /// The lock of [`lock_installs`] when nobody holds it.
+    pub fn try_lock_installs(root: &Path) -> Option<std::fs::File> {
+        let file = open_lock(root).ok()?;
+        fs4::FileExt::try_lock(&file).ok()?;
+        Some(file)
+    }
+
+    /// Hold `<root>/.install.lock` for the install (blocking while another holds it).
+    fn lock_installs(root: &Path) -> Result<std::fs::File, Fail> {
+        std::fs::create_dir_all(root).map_err(|e| Fail::msg(format!("{}: {e}", root.display())))?;
+        let file = open_lock(root)
             .map_err(|e| Fail::msg(format!("{}: {e}", root.join(LOCK_FILE).display())))?;
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
@@ -533,7 +545,7 @@ mod full {
                             },
                             variant
                         );
-                        let _ = std::fs::remove_dir_all(&other);
+                        remove_replaced(&root, &other);
                     }
                 }
             }
@@ -1520,6 +1532,12 @@ mod full {
             "Staging the {variant} backend pack of {version} in {}",
             root.display()
         );
+        // Neither an install nor a sweep of the folder's leftovers meanwhile.
+        let _lock = match lock_installs(root) {
+            Ok(l) => l,
+            Err(Fail::Error(e)) => return fail(PackFailure::retry(e)),
+            Err(e) => return fail(PackFailure::retry(format!("{e:?}"))),
+        };
         let rt = match crate::out::runtime() {
             Ok(rt) => rt,
             Err(e) => return fail(PackFailure::retry(format!("{e:?}"))),
@@ -1750,11 +1768,23 @@ mod full {
         for (other, m) in pack::installed(root) {
             if m.variant == staged.manifest.variant && other != dir {
                 println!("Removing the old {}", other.display());
-                let _ = std::fs::remove_dir_all(&other);
+                remove_replaced(root, &other);
             }
         }
-        let _ = std::fs::remove_dir_all(root.join(".download"));
+        let _ = std::fs::remove_dir_all(root.join(BACKEND_DOWNLOAD.name("")));
         Ok(dir)
+    }
+
+    /// Delete a pack another one replaced: whole, or it stays whole and installed
+    /// ([`crate::pack_removal`]).
+    fn remove_replaced(root: &Path, dir: &Path) {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Err(e) = crate::pack_removal::remove_dir(root, dir, &name) {
+            println!("Warning: {} could not be removed: {e}", dir.display());
+        }
     }
 
     /// Download (or take from `from`) release `version`'s pack for `variant`, check it
@@ -1770,16 +1800,12 @@ mod full {
     ) -> Result<StagedPack, PackFailure> {
         let io = |e: std::io::Error| PackFailure::retry(format!("{}: {e}", root.display()));
         std::fs::create_dir_all(root).map_err(io)?;
-        let downloads = root.join(".download");
+        let downloads = root.join(BACKEND_DOWNLOAD.name(""));
         std::fs::create_dir_all(&downloads).map_err(io)?;
         // A stalled connection fails (and `pack::download` tries again) instead of
         // hanging. The read timeout is per read: no `.timeout()`, which would cap the
         // whole multi-gigabyte transfer.
-        let client = reqwest::Client::builder()
-            .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .read_timeout(std::time::Duration::from_secs(60))
-            .build()
+        let client = bunko_update::download_client(bunko_update::READ_TIMEOUT)
             .map_err(PackFailure::retry)?;
         // The attempts of the release reads: the signed manifest, the pack's parts, the
         // NVIDIA wheels.
@@ -1881,7 +1907,7 @@ mod full {
             }
         };
 
-        let staging = root.join(format!(".staging-{variant}"));
+        let staging = root.join(BACKEND_STAGING.name(variant));
         if staging.exists() {
             std::fs::remove_dir_all(&staging).map_err(io)?;
         }

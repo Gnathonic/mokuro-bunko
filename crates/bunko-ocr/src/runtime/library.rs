@@ -11,8 +11,10 @@
 //!   through `/proc/self/fd`, so nothing is written to disk. There is no other way: where
 //!   the kernel refuses the memory file, its executable mapping or `/proc`, the error says
 //!   which, and OCR with ONNX models is unavailable on that system.
-//! * Windows: it is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`, named by
-//!   version and digest. Before every load the file is opened with writes and deletion
+//! * Windows: it is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (the
+//!   portable zip: `data\runtime\onnxruntime\`, through `MOKURO_RUNTIME_CACHE`), named by
+//!   version and digest; once it is loaded, copies of other versions not written for a
+//!   month are deleted. Before every load the file is opened with writes and deletion
 //!   shared to nobody, checked against that digest through that handle, and held so until
 //!   it is loaded. It is loaded first with `LoadLibraryExW`, its dependencies (the C++
 //!   runtime DLLs) searched for only beside the program and in System32, and stays
@@ -92,6 +94,67 @@ mod embedded {
     #[cfg(windows)]
     pub(super) use windows::load;
 
+    /// The copies of other versions in the cache folder `dir` last written over a month
+    /// before `now`, and temporary copies over a day old that a stopped process left.
+    /// `current` is this version's file name. By age, so that two installed versions used
+    /// in turn do not write theirs again at every start.
+    #[cfg(any(test, windows))]
+    fn old_copies(
+        dir: &std::path::Path,
+        current: &str,
+        now: std::time::SystemTime,
+    ) -> Vec<std::path::PathBuf> {
+        const DAY: u64 = 24 * 3600;
+        // `onnxruntime-<version>-<16 hex digits>.dll`
+        let library = |n: &str| {
+            n.strip_prefix("onnxruntime-")
+                .and_then(|n| n.strip_suffix(".dll"))
+                .and_then(|n| n.rsplit_once('-'))
+                .is_some_and(|(v, digest)| {
+                    v.starts_with(|c: char| c.is_ascii_digit())
+                        && digest.len() == 16
+                        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        };
+        // `.<library>.<pid>.<nanoseconds>`
+        let temporary = |n: &str| {
+            let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            let mut parts = n.rsplitn(3, '.');
+            let (nanos, pid) = (parts.next(), parts.next());
+            nanos.is_some_and(number)
+                && pid.is_some_and(number)
+                && parts
+                    .next()
+                    .and_then(|n| n.strip_prefix('.'))
+                    .is_some_and(library)
+        };
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let days = if name != current && library(&name) {
+                    30
+                } else if temporary(&name) {
+                    1
+                } else {
+                    return false;
+                };
+                e.metadata().is_ok_and(|m| {
+                    m.is_file()
+                        && m.modified().is_ok_and(|t| {
+                            now.duration_since(t)
+                                .is_ok_and(|d| d.as_secs() >= days * DAY)
+                        })
+                })
+            })
+            .map(|e| e.path())
+            .collect();
+        out.sort();
+        out
+    }
+
     #[cfg(any(test, windows))]
     fn digest_matches(bytes: &[u8]) -> bool {
         use sha2::{Digest, Sha256};
@@ -156,7 +219,7 @@ mod embedded {
         use std::io::Read;
         use std::path::{Path, PathBuf};
 
-        use super::{LIB, SHA256, VERSION, digest_matches};
+        use super::{LIB, SHA256, VERSION, digest_matches, old_copies};
 
         /// The C++ runtime DLLs the library imports. They ship beside the program (the
         /// release zip) or come with Microsoft's Visual C++ Redistributable (System32).
@@ -168,13 +231,18 @@ mod embedded {
         ];
 
         pub(in super::super) fn load() -> Result<(), String> {
-            let dir = cache_dir().ok_or("LOCALAPPDATA is not set to a full path")?;
+            let dir = cache_dir()
+                .ok_or("neither MOKURO_RUNTIME_CACHE nor LOCALAPPDATA is set to a full path")?;
             // Held, with writes and deletion shared to nobody, until the library is loaded.
             let (path, held) = cache_file_in(&dir)?;
             restricted_load(&path)?;
             ort::init_from(&path).map(drop).map_err(|e| e.to_string())?;
             drop(held);
             tracing::debug!(path = %path.display(), "ONNX Runtime {VERSION} loaded");
+            // One that another process runs with cannot be deleted: Windows refuses it.
+            for old in old_copies(&dir, &file_name(), std::time::SystemTime::now()) {
+                let _ = std::fs::remove_file(old);
+            }
             Ok(())
         }
 
@@ -313,11 +381,25 @@ mod embedded {
                 .collect()
         }
 
-        /// `%LOCALAPPDATA%\mokuro-bunko\onnxruntime`, when LOCALAPPDATA is a full path.
+        /// The library's folder: `onnxruntime` in `MOKURO_RUNTIME_CACHE` (the portable
+        /// launcher sets it: nothing is written outside its folder), else in
+        /// `%LOCALAPPDATA%\mokuro-bunko`; when that is a full path.
         fn cache_dir() -> Option<PathBuf> {
-            let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-            base.is_absolute()
-                .then(|| base.join("mokuro-bunko").join("onnxruntime"))
+            cache_dir_from(
+                std::env::var_os("MOKURO_RUNTIME_CACHE"),
+                std::env::var_os("LOCALAPPDATA"),
+            )
+        }
+
+        pub(super) fn cache_dir_from(
+            cache: Option<std::ffi::OsString>,
+            local: Option<std::ffi::OsString>,
+        ) -> Option<PathBuf> {
+            let base = match cache.filter(|v| !v.is_empty()) {
+                Some(dir) => PathBuf::from(dir),
+                None => PathBuf::from(local?).join("mokuro-bunko"),
+            };
+            base.is_absolute().then(|| base.join("onnxruntime"))
         }
     }
 
@@ -329,6 +411,69 @@ mod embedded {
         #[test]
         fn carried_library_matches_its_digest() {
             assert!(digest_matches(LIB));
+        }
+
+        /// Another version's copy goes after a month, a stopped write's after a day; this
+        /// version's never, and nothing else in the folder either.
+        #[test]
+        fn old_copies_are_found_by_name_and_age() {
+            let dir = tempfile::tempdir().unwrap();
+            let current = "onnxruntime-1.28.0-00112233445566ff.dll";
+            for n in [
+                current,
+                "onnxruntime-1.27.0-aaaaaaaaaaaaaaaa.dll",
+                ".onnxruntime-1.28.0-00112233445566ff.dll.1234.5678",
+                "onnxruntime-mine.dll",
+                "onnxruntime.dll",
+                "notes.1.2",
+            ] {
+                std::fs::write(dir.path().join(n), b"x").unwrap();
+            }
+            let after = |days: u64| {
+                let now = std::time::SystemTime::now()
+                    + std::time::Duration::from_secs(days * 24 * 3600 + 60);
+                old_copies(dir.path(), current, now)
+            };
+            let temp = dir
+                .path()
+                .join(".onnxruntime-1.28.0-00112233445566ff.dll.1234.5678");
+            assert!(after(0).is_empty());
+            assert_eq!(after(1), std::slice::from_ref(&temp));
+            assert_eq!(after(29), std::slice::from_ref(&temp));
+            assert_eq!(
+                after(30),
+                [
+                    temp,
+                    dir.path().join("onnxruntime-1.27.0-aaaaaaaaaaaaaaaa.dll")
+                ]
+            );
+        }
+
+        /// Windows: the names written are the names swept, and the portable launcher's
+        /// folder comes before the user's.
+        #[cfg(windows)]
+        #[test]
+        fn the_cache_folder_and_its_names() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(windows::file_name()), b"x").unwrap();
+            let later =
+                std::time::SystemTime::now() + std::time::Duration::from_secs(40 * 24 * 3600);
+            assert_eq!(old_copies(dir.path(), "another", later).len(), 1);
+            assert!(old_copies(dir.path(), &windows::file_name(), later).is_empty());
+            let from = |cache: Option<&str>, local: Option<&str>| {
+                windows::cache_dir_from(cache.map(Into::into), local.map(Into::into))
+            };
+            let user = Some(r"C:\u\local");
+            assert_eq!(
+                from(None, user).unwrap(),
+                std::path::Path::new(r"C:\u\local\mokuro-bunko\onnxruntime")
+            );
+            assert_eq!(
+                from(Some(r"D:\b\data\runtime"), user).unwrap(),
+                std::path::Path::new(r"D:\b\data\runtime\onnxruntime")
+            );
+            assert_eq!(from(Some(""), user), from(None, user));
+            assert_eq!(from(Some("relative"), user), None);
         }
 
         /// Linux: the memory file holds the library; without /proc the error says that

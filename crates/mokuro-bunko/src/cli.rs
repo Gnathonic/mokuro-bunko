@@ -604,6 +604,15 @@ pub enum ModelsCmd {
         #[command(flatten)]
         target: OcrTargetArgs,
     },
+    /// Delete the models of earlier releases, which this one no longer uses. (A server or
+    /// a processor does the same at its first start on a new release.)
+    Prune {
+        /// Only say what would be deleted
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        target: OcrTargetArgs,
+    },
     /// Check the sha256 of every downloaded model.
     Verify {
         #[command(flatten)]

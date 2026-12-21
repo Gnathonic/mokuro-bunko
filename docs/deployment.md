@@ -237,6 +237,7 @@ mokuro-bunko models download                    # what the enabled generations n
 mokuro-bunko models download --engine hayai-nova
 mokuro-bunko models list                        # what exists and what is on disk
 mokuro-bunko models verify
+mokuro-bunko models prune --dry-run             # what earlier releases left; without the flag, delete it
 ```
 
 Sizes: hayai-nova about 0.3 GB at fp16/bf16 and 0.6 GB at fp32, paddle-manga

@@ -21,6 +21,7 @@ mod test_server;
 pub mod tools;
 
 use base64::Engine as _;
+use bunko_core::temp_names::{UPDATE_ARCHIVE, UPDATE_STAGING};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -95,6 +96,15 @@ pub struct Staged {
     archive: PathBuf,
 }
 
+/// Nobody installs it any more (discarded, or whoever waited for it is gone): the
+/// staging folder and the archive go.
+impl Drop for Staged {
+    fn drop(&mut self) {
+        self.unpacked.remove();
+        let _ = std::fs::remove_file(&self.archive);
+    }
+}
+
 impl Staged {
     /// Put the new release in place of the running one: the executable, the other
     /// copy of it in this install (Windows: the `mokuro-bunko.exe` /
@@ -115,13 +125,11 @@ impl Staged {
         if let Ok(p) = &plan {
             p.seal();
         }
-        r.map(|()| self.version)
+        r.map(|()| self.version.clone())
     }
 
-    pub fn discard(self) {
-        self.unpacked.remove();
-        let _ = std::fs::remove_file(&self.archive);
-    }
+    /// Throw it away (what dropping it does).
+    pub fn discard(self) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +406,39 @@ pub fn resolve_channel(setting: &str, version: &str) -> &'static str {
     }
 }
 
+/// How long a release download may go without a byte before it fails (and is tried
+/// again, or later). Per read, so a slow transfer of gigabytes is not cut short.
+pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The HTTP client for everything that comes from a release (manifests, executables,
+/// backend packs and their libraries). A peer that stays connected and stops sending
+/// ends in an error after `read` ([`READ_TIMEOUT`]), never in a wait for ever.
+pub fn download_client(read: std::time::Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(read)
+        .build()
+}
+
+/// Delete what updates that never finished left beside the running executable (their
+/// downloads and unpacked releases), at least a day old: a server and a processor may
+/// share the folder, and the other one's update may be under way.
+pub fn sweep_staging() {
+    if let Ok(exe) = current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        sweep_staging_in(dir, "", std::time::SystemTime::now());
+    }
+}
+
+/// [`sweep_staging`] of `dir` at `now`, but never `version`, which is being staged.
+fn sweep_staging_in(dir: &Path, version: &str, now: std::time::SystemTime) {
+    for row in [UPDATE_ARCHIVE, UPDATE_STAGING] {
+        row.sweep(dir, now, |v| v == version);
+    }
+}
+
 impl Updater {
     /// `flavor` is `full` or `lite`; `channel` is `stable`, `prerelease` or `auto`
     /// (see [`resolve_channel`]: this build's own channel).
@@ -406,13 +447,8 @@ impl Updater {
         channel: impl Into<String>,
         flavor: impl Into<String>,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
         Self {
-            client,
+            client: download_client(READ_TIMEOUT).unwrap_or_default(),
             manifest_url: manifest_url.into(),
             public_key: RELEASE_PUBLIC_KEY.into(),
             channel: resolve_channel(&channel.into(), bunko_core::VERSION).into(),
@@ -490,13 +526,27 @@ impl Updater {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(std::env::temp_dir);
-        if let Err(e) = auto::check_space(&dir, artifact.size.saturating_mul(4)) {
+        self.stage_in(&dir, manifest, &artifact, std::time::SystemTime::now())
+            .await
+    }
+
+    /// [`Updater::stage`] of `artifact` into the folder `dir`, first rid of what older
+    /// attempts left there.
+    async fn stage_in(
+        &self,
+        dir: &Path,
+        manifest: &Manifest,
+        artifact: &Artifact,
+        now: std::time::SystemTime,
+    ) -> Result<Staged, UpdateError> {
+        sweep_staging_in(dir, &manifest.version, now);
+        if let Err(e) = auto::check_space(dir, artifact.size.saturating_mul(4)) {
             return Err(UpdateError::NoSpace(e));
         }
-        let archive = dir.join(format!(".mokuro-bunko-update-{}.part", manifest.version));
-        let staging = dir.join(format!(".mokuro-bunko-update-{}.d", manifest.version));
+        let archive = dir.join(UPDATE_ARCHIVE.name(&manifest.version));
+        let staging = dir.join(UPDATE_STAGING.name(&manifest.version));
         let result = async {
-            self.download_verified(&artifact, &archive).await?;
+            self.download_verified(artifact, &archive).await?;
             let (a, kind, b, out) = (
                 archive.clone(),
                 layout::Kind::of(&artifact.url),
@@ -1158,6 +1208,105 @@ mod tests {
         );
         drop_backups(&plan);
         assert_eq!(names(&dir), ["mokuro-bunko", window]);
+    }
+
+    /// A release whose program is a bare file, on disk.
+    fn bare_release(dir: &Path, version: &str) -> (Manifest, Artifact) {
+        let program = dir.join("mokuro-bunko-new");
+        std::fs::write(&program, b"prog-2").unwrap();
+        let artifact = Artifact {
+            url: program.display().to_string(),
+            sha256: backend::sha256_file(&program).unwrap().0,
+            size: 6,
+            binary: "mokuro-bunko".into(),
+        };
+        let manifest = Manifest {
+            version: version.into(),
+            published_at: String::new(),
+            notes_url: String::new(),
+            artifacts: BTreeMap::new(),
+            docker: BTreeMap::new(),
+            backends: BTreeMap::new(),
+        };
+        (manifest, artifact)
+    }
+
+    /// What updates that never finished left beside the program goes when the next one is
+    /// staged; what is recent (another instance's update under way), the version being
+    /// staged and everything else there stays.
+    #[tokio::test]
+    async fn staging_a_release_deletes_what_older_attempts_left() {
+        let src = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        std::fs::write(dir.join("mokuro-bunko"), b"prog-1").unwrap();
+        std::fs::write(dir.join(".mokuro-bunko-previous"), b"prog-0").unwrap();
+        std::fs::create_dir_all(dir.join("data/library")).unwrap();
+        let leave = |v: &str| {
+            std::fs::create_dir_all(dir.join(format!(".mokuro-bunko-update-{v}.d/app"))).unwrap();
+            std::fs::write(dir.join(format!(".mokuro-bunko-update-{v}.part")), b"x").unwrap();
+        };
+        leave("0.0.1");
+        leave("0.0.2");
+        let (manifest, artifact) = bare_release(src.path(), "99.0.0");
+        let u = Updater::new("http://x", "stable", "lite");
+        let now = std::time::SystemTime::now();
+        // Minutes old: they stay, and the staged one goes when it is dropped.
+        let staged = u.stage_in(dir, &manifest, &artifact, now).await.unwrap();
+        assert!(staged.binary.is_file());
+        assert_eq!(names(dir).len(), 3 + 4 + 1);
+        drop(staged);
+        assert_eq!(names(dir).len(), 3 + 4, "{:?}", names(dir));
+        // Two days old: only the new one is there, then nothing of it either.
+        let later = now + std::time::Duration::from_secs(2 * 24 * 3600);
+        let staged = u.stage_in(dir, &manifest, &artifact, later).await.unwrap();
+        assert_eq!(
+            names(dir),
+            [
+                ".mokuro-bunko-previous",
+                ".mokuro-bunko-update-99.0.0.d",
+                "data",
+                "mokuro-bunko"
+            ]
+        );
+        staged.discard();
+        assert_eq!(
+            names(dir),
+            [".mokuro-bunko-previous", "data", "mokuro-bunko"]
+        );
+    }
+
+    /// A peer that keeps the connection and stops sending ends the check and the
+    /// download with an error within the client's read timeout.
+    #[tokio::test]
+    async fn a_stalled_transfer_fails_instead_of_waiting_for_ever() {
+        use crate::test_server::{Reply, Server};
+        use std::time::Duration;
+        let bound = Duration::from_secs(20);
+        let server = Server::file(vec![b'x'; 4096], vec![Reply::Stall]).await;
+        let mut u = Updater::new(server.url(), "stable", "lite");
+        assert!(
+            format!("{:?}", u.client()).contains("read_timeout: 60s"),
+            "every updater has the limit: {:?}",
+            u.client()
+        );
+        u.client = download_client(Duration::from_millis(200)).unwrap();
+        let status = tokio::time::timeout(bound, u.check())
+            .await
+            .expect("the check ends");
+        assert!(status.error.is_some(), "{status:?}");
+        let d = tempfile::tempdir().unwrap();
+        let (manifest, mut artifact) = bare_release(d.path(), "99.0.0");
+        artifact.url = server.url();
+        let dir = d.path().join("program");
+        std::fs::create_dir(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        let e = tokio::time::timeout(bound, u.stage_in(&dir, &manifest, &artifact, now))
+            .await
+            .expect("the download ends")
+            .unwrap_err();
+        assert!(matches!(e, UpdateError::Http(_)), "{e}");
+        assert!(names(&dir).is_empty(), "nothing stays: {:?}", names(&dir));
     }
 
     #[test]

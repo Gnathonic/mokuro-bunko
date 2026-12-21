@@ -150,7 +150,9 @@ Why these choices:
   anything asks for ONNX Runtime: on Linux from a memory file (`memfd_create`, opened
   through `/proc/self/fd`; where the kernel refuses either, the error says which and OCR
   with ONNX models is unavailable there, with no fallback), on Windows from
-  `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (held open against writes and deletion
+  `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (the portable zip's launcher names its own
+  `data\runtime\` in `MOKURO_RUNTIME_CACHE`; copies of other versions go a month after they
+  were written) (held open against writes and deletion
   from its digest check until it is loaded, loaded first with `LoadLibraryExW` searching
   only the program's folder and System32 for its C++ runtime DLLs, which the zip bundles
   beside the program). So
@@ -559,7 +561,8 @@ worker (which has the pack open) is gone, the binary and the pack switch togethe
 worker starting meanwhile (a worker still running after 90 s fails the attempt with
 nothing switched; it is tried again later), the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
 new release's pack has loaded after the restart (`install-ocr --probe` in a child), and
-rolled back together when it does not. Opt-in automatic updates (`update.auto`,
+rolled back together when it does not. The marker (`.update.json`) stays until that is
+settled, so a start stopped halfway leaves it to the next. Opt-in automatic updates (`update.auto`,
 `processor.auto_update`) do the same unattended at a quiet moment
 (docs/configuration.md "Automatic updates"); a version's manifest is derived from
 `update.manifest_url` (`…/releases/download/v<ver>/release.json`), so a mirror must keep
@@ -959,7 +962,11 @@ with a `processor.yaml` and no library configuration.
    the parts into `<storage>/backends/.download/` (resuming), unpacks into
    `.staging-<variant>`, verifies, fetches the `external` wheels from PyPI (resuming,
    sha256-checked) and unpacks just the listed files, creates the links, swaps the
-   staging dir into place, removes older packs of the variant and the downloads.
+   staging dir into place, removes older packs of the variant and the downloads. What a
+   stopped one leaves is swept at each start and with This server's Remove, under the
+   install lock (`pack_removal::sweep`; the temporary names are one table,
+   `bunko_core::temp_names`): the downloads and the staging only when no install goes on
+   from them, never a pack an update marker names, and unknown folders are only logged.
 3. Checks the pack's host libraries (`ldconfig -p` + library dirs) and prints the
    package names for what is missing (Debian/Ubuntu and Arch).
 4. `models download` (skip with `--no-models`): the files of the enabled generations

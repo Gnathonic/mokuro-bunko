@@ -72,7 +72,11 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
             library: Some(library),
             reason: String::new(),
         };
-        crate::pack_removal::at_start(&target.backends_dir(), local_on);
+        crate::pack_removal::at_start(
+            &target.backends_dir(),
+            local_on,
+            &crate::ocr_target::storages_here(&config.storage.base_path),
+        );
     }
     let flavor = crate::update_flavor();
     // An automatic update the previous run made: check the new release's OCR backend
@@ -88,9 +92,8 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
                 Ok(())
             }
         });
-    if started.proven {
-        crate::autoupdate::prune_models(&config.storage.base_path);
-    }
+    #[cfg(feature = "ocr")]
+    crate::model_prune::at_start(&config.storage.base_path);
     if config.update.auto && bunko_update::InstallKind::detect().can_apply() {
         info!(
             "Automatic updates are on (update.auto): a newer release on the {} channel installs itself when nothing is running",
@@ -112,7 +115,7 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
     release_installer.wait_for_worker(worker.clone());
     let installer: std::sync::Arc<dyn bunko_update::auto::ReleaseInstaller> =
         std::sync::Arc::new(release_installer);
-    runtime
+    let served = runtime
         .block_on(async move {
             info!("mokuro-bunko {} ({flavor})", bunko_core::VERSION);
             info!("Storage path: {}", config.storage.base_path.display());
@@ -244,14 +247,17 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
                     .restart_requested
                     .load(std::sync::atomic::Ordering::SeqCst),
             )
-        })
-        .and_then(|restart| {
-            if restart {
-                info!("Restarting into the updated binary");
-                bunko_update::restart()?;
-            }
-            Ok(())
-        })
+        });
+    // A stop does not wait for an update being installed, but it does for its switch:
+    // held to the end of this process, so that none begins either.
+    let _no_switch = crate::autoupdate::no_switch();
+    served.and_then(|restart| {
+        if restart {
+            info!("Restarting into the updated binary");
+            bunko_update::restart()?;
+        }
+        Ok(())
+    })
 }
 
 /// The config file this server saves to, for a message.

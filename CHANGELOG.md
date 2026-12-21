@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+### Added
+- **`mokuro-bunko models prune` deletes the models of earlier releases.** With
+  `--dry-run` it only lists them, and `models list` says how much space they take.
+
+### Fixed
+- **Old models no longer stay on disk after an update.** Model files a new release no
+  longer uses were deleted only when Bunko had installed the update itself. Now the
+  first start of a new release deletes them on every install, also on Docker and when
+  you replaced the files by hand, on a server and on a processor. Only files Bunko
+  downloaded itself are deleted; anything else in the models folder stays and is named
+  in the log.
+- **Unfinished downloads no longer take space for good.** Partly downloaded or partly
+  unpacked models that nothing goes on with are deleted when they are old.
+- **A stopped OCR install or update no longer leaves its files behind.** The next start
+  deletes them from the backends folder and beside the program, and Remove on the admin
+  page's This server card now deletes and counts them too. A pack that is still needed
+  stays. If an interrupted install had moved your only working OCR pack away, the next
+  start puts it back.
+- **Stopping the server during the first start after an update is safe.** The next
+  start checks the update again, and can still go back to the previous release. That
+  check no longer waits for ever when a graphics driver hangs.
+- **A stalled connection no longer blocks updates or stopping the server.** An update
+  check or download that gets no more data fails and is tried again later, and the
+  server stops without waiting for it. An automatic update that finds no quiet moment
+  for hours lets new OCR work start again and tries later.
+- **Windows: old copies of ONNX Runtime are deleted, and the portable version keeps its
+  copy in its own `data` folder.**
+- **Replacing a compiled model package (`.pt2`) in your own models folder no longer
+  leaves the unpacked copy of the old one behind.**
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

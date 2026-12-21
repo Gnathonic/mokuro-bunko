@@ -20,5 +20,6 @@ if not defined MOKURO_INSTALL_KIND set "MOKURO_INSTALL_KIND=self"
 if exist "%MB_ROOT%PORTABLE.txt" (
     if not defined MOKURO_CONFIG set "MOKURO_CONFIG=%MB_ROOT%data\config.yaml"
     if not defined MOKURO_STORAGE set "MOKURO_STORAGE=%MB_ROOT%data"
+    if not defined MOKURO_RUNTIME_CACHE set "MOKURO_RUNTIME_CACHE=%MB_ROOT%data\runtime"
     if not exist "%MB_ROOT%data" mkdir "%MB_ROOT%data"
 )

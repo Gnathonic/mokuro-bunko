@@ -1,4 +1,4 @@
-//! `models list|download|verify` (full build): the ONNX model store under
+//! `models list|download|prune|verify` (full build): the ONNX model store under
 //! `<storage>/models/` (ARCHITECTURE §7), over `bunko-ocr`'s `ModelStore` and its
 //! builtin manifest (PP-OCR pinned on Hugging Face, hayai-nova / paddle-manga from the
 //! `models-v1` release). `MOKURO_MODELS_DIR` names a directory used instead of the store
@@ -29,6 +29,15 @@ pub fn run(ctx: &Ctx, cmd: ModelsCmd) -> CmdResult {
             let target = ocr_target::resolve(ctx, target.processor)?;
             println!("{}", target.describe());
             download(&target, engine.as_deref())
+        }
+        ModelsCmd::Prune { dry_run, target } => {
+            let target = ocr_target::resolve(ctx, target.processor)?;
+            println!("{}", target.describe());
+            prune(
+                &target.storage,
+                &target.engine_config(Backend::Auto).store(),
+                dry_run,
+            )
         }
         ModelsCmd::Verify { target } => {
             let target = ocr_target::resolve(ctx, target.processor)?;
@@ -73,6 +82,13 @@ fn list(target: &OcrTarget) -> CmdResult {
             );
         }
     }
+    let old = store.unreferenced().size();
+    if old > 0 {
+        println!(
+            "Models of earlier releases: {} ('mokuro-bunko models prune' deletes them)",
+            size(old)
+        );
+    }
     if plan.total.to_download > 0 {
         println!(
             "Missing: {} (downloaded on first use{}; or run 'mokuro-bunko models download')",
@@ -83,6 +99,43 @@ fn list(target: &OcrTarget) -> CmdResult {
                 " — but downloads are off here"
             }
         );
+    }
+    Ok(())
+}
+
+/// `models prune`: the models of earlier releases, deleted (or, `dry_run`, listed).
+fn prune(storage: &std::path::Path, store: &ModelStore, dry_run: bool) -> CmdResult {
+    if let Some(v) = crate::model_prune::newer_release(storage) {
+        return Err(Fail::msg(format!(
+            "A newer release ({v}) uses this models folder: run its 'models prune' instead"
+        )));
+    }
+    if bunko_update::auto::Marker::path(storage).exists() {
+        return Err(Fail::msg(
+            "An update of this storage is not finished: start the server or processor first",
+        ));
+    }
+    let found = store.unreferenced();
+    let bytes = found.size();
+    let removed = if dry_run { found.files } else { store.prune() };
+    let verb = if dry_run { "would delete" } else { "deleted" };
+    for p in &removed {
+        println!("  {verb} {}", p.display());
+    }
+    for p in &found.unknown {
+        println!("  kept (not one of this program's) {}", p.display());
+    }
+    if removed.is_empty() {
+        println!("No models of earlier releases here.");
+    } else {
+        println!(
+            "{}: {}",
+            if dry_run { "To free" } else { "Freed" },
+            size(bytes)
+        );
+    }
+    if !dry_run {
+        store.sweep_partials(std::time::SystemTime::now());
     }
     Ok(())
 }
@@ -1026,6 +1079,10 @@ fn download_in(
 ) -> CmdResult {
     if open_backend {
         bunko_engines::runtime::init();
+    }
+    // What a download nobody goes on with left (a changed setting, a stopped install).
+    for p in store.sweep_partials(std::time::SystemTime::now()) {
+        println!("  deleted {} (unfinished, old)", p.display());
     }
     let (rows, refused) = split_refused(wanted_rows(target, engine), refuse);
     for e in &refused {
