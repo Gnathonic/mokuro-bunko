@@ -1,7 +1,7 @@
 // The specs' view of the cloud's files: `node --test e2e/rig/` in interop/.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { cloudFile, cloudFiles } from './cloud-direct.mjs';
@@ -49,8 +49,9 @@ test('one copy, or none', async () => {
     assert.equal(await cloudFile(fakeRig(rows), 'profiles.json'), null);
 });
 
-test("a folder library's files are the folder's own, Bunko's trash left out", async () => {
+test("a folder library's files are the folder's own, Bunko's trash left out", async (t) => {
     const root = mkdtempSync(path.join(tmpdir(), 'rig-folder-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
     const put = (rel, text) => {
         mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
         writeFileSync(path.join(root, rel), text);

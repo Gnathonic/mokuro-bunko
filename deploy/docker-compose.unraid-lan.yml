@@ -25,3 +25,9 @@ services:
               count: all
               capabilities: [gpu]
     restart: unless-stopped
+    # What `docker logs` keeps: at most three files of 10 MB.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

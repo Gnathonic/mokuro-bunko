@@ -10,8 +10,9 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  async function api(method, path, body) {
-    const opts = { method: method, headers: {} };
+  // `signal`: a poll's (_static/poll.js).
+  async function api(method, path, body, signal) {
+    const opts = { method: method, headers: {}, signal: signal };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -20,6 +21,7 @@
     try {
       resp = await fetch(path, opts);
     } catch (e) {
+      if (e.name === 'AbortError') throw e;
       throw new Error('This app is not running any more. Start it again from the tray or with `mokuro-bunko gui`.');
     }
     let data = {};
@@ -33,7 +35,7 @@
     return data;
   }
 
-  const get = (p) => api('GET', p);
+  const get = (p, signal) => api('GET', p, undefined, signal);
   const post = (p, b) => api('POST', p, b === undefined ? {} : b);
 
   let infoCache = null;
@@ -95,7 +97,7 @@
 
   // Keep the `gui` command from closing while a page is open.
   function heartbeat() {
-    setInterval(() => { fetch('/app/api/ping').catch(() => {}); }, 60000);
+    window.mokuroPoll((signal) => fetch('/app/api/ping', { signal }), { every: 60000, whileHidden: true });
   }
 
   function setBusy(btn, busy, label) {

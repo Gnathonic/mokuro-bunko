@@ -66,6 +66,7 @@ processor:
   # processor on the same storage refuses to start.
   # Defaults to $XDG_DATA_HOME/mokuro-bunko-processor (~/.local/share/...)
   # on Linux and macOS, and %LOCALAPPDATA%\mokuro-bunko-processor on Windows.
+  # In the Docker images: /data/mokuro-bunko-processor, in the /data volume.
   # storage: /data/mokuro-bunko-processor
   # RAM the queued archives may use: the volume being read and the one on
   # deck, across all sessions. On Linux they are held as in-memory files

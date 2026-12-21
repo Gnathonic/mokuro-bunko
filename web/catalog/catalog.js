@@ -12,7 +12,7 @@ let filteredVolumes = [];
 let readerUrl = 'https://reader.mokuro.app';
 let serverReaderUrl = 'https://reader.mokuro.app';
 let ocrStatus = { active: false };
-let ocrStatusTimer = null;
+let ocrStatusPoll = null;
 let ocrEtaTickTimer = null;
 let lastOcrStatusReceivedAtMs = 0;
 // Root-view state, preserved across a series visit and restored on the way back.
@@ -438,30 +438,30 @@ async function loadCatalog() {
 }
 
 function startOcrStatusPolling() {
-    if (ocrStatusTimer) clearInterval(ocrStatusTimer);
-    ocrStatusTimer = setInterval(refreshOcrStatus, 2000);
+    if (ocrStatusPoll) ocrStatusPoll.stop();
+    // Only a series' cards show it.
+    ocrStatusPoll = mokuroPoll(refreshOcrStatus, {
+        every: 2000, when: () => currentView === 'series', timeout: 10000,
+    });
 }
 
 function startEtaTicker() {
     if (ocrEtaTickTimer) clearInterval(ocrEtaTickTimer);
-    ocrEtaTickTimer = setInterval(() => {
+    ocrEtaTickTimer = setInterval(() => { // repaint only
         if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
             updateVolumeOcrBadges();
         }
     }, 1000);
 }
 
-async function refreshOcrStatus() {
-    try {
-        const response = await fetch(API_BASE + '/ocr-status');
-        if (!response.ok) return;
-        ocrStatus = await response.json();
-        lastOcrStatusReceivedAtMs = Date.now();
-        if (currentView === 'series') {
-            updateVolumeOcrBadges();
-        }
-    } catch (_) {
-        // Ignore transient polling errors.
+// Throws when there is no answer: the poll asks less often then.
+async function refreshOcrStatus(signal) {
+    const response = await fetch(API_BASE + '/ocr-status', { signal });
+    if (!response.ok) throw new Error('status ' + response.status);
+    ocrStatus = await response.json();
+    lastOcrStatusReceivedAtMs = Date.now();
+    if (currentView === 'series') {
+        updateVolumeOcrBadges();
     }
 }
 
@@ -599,6 +599,7 @@ async function openSeries(seriesName, fromPopState) {
         updateToolbarForView();
         window.scrollTo(0, 0);
         renderVolumes();
+        if (ocrStatusPoll) ocrStatusPoll.now();
 
         if (!fromPopState) {
             history.pushState({ series: seriesName }, '', window.location.pathname + window.location.search + '#' + encodeURIComponent(seriesName));

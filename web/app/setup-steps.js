@@ -127,20 +127,19 @@
   // Follow the started instance's OCR install on the last page (until it ends or
   // the setup app closes).
   function watchInstall(el, slot) {
-    let timer = null;
-    async function tick() {
+    async function tick(signal) {
       let s = null;
-      try { s = await get('/app/api/instances/' + slot + '/status'); } catch (_) { /* not up yet */ }
+      try { s = await get('/app/api/instances/' + slot + '/status', signal); } catch (_) { /* not up yet */ }
       const line = s && installLine(s.install);
       el.hidden = !line;
       if (line) {
         el.className = 'result ' + (line.bad ? 'result--bad' : line.ok ? 'result--ok' : 'result--wait') + ' mt-2';
         el.textContent = line.text.replace('The server', slot === 'processor' ? 'The processor' : 'The server');
       }
-      if (s && s.install && s.install.state !== 'running') { clearInterval(timer); timer = null; }
+      if (s && s.install && s.install.state !== 'running') poll.stop();
+      return !!s;
     }
-    tick();
-    timer = setInterval(tick, 2000);
+    const poll = window.mokuroPoll(tick, { every: 2000, first: 0, maxEvery: 10000 });
   }
 
   // Wait for `check()` to give a truthy value (every half second, up to `secs`).

@@ -535,3 +535,33 @@ fn portable_copy_keeps_its_data_next_to_it() {
         "{pinned}"
     );
 }
+
+/// The harness's own promise (`Env::std_cmd`): what a test starts ends with it, even when
+/// no `Drop` runs, and keeps its temporary files in the test's folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_ends_with_the_test_that_started_it() {
+    use std::os::unix::process::ExitStatusExt;
+    let env = Env::new();
+    env.write_config("server:\n  host: \"127.0.0.1\"\n  port: 0\nupdate:\n  check: false\n");
+    let mut cmd = env.std_cmd();
+    let tmp = cmd.get_envs().find(|(k, _)| *k == "TMPDIR");
+    assert_eq!(tmp.unwrap().1, Some(env.root().as_os_str()));
+    cmd.arg("serve");
+    // The test's thread ends without stopping its server.
+    let test = std::thread::spawn(move || common::serve(cmd, env.root().join("log")).0);
+    let mut server = std::mem::ManuallyDrop::new(test.join().unwrap());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = server.child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > end {
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+            panic!("the server outlived the thread that started it");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(9), "{status}");
+}

@@ -109,12 +109,15 @@ impl Server {
             .env("MOKURO_OCR_AUTO_INSTALL", "false")
             .env("MOKURO_MODELS_DOWNLOAD", "0")
             .env("MOKURO_TEST_OCR_WORKER", fake.to_string())
+            .env("MOKURO_TEST_CORE_PATTERN", "core.%p")
             .stdout(out.try_clone().unwrap())
             .stderr(out)
             .stdin(Stdio::null());
         if let Some(ms) = idle_ms {
             cmd.env("MOKURO_TEST_OCR_WORKER_IDLE_MS", ms.to_string());
         }
+        #[cfg(target_os = "linux")]
+        allow_core_files(&mut cmd);
         let child = Running(cmd.spawn().unwrap());
         let mut s = Server {
             child,
@@ -326,6 +329,33 @@ fn parent_of(pid: u32) -> Option<u32> {
     stat_field(&stat, 1)?.parse().ok()
 }
 
+/// Start `cmd` with core files allowed, whatever this test run's own limit is.
+#[cfg(target_os = "linux")]
+fn allow_core_files(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getrlimit and setrlimit on a local between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut l: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_CORE, &mut l);
+            l.rlim_cur = l.rlim_max;
+            libc::setrlimit(libc::RLIMIT_CORE, &l);
+            Ok(())
+        });
+    }
+}
+
+/// The soft limit on a process's core file, as `/proc/<pid>/limits` shows it.
+#[cfg(target_os = "linux")]
+fn core_limit(pid: u32) -> String {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max core file size"))
+        .unwrap();
+    line.split_whitespace().next().unwrap().to_string()
+}
+
 /// Whether this kernel has transparent huge pages at all.
 #[cfg(target_os = "linux")]
 fn thp_supported() -> bool {
@@ -492,6 +522,10 @@ fn a_held_volume_runs_in_a_worker_child_not_in_the_server() {
         assert!(threads.is_empty(), "OCR threads in the server: {threads:?}");
         let maps = backend_maps(s.pid());
         assert!(maps.is_empty(), "the server maps an OCR backend: {maps:?}");
+        // A crash in either leaves no core file beside the library (core_dumps.rs).
+        for pid in [s.pid(), worker] {
+            assert_eq!(core_limit(pid), "0", "process {pid}");
+        }
         // The server turns transparent huge pages off for itself (memory.rs), a setting
         // its children inherit across exec; the worker turns them back on. (A kernel
         // without THP shows both off.)

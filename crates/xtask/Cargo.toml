@@ -44,7 +44,13 @@ tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rpassword = { version = "7", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Children that end with xtask (src/children.rs).
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
+# docker: the compose files' own checks.
+serde_yaml_ng.workspace = true
 # live: the refresh, check and MEGA paths of live-auth against the cloud simulator.
 bunko-cloudsim = { path = "../bunko-cloudsim" }

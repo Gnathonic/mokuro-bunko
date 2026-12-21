@@ -6,7 +6,7 @@
   const $ = (id) => document.getElementById(id);
   const SECTIONS = ['processor', 'ocr', 'logs', 'doctor', 'update'];
   const loaded = {};
-  let followTimer = null;
+  let follow = null;
 
   function current() {
     const m = location.pathname.match(/^\/app\/settings\/([a-z-]+)/);
@@ -22,7 +22,7 @@
       if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
     if (push) history.pushState({ section: section }, '', '/app/settings/' + section);
-    if (section !== 'logs' && followTimer) { clearInterval(followTimer); followTimer = null; $('log-follow').checked = false; }
+    if (section !== 'logs' && follow) { follow.stop(); follow = null; $('log-follow').checked = false; }
     if (!loaded[section]) {
       loaded[section] = true;
       (LOADERS[section] || (() => {}))();
@@ -188,17 +188,21 @@
     } catch (e) { $('log-text').textContent = e.message; }
   }
 
-  async function tail() {
+  async function tail(signal) {
     const id = $('log-file').value;
     if (!id) return;
     const pre = $('log-text');
     try {
-      const t = await get('/app/api/logs/tail?lines=400&id=' + encodeURIComponent(id));
+      const t = await get('/app/api/logs/tail?lines=400&id=' + encodeURIComponent(id), signal);
       const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
       pre.textContent = t.text || '(empty)';
       if (atEnd || !pre.dataset.seen) pre.scrollTop = pre.scrollHeight;
       pre.dataset.seen = '1';
-    } catch (e) { pre.textContent = e.message; }
+    } catch (e) {
+      if (e.name === 'AbortError') return false;
+      pre.textContent = e.message;
+      return false;
+    }
   }
 
   // ---- update -----------------------------------------------------------
@@ -277,8 +281,8 @@
     $('log-file').onchange = () => { delete $('log-text').dataset.seen; tail(); };
     $('log-refresh').onclick = loadLogs;
     $('log-follow').onchange = () => {
-      if (followTimer) { clearInterval(followTimer); followTimer = null; }
-      if ($('log-follow').checked) followTimer = setInterval(tail, 3000);
+      if (follow) { follow.stop(); follow = null; }
+      if ($('log-follow').checked) follow = window.mokuroPoll(tail, { every: 3000 });
     };
     $('update-check').onclick = loadUpdate;
     $('update-auto-proc').onchange = saveAutoProcessor;

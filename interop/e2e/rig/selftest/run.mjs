@@ -22,7 +22,14 @@ try {
         stdio: 'inherit',
         env: { ...process.env, RIG_SUITE: 'selftest', RIG_PW_JSON: json },
     });
-    if (run.status !== 0) process.exit(run.status ?? 1);
+    // Never process.exit() in here: it skips the `finally` and leaves the folder.
+    if (run.status !== 0) process.exitCode = run.status ?? 1;
+    else checkSkips();
+} finally {
+    rmSync(dir, { recursive: true, force: true });
+}
+
+function checkSkips() {
     const skipped = [];
     const walk = (suite, titles) => {
         for (const spec of suite.specs ?? []) {
@@ -39,8 +46,6 @@ try {
         console.error(
             `selftest: skipped unexpectedly: ${JSON.stringify(unexpected)}; did not skip: ${JSON.stringify(missing)}`,
         );
-        process.exit(1);
+        process.exitCode = 1;
     }
-} finally {
-    rmSync(dir, { recursive: true, force: true });
 }

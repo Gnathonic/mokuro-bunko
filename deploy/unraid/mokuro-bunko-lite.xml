@@ -14,7 +14,7 @@
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/Gnathonic/mokuro-bunko/main/deploy/unraid/mokuro-bunko-lite.xml</TemplateURL>
   <Icon/>
-  <ExtraParams/>
+  <ExtraParams>--log-driver=json-file --log-opt max-size=10m --log-opt max-file=3</ExtraParams>
   <PostArgs/>
   <CPUset/>
   <DateInstalled>0</DateInstalled>

@@ -297,6 +297,8 @@
   // the last update, so a stalled engine shows as stalled. With reduced
   // motion there is no extrapolation at all.
 
+  // Only lanes on the page: render() drops those it took off it. Not tick(), which a
+  // hidden page skips while it goes on rendering.
   var live = [];
 
   function track(node, job) {
@@ -403,7 +405,6 @@
 
   function tick() {
     if (document.hidden) return;
-    live = live.filter(function (node) { return node.isConnected; });
     live.forEach(paint);
   }
 
@@ -1406,6 +1407,7 @@
     setText($backend, backendLabel(data.backend) + (data.backend_installing ? " (installing)" : ""));
     renderRunOrder(data.generations, data.run_order);
     renderMachines(data);
+    live = live.filter(function (node) { return node.isConnected; });
     renderHeldRows(data.held_rows);
     renderSpeed(data);
     renderPending(data);
@@ -1478,7 +1480,7 @@
   });
 
   function init() {
-    setInterval(tick, TICK_MS);
+    setInterval(tick, TICK_MS); // repaint only
     fetch("queue/api/config")
       .then(function (r) { return r.json(); })
       .then(function (cfg) {

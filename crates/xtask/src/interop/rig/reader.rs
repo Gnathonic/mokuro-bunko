@@ -4,6 +4,7 @@
 //! served by `vite preview` on a port the rig picks.
 
 use super::ReaderSource;
+use crate::children::Tied;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -78,6 +79,8 @@ pub fn checkout(src: &ReaderSource, cache: &Path) -> Result<Checkout> {
         ReaderSource::Ref(sha) => {
             let repo = std::env::var("MOKURO_READER_REPO").unwrap_or_else(|_| READER_REPO.into());
             let dir = cache.join(sha);
+            // Before anything looks at the folder: another run's clean-up leaves it.
+            mark_used(cache, sha)?;
             fetch(&repo, sha, &dir)?;
             Ok(Checkout {
                 dir,
@@ -109,6 +112,88 @@ fn fetch(repo: &str, sha: &str, dir: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::rename(&part, dir)?;
     Ok(())
+}
+
+/// How long a cached checkout or tool nothing used is kept.
+pub const UNUSED_FOR: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// Note in `<cache>/used/<name>` that `name` is used now.
+pub fn mark_used(cache: &Path, name: &str) -> Result<()> {
+    let used = cache.join("used");
+    std::fs::create_dir_all(&used)?;
+    std::fs::write(used.join(name), b"")?;
+    Ok(())
+}
+
+/// Delete the entries of `cache` that are `ours` by their whole name, that `as_made`
+/// finds as this program made them, and that no run used for [`UNUSED_FOR`]: counted from
+/// [`mark_used`]'s note, which one without any gets now. Never `keep`, never a link. A
+/// folder is renamed to `<name>.part` first: half deleted it must not pass for the whole.
+/// Being wrong costs a download. Answers what it deleted.
+pub fn prune(
+    cache: &Path,
+    keep: &str,
+    ours: impl Fn(&str) -> bool,
+    as_made: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    let mut gone = Vec::new();
+    for e in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let base = name.strip_suffix(".part").unwrap_or(&name);
+        // Not the link's target's: `DirEntry::metadata` does not follow.
+        let Ok(meta) = e.metadata() else { continue };
+        if base == keep || !ours(base) || meta.file_type().is_symlink() {
+            continue;
+        }
+        let note = cache.join("used").join(base);
+        let Ok(last) = std::fs::metadata(&note).and_then(|m| m.modified()) else {
+            let _ = mark_used(cache, base);
+            continue;
+        };
+        if last.elapsed().unwrap_or_default() < UNUSED_FOR {
+            continue;
+        }
+        let path = e.path();
+        // A `.part` is an unfinished fetch or deletion.
+        if name == base && !as_made(&path) {
+            eprintln!(
+                "{}: not used for a while, kept: it was changed",
+                path.display()
+            );
+            continue;
+        }
+        let removed = if meta.is_dir() {
+            let part = cache.join(format!("{base}.part"));
+            (path == part || std::fs::rename(&path, &part).is_ok())
+                && std::fs::remove_dir_all(&part).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if removed {
+            let _ = std::fs::remove_file(&note);
+            gone.push(name);
+        }
+    }
+    gone
+}
+
+/// Delete the reader checkouts beside `co` that no run used for a while, with the
+/// record of their builds.
+pub fn prune_checkouts(cache: &Path, co: &Checkout) {
+    let sha = |n: &str| super::parse_reader_ref(n).is_ok_and(|s| s == n);
+    // Someone may have worked in one: any edit, new file, commit, branch or stash keeps it.
+    let as_fetched = |dir: &Path| {
+        dir.join(".git").is_dir()
+            && head(dir).is_ok_and(|h| dir.file_name().is_some_and(|n| n == h.as_str()))
+            && dirty_tree_hash(dir).is_ok_and(|d| d.is_none())
+            && git(dir, &["for-each-ref"]).is_ok_and(|refs| refs.is_empty())
+    };
+    for name in prune(cache, &co.head, sha, as_fetched) {
+        eprintln!("reader {name}: not used for two weeks, deleted");
+        let _ = std::fs::remove_file(stamp_path(&cache.join("stamps"), &cache.join(&name)));
+    }
 }
 
 /// A hash of every uncommitted change (tracked edits, staged or not, and untracked
@@ -384,8 +469,7 @@ impl Preview {
     pub fn start(dir: &Path, port: u16, log: &Path) -> Result<Preview> {
         let file = std::fs::File::create(log)?;
         // node runs vite itself, in the rig's process group: Ctrl-C reaches it as it
-        // reaches every other party, and the rig (which installs no signal handler)
-        // never leaves it serving. Through npx it would be a grandchild, which only a
+        // reaches every other party. Through npx it would be a grandchild, which only a
         // group of its own let the rig stop, and that group is what Ctrl-C missed.
         let mut cmd = Command::new("node");
         cmd.arg(vite_bin(dir)?)
@@ -393,7 +477,8 @@ impl Preview {
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
-            .stderr(file);
+            .stderr(file)
+            .tied();
         let version_file = dir.join(".svelte-kit/output/client").join(VERSION_FILE);
         let version = std::fs::read(&version_file)
             .with_context(|| format!("{} (is the reader built?)", version_file.display()))?;
@@ -754,5 +839,87 @@ mod tests {
                 "--strictPort"
             ]
         );
+    }
+
+    /// Set the times of `path` (a file or, on Unix, a folder) `days` back.
+    #[cfg(unix)]
+    fn age(path: &Path, days: u64) {
+        let t = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+        std::fs::File::open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    /// Commit after commit is pinned: the cache holds the one in use and those of the
+    /// last two weeks. One somebody worked in stays, whatever its age.
+    #[cfg(unix)]
+    #[test]
+    fn checkouts_nobody_uses_are_deleted_and_nothing_else_is() {
+        let (src, first) = repo();
+        let mut shas = vec![first];
+        for n in 1..7 {
+            std::fs::write(src.path().join("n.txt"), n.to_string()).unwrap();
+            sh(src.path(), &["add", "."]);
+            sh(src.path(), &["commit", "-q", "-m", "next"]);
+            shas.push(head(src.path()).unwrap());
+        }
+        let [old, recent, now, unnoted, edited, stashed, moved] = shas.try_into().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("reader");
+        let stamps = cache.join("stamps");
+        std::fs::create_dir_all(&stamps).unwrap();
+        let url = format!("file://{}", src.path().display());
+        for sha in [&old, &recent, &now, &unnoted, &edited, &stashed, &moved] {
+            fetch(&url, sha, &cache.join(sha)).unwrap();
+            std::fs::write(stamp_path(&stamps, &cache.join(sha)), "{}").unwrap();
+            if sha != &unnoted {
+                mark_used(&cache, sha).unwrap();
+                age(&cache.join("used").join(sha), 15);
+            }
+            age(&cache.join(sha), 60);
+        }
+        age(&cache.join("used").join(&recent), 7);
+        // Somebody's work: a new file, a stash, a commit.
+        std::fs::write(cache.join(&edited).join("mine.txt"), "mine").unwrap();
+        std::fs::write(cache.join(&stashed).join("package.json"), "mine").unwrap();
+        sh(&cache.join(&stashed), &["stash", "-q"]);
+        std::fs::write(cache.join(&moved).join("mine.txt"), "mine").unwrap();
+        sh(&cache.join(&moved), &["add", "."]);
+        sh(&cache.join(&moved), &["commit", "-q", "-m", "mine"]);
+        // An unfinished fetch, long given up.
+        let part = "d".repeat(40);
+        std::fs::create_dir_all(cache.join(format!("{part}.part"))).unwrap();
+        mark_used(&cache, &part).unwrap();
+        age(&cache.join("used").join(&part), 15);
+        // Not this program's: another name, and a link with a commit's name.
+        let mine = cache.join("my-reader");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("keep"), "mine").unwrap();
+        age(&mine, 60);
+        let link = "e".repeat(40);
+        std::os::unix::fs::symlink(&mine, cache.join(&link)).unwrap();
+        mark_used(&cache, &link).unwrap();
+        age(&cache.join("used").join(&link), 15);
+
+        let co = Checkout {
+            dir: cache.join(&now),
+            head: now.clone(),
+            dirty: None,
+        };
+        // Twice: the second finds nothing more.
+        for _ in 0..2 {
+            prune_checkouts(&cache, &co);
+            assert!(!cache.join(&old).exists() && !cache.join(format!("{old}.part")).exists());
+            assert!(!cache.join(format!("{part}.part")).exists());
+            assert!(!stamp_path(&stamps, &cache.join(&old)).exists());
+            for kept in [&recent, &now, &unnoted, &edited, &stashed, &moved] {
+                assert!(cache.join(kept).join("package.json").is_file());
+                assert!(stamp_path(&stamps, &cache.join(kept)).exists());
+            }
+            assert_eq!(std::fs::read(mine.join("keep")).unwrap(), b"mine");
+            assert!(cache.join(&link).is_symlink());
+        }
+        // One without a note got one: its two weeks start now.
+        age(&cache.join("used").join(&unnoted), 15);
+        prune_checkouts(&cache, &co);
+        assert!(!cache.join(&unnoted).exists());
     }
 }

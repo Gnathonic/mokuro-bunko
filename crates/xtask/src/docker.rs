@@ -213,6 +213,78 @@ fn build_init(root: &Path, arch: &str, zig: bool) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    fn deploy(rel: &str) -> String {
+        std::fs::read_to_string(util::workspace_root().join("deploy").join(rel)).unwrap()
+    }
+
+    /// Docker keeps a container's log without a limit unless it is told one: every
+    /// service of every compose file, and both Unraid templates, tell it.
+    #[test]
+    fn every_container_has_a_log_limit() {
+        let dir = util::workspace_root().join("deploy");
+        let mut services = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_none_or(|x| x != "yml") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let doc: serde_json::Value = serde_yaml_ng::from_str(&deploy(name)).unwrap();
+            for (service, s) in doc["services"].as_object().unwrap() {
+                let log = &s["logging"];
+                assert_eq!(log["driver"], "json-file", "{name}: {service}");
+                assert_eq!(log["options"]["max-size"], "10m", "{name}: {service}");
+                assert_eq!(log["options"]["max-file"], "3", "{name}: {service}");
+                services += 1;
+            }
+        }
+        assert!(services >= 7, "{services}");
+        for name in ["unraid/mokuro-bunko.xml", "unraid/mokuro-bunko-lite.xml"] {
+            let xml = deploy(name);
+            let extra = xml
+                .split_once("<ExtraParams>")
+                .and_then(|(_, r)| r.split_once("</ExtraParams>"))
+                .unwrap_or_else(|| panic!("{name}: no ExtraParams"))
+                .0;
+            for want in [
+                "--log-driver=json-file",
+                "--log-opt max-size=10m",
+                "--log-opt max-file=3",
+            ] {
+                assert!(extra.contains(want), "{name}: {extra}");
+            }
+        }
+    }
+
+    /// The bundled nginx writes no line per request into that log.
+    #[test]
+    fn the_bundled_nginx_logs_no_requests() {
+        let conf = deploy("nginx-internal.conf.template");
+        let logs: Vec<&str> = conf
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("access_log"))
+            .collect();
+        assert_eq!(logs, ["access_log off;"]);
+        assert!(conf.contains("error_log /dev/stderr"));
+    }
+
+    /// The processor's storage is in the volume the file mounts (it reads no
+    /// `MOKURO_STORAGE`), and its name outlives the container.
+    #[test]
+    fn the_processor_keeps_its_storage_and_its_name() {
+        let doc: serde_json::Value =
+            serde_yaml_ng::from_str(&deploy("docker-compose.processor.yml")).unwrap();
+        let p = &doc["services"]["processor"];
+        let list = |k: &str| -> Vec<String> {
+            let of = p[k].as_array().unwrap();
+            of.iter().map(|v| v.as_str().unwrap().to_string()).collect()
+        };
+        assert!(list("volumes").contains(&"processor-data:/data".to_string()));
+        assert!(list("environment").contains(&"XDG_DATA_HOME=/data".to_string()));
+        assert_eq!(p["hostname"], "mokuro-bunko-processor");
+    }
+
     #[test]
     fn image_slots() {
         assert_eq!(

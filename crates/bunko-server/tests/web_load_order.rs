@@ -122,3 +122,50 @@ fn page_state_reads_nothing_declared_after_it() {
     assert!(checked > 0, "no script with a `state` literal was checked");
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
+
+/// The word that lets a line keep its `setInterval`: it draws again from what the page
+/// already has and asks the server for nothing.
+const REPAINT_ONLY: &str = "// repaint only";
+
+/// Lines of a script or page that start a `setInterval` without saying so.
+fn bare_intervals(text: &str) -> Vec<usize> {
+    (1..)
+        .zip(text.lines())
+        .filter(|(_, line)| {
+            let code = line.split("//").next().unwrap_or_default();
+            code.contains("setInterval(") && !line.contains(REPAINT_ONLY)
+        })
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// A bare `setInterval` asks again whether or not the last answer came, also in a
+/// hidden tab and also when the server is gone: a page left open piles up requests.
+/// `mokuroPoll` (`web/_static/poll.js`) does none of that.
+#[test]
+fn pages_poll_with_the_shared_helper() {
+    assert_eq!(
+        bare_intervals(
+            "// no setInterval(\nsetInterval(load, 1000);\nsetInterval(paint, 250); // repaint only\n"
+        ),
+        [2]
+    );
+    let mut found = Vec::new();
+    for name in WebAssets::iter() {
+        if !name.ends_with(".js") && !name.ends_with(".html") {
+            continue;
+        }
+        let Some(file) = WebAssets::get(&name) else {
+            continue;
+        };
+        for line in bare_intervals(&String::from_utf8_lossy(&file.data)) {
+            found.push(format!("web/{name}:{line}"));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "poll with mokuroPoll (web/_static/poll.js), or mark a timer that makes no request \
+         `{REPAINT_ONLY}`:\n{}",
+        found.join("\n")
+    );
+}

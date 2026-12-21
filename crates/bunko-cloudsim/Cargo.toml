@@ -24,3 +24,7 @@ time.workspace = true
 [dev-dependencies]
 reqwest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# tests/binary.rs: a server that ends with the test that started it.
+libc = "0.2"

@@ -4,6 +4,7 @@
 use super::super::http;
 use super::super::server::CloudLogin;
 use super::Provider;
+use crate::children::Tied;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -48,6 +49,7 @@ impl Cloudsim {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log)?)
+            .tied()
             .spawn()
             .with_context(|| format!("starting {}", bin.display()))?;
         let stdout = child.stdout.take().context("cloudsim's stdout")?;

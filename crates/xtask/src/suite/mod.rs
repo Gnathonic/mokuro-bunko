@@ -59,16 +59,22 @@ enum SuiteCmd {
     Hook,
 }
 
+/// [`runner::install`] under the worktree's run lock: it deletes what it compiled in.
+fn install(root: &Path) -> Result<()> {
+    let _lock = lock(root)?;
+    runner::install(root)
+}
+
 /// The hooks folder `suite setup` turns on (relative to the worktree).
 const HOOKS: &str = ".githooks";
 
 pub fn run(a: &SuiteArgs) -> Result<()> {
     let root = util::workspace_root();
     let passed = match &a.cmd {
-        Some(SuiteCmd::Install) => return runner::install(&root),
+        Some(SuiteCmd::Install) => return install(&root),
         Some(SuiteCmd::Setup { enforce, wrapper }) => {
             let git = || setup_git(&root);
-            return setup(&root, *enforce, wrapper.as_deref(), git, runner::install);
+            return setup(&root, *enforce, wrapper.as_deref(), git, install);
         }
         Some(SuiteCmd::Hook) => hook(&root)?,
         None => {
@@ -422,6 +428,7 @@ fn run_locked(
 ) -> Result<(Times, Verdict)> {
     let runner_dir = runner::find(root)?;
     let homes = runner::Homes::create(root)?;
+    homes.empty_tmp()?;
     let full = packages.is_empty();
     let scope: Vec<&str> = if full {
         vec!["--workspace"]

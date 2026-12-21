@@ -1,0 +1,80 @@
+// The one way a page asks the server for something again and again. A page can stay open
+// for weeks, so a bare setInterval is refused in these files (the check is in
+// crates/bunko-server/tests/web_load_order.rs).
+//
+//   const poll = mokuroPoll((signal) => apiGet('/x', signal).then(show), { every: 2000 });
+//   poll.stop();
+//
+// - One request at a time: the next one is timed from the end of the last.
+// - None while the page is hidden; one at once when it is shown again.
+// - After a failure (`run` throws, or answers false) the wait doubles, up to a minute.
+// - Once stopped, never again, also when a request is still out. `run` checks
+//   `poll.stopped` after an await before it touches what a newer poll may own.
+(function () {
+  'use strict';
+
+  // run(signal): one round; its promise ends the round. `signal` is aborted after
+  // `timeout` ms (an Error), or by stop() (an AbortError: nobody waits, show nothing).
+  // options: `every` ms between rounds, or a function giving it; `first` ms before the
+  // first one (default `every`); `when()`: false skips a round; `whileHidden: true`;
+  // `timeout` ms (default 30000); `maxEvery` ms, the longest wait after failures.
+  window.mokuroPoll = function (run, options) {
+    let timer = null;
+    let out = null; // the AbortController of the round that is out
+    let failures = 0;
+    let missed = false; // a round came due while the page was hidden
+
+    const every = () => (typeof options.every === 'function' ? options.every() : options.every);
+    const hidden = () => document.hidden && !options.whileHidden;
+
+    function arm(ms) {
+      clearTimeout(timer);
+      timer = setTimeout(round, ms);
+    }
+
+    function wait() {
+      const ms = every();
+      return failures ? Math.max(ms, Math.min(ms * Math.pow(2, failures), options.maxEvery || 60000)) : ms;
+    }
+
+    async function round() {
+      if (handle.stopped || out) return;
+      clearTimeout(timer);
+      missed = hidden();
+      if (missed) return; // armed again when the page is shown
+      if (options.when && !options.when()) { arm(every()); return; }
+      const mine = new AbortController();
+      out = mine;
+      const limit = setTimeout(() => mine.abort(new Error('no answer from the server')), options.timeout || 30000);
+      let ok;
+      try {
+        ok = (await run(mine.signal)) !== false;
+      } catch (_) {
+        ok = false;
+      }
+      clearTimeout(limit);
+      out = null;
+      failures = ok ? 0 : failures + 1;
+      if (!handle.stopped) arm(wait());
+    }
+
+    function shown() {
+      if (missed && !document.hidden) round();
+    }
+
+    const handle = {
+      stopped: false,
+      stop: function () {
+        handle.stopped = true;
+        clearTimeout(timer);
+        document.removeEventListener('visibilitychange', shown);
+        if (out) out.abort();
+      },
+      // A round now, unless one is out.
+      now: round,
+    };
+    document.addEventListener('visibilitychange', shown);
+    arm(options.first === undefined ? every() : options.first);
+    return handle;
+  };
+})();

@@ -5,6 +5,7 @@
 //! children that run tests also get their own `LOCALAPPDATA`, [`Homes::vars`]); every
 //! one loses git's hook variables ([`scrub_git_env`]).
 
+use crate::children::Tied;
 use crate::util;
 use anyhow::{Context, Result, bail};
 use std::ffi::{OsStr, OsString};
@@ -51,11 +52,46 @@ impl Os {
 
 /// The homes the children get: `<target>/xdg/{config,data}` as the XDG config and data
 /// homes, and `<target>/xdg/localappdata` as Windows' `LOCALAPPDATA` for the children
-/// that run tests.
+/// that run tests; those also get a temp folder of the worktree's own ([`scratch_dir`]).
 pub struct Homes {
     config: PathBuf,
     data: PathBuf,
     local_app_data: PathBuf,
+    tmp: PathBuf,
+}
+
+/// The temp folder of the tests of the worktree building into `target`:
+/// `<system temp>/bunko-suite-<hash>`. A test that is killed (the time limits, Ctrl-C)
+/// never drops its scratch folder; here the next run finds it. In the system's temp
+/// folder, not under `target`: that may be RAM, and its short path fits a socket's name.
+fn scratch_dir(target: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    let id = hex::encode(sha2::Sha256::digest(target.to_string_lossy().as_bytes()));
+    std::env::temp_dir().join(format!("bunko-suite-{}", &id[..8]))
+}
+
+/// Delete `path` and what is in it, never following a link. A test killed half way can
+/// leave a folder it had made read-only: those are opened first.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    let Err(first) = std::fs::remove_dir_all(path) else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    if first.kind() == std::io::ErrorKind::PermissionDenied {
+        use std::os::unix::fs::PermissionsExt;
+        let mut dirs = vec![path.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                // The entry's own type: a link to a folder is not one.
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(e.path());
+                }
+            }
+        }
+        return std::fs::remove_dir_all(path);
+    }
+    Err(first)
 }
 
 impl Homes {
@@ -65,7 +101,45 @@ impl Homes {
             config: xdg.join("config"),
             data: xdg.join("data"),
             local_app_data: xdg.join("localappdata"),
+            tmp: scratch_dir(target),
         }
+    }
+
+    /// Make the tests' temp folder and empty it of what an earlier run's killed tests
+    /// left. Only with the worktree's run lock held: a run uses it from start to end. The
+    /// folder itself stays, since a build tool's server started by a run may outlive it.
+    pub fn empty_tmp(&self) -> Result<()> {
+        let tmp = &self.tmp;
+        match std::fs::create_dir(tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(e).with_context(|| format!("creating {}", tmp.display()));
+            }
+            _ => {}
+        }
+        let meta = std::fs::symlink_metadata(tmp)?;
+        #[cfg(unix)]
+        let ours = {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid cannot fail.
+            meta.uid() == unsafe { libc::geteuid() }
+        };
+        #[cfg(not(unix))]
+        let ours = true;
+        if !meta.is_dir() || !ours {
+            bail!("{} is not this user's folder: remove it", tmp.display());
+        }
+        for e in std::fs::read_dir(tmp)?.flatten() {
+            let path = e.path();
+            let removed = if e.file_type()?.is_dir() {
+                remove_tree(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(e) = removed {
+                eprintln!("suite: note: {} was not removed: {e}", path.display());
+            }
+        }
+        Ok(())
     }
 
     /// The homes for `root`, created: call before starting any child.
@@ -78,15 +152,21 @@ impl Homes {
         Ok(homes)
     }
 
-    /// The variables a child for `purpose` on `os` gets: the XDG homes always; on
-    /// Windows a child that runs tests also gets `LOCALAPPDATA`.
+    /// The variables a child for `purpose` on `os` gets: the XDG homes always; a child
+    /// that runs tests also the temp folder, and on Windows `LOCALAPPDATA`.
     pub fn vars(&self, purpose: Purpose, os: Os) -> Vec<(&'static str, &Path)> {
         let mut vars = vec![
             ("XDG_CONFIG_HOME", self.config.as_path()),
             ("XDG_DATA_HOME", self.data.as_path()),
         ];
-        if purpose == Purpose::Run && os == Os::Windows {
-            vars.push(("LOCALAPPDATA", self.local_app_data.as_path()));
+        match (purpose, os) {
+            (Purpose::Build, _) => {}
+            (Purpose::Run, Os::Windows) => vars.extend([
+                ("LOCALAPPDATA", self.local_app_data.as_path()),
+                ("TMP", self.tmp.as_path()),
+                ("TEMP", self.tmp.as_path()),
+            ]),
+            (Purpose::Run, Os::Other) => vars.push(("TMPDIR", self.tmp.as_path())),
         }
         vars
     }
@@ -160,6 +240,11 @@ fn is_git_var(name: &OsStr) -> bool {
 /// Compile and install the pinned cargo-nextest into [`tools_dir`], unless a runner of
 /// the right version is already there.
 pub fn install(root: &Path) -> Result<()> {
+    install_with(root, util::cargo())
+}
+
+/// [`install`] with `cmd` as cargo.
+fn install_with(root: &Path, mut cmd: Command) -> Result<()> {
     let homes = Homes::create(root)?;
     let tools = tools_dir(root);
     let bin = tools.join("bin");
@@ -176,7 +261,6 @@ pub fn install(root: &Path) -> Result<()> {
     };
     if let Some(force) = force {
         let target = util::target_dir(root);
-        let mut cmd = util::cargo();
         homes.apply(&mut cmd, Purpose::Build);
         scrub_git_env(&mut cmd);
         cmd.current_dir(root)
@@ -190,7 +274,9 @@ pub fn install(root: &Path) -> Result<()> {
             .args(force.then_some("--force"))
             .arg("--root")
             .arg(&tools)
-            .env("CARGO_TARGET_DIR", target.join("tools-build"));
+            .env("CARGO_TARGET_DIR", target.join("tools-build"))
+            // A user's own `build.build-dir` would take the intermediates elsewhere.
+            .env("CARGO_BUILD_BUILD_DIR", target.join("tools-build"));
         if !home_cargo_writable() {
             // A read-only home `.cargo` (a sandbox): the registry goes under target/, and
             // no compiler wrapper: a caching wrapper's server (sccache) may run outside
@@ -201,6 +287,17 @@ pub fn install(root: &Path) -> Result<()> {
         util::run(&mut cmd)?;
     }
     let dir = find_in(&homes, std::slice::from_ref(&bin))?;
+    // The runner is there: what it was compiled from and into is not needed again (a
+    // failed install keeps both, for the next try).
+    for left in ["tools-build", "tools-cargo-home"] {
+        let left = util::target_dir(root).join(left);
+        // Never through a link.
+        if std::fs::symlink_metadata(&left).is_ok_and(|m| m.is_dir())
+            && let Err(e) = remove_tree(&left)
+        {
+            eprintln!("suite: note: {} was not removed: {e}", left.display());
+        }
+    }
     println!("cargo-nextest {NEXTEST_VERSION} is in {}", dir.display());
     Ok(())
 }
@@ -258,7 +355,11 @@ pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> 
         });
     }
     eprintln!("+ {cmd:?}");
-    let mut child = cmd.spawn().with_context(|| format!("starting {cmd:?}"))?;
+    // The worktree's lock goes with xtask, so its tests must too.
+    let mut child = cmd
+        .tied()
+        .spawn()
+        .with_context(|| format!("starting {cmd:?}"))?;
     let Some(deadline) = deadline else {
         let status = child
             .wait()
@@ -575,12 +676,21 @@ mod tests {
             ("XDG_CONFIG_HOME", PathBuf::from("/t/xdg/config")),
             ("XDG_DATA_HOME", PathBuf::from("/t/xdg/data")),
         ];
+        let tmp = scratch_dir(Path::new("/t"));
+        assert_eq!(tmp.parent(), Some(&*std::env::temp_dir()));
+        assert_ne!(tmp, scratch_dir(Path::new("/another")));
         let mut windows_run = xdg.clone();
-        windows_run.push(("LOCALAPPDATA", PathBuf::from("/t/xdg/localappdata")));
+        windows_run.extend([
+            ("LOCALAPPDATA", PathBuf::from("/t/xdg/localappdata")),
+            ("TMP", tmp.clone()),
+            ("TEMP", tmp.clone()),
+        ]);
+        let mut other_run = xdg.clone();
+        other_run.push(("TMPDIR", tmp));
         assert_eq!(names(Purpose::Run, Os::Windows), windows_run);
         // A build, an install or a version probe keeps the caller's (build tools use it).
         assert_eq!(names(Purpose::Build, Os::Windows), xdg);
-        assert_eq!(names(Purpose::Run, Os::Other), xdg);
+        assert_eq!(names(Purpose::Run, Os::Other), other_run);
         assert_eq!(names(Purpose::Build, Os::Other), xdg);
 
         // The commands carry exactly that, for this platform. `get_envs` yields the
@@ -808,6 +918,91 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout);
         let git: Vec<_> = text.lines().filter(|l| l.starts_with("GIT_")).collect();
         assert!(git.is_empty(), "{git:?}");
+    }
+
+    /// The compiled runner is kept, what cargo built it from is not; a failed install
+    /// keeps its build folder for the next try.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_leaves_only_the_runner() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+            return; // `target_dir` would answer that folder, not the scratch one.
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let cargo = |body: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", body, "cargo"]);
+            c
+        };
+        let builds = "mkdir -p \"$CARGO_TARGET_DIR/release/deps\" \"$CARGO_BUILD_BUILD_DIR/x\"; \
+                      echo x > \"$CARGO_TARGET_DIR/release/deps/lib.rlib\"";
+        assert!(install_with(tmp.path(), cargo(&format!("{builds}; exit 1"))).is_err());
+        assert!(target.join("tools-build/release/deps/lib.rlib").is_file());
+
+        // The runner cargo would put into the `--root` it is given, written here.
+        let bin = target.join("tools/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let staged = tmp.path().join("staged");
+        std::fs::write(&staged, "#!/bin/sh\necho 'cargo-nextest 0.9.152 (fake)'\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let puts = format!("{builds}; cp ./staged target/tools/bin/{}", exe_name());
+        install_with(tmp.path(), cargo(&puts)).unwrap();
+        assert!(bin.join(exe_name()).is_file());
+        assert!(!target.join("tools-build").exists());
+    }
+
+    /// A test cut at the time limit never removes its scratch folder: it is in the
+    /// worktree's own temp folder, which the next run empties.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_killed_test_leaves_is_gone_at_the_next_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let target = tempfile::tempdir().unwrap();
+        let homes = Homes::under(target.path());
+        homes.empty_tmp().unwrap();
+        let mut cmd = Command::new("sh");
+        homes.apply(&mut cmd, Purpose::Run);
+        cmd.args([
+            "-c",
+            "mkdir -p \"$TMPDIR/.tmpA/ro\" && echo x > \"$TMPDIR/.tmpA/ro/f\" && \
+             chmod 555 \"$TMPDIR/.tmpA/ro\"; echo x > \"$TMPDIR/file\"; exec sleep 30",
+        ]);
+        let p = run_phase(&mut cmd, Some(Instant::now() + Duration::from_millis(500))).unwrap();
+        assert!(p.cut);
+        let left = || {
+            let names = std::fs::read_dir(&homes.tmp).unwrap().flatten();
+            let mut v: Vec<_> = names.map(|e| e.file_name()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(left(), [".tmpA", "file"]);
+        // A link in there goes; what it names stays as it is.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("keep"), "mine").unwrap();
+        std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        for link in ["link", ".tmpA/link"] {
+            std::os::unix::fs::symlink(elsewhere.path(), homes.tmp.join(link)).unwrap();
+        }
+        homes.empty_tmp().unwrap();
+        assert!(left().is_empty(), "{:?}", left());
+        assert_eq!(
+            std::fs::read(elsewhere.path().join("keep")).unwrap(),
+            b"mine"
+        );
+        let mode = std::fs::metadata(elsewhere.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o750);
+
+        // The folder's name taken by a link: refused, not followed.
+        std::fs::remove_dir(&homes.tmp).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &homes.tmp).unwrap();
+        assert!(homes.empty_tmp().is_err());
+        std::fs::remove_file(&homes.tmp).unwrap();
+        assert!(elsewhere.path().join("keep").exists());
     }
 
     #[cfg(unix)]

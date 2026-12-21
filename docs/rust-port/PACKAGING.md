@@ -434,7 +434,9 @@ Container contract (kept from 0.5.2, `spec/config-cli-ops.md` §11.2):
   0.5's `mokuro` user; Unraid templates pass 99:100), keeping the GPU device-node groups
   and `--group-add` groups (never group 0), sets `UMASK` (002), chowns the storage and
   config directories (recursively with `TAKE_OWNERSHIP=true`) and execs `mokuro-bunko`
-  (default command `serve`). `docker run --user …` works too (PUID/PGID then ignored;
+  (default command `serve`). `HOME` is `<storage>/.home` and `XDG_DATA_HOME` the storage,
+  so nothing Bunko writes is in the container's own layer; a home that already holds
+  Bunko's data, or a `HOME` the container was given, stays. `docker run --user …` works too (PUID/PGID then ignored;
   give that user the device groups yourself).
 - `MOKURO_CONFIG` defaults to `/data/config.yaml` (image `ENV`, so `docker exec …
   mokuro-bunko <command>` reads the same file as the server); the Unraid template and

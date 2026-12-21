@@ -3,6 +3,7 @@
 //! (C6-contract), and read back from Playwright's JSON report into the rig's results.
 
 use super::results::{Outcome, Scenario};
+use crate::children::Tied;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -360,7 +361,7 @@ pub fn run(r: &Run) -> Result<Parsed> {
         cmd.env_remove("RIG_HEADED");
     }
     eprintln!("+ npx playwright test ({})", r.suite);
-    let status = cmd.status().context("starting npx playwright")?;
+    let status = cmd.tied().status().context("starting npx playwright")?;
     let text = std::fs::read(&json).with_context(|| {
         format!(
             "Playwright exited ({status}) without its JSON report {}",

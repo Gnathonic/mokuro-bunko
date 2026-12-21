@@ -19,6 +19,7 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
         std::process::exit(2);
     }
     crate::logging::init_server(&config.storage.base_path, args.verbose);
+    crate::core_dumps::limit();
     for w in &config.warnings {
         warn!("{w}");
     }

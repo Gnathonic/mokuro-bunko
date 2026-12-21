@@ -54,7 +54,8 @@ jobs:
       - run: cargo clippy -p mokuro-bunko --all-targets --locked --no-default-features --features ocr,tray -- -D warnings
       # The ONNX Runtime GPU execution providers are not released in 0.7 but must keep compiling.
       - run: cargo clippy -p mokuro-bunko --locked --features cuda -- -D warnings
-      - run: cargo clippy --locked --manifest-path packaging/docker-init/Cargo.toml -- -D warnings
+      - run: cargo clippy --locked --manifest-path packaging/docker-init/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path packaging/docker-init/Cargo.toml
 
   msrv:
     runs-on: ubuntu-latest

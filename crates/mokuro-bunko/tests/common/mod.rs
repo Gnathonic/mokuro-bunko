@@ -55,12 +55,17 @@ impl Env {
             // counts as a package-managed install, which never self-updates whatever
             // the config says. A test about install kinds sets its own value later.
             .env("MOKURO_INSTALL_KIND", "test-harness")
+            // Not the system's temp folder, which a cleared environment falls back to.
+            .env("TMPDIR", self.root())
             .current_dir(self.root());
+        end_with_this_thread(&mut c);
         if cfg!(windows) {
             // Windows' counterparts of HOME and XDG_DATA_HOME, and SYSTEMROOT, without
             // which Winsock and other system DLLs fail to initialise.
             c.env("USERPROFILE", self.root())
-                .env("LOCALAPPDATA", self.root().join("data"));
+                .env("LOCALAPPDATA", self.root().join("data"))
+                .env("TMP", self.root())
+                .env("TEMP", self.root());
             if let Some(root) = std::env::var_os("SYSTEMROOT") {
                 c.env("SYSTEMROOT", root);
             }
@@ -81,6 +86,26 @@ impl Env {
         let text = std::fs::read_to_string(self.config_path()).expect("read config");
         serde_yaml_ng::from_str(&text).expect("yaml")
     }
+}
+
+/// On Linux the kernel kills `cmd`'s process when the thread that spawned it ends: a test
+/// program that is killed, aborts or overflows its stack runs no `Drop`.
+fn end_with_this_thread(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
 }
 
 /// A process the test started, its stdout and stderr in `log`: killed when the test

@@ -21,9 +21,15 @@
 //!   that own them (`render`, `video` on the host) and the groups given with
 //!   `--group-add` are kept as supplementary groups (never group 0).
 //!
+//! * `HOME`: the images give the server no home of its own, so it gets
+//!   `<MOKURO_STORAGE>/.home`, and `XDG_DATA_HOME=<MOKURO_STORAGE>` when that is unset
+//!   ([`choose_home`]): the GPU libraries' compiled-kernel caches and a processor's
+//!   storage are then in the volume, not in the container's own layer, which goes with
+//!   every image update. A `HOME` the container was given is left alone.
+//!
 //! Then it `exec`s `mokuro-bunko` (`BUNKO_EXEC`) with the container's arguments
 //! (default: `serve`). Started as a non-root user (`docker run --user`), it only sets
-//! the umask and execs.
+//! the umask and the home and execs.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -181,6 +187,69 @@ fn drop_privileges(uid: u32, gid: u32, extra: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
+/// What Bunko keeps under a home folder. Where one of them is already there, that home
+/// is in use: before `<storage>/.home` the server's was `/tmp`, and an owner may have
+/// mounted a volume at one of these to keep it.
+const HOME_DATA: &[&str] = &[
+    ".local/share/mokuro-bunko-processor",
+    ".local/share/mokuro-bunko",
+    ".config/mokuro-bunko",
+];
+
+/// The home the server runs with.
+#[derive(Debug, PartialEq)]
+enum Home {
+    /// This folder of the volume, made and writable.
+    Volume(PathBuf),
+    /// The home it had before, and why.
+    Before(String),
+}
+
+/// `<storage>/.home` when it is there already, else the home the server had `before`
+/// when Bunko's data is in it, else a new `<storage>/.home`. Runs as the user the server
+/// runs as, so what it makes is that user's. Moves and deletes nothing.
+fn choose_home(storage: &Path, before: &Path) -> Home {
+    let home = storage.join(".home");
+    if !home.is_dir()
+        && let Some(used) = HOME_DATA
+            .iter()
+            .map(|d| before.join(d))
+            .find(|p| p.exists())
+    {
+        return Home::Before(format!(
+            "HOME stays {}: {} is in use",
+            before.display(),
+            used.display()
+        ));
+    }
+    match make_writable_dir(&home) {
+        Ok(()) => Home::Volume(home),
+        Err(e) => Home::Before(format!(
+            "cannot use {} as the home folder ({e}); using {}, which is not kept when the \
+             container is recreated (TAKE_OWNERSHIP=true gives the volume to PUID:PGID)",
+            home.display(),
+            before.display()
+        )),
+    }
+}
+
+fn make_writable_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    if !dir.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    let c = CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -220,16 +289,20 @@ fn main() {
         )),
     }
 
+    let storage = PathBuf::from(env("MOKURO_STORAGE").unwrap_or_else(|| "/data".into()));
+    // Docker's own HOME (root's, or `/` for a user the image does not know) is no home
+    // for the server; one the container was given is.
+    let given = env("HOME").filter(|h| h != "/root" && h != "/");
+    let mut before = PathBuf::from(env("HOME").unwrap_or_else(|| "/".into()));
     // SAFETY: geteuid cannot fail.
     let euid = unsafe { libc::geteuid() };
     if euid == 0 {
         let puid = id_var("PUID", 1000);
         let pgid = id_var("PGID", 1000);
-        let storage = PathBuf::from(env("MOKURO_STORAGE").unwrap_or_else(|| "/data".into()));
         let config_dir = env("MOKURO_CONFIG")
             .map(PathBuf::from)
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let mut dirs = vec![storage];
+        let mut dirs = vec![storage.clone()];
         dirs.extend(config_dir.filter(|d| !d.as_os_str().is_empty()));
         dirs.dedup();
         for dir in &dirs {
@@ -279,14 +352,27 @@ fn main() {
             std::process::exit(126);
         }
         // root's HOME is not writable for PUID; 0.5's app user had /tmp.
-        let home_ok = matches!(std::env::var("HOME").as_deref(), Ok(h) if h != "/root" && h != "/");
-        if puid != 0 && !home_ok {
-            cmd.env("HOME", "/tmp");
+        if puid != 0 && given.is_none() {
+            before = "/tmp".into();
         }
     } else if env("PUID").is_some() || env("PGID").is_some() {
         log(&format!(
             "started as uid {euid} (not root): PUID/PGID are ignored"
         ));
+    }
+    if given.is_none() {
+        match choose_home(&storage, &before) {
+            Home::Volume(home) => {
+                cmd.env("HOME", home);
+                if env("XDG_DATA_HOME").is_none() {
+                    cmd.env("XDG_DATA_HOME", &storage);
+                }
+            }
+            Home::Before(why) => {
+                log(&why);
+                cmd.env("HOME", before);
+            }
+        }
     }
 
     let err = cmd.exec();
@@ -313,5 +399,71 @@ mod tests {
         );
         assert_eq!(supplementary_groups(1000, &[], &[]), vec![1000]);
         assert_eq!(supplementary_groups(993, &[993], &devices), vec![993, 44]);
+    }
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("bunko-init-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(d.join("data")).unwrap();
+            std::fs::create_dir_all(d.join("before")).unwrap();
+            Dir(d)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A volume an owner mounted in the old home (`/tmp/.local/share/…`) is still what
+    /// the server uses with this image, untouched.
+    #[test]
+    fn a_home_with_bunkos_data_in_it_stays() {
+        for used in HOME_DATA {
+            let d = Dir::new(&used.replace('/', "_"));
+            let (data, before) = (d.0.join("data"), d.0.join("before"));
+            std::fs::create_dir_all(before.join(used)).unwrap();
+            std::fs::write(before.join(used).join("keep"), "mine").unwrap();
+            assert!(matches!(choose_home(&data, &before), Home::Before(_)));
+            assert!(!data.join(".home").exists());
+            assert_eq!(
+                std::fs::read(before.join(used).join("keep")).unwrap(),
+                b"mine"
+            );
+        }
+    }
+
+    /// Once the home is in the volume it stays there: `docker exec` as root may leave a
+    /// folder of Bunko's in the old one.
+    #[test]
+    fn the_volumes_home_wins_once_it_is_there() {
+        let d = Dir::new("wins");
+        let (data, before) = (d.0.join("data"), d.0.join("before"));
+        assert_eq!(
+            choose_home(&data, &before),
+            Home::Volume(data.join(".home"))
+        );
+        std::fs::create_dir_all(before.join(HOME_DATA[0])).unwrap();
+        assert_eq!(
+            choose_home(&data, &before),
+            Home::Volume(data.join(".home"))
+        );
+    }
+
+    #[test]
+    fn a_volume_that_takes_no_home_falls_back_to_the_old_one() {
+        let d = Dir::new("fallback");
+        let before = d.0.join("before");
+        assert!(matches!(
+            choose_home(&d.0.join("gone"), &before),
+            Home::Before(_)
+        ));
+        std::fs::write(d.0.join("data/.home"), "a file").unwrap();
+        assert!(matches!(
+            choose_home(&d.0.join("data"), &before),
+            Home::Before(_)
+        ));
+        assert_eq!(std::fs::read(d.0.join("data/.home")).unwrap(), b"a file");
     }
 }

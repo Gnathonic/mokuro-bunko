@@ -409,6 +409,7 @@ pub fn run(a: &RigArgs) -> Result<()> {
             &cache.join("stamps"),
             &paths.out.join("reader-build.log"),
         )?;
+        reader::prune_checkouts(&cache, &co);
         playwright::ensure_installed(&interop)?;
         let port = super::server::free_port()?;
         let preview = reader::Preview::start(&co.dir, port, &paths.out.join("reader-preview.log"))?;
