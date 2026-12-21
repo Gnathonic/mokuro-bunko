@@ -65,6 +65,21 @@ fn place(zip: &Path, cache: &Path) -> Result<Place, TorchError> {
     })
 }
 
+/// Hold `<cache>.lock` (waiting for another process that unpacks).
+fn lock(cache: &Path) -> Option<std::fs::File> {
+    let mut path = cache.as_os_str().to_owned();
+    path.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        // Windows locks no file that is open for appending alone.
+        .read(true)
+        .open(path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// Move `from` (a finished unpack) to `dir`, in place of what a former zip left there.
 /// False: that is in use (Windows), and everything is as it was.
 fn put_in_place(from: &Path, dir: &Path, aside: &Path) -> bool {
@@ -147,6 +162,14 @@ pub fn ensure_unpacked(zip: &Path, cache: &Path) -> Result<PathBuf, TorchError> 
     }
     let err = |m: String| TorchError::Load(format!("unpacking {}: {m}", zip.display()));
     std::fs::create_dir_all(cache).map_err(|e| err(format!("{}: {e}", cache.display())))?;
+    // One process at a time, so that none moves away what another has just finished and
+    // loads. Without a lock (a file system that has none) nothing is replaced: the
+    // directory gets the name that is this zip's alone.
+    let lock = lock(cache);
+    let replace = lock.is_some();
+    if done(&to.dir) {
+        return Ok(to.dir);
+    }
     let now = SystemTime::now();
     sweep_partial(cache, now);
     let nanos = now
@@ -161,12 +184,11 @@ pub fn ensure_unpacked(zip: &Path, cache: &Path) -> Result<PathBuf, TorchError> 
     let (tmp, aside) = (temp(nanos), temp(nanos + 1));
     // This zip's own directory (see `Place::own`) is finished: only its name changes.
     if to.own.join(COMPLETE).is_file() {
-        let _ = std::fs::write(to.own.join(COMPLETE), &to.stamp);
-        return Ok(if put_in_place(&to.own, &to.dir, &aside) {
-            to.dir
-        } else {
-            to.own
-        });
+        let fresh = to.own.join(".complete.tmp");
+        let stamped = std::fs::write(&fresh, &to.stamp)
+            .and_then(|()| std::fs::rename(&fresh, to.own.join(COMPLETE)));
+        let placed = replace && stamped.is_ok() && put_in_place(&to.own, &to.dir, &aside);
+        return Ok(if placed { to.dir } else { to.own });
     }
     // An unpack of the old layout (or a partial one): redone.
     let _ = std::fs::remove_dir_all(&to.own);
@@ -213,15 +235,8 @@ pub fn ensure_unpacked(zip: &Path, cache: &Path) -> Result<PathBuf, TorchError> 
         }
     }
     std::fs::write(tmp.join(COMPLETE), &to.stamp).map_err(|e| err(e.to_string()))?;
-    // Another process finished the same unpack first: use theirs (ours is removed).
-    if done(&to.dir) {
-        return Ok(to.dir);
-    }
-    if put_in_place(&tmp, &to.dir, &aside) {
+    if replace && put_in_place(&tmp, &to.dir, &aside) {
         guard.0 = None;
-        return Ok(to.dir);
-    }
-    if done(&to.dir) {
         return Ok(to.dir);
     }
     match std::fs::rename(&tmp, &to.own) {
@@ -229,6 +244,7 @@ pub fn ensure_unpacked(zip: &Path, cache: &Path) -> Result<PathBuf, TorchError> 
             guard.0 = None;
             Ok(to.own)
         }
+        // Another process finished the same unpack first: use theirs (ours is removed).
         Err(_) if to.own.join(COMPLETE).is_file() => Ok(to.own),
         Err(e) => Err(err(format!("{}: {e}", to.own.display()))),
     }
@@ -351,6 +367,28 @@ mod tests {
         );
         assert_eq!(ensure_unpacked(&z, &cache).unwrap(), d);
         assert_eq!(folders(&cache).len(), 1);
+    }
+
+    /// Several at once, with the zip replaced between rounds: each gets this zip's files,
+    /// whole, and one directory is left.
+    #[test]
+    fn unpacks_at_the_same_time_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = &tmp.path().join("cache");
+        let z = &tmp.path().join("vision.pt2");
+        for round in 1..=9usize {
+            zip_with(z, &[("vision/data/m.so", &vec![b'x'; round * 1000])]);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        let d = ensure_unpacked(z, cache).unwrap();
+                        let len = std::fs::metadata(d.join("data/m.so")).unwrap().len();
+                        assert_eq!(len as usize, round * 1000);
+                    });
+                }
+            });
+            assert_eq!(folders(cache).len(), 1, "round {round}");
+        }
     }
 
     /// What a stopped unpack left goes after a day; nothing else does.

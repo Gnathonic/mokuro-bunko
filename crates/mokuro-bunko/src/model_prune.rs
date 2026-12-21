@@ -12,6 +12,7 @@
 
 use bunko_core::VERSION;
 use bunko_ocr::models::{Manifest, ModelStore, StoreOptions};
+use bunko_processor::lock::{StorageLock, lock_storage};
 use bunko_update::auto::{Marker, is_newer};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -25,15 +26,34 @@ fn store(storage: &Path) -> ModelStore {
     ModelStore::new(StoreOptions::from_env(storage), Manifest::builtin())
 }
 
-/// The release that last pruned the store of `storage`, when it is newer than this one:
-/// the store is (also) its.
-pub fn newer_release(storage: &Path) -> Option<String> {
-    stamp(storage).filter(|v| is_newer(v, VERSION))
+/// The version in the stamp. None: there is no stamp. One that cannot be read, or holds
+/// no version, is an Err: nothing says then which release the models are for.
+fn read_stamp(storage: &Path) -> Result<Option<String>, String> {
+    let path = storage.join(STAMP);
+    match std::fs::read_to_string(&path) {
+        // Every version is newer than this one.
+        Ok(text) if is_newer(&text, "0.0.0-0") => Ok(Some(text.trim().into())),
+        Ok(_) => Err(format!("{} holds no version", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
-fn stamp(storage: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(storage.join(STAMP)).ok()?;
-    Some(text.trim().to_string()).filter(|v| !v.is_empty())
+/// Whether models of `storage` may be deleted now. Err says why not: a newer release uses
+/// them, an update is not settled, or a processor runs on them. The lock holds a
+/// processor, and any other clean-up, off.
+pub fn may_prune(storage: &Path) -> Result<StorageLock, String> {
+    if let Some(v) = read_stamp(storage)?.filter(|v| is_newer(v, VERSION)) {
+        return Err(format!("a newer release ({v}) uses this models folder"));
+    }
+    if Marker::path(storage).try_exists().unwrap_or(true) {
+        return Err("an update of this storage is not settled".into());
+    }
+    match lock_storage(storage) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err("a processor runs on this storage".into()),
+        Err(e) => Err(format!("{} cannot be locked: {e}", storage.display())),
+    }
 }
 
 /// At the start of a server or a processor, before it opens a model: prune its store when
@@ -44,13 +64,21 @@ pub fn at_start(storage: &Path) -> Vec<PathBuf> {
 
 fn in_store(storage: &Path, store: &ModelStore, now: SystemTime) -> Vec<PathBuf> {
     let root = &store.options().root;
-    if !root.is_dir()
-        || Marker::path(storage).exists()
-        || stamp(storage).as_deref() == Some(VERSION)
-        || newer_release(storage).is_some()
+    // No models yet, or a disk that is not mounted: looked at again at the next start.
+    if std::fs::read_dir(root).map_or(true, |mut d| d.next().is_none())
+        || read_stamp(storage).is_ok_and(|v| v.as_deref() == Some(VERSION))
     {
         return Vec::new();
     }
+    let _lock = match may_prune(storage) {
+        Ok(lock) => lock,
+        Err(why) => {
+            info!("The models of earlier releases stay for now: {why}");
+            return Vec::new();
+        }
+    };
+    // First: the stamps `prune` deletes say which folders are the store's.
+    let partial = store.sweep_partials(now);
     let found = store.unreferenced();
     let bytes = found.size();
     let removed = store.prune();
@@ -70,11 +98,20 @@ fn in_store(storage: &Path, store: &ModelStore, now: SystemTime) -> Vec<PathBuf>
         );
     }
     let mut all = removed;
-    all.extend(store.sweep_partials(now));
-    if let Err(e) = std::fs::write(storage.join(STAMP), format!("{VERSION}\n")) {
+    all.extend(partial);
+    // What could not be deleted is tried again at the next start.
+    if store.unreferenced().files.is_empty()
+        && let Err(e) = write_stamp(storage)
+    {
         warn!("could not write {}: {e}", storage.join(STAMP).display());
     }
     all
+}
+
+fn write_stamp(storage: &Path) -> std::io::Result<()> {
+    let tmp = storage.join(format!("{STAMP}.tmp"));
+    std::fs::write(&tmp, format!("{VERSION}\n"))?;
+    std::fs::rename(&tmp, storage.join(STAMP))
 }
 
 #[cfg(test)]
@@ -86,13 +123,22 @@ mod tests {
         std::fs::write(p, text).unwrap();
     }
 
+    fn mtime(p: &Path) -> u128 {
+        let t = std::fs::metadata(p).unwrap().modified().unwrap();
+        t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+    }
+
+    fn stamp(storage: &Path) -> Option<String> {
+        read_stamp(storage).unwrap()
+    }
+
     /// A model the store fetched for an earlier release.
     fn retired(models: &Path) -> PathBuf {
         let p = models.join("vulkan/hayai-nova/webgpu/x.bin");
         write(&p, "x");
         write(
             &p.with_file_name("x.bin.verified"),
-            &format!("{} 1 123", "ab".repeat(32)),
+            &format!("{} 1 {}", "ab".repeat(32), mtime(&p)),
         );
         p
     }
@@ -151,8 +197,15 @@ mod tests {
         write(&storage.join(STAMP), "99.0.0");
         assert!(start().is_empty() && old.exists());
         assert_eq!(stamp(storage).as_deref(), Some("99.0.0"));
-        assert_eq!(newer_release(storage).as_deref(), Some("99.0.0"));
+        assert!(may_prune(storage).unwrap_err().contains("99.0.0"));
+        // a stamp that says nothing
+        write(&storage.join(STAMP), "0.8");
+        assert!(start().is_empty() && old.exists());
         std::fs::remove_file(storage.join(STAMP)).unwrap();
+        // a processor (of any release) at work here, or another clean-up
+        let running = lock_storage(storage).unwrap().unwrap();
+        assert!(start().is_empty() && old.exists() && stamp(storage).is_none());
+        drop(running);
         assert_eq!(start().len(), 2);
         assert!(!old.exists());
     }

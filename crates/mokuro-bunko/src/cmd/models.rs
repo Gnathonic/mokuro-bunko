@@ -105,18 +105,14 @@ fn list(target: &OcrTarget) -> CmdResult {
 
 /// `models prune`: the models of earlier releases, deleted (or, `dry_run`, listed).
 fn prune(storage: &std::path::Path, store: &ModelStore, dry_run: bool) -> CmdResult {
-    if let Some(v) = crate::model_prune::newer_release(storage) {
-        return Err(Fail::msg(format!(
-            "A newer release ({v}) uses this models folder: run its 'models prune' instead"
-        )));
-    }
-    if bunko_update::auto::Marker::path(storage).exists() {
-        return Err(Fail::msg(
-            "An update of this storage is not finished: start the server or processor first",
-        ));
-    }
+    let _lock = crate::model_prune::may_prune(storage)
+        .map_err(|why| Fail::msg(format!("Nothing was deleted: {why}")))?;
     let found = store.unreferenced();
     let bytes = found.size();
+    if !dry_run {
+        // First: see `ModelStore::sweep_partials`.
+        store.sweep_partials(std::time::SystemTime::now());
+    }
     let removed = if dry_run { found.files } else { store.prune() };
     let verb = if dry_run { "would delete" } else { "deleted" };
     for p in &removed {
@@ -133,9 +129,6 @@ fn prune(storage: &std::path::Path, store: &ModelStore, dry_run: bool) -> CmdRes
             if dry_run { "To free" } else { "Freed" },
             size(bytes)
         );
-    }
-    if !dry_run {
-        store.sweep_partials(std::time::SystemTime::now());
     }
     Ok(())
 }

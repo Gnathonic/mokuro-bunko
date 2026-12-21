@@ -228,7 +228,10 @@ impl Marker {
 
     pub fn write(&self, storage: &Path) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(Self::path(storage), text)
+        // Whole or not at all: it is the only record of the pack kept for a rollback.
+        let tmp = storage.join(format!("{MARKER_FILE}.tmp"));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, Self::path(storage))
     }
 
     /// The marker left by the previous run. It stays (it alone names the pack kept for

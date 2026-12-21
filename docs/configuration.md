@@ -1706,7 +1706,7 @@ sm_120) use the sm_80 package.
 start of a new release (a server's or a processor's, on Docker too) deletes the model
 files an earlier one downloaded and this one no longer names; `models prune` does it
 by hand, and `models prune --dry-run` only lists them. Files the store did not
-download itself are left and named in the log. Sizes:
+download itself, or that were changed since, are left and named in the log. Sizes:
 hayai-nova about 0.3 GB in bf16/fp16 and 0.6 GB in fp32, ppocr-manga about
 23 MB, paddle-manga about 1.8 GB in bf16/fp16 and 3.6 GB in fp32.
 

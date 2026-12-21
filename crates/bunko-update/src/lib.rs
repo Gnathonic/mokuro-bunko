@@ -435,7 +435,10 @@ pub fn sweep_staging() {
 /// [`sweep_staging`] of `dir` at `now`, but never `version`, which is being staged.
 fn sweep_staging_in(dir: &Path, version: &str, now: std::time::SystemTime) {
     for row in [UPDATE_ARCHIVE, UPDATE_STAGING] {
-        row.sweep(dir, now, |v| v == version);
+        // `<something else>` between the two is nobody's version.
+        row.sweep(dir, now, |v| {
+            v == version || !v.starts_with(|c: char| c.is_ascii_digit())
+        });
     }
 }
 
@@ -1248,15 +1251,17 @@ mod tests {
         };
         leave("0.0.1");
         leave("0.0.2");
+        // not ours: no version
+        std::fs::write(dir.join(".mokuro-bunko-update-notes.part"), b"mine").unwrap();
         let (manifest, artifact) = bare_release(src.path(), "99.0.0");
         let u = Updater::new("http://x", "stable", "lite");
         let now = std::time::SystemTime::now();
         // Minutes old: they stay, and the staged one goes when it is dropped.
         let staged = u.stage_in(dir, &manifest, &artifact, now).await.unwrap();
         assert!(staged.binary.is_file());
-        assert_eq!(names(dir).len(), 3 + 4 + 1);
+        assert_eq!(names(dir).len(), 4 + 4 + 1);
         drop(staged);
-        assert_eq!(names(dir).len(), 3 + 4, "{:?}", names(dir));
+        assert_eq!(names(dir).len(), 4 + 4, "{:?}", names(dir));
         // Two days old: only the new one is there, then nothing of it either.
         let later = now + std::time::Duration::from_secs(2 * 24 * 3600);
         let staged = u.stage_in(dir, &manifest, &artifact, later).await.unwrap();
@@ -1265,6 +1270,7 @@ mod tests {
             [
                 ".mokuro-bunko-previous",
                 ".mokuro-bunko-update-99.0.0.d",
+                ".mokuro-bunko-update-notes.part",
                 "data",
                 "mokuro-bunko"
             ]
@@ -1272,8 +1278,15 @@ mod tests {
         staged.discard();
         assert_eq!(
             names(dir),
-            [".mokuro-bunko-previous", "data", "mokuro-bunko"]
+            [
+                ".mokuro-bunko-previous",
+                ".mokuro-bunko-update-notes.part",
+                "data",
+                "mokuro-bunko"
+            ]
         );
+        let notes = std::fs::read(dir.join(".mokuro-bunko-update-notes.part")).unwrap();
+        assert_eq!(notes, b"mine");
     }
 
     /// A peer that keeps the connection and stops sending ends the check and the

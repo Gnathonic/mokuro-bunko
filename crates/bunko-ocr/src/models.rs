@@ -624,15 +624,27 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The file size a `.verified` stamp (`<sha256> <size> <mtime>`) records.
-fn stamped_size(stamp: &Path) -> Option<u64> {
+/// The size and the mtime a `.verified` stamp (`<sha256> <size> <mtime>`) records.
+fn read_stamp(stamp: &Path) -> Option<(u64, u128)> {
     let text = fs::read_to_string(stamp).ok()?;
     let mut words = text.split_whitespace();
-    let (sha, size, _mtime) = (words.next()?, words.next()?, words.next()?);
+    let (sha, size, mtime) = (words.next()?, words.next()?, words.next()?);
     if !is_sha256(sha) || words.next().is_some() {
         return None;
     }
-    size.parse().ok()
+    Some((size.parse().ok()?, mtime.parse().ok()?))
+}
+
+/// The stamp was written for this very file: nobody has put another there since.
+fn stamp_fits(stamp: &Path, file: &fs::Metadata) -> bool {
+    read_stamp(stamp) == Some((file.len(), mtime_nanos(file)))
+}
+
+fn mtime_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
 }
 
 /// Where the download of `path` is written until it is complete.
@@ -792,11 +804,13 @@ impl ModelStore {
             }
             let ours = match name.strip_suffix(".verified") {
                 // A stamp goes with its file; one without a file is of no use.
-                Some(of) => match fs::metadata(path.with_file_name(of)) {
-                    Ok(m) => stamped_size(path) == Some(m.len()),
-                    Err(_) => stamped_size(path).is_some(),
+                Some(of) => match fs::symlink_metadata(path.with_file_name(of)) {
+                    Ok(m) => m.is_file() && stamp_fits(path, &m),
+                    Err(e) => {
+                        e.kind() == std::io::ErrorKind::NotFound && read_stamp(path).is_some()
+                    }
                 },
-                None => stamped_size(&stamp_of(path)) == Some(meta.len()),
+                None => stamp_fits(&stamp_of(path), meta),
             };
             if ours {
                 out.files.push(path.to_path_buf());
@@ -875,6 +889,8 @@ impl ModelStore {
                     }
                     removed.push(p);
                 }
+                // Another process pruned it first.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => warn!(path = %p.display(), "could not remove an old model file: {e}"),
             }
         }
@@ -884,8 +900,10 @@ impl ModelStore {
     /// Delete the partial downloads and unpacks nothing goes on from: a `.part` whose
     /// file this manifest does not name, untouched for a day; one it does name (a
     /// download goes on from it), for two weeks; the unpack folder of a stopped process,
-    /// for a day. By age, since another process may be downloading. Returns what was
-    /// removed.
+    /// for a day. By age, since another process may be downloading. Only in the folders
+    /// the store writes to: those this manifest names, and those with something stamped
+    /// in them (so before [`ModelStore::prune`], which takes the stamps away). Returns
+    /// what was removed.
     pub fn sweep_partials(&self, now: SystemTime) -> Vec<PathBuf> {
         let current: std::collections::HashSet<PathBuf> = self
             .manifest
@@ -901,10 +919,25 @@ impl ModelStore {
             .filter_map(|f| Path::new(&f.path).extension()?.to_str())
             .collect();
         let mut old = Vec::new();
-        let mut dirs = vec![self.opts.root.clone()];
+        let mut dirs: std::collections::HashSet<PathBuf> = Default::default();
+        for f in &self.manifest.files {
+            dirs.extend(self.store_path(f).parent().map(Path::to_path_buf));
+            let to = f.unpack_to.as_ref().map(|u| self.opts.root.join(u));
+            dirs.extend(to.and_then(|d| Some(d.parent()?.to_path_buf())));
+        }
+        self.walk(&mut |path, meta| {
+            let stamped = if meta.is_dir() {
+                path.join(UNPACKED_STAMP).is_file()
+            } else {
+                stamp_fits(&stamp_of(path), meta)
+            };
+            if stamped {
+                dirs.extend(path.parent().map(Path::to_path_buf));
+            }
+            meta.is_dir()
+        });
         self.walk(&mut |path, meta| {
             if meta.is_dir() {
-                dirs.push(path.to_path_buf());
                 return true;
             }
             let ours = path
@@ -917,7 +950,8 @@ impl ModelStore {
             } else {
                 STALE_PART
             };
-            if ours && untouched_for(meta, keep, now) {
+            let here = path.parent().is_some_and(|d| dirs.contains(d));
+            if ours && here && untouched_for(meta, keep, now) {
                 old.push(path.to_path_buf());
             }
             false
@@ -1064,12 +1098,7 @@ impl ModelStore {
         if meta.len() != file.size {
             return Ok(false);
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let mtime = mtime_nanos(&meta);
         let stamp_path = stamp_of(path);
         let stamp = format!("{} {} {}", file.sha256, meta.len(), mtime);
         if fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == stamp) {
@@ -2445,8 +2474,9 @@ mod tests {
     /// The stamp the store writes for the file `rel` it fetched.
     fn stamp(root: &Path, rel: &str) -> PathBuf {
         let p = stamp_of(&root.join(rel));
-        let size = fs::metadata(root.join(rel)).unwrap().len();
-        fs::write(&p, format!("{} {size} 123456789", "ab".repeat(32))).unwrap();
+        let m = fs::metadata(root.join(rel)).unwrap();
+        let text = format!("{} {} {}", "ab".repeat(32), m.len(), mtime_nanos(&m));
+        fs::write(&p, text).unwrap();
         p
     }
 
@@ -2535,6 +2565,16 @@ mod tests {
         let swapped = touch("ppocr-old.onnx");
         let swapped_stamp = stamp(&root, "ppocr-old.onnx");
         fs::write(&swapped, b"another model").unwrap();
+        // The same size, another time.
+        let retimed = touch("ppocr-older.onnx");
+        let retimed_stamp = stamp(&root, "ppocr-older.onnx");
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(&retimed)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
         #[cfg(unix)]
         {
             let outside = dir.path().join("outside");
@@ -2545,7 +2585,7 @@ mod tests {
         }
         assert_eq!(store.prune(), Vec::<PathBuf>::new());
         let mut unknown: Vec<PathBuf> = theirs.to_vec();
-        unknown.extend([swapped, swapped_stamp]);
+        unknown.extend([swapped, swapped_stamp, retimed, retimed_stamp]);
         unknown.sort();
         assert_eq!(store.unreferenced().unknown, unknown);
         for p in &unknown {
@@ -2586,15 +2626,25 @@ mod tests {
             touch("movie.mkv.part"),
             touch("torch/.unpacked/a.part-1/x"),
             touch(".mine.part-two/x"),
+            // the store's kinds of names, in folders it does not write to
+            touch("mine/tune.onnx.part"),
+            touch("mine/.vision.part-12/x.so"),
         ];
+        // a folder of an earlier release: its stamped file says so
+        touch("oldengine/m.onnx");
+        stamp(&root, "oldengine/m.onnx");
         for _ in 0..3 {
             let gone = touch("gone-model.onnx.part");
             let unpack = touch("torch/hayai-nova/fp32/t/.vision.part-999999/x.so");
             let unpack = unpack.parent().unwrap().to_path_buf();
+            let pkg = touch("torch/hayai-nova/fp32/t/step/x.so");
+            let pkg = pkg.parent().unwrap().join(UNPACKED_STAMP);
+            fs::write(pkg, stamp_text(&"cd".repeat(32))).unwrap();
+            let retired = touch("oldengine/n.onnx.part");
             assert_eq!(store.sweep_partials(now + hour), Vec::<PathBuf>::new());
             assert_eq!(
                 store.sweep_partials(now + day + hour),
-                [gone.clone(), unpack.clone()]
+                [gone.clone(), retired, unpack.clone()]
             );
             assert!(!gone.exists() && !unpack.exists());
         }

@@ -967,6 +967,7 @@ with a `processor.yaml` and no library configuration.
    install lock (`pack_removal::sweep`; the temporary names are one table,
    `bunko_core::temp_names`): the downloads and the staging only when no install goes on
    from them, never a pack an update marker names, and unknown folders are only logged.
+   A `MOKURO_BACKENDS_DIR` without the lock file is not swept: no install ran in it.
 3. Checks the pack's host libraries (`ldconfig -p` + library dirs) and prints the
    package names for what is missing (Debian/Ubuntu and Arch).
 4. `models download` (skip with `--no-models`): the files of the enabled generations

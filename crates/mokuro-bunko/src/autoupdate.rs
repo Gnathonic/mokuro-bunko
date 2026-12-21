@@ -345,7 +345,7 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
     switch: impl FnOnce(S) -> Result<(), InstallFailure> + Send + 'static,
     discard: impl FnOnce(S),
 ) -> Result<(), InstallFailure> {
-    let _no_worker = match worker {
+    let no_worker = match worker {
         Some(w) => match w.lock_out(wait).await {
             Some(locked) => Some(locked),
             None => {
@@ -362,15 +362,20 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
         },
         None => None,
     };
-    bunko_core::mem::spawn_blocking(move || switch(staged))
-        .await
-        .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
+    // Kept by the switch itself: it goes on when whoever waits for it is gone (a server
+    // that stops meanwhile), and no worker may start under it.
+    bunko_core::mem::spawn_blocking(move || {
+        let _no_worker = no_worker;
+        switch(staged)
+    })
+    .await
+    .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
 }
 
 /// What the switch waits for ([`switch_once_gone`]): this server's OCR worker gone, and
 /// none started until the guard goes.
 trait WorkerGone: Sync {
-    type Locked: Send;
+    type Locked: Send + 'static;
     fn lock_out(&self, wait: std::time::Duration) -> BoxFuture<'_, Option<Self::Locked>>;
 }
 
@@ -404,6 +409,18 @@ fn switch(
 ) -> Result<(), InstallFailure> {
     let from = bunko_core::VERSION.to_string();
     let to = staged.version.clone();
+    // Until the marker names the pack that is kept: another program here that starts
+    // meanwhile must not take it for a leftover (crate::pack_removal::sweep).
+    #[cfg(feature = "ocr")]
+    let _lock = match pack.map(|p| crate::cmd::install_ocr::try_lock_installs(&p.root)) {
+        Some(None) => {
+            staged.discard();
+            return Err(InstallFailure::retry(
+                "an OCR install on this machine is running; nothing was changed",
+            ));
+        }
+        held => held,
+    };
     if let Err(e) = bunko_update::backup_running() {
         staged.discard();
         return Err(InstallFailure::retry(format!(
@@ -954,6 +971,35 @@ mod tests {
             e.message
         );
         assert!(e.message.contains("nothing was changed"), "{}", e.message);
+    }
+
+    /// The switch goes on when whoever waited for it is gone, and no worker starts under
+    /// it until it is done.
+    #[cfg(feature = "ocr")]
+    #[tokio::test]
+    async fn no_worker_starts_under_a_switch_nobody_waits_for() {
+        use std::time::Duration;
+        let worker = Arc::new(crate::local_ocr::state::WorkerState::new());
+        let (begun, has_begun) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let w = worker.clone();
+        let waiting = tokio::spawn(async move {
+            let switch = move |_: u32| {
+                let _ = begun.send(());
+                let _ = finished.recv();
+                Ok(())
+            };
+            switch_once_gone(Some(w.as_ref()), Duration::from_secs(10), 7, switch, |_| {}).await
+        });
+        has_begun.await.unwrap();
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        let start = tokio::time::timeout(Duration::from_millis(100), worker.spawn_permit()).await;
+        assert!(start.is_err(), "a worker could start under the switch");
+        finish.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), worker.spawn_permit())
+            .await
+            .expect("and once it is done one may");
     }
 
     #[test]

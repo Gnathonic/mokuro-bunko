@@ -28,9 +28,9 @@ use tracing::{info, warn};
 pub const PENDING_FILE: &str = ".remove-at-start.json";
 /// What a pack is renamed to before it is deleted.
 const TRASH: TempName = temp_names::BACKEND_REMOVING;
-/// A pack folder without its `pack.json` is somebody's copy under way until it is this
-/// old.
-const HALF_PACK_AGE: Duration = Duration::from_secs(24 * 3600);
+/// How old at a start a pack folder without its `pack.json` (somebody's copy under way?)
+/// or an unfinished install (another program's?) must be to be a leftover.
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// The record of [`PENDING_FILE`].
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -190,6 +190,12 @@ pub fn sweep(
     now: SystemTime,
 ) -> Swept {
     let mut out = Swept::default();
+    // A folder the owner chose (`MOKURO_BACKENDS_DIR`) may hold anything: without the lock
+    // file no install ever ran in it, and nothing there is a leftover.
+    let ours = storages.iter().any(|s| s.join("backends") == root);
+    if !ours && !root.join(crate::cmd::install_ocr::LOCK_FILE).is_file() {
+        return out;
+    }
     // Looked at first: no lock file appears where there is nothing to do.
     if !has_leftovers(root) {
         return out;
@@ -217,16 +223,22 @@ pub fn sweep(
     }
     for row in rows {
         for l in row.leftovers(root, now) {
+            if row == temp_names::BACKEND_FAILED {
+                if !pack_name(&l.of) {
+                    continue;
+                }
+            } else if when != When::Remove && !untouched_for_a_day(&l.path, now) {
+                // Another program's update may have its pack ready here, without the
+                // lock, until it switches: only an old one is left over.
+                continue;
+            }
             delete(&l.path, &plain_name(&l.path), row.what);
         }
     }
     // Before the replaced packs: one may go back under the name of a half-deleted one.
-    let ours = storages.iter().any(|s| s.join("backends") == root);
     for (path, name) in folders(root) {
         let half = half_pack(&path, &name) && ours;
-        let old =
-            std::fs::metadata(&path).is_ok_and(|m| temp_names::older_than(&m, HALF_PACK_AGE, now));
-        if half && (when == When::Remove || old) {
+        if half && (when == When::Remove || untouched_for_a_day(&path, now)) {
             delete(
                 &path,
                 &name,
@@ -269,6 +281,10 @@ pub fn sweep(
     out
 }
 
+fn untouched_for_a_day(path: &Path, now: SystemTime) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| temp_names::older_than(&m, DAY, now))
+}
+
 /// The folders (no links) in `root` with their names, sorted.
 fn folders(root: &Path) -> Vec<(PathBuf, String)> {
     let mut out: Vec<(PathBuf, String)> = std::fs::read_dir(root)
@@ -297,7 +313,11 @@ fn has_leftovers(root: &Path) -> bool {
 
 /// A pack with a `pack.json` this release reads, or a temporary folder of this program.
 fn known(path: &Path, name: &str) -> bool {
-    temp_names::ALL.iter().any(|r| r.of(name).is_some())
+    use temp_names::{BACKEND_DOWNLOAD, BACKEND_FAILED, BACKEND_OLD, BACKEND_PREVIOUS};
+    let of_a_pack = [BACKEND_FAILED, BACKEND_OLD, BACKEND_PREVIOUS, TRASH];
+    let of_an_install = [BACKEND_DOWNLOAD, temp_names::BACKEND_STAGING];
+    of_a_pack.iter().any(|r| r.of(name).is_some_and(pack_name))
+        || of_an_install.iter().any(|r| r.of(name).is_some())
         || (pack_name(name) && manifest(path).is_some())
 }
 
@@ -431,7 +451,7 @@ pub fn at_start(root: &Path, local_on: bool, storages: &[PathBuf]) -> Vec<String
 /// installs and updates left in the backends folder ([`sweep`]).
 pub fn sweep_at_start(root: &Path, ocr_on: bool, storages: &[PathBuf]) {
     let now = SystemTime::now();
-    TRASH.sweep(root, now, |_| false);
+    TRASH.sweep(root, now, |of| !pack_name(of));
     let swept = sweep(
         root,
         When::Start { ocr_on },
@@ -599,8 +619,6 @@ pub(crate) mod tests {
         assert!(root.join("models").is_dir());
     }
 
-    const DAY: Duration = Duration::from_secs(24 * 3600);
-
     /// A folder of one 10-byte file.
     fn folder(root: &Path, name: &str) -> PathBuf {
         let dir = root.join(name);
@@ -742,6 +760,7 @@ pub(crate) mod tests {
                 "vulkan"
             };
             std::fs::rename(pack(root, name, variant), root.join(aside)).unwrap();
+            std::fs::write(root.join(".install.lock"), b"").unwrap();
             let r = at(root, When::Start { ocr_on: true }, &[], Duration::ZERO);
             assert_eq!((r.freed, r.restored), (0, vec![name.to_string()]));
             assert_eq!(installed(root), [name]);
@@ -803,6 +822,69 @@ pub(crate) mod tests {
             assert_eq!(at(root, When::Remove, here, DAY * 400).freed, 0);
             assert!(outside.join("lib/x").is_file());
         }
+    }
+
+    /// Every file under `dir` with its bytes.
+    fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                out.extend(contents(&e.path()));
+            } else {
+                out.push((e.path(), std::fs::read(e.path()).unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The names of the leftovers on what is not one: in a folder the owner chose and no
+    /// install ran in, one level down, around something that is no pack, and as files.
+    /// All stay byte for byte, whatever asks.
+    #[test]
+    fn the_same_names_elsewhere_are_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = tmp.path().join("storage");
+        let root = &storage.join("backends");
+        let chosen = &tmp.path().join("chosen");
+        std::fs::create_dir_all(root).unwrap();
+        leftovers(chosen);
+        leftovers(&root.join("my-files"));
+        for n in [
+            ".failed-photos",
+            ".old-photos",
+            ".prev-photos",
+            ".removing-x",
+        ] {
+            folder(root, n);
+        }
+        std::fs::write(root.join(".failed-torch-cpu-3.0"), b"a file").unwrap();
+        std::fs::write(root.join(".staging-cpu"), b"a file").unwrap();
+        let here = std::slice::from_ref(&storage);
+        let before = (contents(&storage), contents(chosen));
+        for when in [When::Start { ocr_on: false }, When::Remove] {
+            assert_eq!(at(root, when, here, DAY * 400).freed, 0);
+            assert_eq!(at(chosen, when, here, DAY * 400), Swept::default());
+        }
+        sweep_at_start(root, false, here);
+        sweep_at_start(chosen, false, here);
+        std::fs::remove_file(root.join(".install.lock")).unwrap();
+        assert!(before == (contents(&storage), contents(chosen)));
+    }
+
+    /// An update of another program here that has its pack ready is not a leftover of a
+    /// start with OCR off, until a day later.
+    #[test]
+    fn a_pack_made_ready_just_now_stays_at_a_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = tmp.path().to_path_buf();
+        let root = &storage.join("backends");
+        let here = std::slice::from_ref(&storage);
+        folder(root, ".staging-cpu");
+        folder(root, ".download");
+        let start = When::Start { ocr_on: false };
+        assert_eq!(at(root, start, here, DAY / 2).freed, 0);
+        assert_eq!(at(root, start, here, DAY * 2).freed, 20);
     }
 
     /// While an install holds the folder, nothing in it is touched.
