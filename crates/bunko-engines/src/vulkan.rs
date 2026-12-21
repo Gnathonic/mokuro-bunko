@@ -90,8 +90,10 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// A marker of another process older than this is a crash even where liveness cannot be
-/// checked (loads and self-tests take seconds).
+/// A marker of another process older than this is a crash, also where its pid is alive or
+/// cannot be checked: a marker stands for a load, a self-test or one batch, which take
+/// seconds, and after a restart of the machine or container the number is soon another
+/// process's.
 const STALE_MARKER_SECS: u64 = 15 * 60;
 
 /// Whether process `pid` exists and has not exited (`None`: cannot tell). The same
@@ -138,6 +140,24 @@ fn pid_alive(pid: u32) -> Option<bool> {
         let _ = pid;
         None
     }
+}
+
+/// What of a [`verdict_key`] stays when its pack, driver or model files change: runtime,
+/// device and engine. (The pack and driver names in the middle may hold a `|`.)
+fn verdict_slot(key: &str) -> Option<(&str, &str, &str)> {
+    let mut end = key.rsplitn(4, '|');
+    let (_files, engine, device) = (end.next()?, end.next()?, end.next()?);
+    let runtime = end.next()?.split('|').next()?;
+    Some((runtime, device, engine))
+}
+
+/// Stores a verdict in the place of that of an earlier pack, driver or model file, whose
+/// key does not come back (if it does, it is tested again).
+fn insert_verdict(verdicts: &mut BTreeMap<String, Verdict>, key: String, v: Verdict) {
+    if let Some(slot) = verdict_slot(&key) {
+        verdicts.retain(|k, _| verdict_slot(k) != Some(slot));
+    }
+    verdicts.insert(key, v);
 }
 
 /// The verdict cache and markers of one storage (`<backends>/vulkan-state.json`),
@@ -201,10 +221,8 @@ impl VerdictStore {
                 // Another process's marker under this process's pid: that process is gone
                 // (on every OS, not only where the pid can be looked up).
                 let dead = m.pid == std::process::id()
-                    || match pid_alive(m.pid) {
-                        Some(alive) => !alive,
-                        None => t.saturating_sub(m.at) > STALE_MARKER_SECS,
-                    };
+                    || pid_alive(m.pid) == Some(false)
+                    || t.saturating_sub(m.at) > STALE_MARKER_SECS;
                 if dead {
                     let v = Verdict {
                         pass: false,
@@ -217,7 +235,7 @@ impl VerdictStore {
                         device: m.device.clone(),
                         at: t,
                     };
-                    s.verdicts.insert(m.key.clone(), v.clone());
+                    insert_verdict(&mut s.verdicts, m.key.clone(), v.clone());
                     out.push(v);
                 }
                 !dead
@@ -233,7 +251,7 @@ impl VerdictStore {
 
     pub fn record(&self, key: &str, v: Verdict) {
         self.update(|s| {
-            s.verdicts.insert(key.to_string(), v);
+            insert_verdict(&mut s.verdicts, key.to_string(), v);
         });
     }
 
@@ -1398,6 +1416,84 @@ mod tests {
         assert!(err.contains("reading its first batch"), "{err}");
         assert_eq!(ncnn.loads.load(Ordering::SeqCst), 0, "not loaded again");
         assert!(store.reap_crashes().is_empty(), "reaped once");
+    }
+
+    /// Updates of the pack, the driver and the model files leave one verdict for a device
+    /// and engine, the last one. Another engine's, and that of a second card of the same
+    /// name, stay.
+    #[test]
+    fn an_update_replaces_the_verdict_it_makes_void() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let verdict = |engine: &str, reason: String| Verdict {
+            pass: true,
+            reason,
+            runtime: RUNTIME.into(),
+            engine: engine.into(),
+            device: dev().name,
+            at: 1,
+        };
+        let mut twin = dev();
+        twin.uuid = Some("00000000040000000000000000000000".into());
+        let others = [
+            verdict_key("p0", &twin, "hayai-nova", None),
+            verdict_key("p0", &dev(), "paddle-manga", None),
+        ];
+        store.record(&others[0], verdict("hayai-nova", String::new()));
+        store.record(&others[1], verdict("paddle-manga", String::new()));
+        let mut last = String::new();
+        for n in 0..50 {
+            let mut d = dev();
+            d.driver = Some(format!("radv | Mesa {}", n / 3));
+            std::fs::write(tmp.path().join("decoder.bin"), vec![0; n / 7]).unwrap();
+            last = verdict_key(&format!("p{}", n / 2), &d, "hayai-nova", Some(tmp.path()));
+            store.record(&last, verdict("hayai-nova", n.to_string()));
+        }
+        let all = store.all();
+        assert_eq!(all.len(), 3, "{:?}", all.keys());
+        assert_eq!(all[&last].reason, "49");
+        assert!(others.iter().all(|k| all.contains_key(k)));
+    }
+
+    /// After a restart the pid of a crashed process soon belongs to another. Its marker
+    /// counts as a crash once it is older than any load; a young one is left alone while
+    /// the pid lives.
+    #[test]
+    fn an_old_marker_is_a_crash_whoever_has_its_pid_now() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let c = cand(tmp.path());
+        let marked = |age: u64| {
+            store.update(|s| {
+                s.markers = vec![Marker {
+                    key: c.key.clone(),
+                    runtime: RUNTIME.into(),
+                    engine: "hayai-nova".into(),
+                    device: dev().name,
+                    stage: "loading".into(),
+                    pid: live_pid(),
+                    process: "another process".into(),
+                    at: now() - age,
+                }];
+            });
+            store.reap_crashes()
+        };
+        assert!(marked(60).is_empty());
+        assert_eq!(store.read().markers.len(), 1);
+        assert!(store.verdict(&c.key).is_none());
+        assert_eq!(marked(3600).len(), 1);
+        assert!(store.read().markers.is_empty());
+        assert!(!store.verdict(&c.key).unwrap().pass);
+    }
+
+    /// The pid of a process that runs and is not this one: its parent.
+    fn live_pid() -> u32 {
+        #[cfg(unix)]
+        let pid = std::os::unix::process::parent_id();
+        #[cfg(windows)]
+        let pid = 4; // The system's own process.
+        assert_eq!(pid_alive(pid), Some(true));
+        pid
     }
 
     /// Review I3: a process that opens ncnn and closes again without reading (the

@@ -875,6 +875,121 @@ impl Recognizer for NcnnPaddle {
 mod tests {
     use super::*;
 
+    /// A hayai-nova folder that loads and is not meant to read: its decoder is `layers`
+    /// layers of 16 MiB, with weight ids of its own from `id` on.
+    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    fn small_model(dir: &Path, id: usize, layers: usize) -> CString {
+        std::fs::create_dir_all(dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let sized = |name: &str, bytes: usize| {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_len(bytes as u64).unwrap();
+        };
+        let graph = |inputs: &[String], gemms: usize| {
+            let n = inputs.len() + gemms;
+            let mut g = format!("7767517\n{n} {n}\n");
+            for i in inputs {
+                g += &format!("Input {i} 0 1 {i}\n");
+            }
+            let mut from = "x".to_string();
+            for n in 0..gemms {
+                let to = match n + 1 == gemms {
+                    true => "ids".to_string(),
+                    false => format!("o{n}"),
+                };
+                let wid = id + n;
+                g += &format!("BnGemm g{n} 1 1 {from} {to} 0=2048 1=2048 2=0 3={wid}\n");
+                from = to;
+            }
+            g
+        };
+        let inputs = |per_layer: &[&str]| -> Vec<String> {
+            let each = |n| per_layer.iter().map(move |p| format!("{p}{n}"));
+            ["x", "mask", "cos", "sin", "logits"]
+                .map(String::from)
+                .into_iter()
+                .chain((0..12).flat_map(each))
+                .collect()
+        };
+        write("vision.param", &graph(&["x".into()], 0));
+        write("vision.bin", "");
+        write("prefill.param", &graph(&inputs(&["k", "v"]), layers));
+        let step = inputs(&["pk", "pv", "nk", "nv"]);
+        write("step.param", &graph(&step, layers));
+        sized("decoder.bin", layers * 2048 * 2048 * 4);
+        sized("token_embeddings.f32", 16004 * 512 * 4);
+        dir_cstring(dir).unwrap()
+    }
+
+    /// The GPU memory this process holds, on the card and mapped from the host, in MiB: what
+    /// the kernel's driver says of each of its open devices.
+    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    fn gpu_mib() -> i64 {
+        let mut clients = std::collections::BTreeMap::new();
+        for f in std::fs::read_dir("/proc/self/fdinfo").unwrap().flatten() {
+            let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+            let of = |name: &str| -> Option<i64> {
+                let line = text.lines().find_map(|l| l.strip_prefix(name))?;
+                line.split_whitespace().next()?.parse().ok()
+            };
+            if let Some(id) = of("drm-client-id:") {
+                let held = [of("drm-memory-vram:"), of("drm-memory-gtt:")];
+                clients.insert(id, held.into_iter().flatten().sum::<i64>() / 1024);
+            }
+        }
+        assert!(!clients.is_empty(), "the driver does not say");
+        clients.values().sum()
+    }
+
+    /// A model that goes gives its GPU memory back at once: its weights while another model
+    /// stays loaded on the card, and the rest with the last one. By hand, on an AMD card
+    /// (its driver says what a process holds):
+    /// `BUNKO_NCNN_DIR=<ncnn install> BN_IGNORE_VRAM=1 cargo test -p bunko-ncnn -- --ignored
+    /// --nocapture` (these models need little of the memory a real one is checked for).
+    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn a_freed_model_gives_its_memory_back() {
+        let tmp = std::env::temp_dir().join(format!("bn-small-{}", std::process::id()));
+        let (a, b) = (
+            small_model(&tmp.join("a"), 1, 4),
+            small_model(&tmp.join("b"), 101, 1),
+        );
+        let gpu = devices().first().expect("no GPU").index as c_int;
+        let load = |dir: &CString| {
+            let mut err = vec![0 as c_char; 1024];
+            // SAFETY: a NUL-terminated folder and a buffer of the length given.
+            let h =
+                unsafe { ffi::bn_hayai_load(dir.as_ptr(), gpu, 0, err.as_mut_ptr(), err.len()) };
+            assert!(!h.is_null(), "{}", cstr(&err));
+            h
+        };
+        // SAFETY: each handle is freed once.
+        let free = |h| unsafe { ffi::bn_hayai_free(h) };
+        let start = gpu_mib();
+        let mut model = load(&a);
+        let other = load(&b);
+        let loaded = gpu_mib();
+        assert!(loaded >= start + 5 * 16, "{start} {loaded}");
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            free(model);
+            held.push(gpu_mib());
+            model = load(&a);
+            held.push(gpu_mib());
+        }
+        free(model);
+        free(other);
+        let end = gpu_mib();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        println!("MiB: {start} before, {loaded} loaded, {held:?}, {end} after");
+        for round in held.chunks(2) {
+            assert!(round[0] <= loaded - 4 * 16 + 1, "{held:?}");
+            assert!(round[1] <= loaded + 1, "{held:?}");
+        }
+        assert!(end <= start + 1, "{end} MiB left of {start}");
+    }
+
     #[test]
     fn graphs_dir_needs_the_decoder() {
         let t = std::env::temp_dir().join(format!("bn-graphs-{}", std::process::id()));

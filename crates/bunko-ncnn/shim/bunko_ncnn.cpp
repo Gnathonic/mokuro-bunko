@@ -332,12 +332,24 @@ void main()
 
 using WeightKey = std::tuple<int, int, int, bool>;  // id, N, K, fp16 storage
 
+#if NCNN_VULKAN
+// One BnGemm's weights on a device, in an allocator of their own: ncnn's weight allocator
+// gives memory back only when it goes itself. The layers that use them hold them. (The
+// buffers go before their allocator: members end in reverse order.)
+struct GemmWeights {
+    ncnn::VkWeightAllocator alloc;
+    ncnn::VkMat W, B;
+    // `bytes`: of both. The default block (8 MiB) would be mostly empty for a small layer.
+    GemmWeights(const ncnn::VulkanDevice* dev, size_t bytes) : alloc(dev, bytes) {}
+};
+#endif
+
 struct DevState {
     int handles = 0;
     std::map<std::string, ncnn::Pipeline*> pipelines;
-    ncnn::VkAllocator* weights = nullptr;  // owns the shared weights' memory
-    std::map<WeightKey, std::pair<ncnn::VkMat, ncnn::VkMat>> gemm_weights;
-    std::map<WeightKey, int> gemm_refs;
+#if NCNN_VULKAN
+    std::map<WeightKey, std::weak_ptr<GemmWeights>> gemm_weights;
+#endif
     // per storage mode (fp32 / fp16): -1 untested, 0 failed, 1 passed
     int gemm_ok[2] = {-1, -1}, attn_ok[2] = {-1, -1}, argmax_ok[2] = {-1, -1};
     std::string check_log;
@@ -373,12 +385,10 @@ const ncnn::Pipeline* get_pipeline(const ncnn::VulkanDevice* dev, const ncnn::Op
 
 void retain_device(const ncnn::VulkanDevice* dev) {
     std::lock_guard<std::mutex> g(g_mu);
-    DevState& st = g_dev[dev];
-    if (st.handles++ == 0 && !st.weights) st.weights = new ncnn::VkWeightAllocator(dev);
+    g_dev[dev].handles++;
 }
 
-// The last handle on a device frees its pipelines and the shared weights' allocator
-// (every net is cleared first, so no layer still holds a buffer from it).
+// The last handle on a device frees its pipelines (every net is cleared first).
 void release_device(const ncnn::VulkanDevice* dev) {
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_dev.find(dev);
@@ -386,10 +396,6 @@ void release_device(const ncnn::VulkanDevice* dev) {
     DevState& st = it->second;
     for (auto& p : st.pipelines) delete p.second;
     st.pipelines.clear();
-    st.gemm_weights.clear();
-    st.gemm_refs.clear();
-    delete st.weights;
-    st.weights = nullptr;
 }
 
 // call with g_mu held
@@ -481,47 +487,36 @@ public:
     }
     int destroy_pipeline(const ncnn::Option& opt) override {
         if (stock) stock->destroy_pipeline(opt);
-        if (shared_key_valid) {
-            std::lock_guard<std::mutex> g(g_mu);
-            DevState& st = g_dev[vkdev];
-            if (--st.gemm_refs[shared_key] <= 0) {
-                st.gemm_weights.erase(shared_key);
-                st.gemm_refs.erase(shared_key);
-            }
-            shared_key_valid = false;
-        }
-        W_gpu.release();
-        B_gpu.release();
+        if (!shared) return 0;
+        shared.reset();  // the last user frees the memory
+        std::lock_guard<std::mutex> g(g_mu);
+        auto& known = g_dev[vkdev].gemm_weights;
+        auto it = known.find(shared_key);
+        if (it != known.end() && it->second.expired()) known.erase(it);
         return 0;
     }
     int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override {
         if (stock) return stock->upload_model(cmd, opt);
         shared_key = std::make_tuple(wid, N, K, opt.use_fp16_storage);
-        ncnn::VkAllocator* alloc = nullptr;
         {
             std::lock_guard<std::mutex> g(g_mu);
-            DevState& st = g_dev[vkdev];
-            auto it = st.gemm_weights.find(shared_key);
-            if (it != st.gemm_weights.end()) {
-                W_gpu = it->second.first;
-                B_gpu = it->second.second;
-                st.gemm_refs[shared_key]++;
-                shared_key_valid = true;
-            }
-            alloc = st.weights;
+            auto& known = g_dev[vkdev].gemm_weights;
+            auto it = known.find(shared_key);
+            if (it != known.end()) shared = it->second.lock();
         }
-        if (!shared_key_valid) {
+        if (!shared) {
+            const size_t es = opt.use_fp16_storage ? 2u : 4u;
+            auto w = std::make_shared<GemmWeights>(vkdev, ncnn::alignSize(W.total() * es, 4096) +
+                                                              ncnn::alignSize(B.total() * es, 4096));
             ncnn::Option o = opt;
             o.use_fp16_packed = false;
-            o.blob_vkallocator = alloc;  // outlives this net: another net may share the buffer
-            cmd.record_upload(W, W_gpu, o);
-            cmd.record_upload(B, B_gpu, o);
-            if (W_gpu.empty() || B_gpu.empty()) return -100;
+            o.blob_vkallocator = &w->alloc;  // may outlive this net: another one may use the buffer
+            cmd.record_upload(W, w->W, o);
+            cmd.record_upload(B, w->B, o);
+            shared = w;  // also where one failed: `cmd` may have recorded the other
+            if (w->W.empty() || w->B.empty()) return -100;
             std::lock_guard<std::mutex> g(g_mu);
-            DevState& st = g_dev[vkdev];
-            st.gemm_weights[shared_key] = {W_gpu, B_gpu};
-            st.gemm_refs[shared_key] = 1;
-            shared_key_valid = true;
+            g_dev[vkdev].gemm_weights[shared_key] = w;
         }
         if (opt.lightmode) {
             W.release();
@@ -562,7 +557,7 @@ public:
         d1.w = (N + 63) / 64 * 16;
         d1.h = (M + 15) / 16 * 16;
         d1.c = splits;
-        cmd.record_pipeline(split, {x, W_gpu, B_gpu, part}, c, d1);
+        cmd.record_pipeline(split, {x, shared->W, shared->B, part}, c, d1);
         std::vector<ncnn::vk_constant_type> c2(3);
         c2[0].i = M;
         c2[1].i = N;
@@ -571,7 +566,7 @@ public:
         d2.w = M * N;
         d2.h = 1;
         d2.c = 1;
-        cmd.record_pipeline(reduce, {part, B_gpu, y}, c2, d2);
+        cmd.record_pipeline(reduce, {part, shared->B, y}, c2, d2);
         return 0;
     }
     int run(const ncnn::VkMat& x, ncnn::VkMat& y, ncnn::VkCompute& cmd, const ncnn::Option& opt, int v) const {
@@ -594,7 +589,7 @@ public:
         disp.w = (N + tn - 1) / tn * 16;
         disp.h = (M + tm - 1) / tm * 16;
         disp.c = 1;
-        cmd.record_pipeline(pipelines[v], {x, W_gpu, B_gpu, y}, c, disp);
+        cmd.record_pipeline(pipelines[v], {x, shared->W, shared->B, y}, c, disp);
         return 0;
     }
 #endif
@@ -619,11 +614,10 @@ public:
     ncnn::Mat W, B;
     ncnn::Layer* stock = nullptr;
 #if NCNN_VULKAN
-    ncnn::VkMat W_gpu, B_gpu;
     const ncnn::Pipeline* pipelines[4] = {nullptr, nullptr, nullptr, nullptr};
     const ncnn::Pipeline *split = nullptr, *reduce = nullptr;
     WeightKey shared_key;
-    bool shared_key_valid = false;
+    std::shared_ptr<GemmWeights> shared;
 #endif
 };
 
@@ -854,14 +848,11 @@ void register_layers(ncnn::Net& net) {
 struct GpuScratch {
     ncnn::VulkanDevice* dev;
     ncnn::Option opt;
-    GpuScratch(ncnn::VulkanDevice* d, const ncnn::Option& base) : dev(d), opt(base) {
-        opt.blob_vkallocator = dev->acquire_blob_allocator();
-        opt.workspace_vkallocator = opt.blob_vkallocator;
-        opt.staging_vkallocator = dev->acquire_staging_allocator();
-    }
-    ~GpuScratch() {
-        dev->reclaim_blob_allocator(opt.blob_vkallocator);
-        dev->reclaim_staging_allocator(opt.staging_vkallocator);
+    ncnn::VkBlobAllocator blobs;
+    ncnn::VkStagingAllocator staging;
+    GpuScratch(ncnn::VulkanDevice* d, const ncnn::Option& base) : dev(d), opt(base), blobs(d), staging(d) {
+        opt.blob_vkallocator = opt.workspace_vkallocator = &blobs;
+        opt.staging_vkallocator = &staging;
     }
     ncnn::VkMat up(const ncnn::Mat& m) {
         ncnn::Mat src = m;
@@ -1061,9 +1052,8 @@ struct Engine {
     std::mutex mu;  // one batch at a time per handle
     ncnn::Option opt, dl;
     ncnn::VulkanDevice* vkdev = nullptr;
-    ncnn::VkAllocator* blob_alloc = nullptr;
-    ncnn::VkAllocator* ws_alloc = nullptr;
-    ncnn::VkAllocator* staging_alloc = nullptr;
+    // Its own, not ncnn's shared ones, which keep their memory until the process ends.
+    std::unique_ptr<ncnn::VkAllocator> blob_alloc, ws_alloc, staging_alloc;
     std::vector<std::unique_ptr<ncnn::Net>> nets;
     std::vector<std::unique_ptr<ncnn::Net>> xcat;  // by input count
     bool gpu_argmax = true;
@@ -1078,9 +1068,9 @@ struct Engine {
         xcat.clear();
         nets.clear();  // layers drop their shared weights first
         if (vkdev) {
-            if (blob_alloc) vkdev->reclaim_blob_allocator(blob_alloc);
-            if (ws_alloc) vkdev->reclaim_blob_allocator(ws_alloc);
-            if (staging_alloc) vkdev->reclaim_staging_allocator(staging_alloc);
+            blob_alloc.reset();
+            ws_alloc.reset();
+            staging_alloc.reset();
             release_device(vkdev);
         }
     }
@@ -1105,13 +1095,13 @@ struct Engine {
             return BN_ERR_LOAD;
         }
         retain_device(vkdev);
-        blob_alloc = vkdev->acquire_blob_allocator();
-        ws_alloc = vkdev->acquire_blob_allocator();
-        staging_alloc = vkdev->acquire_staging_allocator();
+        blob_alloc = std::make_unique<ncnn::VkBlobAllocator>(vkdev);
+        ws_alloc = std::make_unique<ncnn::VkBlobAllocator>(vkdev);
+        staging_alloc = std::make_unique<ncnn::VkStagingAllocator>(vkdev);
         dl = o;
-        dl.blob_vkallocator = blob_alloc;
-        dl.workspace_vkallocator = ws_alloc;
-        dl.staging_vkallocator = staging_alloc;
+        dl.blob_vkallocator = blob_alloc.get();
+        dl.workspace_vkallocator = ws_alloc.get();
+        dl.staging_vkallocator = staging_alloc.get();
         self_check(vkdev, o);
         std::lock_guard<std::mutex> g(g_mu);
         gpu_argmax = ok_flag(vkdev, 2, o) != 0;
@@ -1161,9 +1151,9 @@ struct Engine {
 
     ncnn::Extractor ex(ncnn::Net& net) {
         ncnn::Extractor e = net.create_extractor();
-        e.set_blob_vkallocator(blob_alloc);
-        e.set_workspace_vkallocator(ws_alloc);
-        e.set_staging_vkallocator(staging_alloc);
+        e.set_blob_vkallocator(blob_alloc.get());
+        e.set_workspace_vkallocator(ws_alloc.get());
+        e.set_staging_vkallocator(staging_alloc.get());
         return e;
     }
 
