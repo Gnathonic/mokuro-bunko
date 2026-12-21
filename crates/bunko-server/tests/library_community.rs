@@ -58,9 +58,6 @@ async fn anilist(
 
 async fn jikan(State(mock): State<Arc<Mock>>, Path(id): Path<i64>) -> Response {
     mock.jikan_calls.lock().push(id);
-    if id == 404 {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     {
         let mut throttled = mock.throttled_once.lock();
         if !*throttled {
@@ -112,243 +109,30 @@ fn facts(key: &str, ids: Value) -> bunko_db::SeriesFacts {
     }
 }
 
-/// Store `facts` for a series the library holds (its folder has a catalog row).
-fn put_present(db: &bunko_db::Database, facts: &bunko_db::SeriesFacts) {
-    db.put_series_facts(facts).unwrap();
-    db.upsert_catalog_series(&bunko_db::CatalogSeries {
-        series_key: facts.series_key.clone(),
-        folder_name: facts.series_title.clone(),
-        ..Default::default()
-    })
-    .unwrap();
-}
-
-fn stamp(days_ago: f64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
-    bunko_library::isodate::iso_seconds_stamp(now - days_ago * 86400.0).unwrap()
-}
-
-/// Details fetched `days_ago`, with `score`.
-fn put_details(db: &bunko_db::Database, key: &str, source: &str, score: f64, days_ago: f64) {
-    db.upsert_community_details(&bunko_db::CommunityDetails {
-        series_key: key.into(),
-        score: Some(score),
-        source: source.into(),
-        fetched_at: stamp(days_ago),
-        ..Default::default()
-    })
-    .unwrap();
-}
-
-/// The score kept for `key`; the outer `None`: no details are.
-fn score_of(db: &bunko_db::Database, key: &str) -> Option<Option<f64>> {
-    let rows = db.list_community_details().unwrap();
-    rows.iter().find(|r| r.series_key == key).map(|r| r.score)
-}
-
-/// A series that left the library is no longer asked for every week.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_series_that_left_is_not_fetched() {
-    let env = Env::new(|_| {});
-    let mock = Arc::new(Mock::default());
-    let base = serve_mock(mock.clone()).await;
-    for (name, key, id) in [("Here", "here", 1), ("Gone", "gone", 2)] {
-        write_cbz(&env.series_dir(name).join("v1.cbz"), 1);
-        env.db
-            .put_series_facts(&facts(key, json!({"anilist": id})))
-            .unwrap();
-        put_details(&env.db, key, "anilist", 50.0, 40.0);
-    }
-    env.runtime.recompile_all_now().await;
-    std::fs::remove_dir_all(env.library.join("Gone")).unwrap();
-    env.runtime.recompile_all_now().await;
-    let fetcher = CommunityFetcher::new(env.db.clone(), settings(&base));
-    assert_eq!(fetcher.run_once(None, false).await, 1);
-    assert_eq!(asked(&mock), [json!([1])]);
-}
-
-/// The ids of every AniList request so far.
-fn asked(mock: &Mock) -> Vec<Value> {
-    let bodies = mock.anilist_bodies.lock();
-    bodies
-        .iter()
-        .map(|b| b["variables"]["ids"].clone())
-        .collect()
-}
-
-/// The details of a series that left are kept for 30 days, counted from the first scan
-/// that did not find it (never from when they were fetched) and from the start again
-/// after a return. A scan that saw no library counts for nothing. The facts stay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn details_of_a_series_that_left_go_thirty_days_after_it() {
-    use bunko_library::service::{DebouncePolicy, NoHooks, NoPathLocks};
-    const DAY: f64 = 86_400.0;
-    let env = Env::new(|_| {});
-    let now = Arc::new(Mutex::new(1_800_000_000.0));
-    let clock = now.clone();
-    let service = bunko_library::MetadataService::new(
-        &env.library,
-        env.runtime.store().clone(),
-        Arc::new(NoHooks),
-        Arc::new(NoPathLocks),
-        DebouncePolicy::default(),
-    )
-    .with_clock(move || *clock.lock());
-    for name in ["Stays", "Leaves"] {
-        write_cbz(&env.series_dir(name).join("v1.cbz"), 1);
-    }
-    env.db
-        .put_series_facts(&facts("leaves", json!({"anilist": 2})))
-        .unwrap();
-    // Fetched long before: a month without the fetcher.
-    put_details(&env.db, "leaves", "anilist", 50.0, 40.0);
-    put_details(&env.db, "stays", "anilist", 60.0, 40.0);
-    let away = env.library.with_file_name("away");
-    let series = env.library.join("Leaves");
-    let scan = |day: f64| {
-        *now.lock() = 1_800_000_000.0 + day * DAY;
-        service.recompile_all().unwrap();
-        score_of(&env.db, "leaves").is_some()
-    };
-    assert!(scan(0.0));
-    std::fs::rename(&series, &away).unwrap();
-    assert!(scan(1.0), "gone for one scan");
-    assert!(scan(30.9));
-    std::fs::rename(&away, &series).unwrap();
-    assert!(scan(31.5), "back in time");
-    std::fs::rename(&series, &away).unwrap();
-    assert!(scan(40.0), "counted from the start again");
-    assert!(scan(69.9));
-
-    // The disk is not there: neither what is counted nor what is due changes.
-    let unmounted = env.library.with_file_name("unmounted");
-    std::fs::rename(&env.library, &unmounted).unwrap();
-    assert!(scan(200.0), "no root");
-    std::fs::create_dir(&env.library).unwrap();
-    assert!(scan(201.0), "an empty mount point");
-    assert!(score_of(&env.db, "stays").is_some());
-    std::fs::remove_dir_all(&env.library).unwrap();
-    std::fs::rename(&unmounted, &env.library).unwrap();
-
-    assert!(!scan(202.0), "seen to be gone for over 30 days");
-    assert_eq!(score_of(&env.db, "stays"), Some(Some(60.0)));
-    assert!(env.db.get_series_facts("leaves").unwrap().is_some());
-}
-
-/// An id the provider no longer has is asked for weekly, not every cycle, and what an
-/// earlier answer for it gave stays.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_id_the_provider_dropped_is_not_asked_every_cycle() {
-    let env = Env::new(|_| {});
-    let mock = Arc::new(Mock::default());
-    *mock.throttled_once.lock() = true;
-    let base = serve_mock(mock.clone()).await;
-    put_present(&env.db, &facts("a", json!({"anilist": 999})));
-    put_present(&env.db, &facts("m", json!({"mal": 404})));
-    put_details(&env.db, "a", "anilist", 50.0, 8.0);
-    let fetcher = CommunityFetcher::new(env.db.clone(), settings(&base));
-    for _ in 0..3 {
-        assert_eq!(fetcher.run_once(None, false).await, 0);
-    }
-    assert_eq!(mock.anilist_bodies.lock().len(), 1);
-    assert_eq!(*mock.jikan_calls.lock(), [404]);
-    assert_eq!(score_of(&env.db, "a"), Some(Some(50.0)));
-    assert_eq!(score_of(&env.db, "m"), Some(None));
-}
-
-/// Details belong to a provider and id. Linked to another, a series shows nothing of the
-/// old one: not when the nudged fetch fails, nor after a restart, nor when the provider
-/// does not know the new id. A change of the id nobody asks for leaves them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn details_do_not_outlive_the_id_they_came_from() {
-    let env = Env::new(|_| {});
-    let mock = Arc::new(Mock::default());
-    let base = serve_mock(mock.clone()).await;
-    let relink = |key: &str, from: Value, to: Value| {
-        put_present(&env.db, &facts(key, from));
-        put_details(&env.db, key, "anilist", 50.0, 1.0);
-        put_present(&env.db, &facts(key, to));
-    };
-    relink("other id", json!({"anilist": 1}), json!({"anilist": 999}));
-    relink("other site", json!({"anilist": 1}), json!({"mal": 404}));
-    relink("unlinked", json!({"anilist": 1}), json!({}));
-    relink(
-        "same",
-        json!({"anilist": 999, "mal": 4}),
-        json!({"anilist": 999, "mal": 5}),
-    );
-    let scores = || {
-        ["other id", "other site", "unlinked", "same"].map(|key| score_of(&env.db, key).flatten())
-    };
-    assert_eq!(scores(), [None, None, None, Some(50.0)]);
-    // The nudge meets a provider that is down.
-    let down = CommunityFetcher::new(env.db.clone(), settings("http://127.0.0.1:9"));
-    let nudged = ["other id", "other site", "same"].map(str::to_owned);
-    assert_eq!(down.run_once(Some(nudged.clone().into()), true).await, 0);
-    assert_eq!(scores(), [None, None, None, Some(50.0)]);
-    // A restart, then an ordinary cycle: neither provider has the new id.
-    let fetcher = CommunityFetcher::new(env.db.clone(), settings(&base));
-    fetcher.run_once(None, false).await;
-    assert_eq!(asked(&mock), [json!([999])]);
-    assert_eq!(*mock.jikan_calls.lock(), [404]);
-    assert_eq!(scores(), [None, None, None, Some(50.0)]);
-    // A nudge for the id nobody asks for: the answer for the one that is stays.
-    fetcher.run_once(Some(nudged.into()), true).await;
-    assert_eq!(scores(), [None, None, None, Some(50.0)]);
-}
-
-/// Two editions linked to one id: one request, and its answer, or that there is none,
-/// is both's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_id_shared_by_two_series_is_asked_for_once() {
-    let env = Env::new(|_| {});
-    let mock = Arc::new(Mock::default());
-    *mock.throttled_once.lock() = true;
-    let base = serve_mock(mock.clone()).await;
-    for (key, ids) in [
-        ("dropped", json!({"anilist": 999})),
-        ("known", json!({"anilist": 5})),
-        ("mal dropped", json!({"mal": 404})),
-        ("mal known", json!({"mal": 4})),
-    ] {
-        for edition in ["one", "two"] {
-            put_present(&env.db, &facts(&format!("{key} {edition}"), ids.clone()));
-        }
-    }
-    let fetcher = CommunityFetcher::new(env.db.clone(), settings(&base));
-    assert_eq!(fetcher.run_once(None, false).await, 4);
-    assert_eq!(fetcher.run_once(None, false).await, 0);
-    assert_eq!(asked(&mock), [json!([5, 999])]);
-    assert_eq!(*mock.jikan_calls.lock(), [4, 404]);
-    for edition in ["one", "two"] {
-        let score = |key: &str| score_of(&env.db, &format!("{key} {edition}"));
-        assert_eq!(score("dropped"), Some(None));
-        assert_eq!(score("known"), Some(Some(77.0)));
-        assert_eq!(score("mal dropped"), Some(None));
-        assert_eq!(score("mal known"), Some(Some(84.7)));
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cycle_fetches_anilist_in_batches_and_mal_only_series_from_jikan() {
     let env = Env::new(|_| {});
     let mock = Arc::new(Mock::default());
     let base = serve_mock(mock.clone()).await;
-    put_present(
-        &env.db,
-        &facts("dr stone", json!({"anilist": 98416, "mal": 103897})),
-    );
-    put_present(&env.db, &facts("aria", json!({"mal": 4})));
-    put_present(&env.db, &facts("ghost", json!({"anilist": 999})));
-    put_present(&env.db, &facts("unlinked", json!({})));
+    env.db
+        .put_series_facts(&facts("dr stone", json!({"anilist": 98416, "mal": 103897})))
+        .unwrap();
+    env.db
+        .put_series_facts(&facts("aria", json!({"mal": 4})))
+        .unwrap();
+    env.db
+        .put_series_facts(&facts("ghost", json!({"anilist": 999})))
+        .unwrap();
+    env.db
+        .put_series_facts(&facts("unlinked", json!({})))
+        .unwrap();
     for i in 0..60 {
-        put_present(
-            &env.db,
-            &facts(&format!("bulk {i:02}"), json!({"anilist": 1000 + i})),
-        );
+        env.db
+            .put_series_facts(&facts(
+                &format!("bulk {i:02}"),
+                json!({"anilist": 1000 + i}),
+            ))
+            .unwrap();
     }
 
     let fetcher = CommunityFetcher::new(env.db.clone(), settings(&base));
@@ -384,14 +168,18 @@ async fn a_cycle_fetches_anilist_in_batches_and_mal_only_series_from_jikan() {
     let aria = rows.iter().find(|r| r.series_key == "aria").unwrap();
     assert_eq!((aria.score, aria.source.as_str()), (Some(84.7), "mal"));
     assert_eq!(aria.genres, vec![json!("Drama"), json!("School")]);
-    assert!(!rows.iter().any(|r| r.series_key == "unlinked"));
-    let ghost = rows.iter().find(|r| r.series_key == "ghost").unwrap();
-    assert_eq!((ghost.score, ghost.tags.len()), (None, 0));
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.series_key == "ghost" || r.series_key == "unlinked")
+    );
 
-    // Everything is fresh now, the id AniList did not return too (0.5.2 kept retrying
-    // it every cycle): the next sweep asks for nothing.
+    // Everything stored is fresh now: the next sweep asks only for the id AniList did
+    // not return last time (0.5.2 keeps retrying it every cycle) and stores nothing.
     assert_eq!(fetcher.run_once(None, false).await, 0);
-    assert_eq!(mock.anilist_bodies.lock().len(), 2);
+    let bodies = mock.anilist_bodies.lock().clone();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[2]["variables"]["ids"], json!([999]));
     assert_eq!(mock.jikan_calls.lock().len(), 2);
 }
 
@@ -400,8 +188,12 @@ async fn a_nudge_fetches_at_once_even_during_the_start_delay() {
     let env = Env::new(|_| {});
     let mock = Arc::new(Mock::default());
     let base = serve_mock(mock.clone()).await;
-    put_present(&env.db, &facts("dr stone", json!({"anilist": 98416})));
-    put_present(&env.db, &facts("other", json!({"anilist": 5})));
+    env.db
+        .put_series_facts(&facts("dr stone", json!({"anilist": 98416})))
+        .unwrap();
+    env.db
+        .put_series_facts(&facts("other", json!({"anilist": 5})))
+        .unwrap();
     // A fresh row would normally be skipped; a nudge ignores freshness.
     env.db
         .upsert_community_details(&bunko_db::CommunityDetails {

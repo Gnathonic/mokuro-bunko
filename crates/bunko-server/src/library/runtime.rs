@@ -104,9 +104,8 @@ struct Timers {
     stopped: bool,
     generation: u64,
     full: Slot,
-    /// The retry of what the disk or the store refused, and when it fires. Apart from
-    /// `full`: it may be hours away, concerns only the series that failed
-    /// ([`LibraryRuntime::series_regeneration_pending`]), and any full pass replaces it.
+    /// The retry of what the disk refused, and when it fires. Apart from `full`: it may
+    /// be hours away, past the debounce's cap, and any full pass replaces it.
     retry: Slot,
     retry_at: Option<tokio::time::Instant>,
     /// Per series key: the slot and the latest raw title scheduled for it.
@@ -539,7 +538,7 @@ impl LibraryRuntime {
         timers.full.task = Some(task.abort_handle());
     }
 
-    /// A full pass in `delay` for what the disk or the store refused, past the
+    /// A full pass in `delay` for what the disk refused, past the
     /// debounce's cap. The sooner of two asked for stands; a full pass that starts
     /// before it fires replaces it (and asks again when it is refused too).
     pub fn schedule_retry(&self, delay: Duration) {
@@ -740,17 +739,15 @@ impl LibraryRuntime {
     }
 
     /// Whether series `title`'s compiled metadata may still change from work already
-    /// asked for: its own recompile (or a full pass) is armed, queued or running, or its
-    /// last publication failed and waits for a retry
-    /// ([`MetadataService::publication_pending`]). An armed retry alone does not count: it
-    /// is for the series that failed, and no other's job waits for it. The queue file
-    /// v2's settle rule (§5.4): a finished job leaves the file only once this is false,
-    /// so a reader that sees it gone finds the new `series.json`.
+    /// asked for: its own recompile (or a full pass, a retry included) is armed, queued or
+    /// running. The queue file v2's settle rule (§5.4): a finished job leaves the file
+    /// only once this is false, so a reader that sees it gone finds the new `series.json`.
     pub fn series_regeneration_pending(&self, title: &str) -> bool {
         let key = normalize_volume_title_key(title);
         let armed = {
             let timers = self.timers.lock();
             timers.full.task.is_some()
+                || timers.retry.task.is_some()
                 || timers
                     .series
                     .get(&key)
@@ -759,14 +756,8 @@ impl LibraryRuntime {
         if armed {
             return true;
         }
-        {
-            let queue = self.worker.queue.lock();
-            if queue.running || queue.full || queue.retry || queue.series.contains_key(&key) {
-                return true;
-            }
-        }
-        // After the queue: a pass records what it could not publish before it ends.
-        self.service.publication_pending(title)
+        let queue = self.worker.queue.lock();
+        queue.running || queue.full || queue.retry || queue.series.contains_key(&key)
     }
 
     /// Whether a timer (full, retry or any series) is armed. For tests and diagnostics.

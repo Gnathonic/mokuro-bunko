@@ -57,8 +57,7 @@ fn parse_content_length(raw: &str) -> Option<i64> {
 /// without `Content-Length` (body not read), 400 for a bad length, 413 above 4 MiB
 /// (body not read), then (0.8) 409 when the case-variant freeze holds the file (body
 /// not read), 503 + `Retry-After: 30` when a compile holds the lock, then the audit
-/// event, then 400 (refused), 413 (0.8: too many shelf offsets for volumes the series
-/// does not have) or 204 (accepted; also when nothing changed).
+/// event, then 400 (refused) or 204 (accepted; also when nothing changed).
 pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Response {
     let Some(username) = ctx
         .identity
@@ -106,7 +105,6 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
         Err(_) => return text(400, "Invalid metadata update"),
     };
 
-    let mut too_many = false;
     let accepted = match deps
         .runtime
         .on_series_put(&series_title, body, Some(&username))
@@ -120,10 +118,6 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
                 TEXT,
                 &[("retry-after", retry_after())],
             );
-        }
-        Err(UpdateError::TooManyOffsets) => {
-            too_many = true;
-            false
         }
         Err(UpdateError::Store(error)) => {
             tracing::error!(%error, "[METADATA] storing a series update failed");
@@ -154,12 +148,6 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
         Err(error) => tracing::warn!("[METADATA] audit failed: {error}"),
     }
 
-    if too_many {
-        return text(
-            413,
-            "Too many shelf offsets for volumes this series does not have",
-        );
-    }
     if !accepted {
         return text(400, "Invalid metadata update");
     }

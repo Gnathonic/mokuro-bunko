@@ -18,7 +18,7 @@ use crate::error::Result;
 use crate::identities::{identity_from_entry, upsert_volume_identity};
 use crate::pyfmt::{self, JsonStyle};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
@@ -194,48 +194,6 @@ fn ascii_json_list(items: &[Value]) -> String {
     pyfmt::dumps_array(items, JsonStyle::DEFAULT_ASCII)
 }
 
-/// How long the community details of a series that left the library are kept for its
-/// return, from the first scan that did not find it.
-pub const ABSENT_DETAILS_KEPT: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
-
-/// The provider and id a series' community details come from: AniList, else MAL.
-pub fn details_provider(external_ids: &Map<String, Value>) -> Option<(&'static str, i64)> {
-    ["anilist", "mal"]
-        .into_iter()
-        .find_map(|name| Some((name, external_ids.get(name)?.as_i64()?)))
-}
-
-/// [`details_provider`] of the stored series `key`; `None` when no such row is stored.
-fn linked(conn: &Connection, key: &str) -> Result<Option<Option<(&'static str, i64)>>> {
-    let ids: Option<Option<String>> = conn
-        .prepare_cached("SELECT external_ids FROM series_facts WHERE series_key = ?")?
-        .query_row([key], |r| opt_text(r, 0))
-        .optional()?;
-    Ok(ids.map(|ids| details_provider(&load_json_object(ids.as_deref()))))
-}
-
-fn upsert_community(conn: &Connection, row: &CommunityDetails) -> Result<()> {
-    conn.execute(
-        "INSERT INTO community_details (series_key, score, tags, genres, source, fetched_at) \
-         VALUES (?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(series_key) DO UPDATE SET \
-         score = excluded.score, \
-         tags = excluded.tags, \
-         genres = excluded.genres, \
-         source = excluded.source, \
-         fetched_at = excluded.fetched_at",
-        params![
-            row.series_key,
-            row.score,
-            ascii_json_list(&row.tags),
-            ascii_json_list(&row.genres),
-            row.source,
-            row.fetched_at
-        ],
-    )?;
-    Ok(())
-}
-
 impl Database {
     /// Stored facts for one series key.
     pub fn get_series_facts(&self, series_key: &str) -> Result<Option<SeriesFacts>> {
@@ -278,14 +236,6 @@ impl Database {
     pub fn put_series_facts(&self, row: &SeriesFacts) -> Result<()> {
         let synonyms = pyfmt::dumps_array(&row.synonyms, JsonStyle::DEFAULT_UNICODE);
         self.write(|conn| {
-            // The rating and tags kept for the series are its old id's: in the same
-            // transaction, so that they are gone whatever becomes of the fetch.
-            if linked(conn, &row.series_key)?
-                .is_some_and(|before| before != details_provider(&row.external_ids))
-            {
-                conn.prepare_cached("DELETE FROM community_details WHERE series_key = ?")?
-                    .execute([&row.series_key])?;
-            }
             conn.prepare_cached(
                 "INSERT INTO series_facts (series_key, series_title, external_ids, titles, \
                  synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, \
@@ -543,109 +493,26 @@ impl Database {
 
     /// Insert or replace one series' community details.
     pub fn upsert_community_details(&self, row: &CommunityDetails) -> Result<()> {
-        self.write(|conn| upsert_community(conn, row))
-    }
-
-    /// Store what the provider `row.source` answered for its id `id`, unless the series
-    /// has been linked elsewhere since it was asked: details belong to a provider and id
-    /// ([`details_provider`]). Whether it was stored.
-    pub fn put_community_answer(&self, row: &CommunityDetails, id: i64) -> Result<bool> {
         self.write(|conn| {
-            let current = linked(conn, &row.series_key)?;
-            if current.flatten() != Some((row.source.as_str(), id)) {
-                return Ok(false);
-            }
-            upsert_community(conn, row)?;
-            Ok(true)
-        })
-    }
-
-    /// The provider `source` has nothing for its id `id`, which this series is linked to:
-    /// remember that it was asked at `fetched_at`, keeping what an earlier answer for the
-    /// same id gave. Nothing when the series has been linked elsewhere since.
-    pub fn touch_community_details(
-        &self,
-        series_key: &str,
-        source: &str,
-        id: i64,
-        fetched_at: &str,
-    ) -> Result<bool> {
-        self.write(|conn| {
-            if linked(conn, series_key)?.flatten() != Some((source, id)) {
-                return Ok(false);
-            }
-            // `put_series_facts` dropped the details of any other id. A database from
-            // before it did may still hold another provider's.
             conn.execute(
                 "INSERT INTO community_details (series_key, score, tags, genres, source, fetched_at) \
-                 VALUES (?, NULL, '[]', '[]', ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(series_key) DO UPDATE SET \
-                 score = CASE WHEN source = excluded.source THEN score END, \
-                 tags = CASE WHEN source = excluded.source THEN tags ELSE excluded.tags END, \
-                 genres = CASE WHEN source = excluded.source THEN genres ELSE excluded.genres END, \
+                 score = excluded.score, \
+                 tags = excluded.tags, \
+                 genres = excluded.genres, \
                  source = excluded.source, \
                  fetched_at = excluded.fetched_at",
-                params![series_key, source, fetched_at],
+                params![
+                    row.series_key,
+                    row.score,
+                    ascii_json_list(&row.tags),
+                    ascii_json_list(&row.genres),
+                    row.source,
+                    row.fetched_at
+                ],
             )?;
-            Ok(true)
-        })
-    }
-
-    /// Follow which series with community details are gone from the library, after a scan
-    /// that saw all of it but the series in `unsure`. `now`: seconds since 1970. The first
-    /// scan without a catalog folder starts the clock, a folder that is back clears it,
-    /// and details gone for [`ABSENT_DETAILS_KEPT`] are dropped (they can be fetched
-    /// again; `series_facts` stays). Returns how many were dropped.
-    pub fn track_community_absence(&self, now: f64, unsure: &HashSet<String>) -> Result<usize> {
-        self.write(|conn| {
-            conn.execute(
-                "UPDATE community_details SET absent_since = NULL \
-                 WHERE absent_since IS NOT NULL AND series_key IN \
-                 (SELECT series_key FROM catalog_folders)",
-                [],
-            )?;
-            let gone: Vec<(String, Option<f64>)> = conn
-                .prepare_cached(
-                    "SELECT series_key, absent_since FROM community_details \
-                     WHERE NOT EXISTS (SELECT 1 FROM catalog_folders AS f \
-                     WHERE f.series_key = community_details.series_key)",
-                )?
-                .query_map([], |r| Ok((text(r, 0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut dropped = 0;
-            for (key, since) in gone {
-                if unsure.contains(&key) {
-                    continue;
-                }
-                match since {
-                    // One in the future: the clock was set back.
-                    Some(since) if since <= now => {
-                        if now - since >= ABSENT_DETAILS_KEPT.as_secs_f64() {
-                            dropped += conn.execute(
-                                "DELETE FROM community_details WHERE series_key = ?",
-                                [&key],
-                            )?;
-                        }
-                    }
-                    _ => {
-                        conn.execute(
-                            "UPDATE community_details SET absent_since = ? WHERE series_key = ?",
-                            params![now, key],
-                        )?;
-                    }
-                }
-            }
-            Ok(dropped)
-        })
-    }
-
-    /// The series keys that have a catalog folder.
-    pub fn list_catalog_series_keys(&self) -> Result<HashSet<String>> {
-        self.read(|conn| {
-            Ok(conn
-                .prepare_cached("SELECT DISTINCT series_key FROM catalog_folders")?
-                .query_map([], |r| text(r, 0))?
-                .collect::<rusqlite::Result<_>>()?)
+            Ok(())
         })
     }
 
@@ -676,68 +543,6 @@ mod tests {
     use super::*;
     use crate::testutil::temp_db;
     use serde_json::json;
-
-    /// An answer that comes back after the series was linked elsewhere is not stored: it
-    /// would pass for the new id's for a week.
-    #[test]
-    fn an_answer_for_an_id_the_series_no_longer_has_is_not_stored() {
-        let (_dir, db) = temp_db();
-        let link = |ids: Value| {
-            let mut row = facts("k", None);
-            row.external_ids = ids.as_object().unwrap().clone();
-            db.put_series_facts(&row).unwrap();
-        };
-        let answer = |score: f64| CommunityDetails {
-            series_key: "k".into(),
-            score: Some(score),
-            source: "anilist".into(),
-            fetched_at: "2026-01-01T00:00:00Z".into(),
-            ..Default::default()
-        };
-        link(json!({"anilist": 1}));
-        assert!(db.put_community_answer(&answer(10.0), 1).unwrap());
-        link(json!({"anilist": 2}));
-        assert!(db.list_community_details().unwrap().is_empty());
-        assert!(!db.put_community_answer(&answer(10.0), 1).unwrap());
-        assert!(!db.touch_community_details("k", "anilist", 1, "x").unwrap());
-        assert!(db.list_community_details().unwrap().is_empty());
-        assert!(db.put_community_answer(&answer(20.0), 2).unwrap());
-        // The same id again, and another title: the details stay.
-        link(json!({"mal": 7, "anilist": 2}));
-        assert_eq!(db.list_community_details().unwrap()[0].score, Some(20.0));
-    }
-
-    /// A 0.8 beta's database has no `absent_since`: opening it adds the column and keeps
-    /// the rows, whose absence counts from the first scan after that.
-    #[test]
-    fn a_beta_database_learns_to_track_absence_in_place() {
-        let (dir, db) = temp_db();
-        db.upsert_community_details(&CommunityDetails {
-            series_key: "k".into(),
-            score: Some(5.0),
-            source: "anilist".into(),
-            fetched_at: "2020-01-01T00:00:00Z".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        let path = db.path().to_path_buf();
-        db.with_writer_connection(|c| {
-            c.execute("ALTER TABLE community_details DROP COLUMN absent_since", [])
-                .unwrap()
-        });
-        drop(db);
-        let db = Database::open(&path).unwrap();
-        let nobody = HashSet::new();
-        let unsure = HashSet::from(["k".to_string()]);
-        let days = |n: f64| 1_800_000_000.0 + n * 86_400.0;
-        assert_eq!(db.track_community_absence(days(0.0), &nobody).unwrap(), 0);
-        assert_eq!(db.track_community_absence(days(29.9), &nobody).unwrap(), 0);
-        assert_eq!(db.track_community_absence(days(31.0), &unsure).unwrap(), 0);
-        assert_eq!(db.list_community_details().unwrap()[0].score, Some(5.0));
-        assert_eq!(db.track_community_absence(days(31.0), &nobody).unwrap(), 1);
-        assert!(db.list_community_details().unwrap().is_empty());
-        drop(dir);
-    }
 
     /// A facts column holding bytes that are not UTF-8 reads as before: decoded with
     /// U+FFFD in their place, then parsed (it never reads as an empty object or list).

@@ -411,116 +411,45 @@ async fn another_pass_goes_ahead_of_the_long_retry() {
     env.runtime.stop().await;
 }
 
-/// A finished OCR job leaves its series' queue file only when the series' own metadata
-/// is out: held back while its publication fails, through the failed pass and the wait
-/// for the retry, and holding back no other series. Both sinks: the file over HTTP and
-/// the source of a connected store's copy.
+/// Finished OCR jobs of every series wait while any full pass is due, the retry of a
+/// refused folder too. So once a pass over that series alone wrote its file, the armed
+/// retry, which may be hours away, does not hold them any longer than a short one.
 #[tokio::test(start_paused = true)]
-async fn a_finished_job_waits_for_its_own_series_metadata() {
-    use bunko_remote::SeriesQueueSource as _;
-    use bunko_sched::series_queue::{LiveJob, LiveState, SeriesLive, Snapshot};
-    use bunko_server::ocr::series_queue::{SeriesQueueHttp, StoreQueueSource, settled_by};
-    use bunko_server::ocr::{DavLocks, FileFacts, OcrControl, OcrDeps};
-
-    let env = half_hour_retry();
-    let library = Arc::downgrade(&env.runtime);
-    let http = SeriesQueueHttp::new();
-    http.set_settled(settled_by(library.clone()));
-    let store = StoreQueueSource::new(
-        OcrControl::new(OcrDeps {
-            core: env.core.clone(),
-            db: Some(env.db.clone()),
-            facts: Arc::new(FileFacts),
-            locks: Arc::new(DavLocks(bunko_dav::PathWriteLocks::new())),
-            local: None,
-            clock: None,
-        }),
-        library,
-    );
-    const BOTH: [&str; 2] = ["Open", "Sealed"];
-    // Both volumes' jobs run, or are done.
-    let queue = |running: bool| {
-        let job = LiveJob {
-            row: "ocr".into(),
-            state: LiveState::Running {
-                t0: 1_800_000_000.0,
-                e: None,
+async fn a_repaired_folder_does_not_leave_the_long_retry_armed() {
+    let env = Env::with(
+        |_| {},
+        Options {
+            policy: bunko_library::DebouncePolicy {
+                retry_delay: Duration::from_secs(60),
+                ..fast_policy()
             },
-        };
-        let live = |folder: &str| SeriesLive {
-            folder: folder.into(),
-            vols: [("v1".to_owned(), vec![job.clone()])].into(),
-        };
-        http.refresh(Snapshot {
-            now: 1_800_000_100.0,
-            series: running
-                .then(|| BOTH.map(|folder| (folder.to_lowercase(), live(folder))))
-                .into_iter()
-                .flatten()
-                .collect(),
-            ..Snapshot::default()
-        });
-    };
-    // For each series: is its job still shown, and must the store's sink wait?
-    let waits = || {
-        queue(false);
-        BOTH.map(|folder| {
-            let file = http.published(&folder.to_lowercase()).unwrap();
-            assert_ne!(file.vols.is_empty(), file.done.is_empty(), "{folder}");
-            (!file.vols.is_empty(), store.regeneration_pending(folder))
-        })
-    };
-    let (gone, waiting) = ((false, false), (true, true));
-    let has_hash = |folder: &str| {
-        let file = read_json(&env.library.join(folder).join("series.json"));
-        file["volumes"][0]["mokuro_sha256"].is_string()
-    };
-
-    for folder in BOTH {
-        write_cbz(&env.series_dir(folder).join("v1.cbz"), 1);
-    }
-    let sealed = env.library.join("Sealed/series.json");
-    std::fs::create_dir(&sealed).unwrap();
+            ..Options::default()
+        },
+    );
+    write_cbz(&env.series_dir("Open").join("o1.cbz"), 1);
+    let dir = env.series_dir("Sealed");
+    write_cbz(&dir.join("s1.cbz"), 1);
+    std::fs::create_dir(dir.join("series.json")).unwrap();
     env.runtime.start();
-    queue(true);
-    // OCR delivers both sidecars.
-    for folder in BOTH {
-        write_mokuro(&env.library.join(folder).join("v1.mokuro"), "u", 1);
+    for _ in 0..6 {
+        env.runtime.schedule_regeneration(None);
+        step(&env.runtime, Duration::from_secs(1)).await;
     }
-    assert_eq!(waits(), [waiting, waiting], "the pass has not run");
-    step(&env.runtime, Duration::from_secs(1)).await;
-    assert!(has_hash("Open"));
-    assert_eq!(waits(), [gone, waiting]);
-    // A batch that fails again changes nothing; then the folder can be written.
+    // Half an hour to go.
+    step(&env.runtime, Duration::from_secs(1000)).await;
+    let passes = env.runtime.passes_run();
+    assert!(env.runtime.series_regeneration_pending("Open"));
+
+    std::fs::remove_dir(dir.join("series.json")).unwrap();
     env.runtime.schedule_series_regeneration("Sealed", None);
     step(&env.runtime, Duration::from_secs(1)).await;
-    assert_eq!(waits(), [gone, waiting]);
-    std::fs::remove_dir(&sealed).unwrap();
-    step(&env.runtime, Duration::from_secs(1800)).await;
-    assert!(has_hash("Sealed"));
-    assert_eq!(waits(), [gone, gone]);
-
-    // The library cannot be read when the next result is to be published.
-    let away = env.library.with_file_name("away");
-    std::fs::rename(&env.library, &away).unwrap();
-    queue(true);
-    env.runtime.schedule_series_regeneration("Open", None);
-    step(&env.runtime, Duration::from_secs(1)).await;
-    assert_eq!(waits(), [waiting, gone]);
-    // A full pass that cannot run covers every series.
-    queue(true);
-    env.runtime.schedule_regeneration(None);
-    step(&env.runtime, Duration::from_secs(1)).await;
-    assert_eq!(waits(), [waiting, waiting]);
-    // Back: a batch confirms its own series, the full pass the rest.
-    std::fs::rename(&away, &env.library).unwrap();
-    env.runtime.schedule_series_regeneration("Open", None);
-    step(&env.runtime, Duration::from_secs(1)).await;
-    assert_eq!(waits(), [gone, waiting]);
-    std::fs::remove_dir_all(env.library.join("Sealed")).unwrap();
-    env.runtime.schedule_regeneration(None);
-    step(&env.runtime, Duration::from_secs(1)).await;
-    assert_eq!(waits(), [gone, gone], "confirmed removed");
+    assert!(dir.join("series.json").is_file());
+    assert!(env.runtime.series_regeneration_pending("Open"));
+    step(&env.runtime, Duration::from_secs(60)).await;
+    assert_eq!(env.runtime.passes_run(), passes + 2);
+    for series in ["Open", "Sealed"] {
+        assert!(!env.runtime.series_regeneration_pending(series));
+    }
     env.runtime.stop().await;
 }
 

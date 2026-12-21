@@ -61,16 +61,6 @@ struct State {
     bodies: HashMap<String, Rendered>,
 }
 
-/// The settle check of a server with a library: a series is settled once its metadata
-/// has nothing pending ([`crate::library::LibraryRuntime::series_regeneration_pending`]).
-pub fn settled_by(library: std::sync::Weak<crate::library::LibraryRuntime>) -> SettledHook {
-    Arc::new(move |folder: &str| {
-        library
-            .upgrade()
-            .is_none_or(|l| !l.series_regeneration_pending(folder))
-    })
-}
-
 /// The HTTP sink. One per OCR control.
 pub struct SeriesQueueHttp {
     state: Mutex<State>,

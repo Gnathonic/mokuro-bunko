@@ -344,7 +344,7 @@ pub fn spelled(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn temp_suffix() -> String {
-    const ALPHABET: &[u8] = bunko_core::names::COMPILE_TEMP_ALPHABET;
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u128(
         std::time::SystemTime::now()
@@ -352,7 +352,7 @@ fn temp_suffix() -> String {
             .map_or(0, |d| d.as_nanos()),
     );
     let mut value = hasher.finish();
-    (0..bunko_core::names::COMPILE_TEMP_LEN)
+    (0..8)
         .map(|_| {
             let c = ALPHABET[(value % ALPHABET.len() as u64) as usize];
             value /= ALPHABET.len() as u64;
@@ -363,7 +363,7 @@ fn temp_suffix() -> String {
 
 fn create_temp(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
     for _ in 0..100 {
-        let temp = dir.join(bunko_core::names::compile_temp_name(name, &temp_suffix()));
+        let temp = dir.join(format!(".{name}.compile-{}.tmp", temp_suffix()));
         let mut options = OpenOptions::new();
         // 0o666 & ~umask, applied by the kernel on unix: what 0.5.2's chmod
         // after `mkstemp` arrived at (mkstemp's 0600 would break nginx-served
@@ -379,45 +379,6 @@ fn create_temp(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
         io::ErrorKind::AlreadyExists,
         "no free temporary file name",
     ))
-}
-
-/// A compile temp file older than this is one a killed process left: a write takes
-/// well under a second, and another Bunko on the same folder gets the benefit of the
-/// doubt.
-const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
-
-/// Remove `path` when it is a temp file of the compiled file `target` that nobody can
-/// still be writing. `target` is the file its folder has: `catalog.json` in the library
-/// root, `series.json` in a series folder. Only a regular file under exactly such a name,
-/// never through a link, and nothing the case freeze holds ([`frozen_path`]). Local files
-/// only: a remote store drops its own staging files at start.
-pub fn sweep_stale_temp(library: &Path, target: &str, path: &Path) {
-    let ours = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| bunko_core::names::is_compile_temp_name(name, target));
-    let stale = || {
-        fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.is_file()
-                && meta
-                    .modified()
-                    .ok()
-                    .and_then(|at| at.elapsed().ok())
-                    .is_some_and(|age| age > STALE_TEMP_AGE)
-        })
-    };
-    let local = || bunko_store::store_for(path).is_none_or(|store| !store.caps().remote);
-    if !(ours && local() && stale() && frozen_path(library, path).is_none()) {
-        return;
-    }
-    match fs::remove_file(path) {
-        Ok(()) => {
-            tracing::info!(path = %path.display(), "[METADATA] removed a leftover temporary file")
-        }
-        Err(error) => {
-            tracing::debug!(path = %path.display(), %error, "[METADATA] could not remove a leftover temporary file")
-        }
-    }
 }
 
 /// `atomic_write_bytes`: temp file in the same directory, write, fsync,

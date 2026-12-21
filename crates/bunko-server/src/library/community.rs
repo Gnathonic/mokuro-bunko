@@ -7,7 +7,7 @@
 //! answer's `Retry-After` is honoured (one wait, capped, then one retry) instead of
 //! counting as a failure.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -190,10 +190,6 @@ enum FetchError {
     Stopped,
 }
 
-/// The series linked to each id: an id is asked for once, whoever shares it (two
-/// editions), and its answer is every one's.
-type SeriesById = BTreeMap<i64, Vec<String>>;
-
 /// The background loop keeping `community_details` filled and fresh.
 pub struct CommunityFetcher {
     db: Arc<Database>,
@@ -230,12 +226,12 @@ impl CommunityFetcher {
         self.wake.notify_one();
     }
 
-    /// `(anilist-linked, mal-only)` series needing a fetch, by id.
+    /// `(anilist-linked, mal-only)` series needing a fetch, key -> id.
     fn candidates(
         &self,
         only: Option<&HashSet<String>>,
         force: bool,
-    ) -> bunko_db::Result<(SeriesById, SeriesById)> {
+    ) -> bunko_db::Result<(HashMap<String, i64>, HashMap<String, i64>)> {
         let now = now_seconds();
         let fresh: HashSet<String> = if force {
             HashSet::new()
@@ -247,25 +243,19 @@ impl CommunityFetcher {
                 .map(|row| row.series_key)
                 .collect()
         };
-        // The facts of a series that left the library are kept for its return; until
-        // then nobody sees its details.
-        let present = self.db.list_catalog_series_keys()?;
-        let mut anilist = SeriesById::new();
-        let mut mal_only = SeriesById::new();
+        let mut anilist = HashMap::new();
+        let mut mal_only = HashMap::new();
         for facts in self.db.list_series_facts()? {
             let key = facts.series_key;
-            if !present.contains(&key)
-                || fresh.contains(&key)
-                || only.is_some_and(|only| !only.contains(&key))
-            {
+            if fresh.contains(&key) || only.is_some_and(|only| !only.contains(&key)) {
                 continue;
             }
-            let linked = match bunko_db::details_provider(&facts.external_ids) {
-                Some(("anilist", id)) => anilist.entry(id),
-                Some((_, id)) => mal_only.entry(id),
-                None => continue,
-            };
-            linked.or_insert_with(Vec::new).push(key);
+            let int_id = |name: &str| facts.external_ids.get(name).and_then(Value::as_i64);
+            if let Some(id) = int_id("anilist") {
+                anilist.insert(key, id);
+            } else if let Some(id) = int_id("mal") {
+                mal_only.insert(key, id);
+            }
         }
         Ok((anilist, mal_only))
     }
@@ -324,12 +314,10 @@ impl CommunityFetcher {
         Err(FetchError::Status(429))
     }
 
-    /// Store the answer for `id`. Not stored when the series was linked elsewhere while
-    /// it was asked for: a nudge is on its way then.
-    async fn store(&self, key: &str, id: i64, normalized: Normalized, source: &str) {
+    async fn store(&self, key: String, normalized: Normalized, source: &str) {
         let (score, tags, genres) = normalized;
         let row = CommunityDetails {
-            series_key: key.to_owned(),
+            series_key: key,
             score,
             tags: tags.into_iter().map(Value::String).collect(),
             genres: genres.into_iter().map(Value::String).collect(),
@@ -337,24 +325,9 @@ impl CommunityFetcher {
             fetched_at: bunko_library::isodate::iso_seconds_stamp(now_seconds())
                 .unwrap_or_default(),
         };
-        self.write(move |db| db.put_community_answer(&row, id))
-            .await;
-    }
-
-    /// The provider answered, without this series' id: asked again when the details are
-    /// [`REFRESH_AGE`] old, not every cycle. What an earlier answer for the id gave stays.
-    async fn store_absent(&self, key: &str, id: i64, source: &'static str) {
-        let key = key.to_owned();
-        let fetched_at =
-            bunko_library::isodate::iso_seconds_stamp(now_seconds()).unwrap_or_default();
-        self.write(move |db| db.touch_community_details(&key, source, id, &fetched_at))
-            .await;
-    }
-
-    async fn write(&self, work: impl FnOnce(&Database) -> bunko_db::Result<bool> + Send + 'static) {
         let db = self.db.clone();
-        match bunko_core::mem::spawn_blocking(move || work(&db)).await {
-            Ok(Ok(_)) => {}
+        match bunko_core::mem::spawn_blocking(move || db.upsert_community_details(&row)).await {
+            Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "[COMMUNITY] storing details failed"),
             Err(error) => tracing::warn!(%error, "[COMMUNITY] storing details failed"),
         }
@@ -379,13 +352,15 @@ impl CommunityFetcher {
             }
         };
         let mut updated = 0;
-        let ids: Vec<i64> = anilist.keys().copied().collect();
+        let keys_by_id: HashMap<i64, String> = anilist.into_iter().map(|(k, id)| (id, k)).collect();
+        let mut ids: Vec<i64> = keys_by_id.keys().copied().collect();
+        ids.sort_unstable();
         for batch in ids.chunks(ANILIST_BATCH_SIZE) {
             if self.cancel.is_cancelled() {
                 return updated;
             }
             let body = json!({"query": ANILIST_QUERY, "variables": {"ids": batch}});
-            let (media, whole) = match self
+            let media = match self
                 .http_json(&self.settings.anilist_url, Some(&body))
                 .await
             {
@@ -393,11 +368,7 @@ impl CommunityFetcher {
                     .pointer("/data/Page/media")
                     .and_then(Value::as_array)
                 {
-                    // An answer with errors may be partial: what it lacks is unknown.
-                    Some(media) => (
-                        media.clone(),
-                        payload.get("errors").is_none_or(Value::is_null),
-                    ),
+                    Some(media) => media.clone(),
                     None => {
                         tracing::warn!(
                             "[COMMUNITY] AniList batch failed ({} ids): {}",
@@ -416,34 +387,25 @@ impl CommunityFetcher {
                     continue;
                 }
             };
-            let mut absent: HashSet<i64> = batch.iter().copied().collect();
             for item in &media {
-                let Some((id, keys)) = item
+                let Some(key) = item
                     .get("id")
                     .and_then(Value::as_i64)
-                    .and_then(|id| Some((id, anilist.get(&id)?)))
+                    .and_then(|id| keys_by_id.get(&id))
                 else {
                     continue;
                 };
-                absent.remove(&id);
-                for key in keys {
-                    self.store(key, id, normalize_anilist(item), "anilist")
-                        .await;
-                    updated += 1;
-                }
-            }
-            if whole {
-                for id in absent {
-                    for key in anilist.get(&id).into_iter().flatten() {
-                        self.store_absent(key, id, "anilist").await;
-                    }
-                }
+                self.store(key.clone(), normalize_anilist(item), "anilist")
+                    .await;
+                updated += 1;
             }
             if !self.pause(self.settings.request_gap).await {
                 return updated;
             }
         }
-        for (mal_id, keys) in mal_only {
+        let mut mal: Vec<(String, i64)> = mal_only.into_iter().collect();
+        mal.sort();
+        for (key, mal_id) in mal {
             if self.cancel.is_cancelled() {
                 return updated;
             }
@@ -460,25 +422,13 @@ impl CommunityFetcher {
                     }
                 },
                 Err(FetchError::Stopped) => return updated,
-                Err(FetchError::Status(404)) => {
-                    tracing::debug!("[COMMUNITY] Jikan has no manga {mal_id}");
-                    for key in &keys {
-                        self.store_absent(key, mal_id, "mal").await;
-                    }
-                    if !self.pause(self.settings.request_gap).await {
-                        return updated;
-                    }
-                    continue;
-                }
                 Err(error) => {
                     tracing::warn!("[COMMUNITY] Jikan fetch failed (mal {mal_id}): {error}");
                     continue;
                 }
             };
-            for key in &keys {
-                self.store(key, mal_id, normalize_jikan(&data), "mal").await;
-                updated += 1;
-            }
+            self.store(key, normalize_jikan(&data), "mal").await;
+            updated += 1;
             if !self.pause(self.settings.request_gap).await {
                 return updated;
             }

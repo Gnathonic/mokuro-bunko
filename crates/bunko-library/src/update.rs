@@ -6,7 +6,7 @@
 //! the incoming copy, a factless payload needs a STRICTLY newer stamp), and
 //! INDEX (shelf alignment) by presence, never touching the facts stamp.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::compat::normalize_updated_at;
 use crate::pyjson::{self, JsonNum, JsonObject, JsonValue, ParseOptions};
@@ -15,13 +15,6 @@ use crate::schema::{ID_KEYS, SeriesFacts, SeriesIndexData, TITLE_KEYS, TRACKING_
 
 /// Largest accepted PUT body (`MAX_UPDATE_BODY_BYTES`, 4 MiB).
 pub const MAX_UPDATE_BODY_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Shelf offsets a client PUT may leave stored for ids that are no volume of the series.
-/// A PUT that adds one beyond it is refused as a whole. Those of the volumes the series
-/// has are not counted, and what is stored already is never cut.
-pub const MAX_UNKNOWN_OFFSETS: usize = 5000;
-/// Longest id a client PUT may add an offset for when it is no volume of the series.
-pub const MAX_UNKNOWN_UUID_CHARS: usize = 128;
 
 /// A validated update REQUEST — not a file, and not authoritative.
 #[derive(Debug, Clone)]
@@ -35,10 +28,6 @@ pub struct SeriesUpdate {
     /// Volumes the payload named at all, first-seen order. Listed WITHOUT an
     /// offset clears a stored one.
     pub listed_uuids: Vec<String>,
-    /// Everything the payload says is in this value: no key Bunko does not write, no
-    /// entry or value it could not take. False: the payload says more than this does,
-    /// so it does not stand in for the payload.
-    pub complete: bool,
 }
 
 /// `_is_offset`: a real, finite, non-zero number (never a bool), kept verbatim.
@@ -101,83 +90,6 @@ fn facts_from(raw: &JsonObject, updated_at: String) -> SeriesFacts {
     }
 }
 
-/// The keys of a compiled `series.json` and of its volume entries.
-const FILE_KEYS: &[&str] = &[
-    "version",
-    "series_title",
-    "external_ids",
-    "titles",
-    "synonyms",
-    "tag",
-    "unit",
-    "spine_offset",
-    "updated_at",
-    "volumes",
-];
-const VOLUME_KEYS: &[&str] = &[
-    "volume_uuid",
-    "volume_title",
-    "page_count",
-    "matched_page_count",
-    "character_count",
-    "mokuro_version",
-    "spine_width",
-    "archive_size",
-    "mokuro_size",
-    "mokuro_modified",
-    "mokuro_sha256",
-    "cover_size",
-    "cover_modified",
-    "offset",
-];
-
-/// [`SeriesUpdate::complete`]: `facts`, `listed` volumes and `offsets` are all that
-/// `raw` says.
-fn says_nothing_more(raw: &JsonObject, facts: &SeriesFacts, listed: usize, offsets: usize) -> bool {
-    let keys_known =
-        |object: &JsonObject, known: &[&str]| object.iter().all(|(key, _)| known.contains(&key));
-    let object_len = |key: &str| match raw.get(key) {
-        None => Some(0),
-        Some(JsonValue::Object(object)) => Some(object.len()),
-        Some(_) => None,
-    };
-    let synonyms = match raw.get("synonyms") {
-        None => Some(0),
-        Some(JsonValue::Array(items)) => Some(items.len()),
-        Some(_) => None,
-    };
-    let volumes: &[JsonValue] = match raw.get("volumes") {
-        None => &[],
-        Some(JsonValue::Array(volumes)) => volumes,
-        Some(_) => return false,
-    };
-    keys_known(raw, FILE_KEYS)
-        && object_len("external_ids") == Some(facts.external_ids.len())
-        && object_len("titles") == Some(facts.titles.len())
-        && synonyms == Some(facts.synonyms.len())
-        && raw.contains_key("tag") == facts.tag.is_some()
-        && raw.contains_key("unit") == facts.unit.is_some()
-        && raw
-            .get("spine_offset")
-            .is_none_or(|spine| as_offset(Some(spine)).is_some())
-        // Every entry was taken, none twice, and so was every offset.
-        && volumes.len() == listed
-        && volumes
-            .iter()
-            .filter(|volume| {
-                volume
-                    .as_object()
-                    .is_some_and(|volume| volume.contains_key("offset"))
-            })
-            .count()
-            == offsets
-        && volumes.iter().all(|volume| {
-            volume
-                .as_object()
-                .is_some_and(|volume| keys_known(volume, VOLUME_KEYS))
-        })
-}
-
 /// `parse_series_update(payload, now=now)`: `None` means "reject" (400).
 pub fn parse_series_update(payload: &[u8], now: f64) -> Option<SeriesUpdate> {
     let text = pyjson::strip_bom(std::str::from_utf8(payload).ok()?);
@@ -223,17 +135,12 @@ pub fn parse_series_update(payload: &[u8], now: f64) -> Option<SeriesUpdate> {
             }
             listed.push(uuid.to_owned());
             if let Some(offset) = as_offset(entry.get("offset")) {
-                // `seen` above: no id comes twice.
-                volume_offsets
-                    .0
-                    .push((uuid.to_owned(), JsonValue::Num(offset)));
+                volume_offsets.insert(uuid, JsonValue::Num(offset));
             }
         }
     }
-    let facts = facts_from(&decoded, updated_at);
     Some(SeriesUpdate {
-        complete: says_nothing_more(&decoded, &facts, listed.len(), volume_offsets.len()),
-        facts,
+        facts: facts_from(&decoded, updated_at),
         spine_offset,
         spine_offset_present,
         volume_offsets,
@@ -287,20 +194,13 @@ fn merge_index(stored: Option<&SeriesIndexData>, update: &SeriesUpdate) -> Serie
     } else {
         base.spine_offset
     };
-    // One walk of each: a series' map and an update may both name thousands.
-    let listed: HashSet<&str> = update.listed_uuids.iter().map(String::as_str).collect();
-    let mut incoming: HashMap<&str, &JsonValue> = update.volume_offsets.iter().collect();
-    let mut offsets = JsonObject::new();
-    for (uuid, stored) in base.volume_offsets.0 {
-        match incoming.remove(uuid.as_str()) {
-            Some(offset) => offsets.0.push((uuid, offset.clone())),
-            None if listed.contains(uuid.as_str()) => {}
-            None => offsets.0.push((uuid, stored)),
-        }
-    }
-    for (uuid, offset) in update.volume_offsets.iter() {
-        if incoming.contains_key(uuid) {
-            offsets.0.push((uuid.to_owned(), offset.clone()));
+    let mut offsets = base.volume_offsets;
+    for uuid in &update.listed_uuids {
+        match update.volume_offsets.get(uuid) {
+            Some(offset) => offsets.insert(uuid.as_str(), offset.clone()),
+            None => {
+                offsets.remove(uuid);
+            }
         }
     }
     SeriesIndexData {

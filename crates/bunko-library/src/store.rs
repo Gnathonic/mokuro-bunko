@@ -194,15 +194,6 @@ pub trait MetadataStore: Send + Sync {
 
     /// Delete every `catalog_folders` row whose `folder_name` is not in `keep`.
     fn prune_catalog_series(&self, keep: &HashSet<String>) -> StoreResult<usize>;
-
-    /// A scan at `now` (seconds since 1970) saw the whole library but the series in
-    /// `unsure`: note which series with community details have no `catalog_folders` row,
-    /// and delete the details of those gone for long. A store without such a table has
-    /// none. Returns the number deleted.
-    fn track_community_absence(&self, now: f64, unsure: &HashSet<String>) -> StoreResult<usize> {
-        let _ = (now, unsure);
-        Ok(0)
-    }
 }
 
 impl<T: MetadataStore + ?Sized> MetadataStore for std::sync::Arc<T> {
@@ -226,9 +217,6 @@ impl<T: MetadataStore + ?Sized> MetadataStore for std::sync::Arc<T> {
     }
     fn prune_catalog_series(&self, keep: &HashSet<String>) -> StoreResult<usize> {
         (**self).prune_catalog_series(keep)
-    }
-    fn track_community_absence(&self, now: f64, unsure: &HashSet<String>) -> StoreResult<usize> {
-        (**self).track_community_absence(now, unsure)
     }
 }
 

@@ -204,10 +204,6 @@ impl MetadataStore for DbMetadataStore {
     fn prune_catalog_series(&self, keep: &HashSet<String>) -> StoreResult<usize> {
         Ok(self.db.prune_catalog_series(keep)?)
     }
-
-    fn track_community_absence(&self, now: f64, unsure: &HashSet<String>) -> StoreResult<usize> {
-        Ok(self.db.track_community_absence(now, unsure)?)
-    }
 }
 
 #[cfg(test)]
