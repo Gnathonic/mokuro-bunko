@@ -161,9 +161,20 @@ impl Cloud {
         serde_json::from_str(&self.cloud_bytes(rel)?).ok()
     }
 
-    /// Pick up the reader's changes now.
+    /// Pick up the reader's changes now. Steady alone says nothing of the poll asked
+    /// for: the feed is still steady from before it. A poll starts only after the one
+    /// before it has been applied, so two are asked for: the first to start from here on
+    /// lists the changes, and once the second starts they are in.
     async fn sync(&self) {
-        self.store().feed().poll_now();
+        let until = Instant::now() + Duration::from_secs(20);
+        for _ in 0..2 {
+            let n = self.fake.calls(FakeOp::Changes);
+            self.store().feed().poll_now();
+            while self.fake.calls(FakeOp::Changes) <= n {
+                assert!(Instant::now() < until, "a feed poll");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         let store = self.store().clone();
         assert!(blocking(move || store.wait_steady(Duration::from_secs(20))).await);
     }
