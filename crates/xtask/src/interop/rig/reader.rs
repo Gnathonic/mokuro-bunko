@@ -114,23 +114,22 @@ fn fetch(repo: &str, sha: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How long a cached checkout or tool nothing used is kept.
-pub const UNUSED_FOR: Duration = Duration::from_secs(14 * 24 * 3600);
+/// How long a cached checkout nothing used is kept.
+const UNUSED_FOR: Duration = Duration::from_secs(14 * 24 * 3600);
 
 /// Note in `<cache>/used/<name>` that `name` is used now.
-pub fn mark_used(cache: &Path, name: &str) -> Result<()> {
+fn mark_used(cache: &Path, name: &str) -> Result<()> {
     let used = cache.join("used");
     std::fs::create_dir_all(&used)?;
     std::fs::write(used.join(name), b"")?;
     Ok(())
 }
 
-/// Delete the entries of `cache` that are `ours` by their whole name, that `as_made`
+/// Delete the folders of `cache` that are `ours` by their whole name, that `as_made`
 /// finds as this program made them, and that no run used for [`UNUSED_FOR`]: counted from
-/// [`mark_used`]'s note, which one without any gets now. Never `keep`, never a link. A
-/// folder is renamed to `<name>.part` first: half deleted it must not pass for the whole.
+/// [`mark_used`]'s note, which one without any gets now. Never `keep`, never a link. It is renamed to `<name>.part` first: half deleted it must not pass for the whole.
 /// Being wrong costs a download. Answers what it deleted.
-pub fn prune(
+fn prune(
     cache: &Path,
     keep: &str,
     ours: impl Fn(&str) -> bool,
@@ -144,7 +143,7 @@ pub fn prune(
         let base = name.strip_suffix(".part").unwrap_or(&name);
         // Not the link's target's: `DirEntry::metadata` does not follow.
         let Ok(meta) = e.metadata() else { continue };
-        if base == keep || !ours(base) || meta.file_type().is_symlink() {
+        if base == keep || !ours(base) || !meta.is_dir() {
             continue;
         }
         let note = cache.join("used").join(base);
@@ -164,14 +163,10 @@ pub fn prune(
             );
             continue;
         }
-        let removed = if meta.is_dir() {
-            let part = cache.join(format!("{base}.part"));
-            (path == part || std::fs::rename(&path, &part).is_ok())
-                && std::fs::remove_dir_all(&part).is_ok()
-        } else {
-            std::fs::remove_file(&path).is_ok()
-        };
-        if removed {
+        let part = cache.join(format!("{base}.part"));
+        if (path == part || std::fs::rename(&path, &part).is_ok())
+            && std::fs::remove_dir_all(&part).is_ok()
+        {
             let _ = std::fs::remove_file(&note);
             gone.push(name);
         }

@@ -108,19 +108,6 @@ pub fn binary(given: Option<&Path>, tools: &Path) -> Result<PathBuf> {
     Ok(bin.to_path_buf())
 }
 
-/// `rclone-v<number>.<number>.<number>-<a pinned platform>`: the name of a release's
-/// folder here, and of its archive without the `.zip`.
-fn is_release(name: &str) -> bool {
-    let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix("rclone-v")
-        .and_then(|r| r.split_once('-'))
-        .is_some_and(|(version, platform)| {
-            version.split('.').count() == 3
-                && version.split('.').all(number)
-                && PINS.iter().any(|p| p.os_arch == platform)
-        })
-}
-
 /// The rclone binary for this machine, under `tools` (`target/interop/tools`).
 pub fn install(tools: &Path) -> Result<PathBuf> {
     let pin = pin_for(std::env::consts::OS, std::env::consts::ARCH).with_context(|| {
@@ -131,18 +118,11 @@ pub fn install(tools: &Path) -> Result<PathBuf> {
         )
     })?;
     let exe = format!("rclone{}", std::env::consts::EXE_SUFFIX);
-    let release = format!("rclone-{RCLONE_VERSION}-{}", pin.os_arch);
-    let dir = tools.join(&release);
+    let dir = tools.join(format!("rclone-{RCLONE_VERSION}-{}", pin.os_arch));
     let bin = dir.join(&exe);
     // The archive in the cache is re-checked against the pin on every run; the
     // binary is extracted from it only once.
     let zip_path = fetch_archive(&url(&pin), &pin, &tools.join("downloads"))?;
-    // A release the pin has left is deleted once no run used it for a while.
-    super::reader::mark_used(tools, &release)?;
-    super::reader::prune(tools, &release, is_release, |_| true);
-    let zip = |n: &str| n.strip_suffix(".zip").is_some_and(is_release);
-    let downloads = tools.join("downloads");
-    super::reader::prune(&downloads, &format!("{release}.zip"), zip, |_| true);
     if bin.is_file() {
         return Ok(bin);
     }
@@ -320,22 +300,6 @@ pub fn check_preflight(status: u16, headers: &[(String, String)], origin: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_releases_whole_name_is_one() {
-        assert!(is_release(&format!("rclone-{RCLONE_VERSION}-linux-amd64")));
-        assert!(is_release("rclone-v1.9.0-osx-arm64"));
-        for other in [
-            "rclone-v1.75.2",
-            "rclone-v1.75-linux-amd64",
-            "rclone-v1.75.2-linux-amd64-mine",
-            "rclone-v1.75.x-linux-amd64",
-            "rclone-vault",
-            "my-rclone-v1.75.2-linux-amd64",
-        ] {
-            assert!(!is_release(other), "{other}");
-        }
-    }
 
     #[test]
     fn a_given_rclone_must_be_the_pinned_release() {

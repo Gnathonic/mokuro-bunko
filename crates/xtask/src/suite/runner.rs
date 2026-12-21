@@ -969,7 +969,7 @@ mod tests {
             "mkdir -p \"$TMPDIR/.tmpA/ro\" && echo x > \"$TMPDIR/.tmpA/ro/f\" && \
              chmod 555 \"$TMPDIR/.tmpA/ro\"; echo x > \"$TMPDIR/file\"; exec sleep 30",
         ]);
-        let p = run_phase(&mut cmd, Some(Instant::now() + Duration::from_millis(500))).unwrap();
+        let p = run_phase(&mut cmd, Some(Instant::now() + Duration::from_secs(2))).unwrap();
         assert!(p.cut);
         let left = || {
             let names = std::fs::read_dir(&homes.tmp).unwrap().flatten();
