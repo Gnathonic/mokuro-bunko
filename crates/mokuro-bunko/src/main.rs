@@ -6,17 +6,13 @@ mod cfgfile;
 mod cli;
 mod cmd;
 mod control;
-mod folder;
 mod gui;
 #[cfg(feature = "ocr")]
 mod hwdetect;
-mod leftovers;
 mod local_ocr;
 mod logging;
 mod machine;
 mod memory;
-#[cfg(feature = "ocr")]
-mod model_report;
 mod no_args;
 #[cfg(feature = "ocr")]
 mod ocr_install;
@@ -81,8 +77,8 @@ pub fn update_flavor() -> &'static str {
 const RUNTIME_CACHE_ENV: &str = "MOKURO_RUNTIME_CACHE";
 
 /// The [`RUNTIME_CACHE_ENV`] of a Windows portable copy, whose data folder is `data`,
-/// however it was started: the desktop app, a command, `run.bat` (which sets the same
-/// one). The processes it starts inherit it. The owner's own choice (`set`) stays.
+/// however it was started: the desktop app, a command, `run.bat`. The processes it starts
+/// inherit it. The owner's own choice (`set`) stays.
 fn portable_runtime_cache(
     data: Option<std::path::PathBuf>,
     set: Option<std::ffi::OsString>,

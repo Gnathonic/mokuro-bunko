@@ -44,9 +44,6 @@ pub const UNDER_WAY: &str = "An update is already being applied";
 pub const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
 /// How often a waiting automatic update looks for its quiet moment.
 const QUIET_POLL: Duration = Duration::from_secs(5);
-/// How long it waits for one, new OCR work held meanwhile, before it lets the work go
-/// and tries again later. Longer than a long volume takes on a slow machine.
-const QUIET_WAIT: Duration = Duration::from_secs(6 * 3600);
 
 /// `MOKURO_UPDATE_CHECK_SECONDS`: the background check period (and at most the first
 /// delay), for tests and mirrors that publish often. Default 12 h (first after 60 s).
@@ -621,7 +618,6 @@ impl UpdateService {
             Vec::new(),
         );
         deps.quiet.drain(true).await;
-        let give_up = tokio::time::Instant::now() + QUIET_WAIT;
         let mut said = String::new();
         loop {
             if stop.is_cancelled() || !self.auto_enabled() {
@@ -632,18 +628,6 @@ impl UpdateService {
             }
             match deps.quiet.busy().await {
                 None => break,
-                Some(what) if tokio::time::Instant::now() >= give_up => {
-                    // New OCR work is not held for good over one that does not end.
-                    deps.quiet.drain(false).await;
-                    self.install_failed(
-                        latest,
-                        &InstallFailure::retry(format!(
-                            "no quiet moment within {} hours (still waiting for {what})",
-                            QUIET_WAIT.as_secs() / 3600
-                        )),
-                    );
-                    return false;
-                }
                 Some(what) => {
                     if what != said {
                         info!("Automatic update to {latest}: waiting for {what}");
@@ -669,19 +653,7 @@ impl UpdateService {
             Some("downloading and checking the release".into()),
             Vec::new(),
         );
-        // A stop does not wait for the download: what it has so far goes (or, a switch
-        // that has begun, completes) and the next start begins again. New OCR work stays
-        // held for the rest of the stop: a switch may be moving the backend pack.
-        let installed = tokio::select! {
-            biased;
-            r = deps.installer.install(latest.to_string()) => r,
-            _ = stop.cancelled() => {
-                info!("Automatic update to {latest}: called off, the server stops");
-                self.set_state("available", Some(latest), None, Vec::new());
-                return false;
-            }
-        };
-        match installed {
+        match deps.installer.install(latest.to_string()).await {
             Ok(version) => {
                 self.inner.retry.lock().succeeded();
                 info!(
@@ -1289,48 +1261,7 @@ mod tests {
         (svc, log, dir)
     }
 
-    /// Work that never ends (a stuck volume) does not hold new OCR work for good: after
-    /// the bound it goes on, and the update is tried again later.
-    #[tokio::test(start_paused = true)]
-    async fn an_update_that_finds_no_quiet_moment_lets_the_held_work_go() {
-        let (svc, log, _d) = service(true, self_managed(), false, usize::MAX);
-        let status = svc.check_now().await;
-        let t = tokio::time::Instant::now();
-        let stop = CancellationToken::new();
-        tokio::time::timeout(QUIET_WAIT * 2, svc.try_auto(&status, &stop))
-            .await
-            .expect("bounded");
-        assert!(t.elapsed() >= QUIET_WAIT);
-        let log = log.get();
-        assert_eq!(log.first().unwrap(), "drain true");
-        assert_eq!(log.last().unwrap(), "drain false");
-        assert!(!log.iter().any(|l| l.starts_with("install")));
-        assert!(!svc.is_applying());
-        let view = svc.auto_view().0.unwrap();
-        assert_eq!(view.state, "failed");
-        assert!(view.message.unwrap().contains("no quiet moment"));
-    }
-
-    /// A stop does not wait for an install under way: it is dropped.
-    #[tokio::test(start_paused = true)]
-    async fn a_stop_does_not_wait_for_an_install() {
-        let (svc, log, _d) = stuck_service(false);
-        svc.inner.config.write().update.auto = true;
-        svc.start(CancellationToken::new());
-        tokio::time::sleep(FIRST_CHECK_AFTER * 2).await;
-        assert_eq!(log.get(), ["drain true", "install 99.0.0"]);
-        tokio::time::timeout(Duration::from_secs(10), svc.stop())
-            .await
-            .expect("the stop waited for the install");
-        assert_eq!(
-            log.get(),
-            ["drain true", "install 99.0.0"],
-            "still held: a switch may be under way"
-        );
-        assert!(!svc.is_applying());
-    }
-
-    /// Nor for a check whose answer does not come.
+    /// A stop does not wait for a check whose answer does not come.
     #[tokio::test(start_paused = true)]
     async fn a_stop_does_not_wait_for_a_check() {
         #[derive(Default)]

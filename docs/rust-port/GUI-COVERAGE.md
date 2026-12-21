@@ -196,8 +196,6 @@ front (`--config`).
 | `models download` | [OCR hardware](/_admin#server) → Engines and models → Download missing; [OCR & models](/app/settings/ocr) → Download |
 | `models download --engine` | [OCR & models](/app/settings/ocr) → Engine; a server fetches what its enabled generations use |
 | `models download --processor` | [OCR & models](/app/settings/ocr) → Download |
-| `models unused` | CLI-only because it only lists; what to delete is decided and done by hand |
-| `models unused --processor` | CLI-only because it only lists; what to delete is decided and done by hand |
 | `models verify` | [OCR hardware](/_admin#server) → Engines and models → Verify; [OCR & models](/app/settings/ocr) → Verify them |
 | `models verify --processor` | [OCR & models](/app/settings/ocr) → Verify them |
 

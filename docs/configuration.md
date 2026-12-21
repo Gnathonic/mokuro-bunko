@@ -1123,12 +1123,6 @@ the channel starts an update:
    this machine: …"); X is marked in `.update-blocked.json` and not tried again
    automatically (install it by hand once the cause is fixed).
 
-An update that finds no quiet moment for 6 hours lets new OCR work start again and
-counts as a failed attempt. Stopping the server does not wait for a download: the
-update begins again after the next start. What a stopped attempt may have left in the
-backends folder or beside the program is listed by `doctor` (see
-[Freeing disk space by hand](#freeing-disk-space-by-hand)).
-
 A failed attempt keeps the running release and is tried again after 10 min,
 doubling to 12 h (`MOKURO_UPDATE_RETRY_SECONDS` sets the first wait); never twice
 in a row without that wait. When only the owner can fix it, the status carries
@@ -1700,11 +1694,13 @@ the **compiled libtorch packages** for this machine's devices
 CUDA packages exist for sm_75 and sm_80; newer NVIDIA cards (sm_86, sm_89,
 sm_120) use the sm_80 package.
 `mokuro-bunko install-ocr` and `models download [--engine E]` fetch them up front
-(for example before going offline); `models list|verify` inspect them. Models of earlier
-releases may stay on disk: see [Freeing disk space by hand](#freeing-disk-space-by-hand).
-Sizes:
+(for example before going offline); `models list|verify` inspect them. Sizes:
 hayai-nova about 0.3 GB in bf16/fp16 and 0.6 GB in fp32, ppocr-manga about
 23 MB, paddle-manga about 1.8 GB in bf16/fp16 and 3.6 GB in fp32.
+
+This version does not remove model files that an earlier release used when the program
+was updated by replacing the image or the files by hand. The sizes on the admin page and
+in `models list` show what the folder holds.
 
 | Setting | Meaning |
 |---|---|
@@ -1713,34 +1709,6 @@ hayai-nova about 0.3 GB in bf16/fp16 and 0.6 GB in fp32, ppocr-manga about
 | `MOKURO_TORCH_MODELS_DIR` | A directory laid out like `<storage>/models/torch/` searched first (development, air-gapped hosts). |
 | `MOKURO_TORCH_PACK`, `MOKURO_BACKENDS_DIR` | Use only this backend pack directory / install packs here instead of `<storage>/backends/`, which is still searched after it. Neither is set by the Docker images (a pack built into a self-built image, `<exe dir>/backends`, is searched after `<storage>/backends/`). |
 | `MOKURO_TORCH_THREADS` | CPU threads of a CPU recognizer (default: the session's share of the physical cores). |
-
-#### Freeing disk space by hand
-
-When a new release renames or drops a model, the old file stays in `<storage>/models`,
-unless Bunko installed the update itself. That concerns Docker, packages and installs
-updated by hand in particular. `mokuro-bunko models unused` lists what is there that this
-release does not use, with sizes (`--processor` for a processor's storage; in Docker, run
-it in the container). It reads those files whole to compare their sha256, follows no link
-and leaves the folders of `MOKURO_MODELS_DIR` and the like out. It deletes nothing:
-
-- **An earlier release's model**: its place and its sha256 are those of a model an
-  earlier release downloaded. You may delete it; the small `.verified` file beside it
-  belongs to it. A model deleted by mistake is downloaded again when it is needed (an
-  older release that uses the same folder needs it too), so keep it where downloads are
-  off.
-- **Unknown file** or **folder**: a file of your own, a changed or partly downloaded
-  model, or an unpacked package of an earlier release. Look into it first.
-- **An unpacked copy of a package**: made again when it is needed. Delete it only while
-  nothing runs that uses this folder.
-
-When some of the folder cannot be read, the command says what, and exits with an error.
-
-`mokuro-bunko doctor` lists what a stopped OCR install or update may have left, with size
-and age: `.download`, `.staging-…`, `.old-…`, `.failed-…`, `.removing-…` and `.prev-…` in
-`<storage>/backends` (or `MOKURO_BACKENDS_DIR`), and `.mokuro-bunko-update-…` beside the
-program. You may delete those when no install or update is running, here or by another
-Bunko that uses the same folder. A `.prev-…` folder is what an update goes back to: delete
-it only when Bunko has started since the update and OCR works.
 
 #### OCR detectors
 

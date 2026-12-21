@@ -112,7 +112,7 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
     release_installer.wait_for_worker(worker.clone());
     let installer: std::sync::Arc<dyn bunko_update::auto::ReleaseInstaller> =
         std::sync::Arc::new(release_installer);
-    let served = runtime
+    runtime
         .block_on(async move {
             info!("mokuro-bunko {} ({flavor})", bunko_core::VERSION);
             info!("Storage path: {}", config.storage.base_path.display());
@@ -244,17 +244,14 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
                     .restart_requested
                     .load(std::sync::atomic::Ordering::SeqCst),
             )
-        });
-    // A stop does not wait for an update being installed, but it does for its switch, and
-    // none begins from here on.
-    crate::autoupdate::SWITCHES.close();
-    served.and_then(|restart| {
-        if restart {
-            info!("Restarting into the updated binary");
-            bunko_update::restart()?;
-        }
-        Ok(())
-    })
+        })
+        .and_then(|restart| {
+            if restart {
+                info!("Restarting into the updated binary");
+                bunko_update::restart()?;
+            }
+            Ok(())
+        })
 }
 
 /// The config file this server saves to, for a message.

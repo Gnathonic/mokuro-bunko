@@ -2,22 +2,12 @@
 
 ## [Unreleased]
 
-### Added
-- **`mokuro-bunko models unused` lists what in the models folder this release does not
-  use**, with sizes, and says which files are models of an earlier release. Updates on
-  Docker and by hand leave those behind. The command deletes nothing: the documentation
-  says how to free the space by hand.
-- **`doctor` lists what a stopped OCR install or update may have left behind**, with
-  sizes and ages, in the backends folder and beside the program. It deletes nothing
-  either.
-
 ### Fixed
 - **A stalled connection no longer blocks updates or stopping the server.** An update
-  check or download that gets no more data fails and is tried again later, and the
-  server stops without waiting for it. An automatic update that finds no quiet moment
-  for hours lets new OCR work start again and tries later.
-- **Windows: old copies of ONNX Runtime are deleted, and the portable version keeps its
-  copy in its own `data` folder, however you start it.**
+  check or a download of the program that gets no more data fails and is tried again
+  later, and the server stops without waiting for a check.
+- **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
+  folder**, however you start it.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

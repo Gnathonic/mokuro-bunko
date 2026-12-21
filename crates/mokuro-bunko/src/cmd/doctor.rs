@@ -10,8 +10,6 @@
 
 use super::Ctx;
 use crate::FLAVOR;
-use crate::folder::size_text;
-use crate::leftovers::{self, Found};
 use crate::out::{CmdResult, Color, Fail, style};
 use bunko_core::Config;
 use std::net::TcpListener;
@@ -123,8 +121,6 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
     }
     #[cfg(feature = "ocr")]
     results.push(check_onnx_runtime());
-    #[cfg_attr(not(feature = "ocr"), allow(unused_mut))]
-    let mut left = Found::default();
     if let Some(config) = &config {
         let storage = &config.storage.base_path;
         #[cfg(feature = "ocr")]
@@ -138,8 +134,6 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
                 reason: String::new(),
             };
             results.extend(library_ocr_checks(&target, config));
-            results.extend(check_unused_models(&target.models_dir(), ""));
-            left.backends(&target.backends_dir(), storage);
             if let Some(p) = crate::machine::find_processor_config() {
                 results.push(Check::pass(
                     "Processor",
@@ -155,7 +149,6 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
         results.push(check_port(&config.server.host, config.server.port));
         results.push(check_failures(storage));
     }
-    results.extend(check_left_over(left));
     results.extend(check_tray_libs());
     report(&results)
 }
@@ -217,66 +210,7 @@ fn processor_checks(ctx: &Ctx, flag: bool) -> Vec<Check> {
         results.push(c);
     }
     results.push(check_disk(&target.storage));
-    results.extend(check_unused_models(&target.models_dir(), " --processor"));
-    let mut left = Found::default();
-    left.backends(&target.backends_dir(), &target.storage);
-    results.extend(check_left_over(left));
     results
-}
-
-/// Where the owner can see which models of earlier releases are still here. (Only the
-/// command looks: to tell, it reads the files whole.)
-#[cfg(feature = "ocr")]
-fn check_unused_models(dir: &Path, flag: &str) -> Option<Check> {
-    dir.is_dir().then(|| {
-        Check::info(
-            "Old models",
-            format!(
-                "to list what this release does not use in {}: mokuro-bunko models unused{flag}",
-                dir.display()
-            ),
-        )
-    })
-}
-
-/// What stopped installs and updates may have left: `left` is what the backends folder
-/// has, and the program's folder is looked at here. None: nothing.
-fn check_left_over(mut left: Found) -> Option<Check> {
-    if let Ok(exe) = bunko_update::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        left.beside_program(dir);
-    }
-    left_over(&left, std::time::SystemTime::now())
-}
-
-fn left_over(left: &Found, now: std::time::SystemTime) -> Option<Check> {
-    let mut lines: Vec<String> = left
-        .items
-        .iter()
-        .map(|l| {
-            format!(
-                "{} ({}, {}{}, last written {})",
-                l.path.display(),
-                l.what,
-                if l.more { "at least " } else { "" },
-                size_text(l.size),
-                leftovers::age(l.newest, now),
-            )
-        })
-        .collect();
-    if !lines.is_empty() {
-        lines.insert(
-            0,
-            "possible leftovers of a stopped install or update. You may delete them when no install or update is running, or waiting for a restart:".into(),
-        );
-    }
-    lines.extend(
-        left.unread
-            .iter()
-            .map(|u| format!("could not look into {u}")),
-    );
-    (!lines.is_empty()).then(|| Check::info("Left over", lines.join("\n          ")))
 }
 
 fn report(results: &[Check]) -> CmdResult {

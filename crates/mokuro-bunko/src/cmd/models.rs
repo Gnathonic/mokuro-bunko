@@ -1,4 +1,4 @@
-//! `models list|download|unused|verify` (full build): the ONNX model store under
+//! `models list|download|verify` (full build): the ONNX model store under
 //! `<storage>/models/` (ARCHITECTURE §7), over `bunko-ocr`'s `ModelStore` and its
 //! builtin manifest (PP-OCR pinned on Hugging Face, hayai-nova / paddle-manga from the
 //! `models-v1` release). `MOKURO_MODELS_DIR` names a directory used instead of the store
@@ -9,8 +9,6 @@
 
 use super::Ctx;
 use crate::cli::ModelsCmd;
-pub use crate::folder::size_text as size;
-use crate::model_report::{Item, Report, What};
 use crate::ocr_target::{self, OcrTarget, Role};
 use crate::out::{CmdResult, Fail};
 use bunko_engines::{Backend, models};
@@ -31,12 +29,6 @@ pub fn run(ctx: &Ctx, cmd: ModelsCmd) -> CmdResult {
             let target = ocr_target::resolve(ctx, target.processor)?;
             println!("{}", target.describe());
             download(&target, engine.as_deref())
-        }
-        ModelsCmd::Unused { target } => {
-            let target = ocr_target::resolve(ctx, target.processor)?;
-            println!("{}", target.describe());
-            println!("Models directory: {}", target.models_dir().display());
-            unused(&crate::model_report::unused(&target.storage))
         }
         ModelsCmd::Verify { target } => {
             let target = ocr_target::resolve(ctx, target.processor)?;
@@ -95,41 +87,20 @@ fn list(target: &OcrTarget) -> CmdResult {
     Ok(())
 }
 
-/// What [`crate::model_report`] found, and what the owner may do with it.
-fn unused(report: &Report) -> CmdResult {
-    let at_least = |more: bool| if more { "at least " } else { "" };
-    for i in &report.items {
-        let size = format!("{}{}", at_least(i.more), size(i.size));
-        println!("  {size:>10}  {}: {}", i.what.text(), i.path.display());
+/// Bytes in binary units, as `du -h` and the admin panel show them ("334.2 MB").
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < UNITS.len() {
+        v /= 1024.0;
+        i += 1;
     }
-    let incomplete = !report.unread.is_empty();
-    let total = |what: Option<What>| {
-        let of = |i: &&Item| what.is_none_or(|w| i.what == w);
-        report.items.iter().filter(of).map(|i| i.size).sum::<u64>()
-    };
-    if report.items.is_empty() && !incomplete {
-        println!("Nothing here that this release does not use.");
-        return Ok(());
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
     }
-    println!(
-        "Total: {}{}, of it models of earlier releases: {}{}",
-        at_least(incomplete),
-        size(total(None)),
-        at_least(incomplete),
-        size(total(Some(What::Earlier))),
-    );
-    println!(
-        "Nothing was deleted. A file listed as an earlier release's model may be: delete it by hand. (A model deleted by mistake is downloaded again.) Look into anything else before you delete it."
-    );
-    if !incomplete {
-        return Ok(());
-    }
-    for u in &report.unread {
-        println!("  could not read {u}");
-    }
-    Err(Fail::msg(
-        "Some of the models folder could not be read: this list is not complete.",
-    ))
 }
 
 /// One manifest file of a [`ModelsPlan`].

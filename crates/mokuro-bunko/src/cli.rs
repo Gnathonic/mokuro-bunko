@@ -604,12 +604,6 @@ pub enum ModelsCmd {
         #[command(flatten)]
         target: OcrTargetArgs,
     },
-    /// List what is in <storage>/models that no build of this release uses, with whether
-    /// it is a model of an earlier release (reads those files whole). Deletes nothing.
-    Unused {
-        #[command(flatten)]
-        target: OcrTargetArgs,
-    },
     /// Check the sha256 of every downloaded model.
     Verify {
         #[command(flatten)]

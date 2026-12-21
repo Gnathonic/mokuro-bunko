@@ -25,7 +25,6 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 /// ed25519 public key (base64, 32 bytes) of the release signing key. Forks override it
@@ -87,23 +86,6 @@ impl UpdateError {
     }
 }
 
-/// What staging a release writes beside the program. Whoever drops it last (the unpacking
-/// may outlive the one who waits for it) deletes it: a stop in the middle leaves nothing.
-#[derive(Debug)]
-struct StagedFiles {
-    /// The downloaded archive.
-    archive: PathBuf,
-    /// What is unpacked from it.
-    dir: PathBuf,
-}
-
-impl Drop for StagedFiles {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.archive);
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 /// A verified new release unpacked next to the running executable ([`Updater::stage`]).
 #[derive(Debug)]
 pub struct Staged {
@@ -111,7 +93,8 @@ pub struct Staged {
     /// The new executable (runnable: prefetch steps run it before it is installed).
     pub binary: PathBuf,
     unpacked: layout::Unpacked,
-    files: Arc<StagedFiles>,
+    /// The downloaded archive (removed once unpacked or discarded).
+    archive: PathBuf,
 }
 
 impl Staged {
@@ -129,15 +112,18 @@ impl Staged {
                 e.to_string(),
             ))),
         };
-        drop(self.files);
+        self.unpacked.remove();
+        let _ = std::fs::remove_file(&self.archive);
         if let Ok(p) = &plan {
             p.seal();
         }
         r.map(|()| self.version)
     }
 
-    /// Throw it away (what dropping it does).
-    pub fn discard(self) {}
+    pub fn discard(self) {
+        self.unpacked.remove();
+        let _ = std::fs::remove_file(&self.archive);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,37 +507,34 @@ impl Updater {
         if let Err(e) = auto::check_space(&dir, artifact.size.saturating_mul(4)) {
             return Err(UpdateError::NoSpace(e));
         }
-        self.stage_in(&dir, manifest, &artifact).await
-    }
-
-    /// [`Updater::stage`] of `artifact` into the folder `dir`.
-    async fn stage_in(
-        &self,
-        dir: &Path,
-        manifest: &Manifest,
-        artifact: &Artifact,
-    ) -> Result<Staged, UpdateError> {
-        let files = Arc::new(StagedFiles {
-            archive: dir.join(format!(".mokuro-bunko-update-{}.part", manifest.version)),
-            dir: dir.join(format!(".mokuro-bunko-update-{}.d", manifest.version)),
-        });
-        self.download_verified(artifact, &files.archive).await?;
-        let (f, kind, b) = (
-            files.clone(),
-            layout::Kind::of(&artifact.url),
-            artifact.binary.clone(),
-        );
-        let unpacked =
-            tokio::task::spawn_blocking(move || layout::unpack(&f.archive, kind, &b, &f.dir))
+        let archive = dir.join(format!(".mokuro-bunko-update-{}.part", manifest.version));
+        let staging = dir.join(format!(".mokuro-bunko-update-{}.d", manifest.version));
+        let result = async {
+            self.download_verified(&artifact, &archive).await?;
+            let (a, kind, b, out) = (
+                archive.clone(),
+                layout::Kind::of(&artifact.url),
+                artifact.binary.clone(),
+                staging.clone(),
+            );
+            tokio::task::spawn_blocking(move || layout::unpack(&a, kind, &b, &out))
                 .await
-                .map_err(|e| UpdateError::Unpack(e.to_string()))??;
-        let _ = std::fs::remove_file(&files.archive);
-        Ok(Staged {
-            version: manifest.version.clone(),
-            binary: unpacked.cli.clone(),
-            unpacked,
-            files,
-        })
+                .map_err(|e| UpdateError::Unpack(e.to_string()))?
+        }
+        .await;
+        let _ = std::fs::remove_file(&archive);
+        match result {
+            Ok(unpacked) => Ok(Staged {
+                version: manifest.version.clone(),
+                binary: unpacked.cli.clone(),
+                unpacked,
+                archive,
+            }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                Err(e)
+            }
+        }
     }
 
     /// Where `release.json` is. GitHub's `releases/latest/download/` never points at a
@@ -1240,6 +1223,7 @@ mod tests {
             binary: "mokuro-bunko".into(),
         };
         let u = Updater::new(server.url(), "stable", "lite");
+        // Dropped with the download, also when that ends early.
         let pieces = async {
             for n in 1..=PIECES {
                 server.next_piece();
@@ -1251,50 +1235,13 @@ mod tests {
                 tokio::time::advance(READ_TIMEOUT * 5 / 6).await;
                 tokio::time::resume();
             }
+            std::future::pending().await
         };
-        let (done, ()) = tokio::join!(u.download_verified(&artifact, &download), pieces);
-        done.unwrap();
+        tokio::select! {
+            done = u.download_verified(&artifact, &download) => done.unwrap(),
+            () = pieces => unreachable!(),
+        }
         assert_eq!(std::fs::read(&download).unwrap(), body);
-    }
-
-    /// An update given up at any point (the server stops) leaves nothing beside the
-    /// program: what is unpacked goes with the release, or, still unpacking, when that ends.
-    #[tokio::test]
-    async fn an_update_given_up_leaves_nothing_beside_the_program() {
-        let (src, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let program = src.path().join("mokuro-bunko-new");
-        std::fs::write(&program, b"prog-2").unwrap();
-        let artifact = Artifact {
-            url: program.display().to_string(),
-            sha256: backend::sha256_file(&program).unwrap().0,
-            size: 6,
-            binary: "mokuro-bunko".into(),
-        };
-        let manifest = Manifest {
-            version: "99.0.0".into(),
-            published_at: String::new(),
-            notes_url: String::new(),
-            artifacts: BTreeMap::new(),
-            docker: BTreeMap::new(),
-            backends: BTreeMap::new(),
-        };
-        let u = Updater::new("http://updates.test/release.json", "stable", "lite");
-        let staged = u.stage_in(d.path(), &manifest, &artifact).await.unwrap();
-        assert_eq!(std::fs::read(&staged.binary).unwrap(), b"prog-2");
-        drop(staged);
-        assert_eq!(names(d.path()), Vec::<String>::new());
-
-        let files = Arc::new(StagedFiles {
-            archive: d.path().join("a.part"),
-            dir: d.path().join("a.d"),
-        });
-        let unpacking = files.clone();
-        std::fs::write(&files.archive, b"x").unwrap();
-        drop(files);
-        std::fs::create_dir_all(unpacking.dir.join("app")).unwrap();
-        assert!(unpacking.archive.is_file());
-        drop(unpacking);
-        assert_eq!(names(d.path()), Vec::<String>::new());
     }
 
     #[test]

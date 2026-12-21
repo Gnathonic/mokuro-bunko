@@ -180,7 +180,7 @@ impl Installer {
             worker,
             WORKER_GONE_WAIT,
             staged,
-            move |staged| SWITCHES.run(|| switch(staged, prefetch.pack.as_ref(), &storage)),
+            move |staged| switch(staged, prefetch.pack.as_ref(), &storage),
             bunko_update::Staged::discard,
         )
         .await?;
@@ -486,36 +486,6 @@ fn installed_pack_of(root: &Path, variant: &str) -> Option<PathBuf> {
         .into_iter()
         .find(|(_, m)| m.variant == variant)
         .map(|(d, _)| d)
-}
-
-/// The switches of this process: one at a time, and none once [`Switches::close`] was
-/// called.
-pub struct Switches(std::sync::Mutex<bool>);
-
-/// This process's.
-pub static SWITCHES: Switches = Switches(std::sync::Mutex::new(false));
-
-impl Switches {
-    /// Run `switch`, unless this process is ending.
-    fn run(
-        &self,
-        switch: impl FnOnce() -> Result<(), InstallFailure>,
-    ) -> Result<(), InstallFailure> {
-        let closed = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if *closed {
-            return Err(InstallFailure::retry(
-                "mokuro-bunko is stopping; nothing was changed",
-            ));
-        }
-        switch()
-    }
-
-    /// For the end of this process, which must not come between the pack and the
-    /// executable: wait for a switch in progress (a few renames and a copy of the
-    /// executable). None begins afterwards, not one that is queued already either.
-    pub fn close(&self) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
-    }
 }
 
 /// What [`after_restart`] found, for the status.
@@ -882,29 +852,6 @@ mod tests {
             e.message
         );
         assert!(e.message.contains("nothing was changed"), "{}", e.message);
-    }
-
-    /// Once this process is ending no switch begins, a queued one either.
-    #[test]
-    fn no_switch_begins_at_the_end_of_the_process() {
-        let switches = Arc::new(Switches(std::sync::Mutex::new(false)));
-        let (begun, has_begun) = std::sync::mpsc::channel();
-        let (finish, finished) = std::sync::mpsc::channel::<()>();
-        let s = switches.clone();
-        let first = std::thread::spawn(move || {
-            s.run(|| {
-                begun.send(()).unwrap();
-                finished.recv().unwrap();
-                Ok(())
-            })
-        });
-        has_begun.recv().unwrap();
-        assert!(switches.0.try_lock().is_err(), "close waits for this one");
-        finish.send(()).unwrap();
-        first.join().unwrap().unwrap();
-        switches.close();
-        let e = switches.run(|| panic!("switched")).unwrap_err();
-        assert!(e.message.contains("is stopping"), "{}", e.message);
     }
 
     #[test]
