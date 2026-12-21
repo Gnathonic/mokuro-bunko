@@ -482,6 +482,7 @@ async fn interrupted_upload_resumes_from_opctx() {
     let mut op = OpCtx {
         op_id: "op1".into(),
         resume: None,
+        wrote: false,
     };
     let to = UploadTarget::New {
         parent: &e.series,
@@ -533,6 +534,7 @@ async fn uncertain_completion_is_matched_not_repeated() {
     let mut op = OpCtx {
         op_id: "op".into(),
         resume: Some(resume.to_string()),
+        wrote: false,
     };
     let calls_before = e.mock.calls().len();
     let again = e.be.upload(to, s, &mut op).await.unwrap();

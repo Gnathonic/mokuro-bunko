@@ -90,6 +90,7 @@ fn op() -> OpCtx {
     OpCtx {
         op_id: "op-1".into(),
         resume: None,
+        wrote: false,
     }
 }
 

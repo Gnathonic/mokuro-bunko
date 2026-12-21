@@ -514,19 +514,6 @@ impl<B: Backend> RemoteStore<B> {
                 )));
             }
         }
-        // The provider refused these very bytes there for good: taken, and not sent again
-        // until they change or the admin asks for another try.
-        if w.durability == Durability::Deferred
-            && let Some(op) = self.core.refused_already(&rel, &w.origin, &src)?
-        {
-            let _ = std::fs::remove_file(&src);
-            forget_staging(self);
-            return Ok(Published {
-                version: None,
-                sha256: op.sha256,
-                op: Some(OpId(op.id)),
-            });
-        }
         // §5.11: above `outbox_max_gb` a Deferred write is refused (507), so an
         // outage cannot fill the disk; the caller keeps its bytes.
         if w.durability == Durability::Deferred {

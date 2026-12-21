@@ -48,6 +48,8 @@ struct Flags {
     cut: Mutex<Option<Cut>>,
     /// Answer PUTs without an `ETag` (nginx, many plain servers).
     drop_put_etag: AtomicBool,
+    /// Answer a PUT the server did store with 202 Accepted: done later, if at all.
+    accept_put: AtomicBool,
 }
 
 /// A listing whose walk the server gave up part-way: the response whose href contains
@@ -150,6 +152,9 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     let mut resp = app.dav.handle(Request::from_parts(parts, body), ctx).await;
     if put && app.flags.drop_put_etag.load(Ordering::SeqCst) {
         resp.headers_mut().remove("etag");
+    }
+    if put && resp.status().is_success() && app.flags.accept_put.load(Ordering::SeqCst) {
+        *resp.status_mut() = axum::http::StatusCode::ACCEPTED;
     }
     if propagate {
         resp = propagate_etags(&app.lib, resp).await;
@@ -323,21 +328,29 @@ async fn upload(
     tmp: &Path,
     data: &[u8],
 ) -> Result<RNode, BErr> {
+    upload_wrote(b, to, tmp, data).await.0
+}
+
+/// An upload, and whether the driver says it wrote the bytes itself.
+async fn upload_wrote(
+    b: &WebDavBackend,
+    to: UploadTarget<'_>,
+    tmp: &Path,
+    data: &[u8],
+) -> (Result<RNode, BErr>, bool) {
     let (path, size, sha256) = source(tmp, "src.bin", data);
     let mut op = OpCtx {
         op_id: "op1".into(),
         resume: None,
+        wrote: false,
     };
-    b.upload(
-        to,
-        UploadSource::File {
-            path: &path,
-            size,
-            sha256,
-        },
-        &mut op,
-    )
-    .await
+    let src = UploadSource::File {
+        path: &path,
+        size,
+        sha256,
+    };
+    let r = b.upload(to, src, &mut op).await;
+    (r, op.wrote)
 }
 
 async fn overwrite(
@@ -347,22 +360,29 @@ async fn overwrite(
     tmp: &Path,
     data: &[u8],
 ) -> Result<RNode, BErr> {
+    overwrite_wrote(b, pid, if_cver, tmp, data).await.0
+}
+
+async fn overwrite_wrote(
+    b: &WebDavBackend,
+    pid: &str,
+    if_cver: Option<&str>,
+    tmp: &Path,
+    data: &[u8],
+) -> (Result<RNode, BErr>, bool) {
     let (path, size, sha256) = source(tmp, "src.bin", data);
     let mut op = OpCtx {
         op_id: "op2".into(),
         resume: None,
+        wrote: false,
     };
-    b.overwrite(
-        pid,
-        if_cver,
-        UploadSource::File {
-            path: &path,
-            size,
-            sha256,
-        },
-        &mut op,
-    )
-    .await
+    let src = UploadSource::File {
+        path: &path,
+        size,
+        sha256,
+    };
+    let r = b.overwrite(pid, if_cver, src, &mut op).await;
+    (r, op.wrote)
 }
 
 /// The request log since the last call, emptied.
@@ -792,6 +812,45 @@ async fn overwrite_without_a_put_etag_stats_once() {
         ]
     );
     assert_eq!(n2.cver, b.stat(&n.pid).await.unwrap().unwrap().cver);
+}
+
+/// Only a PUT the server says it stored (200, 201, 204) counts as a write of Bunko's own:
+/// a 202 is a promise, and the file found there afterwards may not be those bytes. With and
+/// without conditional requests, new and replaced.
+#[tokio::test]
+async fn a_put_the_server_only_accepted_is_no_write_of_ours() {
+    for cas in [true, false] {
+        let s = Server::start().await;
+        let b = WebDavBackend::connect(WebDavConfig {
+            disable_cas: !cas,
+            ..s.cfg()
+        })
+        .await
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for accepted in [false, true] {
+            s.flags.accept_put.store(accepted, Ordering::SeqCst);
+            let name = format!("v{accepted}.mokuro");
+            let new = UploadTarget::New {
+                parent: "series",
+                name: &name,
+            };
+            let (n, wrote) = upload_wrote(&b, new, tmp.path(), b"first").await;
+            let n = n.unwrap();
+            assert_eq!(wrote, !accepted, "new, cas {cas}");
+            let again = UploadTarget::Replace {
+                pid: &n.pid,
+                if_cver: Some(&n.cver),
+            };
+            let (n2, wrote) = upload_wrote(&b, again, tmp.path(), b"second").await;
+            let n2 = n2.unwrap();
+            assert_eq!(wrote, !accepted, "replace, cas {cas}");
+            let (r, wrote) =
+                overwrite_wrote(&b, &n2.pid, Some(&n2.cver), tmp.path(), b"third").await;
+            r.unwrap();
+            assert_eq!(wrote, !accepted, "overwrite, cas {cas}");
+        }
+    }
 }
 
 /// Without CAS an overwrite is the temporary name, its MOVE and one stat: never a
@@ -1490,9 +1549,10 @@ async fn a_case_only_rename_is_a_removal_the_listing_explains() {
     assert_eq!(stats(&s), ["Other/a/b.txt"]);
 }
 
-/// What Bunko overtakes itself leaves the outbox over `backend`: written again, deleted,
-/// moved, with their folder too. After the first rounds and after three times as many the
-/// same few writes wait for their echo, and one poll settles those.
+/// What Bunko writes again itself leaves the outbox over `backend`: after the first round
+/// and after three times as many, only the last write of each file waits for its echo, and
+/// one poll settles those. (A write Bunko then deletes or moves waits until a restart: see
+/// `a_move_or_a_delete_settles_nothing` in `write_path`.)
 fn overtaken_writes_are_settled(backend: WebDavBackend) {
     use bunko_store::{LibraryStore, fs};
     let tmp = tempfile::tempdir().unwrap();
@@ -1511,29 +1571,20 @@ fn overtaken_writes_are_settled(backend: WebDavBackend) {
     assert!(store.wait_steady(wait), "{:?}", store.engine_state());
     let at = |rel: &str| root.join(rel);
     let round = |i: usize| {
-        let put = |rel: &str, what: &str| {
-            fs::write(at(rel), format!("{what} {i:04}")).unwrap();
-        };
-        put("S/v.webp", "first");
-        put("S/v.webp", "second");
-        put("S/d.webp", "deleted");
-        fs::remove_file(at("S/d.webp")).unwrap();
-        put("S/m.webp", "moved");
-        fs::rename(at("S/m.webp"), at("S/n.webp")).unwrap();
-        fs::remove_file(at("S/n.webp")).unwrap();
-        let (c, d) = (format!("C{i}"), format!("D{i}"));
-        fs::create_dir(at(&c)).unwrap();
-        put(&format!("{c}/v.webp"), "with its folder");
-        fs::rename(at(&c), at(&d)).unwrap();
-        put(&format!("{d}/w.webp"), "with its folder");
-        fs::remove_dir_all(at(&d)).unwrap();
+        for (rel, n) in [("S/v.webp", 2), ("S/series.json", 3)] {
+            for k in 0..n {
+                fs::write(at(rel), format!("{k} {i:04}")).unwrap();
+            }
+        }
     };
     let files = || std::fs::read_dir(dir.join("outbox")).unwrap().count();
     fs::create_dir(at("S")).unwrap();
     for (from, to) in [(0, 1), (1, 4)] {
         (from..to).for_each(round);
-        let left: Vec<String> = store.outbox().into_iter().map(|o| o.dest).collect();
-        assert_eq!((left, files()), (vec!["S/v.webp".to_string()], 1), "{to}");
+        let mut left: Vec<String> = store.outbox().into_iter().map(|o| o.dest).collect();
+        left.sort();
+        let want = vec!["S/series.json".to_string(), "S/v.webp".to_string()];
+        assert_eq!((left, files()), (want, 2), "{to}");
         let until = std::time::Instant::now() + wait;
         while !store.outbox().is_empty() {
             assert!(std::time::Instant::now() < until, "{:?}", store.outbox());
@@ -1541,8 +1592,10 @@ fn overtaken_writes_are_settled(backend: WebDavBackend) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!((files(), store.echoes_waiting()), (0, 0));
-        let last = format!("second {:04}", to - 1);
-        assert_eq!(fs::read(at("S/v.webp")).unwrap(), last.as_bytes());
+        assert_eq!(
+            fs::read(at("S/v.webp")).unwrap(),
+            format!("1 {:04}", to - 1).as_bytes()
+        );
     }
 }
 
@@ -1690,6 +1743,7 @@ async fn live_rclone_cut_listings_remove_nothing() {
                     let mut op = OpCtx {
                         op_id: format!("op{n}"),
                         resume: None,
+                        wrote: false,
                     };
                     let src = UploadSource::File {
                         path: &path,

@@ -552,6 +552,7 @@ pub(crate) struct Core<B: Backend> {
     pub ops: Arc<Mutex<BTreeMap<u64, Op>>>,
     pub seq: AtomicU64,
     /// How often the outbox worker came round (tests wait for it).
+    #[cfg(feature = "testing")]
     pub rounds: AtomicU64,
     /// The id of the op the worker took (0: none); set and read under `ops`, so a
     /// newer write never supersedes the op being sent (outbox.rs `stage_deferred`).
@@ -649,7 +650,7 @@ impl FeedState for LedgerFeed {
         // waits for it.
         if echo {
             let ops = self.ops.lock();
-            if ops.values().any(|o| o.wrote(pid, cver)) {
+            if ops.values().any(|o| o.awaits(pid, cver)) {
                 self.echoed
                     .lock()
                     .insert((pid.to_string(), cver.to_string()));
@@ -1160,6 +1161,7 @@ impl<B: Backend> RemoteStore<B> {
             root: cfg.root.clone(),
             ops,
             seq: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             rounds: AtomicU64::new(0),
             running: AtomicU64::new(0),
             exec: tokio::sync::Mutex::new(()),
@@ -1302,21 +1304,28 @@ impl<B: Backend> RemoteStore<B> {
     }
 
     /// How many echoes stand for writes that wait for them (tests: never more than those).
-    #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn echoes_waiting(&self) -> usize {
         self.core.echoed.lock().len()
     }
 
     /// How often the outbox worker came round (tests).
-    #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn worker_rounds(&self) -> u64 {
         self.core.rounds.load(Ordering::Acquire)
     }
 
     /// Have the outbox worker come round now (tests).
-    #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn wake_worker(&self) {
         self.core.wake.notify_one();
+    }
+
+    /// Every store event posted so far has been delivered: watch sinks and cloud hooks have
+    /// run (tests).
+    #[cfg(feature = "testing")]
+    pub fn drain_events(&self) {
+        let _ = self.events.call(|| ());
     }
 
     /// Wait (blocking) until no op is waiting to commit; `false` on timeout.
@@ -1602,6 +1611,7 @@ impl<B: Backend> RemoteStore<B> {
         let index_path = self.cfg.dir.join("index.sqlite");
         let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
         let index_file = len(&index_path) + len(&self.cfg.dir.join("index.sqlite-wal"));
+        let outbox = crate::room::files_bytes(&self.cfg.dir.join("outbox"));
         crate::room::DiskReport {
             total: space.map(|s| s.total),
             available: space.map(|s| s.available),
@@ -1625,16 +1635,10 @@ impl<B: Backend> RemoteStore<B> {
                 budget: None,
             },
             outbox: Part {
-                // The files that are there, whatever the state of their ops.
-                bytes: std::fs::read_dir(self.cfg.dir.join("outbox")).map_or(0, |d| {
-                    d.flatten()
-                        .filter_map(|f| f.metadata().ok())
-                        .filter(std::fs::Metadata::is_file)
-                        .map(|m| m.len())
-                        .sum()
-                }),
+                bytes: outbox.0,
                 budget: Some(b.outbox_max),
             },
+            outbox_listed: outbox.1,
             outbox_hold: b.outbox_hold,
         }
     }

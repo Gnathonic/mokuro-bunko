@@ -165,6 +165,8 @@ struct SnapFile {
 
 /// What a PUT's answer says about the version it made.
 struct PutReply {
+    /// The server says it stored the bytes ([`stored`]).
+    stored: bool,
     /// The `ETag` header as sent.
     etag: Option<String>,
     /// `Last-Modified`, else the server's `Date`.
@@ -268,6 +270,15 @@ fn status_err(resp: &Response) -> BErr {
         )),
         c => BErr::Fatal(format!("unexpected answer {c}")),
     }
+}
+
+/// A write's answer that says the server has done it: 200, 201 or 204. Any other success
+/// (202 Accepted, 207 Multi-Status) leaves that open.
+fn stored(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT
+    )
 }
 
 fn ok_or_err(resp: Response) -> Result<Response, BErr> {
@@ -869,6 +880,7 @@ impl WebDavBackend {
         let h = resp.headers();
         let text = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
         Ok(PutReply {
+            stored: stored(resp.status()),
             etag: text("etag").map(str::to_string),
             mtime_ms: text("last-modified")
                 .and_then(http_date_ms)
@@ -911,7 +923,7 @@ impl WebDavBackend {
         to: &str,
         overwrite: bool,
         if_match: Option<&str>,
-    ) -> Result<(), BErr> {
+    ) -> Result<bool, BErr> {
         let mut headers = vec![
             ("destination", self.url(to, false)),
             ("overwrite", if overwrite { "T" } else { "F" }.to_string()),
@@ -920,10 +932,11 @@ impl WebDavBackend {
             headers.push(("if-match", quote_tag(t)));
         }
         let resp = self.send(m, &self.url(from, false), &headers, None).await?;
-        ok_or_err(resp).map(drop)
+        ok_or_err(resp).map(|r| stored(r.status()))
     }
 
-    /// The bytes to `.<name>.bunko-<op>.tmp`, then MOVE into place.
+    /// The bytes to `.<name>.bunko-<op>.tmp`, then MOVE into place. `Ok(true)`: both answers
+    /// say it is done ([`stored`]).
     async fn put_via_temp(
         &self,
         parent: &str,
@@ -931,24 +944,29 @@ impl WebDavBackend {
         src: UploadSource<'_>,
         op: &OpCtx,
         overwrite: bool,
-    ) -> Result<(), BErr> {
+    ) -> Result<bool, BErr> {
         let tmp = join_pid(
             parent,
             &format!(".{name}.bunko-{}.tmp", sanitize_op(&op.op_id)),
         );
         let dest = join_pid(parent, name);
-        if let Err(e) = self.put_file(&tmp, src, &[]).await {
-            self.delete_quietly(&tmp).await;
-            return Err(e);
-        }
-        if let Err(e) = self
+        let put = match self.put_file(&tmp, src, &[]).await {
+            Ok(put) => put,
+            Err(e) => {
+                self.delete_quietly(&tmp).await;
+                return Err(e);
+            }
+        };
+        match self
             .move_or_copy("MOVE", &tmp, &dest, overwrite, None)
             .await
         {
-            self.delete_quietly(&tmp).await;
-            return Err(e);
+            Ok(moved) => Ok(put.stored && moved),
+            Err(e) => {
+                self.delete_quietly(&tmp).await;
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     async fn written(&self, pid: &str) -> Result<RNode, BErr> {
@@ -1351,6 +1369,7 @@ impl Backend for WebDavBackend {
         op: &mut OpCtx,
     ) -> Result<RNode, BErr> {
         let caps = self.caps();
+        let wrote;
         let pid = match to {
             UploadTarget::New { parent, name } => {
                 check_name(name)?;
@@ -1358,12 +1377,15 @@ impl Backend for WebDavBackend {
                 let r = if caps.cas_create {
                     self.put_file(&pid, src, &[("if-none-match", "*".into())])
                         .await
-                        .map(drop)
+                        .map(|p| p.stored)
                 } else {
                     self.put_via_temp(parent, name, src, op, false).await
                 };
                 match r {
-                    Ok(()) => pid,
+                    Ok(done) => {
+                        wrote = done;
+                        pid
+                    }
                     // A folder in the way is a name conflict, a file a lost race.
                     Err(BErr::PreconditionFailed) => {
                         return Err(match self.stat_node(&pid, false).await?.0 {
@@ -1375,20 +1397,23 @@ impl Backend for WebDavBackend {
                 }
             }
             UploadTarget::Replace { pid, if_cver } => {
-                match if_cver.filter(|_| caps.cas_overwrite) {
+                wrote = match if_cver.filter(|_| caps.cas_overwrite) {
                     Some(tag) => {
                         self.put_file(pid, src, &[("if-match", quote_tag(tag))])
-                            .await?;
+                            .await?
+                            .stored
                     }
                     None => {
                         let (parent, name) = split_pid(pid);
                         self.put_via_temp(parent, name, src, op, true).await?
                     }
-                }
+                };
                 pid.to_string()
             }
         };
-        self.written(&pid).await
+        let node = self.written(&pid).await?;
+        op.wrote = wrote;
+        Ok(node)
     }
 
     async fn overwrite(
@@ -1414,10 +1439,12 @@ impl Backend for WebDavBackend {
             .put_file(pid, src, &[("if-match", quote_tag(tag))])
             .await?;
         let put_etag = self.probe.read().put_etag;
-        match put_etag.listing_form(reply.etag.as_deref()) {
-            Some(version) => Ok(self.put_node(pid, size, version, reply.mtime_ms)),
-            None => self.written(pid).await,
-        }
+        let node = match put_etag.listing_form(reply.etag.as_deref()) {
+            Some(version) => self.put_node(pid, size, version, reply.mtime_ms),
+            None => self.written(pid).await?,
+        };
+        op.wrote = reply.stored;
+        Ok(node)
     }
 
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
@@ -1453,7 +1480,7 @@ impl Backend for WebDavBackend {
         }
         let tag = if_cver.filter(|_| self.caps.read().cas_overwrite);
         match self.move_or_copy("MOVE", pid, &dest, false, tag).await {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(BErr::PreconditionFailed) => {
                 // Overwrite: F (the destination exists) or If-Match (the source changed).
                 let taken = tag.is_none()
@@ -1474,7 +1501,7 @@ impl Backend for WebDavBackend {
         check_name(name)?;
         let dest = join_pid(parent, name);
         match self.move_or_copy("COPY", pid, &dest, false, None).await {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(BErr::PreconditionFailed) => return Err(BErr::NameConflict),
             Err(e) => return Err(e),
         }

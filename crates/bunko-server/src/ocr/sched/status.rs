@@ -1029,6 +1029,15 @@ impl Scheduler {
             if *at + day <= now || board.volumes.contains_key(rel.as_str()) {
                 continue;
             }
+            // Refused: neither owed nor done.
+            if self
+                .owed
+                .volumes
+                .get(rel)
+                .is_some_and(|v| !v.blocked.is_empty())
+            {
+                continue;
+            }
             let job = Job::new(rel, "");
             let folder = job.series();
             if folder == "." || folder.contains('/') {

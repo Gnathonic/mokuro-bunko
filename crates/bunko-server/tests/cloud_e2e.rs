@@ -652,9 +652,11 @@ async fn ocr_running_turns_the_cloud_feed_to_its_active_interval() {
     server.stop().await;
 }
 
-/// The provider refuses every sidecar and every `series.json` for good. One refusal of each
-/// is kept, and the scans and compiles that follow send neither again: each used to be made,
-/// staged and refused anew every time. The admin's retry sends both.
+/// The provider refuses every sidecar and every `series.json` for good. The scans that
+/// follow do not run the OCR again. Each refusal of `series.json` brings the library's next
+/// pass, which sends it again, as on the base; the outbox keeps one copy of the same bytes,
+/// not one per pass. The admin's retry of all failures leaves the volume waiting; the retry
+/// of that one volume runs its OCR again, and the next pass sends `series.json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
     let dir = tempfile::tempdir().unwrap();
@@ -688,51 +690,49 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
             refused("Series/series.json"),
         ]
     };
-    let library = &server.services.library;
-    eventually("both refused", Duration::from_secs(60), || {
+    eventually("both refused", Duration::from_secs(30), || {
         both().iter().all(|r| !r.is_empty())
             && node(&fake, "Series/Vol 1.webp").is_some()
             && node(&fake, "Series/Vol 2.webp").is_some()
-            && !library.has_pending_pass()
-            && store.outbox_bytes() == 0
     })
     .await;
-    for _ in 0..3 {
-        library.recompile_all_now().await;
-    }
-    idle(&store).await;
+    let sent = || fake.calls(bunko_remote::fake::FakeOp::Upload);
+    let passes = |n: usize| {
+        let from = sent();
+        eventually("more passes", Duration::from_secs(30), move || {
+            sent() >= from + n
+        })
+    };
     // `series.json` more than once where a pass came before the covers it names now.
+    passes(4).await;
     let kept = both();
     assert_eq!(kept[0].len(), 1, "one OCR result: {kept:?}");
-    for _ in 0..3 {
-        library.recompile_all_now().await;
-        idle(&store).await;
-    }
-    // News of the covers may still come and ask for a pass: that one adds nothing either.
-    eventually("no pass to come", Duration::from_secs(60), || {
-        !library.has_pending_pass()
-    })
-    .await;
-    idle(&store).await;
-    assert_eq!(both(), kept, "sent again unasked");
+    passes(8).await;
+    assert_eq!(both(), kept, "kept once");
 
     refuse(None);
-    let ocr = server.services.ocr.clone();
-    let (_, answer) = bunko_core::mem::spawn_blocking(move || {
-        let path = ["ocr", "failures", "retry"];
-        let c = Config::default();
-        ocr.other(&c, &http::Method::POST, &path, "", &serde_json::json!({}))
-    })
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
+    let retry = |body: serde_json::Value| {
+        let ocr = server.services.ocr.clone();
+        bunko_core::mem::spawn_blocking(move || {
+            let path = ["ocr", "failures", "retry"];
+            let c = Config::default();
+            ocr.other(&c, &http::Method::POST, &path, "", &body)
+        })
+    };
+    // The retry of every failure is the base's: no failure is on record, the refusal stays.
+    let (_, answer) = retry(serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["cleared"], 0, "{answer}");
+    let one = serde_json::json!({"volume": "Series/Vol 2.cbz"});
+    let (_, answer) = retry(one).await.unwrap().unwrap().unwrap();
     assert_eq!(answer["cleared"], 1, "{answer}");
     eventually("the OCR in the cloud", Duration::from_secs(30), || {
         node(&fake, "Series/Vol 2.mokuro").is_some()
     })
     .await;
-    library.recompile_all_now().await;
     eventually("series.json in the cloud", Duration::from_secs(30), || {
         node(&fake, "Series/series.json").is_some()
     })

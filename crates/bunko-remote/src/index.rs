@@ -1140,24 +1140,6 @@ impl Index {
         .flatten()
     }
 
-    /// The library holds the file `pid` at exactly version `cver`, somewhere below the
-    /// folder `dir` by its provider parents. `false` too when that cannot be read.
-    pub fn holds_below(&self, pid: &str, cver: &str, dir: &str) -> bool {
-        soft(
-            self.conn
-                .prepare_cached(
-                    "WITH RECURSIVE up(pid) AS ( \
-                       SELECT parent_pid FROM node \
-                         WHERE pid = ?1 AND cver = ?2 AND eid IS NOT NULL \
-                       UNION SELECT n.parent_pid FROM node n JOIN up ON n.pid = up.pid \
-                     ) SELECT EXISTS(SELECT 1 FROM up WHERE pid = ?3)",
-                )
-                .and_then(|mut s| s.query_row(params![pid, cver, dir], |r| r.get(0))),
-            "holds_below",
-        )
-        .unwrap_or(false)
-    }
-
     /// How many provider nodes are placed in the library, roots excluded (the
     /// unplaced children of a removed folder, kept for an untrash, do not count).
     pub fn node_count(&self) -> u64 {

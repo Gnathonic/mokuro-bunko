@@ -178,6 +178,10 @@ pub enum UploadSource<'a> {
 pub struct OpCtx {
     pub op_id: String,
     pub resume: Option<String>,
+    /// Set by an upload that wrote the bytes itself, the provider saying it took them. An
+    /// answer that is an existing node (the same bytes were there already, an earlier
+    /// attempt found landed, a write accepted for later) leaves it `false`.
+    pub wrote: bool,
 }
 
 /// A read's body.

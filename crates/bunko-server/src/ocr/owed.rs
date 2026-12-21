@@ -49,14 +49,17 @@ pub struct OwedVolume {
 }
 
 /// A row's OCR ran, and the provider refused its file for good. It is not run again until
-/// the admin asks for it ([`bunko_store::LibraryStore::release_refused`]), or something else
-/// was written there.
+/// the admin retries that volume ([`bunko_store::LibraryStore::release_refused`]), or
+/// something else was written there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Blocked {
     /// The row's id.
     pub row: Arc<str>,
     /// It is the row's upgrade.
     pub upgrade: bool,
+    /// The row's file was Bunko's own at an older revision ([`OwedVolume::outdated`]): when
+    /// released, it is owed as that replacement again.
+    pub outdated: bool,
     /// The provider's answer.
     pub error: String,
 }
@@ -69,18 +72,6 @@ pub enum PageSuffixes {
     /// Damaged or of a kind this build cannot open: no format to judge (the claim's
     /// own checks decide, as for any machine).
     Unreadable,
-}
-
-/// The archive (library-relative) whose OCR the sidecar `rel` is, by its folder's listing
-/// (rule v1), the file itself listed or not.
-pub fn volume_of(library: &Path, rel: &str) -> Option<String> {
-    let path = library.join(rel);
-    let name = path.file_name()?.to_str()?;
-    let listed = sidecar::list_names(path.parent()?).unwrap_or_default();
-    let mut names: Vec<&str> = listed.iter().map(String::as_str).collect();
-    names.push(name);
-    let cbz = *bunko_core::sidecar_names::governing_archives(name, &names).first()?;
-    rel_of(library, &path.with_file_name(cbz))
 }
 
 /// The page suffixes of `cbz` from its zip directory. `Err`: it could not be read
@@ -317,6 +308,7 @@ fn compute_in(
         blocked.push(Blocked {
             row: Arc::from(r.id.as_str()),
             upgrade: false,
+            outdated: outdated.iter().any(|id| **id == *r.id),
             error,
         });
         false
@@ -338,6 +330,7 @@ fn compute_in(
             blocked.push(Blocked {
                 row: Arc::from(primary.id.as_str()),
                 upgrade: true,
+                outdated: false,
                 error,
             });
         }
@@ -612,13 +605,24 @@ pub fn blocked_by(
     upgrade: bool,
     probe: Option<&dyn UpgradeProbe>,
 ) -> Option<String> {
+    refusal_dest(library, rel, row, upgrade, probe).and_then(|dest| refused_at(&dest))
+}
+
+/// The file this job writes, where a refusal of it would stand (`None`: its folder cannot
+/// be read now).
+pub fn refusal_dest(
+    library: &Path,
+    rel: &str,
+    row: &Generation,
+    upgrade: bool,
+    probe: Option<&dyn UpgradeProbe>,
+) -> Option<PathBuf> {
     let cbz = library.join(rel);
-    let dest = match (upgrade, probe) {
-        (false, _) => listed_sidecar_paths(&cbz, &row.sidecar_suffix())?.0,
-        (true, Some(probe)) => probe.upgrade_dest(&cbz, rel)?,
-        (true, None) => sidecar::sibling(&cbz, ".mokuro")?,
-    };
-    refused_at(&dest)
+    match (upgrade, probe) {
+        (false, _) => listed_sidecar_paths(&cbz, &row.sidecar_suffix()).map(|(plain, _)| plain),
+        (true, Some(probe)) => probe.upgrade_dest(&cbz, rel),
+        (true, None) => sidecar::sibling(&cbz, ".mokuro"),
+    }
 }
 
 /// A case merge journal group is open on `cbz` (or its folder) on a remote store

@@ -364,16 +364,20 @@ impl Scheduler {
     }
 
     /// The cloud library has refused this job's file for good: it waits for the admin
-    /// ([`Self::retry_failed`]), neither owed nor done.
+    /// ([`Self::retry_failed`]), neither owed nor done (nor finished lately, whatever a
+    /// result installed before the refusal was known said).
     fn block_candidate(&mut self, job: &Job, error: String) {
         if let Some(vol) = self.owed.volumes.get_mut(&*job.rel) {
+            let outdated = !job.upgrade && vol.outdated.contains(&job.gid);
             vol.blocked.push(crate::ocr::owed::Blocked {
                 row: job.gid.clone(),
                 upgrade: job.upgrade,
+                outdated,
                 error,
             });
         }
         self.forget_candidate(job);
+        self.recent_finished.shift_remove(&*job.rel);
         self.bump();
         self.bump_page();
     }

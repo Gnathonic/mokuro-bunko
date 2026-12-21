@@ -1221,6 +1221,10 @@ fn run_local_claim(cloud: Cloud) {
         };
         waits(&mut sched, 0.0);
         assert_eq!(sent(&mut ops), 0, "read again");
+        assert!(
+            !sched.recent_finished.contains_key(VOL),
+            "a refused volume is shown as done"
+        );
         let kept = |r: &bunko_remote::RemoteStore<FakeBackend>| {
             r.outbox()
                 .iter()
@@ -1244,12 +1248,33 @@ fn run_local_claim(cloud: Cloud) {
         waits(&mut sched, 30_000.0);
         assert_eq!(sent(&mut ops), 0, "read again after a restart");
 
-        // Another volume's retry is not this one's.
+        assert!(!sched.recent_finished.contains_key(VOL));
+        // The retry of every failure and another volume's retry are not this one's.
         remote.backend().refuse_uploads(".mokuro", None);
+        assert_eq!(sched.retry_failed(None).unwrap(), 0);
         assert_eq!(sched.retry_failed(Some("Series/Vol 9.cbz")).unwrap(), 0);
         waits(&mut sched, 60_000.0);
         assert_eq!(sent(&mut ops), 0);
+        // Its own retry: what was an outdated layer is owed as that again, and a walk on
+        // its way (judged before the retry) is not published.
+        let vol = sched.owed.volumes.get_mut(VOL).unwrap();
+        assert_eq!(vol.blocked.len(), 1, "{:?}", vol.blocked);
+        vol.blocked[0].outdated = true;
+        let row = vol.blocked[0].row.clone();
+        sched.walking = true;
+        let epoch = sched.walk_epoch;
         assert_eq!(sched.retry_failed(Some(VOL)).unwrap(), 1);
+        assert_eq!(
+            sched.walk_epoch,
+            epoch + 1,
+            "the walk on its way is not published"
+        );
+        sched.walking = false;
+        let vol = &sched.owed.volumes[VOL];
+        assert!(vol.blocked.is_empty() && vol.rows.contains(&row), "{vol:?}");
+        assert!(vol.outdated.contains(&row), "the replacement flag is kept");
+        // A second retry has nothing left to release.
+        assert_eq!(sched.retry_failed(Some(VOL)).unwrap(), 0);
         clock.set(t0 + 90_000.0);
         sched.handle(Msg::Tick);
         assert_eq!(sent(&mut ops), 1, "read again when asked");

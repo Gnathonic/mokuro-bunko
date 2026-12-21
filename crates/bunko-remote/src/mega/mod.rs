@@ -1060,6 +1060,7 @@ impl Inner {
             .map_err(berr)?
             .ok_or_else(|| BErr::Fatal("mega: uploaded node does not decrypt".into()))?;
         op.resume = None;
+        op.wrote = true;
         let mut m = self.mirror.lock().await;
         let h = m
             .put_full(node)

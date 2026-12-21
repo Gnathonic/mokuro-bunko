@@ -176,6 +176,19 @@ async fn the_admin_retry_endpoint_answers_with_what_it_cleared() {
     .await
     .unwrap();
     assert_eq!(r.expect("handled").unwrap_err().status, 404);
+    // No answer from the scheduler: how many it cleared is not known, which is not zero.
+    e.ocr.stop().await;
+    let ocr = e.ocr.clone();
+    let cfg = e.core.config.read().clone();
+    let r = bunko_core::mem::spawn_blocking(move || {
+        let body = serde_json::json!({"volume": "A/V1.cbz"});
+        ocr.other(&cfg, &http::Method::POST, &path, "", &body)
+    })
+    .await
+    .unwrap();
+    let (status, body) = r.expect("handled").expect("ok");
+    assert_eq!(status, 200);
+    assert_eq!(body, serde_json::json!({"success": true, "cleared": null}));
 }
 
 #[tokio::test]

@@ -277,9 +277,14 @@ fn disk_line(d: &Value) -> Option<String> {
     };
     let part = |k: &str, label: &str| {
         let p = &d["parts"][k];
+        let size = match (n(&p["bytes"]), p["listed"].as_str()) {
+            (_, Some("unreadable")) => "unknown".to_string(),
+            (Some(b), Some("partial")) => format!("at least {}", bytes(b)),
+            (b, _) => bytes(b?),
+        };
         match n(&p["budget_bytes"]) {
-            Some(b) => format!("{label} {} of {}", bytes(n(&p["bytes"])?), bytes(b)),
-            None => format!("{label} {}", bytes(n(&p["bytes"])?)),
+            Some(b) => format!("{label} {size} of {}", bytes(b)),
+            None => format!("{label} {size}"),
         }
         .into()
     };

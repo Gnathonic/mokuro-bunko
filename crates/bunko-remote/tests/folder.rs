@@ -123,6 +123,7 @@ fn op() -> OpCtx {
     OpCtx {
         op_id: "17".into(),
         resume: None,
+        wrote: false,
     }
 }
 

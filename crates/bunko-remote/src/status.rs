@@ -1574,6 +1574,7 @@ impl<B: Backend> Lease<B> {
         let mut op = OpCtx {
             op_id: format!("lease-{tag}-{seq}"),
             resume: None,
+            wrote: false,
         };
         let root0 = self.roots().first().cloned().unwrap_or_default();
         let to = match &target {

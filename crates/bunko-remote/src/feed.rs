@@ -711,6 +711,9 @@ struct Core<B: Backend> {
     on_full: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
+    /// Steady polls applied in full so far (tests wait for them).
+    #[cfg(feature = "testing")]
+    polls_done: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<B: Backend> Core<B> {
@@ -1324,6 +1327,8 @@ impl<B: Backend> Feed<B> {
                 on_full: None,
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
+                #[cfg(feature = "testing")]
+                polls_done: Arc::default(),
             },
         }
     }
@@ -1397,6 +1402,8 @@ impl<B: Backend> Feed<B> {
             own: self.core.own.clone(),
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
+            #[cfg(feature = "testing")]
+            polls_done: self.core.polls_done.clone(),
             join: None,
         };
         let engine = Engine {
@@ -1450,6 +1457,9 @@ pub struct FeedHandle {
     own: Arc<OwnWrites>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
+    /// Steady polls applied in full so far (tests wait for them).
+    #[cfg(feature = "testing")]
+    polls_done: Arc<std::sync::atomic::AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -1539,6 +1549,14 @@ impl FeedHandle {
     #[cfg(feature = "testing")]
     pub fn set_page_hook(&self, hook: Option<PageHook>) {
         *self.page_hook.lock() = hook;
+    }
+
+    /// How many steady polls the feed has applied in full: every page of each, and its
+    /// state published. A poll asked for with [`Self::poll_now`] while one runs starts
+    /// after it: two more than before the ask means one started after it.
+    #[cfg(feature = "testing")]
+    pub fn polls_done(&self) -> u64 {
+        self.polls_done.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Poll now instead of at the next interval.
@@ -2256,6 +2274,10 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        #[cfg(feature = "testing")]
+        self.core
+            .polls_done
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.core.expire_tombstones(self.grace())?;
         if self.suspect && self.next_relist.is_some_and(|t| Instant::now() >= t) {
             self.phase = Phase::FullSync;
