@@ -678,6 +678,22 @@ pub fn gpu_pinned_min_xfer_for(current: Option<&std::ffi::OsStr>) -> Option<&'st
         .is_none_or(|v| v.is_empty())
         .then_some(GPU_PINNED_MIN_XFER)
 }
+
+/// Whether the ROCm runtime offers itself to profilers (`0`: no).
+pub const ROCPROFILER_REGISTER_VAR: &str = "ROCPROFILER_REGISTER_ENABLED";
+/// The value set when the user sets none. libtorch's ROCm build carries a profiler that
+/// attaches to every process and keeps a record of each GPU kernel a model registers,
+/// also after the model is unloaded: a worker that loads engine after engine grew by it.
+/// Nothing here reads those records.
+pub const ROCPROFILER_REGISTER: &str = "0";
+
+/// What [`prepare_rocm_env`] sets [`ROCPROFILER_REGISTER_VAR`] to, given its current
+/// value: None when the user set one (an empty value counts as unset).
+pub fn rocprofiler_register_for(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    current
+        .is_none_or(|v| v.is_empty())
+        .then_some(ROCPROFILER_REGISTER)
+}
 /// The ROCm targets the packs' kernels are built for when `pack.json` does not say.
 pub const ROCM_DEFAULT_ARCHS: &[&str] = &[
     "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201",
@@ -777,6 +793,9 @@ pub struct RocmEnv {
 /// * `GPU_PINNED_MIN_XFER_SIZE`: [`GPU_PINNED_MIN_XFER`] ([`gpu_pinned_min_xfer_for`]):
 ///   no host-to-card copy pins pageable memory on the fly, so a heap trim cannot pull a
 ///   page from under the card's copy engine (a GPU memory fault that ends the process).
+/// * `ROCPROFILER_REGISTER_ENABLED`: [`ROCPROFILER_REGISTER`]
+///   ([`rocprofiler_register_for`]): libtorch's bundled profiler does not attach, which
+///   kept a record of every kernel of every model loaded.
 /// * `TMPDIR`: see [`ensure_rocm_temp_dir`]; when no usable folder exists at all,
 ///   [`RocmEnv::gpu_off`] says why.
 ///
@@ -831,6 +850,13 @@ pub fn prepare_rocm_env(pack_dir: &Path, gpu_archs: &[String]) -> RocmEnv {
         unsafe { std::env::set_var(GPU_PINNED_MIN_XFER_VAR, v) };
         env.set
             .push((GPU_PINNED_MIN_XFER_VAR.to_string(), v.to_string()));
+    }
+    if let Some(v) = rocprofiler_register_for(std::env::var_os(ROCPROFILER_REGISTER_VAR).as_deref())
+    {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(ROCPROFILER_REGISTER_VAR, v) };
+        env.set
+            .push((ROCPROFILER_REGISTER_VAR.to_string(), v.to_string()));
     }
     match ensure_rocm_temp_dir(pack_dir) {
         TempDirFix::Usable => {}
@@ -1283,6 +1309,24 @@ mod tests {
         assert_eq!(found(&second), None, "{second:?}");
         assert_eq!(std::env::var_os(MIOPEN_FIND_MODE_VAR), kept);
         check_pinned_min_xfer(pack.path());
+        check_rocprofiler_register(pack.path());
+    }
+
+    /// libtorch's profiler stays out (`ROCPROFILER_REGISTER_ENABLED=0`) unless the user
+    /// set the variable. Runs after [`prepare_rocm_env`] did.
+    fn check_rocprofiler_register(pack: &Path) {
+        use std::ffi::OsStr;
+        assert_eq!(rocprofiler_register_for(None), Some("0"));
+        assert_eq!(rocprofiler_register_for(Some(OsStr::new(""))), Some("0"));
+        assert_eq!(rocprofiler_register_for(Some(OsStr::new("1"))), None);
+        let kept = std::env::var_os(ROCPROFILER_REGISTER_VAR);
+        assert!(kept.as_ref().is_some_and(|v| !v.is_empty()), "{kept:?}");
+        let again = prepare_rocm_env(pack, &[]);
+        assert!(
+            !again.set.iter().any(|(k, _)| k == ROCPROFILER_REGISTER_VAR),
+            "{again:?}"
+        );
+        assert_eq!(std::env::var_os(ROCPROFILER_REGISTER_VAR), kept);
     }
 
     /// The HIP runtime pins no host memory for a copy (`GPU_PINNED_MIN_XFER_SIZE`) unless

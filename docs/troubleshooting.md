@@ -253,6 +253,10 @@ reading as an extra layer and can wait for it, or connect a
   program could hand those pages back to the system mid-copy: the card stopped with
   `Memory access fault by GPU node`, the OCR worker restarted, and the volume was read
   again. A value you set yourself is kept.
+- The backend also sets `ROCPROFILER_REGISTER_ENABLED=0` when the variable is unset or
+  empty. The ROCm build of libtorch carries a profiler that keeps a record of every
+  model ever loaded, which made a long-running OCR worker grow. Set it to `1` to
+  attach a ROCm profiler to the program.
 
 ## `doctor`: "Compiled packages" FAIL
 

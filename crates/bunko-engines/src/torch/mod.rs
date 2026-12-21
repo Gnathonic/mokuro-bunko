@@ -16,6 +16,7 @@
 
 #[cfg(feature = "gpl-models")]
 pub mod detector;
+mod lasting;
 pub mod loader;
 pub mod recognizer;
 pub mod textbox;

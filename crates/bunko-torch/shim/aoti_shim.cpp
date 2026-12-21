@@ -4,13 +4,34 @@
 // so this file builds unchanged on Linux, Windows and macOS.
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 #include <torch/csrc/inductor/aoti_runner/model_container_runner.h>
+#include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <ATen/ATen.h>
 #include <ATen/DynamicLibrary.h>
+#include <c10/util/env.h>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+// One loaded package: libtorch's loader, and the tensor handles its model library made for
+// the constants bound to it (see `own_bound_handles`).
+struct Package {
+  std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader;
+  std::vector<AtenTensorHandle> bound;
+
+  ~Package() {
+    loader.reset();
+    // Nothing reads the constants once the model library's container is gone.
+    for (AtenTensorHandle h : bound) aoti_torch_delete_tensor_object(h);
+  }
+};
+
+static torch::inductor::AOTIModelPackageLoader* loader_of(void* h) {
+  return ((Package*)h)->loader.get();
+}
 
 extern "C" {
 
@@ -26,8 +47,10 @@ void bt_aoti_free_err(char* e) { free(e); }
 // unpacked into a directory (loaded in place). device_index -1 = the CPU.
 void* bt_aoti_load(const char* path, int device_index, char** err) {
   try {
-    return new torch::inductor::AOTIModelPackageLoader(path, "model", false, 1,
-                                                       (c10::DeviceIndex)device_index);
+    auto p = std::make_unique<Package>();
+    p->loader = std::make_unique<torch::inductor::AOTIModelPackageLoader>(
+        path, "model", false, 1, (c10::DeviceIndex)device_index);
+    return p.release();
   } catch (const std::exception& e) {
     *err = dup_err(e.what());
     return nullptr;
@@ -37,12 +60,12 @@ void* bt_aoti_load(const char* path, int device_index, char** err) {
   }
 }
 
-void bt_aoti_drop(void* h) { delete (torch::inductor::AOTIModelPackageLoader*)h; }
+void bt_aoti_drop(void* h) { delete (Package*)h; }
 
 // The package metadata value of `key` (malloc'd; free with bt_aoti_free_err), or null.
 char* bt_aoti_metadata(void* h, const char* key) {
   try {
-    auto meta = ((torch::inductor::AOTIModelPackageLoader*)h)->get_metadata();
+    auto meta = loader_of(h)->get_metadata();
     auto it = meta.find(key);
     if (it == meta.end()) return nullptr;
     return dup_err(it->second);
@@ -54,7 +77,7 @@ char* bt_aoti_metadata(void* h, const char* key) {
 // The constant FQNs of the package, '\n'-separated (malloc'd), or null on error.
 char* bt_aoti_constant_fqns(void* h, char** err) {
   try {
-    auto names = ((torch::inductor::AOTIModelPackageLoader*)h)->get_constant_fqns();
+    auto names = loader_of(h)->get_constant_fqns();
     std::string out;
     for (size_t i = 0; i < names.size(); i++) {
       if (i) out.push_back('\n');
@@ -95,6 +118,35 @@ static std::string dtype_name(c10::ScalarType t) {
   }
 }
 
+// Takes over the tensor handles the container made for its `n` bound constants.
+//
+// AOTInductor's user-managed constants (`MaybeOwningAtenTensorHandle(handle,
+// user_managed=true)`, torch 2.13/2.14) take a new tensor handle on each constant
+// (`aoti_torch_new_tensor_handle`) and never delete it: every load left one tensor object
+// per weight behind, each holding a reference to the weight. The container names them
+// here (borrowed pointers, C ABI, so the Windows packages' other STL does not matter), and
+// `~Package` deletes them after the container.
+//
+// Only when it names exactly the constants bound: anything else (a constant the library
+// owns itself, a library without this entry point) is left alone, which leaks as before.
+static void own_bound_handles(Package* p, at::DynamicLibrary* lib,
+                              AOTInductorModelContainerHandle container, size_t n) {
+  try {
+    using EntriesFn = decltype(&AOTInductorModelContainerExtractConstantsMapEntries);
+    auto entries_of = reinterpret_cast<EntriesFn>(
+        lib->sym("AOTInductorModelContainerExtractConstantsMapEntries"));
+    const AOTInductorConstantMapEntry* entries = nullptr;
+    size_t count = 0;
+    if (entries_of(container, &entries, &count, false) != AOTI_RUNTIME_SUCCESS || count != n)
+      return;
+    std::vector<AtenTensorHandle> bound;
+    bound.reserve(count);
+    for (size_t i = 0; i < count; i++) bound.push_back(entries[i].handle);
+    p->bound = std::move(bound);
+  } catch (...) {
+  }
+}
+
 // Binds the package's constants to caller-owned tensors, given by original FQN (no copy:
 // the caller keeps them alive as long as the package). Returns 0, or -1 with `err`.
 //
@@ -110,7 +162,7 @@ static std::string dtype_name(c10::ScalarType t) {
 // wrong STL layout. One path on every platform; the same tensors are bound either way.
 int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int n, char** err) {
   try {
-    auto* runner = ((torch::inductor::AOTIModelPackageLoader*)h)->get_runner();
+    auto* runner = loader_of(h)->get_runner();
     if (!runner) {
       *err = dup_err("the package has no runner");
       return -1;
@@ -166,6 +218,7 @@ int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int
       *err = dup_err(msg);
       return -1;
     }
+    own_bound_handles((Package*)h, lib, container, pairs.size());
     return 0;
   } catch (const std::exception& e) {
     *err = dup_err(e.what());
@@ -178,18 +231,20 @@ int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int
 
 // Frees the data of `t`'s storage now, whatever else still references that storage.
 //
-// For weights bound with `bt_aoti_load_constants`: AOTInductor's user-managed constants
-// (`MaybeOwningAtenTensorHandle(handle, user_managed=true)`, torch 2.13/2.14) take a new
-// tensor handle on each constant (`aoti_torch_new_tensor_handle`, a storage reference)
-// and never delete it, so the weights' storage outlives every package and every load
-// leaks a full copy of the weights (VRAM on a GPU, RAM on the CPU). Called once no
-// package uses the tensor: the leaked handles keep pointing at an empty storage.
+// For weights bound with `bt_aoti_load_constants`, once no package uses them. Normally the
+// caller's tensor is the last reference by then (`~Package` deletes the model library's
+// handles). Where a package's handles could not be taken over (`own_bound_handles`) they
+// keep pointing at an empty storage instead of a full copy of the weights (VRAM on a GPU,
+// RAM on the CPU).
 void bt_tensor_release_storage(at::Tensor* t) {
   try {
     if (t && t->defined() && t->has_storage()) t->storage().unsafeGetStorageImpl()->reset();
   } catch (...) {
   }
 }
+
+// How many references the tensor object behind `t` has, `t` itself included (tests).
+int64_t bt_tensor_refs(at::Tensor* t) { return t && t->defined() ? (int64_t)t->use_count() : 0; }
 
 // Turns TF32 off for cuDNN convolutions and for matmuls (libtorch allows it for cuDNN by
 // default on Ampere and newer, which changes fp32 results). Process-wide; a no-op on the
@@ -200,6 +255,17 @@ void bt_aoti_tf32_off() {
     auto& ctx = at::globalContext();
     ctx.setAllowTF32CuDNN(false);
     ctx.setAllowTF32CuBLAS(false);
+  } catch (...) {
+  }
+}
+
+// Bounds libtorch's cache of convolutions prepared for cuDNN, one per thread that runs
+// them: 2,000 entries (about 40 page shapes of the block detector, some 50 MB) instead of
+// 10,000, which it calls "roughly 2 GiB". Read once, at the first convolution; a value the
+// user set is kept. Through libtorch, whose C runtime need not be ours on Windows.
+void bt_bound_cudnn_cache() {
+  try {
+    c10::utils::set_env("TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT", "2000", /*overwrite=*/false);
   } catch (...) {
   }
 }
@@ -220,7 +286,7 @@ int bt_aoti_run(void* h, at::Tensor** ins, int n_in, at::Tensor** outs, int max_
     std::vector<at::Tensor> in;
     in.reserve(n_in);
     for (int i = 0; i < n_in; i++) in.push_back(*ins[i]);
-    auto out = ((torch::inductor::AOTIModelPackageLoader*)h)->run(in);
+    auto out = loader_of(h)->run(in);
     if ((int)out.size() > max_out) {
       *err = dup_err("too many outputs");
       return -1;

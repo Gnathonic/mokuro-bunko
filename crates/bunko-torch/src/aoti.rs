@@ -8,6 +8,7 @@ use tch::{Device as TDev, Kind, Tensor};
 use torch_sys::C_tensor;
 
 use crate::TorchError;
+use crate::copies::to_device;
 
 unsafe extern "C" {
     fn bt_aoti_load(path: *const c_char, device: c_int, err: *mut *mut c_char) -> *mut c_void;
@@ -31,7 +32,10 @@ unsafe extern "C" {
         err: *mut *mut c_char,
     ) -> c_int;
     fn bt_tensor_release_storage(t: *mut C_tensor);
+    #[cfg(test)]
+    fn bt_tensor_refs(t: *mut C_tensor) -> i64;
     fn bt_aoti_tf32_off();
+    fn bt_bound_cudnn_cache();
     #[cfg(test)]
     fn bt_aoti_tf32_state() -> c_int;
 }
@@ -41,6 +45,14 @@ unsafe extern "C" {
 pub(crate) fn tf32_off() {
     // SAFETY: sets two flags of libtorch's global context; no arguments.
     unsafe { bt_aoti_tf32_off() }
+}
+
+/// Keeps libtorch's cache of prepared cuDNN convolutions small (see the shim). Before the
+/// first convolution; nothing reads the setting off CUDA.
+pub(crate) fn bound_cudnn_cache() {
+    // SAFETY: sets an environment variable through libtorch; called from `bt_init`, before
+    // any OCR thread runs.
+    unsafe { bt_bound_cudnn_cache() }
 }
 
 /// Which TF32 uses libtorch allows: bit 0 cuDNN, bit 1 matmul; -1 when it cannot say.
@@ -56,6 +68,13 @@ pub(crate) fn tf32_state() -> i32 {
 pub(crate) fn release_storage(t: &Tensor) {
     // SAFETY: a live tensor handle; the shim only resets its storage's data.
     unsafe { bt_tensor_release_storage(t.as_ptr() as *mut C_tensor) }
+}
+
+/// References to `t`'s tensor object, `t` included.
+#[cfg(test)]
+pub(crate) fn tensor_refs(t: &Tensor) -> i64 {
+    // SAFETY: a live tensor handle; the shim reads its reference count.
+    unsafe { bt_tensor_refs(t.as_ptr() as *mut C_tensor) }
 }
 
 fn take_err(e: *mut c_char) -> String {
@@ -309,27 +328,27 @@ impl Placement {
 
 /// A host f32 slice as a tensor on `dev`.
 pub fn dev_f32(v: &[f32], shape: &[i64], dev: TDev) -> Tensor {
-    Tensor::from_slice(v).view(shape).to_device(dev)
+    to_device(&Tensor::from_slice(v).view(shape), dev)
 }
 
 /// A host i64 slice as a tensor on `dev`.
 pub fn dev_i64(v: &[i64], shape: &[i64], dev: TDev) -> Tensor {
-    Tensor::from_slice(v).view(shape).to_device(dev)
+    to_device(&Tensor::from_slice(v).view(shape), dev)
 }
 
 /// A host i32 slice as a tensor on `dev`.
 pub fn dev_i32(v: &[i32], shape: &[i64], dev: TDev) -> Tensor {
-    Tensor::from_slice(v).view(shape).to_device(dev)
+    to_device(&Tensor::from_slice(v).view(shape), dev)
 }
 
 /// A (small) tensor's values on the host.
 pub fn host_i64(t: &Tensor) -> Result<Vec<i64>, TorchError> {
-    Vec::<i64>::try_from(&t.to_device(TDev::Cpu)).map_err(|e| TorchError::Run(e.to_string()))
+    Vec::<i64>::try_from(&to_device(t, TDev::Cpu)).map_err(|e| TorchError::Run(e.to_string()))
 }
 
 /// A tensor's values on the host as f32, row-major.
 pub fn host_f32(t: &Tensor) -> Result<Vec<f32>, TorchError> {
-    let t = t.to_device(TDev::Cpu).to_kind(Kind::Float).contiguous();
+    let t = to_device(t, TDev::Cpu).to_kind(Kind::Float).contiguous();
     Vec::<f32>::try_from(&t.reshape([-1])).map_err(|e| TorchError::Run(e.to_string()))
 }
 

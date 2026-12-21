@@ -127,10 +127,10 @@ impl TorchPaddle {
                     _ => return Err(TorchError::Load("paddle embeddings are not 2-D".into())),
                 };
                 // Cast on the host, then move: no f32 copy of the table on the device.
-                Tensor::from_slice(&e.into_f32_widened()?)
+                let table = Tensor::from_slice(&e.into_f32_widened()?)
                     .view([vocab, d_model])
-                    .to_kind(prec.kind())
-                    .to_device(dev)
+                    .to_kind(prec.kind());
+                crate::copies::to_device(&table, dev)
             }
         };
         if embed.kind() != prec.kind() {

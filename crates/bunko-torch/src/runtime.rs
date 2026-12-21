@@ -49,6 +49,7 @@ pub fn init(cfg: &InitConfig) -> Result<(), TorchError> {
     // fp32 graphs compute in fp32 on every card (libtorch lets cuDNN use TF32 on Ampere
     // and newer by default), for every engine. Process-wide; a no-op on the CPU.
     crate::aoti::tf32_off();
+    crate::aoti::bound_cudnn_cache();
     Ok(())
 }
 

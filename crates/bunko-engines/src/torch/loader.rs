@@ -11,6 +11,8 @@ use bunko_torch::abi::{
     InitConfig, LoadInfo, LoadOptions, PACK_JSON, PackManifest, ReadCharsFn,
 };
 
+use super::lasting;
+
 /// Why a pack could not be used.
 #[derive(Debug, thiserror::Error)]
 pub enum PackLoadError {
@@ -542,6 +544,7 @@ impl Pack {
         let loaded = Loaded {
             api: self.api,
             handle: h,
+            lasting: self.manifest.variant.starts_with("cu") && device != "cpu",
         };
         Ok(loaded)
     }
@@ -552,6 +555,8 @@ impl Pack {
 pub struct Loaded {
     api: Api,
     handle: *mut c_void,
+    /// Its calls run on [`lasting`] threads: it reads on a CUDA GPU.
+    lasting: bool,
 }
 
 // SAFETY: the ABI makes a handle usable from any thread, concurrently for `bt_read`;
@@ -567,6 +572,11 @@ impl Drop for Loaded {
 }
 
 impl Loaded {
+    /// A call that runs the model, on a [`lasting`] thread where it needs one.
+    fn call<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        if self.lasting { lasting::run(f) } else { f() }
+    }
+
     pub fn info(&self) -> Result<LoadInfo, String> {
         let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: live handle, out pointers.
@@ -581,6 +591,14 @@ impl Loaded {
 
     /// `bt_read`: one text per crop. `crops` are `(rgb bytes, width, height)`.
     pub fn read(
+        &self,
+        crops: &[(&[u8], u32, u32)],
+        caps: Option<&[u32]>,
+    ) -> Result<Vec<String>, String> {
+        self.call(|| self.read_here(crops, caps))
+    }
+
+    fn read_here(
         &self,
         crops: &[(&[u8], u32, u32)],
         caps: Option<&[u32]>,
@@ -625,6 +643,10 @@ impl Loaded {
     /// characters' boxes). `crops` are `(rgb bytes, width, height)`; an empty crop reads
     /// `""` in its place.
     pub fn read_chars(&self, crops: &[(&[u8], u32, u32)]) -> Result<Vec<CharsRead>, String> {
+        self.call(|| self.read_chars_here(crops))
+    }
+
+    fn read_chars_here(&self, crops: &[(&[u8], u32, u32)]) -> Result<Vec<CharsRead>, String> {
         let Some(read_chars) = self.api.read_chars else {
             return Err("the OCR backend pack predates GPU text-box reading".into());
         };
@@ -656,6 +678,14 @@ impl Loaded {
     /// `canvases` are `(rgb bytes, width, height)`, letterboxed pages whose sides are
     /// positive multiples of 32, at most 640 (the library refuses any other).
     pub fn detect_blocks(
+        &self,
+        canvases: &[(&[u8], u32, u32)],
+        min_score: f32,
+    ) -> Result<Vec<DetectOut>, String> {
+        self.call(|| self.detect_blocks_here(canvases, min_score))
+    }
+
+    fn detect_blocks_here(
         &self,
         canvases: &[(&[u8], u32, u32)],
         min_score: f32,

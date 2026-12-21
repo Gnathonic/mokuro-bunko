@@ -188,7 +188,7 @@ impl Weights {
                         .map_err(|e| err(format!("{name} to {to:?}: {e}")))?;
                 }
                 if dev != tch::Device::Cpu {
-                    t = t.to_device(dev);
+                    t = crate::copies::to_device(&t, dev);
                 }
                 tensors.insert(name.clone(), t);
             }
@@ -229,9 +229,8 @@ impl Weights {
                 .map_err(|e| err(format!("{name}: {e}")))?;
             // ONNX raw_data is little-endian, as tch reads host bytes on every target we build.
             let t = Tensor::f_from_data_size(&bytes, &t.dims, Kind::Float)
-                .map_err(|e| err(format!("{name}: {e}")))?
-                .to_device(dev);
-            tensors.insert(name, t);
+                .map_err(|e| err(format!("{name}: {e}")))?;
+            tensors.insert(name, crate::copies::to_device(&t, dev));
         }
         Ok(Self {
             tensors,
@@ -253,11 +252,10 @@ impl Weights {
     }
 }
 
-/// Frees the weights' memory. Dropping the tensors is not enough: the packages they
-/// were bound to (user-managed) leak a reference to each one, so without this every
-/// recognizer load kept a full copy of its weights for the life of the process (a
-/// processor filled a 24 GB GPU in about 80 OCR sessions, then fell back to the CPU).
-/// Holders declare `Weights` after their packages, so the packages are gone first.
+/// Frees the weights' memory, even if a package they were bound to left a reference
+/// behind (`bt_tensor_release_storage` in the shim): a processor once filled a 24 GB GPU
+/// with leaked copies in about 80 OCR sessions, then fell back to the CPU. Holders declare
+/// `Weights` after their packages, so the packages are gone first.
 impl Drop for Weights {
     fn drop(&mut self) {
         for t in self.tensors.values() {
@@ -615,6 +613,51 @@ mod tests {
         .unwrap();
         assert!(crate::gpu::loaded(), "no GPU half of libtorch loaded");
         Aoti::load(Path::new(pkg), 0).unwrap()
+    }
+
+    /// Packages loaded, bound and dropped again and again keep no reference to what they
+    /// were bound to: AOTInductor leaves a tensor object per constant behind on each
+    /// load, which the shim deletes. A leaked one shows as one more reference.
+    ///
+    /// Nothing is run, so one-element tensors stand in for the weights (binding checks the
+    /// dtypes, not the shapes), and a `*-cpu-*` fp32 package of this system needs no GPU:
+    ///
+    /// MOKURO_AOTI_CPU_PACKAGE=<hayai-nova_fp32_linux-cpu-x86_64-v3_step.pt2> LIBTORCH=<dir> \
+    ///   cargo test -p bunko-torch --features libtorch --lib -- --ignored dropped_packages
+    #[test]
+    #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
+    fn dropped_packages_keep_no_reference_to_their_weights() {
+        let pkg = std::env::var_os("MOKURO_AOTI_CPU_PACKAGE")
+            .expect("MOKURO_AOTI_CPU_PACKAGE names an fp32 CPU package");
+        let mut weights: Vec<(String, Tensor)> = Vec::new();
+        for cycle in 1..=20 {
+            let g = Aoti::load(Path::new(&pkg), -1).unwrap();
+            if weights.is_empty() {
+                weights = g
+                    .constant_fqns()
+                    .unwrap()
+                    .into_iter()
+                    .map(|fqn| (fqn, Tensor::zeros([1], (Kind::Float, tch::Device::Cpu))))
+                    .collect();
+                assert!(!weights.is_empty(), "a package without constants");
+            }
+            let bound: Vec<(String, &Tensor)> =
+                weights.iter().map(|(n, t)| (n.clone(), t)).collect();
+            g.bind(&bound).unwrap();
+            let refs = |t: &Tensor| crate::aoti::tensor_refs(t);
+            assert!(
+                weights.iter().all(|(_, t)| refs(t) > 1),
+                "a bound package holds its weights"
+            );
+            drop(g);
+            let left: i64 = weights.iter().map(|(_, t)| refs(t) - 1).sum();
+            assert_eq!(
+                left,
+                0,
+                "references left to {} weights after {cycle} load(s)",
+                weights.len()
+            );
+        }
     }
 
     /// Binds the package `g` (on gpu:0) to the weights file `w` loaded with `cast`, by
