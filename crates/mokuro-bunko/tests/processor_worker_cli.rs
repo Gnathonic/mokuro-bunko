@@ -1,6 +1,6 @@
 //! `processor serve` runs its OCR in a worker process of its own (`mokuro-bunko
 //! ocr-worker`), as a server does: the processor itself runs no OCR thread, a worker
-//! that has had its share is replaced between two volumes without the library noticing,
+//! that has had its share is replaced between two volumes on the same connection,
 //! and one that dies mid-volume costs a reconnect, not the volume.
 //!
 //! The worker runs `bunko-processor`'s `FakePipeline` (`MOKURO_TEST_OCR_WORKER`, testing

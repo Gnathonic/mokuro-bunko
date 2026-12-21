@@ -63,6 +63,8 @@ struct Engine {
     fatal: Arc<Mutex<BTreeSet<String>>>,
     /// How many opens began.
     opening: Arc<AtomicUsize>,
+    /// The stem of every volume read to its end, in order.
+    read: Arc<Mutex<Vec<String>>>,
 }
 
 impl Engine {
@@ -80,6 +82,7 @@ impl Engine {
             load_held: Arc::default(),
             fatal: Arc::default(),
             opening: Arc::default(),
+            read: Arc::default(),
         }
     }
 }
@@ -147,6 +150,9 @@ impl VolumeRunner for HeldRunner {
         let read = self.inner.run_volume(archive, meta, out, &hold, cancel);
         if self.engine.fatal.lock().remove(&stem) {
             return Err(RunError::Fatal("the device was lost".into()));
+        }
+        if read.is_ok() {
+            self.engine.read.lock().push(stem);
         }
         read
     }
@@ -1095,72 +1101,153 @@ async fn a_session_that_fails_to_open_in_a_running_worker_blames_its_volume() {
     env.stop().await;
 }
 
-/// A worker is replaced between two volumes of a session with a backlog, and the next one
-/// does not start, or cannot load the models (a game took the card's memory meanwhile).
-/// The volumes the session held were read by nobody: they go back unrecorded, are not
-/// handed to the ending session again, and it is a start that failed, which backs the
-/// row off. After that the backlog is read.
+/// Workers replaced one after the other under a backlog: each volume is read, once, by one
+/// of them, the next starts only when the last is gone, and nobody hears of a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replacement_that_does_not_load_blames_no_volume_of_the_backlog() {
-    for starts in [false, true] {
-        let env = Env::start(Setup {
-            volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
-            held: &["V1"],
-            kinds: if starts {
-                Vec::new()
-            } else {
-                vec![(1, Kind::ExitEarly(3))]
-            },
-            poll_interval: 1,
-            recycle_sessions: Some(1),
-            ..Default::default()
-        });
-        env.until_held("V1").await;
-        if starts {
-            *env.workers.engine.fail_open.lock() = Some("no room on the card".into());
-        }
-        env.release("V1");
-        let after = env
-            .until_local("the failed start settled", 20, |l| !l.backoffs.is_empty())
-            .await;
-        *env.workers.engine.fail_open.lock() = None;
-        let says = if starts {
-            "no room on the card"
-        } else {
-            "this server's OCR worker did not start"
-        };
-        let error = after.backoffs[0]["error"].as_str().unwrap_or_default();
-        assert!(error.contains(says), "{error}");
-        assert!(after.failures.is_empty(), "no failure record: {after:#?}");
-        assert_eq!(after.strikes, 0, "no strike: {after:#?}");
-        assert!(after.claims.is_empty(), "all of it went back: {after:#?}");
-        env.until_installed(&[
-            "A/V1.mokuro",
-            "A/V2.mokuro",
-            "A/V3.mokuro",
-            "A/V4.mokuro",
-            "A/V5.mokuro",
-        ])
+async fn replaced_workers_read_every_volume_of_a_backlog_once() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
+        recycle_sessions: Some(1),
+        ..Default::default()
+    });
+    env.until_installed(&[
+        "A/V1.mokuro",
+        "A/V2.mokuro",
+        "A/V3.mokuro",
+        "A/V4.mokuro",
+        "A/V5.mokuro",
+    ])
+    .await;
+    let end = env
+        .until_local("nothing claimed, taking work", 10, |l| {
+            l.claims.is_empty() && l.sessions.is_empty() && !l.paused
+        })
         .await;
-        let end = env
-            .until_local("nothing claimed", 10, |l| l.claims.is_empty())
-            .await;
-        assert!(end.failures.is_empty() && !end.stopped, "{end:#?}");
-        env.stop().await;
-    }
+    assert!(end.failures.is_empty() && !end.stopped, "{end:#?}");
+    assert_eq!((end.strikes, end.backoffs.len()), (0, 0), "{end:#?}");
+    let mut read = env.workers.engine.read.lock().clone();
+    read.sort();
+    assert_eq!(read, ["V1", "V2", "V3", "V4", "V5"]);
+    assert!(env.spawner.spawned() >= 3, "{}", env.spawner.spawned());
+    assert_eq!(env.workers.most_at_once.load(Ordering::SeqCst), 1);
+    assert!(env.exits().iter().all(|e| e.code == Some(0)));
+    env.stop().await;
 }
 
-/// The device is lost at V2 while the worker is being replaced after V1. V3 waits in the
-/// host, and the scheduler, which hears of V2 first, hands out V4 at once: that one only
-/// arrives when the session has ended. Nobody read V3 or V4: V2 alone is recorded, and
-/// the others are read next.
+/// The worker that comes after a replaced one does not start: the volumes are back with
+/// the scheduler by then, so it is a start that failed, which backs the row off, and no
+/// volume's failure. After that the backlog is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_that_does_not_start_blames_no_volume_of_the_backlog() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
+        kinds: vec![(1, Kind::ExitEarly(3))],
+        poll_interval: 1,
+        recycle_sessions: Some(1),
+        ..Default::default()
+    });
+    let after = env
+        .until_local("the failed start settled", 20, |l| !l.backoffs.is_empty())
+        .await;
+    let says = "this server's OCR worker did not start";
+    let error = after.backoffs[0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains(says), "{error}");
+    assert!(after.failures.is_empty(), "no failure record: {after:#?}");
+    assert_eq!(after.strikes, 0, "no strike: {after:#?}");
+    env.until_installed(&[
+        "A/V1.mokuro",
+        "A/V2.mokuro",
+        "A/V3.mokuro",
+        "A/V4.mokuro",
+        "A/V5.mokuro",
+    ])
+    .await;
+    let end = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert!(end.failures.is_empty() && !end.stopped, "{end:#?}");
+    env.stop().await;
+}
+
+/// The worker crashes in the middle of a volume while it is being replaced: that volume
+/// is recorded as failed, as after any crash, and the one that had gone back is read by
+/// the next worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_crashes_while_it_is_replaced_fails_the_volume_it_read() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"],
+        held: &["V1", "V2"],
+        poll_interval: 600,
+        recycle_sessions: Some(1),
+        ..Default::default()
+    });
+    env.until_held("V1").await;
+    env.until_local("V2 handed out", 10, |l| l.claims.len() == 2)
+        .await;
+    // Both are in the engine (it reads one ahead), so V2 is under way when V1 ends.
+    env.release("V1");
+    env.until_held("V2").await;
+    env.until_local("being replaced", 10, |l| l.paused).await;
+    env.spawner.child(0).unwrap().crash();
+    env.until_installed(&["A/V1.mokuro", "A/V3.mokuro"]).await;
+    let after = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert_eq!(after.failures.len(), 1, "{after:#?}");
+    assert!(after.failures[0].contains("V2.cbz"), "{after:#?}");
+    env.stop().await;
+}
+
+/// A benchmark asked for while a worker past its limit reads: the session it cancels ends,
+/// so the worker may be replaced just as the benchmark is sent. It runs, on that one before
+/// it goes or on the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_benchmark_sent_as_the_worker_is_replaced_runs() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz"],
+        pages: 8,
+        held: &["V1"],
+        recycle_sessions: Some(1),
+        ..Default::default()
+    });
+    env.until_held("V1").await;
+    let req = bunko_server::ocr::BenchRequest {
+        key: "g-1".into(),
+        processor: "local".into(),
+        pages: Some(json!(6)),
+        ..Default::default()
+    };
+    env.ocr
+        .ask(move |s| s.bench_enqueue(req))
+        .await
+        .unwrap()
+        .expect("queued");
+    env.release("V1");
+    let until = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let now = env.ocr.ask(|s| s.bench_get("g-1", "local")).await.unwrap();
+        if now["state"] != "running" && now["state"] != "queued" {
+            break now;
+        }
+        assert!(Instant::now() < until, "the benchmark did not end: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done["state"], "done", "{done}");
+    env.until_installed(&["A/V1.mokuro", "A/V2.mokuro"]).await;
+    assert!(env.spawner.spawned() >= 2, "{}", env.spawner.spawned());
+    env.stop().await;
+}
+
+/// The device is lost at V2. The scheduler hears of that volume before it hears that its
+/// session cannot go on, and hands out V4 at once: that one only arrives when the session
+/// has ended. Nobody read it, so it is nobody's failure, and it is read next. (V3 the
+/// runner had already.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_volume_that_crosses_its_sessions_end_is_not_its_failure() {
     let env = Env::start(Setup {
         volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
         held: &["V1", "V2"],
-        poll_interval: 1,
-        recycle_sessions: Some(1),
+        poll_interval: 600,
         late_volumes: true,
         ..Default::default()
     });
@@ -1173,15 +1260,21 @@ async fn a_volume_that_crosses_its_sessions_end_is_not_its_failure() {
     })
     .await;
     env.release("V2");
-    env.until_installed(&["A/V1.mokuro", "A/V3.mokuro", "A/V4.mokuro", "A/V5.mokuro"])
+    env.until_installed(&["A/V1.mokuro", "A/V4.mokuro", "A/V5.mokuro"])
         .await;
     let crossed = env.factory.crossed.as_ref().unwrap();
     assert!(crossed.load(Ordering::SeqCst) >= 1, "nothing was late");
     let after = env
         .until_local("nothing claimed", 10, |l| l.claims.is_empty())
         .await;
-    assert_eq!(after.failures.len(), 1, "{after:#?}");
-    assert!(after.failures[0].contains("V2.cbz"), "{after:#?}");
+    assert!(
+        after.failures.iter().any(|f| f.contains("V2.cbz")),
+        "{after:#?}"
+    );
+    assert!(
+        !after.failures.iter().any(|f| f.contains("V4.cbz")),
+        "{after:#?}"
+    );
     assert!(!after.stopped, "{after:#?}");
     env.stop().await;
 }

@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -17,12 +17,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use bunko_processor::config::{LibrarySettings, ProcessorSettings, TlsVerify};
 use bunko_processor::worker::in_process::{InProcessSpawner, serving_link};
-use bunko_processor::worker::wire::{FromWorker, Hello, WORKER_PROTOCOL, write_frame};
+use bunko_processor::worker::wire::{FromWorker, Hello, ToWorker, WORKER_PROTOCOL, write_frame};
 use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, ProcessorConfig, ServeError, ServeExit, ServeOptions,
     remote, serve,
 };
-use bunko_proto::{Availability, Event, Op, RegisterRequest, VolumeOp};
+use bunko_proto::{Availability, Event, Op, RegisterRequest, VersionMismatch, VolumeOp};
+use common::script::{next_child, scripted};
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::json;
 use sha2::Digest;
@@ -43,12 +45,10 @@ enum Mode {
         second_etag: &'static str,
         let_go: bool,
     },
-    /// One session handed `v1`, then `v2` once that is done, then closed.
-    TwoVolumes,
     /// One session handed `v1`; the test ends it.
     OneVolume,
-    /// One session handed `v1` and `v2` at once, closed after `v2`.
-    BothVolumes,
+    /// As the real one schedules ([`schedule`]): `v1` to `v<n>`, two in hand at a time.
+    Backlog(u32),
 }
 
 struct Lib {
@@ -73,6 +73,18 @@ struct Lib {
     stalled_get: Option<u32>,
     /// Ends the socket that is open.
     cut: CancellationToken,
+    /// [`Mode::Backlog`]: volumes nobody has.
+    queue: VecDeque<String>,
+    /// [`Mode::Backlog`]: a session is closed as this archive GET arrives, whatever it
+    /// has in hand.
+    close_at_get: Option<u32>,
+    /// [`Mode::Backlog`]: as the first pause arrives, a volume and a session with one
+    /// more are on their way.
+    crosses: bool,
+    /// [`Mode::Backlog`]: volumes a session ended with that its runner had.
+    blamed: Vec<String>,
+    /// The release the library is of, if another: a processor that follows it updates.
+    version: Option<String>,
 }
 
 type Shared = Arc<(Mutex<Lib>, Notify)>;
@@ -130,7 +142,13 @@ async fn register(State(lib): State<Shared>, headers: HeaderMap, body: Bytes) ->
     l.log.push("register".into());
     l.registers.push(request);
     let pid = format!("p{}", l.registers.len());
+    let ours = env!("CARGO_PKG_VERSION");
+    let mismatch = l
+        .version
+        .as_ref()
+        .and_then(|v| VersionMismatch::between(v, ours));
     axum::Json(json!({
+        "version_mismatch": mismatch,
         "protocol": 3,
         "processor_id": pid,
         "socket": format!("/_processor/{pid}/socket"),
@@ -160,6 +178,7 @@ async fn archive(
         l.gets += 1;
         (l.archive.clone(), l.stalled_get == Some(l.gets))
     };
+    lib.1.notify_waiters();
     if stalled {
         std::future::pending::<()>().await;
     }
@@ -250,6 +269,9 @@ fn volume_of(
 /// The library's side of one socket.
 async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
     let mode = lib.0.lock().mode;
+    if matches!(mode, Mode::Backlog(_)) {
+        return schedule(ws, lib, n).await;
+    }
     if n == 1 {
         ws.send(op(&Op::OpenSession {
             sid: "s1".into(),
@@ -258,7 +280,6 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
         .await
         .unwrap();
     }
-    let mut opened = false;
     let cut = lib.0.lock().cut.clone();
     while let Some(Some(Ok(message))) = cut.run_until_cancelled(ws.recv()).await {
         let Message::Text(text) = message else {
@@ -322,31 +343,8 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
             continue;
         }
         match (&event, mode) {
-            // (A worker that takes the session over says `ready` again.)
-            (Event::Ready { .. }, _) if !opened => {
-                opened = true;
-                ws.send(op(&volume())).await.unwrap();
-                if mode == Mode::BothVolumes {
-                    let v2 = volume_of("s1", "v2", "\"a1\"", false, None);
-                    ws.send(op(&v2)).await.unwrap();
-                }
-            }
-            (Event::VolumeDone { id, .. }, Mode::BothVolumes) if id == "v2" => {
-                ws.send(op(&Op::CloseSession { sid: "s1".into() }))
-                    .await
-                    .unwrap();
-            }
+            (Event::Ready { .. }, _) => ws.send(op(&volume())).await.unwrap(),
             (Event::Page { .. }, Mode::DropOnFirstPage) => return,
-            (Event::VolumeDone { id, .. }, Mode::TwoVolumes) if id == "v1" => {
-                ws.send(op(&volume_of("s1", "v2", "\"a1\"", false, None)))
-                    .await
-                    .unwrap();
-            }
-            (Event::VolumeDone { .. }, Mode::TwoVolumes) => {
-                ws.send(op(&Op::CloseSession { sid: "s1".into() }))
-                    .await
-                    .unwrap();
-            }
             (Event::VolumeDone { .. } | Event::VolumeFailed { .. }, Mode::RoundTrip) => {
                 ws.send(op(&Op::CloseSession { sid: "s1".into() }))
                     .await
@@ -354,6 +352,132 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
             }
             _ => {}
         }
+    }
+}
+
+/// The library's side of a socket for [`Mode::Backlog`], as the real one schedules: it
+/// alone knows where every volume is, hands a session two at a time, and closes one that
+/// has none in hand once nothing is left or the processor takes no work. Of an
+/// `availability` it reads only whether it does: a release that does not know the reason
+/// (0.8.0-beta.3 and older) does no more.
+async fn schedule(mut ws: WebSocket, lib: Shared, n: u32) {
+    let cut = lib.0.lock().cut.clone();
+    let mut paused = {
+        let l = lib.0.lock();
+        let told = l.registers.last().and_then(|r| r.availability.clone());
+        told.is_some_and(|a| a.paused)
+    };
+    // The open sessions, oldest first: their volumes, and whether they were closed.
+    let mut open: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let mut opened = 0;
+    loop {
+        let mut ops = Vec::new();
+        {
+            let mut l = lib.0.lock();
+            let left = !l.queue.is_empty();
+            let close_now = l.close_at_get.is_some_and(|n| l.gets >= n);
+            if open.iter().all(|(_, _, closed)| *closed) && open.len() < 2 && !paused && left {
+                opened += 1;
+                let sid = format!("s{n}{opened}");
+                ops.push(Op::OpenSession {
+                    sid: sid.clone(),
+                    generation: common::row("fake"),
+                });
+                open.push((sid, Vec::new(), false));
+            }
+            for (sid, held, closed) in open.iter_mut().filter(|(_, _, closed)| !closed) {
+                while !paused && held.len() < 2 && !close_now {
+                    let Some(claim) = l.queue.pop_front() else {
+                        break;
+                    };
+                    ops.push(volume_of(sid, &claim, "\"a1\"", false, None));
+                    held.push(claim);
+                }
+                if held.is_empty() || close_now {
+                    ops.push(Op::CloseSession { sid: sid.clone() });
+                    *closed = true;
+                }
+            }
+            if close_now {
+                l.close_at_get = None;
+            }
+        }
+        for o in &ops {
+            ws.send(op(o)).await.unwrap();
+        }
+        let news = lib.1.notified();
+        let message = tokio::select! {
+            message = ws.recv() => message,
+            _ = news => continue,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+            _ = cut.cancelled() => None,
+        };
+        let Some(Ok(message)) = message else {
+            // Gone: what it had is nobody's again.
+            let mut l = lib.0.lock();
+            for claim in open.into_iter().flat_map(|(_, held, _)| held).rev() {
+                l.queue.push_front(claim);
+            }
+            return;
+        };
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let event: Event = serde_json::from_str(text.as_str()).unwrap();
+        let mut crossing = Vec::new();
+        {
+            let mut l = lib.0.lock();
+            let name = serde_json::to_value(&event).unwrap()["event"].clone();
+            l.log.push(match event.claim() {
+                Some(c) => format!("{}:{c}", name.as_str().unwrap()),
+                None => name.as_str().unwrap().to_string(),
+            });
+            l.events.push((n, event.clone()));
+            match &event {
+                Event::Availability(a) => {
+                    if a.paused && std::mem::take(&mut l.crosses) {
+                        let claims: Vec<String> = l.queue.drain(..2).collect();
+                        let sid = open[0].0.clone();
+                        crossing.push(volume_of(&sid, &claims[0], "\"a1\"", false, None));
+                        open[0].1.push(claims[0].clone());
+                        crossing.push(Op::OpenSession {
+                            sid: "late".into(),
+                            generation: common::row("fake"),
+                        });
+                        crossing.push(volume_of("late", &claims[1], "\"a1\"", false, None));
+                        open.push(("late".into(), vec![claims[1].clone()], false));
+                    }
+                    paused = a.paused;
+                }
+                Event::VolumeDone { id, .. } | Event::VolumeFailed { id, .. } => {
+                    open.iter_mut()
+                        .for_each(|(_, held, _)| held.retain(|c| c != id));
+                }
+                Event::Released { claims } => {
+                    for (_, held, _) in &mut open {
+                        let back = held.extract_if(.., |c| claims.contains(c));
+                        l.queue.extend(back);
+                    }
+                }
+                Event::Exit {
+                    sid, unfinished, ..
+                } => {
+                    if let Some(at) = open.iter().position(|(s, _, _)| s == sid) {
+                        let (_, held, _) = open.remove(at);
+                        let (had, back): (Vec<_>, Vec<_>) = held
+                            .into_iter()
+                            .partition(|c| unfinished.as_ref().is_none_or(|had| had.contains(c)));
+                        l.blamed.extend(had);
+                        l.queue.extend(back);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for o in &crossing {
+            ws.send(op(o)).await.unwrap();
+        }
+        lib.1.notify_waiters();
     }
 }
 
@@ -374,6 +498,14 @@ async fn library(mode: Mode, token_ok: bool, upload_status: u16) -> (String, Sha
             second: None,
             stalled_get: None,
             cut: CancellationToken::new(),
+            queue: match mode {
+                Mode::Backlog(n) => (1..=n).map(|n| format!("v{n}")).collect(),
+                _ => VecDeque::new(),
+            },
+            close_at_get: None,
+            crosses: false,
+            blamed: Vec::new(),
+            version: None,
         }),
         Notify::new(),
     ));
@@ -863,51 +995,61 @@ fn with_workers(
     (options, spawner)
 }
 
-/// The worker is replaced between two volumes of one session, and the library sees
-/// nothing of it but a second `ready`: one registration, one socket, one session that
-/// ends once, each volume downloaded, read and uploaded once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_is_replaced_between_two_volumes_and_the_library_sees_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let (url, lib) = library(Mode::TwoVolumes, true, 200).await;
-    let (mut options, workers) = with_workers(config(&url, dir.path()), FakeConfig::default());
+/// Replaced after every session, as every worker here is past its limit at once.
+fn always_past_its_limit(options: &mut ServeOptions) {
     let recycle = options.worker.recycle.as_mut().expect("on");
     (recycle.max_sessions, recycle.sessions_age) = (1, Duration::ZERO);
-    let shutdown = options.shutdown.clone();
-    let task = tokio::spawn(serve(options));
-    wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "1:exit")).await;
-    let (log, exits, uploads, gets) = {
-        let l = lib.0.lock();
-        let exits: Vec<_> = l
-            .events
-            .iter()
-            .filter_map(|(_, e)| match e {
-                Event::Exit { returncode, .. } => Some(*returncode),
-                _ => None,
-            })
-            .collect();
-        (l.log.clone(), exits, l.uploads.len(), l.gets)
-    };
-    assert!(workers.spawned() >= 2, "{} worker(s)", workers.spawned());
-    assert!(
-        !workers.child(0).unwrap().killed_by_host(),
-        "the first one left by itself"
-    );
-    let count = |entry: &str| log.iter().filter(|e| *e == entry).count();
-    for once in [
-        "register",
-        "socket",
-        "upload:v1",
-        "upload:v2",
-        "1:volume_started:v1",
-        "1:volume_done:v1",
-        "1:volume_started:v2",
-        "1:volume_done:v2",
-        "1:exit",
-    ] {
-        assert_eq!(count(once), 1, "{once}: {log:?}");
+}
+
+impl Lib {
+    fn count(&self, entry: &str) -> usize {
+        self.log.iter().filter(|e| *e == entry).count()
     }
-    assert_eq!((exits, uploads, gets), (vec![Some(0)], 2, 2), "{log:?}");
+
+    /// The reason of every `availability`, in order ("": it takes work).
+    fn reasons(&self) -> Vec<String> {
+        let said = self.events.iter().filter_map(|(_, e)| match e {
+            Event::Availability(a) if a.paused => Some(a.reason.clone().unwrap_or_default()),
+            Event::Availability(_) => Some(String::new()),
+            _ => None,
+        });
+        said.collect()
+    }
+
+    /// Every volume was read and uploaded, once, and nobody was blamed for anything, over
+    /// one registration and one socket.
+    fn all_read_once(&self, volumes: u32) {
+        for n in 1..=volumes {
+            for what in ["volume_done", "upload"] {
+                let entry = format!("{what}:v{n}");
+                assert_eq!(self.count(&entry), 1, "{entry}: {:?}", self.log);
+            }
+        }
+        for never in ["fatal", "spawn_failed"] {
+            assert_eq!(self.count(never), 0, "{never}: {:?}", self.log);
+        }
+        let failed =
+            |e: &Event| matches!(e, Event::VolumeFailed { .. } | Event::VolumeReturned { .. });
+        assert!(
+            !self.events.iter().any(|(_, e)| failed(e)),
+            "{:?}",
+            self.log
+        );
+        assert!(self.blamed.is_empty(), "{:?}", self.blamed);
+        assert_eq!(
+            (self.registers.len(), self.sockets),
+            (1, 1),
+            "{:?}",
+            self.log
+        );
+        assert_eq!(self.registers[0].availability, None);
+    }
+}
+
+async fn stop(
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<Result<ServeExit, ServeError>>,
+) {
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
@@ -916,56 +1058,344 @@ async fn a_worker_is_replaced_between_two_volumes_and_the_library_sees_nothing()
         .unwrap();
 }
 
-/// Replaced while the session's next volume is still being downloaded, by a worker that
-/// then hangs as it lets the models go: the download is given up at once, the worker is
-/// ended in time, and the next one downloads and reads the volume. The library hears
-/// nothing of it.
+/// Workers replaced one after the other under a backlog: the library hears each time that
+/// the processor takes no work, and again when it does, and schedules by that alone (it
+/// need not know the reason). One registration and one socket throughout, and every
+/// volume is read once: those given back too, and those that were on their way when the
+/// replacement began.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_download_cut_by_the_replacement_is_the_next_workers() {
+async fn workers_are_replaced_between_volumes_and_the_processor_stays_connected() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, lib) = library(Mode::BothVolumes, true, 200).await;
+    let (url, lib) = library(Mode::Backlog(7), true, 200).await;
+    lib.0.lock().crosses = true;
+    let (mut options, workers) = with_workers(config(&url, dir.path()), FakeConfig::default());
+    options.worker.respawn_gap = Duration::from_millis(50);
+    always_past_its_limit(&mut options);
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    let over = |l: &Lib| {
+        (1..=7).all(|n| l.count(&format!("volume_done:v{n}")) > 0)
+            && l.reasons().last().is_some_and(String::is_empty)
+            && l.queue.is_empty()
+    };
+    wait_for(&lib, 20, over).await;
+    {
+        let l = lib.0.lock();
+        l.all_read_once(7);
+        let reasons = l.reasons();
+        for (n, reason) in reasons.iter().enumerate() {
+            let expected = if n % 2 == 0 {
+                Availability::REPLACING
+            } else {
+                ""
+            };
+            assert_eq!(reason, expected, "{reasons:?}");
+        }
+        assert!(reasons.len() >= 6, "{reasons:?}");
+        assert!(workers.spawned() >= 3, "{}", workers.spawned());
+        for n in 0..workers.spawned() - 1 {
+            assert!(!workers.child(n).unwrap().killed_by_host(), "{n}");
+        }
+    }
+    stop(shutdown, task).await;
+}
+
+/// Replaced while the session's next volume is still being downloaded, by a worker that
+/// then hangs as it lets the models go: the download is given up and the volume goes back
+/// to the library at once, the worker is ended in time, and the library hands the volume
+/// out again. The processor stays connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_cut_by_the_replacement_goes_back_to_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library(Mode::Backlog(2), true, 200).await;
     lib.0.lock().stalled_get = Some(2);
-    let hold_end = Arc::new(AtomicBool::new(true));
+    let (hold, hold_end) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(true)),
+    );
     let fake = FakeConfig {
+        hold: Some(hold.clone()),
         hold_end: Some(hold_end.clone()),
         ..Default::default()
     };
     let (mut options, workers) = with_workers(config(&url, dir.path()), fake);
     options.worker.cancel_wait = Duration::from_millis(500);
-    let recycle = options.worker.recycle.as_mut().expect("on");
-    (recycle.max_sessions, recycle.sessions_age) = (1, Duration::ZERO);
+    always_past_its_limit(&mut options);
     let shutdown = options.shutdown.clone();
     let task = tokio::spawn(serve(options));
-    wait_for(&lib, 15, |l| {
-        l.log.iter().any(|e| e == "1:volume_done:v1") && l.gets >= 2
-    })
-    .await;
+    // v1 is not finished before the library was asked for v2.
+    wait_for(&lib, 15, |l| l.gets >= 2).await;
+    hold.store(false, Ordering::SeqCst);
+    wait_for(&lib, 15, |l| l.count("released") == 1).await;
     let first = workers.child(0).unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(15), first.exited()).await;
     hold_end.store(false, Ordering::SeqCst);
     ended.expect("it is not waited for without an end");
     assert!(first.killed_by_host());
-    wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "1:exit")).await;
+    wait_for(&lib, 15, |l| l.count("volume_done:v2") > 0).await;
+    lib.0.lock().all_read_once(2);
+    stop(shutdown, task).await;
+}
+
+/// A session closed while a volume of it is still downloaded, with nothing else in it (its
+/// runner ends at once) or with one its runner has: its `exit` is all that is said of that
+/// volume, and nothing of the session comes after it. It names what the runner had left,
+/// which is nothing, so the library hands the volume out once more, and it is read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_that_never_reached_the_runner_of_a_closed_session_goes_back_once() {
+    for stalled in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, lib) = library(Mode::Backlog(stalled), true, 200).await;
+        {
+            let mut l = lib.0.lock();
+            (l.stalled_get, l.close_at_get) = (Some(stalled), Some(stalled));
+        }
+        let hold = Arc::new(AtomicBool::new(true));
+        let fake = FakeConfig {
+            hold: Some(hold.clone()),
+            ..Default::default()
+        };
+        let (options, _) = with_workers(config(&url, dir.path()), fake);
+        let shutdown = options.shutdown.clone();
+        let task = tokio::spawn(serve(options));
+        wait_for(&lib, 15, |l| l.gets >= stalled).await;
+        hold.store(false, Ordering::SeqCst);
+        let last = format!("volume_done:v{stalled}");
+        wait_for(&lib, 15, |l| l.count(&last) > 0 && l.count("exit") == 2).await;
+        {
+            let l = lib.0.lock();
+            l.all_read_once(stalled);
+            assert_eq!(l.count("released"), 0, "{:?}", l.log);
+            let of = |(_, e): &(u32, Event)| e.sid().map(str::to_string);
+            let first = |sid: &str| {
+                let last = l.events.iter().rfind(|e| of(e).as_deref() == Some(sid));
+                last.unwrap().1.clone()
+            };
+            for sid in ["s11", "s12"] {
+                let exit = Event::Exit {
+                    sid: sid.into(),
+                    returncode: Some(0),
+                    unfinished: Some(Vec::new()),
+                };
+                assert_eq!(first(sid), exit, "{:?}", l.log);
+            }
+        }
+        stop(shutdown, task).await;
+    }
+}
+
+/// A runner that dies while the next volume of its session is still downloaded: the `exit`
+/// does not name that one, so nothing is held against it and it is read next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_still_downloaded_as_the_runner_dies_is_not_its_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library(Mode::Backlog(2), true, 200).await;
+    lib.0.lock().stalled_get = Some(2);
+    let (hold, fatal) = (Arc::new(AtomicBool::new(true)), "v1".to_string());
+    let fake = FakeConfig {
+        hold: Some(hold.clone()),
+        fatal_volumes: [fatal].into(),
+        ..Default::default()
+    };
+    let (options, _) = with_workers(config(&url, dir.path()), fake);
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    wait_for(&lib, 15, |l| l.gets >= 2).await;
+    hold.store(false, Ordering::SeqCst);
+    wait_for(&lib, 15, |l| l.count("volume_done:v2") > 0).await;
     {
         let l = lib.0.lock();
-        let count = |entry: &str| l.log.iter().filter(|e| *e == entry).count();
-        for once in ["register", "1:volume_done:v1", "1:volume_done:v2", "1:exit"] {
-            assert_eq!(count(once), 1, "{once}: {:?}", l.log);
-        }
-        let unasked = l.events.iter().any(|(_, e)| {
-            matches!(
-                e,
-                Event::Released { .. } | Event::VolumeReturned { .. } | Event::VolumeFailed { .. }
-            )
-        });
-        assert!(!unasked, "{:?}", l.log);
+        assert_eq!(l.count("fatal"), 1, "{:?}", l.log);
+        assert!(!l.blamed.contains(&"v2".to_string()), "{:?}", l.blamed);
     }
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    stop(shutdown, task).await;
+}
+
+/// Fails each install as the test lets it.
+struct FailsWhenTold(Arc<Semaphore>);
+
+impl bunko_update::auto::ReleaseInstaller for FailsWhenTold {
+    fn install(
+        &self,
+        _version: String,
+    ) -> BoxFuture<'static, Result<String, bunko_update::auto::InstallFailure>> {
+        let told = self.0.clone();
+        Box::pin(async move {
+            told.acquire().await.unwrap().forget();
+            Err(bunko_update::auto::InstallFailure::retry("no such release"))
+        })
+    }
+}
+
+/// The owner's pause, an update's wait and a replacement are held apart: the library hears
+/// that work is taken again only when none is left, whichever ends last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_is_taken_again_only_when_no_hold_is_left() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Order {
+        /// The owner pauses and resumes while the old worker leaves.
+        OwnerWithin,
+        /// The owner pauses while it leaves, and resumes when it is gone.
+        OwnerLonger,
+        /// An update begins and fails while it leaves (or began before).
+        UpdateWithin,
+        /// The update fails when the old worker is gone.
+        UpdateLonger,
+    }
+    for order in [
+        Order::OwnerWithin,
+        Order::OwnerLonger,
+        Order::UpdateWithin,
+        Order::UpdateLonger,
+    ] {
+        let updates = matches!(order, Order::UpdateWithin | Order::UpdateLonger);
+        let dir = tempfile::tempdir().unwrap();
+        let (url, lib) = library(Mode::Backlog(0), true, 200).await;
+        let mut config = config(&url, dir.path());
+        let (spawner, mut children, _) = scripted();
+        let fails = Arc::new(Semaphore::new(1));
+        if updates {
+            config.processor.auto_update = true;
+            lib.0.lock().version = Some("99.0.0".into());
+        }
+        let mut options = ServeOptions::with_workers(config, spawner.clone());
+        always_past_its_limit(&mut options);
+        // The test says when the old one is gone.
+        options.worker.leave_wait = Duration::from_secs(60);
+        options.worker.respawn_gap = Duration::from_millis(50);
+        options.retry_first = Duration::from_millis(300);
+        options.installer = Some(Arc::new(FailsWhenTold(fails.clone())));
+        let control = bunko_control::Control::new(bunko_control::ControlConfig::new(
+            bunko_control::Role::Processor,
+            "tower",
+            "0.8.0-test",
+            dir.path(),
+        ));
+        options.control = Some(control.clone());
+        let shutdown = options.shutdown.clone();
+        let task = tokio::spawn(serve(options));
+        let mut child = next_child(&mut children).await;
+        child.hello().await;
+        // (The first try of the update has failed when there is work.)
+        let failed = |l: &Lib, n: usize| {
+            let said = l
+                .events
+                .iter()
+                .filter(|(_, e)| matches!(e, Event::UpdateStatus(r) if r.state == "failed"));
+            said.count() >= n
+        };
+        if updates {
+            wait_for(&lib, 15, |l| failed(l, 1)).await;
+        }
+        lib.0.lock().queue.push_back("v1".into());
+        lib.1.notify_waiters();
+        let sid = loop {
+            match child.recv().await {
+                Some(ToWorker::Op(Op::OpenSession { sid, .. })) => break sid,
+                Some(ToWorker::Pause(_) | ToWorker::Library(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        child
+            .say(Event::Ready {
+                sid: sid.clone(),
+                startup_seconds: 0.1,
+                weights: Default::default(),
+                stage_workers: Default::default(),
+                queue_capacity: Default::default(),
+                stage_device: Default::default(),
+                pipeline: String::new(),
+                precision: None,
+            })
+            .await;
+        // It leaves the volume to the replacement (or to the update's wait): what is of
+        // interest here is what is said of its going.
+        loop {
+            match child.recv().await {
+                Some(ToWorker::Op(Op::Volume(v))) => {
+                    child
+                        .say(Event::VolumeStarted {
+                            sid: v.sid.clone(),
+                            id: v.claim.clone(),
+                            pages: 1,
+                        })
+                        .await;
+                    child
+                        .say(Event::VolumeDone {
+                            sid: v.sid,
+                            id: v.claim,
+                            pages: 1,
+                            failed_pages: 0,
+                            seconds: 1.0,
+                            stats: serde_json::Value::Null,
+                            cpu_pressure: None,
+                            other_cpu: None,
+                            sidecar_sha256: None,
+                        })
+                        .await;
+                }
+                Some(ToWorker::Op(Op::CloseSession { sid })) => {
+                    let exit = Event::Exit {
+                        sid,
+                        returncode: Some(0),
+                        unfinished: Some(Vec::new()),
+                    };
+                    child.say(exit).await;
+                }
+                Some(ToWorker::Leave { .. }) => break,
+                Some(ToWorker::Pause(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        // The old worker is leaving: the library was told that no work is taken.
+        let last = |l: &Lib| l.reasons().last().cloned().unwrap_or_default();
+        wait_for(&lib, 15, |l| !last(l).is_empty()).await;
+        let began = lib.0.lock().reasons().len();
+        let settle = || tokio::time::sleep(Duration::from_millis(300));
+        match order {
+            Order::OwnerWithin | Order::OwnerLonger => {
+                control
+                    .pause_mode(bunko_control::PauseMode::AfterVolume, None)
+                    .unwrap();
+                wait_for(&lib, 15, |l| last(l) == "user").await;
+                if order == Order::OwnerWithin {
+                    control.resume().unwrap();
+                    wait_for(&lib, 15, |l| last(l) == Availability::REPLACING).await;
+                    settle().await;
+                    child.exit(0);
+                } else {
+                    child.exit(0);
+                    settle().await;
+                    control.resume().unwrap();
+                }
+            }
+            Order::UpdateWithin | Order::UpdateLonger => {
+                // Nothing is running, so it installs at once when its wait is over.
+                wait_for(&lib, 15, |l| last(l) == "update").await;
+                if order == Order::UpdateWithin {
+                    fails.add_permits(1);
+                    wait_for(&lib, 15, |l| failed(l, 2)).await;
+                    wait_for(&lib, 15, |l| last(l) == Availability::REPLACING).await;
+                    settle().await;
+                    child.exit(0);
+                } else {
+                    child.exit(0);
+                    settle().await;
+                    fails.add_permits(1);
+                }
+            }
+        }
+        wait_for(&lib, 15, |l| last(l).is_empty()).await;
+        {
+            let l = lib.0.lock();
+            let reasons = l.reasons();
+            let free = reasons[began..].iter().filter(|r| r.is_empty()).count();
+            assert_eq!(free, 1, "{order:?}: {reasons:?}");
+            assert_eq!((l.registers.len(), l.sockets), (1, 1), "{:?}", l.log);
+        }
+        assert_eq!(spawner.spawned(), 1);
+        stop(shutdown, task).await;
+    }
 }
 
 /// A worker that dies while it reads ends the connection, as the processor's own death
@@ -1018,14 +1448,14 @@ async fn a_worker_that_dies_reading_is_a_processor_that_went_away() {
 async fn a_replaced_program_restarts_the_processor() {
     for connected in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (url, lib) = library(Mode::OneVolume, true, 200).await;
+        let (url, lib) = library(Mode::Backlog(5), true, 200).await;
         let config = config(&url, dir.path());
         let pipeline = Arc::new(FakePipeline::new(FakeConfig::default()));
         let work = remote::work_dir(&config);
         let storage = config.processor.storage.clone();
         let spawner = InProcessSpawner::new(move |n| {
             if connected && n == 0 {
-                // Replaced after its first volume: the next one is of the new program.
+                // Replaced after its first session: the next one is of the new program.
                 let (pipeline, work, storage) = (pipeline.clone(), work.clone(), storage.clone());
                 return Ok(serving_link(
                     pipeline,
@@ -1056,7 +1486,6 @@ async fn a_replaced_program_restarts_the_processor() {
         if connected {
             let recycle = options.worker.recycle.as_mut().expect("on");
             (recycle.max_sessions, recycle.sessions_age) = (1, Duration::ZERO);
-            lib.0.lock().mode = Mode::TwoVolumes;
         }
         let ended = tokio::time::timeout(Duration::from_secs(15), serve(options))
             .await
@@ -1274,8 +1703,16 @@ async fn a_dropped_socket_does_not_start_the_worker_again_and_a_new_reason_is_to
         })
     };
     wait_for(&lib, 15, told_new).await;
-    let said = bunko_processor::status::status_line(dir.path());
-    assert!(said.contains("no such program"), "{said}");
+    // (The status is written after the library was told.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let said = bunko_processor::status::status_line(dir.path());
+        if said.contains("no such program") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{said}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     for registrations in 2..=3 {
         let cut = std::mem::take(&mut lib.0.lock().cut);
         cut.cancel();

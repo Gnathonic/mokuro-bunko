@@ -133,6 +133,18 @@ impl Announced {
 /// What a pause says in a `fatal` to a benchmark it refuses.
 pub(crate) const PAUSED: &str = "this processor is paused by its owner";
 
+/// The same while its OCR worker is being replaced. (A library that knows that reason
+/// keeps the benchmark for after it.)
+const REPLACING: &str = "this processor is replacing its OCR worker";
+
+/// What a benchmark refused for `reason`'s pause is told.
+pub(crate) fn paused_text(reason: &str) -> &'static str {
+    match reason {
+        Availability::REPLACING => REPLACING,
+        _ => PAUSED,
+    }
+}
+
 /// What a hub obeys and reports into: the owner's pause (GUI.md §3) and the activity
 /// the local status is built from. Taken from a control API ([`HubControl::from_control`])
 /// or handed over bare: the OCR worker process gets its pause from the server over its
@@ -992,8 +1004,7 @@ struct Book {
     fed: HashSet<String>,
     /// Claims a runner worker has taken (a pause after the volume lets them finish).
     started: HashSet<String>,
-    /// Claims given back (`released`, by a pause or a close): never run, never reported
-    /// again.
+    /// Claims a pause gave back (`released`): never run, never reported again.
     released: HashSet<String>,
     /// Each fetching claim's own cancel (a pause cuts its download).
     cancels: HashMap<String, CancellationToken>,
@@ -1038,22 +1049,17 @@ impl Session {
     }
 
     /// A pause gives claims back: every outstanding one (`all`, pause now) or those no
-    /// runner worker has started (pause after the volume).
+    /// runner worker has started (pause after the volume). They are marked so nothing
+    /// runs or reports them; their downloads are cut. Returns them.
     fn release(&self, all: bool) -> Vec<String> {
-        self.release_where(|book, claim| all || !book.started.contains(claim))
-    }
-
-    /// Give back the outstanding claims `which` picks. They are marked so nothing runs or
-    /// reports them; their downloads are cut. Returns them.
-    fn release_where(&self, which: impl Fn(&Book, &String) -> bool) -> Vec<String> {
         let mut book = self.book.lock();
-        let mut claims: Vec<String> = book
+        let claims: Vec<String> = book
             .outstanding
             .iter()
-            .filter(|c| !book.released.contains(*c) && which(&book, c))
+            .filter(|c| all || !book.started.contains(*c))
+            .filter(|c| !book.released.contains(*c))
             .cloned()
             .collect();
-        claims.sort();
         for claim in &claims {
             book.released.insert(claim.clone());
             if let Some(cancel) = book.cancels.get(claim) {
@@ -1122,19 +1128,12 @@ impl Session {
         intake.volumes = None;
     }
 
-    /// `close_session`: finish what the runner has, give back the rest (it waited, or was
-    /// still being downloaded), exit. Given back now, not at the exit: whoever waits for
-    /// the runner knows from here on what it still reads.
+    /// `close_session`: finish what the runner has, abandon the downloads, exit (which
+    /// does not name what the runner never had: [`Self::unfinished`]).
     fn close(&self) {
         tracing::info!("session {}: closing", self.sid);
         self.stopping.cancel();
-        // From here on nothing more reaches the runner.
         self.close_intake();
-        let claims = self.release_where(|book, claim| !book.fed.contains(claim));
-        if !claims.is_empty() {
-            tracing::info!("session {}: giving back {}", self.sid, claims.join(", "));
-            self.say(Event::Released { claims });
-        }
     }
 
     /// What the runner had and did not finish, for the session's `exit` (None: it never
@@ -1806,7 +1805,6 @@ async fn report(
             Msg::SpawnFailed(error) => session.say(Event::SpawnFailed {
                 sid: sid.clone(),
                 error,
-                reopening: false,
             }),
             Msg::Exit(returncode) => {
                 exited = true;
@@ -1922,6 +1920,47 @@ mod tests {
             keep_archive: false,
             kept_archives: None,
         }
+    }
+
+    /// Only what the runner was handed may be blamed for the session's end: not a volume
+    /// whose download is still being let go of, nor one a pause gave back.
+    #[test]
+    fn an_exit_names_what_the_runner_was_handed() {
+        let (tx, _events) = mpsc::unbounded_channel();
+        let session = Session {
+            sid: "s".into(),
+            tx: Outbox::new(tx, None),
+            leaving: Arc::default(),
+            quiet: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            stopping: CancellationToken::new(),
+            abandon: CancellationToken::new(),
+            intake: Mutex::new(Intake {
+                runner: None,
+                volumes: None,
+                next_seq: 0,
+            }),
+            book: Mutex::new(Book::default()),
+            finished: CancellationToken::new(),
+        };
+        {
+            let mut book = session.book.lock();
+            for claim in ["reading", "waiting", "downloading", "given back"] {
+                book.outstanding.insert(claim.into());
+            }
+            for claim in ["reading", "waiting", "given back"] {
+                book.fed.insert(claim.into());
+            }
+            book.released.insert("given back".into());
+        }
+        assert_eq!(
+            session.unfinished(),
+            None,
+            "never ready: it answers for all"
+        );
+        session.ready.store(true, Ordering::SeqCst);
+        let had = vec!["reading".to_string(), "waiting".to_string()];
+        assert_eq!(session.unfinished(), Some(had));
     }
 
     #[test]

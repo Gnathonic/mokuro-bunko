@@ -1297,8 +1297,9 @@ backend.
 A worker that is busy for hours slowly holds more memory than it needs, and
 gives it back only when it exits. So on a queue that never pauses, a worker
 that holds more than `ocr.worker_memory_mb` (and is at least 10 minutes old),
-or that has run 250 OCR sessions and for an hour, is replaced: it finishes the volumes it has, a
-benchmark included, exits, and a fresh one goes on with the queue. That costs
+or that has run 250 OCR sessions and for an hour, is replaced: it takes no new work, finishes the volumes it
+is reading, and exits, and a fresh one goes on with the queue. A benchmark is never cut
+short: the replacement waits for its end. That costs
 one load of the models. The log says so each time (see
 [troubleshooting](troubleshooting.md#this-servers-ocr-worker-holds-x-gb-of-memory)).
 The limit counts the process's own memory, also what the system has moved to swap or

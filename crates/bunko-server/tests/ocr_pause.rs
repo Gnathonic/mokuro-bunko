@@ -188,10 +188,10 @@ fn a_session_ending_while_paused_is_nobodys_failure() {
 fn a_session_whose_runner_failed_is_not_handed_its_volumes_again() {
     // With a backlog, a session that gives volumes back is normally filled up again at
     // once. One whose runner said it cannot go on is not: nothing comes to it between
-    // that and its `exit`. The first is a worker's replacement that did not start (a
-    // failed start, though the session was ready once), the second a runner that died.
+    // that and its `exit`. The first is a session a worker took down with it for no doing
+    // of its own (no start that failed: it was ready), the second a runner that died.
     // (A runner thread that could not be started has no status to say.)
-    for (restart, code) in [(true, Some(1)), (true, None), (false, Some(1))] {
+    for (taken_down, code) in [(true, Some(1)), (true, None), (false, Some(1))] {
         let mut h = harness(vec![primary()]);
         for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"] {
             h.add(rel, 2);
@@ -206,11 +206,10 @@ fn a_session_whose_runner_failed_is_not_handed_its_volumes_again() {
         let error = "no room on the card".to_string();
         h.event(
             &p,
-            if restart {
+            if taken_down {
                 Event::SpawnFailed {
                     sid: sid.clone(),
                     error,
-                    reopening: true,
                 }
             } else {
                 Event::Fatal {
@@ -223,12 +222,12 @@ fn a_session_whose_runner_failed_is_not_handed_its_volumes_again() {
         let again = volumes(&p.drain());
         assert!(
             again.is_empty(),
-            "handed to the ending session, restart {restart}: {again:?}"
+            "handed to the ending session, taken down {taken_down}: {again:?}"
         );
         assert!(h.s.claims.is_empty(), "{:?}", h.s.claims.keys());
         h.event(&p, exit(&sid, code));
         assert!(h.s.failures.is_empty(), "{:?}", h.s.failures);
-        assert_eq!(h.s.start_backoff.is_empty(), !restart, "{code:?}");
+        assert!(h.s.start_backoff.is_empty(), "{code:?}");
     }
 }
 
@@ -362,4 +361,287 @@ fn a_processor_registering_paused_gets_no_work() {
     // Another machine still works.
     let mut other = h.connect("other", 1);
     assert_eq!(opened(&other.drain()).len(), 1);
+}
+
+// --- a machine that replaces its OCR worker -----------------------------------------------------
+
+/// What a machine that replaces its OCR worker says, as it goes over the wire.
+fn replacing() -> Event {
+    serde_json::from_value(json!({
+        "event": "availability", "paused": true, "reason": "replacing",
+    }))
+    .unwrap()
+}
+
+/// The `exit` of a session whose runner had `had` and did not finish it.
+fn ended(sid: &str, returncode: Option<i32>, had: &[&str]) -> Event {
+    Event::Exit {
+        sid: sid.into(),
+        returncode,
+        unfinished: Some(had.iter().map(|c| c.to_string()).collect()),
+    }
+}
+
+fn volume_fatal(sid: &str) -> Event {
+    Event::Fatal {
+        sid: sid.into(),
+        error: "the worker stopped unexpectedly".into(),
+    }
+}
+
+/// A machine that replaces its OCR worker is drained as one that paused: what it is
+/// reading finishes however long that takes, what it gave back is nobody's at once and
+/// is not offered to it, its session is closed, and no timer counts against anything.
+/// When it is back, a new session reads the rest.
+#[test]
+fn a_replacement_drains_the_machine_and_the_rest_runs_after_it() {
+    let mut h = harness(vec![primary()]);
+    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let v = volumes(&ops);
+    h.event(&p, ready(&sid));
+    h.event(&p, started(&sid, &v[0].1, 90));
+    h.event(&p, replacing());
+    h.event(&p, released(&[&v[1].1]));
+    assert_eq!(
+        h.s.processors()[0]["pause"],
+        json!({"paused": true, "until": null, "reason": "replacing"})
+    );
+    // It reads on for half an hour, longer than any silence or fetch is allowed.
+    for n in 1..=90u32 {
+        h.event(
+            &p,
+            Event::Page {
+                sid: sid.clone(),
+                id: v[0].1.clone(),
+                done: n,
+                total: 90,
+            },
+        );
+        h.at(f64::from(n) * 20.0);
+        assert!(h.s.failures.is_empty(), "{:?}", h.s.failures);
+        assert_eq!(h.s.claims.len(), 1, "{:?}", h.s.claims.keys());
+        let ops = p.drain();
+        assert!(
+            volumes(&ops).is_empty() && opened(&ops).is_empty(),
+            "{ops:?}"
+        );
+        assert!(!closes(&ops, &sid), "it still reads");
+    }
+    h.done(&p, &sid, &v[0].1, "V1.mokuro", 90, 1800.0);
+    assert!(closes(&p.drain(), &sid));
+    h.event(&p, exit(&sid, Some(0)));
+    assert!(h.s.sessions.is_empty() && h.s.claims.is_empty());
+    assert!(h.s.lanes.iter().all(|l| l.pid != p.pid), "it has no lanes");
+    h.event(&p, resumed());
+    let ops = p.drain();
+    let next = opened(&ops)[0].clone();
+    assert_ne!(next, sid);
+    let names: Vec<String> = volumes(&ops).into_iter().map(|v| v.2).collect();
+    assert!(names[0].ends_with("A/V2.cbz"), "{names:?}");
+    assert!(names[1].ends_with("A/V3.cbz"), "{names:?}");
+    assert!(h.s.failures.is_empty() && h.s.strikes.is_empty());
+    assert!(h.s.start_backoff.is_empty());
+}
+
+/// What fails while the OCR worker is being replaced has failed as at any other time: the
+/// volume that was being read is blamed, a session that finished nothing is a strike, and
+/// a runner that did not start backs its row off. (Nothing of it is anybody's failure
+/// while the machine is paused by its owner.) What was given back before is not blamed.
+#[test]
+fn a_crash_during_a_replacement_is_judged_as_any_crash() {
+    for was_ready in [true, false] {
+        // What is recorded of a crash after the machine said `said`.
+        let after = |said: Option<Event>| {
+            let mut h = harness(vec![primary()]);
+            for rel in ["A/V1.cbz", "A/V2.cbz"] {
+                h.add(rel, 2);
+            }
+            h.at(0.0);
+            let mut p = h.connect("box", 1);
+            let ops = p.drain();
+            let sid = opened(&ops)[0].clone();
+            let v = volumes(&ops);
+            if was_ready {
+                h.event(&p, ready(&sid));
+                h.event(&p, started(&sid, &v[0].1, 2));
+            }
+            if let Some(said) = said {
+                h.event(&p, said);
+                h.event(&p, released(&[&v[1].1]));
+            }
+            let had: &[&str] = if was_ready { &[&v[0].1] } else { &[] };
+            h.event(&p, volume_fatal(&sid));
+            h.event(&p, ended(&sid, Some(3), had));
+            let failed: Vec<String> = h.s.failures.keys().cloned().collect();
+            let strikes: u32 = h.s.strikes.values().sum();
+            (failed, h.s.start_backoff.len(), strikes)
+        };
+        let any = after(None);
+        assert_eq!(any.0.len(), usize::from(was_ready), "{any:?}");
+        assert!(any.0.iter().all(|f| f.contains("A/V1.cbz")), "{any:?}");
+        assert_eq!((any.1, any.2), (usize::from(!was_ready), 1));
+        assert_eq!(after(Some(replacing())), any);
+        assert_eq!(after(Some(paused(None))), (Vec::new(), 0, 0));
+    }
+}
+
+/// The two pauses of one machine follow each other in any order, and each is logged and
+/// judged as what it is.
+#[test]
+fn an_owners_pause_and_a_replacement_take_turns() {
+    let mut h = harness(vec![primary()]);
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let sid = opened(&p.drain())[0].clone();
+    h.event(&p, replacing());
+    assert!(h.s.machine_paused(&p.pid) && !h.s.machine_excused(&p.pid));
+    h.event(&p, paused(None));
+    assert!(h.s.machine_excused(&p.pid));
+    h.event(&p, replacing());
+    assert!(h.s.machine_paused(&p.pid) && !h.s.machine_excused(&p.pid));
+    // (Its `open_session` crossed the word of it.)
+    h.event(&p, ended(&sid, None, &[]));
+    assert!(opened(&p.drain()).is_empty());
+    h.event(&p, resumed());
+    assert!(!h.s.machine_paused(&p.pid));
+    assert_eq!(opened(&p.drain()).len(), 1);
+    assert!(h.s.failures.is_empty() && h.s.start_backoff.is_empty());
+}
+
+fn benches(ops: &[Op]) -> Vec<bunko_proto::BenchOp> {
+    let benches = ops.iter().filter_map(|o| match o {
+        Op::Bench(b) => Some(b.clone()),
+        _ => None,
+    });
+    benches.collect()
+}
+
+fn enqueue(h: &mut H, p: &Proc) -> serde_json::Value {
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "g-1".into(),
+        processor: p.name.clone(),
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req).expect("bench queued")
+}
+
+/// A benchmark that crosses the word that its machine replaces its OCR worker is refused
+/// there, nothing of it ran, and it is sent again when the machine takes work again. One
+/// asked for meanwhile waits too, as does one whose sample was still being packed. One
+/// refused by the owner's pause ends, as before.
+#[test]
+fn a_benchmark_waits_for_the_new_worker() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Asked {
+        Sent,
+        Packing,
+        Meanwhile,
+    }
+    for asked in [Asked::Sent, Asked::Packing, Asked::Meanwhile] {
+        let mut h = harness(vec![primary()]);
+        h.add("A/V1.cbz", 2);
+        h.at(0.0);
+        let mut p = h.connect("box", 1);
+        let ops = p.drain();
+        h.event(&p, exit(&opened(&ops)[0], None));
+        p.drain();
+        let mut first = None;
+        if asked != Asked::Meanwhile {
+            enqueue(&mut h, &p);
+        }
+        if asked == Asked::Sent {
+            h.at(0.0);
+            first = benches(&p.drain()).pop();
+            assert!(first.is_some(), "it is on its way");
+        }
+        h.event(&p, replacing());
+        if let Some(first) = &first {
+            h.event(
+                &p,
+                Event::Fatal {
+                    sid: first.bid.clone(),
+                    error: "this processor is replacing its OCR worker".into(),
+                },
+            );
+            h.event(&p, exit(&first.bid, None));
+        }
+        if asked == Asked::Meanwhile {
+            enqueue(&mut h, &p);
+        }
+        for t in 1..20 {
+            h.at(f64::from(t));
+        }
+        let waiting = h.s.bench_get("g-1", "box");
+        // (One that packed its sample has begun, as far as anyone is told.)
+        let state = if asked == Asked::Packing {
+            "running"
+        } else {
+            "queued"
+        };
+        assert_eq!(waiting["state"], state, "{waiting:#}");
+        assert_eq!(waiting["error"], serde_json::Value::Null);
+        assert!(benches(&p.drain()).is_empty(), "it would be refused");
+        h.event(&p, resumed());
+        h.at(20.0);
+        let ops = p.drain();
+        let sent = benches(&ops);
+        assert_eq!(sent.len(), 1, "sent once: {ops:?}");
+        assert!(opened(&ops).is_empty(), "the benchmark has the machine");
+        // (An old answer names the old attempt.)
+        assert!(first.is_none_or(|first| first.bid != sent[0].bid));
+        assert_eq!(h.s.bench_get("g-1", "box")["state"], "running");
+    }
+    let mut h = harness(vec![primary()]);
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    h.event(&p, exit(&opened(&ops)[0], None));
+    enqueue(&mut h, &p);
+    h.at(0.0);
+    let sent = benches(&p.drain());
+    h.event(&p, paused(None));
+    h.event(&p, exit(&sent[0].bid, None));
+    assert_eq!(h.s.bench_get("g-1", "box")["state"], "failed");
+}
+
+/// A replacement asks for no benchmark of its own: none was due before it, none is after.
+#[test]
+fn a_replacement_asks_for_no_benchmark() {
+    let mut h = harness(vec![primary()]);
+    for n in 1..=6 {
+        h.add(&format!("A/V{n}.cbz"), 2);
+    }
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let mut ops = p.drain();
+    for round in 0..3 {
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        h.event(&p, ready(&sid));
+        h.event(&p, started(&sid, &v[0].1, 2));
+        h.event(&p, replacing());
+        h.event(&p, released(&[&v[1].1]));
+        let name = v[0]
+            .2
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .replace(".cbz", ".mokuro");
+        h.done(&p, &sid, &v[0].1, &name, 2, 1.0);
+        h.event(&p, exit(&sid, Some(0)));
+        h.event(&p, resumed());
+        h.at(f64::from(round + 1));
+        ops.clear();
+        ops.extend(p.drain());
+        assert!(benches(&ops).is_empty(), "{ops:?}");
+        ops.retain(|o| !matches!(o, Op::CloseSession { .. }));
+    }
 }

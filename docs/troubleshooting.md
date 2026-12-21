@@ -341,13 +341,15 @@ Other load errors:
 ## "This server's OCR worker holds X GB of memory"
 
 ```text
-This server's OCR worker holds 8.1 GB of memory after 412 min and 96 session(s), more than its limit of 8.0 GB (ocr.worker_memory_mb): it finishes the volumes it has, then a new one takes over
+This server's OCR worker holds 8.1 GB of memory after 412 min and 96 session(s), more than its limit of 8.0 GB (ocr.worker_memory_mb): it takes no new work, finishes what it is reading, and a new one replaces it
 This server's OCR worker (pid 1234) stopped and gave its memory back
 ```
 
 Nothing is wrong. The process that runs the OCR slowly holds more memory while it
 works and gives it back only when it exits, so on a long queue it is replaced now
-and then, always between two volumes. `has run 250 sessions in ... min` is the same
+and then, always between two volumes. Until the new one can start, the list of
+processors says "Replacing OCR worker" (a library older than this processor says that
+its owner paused it), and the queue goes on by itself after that. `has run 250 sessions in ... min` is the same
 replacement by number of OCR sessions. No volume fails, is lost or is read twice;
 the new process loads the models again, which takes a moment. On a processor the
 lines say `This processor's OCR worker` and name `processor.worker_memory_mb`.

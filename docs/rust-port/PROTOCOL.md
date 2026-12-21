@@ -57,7 +57,7 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    copy of the archive.
 7. `cancel{sid, claim}` records nothing for that claim. `close_session{sid}` finishes
    the volumes its runner has and then sends `exit`; a volume that had not reached the
-   runner (still downloading, or waiting) is given back with `released` at once.
+   runner (still downloading, or waiting) goes back with that `exit`.
    Every session ends with exactly one `exit`, and that settles its books:
    `exit{unfinished:[…]}` (0.8, additive) names the claims the runner had and did not
    finish, and only those may be blamed for the end. Every other claim the library still
@@ -108,6 +108,15 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    `availability` again. Once a worker starts it registers again,
    with what that one runs. The library logs it, and shows it in the processor list.
    Older libraries show an ordinary pause.
+   **OCR worker being replaced** (0.8, additive): a processor that lets go of an OCR
+   worker that grew ("Local processing", Recycle) says `availability{paused:true,
+   reason:"replacing"}`, with after-volume semantics, and `availability{paused:false}`
+   (or whichever pause is left) once the old worker is gone and all it said is passed on.
+   The connection and the registration stay. The library shows "Replacing OCR worker",
+   queues a benchmark asked for meanwhile, and sends again one that crossed the word and
+   was refused. Unlike the other pauses this one excuses nothing: a session that ends
+   badly meanwhile is judged as at any other time. Older libraries show an ordinary pause.
+   The pauses are held apart: work is taken again when none is left, whichever ends last.
 
 10. **Version mismatch** (0.7, additive). The library compares the
    version the processor registers with (`host.version`, which every processor
@@ -210,9 +219,9 @@ and it is always there while OCR on this machine is on:
   2 s after the last one ended) and waits for its `hello` with the op; other ops name
   nothing open and are dropped. While paused, an `open_session` or `bench` is refused
   there as the worker's hub would refuse it (`exit`, after a benchmark's `fatal`), and no
-  worker starts for it. A change of the pause is announced (`availability`) by the
-  server's side meanwhile, and while a worker leaves, as the worker's hub would. Up to 256 ops wait for a
-  worker that is starting or leaving.
+  worker starts for it. The pause is always announced (`availability`) by the server's
+  side, whether a worker runs or not. Up to 256 ops wait for a worker that is starting, or
+  leaving because it was idle.
 - **Start failure.** A worker that cannot be spawned, says `failed`, ends, is refused,
   says an `event` before its `hello`, or says no `hello` within 120 s did not start: every
   waiting `open_session` and `bench` gets `spawn_failed`, a session's volumes `released`,
@@ -234,26 +243,25 @@ and it is always there while OCR on this machine is on:
   session or a benchmark ends, the host looks at it: past the memory limit
   (`ocr.worker_memory_mb`; default half of the machine's memory from 3 to 12 GB) once it
   is 10 minutes old, or after 250 sessions once it is an hour old, whichever is first. A benchmark in progress
-  is waited for. Every session the scheduler has not ended is told to `close` in that
-  worker, which finishes the volumes it reads and gives back (`released`) those that had
-  not reached the runner; these, and new sessions, volumes and benchmarks, wait. A worker that has nothing left to read (a pause that takes its volumes back counts
-  too) and still has a session open 60 s later
-  (10 min if one of them is still loading its models) is wedged and killed; what waited
-  goes on in the next, and no volume is blamed. Its `exit{0}` is not passed on: the session is carried over, opened again in the
-  next worker with the volumes that waited, and the scheduler sees one session (a second
-  `ready` is all that tells). While it waits, an empty `stats` a minute says the session
-  is alive. With nothing open the worker is told to `leave`, and the next starts when it
-  is gone, by the rules of the idle exit. A crash or a kill meanwhile ends as below, but a
-  session that had finished what it was given is carried over, not blamed. One that ends
-  before it is `ready` in the next worker (which does not start, or cannot load the
-  models) is a failed start, not a failed volume: `spawn_failed` with `reopening: true`
-  (additive; the scheduler forgets that the session was ready once, so the row's start
-  backs off), then its volumes back with `released`, those that still waited included,
-  then `exit`. After a session's `fatal` or `spawn_failed` a volume that comes for it is
-  dropped, and so is any op after its `exit`: they crossed, and the `exit` settles them
-  ("Lifecycle" 7). A resume that comes with new work is told to the worker before
-  that work; a pause still comes before the volumes it gives back. The host keeps
-  nothing of a claim that is over, however many workers a session goes through.
+  is waited for. The replacement is then a pause of its own, and the scheduler does the
+  rest as for any pause: the server says `availability{paused:true, reason:"replacing"}`,
+  then tells the worker to pause after the running volume; what the worker has not
+  started comes back with `released`, the scheduler closes the sessions, and volumes being
+  read finish. With nothing open the worker is told to `leave`. Once it has exited, and
+  all it said is passed on, `availability{paused:false}` ends the replacement (or the
+  owner's pause is said again, if there is one), and the next work starts the next worker
+  by the rules of the idle exit. Every volume is the scheduler's at every moment: nothing
+  is kept for the next worker. An `open_session` or `bench` that crosses the word is
+  refused as in any pause, by the worker, or by the server while the worker leaves; the
+  scheduler queues such a benchmark again. A worker that has read all it had and does not
+  end its closed sessions within 60 s (10 min if one of them is still loading its models)
+  is wedged: it is killed, and no volume is blamed. One that does not leave is killed as in
+  "Retire"; the replacement ends only when it has exited (30 s after the kill at the
+  latest). A crash meanwhile ends as any crash.
+- **What comes too late.** After a session's `fatal` or `spawn_failed` a volume that comes
+  for it is dropped, and so is any op after its `exit`: they crossed, and the `exit`
+  settles them ("Lifecycle" 7). A resume that comes with new work is told to the worker
+  before that work; a pause still comes before the volumes it gives back.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
   protocol: a line over the cap, a second `hello`; it is wedged: its input is not read,
   a cancelled session does not end, or it does not leave in time), takes its sessions

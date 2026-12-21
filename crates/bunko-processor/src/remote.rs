@@ -932,6 +932,8 @@ impl Starter {
                 },
                 finished,
                 changed,
+                // Never replaced: there is none.
+                replacing: watch::channel(false).1,
             },
             pause,
             library,
@@ -1370,9 +1372,16 @@ async fn pump(
     }
     let mut drain: Option<PauseState> = None;
     let failed = no_ocr.clone();
-    let available = |drain: Option<&PauseState>| {
+    // The worker is being replaced: a hold of its own beside the owner's pause, the
+    // update's, the install's. It starts with the watch, whatever hides it, and ends with
+    // the worker's own word for it, so never before the last of the old one's events.
+    let hold = worker.link.replacing.clone();
+    let mut replacing = false;
+    let available = |drain: Option<&PauseState>, replacing: bool| {
         availability_for(
-            in_force(owner_pause(options.control.as_ref()), drain).map(|s| s.availability()),
+            in_force(owner_pause(options.control.as_ref()), drain)
+                .or_else(|| replacing.then(worker::host::replacing_pause))
+                .map(|s| s.availability()),
             options
                 .install
                 .as_ref()
@@ -1384,7 +1393,7 @@ async fn pump(
             failed.as_ref().map(FailedStart::availability)
         })
     };
-    let now = available(None);
+    let now = available(None, replacing);
     // What the registration said is over is taken back; what holds is said once more.
     let mut announced = Announced::of(registered_availability.filter(|_| now.is_none()));
     if let Some(event) = announced.tell(now, true) {
@@ -1408,7 +1417,8 @@ async fn pump(
     // The pause in force changed: the library first, then the worker.
     macro_rules! apply_pause {
         () => {
-            if let Some(event) = announced.tell(available(drain.as_ref()), true) {
+            replacing |= *hold.borrow();
+            if let Some(event) = announced.tell(available(drain.as_ref(), replacing), true) {
                 tell(ws, &event, &mut last_sent).await?;
             }
             worker.pause.send_replace(in_force(
@@ -1557,7 +1567,8 @@ async fn pump(
                     return Ok(Ended::Installed);
                 }
                 // Its progress; or it failed: available again with what it has.
-                if let Some(event) = announced.tell(available(drain.as_ref()), !running) {
+                replacing |= *hold.borrow();
+                if let Some(event) = announced.tell(available(drain.as_ref(), replacing), !running) {
                     tell(ws, &event, &mut last_sent).await?;
                 }
                 install_running = running;
@@ -1568,7 +1579,7 @@ async fn pump(
             true = changed_opt(no_ocr.as_mut()) => {
                 let failed = no_ocr.as_mut().is_some_and(|f| f.borrow_and_update().is_some());
                 if failed {
-                    if let Some(event) = announced.tell(available(drain.as_ref()), true) {
+                    if let Some(event) = announced.tell(available(drain.as_ref(), replacing), true) {
                         tell(ws, &event, &mut last_sent).await?;
                     }
                     say_connected(options, no_ocr.as_ref());
@@ -1602,8 +1613,16 @@ async fn pump(
                     });
                 };
                 running.event(&event);
-                // The availability is said here, the install's part of it too.
-                if !matches!(event, Event::Availability(_)) {
+                // The availability is said here, whole: the worker's part of it is that it
+                // is being replaced, or no longer.
+                let event = match event {
+                    Event::Availability(a) => {
+                        replacing = a.is_replacing() || *hold.borrow();
+                        announced.tell(available(drain.as_ref(), replacing), true)
+                    }
+                    event => Some(event),
+                };
+                if let Some(event) = event {
                     tell(ws, &event, &mut last_sent).await?;
                 }
             }

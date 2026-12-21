@@ -55,9 +55,7 @@ pub struct Session {
     /// The processor said `spawn_failed`: its runner was never started, so nothing the
     /// session held was ever read. This server's OCR worker host also says it for a
     /// session its worker took down that is not to blame: one whose models were still
-    /// loading, or one beside the session the host killed the worker for. A session that
-    /// was to go on in a new worker and did not get ready there is `reopening` too, and
-    /// is not `ready_at` any more.
+    /// loading, or one beside the session the host killed the worker for.
     pub spawn_failed: bool,
     pub next_claim_at: f64,
 }
@@ -455,6 +453,9 @@ impl Scheduler {
         if self.held(&s.machine) {
             return Some("the queue is held".into());
         }
+        if self.machine_replacing(&s.pid) {
+            return Some("its OCR worker is being replaced".into());
+        }
         if self.machine_paused(&s.pid) {
             return Some("its owner paused it".into());
         }
@@ -753,17 +754,11 @@ impl Scheduler {
                     s.draining.get_or_insert_with(|| RUNNER_FAILED.into());
                 }
             }
-            Event::SpawnFailed {
-                error, reopening, ..
-            } => {
+            Event::SpawnFailed { error, .. } => {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.fatal_error = Some(error);
                     s.spawn_failed = true;
                     s.draining.get_or_insert_with(|| RUNNER_FAILED.into());
-                    // Its runner did not start again: judged as one that never did.
-                    if reopening {
-                        s.ready_at = None;
-                    }
                 }
             }
             Event::Ready {
@@ -1123,8 +1118,9 @@ impl Scheduler {
         let fatal_error = s.fatal_error.clone();
         let processor_left = !self.machines.contains_key(&s.pid);
         // A processor that paused itself ends its sessions on purpose: nothing that
-        // ends with them is anybody's failure, and its runner did not fail to start.
-        let paused = self.machine_paused(&s.pid);
+        // ends with them is anybody's failure, and its runner did not fail to start. (One
+        // that replaces its OCR worker is no such.)
+        let paused = self.machine_excused(&s.pid);
         let cancelled = s.jobs.values().any(|j| self.cancelled.contains(&j.job));
         let ready = s.ready_at.is_some();
         // This server's runner that was never started (its OCR worker did not come up),

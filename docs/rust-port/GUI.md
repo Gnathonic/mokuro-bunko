@@ -275,8 +275,10 @@ automatic installs off.)
   paused machine: 409). A session that ends because of the pause is not blamed (no strike,
   no start-failure backoff).
   `reason` is also `installing`, `update` or, since 0.8, `no-ocr` (the processor's OCR
-  does not start: PROTOCOL.md "Lifecycle" 9); the last is a `fail` problem of the processor's
-  own `GET /control/status` too.
+  does not start: PROTOCOL.md "Lifecycle" 9), a `fail` problem of the processor's
+  own `GET /control/status` too, or `replacing` (a new OCR worker takes over; nothing is
+  wrong). The admin panel shows the last as "Replacing OCR worker", and a benchmark asked
+  for meanwhile is queued.
 - Library server with local OCR: the same pause applies to its OCR worker (told at
   each start and at every change; while no worker runs, the server announces it for
   the worker).

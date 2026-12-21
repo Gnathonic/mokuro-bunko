@@ -201,8 +201,10 @@ pub struct Availability {
     pub until: Option<String>,
     /// `user`, `schedule`, `update` (its automatic update waits for the running
     /// volume), `installing` (its OCR backend is still installing: it takes no work
-    /// until that is done; [`Availability::INSTALLING`]) or `no-ocr` (its OCR does not
-    /// start: `install.message` says why; 0.8, [`Availability::NO_OCR`]).
+    /// until that is done; [`Availability::INSTALLING`]), `no-ocr` (its OCR does not
+    /// start: `install.message` says why; 0.8, [`Availability::NO_OCR`]) or `replacing`
+    /// (its OCR worker is being replaced; 0.8, [`Availability::REPLACING`]). An older
+    /// library reads one it does not know as a pause by the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// How far the processor's OCR backend install is (0.7 addition, optional): set
@@ -217,6 +219,11 @@ impl Availability {
 
     /// `reason` of a processor whose OCR does not start.
     pub const NO_OCR: &'static str = "no-ocr";
+
+    /// `reason` of a machine whose OCR worker is being replaced by a new one: it finishes
+    /// what it reads, and takes work again in a moment. Nobody's pause and no error; and
+    /// a worker that fails meanwhile has failed as at any other time.
+    pub const REPLACING: &'static str = "replacing";
 
     /// Not available because its OCR does not start, for `error`; `needs_owner`: it will
     /// not by itself.
@@ -253,6 +260,11 @@ impl Availability {
             reason: Some(Self::INSTALLING.into()),
             install: Some(install),
         }
+    }
+
+    /// Not available only because its OCR worker is being replaced.
+    pub fn is_replacing(&self) -> bool {
+        self.paused && self.reason.as_deref() == Some(Self::REPLACING)
     }
 
     /// Paused only because its OCR backend is installing.
@@ -677,11 +689,6 @@ pub enum Event {
     SpawnFailed {
         sid: String,
         error: String,
-        /// It was `ready` in an OCR worker that was replaced (0.8), and it is the start in
-        /// the next one that failed: what it holds now was not read either. Older
-        /// libraries ignore it.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        reopening: bool,
     },
     /// Always the session's last event, exactly once.
     Exit {
@@ -846,6 +853,25 @@ pub mod return_class {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an older library reads: a pause, with a reason that is any text to it.
+    #[test]
+    fn a_replacement_is_a_pause_on_the_wire() {
+        let said = Event::Availability(Availability {
+            paused: true,
+            reason: Some(Availability::REPLACING.into()),
+            ..Default::default()
+        });
+        let wire = serde_json::to_value(&said).unwrap();
+        assert_eq!(wire["event"], "availability");
+        assert_eq!(wire["paused"], true);
+        assert_eq!(wire["reason"], "replacing");
+        let Event::Availability(heard) = serde_json::from_value(wire).unwrap() else {
+            panic!("another event");
+        };
+        assert!(heard.is_replacing());
+        assert!(!Availability::default().is_replacing());
+    }
 
     #[test]
     fn page_formats_by_release() {
