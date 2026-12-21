@@ -378,6 +378,8 @@ machine itself. The library sends it no work meanwhile, and no volume fails for 
 - **`cannot start, and will not by itself`**: the program file is missing, may not be
   run, or does not know the command (an incomplete or mixed install). Install
   mokuro-bunko again.
+- The wait goes on when the connection to the library drops meanwhile. To try at once,
+  restart the processor.
 - Once it starts, the processor registers again and takes work. Nothing needs to be
   restarted.
 

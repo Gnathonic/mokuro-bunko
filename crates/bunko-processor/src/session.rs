@@ -638,6 +638,7 @@ impl Hub {
                     self.say(Event::Exit {
                         sid: sid.clone(),
                         returncode: None,
+                        unfinished: Some(Vec::new()),
                     });
                     return;
                 }
@@ -650,6 +651,7 @@ impl Hub {
                     self.say(Event::Exit {
                         sid: b.bid.clone(),
                         returncode: None,
+                        unfinished: None,
                     });
                     return;
                 }
@@ -788,6 +790,7 @@ impl Hub {
             hub.say(Event::Exit {
                 sid: op.bid.clone(),
                 returncode,
+                unfinished: None,
             });
             hub.benches.lock().remove(&op.bid);
             finished.cancel();
@@ -891,6 +894,7 @@ impl Hub {
             tx: self.tx.clone(),
             leaving: self.leaving.clone(),
             quiet: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             stopping: CancellationToken::new(),
             abandon: CancellationToken::new(),
             intake: Mutex::new(Intake {
@@ -984,9 +988,12 @@ struct Book {
     seen: HashSet<String>,
     /// Claims whose archive was proven damaged at the library, and the note.
     damaged: HashMap<String, String>,
+    /// Claims handed to the runner: it finishes them, or answers for them.
+    fed: HashSet<String>,
     /// Claims a runner worker has taken (a pause after the volume lets them finish).
     started: HashSet<String>,
-    /// Claims a pause gave back (`released`): never run, never reported again.
+    /// Claims given back (`released`, by a pause or a close): never run, never reported
+    /// again.
     released: HashSet<String>,
     /// Each fetching claim's own cancel (a pause cuts its download).
     cancels: HashMap<String, CancellationToken>,
@@ -1007,6 +1014,8 @@ pub(crate) struct Session {
     leaving: Arc<AtomicBool>,
     /// Cancelled: nothing more is said but `exit`.
     quiet: AtomicBool,
+    /// Its models are loaded.
+    ready: AtomicBool,
     /// No more volumes: the feeder drops its queue and downloads are cut.
     stopping: CancellationToken,
     /// The pipeline drops what it is doing.
@@ -1029,17 +1038,22 @@ impl Session {
     }
 
     /// A pause gives claims back: every outstanding one (`all`, pause now) or those no
-    /// runner worker has started (pause after the volume). They are marked so nothing
-    /// runs or reports them; their downloads are cut. Returns them.
+    /// runner worker has started (pause after the volume).
     fn release(&self, all: bool) -> Vec<String> {
+        self.release_where(|book, claim| all || !book.started.contains(claim))
+    }
+
+    /// Give back the outstanding claims `which` picks. They are marked so nothing runs or
+    /// reports them; their downloads are cut. Returns them.
+    fn release_where(&self, which: impl Fn(&Book, &String) -> bool) -> Vec<String> {
         let mut book = self.book.lock();
-        let claims: Vec<String> = book
+        let mut claims: Vec<String> = book
             .outstanding
             .iter()
-            .filter(|c| all || !book.started.contains(*c))
-            .filter(|c| !book.released.contains(*c))
+            .filter(|c| !book.released.contains(*c) && which(&book, c))
             .cloned()
             .collect();
+        claims.sort();
         for claim in &claims {
             book.released.insert(claim.clone());
             if let Some(cancel) = book.cancels.get(claim) {
@@ -1108,11 +1122,36 @@ impl Session {
         intake.volumes = None;
     }
 
-    /// `close_session`: finish the accepted volumes, abandon the downloads, exit.
+    /// `close_session`: finish what the runner has, give back the rest (it waited, or was
+    /// still being downloaded), exit. Given back now, not at the exit: whoever waits for
+    /// the runner knows from here on what it still reads.
     fn close(&self) {
         tracing::info!("session {}: closing", self.sid);
         self.stopping.cancel();
+        // From here on nothing more reaches the runner.
         self.close_intake();
+        let claims = self.release_where(|book, claim| !book.fed.contains(claim));
+        if !claims.is_empty() {
+            tracing::info!("session {}: giving back {}", self.sid, claims.join(", "));
+            self.say(Event::Released { claims });
+        }
+    }
+
+    /// What the runner had and did not finish, for the session's `exit` (None: it never
+    /// got ready, and answers for all the session was given).
+    fn unfinished(&self) -> Option<Vec<String>> {
+        if !self.ready.load(Ordering::SeqCst) {
+            return None;
+        }
+        let book = self.book.lock();
+        let mut claims: Vec<String> = book
+            .outstanding
+            .iter()
+            .filter(|c| !book.released.contains(*c) && book.fed.contains(*c))
+            .cloned()
+            .collect();
+        claims.sort();
+        Some(claims)
     }
 
     /// `cancel` (or the processor leaving): stop everything, say nothing but `exit`.
@@ -1127,6 +1166,7 @@ impl Session {
         let mut book = self.book.lock();
         book.outstanding.remove(claim);
         book.damaged.remove(claim);
+        book.fed.remove(claim);
         book.started.remove(claim);
         book.released.remove(claim);
         book.cancels.remove(claim);
@@ -1138,7 +1178,7 @@ impl Session {
         let released = self.is_released(claim);
         self.settle(claim);
         if released {
-            tracing::info!("volume {claim}: given back by the pause");
+            tracing::info!("volume {claim}: given back already");
             return;
         }
         if self.stopping.is_cancelled() || !self.talking() {
@@ -1176,7 +1216,7 @@ impl Session {
             sidecar_name: sidecar_name.clone(),
         };
         if self.is_released(&claim) {
-            tracing::info!("volume {claim}: never fed: the pause gave it back");
+            tracing::info!("volume {claim}: never fed: it was given back");
             self.settle(&claim);
             return;
         }
@@ -1209,6 +1249,7 @@ impl Session {
             // or `CON.mokuro`. The name goes with the upload, never onto this disk.
             out: claim_dir.join(bunko_proto::RESULT_FILE),
         };
+        self.book.lock().fed.insert(claim.clone());
         if jobs.send(job).is_ok() {
             intake.next_seq += 1;
         } else {
@@ -1449,6 +1490,7 @@ impl RunnerCtx {
             let _ = reports.send(Msg::Exit(None));
             return;
         }
+        session.ready.store(true, Ordering::SeqCst);
         let startup_seconds = (opened_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let _ = reports.send(Msg::Ready {
             info: runner.ready(),
@@ -1492,14 +1534,19 @@ impl RunnerCtx {
             let _ = handle.join();
         }
         let fatal = shared.fatal.lock().take();
+        // That it cannot go on is said at once, not after the models are gone (a driver
+        // may take its time, or hang): nothing more is meant for it.
+        let failed = fatal.is_some();
+        if let Some(error) = fatal {
+            let _ = reports.send(Msg::Fatal(error));
+        }
         // The session's models (and its stage threads) go before it says it ended:
         // whoever waits for the end -- the processor leaving, the server stopping before
         // the process exits -- finds them freed, not freed under the exit.
         drop(shared);
         drop(runner);
         session_ended(pipeline.as_ref());
-        if let Some(error) = fatal {
-            let _ = reports.send(Msg::Fatal(error));
+        if failed {
             let _ = reports.send(Msg::Exit(Some(1)));
         } else if session.abandon.is_cancelled() {
             let _ = reports.send(Msg::Exit(None));
@@ -1780,11 +1827,13 @@ async fn report(
 async fn end_session(session: &Session, link: &Link, sessions: &Sessions, returncode: Option<i32>) {
     session.close_intake();
     session.stopping.cancel();
+    let unfinished = session.unfinished();
     sessions.lock().remove(&session.sid);
     link.finish_session(&session.sid).await;
     session.say(Event::Exit {
         sid: session.sid.clone(),
         returncode,
+        unfinished,
     });
 }
 

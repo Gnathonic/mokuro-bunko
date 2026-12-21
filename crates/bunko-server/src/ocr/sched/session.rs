@@ -23,6 +23,11 @@ use crate::ocr::types::{Job, LOCAL, token_hex};
 /// gives back must not come straight back to it.
 const RUNNER_FAILED: &str = "its runner failed";
 
+/// Did the session's `exit` say its runner never had `claim`?
+fn unread(claim: &String, unfinished: Option<&[String]>) -> bool {
+    unfinished.is_some_and(|had| !had.contains(claim))
+}
+
 /// One open session: one machine running one row snapshot.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -639,7 +644,8 @@ impl Scheduler {
         }
     }
 
-    /// A wedged runner: killed, and judged like a crash (the oldest delivered volume).
+    /// A wedged runner: killed, and judged like a crash (the oldest delivered volume);
+    /// but one that had said it cannot go on only hung as it ended, and read nothing.
     fn kill_session_blaming(&mut self, sid: &str, error: String) {
         let Some(s) = self.sessions.get(sid) else {
             return;
@@ -658,10 +664,14 @@ impl Scheduler {
                 sid: sid.to_string(),
             });
         }
+        let mut unfinished = None;
         if let Some(s) = self.sessions.get_mut(sid) {
-            s.fatal_error = Some(error);
+            if s.fatal_error.is_some() {
+                unfinished = Some([].as_slice());
+            }
+            s.fatal_error.get_or_insert(error);
         }
-        self.end_session(sid, None, false);
+        self.end_session(sid, unfinished, false);
     }
 
     // --- events ------------------------------------------------------------------------------
@@ -726,12 +736,16 @@ impl Scheduler {
         }
         session.last_event = self.deps.clock.monotonic();
         match event {
-            Event::Exit { returncode, .. } => {
-                let error = self.session_exit_error(&sid, returncode);
+            Event::Exit {
+                returncode,
+                unfinished,
+                ..
+            } => {
+                let error = self.session_exit_error(&sid, returncode, unfinished.as_deref());
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.fatal_error = error;
                 }
-                self.end_session(&sid, returncode, false);
+                self.end_session(&sid, unfinished.as_deref(), false);
             }
             Event::Fatal { error, .. } => {
                 if let Some(s) = self.sessions.get_mut(&sid) {
@@ -1067,13 +1081,16 @@ impl Scheduler {
     }
 
     /// `_session_exit_error`.
-    fn session_exit_error(&self, sid: &str, code: Option<i32>) -> Option<String> {
+    fn session_exit_error(
+        &self,
+        sid: &str,
+        code: Option<i32>,
+        unfinished: Option<&[String]>,
+    ) -> Option<String> {
         let s = self.sessions.get(sid)?;
-        let clean = matches!(code, None | Some(0));
-        if s.closing && s.order.is_empty() && clean {
-            return None;
-        }
-        if s.order.is_empty() && clean {
+        // (A runner that was never started has no status of its own to say.)
+        let clean = matches!(code, None | Some(0)) && !s.spawn_failed;
+        if clean && s.order.iter().all(|c| unread(c, unfinished)) {
             return None;
         }
         let detail = s.fatal_error.clone();
@@ -1089,7 +1106,11 @@ impl Scheduler {
     }
 
     /// `_end_session`: settle whatever was still in flight (§9.8).
-    pub fn end_session(&mut self, sid: &str, _code: Option<i32>, killed: bool) {
+    ///
+    /// `unfinished`: what its `exit` said its runner had left ([`Event::Exit`]). It
+    /// settles the session's books: a claim it does not name was read by nobody, however
+    /// late it was sent, and goes back for the next session to take.
+    pub fn end_session(&mut self, sid: &str, unfinished: Option<&[String]>, killed: bool) {
         let Some(s) = self.sessions.remove(sid) else {
             return;
         };
@@ -1155,7 +1176,8 @@ impl Scheduler {
             (!s.local && !ready) || not_its_doing || precision_refused(fatal_error.as_deref());
         let oldest = s
             .order
-            .first()
+            .iter()
+            .find(|c| !unread(c, unfinished))
             .filter(|c| blame_oldest && !environment && s.jobs.get(*c).is_some_and(|j| j.delivered))
             .cloned();
         // A ready runner this server's worker took down for no doing of its own (the
@@ -1171,8 +1193,13 @@ impl Scheduler {
             if Some(claim) == oldest.as_ref() {
                 self.finish(&entry.job, false, Some(error.clone()), None);
             } else {
-                self.release(&entry.job, &error, retry_this_scan);
+                let retry = retry_this_scan || unread(claim, unfinished);
+                self.release(&entry.job, &error, retry);
             }
+        }
+        // A clean end that only crossed volumes on their way to it.
+        if fatal_error.is_none() && s.order.iter().all(|c| unread(c, unfinished)) {
+            return;
         }
         if !blame_oldest || cancelled || killed || not_its_doing {
             return;

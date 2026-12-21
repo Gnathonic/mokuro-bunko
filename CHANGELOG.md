@@ -30,7 +30,8 @@
     the archive is downloaded again.
   - If the process cannot start at all, the processor stays connected and says so: in its
     log, in `processor status` and in the library's list of processors. It takes no work
-    and tries again after longer and longer waits.
+    and tries again after longer and longer waits, also when the connection to the library
+    drops meanwhile.
   - The process is not given the processor's password in its environment.
   - An automatic update of a processor now waits for that process to exit before it
     switches, as on a library server.

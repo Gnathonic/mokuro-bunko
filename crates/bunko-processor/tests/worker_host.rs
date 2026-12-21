@@ -234,9 +234,15 @@ fn cancel(sid: &str) -> Op {
 }
 
 fn exit(sid: &str, returncode: Option<i32>) -> Event {
+    exit_with(sid, returncode, &[])
+}
+
+/// An `exit` whose runner had `unfinished` and did not finish it.
+fn exit_with(sid: &str, returncode: Option<i32>, unfinished: &[&str]) -> Event {
     Event::Exit {
         sid: sid.into(),
         returncode,
+        unfinished: Some(unfinished.iter().map(|c| c.to_string()).collect()),
     }
 }
 
@@ -846,13 +852,13 @@ async fn a_cancelled_session_that_never_exits_gets_its_worker_killed() {
         is_fatal(&said, "s1", "s1 did not end within 60 s of its cancel"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(-9)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(-9), &["v1"]));
     let said = event(&mut link).await;
     assert!(
         is_spawn_failed(&said, "s2", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s2", Some(1), &["v2"]));
     assert!(spawner.child(0).unwrap().killed_by_host());
 }
 
@@ -928,7 +934,7 @@ async fn a_cancel_whose_load_never_ends_kills_the_worker_and_blames_no_one() {
         is_spawn_failed(&said, "s2", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s2", Some(1), &["v2"]));
     assert!(spawner.child(0).unwrap().killed_by_host());
 }
 
@@ -953,7 +959,7 @@ async fn a_worker_killed_for_breaking_the_protocol_blames_no_session() {
         is_spawn_failed(&said, "s1", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &["v1"]));
     let said = event(&mut link).await;
     assert!(
         is_spawn_failed(&said, "s2", "before this session was ready"),
@@ -1035,9 +1041,9 @@ async fn a_crash_passes_on_what_was_said_then_ends_what_was_open() {
     // nothing yet, so its end is the worker's, not its volume's.
     let error = "this server's OCR worker stopped unexpectedly (signal 9)";
     assert!(is_fatal(&event(&mut link).await, "s1", error));
-    assert_eq!(event(&mut link).await, exit("s1", Some(-9)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(-9), &["v2"]));
     assert!(is_fatal(&event(&mut link).await, "s2", error));
-    assert_eq!(event(&mut link).await, exit("s2", Some(-9)));
+    assert_eq!(event(&mut link).await, exit_with("s2", Some(-9), &["v3"]));
     let said = event(&mut link).await;
     assert!(
         is_spawn_failed(
@@ -1195,7 +1201,9 @@ async fn a_worker_that_stops_reading_its_input_is_killed() {
         is_spawn_failed(&said, "s1", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    let sent: Vec<String> = (0..40).map(|n| format!("v{n}")).collect();
+    let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &sent));
     assert!(spawner.child(0).unwrap().killed_by_host());
 }
 
@@ -1401,7 +1409,7 @@ async fn a_crash_never_says_returncode_0() {
         "s1",
         "stopped unexpectedly (exit status 0)"
     ));
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &["v1"]));
 }
 
 /// The input of a child the test builds by hand, which breaks when told.
@@ -1670,7 +1678,7 @@ async fn a_crash_is_a_crash_however_long_the_process_takes_to_exit() {
         );
         assert_eq!(
             event(&mut link).await,
-            exit("s1", Some(-11)),
+            exit_with("s1", Some(-11), &["v1"]),
             "{teardown:?}"
         );
         let said = event(&mut link).await;
@@ -1707,7 +1715,7 @@ async fn a_crash_whose_remains_linger_is_a_crash_and_its_exit_is_recorded_later(
         !matches!(&said, Event::Fatal { error, .. } if error.contains("was killed (")),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &["v1"]));
     assert!(is_spawn_failed(
         &event(&mut link).await,
         "s2",
@@ -2129,8 +2137,8 @@ async fn a_session_that_cannot_go_on_is_a_failed_start_and_gives_its_volumes_bac
 
 /// A session that ends for a failure of its own while its worker is being replaced: the
 /// volume that waited for the next worker was read by nobody and goes back, before the
-/// session's end; so does one sent before the scheduler heard of the failure, and no
-/// worker goes on with the session.
+/// session's end. One sent before the scheduler heard of the failure gets no answer but
+/// that end, which names nothing its runner had; and no worker goes on with the session.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_fails_while_its_worker_is_replaced_gives_back_what_waited() {
     let released = |claim: &str| Event::Released {
@@ -2161,8 +2169,9 @@ async fn a_session_that_fails_while_its_worker_is_replaced_gives_back_what_waite
             error: "the device was lost".into(),
         };
         told(&mut link, &mut child, fatal).await;
+        // Not answered, nor handed to the worker: the end says it was nobody's.
         link.ops.send(volume("s1", "v4")).await.unwrap();
-        assert_eq!(event(&mut link).await, released("v4"));
+        no_event(&mut link, Duration::from_secs(1)).await;
         if crashes {
             child.exit(3);
             assert!(is_fatal(&event(&mut link).await, "s1", "exit status 3"));
@@ -2175,6 +2184,8 @@ async fn a_session_that_fails_while_its_worker_is_replaced_gives_back_what_waite
             child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
             child.exit(0);
         }
+        // One that comes after the end starts no worker and waits for none.
+        link.ops.send(volume("s1", "v5")).await.unwrap();
         no_event(&mut link, Duration::from_secs(100)).await;
         assert_eq!(spawner.spawned(), 1, "no worker goes on with it");
     }
@@ -2235,6 +2246,160 @@ async fn a_worker_stuck_closing_a_session_is_replaced_all_the_same() {
     );
     for op in [open("s1"), volume("s1", "v3"), open("s2")] {
         child.expect(ToWorker::Op(op)).await;
+    }
+}
+
+/// A session's end names what its runner had and did not finish: a crash that, but not a
+/// volume that was sent to a worker whose runner had failed already.
+#[tokio::test(start_paused = true)]
+async fn an_end_names_only_what_the_runner_had() {
+    let dir = tempfile::tempdir().unwrap();
+    for failed in [false, true] {
+        let (spawner, mut children, _) = scripted();
+        let (options, _) = options(dir.path());
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        if failed {
+            let error = || "the device was lost".to_string();
+            let volume_failed = Event::VolumeFailed {
+                sid: "s1".into(),
+                id: "v1".into(),
+                error: error(),
+            };
+            told(&mut link, &mut child, volume_failed).await;
+            hand(&mut link, &mut child, volume("s1", "v2")).await;
+            let fatal = Event::Fatal {
+                sid: "s1".into(),
+                error: error(),
+            };
+            told(&mut link, &mut child, fatal).await;
+        } else {
+            hand(&mut link, &mut child, volume("s1", "v2")).await;
+        }
+        child.exit(3);
+        assert!(is_fatal(&event(&mut link).await, "s1", "exit status 3"));
+        let had: &[&str] = if failed { &[] } else { &["v1", "v2"] };
+        assert_eq!(event(&mut link).await, exit_with("s1", Some(3), had));
+        // What still comes for it is dropped: the next worker never sees it.
+        for op in [
+            open("s2"),
+            volume("s1", "v3"),
+            close("s1"),
+            volume("s2", "w1"),
+        ] {
+            link.ops.send(op).await.unwrap();
+        }
+        let mut child = next_up(&mut children).await;
+        for op in [open("s2"), volume("s2", "w1")] {
+            child.expect(ToWorker::Op(op)).await;
+        }
+    }
+}
+
+/// A worker that is being replaced has nothing left to read once its volumes went back,
+/// by the owner's pause or because they had not reached its runner when their session was
+/// closed. If it does not end then, it is killed in time, and what the scheduler was not
+/// told of goes on in the next. As long as another session reads, nothing hurries it.
+#[tokio::test(start_paused = true)]
+async fn a_worker_stuck_with_nothing_left_to_read_is_replaced_all_the_same() {
+    // (Closed: the volumes go back while s2 still reads, or after it has.)
+    for (by_pause, s2_reads) in [(true, true), (false, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spawner, mut children, _) = scripted();
+        let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+        let (mut options, ends) = options_ends(dir.path());
+        options.pause = Some(watched);
+        let holds = recycling(&mut options);
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        hand(&mut link, &mut child, volume("s1", "v2")).await;
+        hand(&mut link, &mut child, open("s2")).await;
+        told(&mut link, &mut child, ready("s2")).await;
+        hand(&mut link, &mut child, volume("s2", "w1")).await;
+        grow_old().await;
+        holds.store(20 * GB, Ordering::SeqCst);
+        told(&mut link, &mut child, volume_done("s1", "v1")).await;
+        child.expect(ToWorker::Op(close("s1"))).await;
+        child.expect(ToWorker::Op(close("s2"))).await;
+        let released = |claims: &[&str]| Event::Released {
+            claims: claims.iter().map(|c| c.to_string()).collect(),
+        };
+        if by_pause {
+            let state = paused(PauseMode::Now);
+            pause.send_replace(Some(state.clone()));
+            child.expect(ToWorker::Pause(Some(state.clone()))).await;
+            told(
+                &mut link,
+                &mut child,
+                Event::Availability(state.availability()),
+            )
+            .await;
+            told(&mut link, &mut child, released(&["v2", "w1"])).await;
+            // The scheduler closes what it has nothing in any more.
+            hand(&mut link, &mut child, close("s1")).await;
+            hand(&mut link, &mut child, close("s2")).await;
+        } else {
+            let said = if s2_reads {
+                released(&["v2"])
+            } else {
+                volume_done("s2", "w1")
+            };
+            child.say(said.clone()).await;
+            if !s2_reads {
+                assert_eq!(event(&mut link).await, said);
+            }
+            // One is still outstanding: nothing is said of v2, and nothing is hurried.
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                while let Ok(said) = link.events.try_recv() {
+                    assert!(matches!(said, Event::Stats { .. }), "{said:?}");
+                }
+            }
+            assert!(ends.lock().is_empty());
+            if s2_reads {
+                told(&mut link, &mut child, volume_done("s2", "w1")).await;
+            } else {
+                child.say(released(&["v2"])).await;
+            }
+        }
+        let since = Instant::now();
+        until_ends(&ends, 1).await;
+        let waited = since.elapsed();
+        assert!(
+            waited >= host::CANCEL_WAIT - Duration::from_secs(1)
+                && waited < host::CANCEL_WAIT + Duration::from_secs(10),
+            "{waited:?}"
+        );
+        assert!(
+            matches!(&ends.lock()[0].by, EndedBy::Host(why) if why.contains("in time")),
+            "{:?}",
+            ends.lock()
+        );
+        if by_pause {
+            for sid in ["s1", "s2"] {
+                loop {
+                    let said = event(&mut link).await;
+                    if said == exit(sid, Some(1)) {
+                        break;
+                    }
+                    assert!(is_spawn_failed(&said, sid, ""), "{said:?}");
+                }
+            }
+            pause.send_replace(None);
+            assert!(matches!(
+                event(&mut link).await,
+                Event::Availability(Availability { paused: false, .. })
+            ));
+            link.ops.send(open("s3")).await.unwrap();
+            let mut child = next_up(&mut children).await;
+            child.expect(ToWorker::Op(open("s3"))).await;
+        } else {
+            let mut child = next_up(&mut children).await;
+            for op in [open("s1"), open("s2"), volume("s1", "v2")] {
+                child.expect(ToWorker::Op(op)).await;
+            }
+            no_event(&mut link, Duration::from_secs(1)).await;
+        }
     }
 }
 
@@ -2469,7 +2634,7 @@ async fn a_crash_during_the_replacement_blames_only_what_was_being_read() {
             claims: vec!["v2".into()]
         }
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(3)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(3), &["v1"]));
     let mut child = next_up(&mut children).await;
     for op in [open("s2"), volume("s2", "w2"), open("s3")] {
         child.expect(ToWorker::Op(op)).await;
@@ -2582,7 +2747,7 @@ async fn a_crash_mid_volume_ends_its_session_and_the_next_one_runs() {
     let rest = until_exit(&mut link.events, "s1", 10).await;
     let told = names(&rest);
     assert_eq!(told, ["fatal", "exit"], "{rest:#?}");
-    assert_eq!(rest.last(), Some(&exit("s1", Some(-9))));
+    assert_eq!(rest.last(), Some(&exit_with("s1", Some(-9), &["v2"])));
     assert!(
         results
             .join("s1/v1")

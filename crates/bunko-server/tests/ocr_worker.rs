@@ -13,7 +13,7 @@
 
 mod ocr_common;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,7 +31,7 @@ use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, MachineInfo, PagePipeline, PageProgress, PipelineReport,
     ReadyInfo, RunError, VolumeMeta, VolumeOutcome, VolumeRunner,
 };
-use bunko_proto::{Event, RowSpec, UpdateReport};
+use bunko_proto::{Event, Op, RowSpec, UpdateReport};
 use bunko_server::backend::DbAuthBackend;
 use bunko_server::core::Core;
 use bunko_server::ocr::{
@@ -59,6 +59,8 @@ struct Engine {
     /// While set, a session's models load forever (`open` waits): a worker that is up
     /// with a session that is certainly not ready yet.
     load_held: Arc<AtomicBool>,
+    /// Stems whose reading ends their session, once each (the device is lost).
+    fatal: Arc<Mutex<BTreeSet<String>>>,
     /// How many opens began.
     opening: Arc<AtomicUsize>,
 }
@@ -76,6 +78,7 @@ impl Engine {
             waiting: Arc::default(),
             fail_open: Arc::default(),
             load_held: Arc::default(),
+            fatal: Arc::default(),
             opening: Arc::default(),
         }
     }
@@ -141,7 +144,11 @@ impl VolumeRunner for HeldRunner {
                 self.engine.waiting.lock().remove(&stem);
             }
         };
-        self.inner.run_volume(archive, meta, out, &hold, cancel)
+        let read = self.inner.run_volume(archive, meta, out, &hold, cancel);
+        if self.engine.fatal.lock().remove(&stem) {
+            return Err(RunError::Fatal("the device was lost".into()));
+        }
+        read
     }
 
     fn stats(&self) -> Option<PipelineReport> {
@@ -344,6 +351,8 @@ struct WorkerLocal {
     idle_exit: Duration,
     hello_wait: Duration,
     recycle_sessions: Option<u32>,
+    /// Volumes that crossed their session's end ([`crossing`]), where a test asks for it.
+    crossed: Option<Arc<AtomicUsize>>,
     starts: AtomicUsize,
     /// Every worker's end, as the host reports it.
     exits: Arc<Mutex<Vec<ExitInfo>>>,
@@ -367,11 +376,16 @@ impl LocalProcessorFactory for WorkerLocal {
         let exits = self.exits.clone();
         options.on_exit = Some(Arc::new(move |e: &WorkerEnd| exits.lock().push(e.status)));
         let spawner: Arc<dyn Spawn> = self.spawner.clone();
+        let crossed = self.crossed.clone();
         Box::pin(async move {
             let link = bunko_processor::worker::start(spawner, options, cancel).await?;
+            let (ops, events) = match crossed {
+                Some(crossed) => crossing(link.ops, link.events, crossed),
+                None => (link.ops, link.events),
+            };
             Ok(LocalChannels {
-                ops: link.ops,
-                events: link.events,
+                ops,
+                events,
                 catalog: link.hello.catalog,
                 host: link.hello.host,
                 finished: Some(link.finished),
@@ -379,6 +393,51 @@ impl LocalProcessorFactory for WorkerLocal {
             })
         })
     }
+}
+
+/// The way between the scheduler and the worker's host, where a volume handed out once
+/// another has failed is late: the scheduler hands it out before it hears any more, and
+/// it reaches the host after that said their session's `exit` (counted in `crossed`).
+fn crossing(
+    to_host: mpsc::Sender<Op>,
+    mut from_host: mpsc::Receiver<Event>,
+    crossed: Arc<AtomicUsize>,
+) -> (mpsc::Sender<Op>, mpsc::Receiver<Event>) {
+    let (ops, mut sent) = mpsc::channel::<Op>(64);
+    let (say, events) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut late = Vec::new();
+        loop {
+            tokio::select! {
+                event = from_host.recv() => {
+                    let Some(event) = event else { return };
+                    let failed = matches!(event, Event::VolumeFailed { .. });
+                    let ended = matches!(event, Event::Exit { .. });
+                    if say.send(event).await.is_err() {
+                        return;
+                    }
+                    while failed && late.is_empty() {
+                        match tokio::time::timeout(Duration::from_secs(5), sent.recv()).await {
+                            Ok(Some(op @ Op::Volume(_))) => late.push(op),
+                            Ok(Some(op)) => drop(to_host.send(op).await),
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    let due = if ended { std::mem::take(&mut late) } else { Vec::new() };
+                    for op in due {
+                        crossed.fetch_add(1, Ordering::SeqCst);
+                        let _ = to_host.send(op).await;
+                    }
+                }
+                op = sent.recv() => match op {
+                    Some(op @ Op::Volume(_)) if !late.is_empty() => late.push(op),
+                    Some(op) => drop(to_host.send(op).await),
+                    None => return,
+                },
+            }
+        }
+    });
+    (ops, events)
 }
 
 /// The DAV write locks, with one sidecar's install held at its lock while `held` names
@@ -421,6 +480,8 @@ struct Setup {
     load_held: bool,
     /// A worker is replaced once it has opened this many sessions.
     recycle_sessions: Option<u32>,
+    /// Volumes handed out after a failure cross their session's end ([`crossing`]).
+    late_volumes: bool,
 }
 
 impl Default for Setup {
@@ -437,6 +498,7 @@ impl Default for Setup {
             fail_open: None,
             load_held: false,
             recycle_sessions: None,
+            late_volumes: false,
         }
     }
 }
@@ -525,6 +587,7 @@ impl Env {
             idle_exit: setup.idle_exit,
             hello_wait: setup.hello_wait,
             recycle_sessions: setup.recycle_sessions,
+            crossed: setup.late_volumes.then(Arc::default),
             starts: AtomicUsize::new(0),
             exits: Arc::default(),
         });
@@ -1087,6 +1150,42 @@ async fn a_replacement_that_does_not_load_blames_no_volume_of_the_backlog() {
     }
 }
 
+/// The device is lost at V2 while the worker is being replaced after V1. V3 waits in the
+/// host, and the scheduler, which hears of V2 first, hands out V4 at once: that one only
+/// arrives when the session has ended. Nobody read V3 or V4: V2 alone is recorded, and
+/// the others are read next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_that_crosses_its_sessions_end_is_not_its_failure() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
+        held: &["V1", "V2"],
+        poll_interval: 1,
+        recycle_sessions: Some(1),
+        late_volumes: true,
+        ..Default::default()
+    });
+    env.workers.engine.fatal.lock().insert("V2".into());
+    env.until_held("V1").await;
+    env.release("V1");
+    env.until_held("V2").await;
+    env.until_local("V3 handed out", 10, |l| {
+        l.claims.iter().any(|(rel, ..)| rel == "A/V3.cbz")
+    })
+    .await;
+    env.release("V2");
+    env.until_installed(&["A/V1.mokuro", "A/V3.mokuro", "A/V4.mokuro", "A/V5.mokuro"])
+        .await;
+    let crossed = env.factory.crossed.as_ref().unwrap();
+    assert!(crossed.load(Ordering::SeqCst) >= 1, "nothing was late");
+    let after = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert_eq!(after.failures.len(), 1, "{after:#?}");
+    assert!(after.failures[0].contains("V2.cbz"), "{after:#?}");
+    assert!(!after.stopped, "{after:#?}");
+    env.stop().await;
+}
+
 /// The worker dies (an OOM kill, a driver's segfault) while its session's models load:
 /// the runner had read nothing, so no volume is to blame. The row backs off, the volume
 /// goes back to the queue unrecorded, and the session is no strike. A worker that dies
@@ -1565,6 +1664,7 @@ async fn late_events_for_a_session_already_ended_change_nothing() {
             Event::Exit {
                 sid,
                 returncode: Some(1),
+                unfinished: None,
             },
         ]
     };

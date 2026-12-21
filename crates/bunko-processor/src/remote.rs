@@ -614,24 +614,8 @@ async fn connect_and_serve(
             }
             Ok(connected) => {
                 backoff = start;
-                let no_ocr = connected.no_ocr.as_ref();
-                let broken = no_ocr.and_then(Availability::no_ocr_reason);
-                write_status(
-                    storage,
-                    broken.map_or(State::Connected, |_| State::NoOcr),
-                    url,
-                    Some(&config.processor.name),
-                    broken,
-                );
                 link_state(options, bunko_control::LinkPhase::Connected, None);
-                if let Some(c) = &options.control {
-                    c.set_no_ocr(broken.map(|why| bunko_control::Problem {
-                        severity: bunko_control::Severity::Fail,
-                        text: format!("This processor's OCR does not start: {why}"),
-                        hint: Some("It takes no work until it does, and goes on trying. See the processor log.".into()),
-                        kind: None,
-                    }));
-                }
+                say_connected(options, connected.no_ocr.as_ref());
                 tracing::info!(
                     "Connected to {url} as {} ({} engine(s), {} session slot(s)); library {}",
                     config.processor.name,
@@ -682,6 +666,7 @@ async fn connect_and_serve(
                         return Ok(ServeExit::Updated(v));
                     }
                     Ended::Installed => {
+                        starter.start_afresh();
                         tracing::info!(
                             "OCR backend changed: registering again with what this processor can run now"
                         );
@@ -717,6 +702,30 @@ async fn connect_and_serve(
     }
 }
 
+/// The status file and the control API: connected, and whether the OCR starts (`no_ocr`:
+/// it does not, and why).
+fn say_connected(options: &ServeOptions, no_ocr: Option<&watch::Receiver<Option<FailedStart>>>) {
+    let failed = no_ocr.and_then(|f| f.borrow().clone());
+    let broken = failed.as_ref().map(|f| f.error.as_str());
+    write_status(
+        &options.config.processor.storage,
+        broken.map_or(State::Connected, |_| State::NoOcr),
+        &options.config.library.url,
+        Some(&options.config.processor.name),
+        broken,
+    );
+    if let Some(c) = &options.control {
+        c.set_no_ocr(broken.map(|why| bunko_control::Problem {
+            severity: bunko_control::Severity::Fail,
+            text: format!("This processor's OCR does not start: {why}"),
+            hint: Some(
+                "It takes no work until it does, and goes on trying. See the processor log.".into(),
+            ),
+            kind: None,
+        }));
+    }
+}
+
 /// A registration and its socket, and the worker the machine registered with.
 struct Connected {
     reply: RegisterReply,
@@ -727,8 +736,9 @@ struct Connected {
     install: Option<OcrInstall>,
     /// The availability it went with.
     availability: Option<Availability>,
-    /// No worker starts: it is not available while this connection lasts, and why.
-    no_ocr: Option<Availability>,
+    /// No worker starts: it is not available while this connection lasts, and why (as it
+    /// is now: the next try may fail for another reason).
+    no_ocr: Option<watch::Receiver<Option<FailedStart>>>,
 }
 
 /// The host of one connection's workers.
@@ -741,7 +751,7 @@ struct Worker {
     lost: mpsc::UnboundedReceiver<Gone>,
 }
 
-/// What starts a connection's workers.
+/// What starts the workers of every connection.
 #[derive(Clone)]
 struct Starter {
     spawner: Arc<dyn Spawn>,
@@ -750,14 +760,34 @@ struct Starter {
     shutdown: CancellationToken,
     /// The wait after a first start that failed; doubled up to [`BACKOFF_MAX`].
     retry: Duration,
+    /// The last start failed: why, and when the next is due (None: none is owed). Not a
+    /// connection's: a socket that drops brings no start forward.
+    failed: watch::Sender<Option<FailedStart>>,
+}
+
+/// A worker that did not start, until one does.
+#[derive(Clone, Debug)]
+struct FailedStart {
+    error: String,
+    /// It will not start by itself ([`Gone::Unstartable`]).
+    permanent: bool,
+    /// The wait it was given, and when that is over.
+    wait: Duration,
+    again_at: Instant,
+}
+
+impl FailedStart {
+    fn availability(&self) -> Availability {
+        Availability::no_ocr(self.error.clone(), self.permanent)
+    }
 }
 
 /// Why no worker started.
 enum NotStarted {
     /// The program on disk is this version now ([`Gone::Replaced`]).
     Replaced(String),
-    /// `permanent`: trying again changes nothing ([`Gone::Unstartable`]).
-    Failed { error: String, permanent: bool },
+    /// [`Starter::failed`] says why.
+    Failed,
 }
 
 /// Why there is no connection.
@@ -788,7 +818,50 @@ impl Starter {
             control: options.control.clone(),
             shutdown: options.shutdown.clone(),
             retry: options.backoff_start,
+            failed: watch::channel(None).0,
         }
+    }
+
+    /// How long until the next start is due (None: now).
+    fn not_before(&self) -> Option<Duration> {
+        let failed = self.failed.borrow();
+        let left = failed
+            .as_ref()?
+            .again_at
+            .saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// What a worker loads has changed: the next start is not one more of the same.
+    fn start_afresh(&self) {
+        self.failed.send_replace(None);
+    }
+
+    /// A start failed: the next one is due after a longer wait than the last.
+    fn note_failure(&self, error: String, permanent: bool) {
+        let last = self.failed.borrow().as_ref().map(|f| f.wait);
+        let wait = match last {
+            _ if permanent => BACKOFF_MAX,
+            Some(wait) => (wait * 2).min(BACKOFF_MAX),
+            None => self.retry,
+        };
+        if permanent {
+            tracing::error!(
+                "This processor's OCR cannot start, and will not by itself: install mokuro-bunko again on this machine, or update it. Trying again in {} min",
+                wait.as_secs().div_ceil(60)
+            );
+        } else {
+            tracing::warn!(
+                "This processor's OCR does not start; trying again in {}s",
+                wait.as_secs()
+            );
+        }
+        self.failed.send_replace(Some(FailedStart {
+            error,
+            permanent,
+            wait,
+            again_at: Instant::now() + wait,
+        }));
     }
 
     /// Start the host and its first worker, which says what this machine can run.
@@ -803,19 +876,26 @@ impl Starter {
             link,
             lost: lost_tx,
         });
+        let called_off = cancel.clone();
         match worker::start(self.spawner.clone(), host, cancel).await {
-            Ok(link) => Ok(Worker {
-                link,
-                pause,
-                library,
-                lost,
-            }),
+            Ok(link) => {
+                self.failed.send_replace(None);
+                Ok(Worker {
+                    link,
+                    pause,
+                    library,
+                    lost,
+                })
+            }
             Err(error) => Err(match lost.try_recv() {
                 Ok(Gone::Replaced(version)) => NotStarted::Replaced(version),
-                gone => NotStarted::Failed {
-                    error,
-                    permanent: matches!(gone, Ok(Gone::Unstartable(_))),
-                },
+                gone => {
+                    // (A start called off is no failure of the worker's.)
+                    if !called_off.is_cancelled() {
+                        self.note_failure(error, matches!(gone, Ok(Gone::Unstartable(_))));
+                    }
+                    NotStarted::Failed
+                }
             }),
         }
     }
@@ -823,7 +903,7 @@ impl Starter {
     /// Stand in for a worker that did not start: it has nothing to run and refuses what
     /// it is given, and goes on trying to start one. That one is `prepared` for the next
     /// registration, which [`Gone::Started`] asks for.
-    fn keep_trying(&self, permanent: bool, prepared: &Prepared) -> Worker {
+    fn keep_trying(&self, prepared: &Prepared) -> Worker {
         let (pause, _) = watch::channel(None);
         let (library, _) = watch::channel(None);
         let (lost_tx, lost) = mpsc::unbounded_channel();
@@ -833,7 +913,7 @@ impl Starter {
         let (starter, prepared) = (self.clone(), prepared.clone());
         let finished = tokio::spawn(async move {
             let _changed = changed_tx;
-            let gone = starter.tries(permanent, ops_rx, events_tx, prepared).await;
+            let gone = starter.tries(ops_rx, events_tx, prepared).await;
             if let Some(gone) = gone {
                 let _ = lost_tx.send(gone);
             }
@@ -862,29 +942,16 @@ impl Starter {
     /// Try until a worker starts, or the connection ends (None).
     async fn tries(
         self,
-        mut permanent: bool,
         mut ops: mpsc::Receiver<Op>,
         events: mpsc::Sender<Event>,
         prepared: Prepared,
     ) -> Option<Gone> {
-        let mut wait = self.retry;
         let cancel = self.shutdown.child_token();
         loop {
-            if permanent {
-                wait = BACKOFF_MAX;
-                tracing::error!(
-                    "This processor's OCR cannot start, and will not by itself: install mokuro-bunko again on this machine, or update it. Trying again in {} min",
-                    wait.as_secs().div_ceil(60)
-                );
-            } else {
-                tracing::warn!(
-                    "This processor's OCR does not start; trying again in {}s",
-                    wait.as_secs()
-                );
-            }
-            let after = wait;
             let attempt = async {
-                if !pause(&cancel, after).await {
+                if let Some(wait) = self.not_before()
+                    && !pause(&cancel, wait).await
+                {
                     return None;
                 }
                 Some(self.start(cancel.clone()).await)
@@ -916,9 +983,9 @@ impl Starter {
                     return Some(Gone::Started);
                 }
                 Err(NotStarted::Replaced(version)) => return Some(Gone::Replaced(version)),
-                Err(NotStarted::Failed { permanent: now, .. }) => permanent = now,
+                Err(NotStarted::Failed) if cancel.is_cancelled() => return None,
+                Err(NotStarted::Failed) => {}
             }
-            wait = (wait * 2).min(BACKOFF_MAX);
         }
     }
 }
@@ -966,22 +1033,33 @@ async fn connect(
     // Its own at every registration: models that finished downloading, or another
     // backend, show up.
     let ready = prepared.lock().take();
-    let started = match ready {
-        Some(worker) => Ok(worker),
-        None => starter.start(options.shutdown.clone()).await,
+    let started = match (ready, starter.not_before()) {
+        (Some(worker), _) => Ok(worker),
+        // It is not time to try again: what failed last still holds.
+        (None, Some(wait)) => {
+            tracing::info!(
+                "This processor's OCR did not start last time; the next try is due in {}s",
+                wait.as_secs()
+            );
+            Err(NotStarted::Failed)
+        }
+        (None, None) => starter.start(options.shutdown.clone()).await,
     };
     let (worker, no_ocr) = match started {
         Ok(worker) => (worker, None),
         Err(NotStarted::Replaced(version)) => return Err(NotConnected::Replaced(version)),
-        Err(NotStarted::Failed { .. }) if options.shutdown.is_cancelled() => {
+        Err(NotStarted::Failed) if options.shutdown.is_cancelled() => {
             return Err(stopping().into());
         }
-        Err(NotStarted::Failed { error, permanent }) => (
-            starter.keep_trying(permanent, prepared),
-            Some(Availability::no_ocr(error, permanent)),
-        ),
+        Err(NotStarted::Failed) => {
+            let failed = starter.failed.subscribe();
+            (starter.keep_trying(prepared), Some(failed))
+        }
     };
-    match register(options, &client, &worker.link.hello, no_ocr.as_ref()).await {
+    let broken = no_ocr
+        .as_ref()
+        .and_then(|f| f.borrow().as_ref().map(FailedStart::availability));
+    match register(options, &client, &worker.link.hello, broken.as_ref()).await {
         Ok((reply, ws, install, availability)) => {
             worker.library.send_replace(Some(LibraryLink {
                 library: config.library.clone(),
@@ -1160,6 +1238,7 @@ fn refused(op: &Op, why: &str) -> Option<Vec<Event>> {
             Some(vec![Event::Exit {
                 sid: sid.clone(),
                 returncode: None,
+                unfinished: Some(Vec::new()),
             }])
         }
         Op::Bench(b) => {
@@ -1172,6 +1251,7 @@ fn refused(op: &Op, why: &str) -> Option<Vec<Event>> {
                 Event::Exit {
                     sid: b.bid.clone(),
                     returncode: None,
+                    unfinished: None,
                 },
             ])
         }
@@ -1269,7 +1349,7 @@ async fn pump(
     update: Option<String>,
     registered_install: Option<OcrInstall>,
     registered_availability: Option<Availability>,
-    no_ocr: Option<Availability>,
+    mut no_ocr: Option<watch::Receiver<Option<FailedStart>>>,
 ) -> Result<Ended, Ended> {
     let mut last_heard = Instant::now();
     let mut last_sent = Instant::now();
@@ -1289,6 +1369,7 @@ async fn pump(
         rx.mark_unchanged();
     }
     let mut drain: Option<PauseState> = None;
+    let failed = no_ocr.clone();
     let available = |drain: Option<&PauseState>| {
         availability_for(
             in_force(owner_pause(options.control.as_ref()), drain).map(|s| s.availability()),
@@ -1298,7 +1379,10 @@ async fn pump(
                 .and_then(|rx| rx.borrow().clone())
                 .as_ref(),
         )
-        .or_else(|| no_ocr.clone())
+        .or_else(|| {
+            let failed = failed.as_ref()?.borrow();
+            failed.as_ref().map(FailedStart::availability)
+        })
     };
     let now = available(None);
     // What the registration said is over is taken back; what holds is said once more.
@@ -1478,6 +1562,17 @@ async fn pump(
                 }
                 install_running = running;
                 install_failed = failed_view(now.as_ref());
+            }
+            // Another try to start a worker failed: maybe for another reason. (One that
+            // started ends the connection; it is available then, not before.)
+            true = changed_opt(no_ocr.as_mut()) => {
+                let failed = no_ocr.as_mut().is_some_and(|f| f.borrow_and_update().is_some());
+                if failed {
+                    if let Some(event) = announced.tell(available(drain.as_ref()), true) {
+                        tell(ws, &event, &mut last_sent).await?;
+                    }
+                    say_connected(options, no_ocr.as_ref());
+                }
             }
             _ = options.shutdown.cancelled() => return Ok(Ended::Shutdown),
             // A later worker (after an idle time, or one that grew) runs other engines

@@ -688,6 +688,13 @@ pub enum Event {
         sid: String,
         #[serde(default)]
         returncode: Option<i32>,
+        /// The claims its runner had and did not finish (0.8): only these may be blamed
+        /// for the end. Whatever else the library still counts in the session, sent
+        /// before the end or crossing it, was read by nobody and goes back unrecorded.
+        /// None: not said (an older processor; a session that never got ready, which
+        /// answers for all it was given). Older libraries ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unfinished: Option<Vec<String>>,
     },
     VolumeStarted {
         sid: String,

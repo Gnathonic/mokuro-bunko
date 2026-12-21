@@ -976,6 +976,7 @@ async fn remote_round_trip_over_a_websocket() {
         &Event::Exit {
             sid: sid.clone(),
             returncode: Some(0),
+            unfinished: None,
         },
     )
     .await;

@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use sha2::Digest;
 use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -46,6 +47,8 @@ enum Mode {
     TwoVolumes,
     /// One session handed `v1`; the test ends it.
     OneVolume,
+    /// One session handed `v1` and `v2` at once, closed after `v2`.
+    BothVolumes,
 }
 
 struct Lib {
@@ -66,6 +69,10 @@ struct Lib {
     refuse_first: bool,
     /// The library opens the second session only once this has a permit.
     second: Option<Arc<Semaphore>>,
+    /// The archive GET with this number (from 1) is never answered.
+    stalled_get: Option<u32>,
+    /// Ends the socket that is open.
+    cut: CancellationToken,
 }
 
 type Shared = Arc<(Mutex<Lib>, Notify)>;
@@ -148,11 +155,14 @@ async fn archive(
     if path != "Series A/Vol 1.cbz" {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let body = {
+    let (body, stalled) = {
         let mut l = lib.0.lock();
         l.gets += 1;
-        l.archive.clone()
+        (l.archive.clone(), l.stalled_get == Some(l.gets))
     };
+    if stalled {
+        std::future::pending::<()>().await;
+    }
     (
         [(header::ETAG, "\"a1\""), (header::ACCEPT_RANGES, "bytes")],
         body,
@@ -249,7 +259,8 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
         .unwrap();
     }
     let mut opened = false;
-    while let Some(Ok(message)) = ws.recv().await {
+    let cut = lib.0.lock().cut.clone();
+    while let Some(Some(Ok(message))) = cut.run_until_cancelled(ws.recv()).await {
         let Message::Text(text) = message else {
             continue;
         };
@@ -315,6 +326,15 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
             (Event::Ready { .. }, _) if !opened => {
                 opened = true;
                 ws.send(op(&volume())).await.unwrap();
+                if mode == Mode::BothVolumes {
+                    let v2 = volume_of("s1", "v2", "\"a1\"", false, None);
+                    ws.send(op(&v2)).await.unwrap();
+                }
+            }
+            (Event::VolumeDone { id, .. }, Mode::BothVolumes) if id == "v2" => {
+                ws.send(op(&Op::CloseSession { sid: "s1".into() }))
+                    .await
+                    .unwrap();
             }
             (Event::Page { .. }, Mode::DropOnFirstPage) => return,
             (Event::VolumeDone { id, .. }, Mode::TwoVolumes) if id == "v1" => {
@@ -352,6 +372,8 @@ async fn library(mode: Mode, token_ok: bool, upload_status: u16) -> (String, Sha
             gets: 0,
             refuse_first: false,
             second: None,
+            stalled_get: None,
+            cut: CancellationToken::new(),
         }),
         Notify::new(),
     ));
@@ -894,6 +916,58 @@ async fn a_worker_is_replaced_between_two_volumes_and_the_library_sees_nothing()
         .unwrap();
 }
 
+/// Replaced while the session's next volume is still being downloaded, by a worker that
+/// then hangs as it lets the models go: the download is given up at once, the worker is
+/// ended in time, and the next one downloads and reads the volume. The library hears
+/// nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_cut_by_the_replacement_is_the_next_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library(Mode::BothVolumes, true, 200).await;
+    lib.0.lock().stalled_get = Some(2);
+    let hold_end = Arc::new(AtomicBool::new(true));
+    let fake = FakeConfig {
+        hold_end: Some(hold_end.clone()),
+        ..Default::default()
+    };
+    let (mut options, workers) = with_workers(config(&url, dir.path()), fake);
+    options.worker.cancel_wait = Duration::from_millis(500);
+    let recycle = options.worker.recycle.as_mut().expect("on");
+    (recycle.max_sessions, recycle.sessions_age) = (1, Duration::ZERO);
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    wait_for(&lib, 15, |l| {
+        l.log.iter().any(|e| e == "1:volume_done:v1") && l.gets >= 2
+    })
+    .await;
+    let first = workers.child(0).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(15), first.exited()).await;
+    hold_end.store(false, Ordering::SeqCst);
+    ended.expect("it is not waited for without an end");
+    assert!(first.killed_by_host());
+    wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "1:exit")).await;
+    {
+        let l = lib.0.lock();
+        let count = |entry: &str| l.log.iter().filter(|e| *e == entry).count();
+        for once in ["register", "1:volume_done:v1", "1:volume_done:v2", "1:exit"] {
+            assert_eq!(count(once), 1, "{once}: {:?}", l.log);
+        }
+        let unasked = l.events.iter().any(|(_, e)| {
+            matches!(
+                e,
+                Event::Released { .. } | Event::VolumeReturned { .. } | Event::VolumeFailed { .. }
+            )
+        });
+        assert!(!unasked, "{:?}", l.log);
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// A worker that dies while it reads ends the connection, as the processor's own death
 /// did when it read by itself: the library hears neither a failure nor an exit (nothing
 /// is blamed, it takes the volume back), and the processor registers again.
@@ -1170,4 +1244,56 @@ async fn a_processor_whose_worker_does_not_start_says_so_to_its_library() {
             .unwrap()
             .unwrap();
     }
+}
+
+/// The wait between two tries to start a worker is not the connection's: a socket that
+/// drops brings no try forward. And the library reads why the last one failed, not why
+/// the first did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_socket_does_not_start_the_worker_again_and_a_new_reason_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library(Mode::OneVolume, true, 200).await;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let tried = tries.clone();
+    let spawner = InProcessSpawner::new(move |_| {
+        Err(match tried.fetch_add(1, Ordering::SeqCst) {
+            0 => std::io::Error::other("no such driver"),
+            _ => std::io::Error::new(std::io::ErrorKind::NotFound, "no such program"),
+        })
+    });
+    let mut options = ServeOptions::with_workers(config(&url, dir.path()), spawner);
+    options.backoff_start = Duration::from_millis(100);
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    // The second try fails for good, while connected.
+    let told_new = |l: &Lib| {
+        l.events.iter().any(|(_, e)| {
+            matches!(e, Event::Availability(a)
+                if a.no_ocr_reason().is_some_and(|r| r.contains("no such program"))
+                    && a.install.as_ref().is_some_and(|i| i.needs_owner))
+        })
+    };
+    wait_for(&lib, 15, told_new).await;
+    let said = bunko_processor::status::status_line(dir.path());
+    assert!(said.contains("no such program"), "{said}");
+    for registrations in 2..=3 {
+        let cut = std::mem::take(&mut lib.0.lock().cut);
+        cut.cancel();
+        wait_for(&lib, 15, |l| l.registers.len() == registrations).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let l = lib.0.lock();
+        let told = l.registers.last().unwrap().availability.clone();
+        let why = told.as_ref().and_then(Availability::no_ocr_reason);
+        assert!(
+            why.is_some_and(|r| r.contains("no such program")),
+            "{why:?}"
+        );
+        assert_eq!(tries.load(Ordering::SeqCst), 2, "tried before it was due");
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

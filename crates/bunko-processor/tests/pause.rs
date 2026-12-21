@@ -192,7 +192,8 @@ async fn pause_now_releases_everything_and_says_only_exit() {
         e,
         Event::Exit {
             sid: "s2".into(),
-            returncode: None
+            returncode: None,
+            unfinished: Some(vec![])
         }
     );
     link.ops.send(volume_op("s2", "v3", &a)).await.unwrap();

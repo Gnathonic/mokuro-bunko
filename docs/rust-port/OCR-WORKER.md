@@ -94,7 +94,8 @@ in §9.8 and §11.3 lives in one place.
   machine key is `local`; its profile is `processors/@local.json`. `local` stays
   registered while no worker runs, with what the first worker said.
 - A worker that crashes ends its ready sessions as a local runner crash (`fatal` +
-  `exit`): the oldest delivered claim is blamed and a session that finished nothing is
+  `exit`): the oldest claim its runner had is blamed (`exit.unfinished`; every other claim
+  goes back unrecorded, however late it was sent) and a session that finished nothing is
   a strike. A worker that never said `hello` ends what waited for it with `spawn_failed`
   + `exit`: the row's start backs off, no volume is blamed and no strike counted. The
   session drains from its `fatal` or `spawn_failed` on, so the claims `released` before

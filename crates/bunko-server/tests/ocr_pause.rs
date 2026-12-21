@@ -190,7 +190,8 @@ fn a_session_whose_runner_failed_is_not_handed_its_volumes_again() {
     // once. One whose runner said it cannot go on is not: nothing comes to it between
     // that and its `exit`. The first is a worker's replacement that did not start (a
     // failed start, though the session was ready once), the second a runner that died.
-    for restart in [true, false] {
+    // (A runner thread that could not be started has no status to say.)
+    for (restart, code) in [(true, Some(1)), (true, None), (false, Some(1))] {
         let mut h = harness(vec![primary()]);
         for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"] {
             h.add(rel, 2);
@@ -225,10 +226,82 @@ fn a_session_whose_runner_failed_is_not_handed_its_volumes_again() {
             "handed to the ending session, restart {restart}: {again:?}"
         );
         assert!(h.s.claims.is_empty(), "{:?}", h.s.claims.keys());
-        h.event(&p, exit(&sid, Some(1)));
+        h.event(&p, exit(&sid, code));
         assert!(h.s.failures.is_empty(), "{:?}", h.s.failures);
-        assert_eq!(h.s.start_backoff.is_empty(), !restart);
+        assert_eq!(h.s.start_backoff.is_empty(), !restart, "{code:?}");
     }
+}
+
+/// A session's end settles what it was handed: only what it names as its runner's may be
+/// blamed, whatever the library had counted as delivered. One that does not say (an older
+/// processor) is judged as before.
+#[test]
+fn an_exit_blames_only_what_it_names() {
+    for (unfinished, blamed) in [
+        (None, "A/V1.cbz"),
+        (Some(vec![1]), "A/V2.cbz"),
+        (Some(vec![]), ""),
+    ] {
+        let mut h = harness(vec![primary()]);
+        for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+            h.add(rel, 2);
+        }
+        h.at(0.0);
+        let mut p = h.connect("box", 1);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        h.event(&p, ready(&sid));
+        h.event(&p, started(&sid, &v[0].1, 2));
+        h.event(&p, started(&sid, &v[1].1, 2));
+        h.event(
+            &p,
+            Event::Exit {
+                sid: sid.clone(),
+                returncode: Some(1),
+                unfinished: unfinished
+                    .as_ref()
+                    .map(|had| had.iter().map(|n: &usize| v[*n].1.clone()).collect()),
+            },
+        );
+        assert!(!h.s.sessions.contains_key(&sid));
+        let failed: Vec<&String> = h.s.failures.keys().collect();
+        let text = format!("{failed:?}");
+        assert_eq!(failed.len(), usize::from(!blamed.is_empty()), "{text}");
+        assert!(text.contains(blamed), "{unfinished:?}: {text}");
+    }
+}
+
+/// A runner that said it cannot go on and then hangs as it ends read nothing any more: a
+/// volume that was still handed to it is not blamed for the silence.
+#[test]
+fn a_runner_that_hangs_after_its_failure_blames_no_volume() {
+    let mut h = harness(vec![primary()]);
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let v = volumes(&ops);
+    h.event(&p, ready(&sid));
+    h.event(&p, started(&sid, &v[0].1, 2));
+    let error = "the device was lost".to_string();
+    h.event(
+        &p,
+        Event::Fatal {
+            sid: sid.clone(),
+            error,
+        },
+    );
+    let mut now = 0.0;
+    while h.s.sessions.contains_key(&sid) {
+        now += 20.0;
+        assert!(now < 1000.0, "it is never given up");
+        h.event(&p, Event::Ping);
+        h.at(now);
+    }
+    assert!(h.s.machines.contains_key(&p.pid));
+    assert!(h.s.failures.is_empty(), "{:?}", h.s.failures);
 }
 
 #[test]

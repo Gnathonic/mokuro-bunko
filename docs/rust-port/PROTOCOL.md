@@ -56,7 +56,17 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    A `stalled` or `differs` return fails it at once if the library cannot read its own
    copy of the archive.
 7. `cancel{sid, claim}` records nothing for that claim. `close_session{sid}` finishes
-   accepted volumes and then sends `exit`. Every session ends with exactly one `exit`.
+   the volumes its runner has and then sends `exit`; a volume that had not reached the
+   runner (still downloading, or waiting) is given back with `released` at once.
+   Every session ends with exactly one `exit`, and that settles its books:
+   `exit{unfinished:[…]}` (0.8, additive) names the claims the runner had and did not
+   finish, and only those may be blamed for the end. Every other claim the library still
+   counts in the session goes back to the queue unrecorded, also one it sent before it
+   heard of the end. So the processor does not answer an op for a session that has said
+   its `exit`, nor a volume for one that has said `fatal`. Without the field (an older
+   processor, or a session that was never `ready`) the oldest delivered claim answers, as
+   before. A runner that cannot go on says `fatal` before it lets its models go, so
+   nothing more is sent to it while it does.
 8. The processor is gone when any of these happens: the socket closes, nothing has
    arrived for `SILENCE_SECONDS`, the account check fails (every 15 s), or it
    re-registers under the same name. All its claims then go back to the queue
@@ -93,7 +103,9 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    `needs_owner` that it will not start by itself (its program is missing, may not be
    run, or does not know the command). It answers offered work as while paused, keeps
    the connection, and goes on trying after longer and longer waits (5 s doubled up to
-   5 min; at once 5 min with `needs_owner`); once a worker starts it registers again,
+   5 min; at once 5 min with `needs_owner`). The waits go on across a reconnect: a socket
+   that drops brings no try forward. A try that fails for another reason sends the
+   `availability` again. Once a worker starts it registers again,
    with what that one runs. The library logs it, and shows it in the processor list.
    Older libraries show an ordinary pause.
 
@@ -223,8 +235,9 @@ and it is always there while OCR on this machine is on:
   (`ocr.worker_memory_mb`; default half of the machine's memory from 3 to 12 GB) once it
   is 10 minutes old, or after 250 sessions once it is an hour old, whichever is first. A benchmark in progress
   is waited for. Every session the scheduler has not ended is told to `close` in that
-  worker, which finishes the volumes it has; new sessions, volumes and benchmarks
-  wait. A worker that has read everything and still has a session open 60 s later
+  worker, which finishes the volumes it reads and gives back (`released`) those that had
+  not reached the runner; these, and new sessions, volumes and benchmarks, wait. A worker that has nothing left to read (a pause that takes its volumes back counts
+  too) and still has a session open 60 s later
   (10 min if one of them is still loading its models) is wedged and killed; what waited
   goes on in the next, and no volume is blamed. Its `exit{0}` is not passed on: the session is carried over, opened again in the
   next worker with the volumes that waited, and the scheduler sees one session (a second
@@ -237,7 +250,8 @@ and it is always there while OCR on this machine is on:
   (additive; the scheduler forgets that the session was ready once, so the row's start
   backs off), then its volumes back with `released`, those that still waited included,
   then `exit`. After a session's `fatal` or `spawn_failed` a volume that comes for it is
-  `released` at once. A resume that comes with new work is told to the worker before
+  dropped, and so is any op after its `exit`: they crossed, and the `exit` settles them
+  ("Lifecycle" 7). A resume that comes with new work is told to the worker before
   that work; a pause still comes before the volumes it gives back. The host keeps
   nothing of a claim that is over, however many workers a session goes through.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
@@ -253,7 +267,7 @@ and it is always there while OCR on this machine is on:
     of it, still exiting 2 s on, to reap it) or was killed for that very session is a
     runner that died: `fatal` + `exit` (the
     worker's exit code, or minus its signal, as the returncode; never 0). The scheduler
-    handles it as a local runner crash: the oldest delivered claim gets a failure
+    handles it as a local runner crash: the oldest claim the runner had gets a failure
     record, the others go back unrecorded, and a session that finished nothing is a
     strike (two in a row stop the row on this server for the scan).
   - Any other session gets `spawn_failed` + `exit{1}`: one that was not `ready` had

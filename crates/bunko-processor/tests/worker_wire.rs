@@ -94,6 +94,7 @@ async fn every_frame_round_trips_on_one_line() {
         FromWorker::Event(Event::Exit {
             sid: "s1".into(),
             returncode: Some(-9),
+            unfinished: None,
         }),
         FromWorker::Event(Event::Availability(Availability::default())),
         FromWorker::Event(Event::Released {
@@ -335,7 +336,8 @@ async fn pause_frames_apply_in_order_with_the_ops() {
         worker.event().await,
         Event::Exit {
             sid: "s1".into(),
-            returncode: None
+            returncode: None,
+            unfinished: Some(vec![])
         }
     );
     worker.send(ToWorker::Pause(None)).await;

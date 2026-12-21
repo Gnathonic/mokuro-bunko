@@ -57,7 +57,13 @@
 //!   A session the next child does not start or load for is a failed start: it says
 //!   `spawn_failed`, then gives its volumes back (`released`), then its `exit`. In that
 //!   order: the scheduler hands a session that gave volumes back new ones, unless it
-//!   knows that the session is ending.
+//!   knows that the session is ending. Volumes that had not reached the runner when its
+//!   session was told to close come back at once (`released`) and wait for the next child.
+//! * **What comes too late.** A session's `exit` settles its books: it names the volumes
+//!   the runner had and did not finish (`unfinished`), and the scheduler takes everything
+//!   else it still counts there back unrecorded, whenever it was sent. So an op for a
+//!   session that has said its `exit`, and a volume for one whose runner has failed, is
+//!   dropped here without an answer (`Host::comes_too_late`), in every state.
 //! * **A pause** is told before the volumes it gives back, and its end before the work
 //!   that comes with it.
 //! * **Crash** (the child ends, is killed, or breaks the protocol while Up): the events
@@ -71,7 +77,7 @@
 //!     be reaped), or the one the host killed it for (a cancel it never answered), gets
 //!     `fatal` +
 //!     `exit` (the exit status as the returncode, never 0): the scheduler treats it as a
-//!     runner that died (its oldest volume blamed, a strike);
+//!     runner that died (the oldest volume it had blamed, a strike);
 //!   - every other session gets `spawn_failed` + `exit{1}`: one that was not ready had
 //!     read no volume, and one the host's kill was not about did nothing wrong. This
 //!     server's scheduler blames no volume for it and counts no strike, and backs the
@@ -772,6 +778,12 @@ struct Given {
     failed: bool,
 }
 
+impl Given {
+    fn claims(&self) -> Vec<String> {
+        self.volumes.iter().map(|v| v.claim.clone()).collect()
+    }
+}
+
 /// The child in Up is being replaced: its sessions finish what they have.
 struct Moving {
     /// What the next child takes over: new sessions and benchmarks, and the sessions that
@@ -1166,14 +1178,8 @@ impl Host {
 
     async fn on_op(&mut self, op: Op) {
         let whose = self.options.whose;
-        // Sent before the scheduler heard that its session failed: nobody reads it.
-        if let Op::Volume(v) = &op
-            && self.given.get(&v.sid).is_some_and(|given| given.failed)
-        {
-            self.say(Event::Released {
-                claims: vec![v.claim.clone()],
-            })
-            .await;
+        if self.comes_too_late(&op) {
+            tracing::debug!("dropped {op:?}: its session has ended");
             return;
         }
         match &mut self.phase {
@@ -1240,6 +1246,28 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// Is `op` for a session this host has let go of (its `exit` was said), or work for
+    /// one whose runner failed (its `exit` is to come)? The two crossed. That is the one
+    /// rule for all that comes too late: it is not queued, not handed to a child and not
+    /// answered. The `exit` settles it: whatever that does not name as its runner's goes
+    /// back unrecorded, whenever it was sent ([`Event::Exit`]).
+    fn comes_too_late(&self, op: &Op) -> bool {
+        let (sid, work) = match op {
+            Op::Volume(v) => (&v.sid, true),
+            Op::CloseSession { sid } | Op::Cancel { sid: Some(sid), .. } => (sid, false),
+            _ => return false,
+        };
+        if let Some(given) = self.given.get(sid) {
+            return work && given.failed;
+        }
+        let waits = match &self.phase {
+            Phase::Starting { buffer, .. } | Phase::Leaving { buffer, .. } => opens(buffer, sid),
+            Phase::Up { .. } => self.moving.as_ref().is_some_and(|m| opens(&m.held, sid)),
+            Phase::Down => false,
+        };
+        !waits
     }
 
     /// An op while the child in Up is being replaced: what starts something new, or goes
@@ -1425,11 +1453,7 @@ impl Host {
             // Its runner never started: the row backs off.
             Op::OpenSession { sid, .. } => {
                 self.not_started(&sid, error).await;
-                self.say(Event::Exit {
-                    sid,
-                    returncode: Some(1),
-                })
-                .await;
+                self.say(ended(sid, Some(1), Vec::new())).await;
             }
             Op::Bench(b) => {
                 self.say(Event::Fatal {
@@ -1437,11 +1461,7 @@ impl Host {
                     error,
                 })
                 .await;
-                self.say(Event::Exit {
-                    sid: b.bid,
-                    returncode: Some(1),
-                })
-                .await;
+                self.say(ended(b.bid, Some(1), Vec::new())).await;
             }
             Op::Cancel { .. } | Op::CloseSession { .. } | Op::Heartbeat => {}
         }
@@ -1454,11 +1474,7 @@ impl Host {
         match op {
             Op::OpenSession { sid, .. } => {
                 tracing::info!("session {sid}: paused, not opening it");
-                self.say(Event::Exit {
-                    sid,
-                    returncode: None,
-                })
-                .await;
+                self.say(ended(sid, None, Vec::new())).await;
             }
             Op::Bench(b) => {
                 tracing::info!("benchmark {}: paused, not running it", b.bid);
@@ -1467,11 +1483,7 @@ impl Host {
                     error: crate::session::PAUSED.to_string(),
                 })
                 .await;
-                self.say(Event::Exit {
-                    sid: b.bid,
-                    returncode: None,
-                })
-                .await;
+                self.say(ended(b.bid, None, Vec::new())).await;
             }
             _ => {}
         }
@@ -1629,6 +1641,7 @@ impl Host {
             Event::Exit {
                 sid,
                 returncode: Some(0),
+                ..
             } if self.moving.is_some()
                 && self
                     .given
@@ -1644,12 +1657,30 @@ impl Host {
                 }
                 self.say(event).await;
             }
+            // Its sessions were told to close: what they gave back never reached a runner.
+            // It waits for the next child, but for a session that does not go on there
+            // (and while paused all of it goes back to the scheduler).
+            Event::Released { claims } if self.moving.is_some() && self.told_pause.is_none() => {
+                let claims = self.wait_for_the_next(claims);
+                if !claims.is_empty() {
+                    self.say(Event::Released { claims }).await;
+                }
+            }
             Event::Fatal { sid, error } | Event::SpawnFailed { sid, error, .. }
                 if self.carried.contains(&sid) =>
             {
                 self.not_started(&sid, error).await;
             }
             _ => self.say(event).await,
+        }
+    }
+
+    /// The claims a session's runner had when its child went, and did not finish (none, if
+    /// it had failed before: what was sent to it since was read by nobody).
+    fn had(&self, sid: &str) -> Vec<String> {
+        match self.given.get(sid) {
+            Some(given) if !given.failed => given.claims(),
+            _ => Vec::new(),
         }
     }
 
@@ -1675,7 +1706,7 @@ impl Host {
         if self.carried.remove(sid) {
             claims = waiting;
             if let Some(given) = self.given.get(sid) {
-                claims.extend(given.volumes.iter().map(|v| v.claim.clone()));
+                claims.extend(given.claims());
             }
         }
         if let Some(moving) = &mut self.moving {
@@ -1726,11 +1757,15 @@ impl Host {
                 if let Some(given) = self.given.get_mut(sid) {
                     given.failed = true;
                 }
+                // Nothing may be left to read now (`bound_close`).
+                self.something_ended |= self.moving.is_some();
             }
             Event::Released { claims } => {
                 for given in self.given.values_mut() {
                     given.volumes.retain(|v| !claims.contains(&v.claim));
                 }
+                // By a pause: nothing may be left to read now (`bound_close`).
+                self.something_ended |= self.moving.is_some();
             }
             Event::Availability(a) => {
                 self.said = (*a != Availability::default()).then(|| a.clone());
@@ -1829,7 +1864,9 @@ impl Host {
     /// only let their models go. That is bounded as a cancelled session's end is (one
     /// stuck in a driver would hold the next child back for ever).
     fn bound_close(&mut self) {
-        let read = self.open_bids.is_empty() && self.given.values().all(|g| g.volumes.is_empty());
+        // (A runner that failed reads no more, whatever was still sent to it.)
+        let done = |g: &Given| g.failed || g.volumes.is_empty();
+        let read = self.open_bids.is_empty() && self.given.values().all(done);
         let wait = if self.open_sids.iter().all(|sid| self.ready.contains(sid)) {
             self.options.cancel_wait
         } else {
@@ -1887,7 +1924,7 @@ impl Host {
             && !given.volumes.is_empty()
         {
             a.event(&Event::Released {
-                claims: given.volumes.iter().map(|v| v.claim.clone()).collect(),
+                claims: given.claims(),
             });
         }
         self.carried.insert(sid.clone());
@@ -1898,6 +1935,39 @@ impl Host {
         held.extend(given.volumes.into_iter().map(Op::Volume));
         held.append(&mut moving.held);
         moving.held = held;
+    }
+
+    /// Volumes the child being replaced gave back unread: those of the sessions that go on
+    /// in the next one join what waits for it. Returns the others.
+    fn wait_for_the_next(&mut self, claims: Vec<String>) -> Vec<String> {
+        let Some(moving) = &mut self.moving else {
+            return claims;
+        };
+        let (mut waiting, mut taken) = (Vec::new(), Vec::new());
+        for given in self.given.values_mut().filter(|g| !g.ending && !g.failed) {
+            for volume in std::mem::take(&mut given.volumes) {
+                if claims.contains(&volume.claim) {
+                    taken.push(volume.claim.clone());
+                    waiting.push(Op::Volume(volume));
+                } else {
+                    given.volumes.push(volume);
+                }
+            }
+        }
+        if !taken.is_empty() {
+            // Before what came later. (Its session is put before them all when it ends.)
+            waiting.append(&mut moving.held);
+            moving.held = waiting;
+            // Nothing may be left to read now (`bound_close`).
+            self.something_ended = true;
+            if let Some(a) = &self.options.activity {
+                a.event(&Event::Released {
+                    claims: taken.clone(),
+                });
+            }
+        }
+        let others = claims.into_iter().filter(|c| !taken.contains(c));
+        others.collect()
     }
 
     /// Say that the sessions waiting for the next child are alive.
@@ -2363,11 +2433,7 @@ impl Host {
             let waiting = waiting.collect();
             self.not_started(&id, error.clone()).await;
             self.give_back(&id, waiting).await;
-            self.say(Event::Exit {
-                sid: id,
-                returncode: Some(1),
-            })
-            .await;
+            self.say(ended(id, Some(1), Vec::new())).await;
         }
     }
 
@@ -2380,13 +2446,15 @@ impl Host {
         if self.moving.is_some() {
             // Those that had finished what this child was given go on in the next one: the
             // volumes they still have waited here, and none of them was read.
-            let finished: Vec<String> = self
+            let mut finished: Vec<String> = self
                 .given
                 .iter()
                 .filter(|(_, given)| !given.ending && !given.failed && given.volumes.is_empty())
                 .map(|(sid, _)| sid.clone())
                 .collect();
-            for sid in finished {
+            // (Each is put before the last.)
+            finished.sort();
+            for sid in finished.into_iter().rev() {
                 self.carry_over(sid);
             }
         }
@@ -2435,13 +2503,8 @@ impl Host {
         let cancelled = std::mem::take(&mut self.wedged_by);
         let results = self.options.results_dir.clone();
         let unfinished = |sid: &String| {
-            let given = self.given.get(sid).into_iter();
-            (
-                sid.clone(),
-                given
-                    .flat_map(|g| g.volumes.iter().map(|v| v.claim.clone()))
-                    .collect::<Vec<_>>(),
-            )
+            let given = self.given.get(sid);
+            (sid.clone(), given.map(Given::claims).unwrap_or_default())
         };
         let scratch: Vec<_> = sids.iter().map(unfinished).collect();
         let benches = bids.clone();
@@ -2471,16 +2534,19 @@ impl Host {
             }
             self.down().await;
             for sid in sids.into_iter().chain(bids) {
-                self.say(Event::Exit {
-                    sid,
-                    returncode: None,
-                })
-                .await;
+                self.say(ended(sid, None, Vec::new())).await;
             }
             return;
         }
         self.down().await;
         for sid in sids {
+            // What its runner read may have brought the worker down, blamed or not: the
+            // scheduler does not hand it out again at once. (Looked up before the failure
+            // is said, which settles the session.)
+            let had = match ready.contains(&sid) {
+                true => self.had(&sid),
+                false => Vec::new(),
+            };
             if blamed(&sid) {
                 self.say(Event::Fatal {
                     sid: sid.clone(),
@@ -2488,25 +2554,20 @@ impl Host {
                 })
                 .await;
                 self.give_back(&sid, Vec::new()).await;
-                self.say(Event::Exit {
-                    sid,
-                    returncode: Some(status.returncode()),
-                })
-                .await;
+                self.say(ended(sid, Some(status.returncode()), had)).await;
                 continue;
             }
-            let error = if ready.contains(&sid) {
-                format!("{error}, not because of this session")
-            } else {
-                format!("{error} before this session was ready")
-            };
-            self.not_started(&sid, error).await;
+            // (One whose runner had failed has said why it ends.)
+            if !self.given.get(&sid).is_some_and(|given| given.failed) {
+                let error = if ready.contains(&sid) {
+                    format!("{error}, not because of this session")
+                } else {
+                    format!("{error} before this session was ready")
+                };
+                self.not_started(&sid, error).await;
+            }
             self.give_back(&sid, Vec::new()).await;
-            self.say(Event::Exit {
-                sid,
-                returncode: Some(1),
-            })
-            .await;
+            self.say(ended(sid, Some(1), had)).await;
         }
         for bid in bids {
             self.say(Event::Fatal {
@@ -2514,11 +2575,7 @@ impl Host {
                 error: error.clone(),
             })
             .await;
-            self.say(Event::Exit {
-                sid: bid,
-                returncode: Some(1),
-            })
-            .await;
+            self.say(ended(bid, Some(1), Vec::new())).await;
         }
     }
 
@@ -2566,6 +2623,16 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1 << 30)
 }
 
+/// The `exit` of a session or benchmark the host ends itself; `had`: the claims its child
+/// had and did not finish.
+fn ended(sid: String, returncode: Option<i32>, had: Vec<String>) -> Event {
+    Event::Exit {
+        sid,
+        returncode,
+        unfinished: Some(had),
+    }
+}
+
 /// Is `op` about session or benchmark `id`?
 fn is_about(op: &Op, id: &str) -> bool {
     match op {
@@ -2598,17 +2665,11 @@ fn has_volumes(ops: &[Op], id: &str) -> bool {
 fn queue_behind(ops: &mut Vec<Op>, op: Op) -> Vec<Event> {
     let (id, end) = match &op {
         Op::CloseSession { sid } if opens(ops, sid) && !has_volumes(ops, sid) => {
-            let end = vec![Event::Exit {
-                sid: sid.clone(),
-                returncode: Some(0),
-            }];
+            let end = vec![ended(sid.clone(), Some(0), Vec::new())];
             (sid.clone(), end)
         }
         Op::Cancel { sid: Some(sid), .. } if opens(ops, sid) => {
-            let end = vec![Event::Exit {
-                sid: sid.clone(),
-                returncode: None,
-            }];
+            let end = vec![ended(sid.clone(), None, Vec::new())];
             (sid.clone(), end)
         }
         Op::Cancel { bid: Some(bid), .. } if benches(ops, bid) => {
@@ -2617,10 +2678,7 @@ fn queue_behind(ops: &mut Vec<Op>, op: Op) -> Vec<Event> {
                     sid: bid.clone(),
                     error: "cancelled".into(),
                 },
-                Event::Exit {
-                    sid: bid.clone(),
-                    returncode: Some(1),
-                },
+                ended(bid.clone(), Some(1), Vec::new()),
             ];
             (bid.clone(), end)
         }
@@ -2947,18 +3005,85 @@ mod tests {
         }
     }
 
-    /// Everything a host keeps, counted.
-    fn kept(host: &Host) -> [usize; 8] {
-        [
-            host.open_sids.len(),
-            host.open_bids.len(),
-            host.ready.len(),
-            host.wedged_by.len(),
-            host.given.len(),
-            host.given.values().map(|g| g.volumes.len()).sum(),
-            host.carried.len(),
-            host.moving.as_ref().map_or(0, |m| m.held.len()),
-        ]
+    /// Everything a host keeps, counted. Taken apart to the last field, here and below: a
+    /// new one does not compile until it is counted, or said to keep nothing.
+    fn kept(host: &Host) -> Vec<usize> {
+        let Host {
+            spawn: _,
+            options: _,
+            events,
+            ops,
+            changed: _,
+            first: _,
+            registered: _,
+            child_bench_modes,
+            told_pause: _,
+            told_library: _,
+            said: _,
+            open_sids,
+            open_bids,
+            ready,
+            wedged_by,
+            given,
+            carried,
+            opened,
+            something_ended: _,
+            moving,
+            last_exit: _,
+            lingering,
+            phase,
+            ended: _,
+        } = host;
+        let mut kept = vec![
+            events.max_capacity() - events.capacity(),
+            ops.len(),
+            child_bench_modes.len(),
+            open_sids.len(),
+            open_bids.len(),
+            ready.len(),
+            wedged_by.len(),
+            given.len(),
+            carried.len(),
+            *opened as usize,
+            usize::from(lingering.is_some()),
+        ];
+        for given in given.values() {
+            let Given {
+                generation: _,
+                volumes,
+                ending: _,
+                failed: _,
+            } = given;
+            kept.push(volumes.len());
+        }
+        kept.push(moving.as_ref().map_or(0, |moving| {
+            let Moving {
+                held,
+                alive_at: _,
+                close_by: _,
+            } = moving;
+            held.len()
+        }));
+        kept.push(match phase {
+            Phase::Down => 0,
+            Phase::Up {
+                child: _,
+                idle_since: _,
+            } => 0,
+            Phase::Starting {
+                child: _,
+                buffer,
+                spawn_at: _,
+                hello_by: _,
+            }
+            | Phase::Leaving {
+                child: _,
+                buffer,
+                kill_at: _,
+                replaced: _,
+            } => buffer.len(),
+        });
+        kept
     }
 
     /// One session that goes on through 1,000 workers leaves nothing behind in the host:
@@ -3008,9 +3133,10 @@ mod tests {
                     .iter()
                     .any(|e| matches!(e, Event::VolumeDone { id, .. } if *id == claim));
             }
-            after_one.get_or_insert_with(|| kept(&host));
+            let now = kept(&host);
+            let after_one = after_one.get_or_insert_with(|| now.clone());
+            assert_eq!(now, *after_one, "after {n} workers");
         }
         assert_eq!(spawner.0.load(Ordering::SeqCst), 1000);
-        assert_eq!(Some(kept(&host)), after_one);
     }
 }
