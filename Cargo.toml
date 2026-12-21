@@ -49,7 +49,7 @@ bcrypt = "0.17"
 rand = "0.9"
 sha2 = "0.10"
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }
 parking_lot = "0.12"
 zip = { version = "9", default-features = false, features = ["deflate"] }

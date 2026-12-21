@@ -518,7 +518,7 @@ name = "bunko-dav"
 version = "0.7.12"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunko-core",
  "bytes",
  "crc32fast",
@@ -549,7 +549,7 @@ name = "bunko-db"
 version = "0.7.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "bunko-core",
  "chrono",
@@ -571,7 +571,7 @@ name = "bunko-engines"
 version = "0.7.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunko-layout",
  "bunko-ocr",
  "bunko-processor",
@@ -640,7 +640,7 @@ name = "bunko-ocr"
 version = "0.7.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunko-thumb",
  "crc32fast",
  "flate2",
@@ -665,7 +665,7 @@ name = "bunko-processor"
 version = "0.7.12"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunko-control",
  "bunko-proto",
  "bunko-sched",
@@ -727,7 +727,7 @@ version = "0.7.12"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunko-control",
  "bunko-core",
  "bunko-dav",
@@ -782,7 +782,7 @@ dependencies = [
 name = "bunko-thumb"
 version = "0.7.12"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "image",
  "jxl",
  "jxl-image-rs-integration",
@@ -842,7 +842,7 @@ dependencies = [
 name = "bunko-update"
 version = "0.7.12"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunko-core",
  "bunko-proto",
  "ed25519-dalek",
@@ -5821,7 +5821,7 @@ name = "xtask"
 version = "0.7.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunko-update",
  "clap",
  "ed25519-dalek",
