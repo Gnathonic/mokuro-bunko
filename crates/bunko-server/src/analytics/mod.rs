@@ -15,6 +15,7 @@
 //! stored stays viewable.
 
 pub mod api;
+mod aside;
 mod body;
 pub mod classify;
 pub mod clients;
@@ -30,6 +31,7 @@ pub mod popular;
 pub mod principal;
 pub mod reading;
 
+pub use aside::moved_aside;
 pub use gauges::Gauges;
 pub use layer::layer;
 
@@ -133,95 +135,6 @@ pub(crate) struct Inner {
     task: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
 }
 
-/// Move a damaged `analytics.sqlite` and its `-wal`/`-shm` to
-/// `analytics.sqlite.broken-<ts>[-<n>]` (never over an earlier one), so the new file
-/// inherits none of them. Returns the new name of the main file.
-fn move_aside(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let ts = now_s();
-    let mut n = 0u32;
-    let aside = loop {
-        let base = if n == 0 {
-            format!("{name}.broken-{ts}")
-        } else {
-            format!("{name}.broken-{ts}-{n}")
-        };
-        let candidate = path.with_file_name(&base);
-        let taken = ["", "-wal", "-shm"]
-            .iter()
-            .any(|s| bunko_store::fs::exists(path.with_file_name(format!("{base}{s}"))));
-        if !taken {
-            break candidate;
-        }
-        n += 1;
-        if n > 1000 {
-            return Err(std::io::Error::other("no free name to move it to"));
-        }
-    };
-    let aside_name = aside
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    bunko_store::fs::rename(path, &aside)?;
-    for side in ["-wal", "-shm"] {
-        let from = path.with_file_name(format!("{name}{side}"));
-        if bunko_store::fs::exists(&from) {
-            bunko_store::fs::rename(&from, path.with_file_name(format!("{aside_name}{side}")))?;
-        }
-    }
-    Ok(aside)
-}
-
-/// When `name` is one of the files [`move_aside`] makes of `file` (the main file, its
-/// `-wal` or its `-shm`): the epoch seconds it was moved aside.
-fn moved_aside_at(file: &str, name: &str) -> Option<i64> {
-    let rest = name.strip_prefix(file)?.strip_prefix(".broken-")?;
-    let rest = rest
-        .strip_suffix("-wal")
-        .or_else(|| rest.strip_suffix("-shm"))
-        .unwrap_or(rest);
-    let (ts, n) = rest.split_once('-').unwrap_or((rest, "0"));
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    (digits(ts) && digits(n)).then(|| ts.parse().ok()).flatten()
-}
-
-/// Delete what [`move_aside`] kept beside `path` once it was moved aside `ip_days` or
-/// more ago: a damaged file holds raw IPs and the salt like the live one, so it is kept
-/// no longer than the live file keeps its raw IPs. Returns how many files went.
-fn remove_old_moved_aside(path: &std::path::Path, now_s: i64, ip_days: u32) -> usize {
-    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
-        return 0;
-    };
-    let file = file.to_string_lossy();
-    let Ok(entries) = bunko_store::fs::read_dir(dir) else {
-        return 0;
-    };
-    let cut = now_s - i64::from(ip_days) * 86_400;
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !moved_aside_at(&file, &name).is_some_and(|at| at <= cut) {
-            continue;
-        }
-        match bunko_store::fs::remove_file(entry.path()) {
-            Ok(()) => removed += 1,
-            Err(e) => tracing::warn!(
-                "[ANALYTICS] cannot delete {} (a damaged analytics file older than the IP retention): {e}",
-                entry.path().display()
-            ),
-        }
-    }
-    if removed > 0 {
-        tracing::info!(
-            "[ANALYTICS] deleted {removed} damaged analytics file(s) moved aside more than {ip_days} days ago (they held raw IPs)"
-        );
-    }
-    removed
-}
-
 /// Epoch seconds now.
 pub fn now_s() -> i64 {
     SystemTime::now()
@@ -250,7 +163,7 @@ fn retention_of(cfg: &AnalyticsConfig) -> Retention {
 impl Analytics {
     /// Open `analytics.sqlite` beside the main database. A damaged file (SQLite says
     /// corrupt or not a database, or `quick_check` fails) is moved aside with its
-    /// `-wal` and `-shm` and made again; a healthy file that cannot be opened now
+    /// `-wal` and `-shm` (never deleted) and made again; a healthy file that cannot be opened now
     /// (locked by another process, read-only, unreachable) stays where it is, and the
     /// analytics live in memory for this run (logged), as they do when even a new file
     /// cannot be made: the server never fails to start over its analytics. Only a
@@ -270,25 +183,10 @@ impl Analytics {
         };
         let db = match AnalyticsDb::open(&path) {
             Ok(db) => db,
-            Err(first) if first.is_corrupt() => {
-                let moved = move_aside(&path);
-                match &moved {
-                    Ok(aside) => tracing::warn!(
-                        "[ANALYTICS] {} is damaged ({first}); moved it to {} and starting a new one",
-                        path.display(),
-                        aside.display()
-                    ),
-                    Err(e) => tracing::warn!(
-                        "[ANALYTICS] {} is damaged ({first}) and cannot be moved aside ({e})",
-                        path.display()
-                    ),
-                }
-                match moved.map(|_| AnalyticsDb::open(&path)) {
-                    Ok(Ok(db)) => db,
-                    Ok(Err(e)) => in_memory(&format!("cannot be made either ({e})"))?,
-                    Err(_) => in_memory("stays as it is")?,
-                }
-            }
+            Err(e) if e.is_corrupt() => match aside::replace_damaged(&path, now_s()) {
+                Ok(db) => db,
+                Err(why) => in_memory(&why)?,
+            },
             Err(e) => in_memory(&format!(
                 "cannot be opened ({e}); it is left as it is, its history untouched"
             ))?,
@@ -463,15 +361,7 @@ impl Analytics {
     pub async fn maintain_at(&self, now_s: i64) -> anyhow::Result<MaintainStats> {
         let db = self.0.db.clone();
         let retention = retention_of(&self.config());
-        let path = self
-            .0
-            .deps
-            .core
-            .layout
-            .database()
-            .with_file_name(bunko_db::analytics::FILE_NAME);
         Ok(bunko_core::mem::spawn_blocking(move || {
-            remove_old_moved_aside(&path, now_s, retention.ip_days);
             let stats = db.maintain(now_s, &retention)?;
             // The prune may have been the biggest write of the day: cut the WAL.
             db.checkpoint()?;

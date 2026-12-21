@@ -31,6 +31,7 @@ pub mod host;
 pub mod library;
 mod maintain;
 pub mod reading;
+mod retain;
 pub mod summary;
 pub mod traffic;
 
@@ -39,6 +40,7 @@ pub use maintain::{MaintainStats, Retention};
 use crate::error::{DbError, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use rand::Rng;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -154,28 +156,45 @@ pub struct AnalyticsTx<'a> {
     pub(crate) conn: &'a Connection,
 }
 
-fn open_connection(path: &Path) -> Result<Connection> {
+/// Closing the last connection makes SQLite delete the `-wal`. Not so before the file
+/// proved sound: a damaged one is moved aside with all that belongs to it.
+const KEEP_WAL: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+/// A connection that leaves the `-wal` when it closes ([`KEEP_WAL`]).
+fn open_connection(path: &Path, busy: Duration) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags)?;
+    // From the first statement on: that one already reads the file.
+    conn.set_db_config(KEEP_WAL, true)?;
     conn.set_prepared_statement_cache_capacity(64);
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.busy_timeout(busy)?;
     conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
     Ok(conn)
 }
 
 impl AnalyticsDb {
     /// Open (creating if needed) `path`: WAL, `synchronous=NORMAL`, every area's DDL,
-    /// the salt, and the read pool. Waits a few seconds for a predecessor that is still
-    /// ending, as the main database does.
+    /// the salt, and the read pool. Tries again for a few seconds when the `-shm`
+    /// file cannot be used yet, as the main database does.
     pub fn open(path: impl AsRef<Path>) -> Result<AnalyticsDb> {
         let path = path.as_ref();
-        crate::database::retry_open(path, || Self::open_once(path))
+        crate::database::retry_open(path, |wait| {
+            let db = Self::open_once(path, wait.unwrap_or(BUSY_TIMEOUT).min(BUSY_TIMEOUT))?;
+            if wait.is_some() {
+                db.writer.lock().busy_timeout(BUSY_TIMEOUT)?;
+                for reader in db.readers.lock().iter() {
+                    reader.busy_timeout(BUSY_TIMEOUT)?;
+                }
+            }
+            Ok(db)
+        })
     }
 
-    fn open_once(path: &Path) -> Result<AnalyticsDb> {
+    /// `busy`: the longest to wait for each lock.
+    fn open_once(path: &Path, busy: Duration) -> Result<AnalyticsDb> {
         let path = path.to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
@@ -183,7 +202,7 @@ impl AnalyticsDb {
                 source,
             })?;
         }
-        let writer = open_connection(&path)?;
+        let writer = open_connection(&path, busy)?;
         writer.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         writer.pragma_update(None, "synchronous", "NORMAL")?;
         writer.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
@@ -193,9 +212,11 @@ impl AnalyticsDb {
         }
         let mut readers = Vec::with_capacity(READERS);
         let salt = init(&writer)?;
+        writer.set_db_config(KEEP_WAL, false)?;
         for _ in 0..READERS {
-            let conn = open_connection(&path)?;
+            let conn = open_connection(&path, busy)?;
             conn.pragma_update(None, "query_only", true)?;
+            conn.set_db_config(KEEP_WAL, false)?;
             readers.push(conn);
         }
         Ok(AnalyticsDb {
@@ -209,7 +230,8 @@ impl AnalyticsDb {
     }
 
     /// A database that lives in memory only (reads share the writer): the fallback when
-    /// the file cannot be opened, and tests.
+    /// the file cannot be opened, and tests. Its upkeep keeps dated rows for a day only
+    /// (`retain::prune_in_memory`).
     pub fn open_in_memory() -> Result<AnalyticsDb> {
         let writer = Connection::open_in_memory()?;
         let salt = init(&writer)?;

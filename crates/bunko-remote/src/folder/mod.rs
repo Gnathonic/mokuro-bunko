@@ -404,7 +404,7 @@ fn ceil_to(t: SystemTime, g: i64) -> SystemTime {
 /// Rename `from` to `to` unless `to` exists (in any spelling the filesystem folds to
 /// it): `AlreadyExists` then. Without a no-replace rename: a file is hard-linked then
 /// unlinked; a folder (or a filesystem without links) is checked, then renamed.
-pub(crate) fn rename_new(from: &Path, to: &Path, is_dir: bool) -> std::io::Result<()> {
+pub fn rename_new(from: &Path, to: &Path, is_dir: bool) -> std::io::Result<()> {
     if fsops::rename_noreplace(from, to)? {
         return Ok(());
     }

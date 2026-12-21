@@ -6,12 +6,18 @@
 - **On Windows, a server started without the tray came back only most of the time after a
   restart** (another library chosen, an update applied). The new server could meet its
   database while the old one was still closing it, and stopped with "disk I/O error". It
-  now waits a few seconds for the old one to be gone.
+  now tries again for a few seconds.
 - **Open sign-up can no longer be used to fill the server.** Accounts opened without an
   invite are limited per client address and for the whole server, and in `approval` mode
   no more than 100 accounts wait for you at a time. No account is ever removed by this.
 - **Signing in with very long made-up names no longer takes memory** until the attempts
   are forgotten.
+- **A file moved aside as damaged is no longer deleted.** When `analytics.sqlite` cannot
+  be read, the server renames it and starts a new one. It used to delete the renamed file
+  after a while, and any other file with such a name; now `mokuro-bunko doctor` lists them
+  with their size and you decide. Two servers starting at once no longer both move it.
+- **Analytics kept in memory** (when their file cannot be opened) no longer fill it: a day
+  or two of traffic stays, whatever the retention settings say.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

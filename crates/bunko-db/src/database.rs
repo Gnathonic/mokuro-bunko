@@ -123,50 +123,104 @@ const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 /// Prepared statement cache per connection (default 16 thrashes on ~35+ distinct queries).
 const STMT_CACHE_CAPACITY: usize = 64;
 
-/// How long an open keeps trying while another process is letting go of the files.
+/// The longest an open takes over errors that may pass ([`may_pass`]), its last try and
+/// what that waits for locks included.
 const OPEN_RETRY_FOR: Duration = Duration::from_secs(5);
 const OPEN_RETRY_EVERY: Duration = Duration::from_millis(75);
+/// Less time than this is not worth another try.
+const OPEN_RETRY_LEAST: Duration = Duration::from_millis(200);
 
-/// Is `e` what an open meets while the process that had the files open is still ending?
-/// On Windows its mapped `-shm` file cannot be cut to a size until that process is gone
-/// (`SQLITE_IOERR_TRUNCATE`); the shared-memory codes are the same moment met one step
-/// earlier or later.
-fn is_still_held(e: &DbError) -> bool {
+/// Is `e` an I/O error an open may get over by trying again? These are the codes of the
+/// `-shm` file (it cannot be cut to a size, opened, sized, locked or mapped). On Windows
+/// an open meets them while another process still has that file mapped, as a server that
+/// is ending does; the codes themselves do not say why.
+fn may_pass(e: &DbError) -> bool {
     use rusqlite::ffi;
-    matches!(e, DbError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) if matches!(
-        err.extended_code,
-        ffi::SQLITE_IOERR_TRUNCATE
-            | ffi::SQLITE_IOERR_SHMOPEN
-            | ffi::SQLITE_IOERR_SHMSIZE
-            | ffi::SQLITE_IOERR_SHMLOCK
-            | ffi::SQLITE_IOERR_SHMMAP
-    ))
+    sqlite_code(e).is_some_and(|code| {
+        matches!(
+            code,
+            ffi::SQLITE_IOERR_TRUNCATE
+                | ffi::SQLITE_IOERR_SHMOPEN
+                | ffi::SQLITE_IOERR_SHMSIZE
+                | ffi::SQLITE_IOERR_SHMLOCK
+                | ffi::SQLITE_IOERR_SHMMAP
+        )
+    })
 }
 
-/// Run `open`, a whole open that makes its own connections, again for a few seconds while
-/// it fails with [`is_still_held`]: a restarted server starts before the old one is gone.
+/// SQLite's extended result code of `e`.
+fn sqlite_code(e: &DbError) -> Option<i32> {
+    match e {
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => Some(err.extended_code),
+        _ => None,
+    }
+}
+
+/// Run `open`, a whole open that makes its own connections, again for up to
+/// [`OPEN_RETRY_FOR`] while it fails with an error that [`may_pass`]. `open` is given
+/// `None` the first time, then the longest it may wait for each lock.
 /// [`Database::retry`] is no help here: it waits out locks, and the first statement of a
 /// new connection already fails.
-pub(crate) fn retry_open<T>(path: &Path, mut open: impl FnMut() -> Result<T>) -> Result<T> {
-    let deadline = Instant::now() + OPEN_RETRY_FOR;
-    let mut waiting = false;
+pub(crate) fn retry_open<T>(
+    path: &Path,
+    open: impl FnMut(Option<Duration>) -> Result<T>,
+) -> Result<T> {
+    let pause = |d| {
+        #[cfg(test)]
+        tests::while_waiting();
+        std::thread::sleep(d);
+    };
+    retry_open_by(path, Instant::now, pause, open)
+}
+
+/// [`retry_open`] by the clock `now` and the sleep `pause`.
+fn retry_open_by<T>(
+    path: &Path,
+    now: impl Fn() -> Instant,
+    mut pause: impl FnMut(Duration),
+    mut open: impl FnMut(Option<Duration>) -> Result<T>,
+) -> Result<T> {
+    let started = now();
+    let mut tries = 1;
+    let mut last = match open(None) {
+        Err(e) if may_pass(&e) => e,
+        other => return other,
+    };
+    let code = |e: &DbError| sqlite_code(e).unwrap_or_default();
+    let first = (last.to_string(), code(&last));
+    tracing::info!(
+        "{} cannot be opened yet ({}, SQLite code {}); trying again for up to {} s",
+        path.display(),
+        first.0,
+        first.1,
+        OPEN_RETRY_FOR.as_secs()
+    );
     loop {
-        match open() {
-            Err(e) if is_still_held(&e) && Instant::now() < deadline => {
-                if !waiting {
-                    waiting = true;
-                    tracing::info!(
-                        "{} is still held by a process that is ending ({e}); waiting for it",
-                        path.display()
-                    );
-                }
-                #[cfg(test)]
-                tests::while_waiting();
-                std::thread::sleep(OPEN_RETRY_EVERY);
+        let spent = now().saturating_duration_since(started) + OPEN_RETRY_EVERY;
+        let left = OPEN_RETRY_FOR.saturating_sub(spent);
+        if left < OPEN_RETRY_LEAST {
+            break;
+        }
+        pause(OPEN_RETRY_EVERY);
+        tries += 1;
+        // An open takes the write lock twice (WAL mode, then the schema).
+        match open(Some(left / 2)) {
+            Err(e) if may_pass(&e) => last = e,
+            Err(e) => {
+                last = e;
+                break;
             }
-            other => return other,
+            done => return done,
         }
     }
+    tracing::warn!(
+        "{} could not be opened in {tries} tries: first {} (SQLite code {}), last {last} (SQLite code {})",
+        path.display(),
+        first.0,
+        first.1,
+        code(&last)
+    );
+    Err(last)
 }
 
 fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<Connection> {
@@ -188,11 +242,31 @@ impl Database {
     }
 
     /// Open (creating if needed) the database at `path`, bring its schema up to date
-    /// (every 0.5.2 migration step, idempotently) and open the read pool. Waits a few
-    /// seconds for a predecessor that is still ending ([`retry_open`]).
+    /// (every 0.5.2 migration step, idempotently) and open the read pool. Tries again for
+    /// a few seconds when the `-shm` file cannot be used yet ([`retry_open`]).
     pub fn open_with(path: impl AsRef<Path>, options: &DbOptions) -> Result<Database> {
         let path = path.as_ref();
-        retry_open(path, || Self::open_once(path, options))
+        retry_open(path, |wait| {
+            let Some(wait) = wait else {
+                return Self::open_once(path, options);
+            };
+            // A second try: no longer for a lock than what is left of the time.
+            let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+            let db = Self::open_once(
+                path,
+                &DbOptions {
+                    busy_timeout_ms: options.busy_timeout_ms.min(wait_ms),
+                    lock_retries: 1,
+                    ..options.clone()
+                },
+            )?;
+            db.configure(
+                Some(options.busy_timeout_ms),
+                Some(options.lock_retries),
+                None,
+            )?;
+            Ok(db)
+        })
     }
 
     fn open_once(path: &Path, options: &DbOptions) -> Result<Database> {
@@ -476,8 +550,10 @@ pub(crate) mod tests {
     pub(crate) fn while_waiting() {
         IN_THE_WAY.with_borrow_mut(|(file, waits)| {
             *waits += 1;
-            if *waits == 3 {
-                std::fs::remove_file(file.take().unwrap()).unwrap();
+            if *waits == 3
+                && let Some(file) = file.take()
+            {
+                std::fs::remove_file(file).unwrap();
             }
         });
     }
@@ -510,8 +586,94 @@ pub(crate) mod tests {
         shm_in_the_way(&path);
         let db = Database::open_with(&path, &quick()).unwrap();
         assert_eq!(waits(), 3);
+        // The short lock waits were the retry's only.
+        assert_eq!(db.live_busy_timeout_ms().unwrap(), 5000);
+        assert_eq!(db.lock_retries(), DbOptions::default().lock_retries);
         db.log_audit_event(&crate::NewAuditEvent::new("probe"))
             .unwrap();
+    }
+
+    fn io_error(code: i32) -> DbError {
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ))
+    }
+
+    /// [`retry_open_by`] on a clock only its pauses and `open` move: the result, how often
+    /// it tried, and the time it took.
+    fn retried(
+        mut open: impl FnMut(u32, Option<Duration>, &mut Duration) -> Result<()>,
+    ) -> (Result<()>, u32, Duration) {
+        let (start, spent) = (Instant::now(), std::cell::Cell::new(Duration::ZERO));
+        let mut tries = 0;
+        let r = retry_open_by(
+            Path::new("m.db"),
+            || start + spent.get(),
+            |d| spent.set(spent.get() + d),
+            |wait| {
+                tries += 1;
+                let mut took = Duration::ZERO;
+                let r = open(tries, wait, &mut took);
+                spent.set(spent.get() + took);
+                r
+            },
+        );
+        (r, tries, spent.get())
+    }
+
+    /// An error that stays is returned, the last one met, once the time is up.
+    #[test]
+    fn an_open_that_keeps_failing_gives_up_in_time() {
+        use rusqlite::ffi::{SQLITE_IOERR_SHMMAP, SQLITE_IOERR_TRUNCATE};
+        let (r, tries, took) = retried(|n, wait, _| {
+            assert_eq!(wait.is_none(), n == 1, "only the first try is unbounded");
+            Err(io_error(if n == 1 {
+                SQLITE_IOERR_TRUNCATE
+            } else {
+                SQLITE_IOERR_SHMMAP
+            }))
+        });
+        assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_SHMMAP));
+        assert!(tries > 50, "{tries}");
+        assert!(
+            took > OPEN_RETRY_FOR / 2 && took <= OPEN_RETRY_FOR,
+            "{took:?}"
+        );
+        // A try that waits for both locks as long as it may keeps to the time as well.
+        let (r, _, took) = retried(|_, wait, took| {
+            *took = wait.unwrap_or_default() * 2;
+            Err(io_error(SQLITE_IOERR_TRUNCATE))
+        });
+        assert!(r.is_err());
+        assert!(took <= OPEN_RETRY_FOR, "{took:?}");
+    }
+
+    #[test]
+    fn an_open_stops_at_an_error_that_does_not_pass() {
+        use rusqlite::ffi::{SQLITE_IOERR_SHMOPEN, SQLITE_IOERR_WRITE, SQLITE_NOTADB};
+        let (r, tries, _) = retried(|n, _, _| {
+            Err(io_error(if n < 3 {
+                SQLITE_IOERR_SHMOPEN
+            } else {
+                SQLITE_NOTADB
+            }))
+        });
+        assert!(r.unwrap_err().is_corrupt());
+        assert_eq!(tries, 3);
+        let (r, tries, took) = retried(|_, _, _| Err(io_error(SQLITE_IOERR_WRITE)));
+        assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_WRITE));
+        assert_eq!((tries, took), (1, Duration::ZERO));
+    }
+
+    #[test]
+    fn an_open_gets_over_an_error_that_passes() {
+        let (r, tries, took) = retried(|n, _, _| match n {
+            1..=4 => Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMSIZE)),
+            _ => Ok(()),
+        });
+        r.unwrap();
+        assert_eq!((tries, took), (5, OPEN_RETRY_EVERY * 4));
     }
 
     #[test]

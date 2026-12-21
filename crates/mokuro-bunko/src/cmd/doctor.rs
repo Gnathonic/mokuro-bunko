@@ -47,7 +47,6 @@ impl Check {
             needs_you: false,
         }
     }
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     fn info(label: &'static str, detail: impl Into<String>) -> Check {
         Check {
             status: Status::Info,
@@ -148,6 +147,7 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
         results.extend(storage_checks(config));
         results.push(check_port(&config.server.host, config.server.port));
         results.push(check_failures(storage));
+        results.extend(moved_aside(config));
     }
     results.extend(check_tray_libs());
     report(&results)
@@ -977,6 +977,25 @@ fn check_failures(storage: &Path) -> Check {
         format!("{count} volume(s) failing OCR (see the Queue page)"),
         Some(format!("Full per-volume logs: {}", logs.display())),
     )
+}
+
+/// The analytics files the server moved aside because it could not read them. It never
+/// deletes one, so here is what they are and how much they hold.
+fn moved_aside(config: &Config) -> Vec<Check> {
+    bunko_server::analytics::moved_aside(&config.storage.layout().database())
+        .into_iter()
+        .map(|(path, size)| {
+            Check::info(
+                "Moved aside",
+                format!(
+                    "{} ({}): not an analytics database the server could read. It is not \
+                     used and may hold visitors' addresses; delete it if you do not want it",
+                    path.display(),
+                    bunko_server::storage::human_bytes(size)
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Where the library lives (0.8): the store, the Google pairing (D25), the spool and

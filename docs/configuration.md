@@ -945,11 +945,13 @@ address (a visitor is one id within such a period only); a day keeps at most 10,
 anonymous visitors apart, the rest count together as `a:other`. A download counts
 toward popularity once most of the file (95 %) was sent that day, so a one-byte range
 probe is no download. If `analytics.sqlite` is damaged (SQLite or its `quick_check`
-says so) it is moved aside as `analytics.sqlite.broken-<time>` and a new one is made
-(the moved file holds raw IPs too, so the hourly upkeep deletes it once it is
-`retention.ip_days` old);
-if it is healthy but cannot be opened (locked by another process, read-only) it is
-left as it is and the analytics are kept in memory for that run. The client
+says so) it is moved aside as `analytics.sqlite.broken-<time>` and a new one is made.
+The server never deletes a file it moved aside: `mokuro-bunko doctor` lists each with its
+path and size, and you may delete it. Do so if you do not need it, because it can still
+hold raw IPs older than `retention.ip_days`. If `analytics.sqlite` is healthy but cannot
+be opened (locked by another process, read-only) it is left as it is and the analytics
+are kept in memory for that run: most of them for a day or two, whatever the retention
+settings say. The client
 IP is the one the server resolves, so `server.trusted_proxies` applies. Byte counts
 are response and request **body** bytes (headers and TLS are not counted); behind the
 image's nginx (`MOKURO_NGINX_ACCEL=1`) the archives nginx sends are counted from the
