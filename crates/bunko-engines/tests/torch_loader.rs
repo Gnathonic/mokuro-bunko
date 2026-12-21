@@ -243,6 +243,27 @@ fn a_pack_without_bt_read_chars_reads_no_chars() {
     assert!(e.contains("predates GPU text-box reading"), "{e}");
 }
 
+/// A pack that counts its live objects, and one from before that.
+#[test]
+fn a_pack_says_what_it_holds_when_it_can() {
+    let counting = r##"
+#[unsafe(no_mangle)] pub unsafe extern "C" fn bt_live_objects(out: *mut *mut std::ffi::c_char, _e: *mut *mut std::ffi::c_char) -> i32 {
+    unsafe { *out = std::ffi::CString::new(r#"{"engines":1,"packages":3,"weight_handles":445}"#).unwrap().into_raw() };
+    0
+}
+"##;
+    for (extra, want) in [("", None), (counting, Some((1, 3, 445)))] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = pack_dir(tmp.path(), &manifest(BT_ABI_VERSION, std::env::consts::OS));
+        if !fixture_library(&dir, &abi1_fixture(extra)) {
+            return;
+        }
+        let pack = Pack::open(&dir, true).unwrap();
+        let got = pack.live_objects().map(|r| r.unwrap());
+        assert_eq!(got.map(|l| (l.engines, l.packages, l.weight_handles)), want);
+    }
+}
+
 #[test]
 fn bt_read_chars_results_come_back_per_crop() {
     let tmp = tempfile::tempdir().unwrap();
@@ -578,6 +599,71 @@ fn real_pack_reads_hayai_nova_at_every_patch_budget() {
         bunko_engines::Backend::Auto,
     ));
     budgets_read(&p, &device);
+}
+
+/// hayai-nova loaded and freed 40 times on a real libtorch pack leaves nothing behind: no
+/// live object in the pack, and (Linux) a flat C heap over loads 10 to 40. Run it alone,
+/// with `MOKURO_TORCH_PACK=<pack> MOKURO_MODELS_ROOT=<models dir>
+/// [MOKURO_TEST_DEVICE=gpu:0] cargo test -p bunko-engines --test torch_loader -- --ignored
+/// --exact real_pack_loads_leave_nothing_behind --nocapture`; the models must be there.
+#[test]
+#[ignore = "needs a real backend pack in MOKURO_TORCH_PACK and hayai-nova's models"]
+fn real_pack_loads_leave_nothing_behind() {
+    let (Some(pack), Some(models)) = (
+        std::env::var_os("MOKURO_TORCH_PACK"),
+        std::env::var_os("MOKURO_MODELS_ROOT"),
+    ) else {
+        eprintln!("skipping: MOKURO_TORCH_PACK or MOKURO_MODELS_ROOT is not set");
+        return;
+    };
+    let models = PathBuf::from(models);
+    let device = std::env::var("MOKURO_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
+    // The one package folder of the models directory made for this kind of device.
+    let (precision, package) = ["bf16", "fp32"]
+        .iter()
+        .flat_map(|p| {
+            let dirs = std::fs::read_dir(models.join("torch/hayai-nova").join(p));
+            dirs.into_iter().flatten().flatten().map(|d| (*p, d.path()))
+        })
+        .find(|(_, d)| d.is_dir() && d.to_string_lossy().contains("-cpu-") == (device == "cpu"))
+        .expect("a hayai-nova package for the device");
+    let file = |n: &str| Some(models.join(n).to_string_lossy().into_owned());
+    let opts = bunko_torch::abi::LoadOptions {
+        tokenizer: file("hayai-nova_tokenizer.json").unwrap(),
+        pos_table: file("hayai-nova_pos_table.npy"),
+        embeddings: file("hayai-nova_token_embeddings.npy"),
+        ..Default::default()
+    };
+    let heap = || -> i64 {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // SAFETY: reads the allocator's own counters.
+            let m = unsafe { libc::mallinfo2() };
+            (m.uordblks + m.hblkhd) as i64
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        0
+    };
+
+    let pack = Pack::open(&PathBuf::from(pack), device == "cpu").unwrap_or_else(|e| panic!("{e}"));
+    let live = || pack.live_objects().expect("the pack counts").unwrap();
+    let mut warm = 0;
+    for n in 1..=40 {
+        let h = pack
+            .load("hayai-nova", &package, precision, &device, &opts)
+            .unwrap();
+        let held = live();
+        assert_eq!(held.engines, 1);
+        assert!(held.packages > 0 && held.weight_handles > 0, "{held:?}");
+        drop(h);
+        assert_eq!(live(), Default::default(), "after load {n}");
+        if n == 10 {
+            warm = heap();
+        }
+    }
+    let per_load = (heap() - warm) / 30;
+    println!("{per_load} bytes a load over loads 10 to 40");
+    assert!(per_load <= 4096, "{per_load} bytes a load");
 }
 
 /// The same on a Vulkan pack (ncnn). Run with

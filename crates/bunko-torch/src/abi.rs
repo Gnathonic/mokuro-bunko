@@ -22,6 +22,8 @@
 //! // The block detector (animetext-blocks):
 //! int32_t  bt_detect_blocks(void *handle, const BtCrop *canvases, size_t n, float min_score,
 //!                           char **json_out, char **err);         // [DetectOut, ...], one per canvas
+//! // For tests and leak checks:
+//! int32_t  bt_live_objects(char **json_out, char **err);           // LiveObjects
 //! ```
 //!
 //! `bt_read_chars` answers one [`CharsRead`] per crop, in crop order:
@@ -80,6 +82,25 @@ pub mod symbols {
     pub const READ_CHARS: &[u8] = b"bt_read_chars\0";
     /// Optional: packs before 0.8 lack it.
     pub const DETECT_BLOCKS: &[u8] = b"bt_detect_blocks\0";
+    /// Optional: packs before 0.8.0-beta.4 lack it.
+    pub const LIVE_OBJECTS: &[u8] = b"bt_live_objects\0";
+}
+
+/// `bt_live_objects`.
+pub type LiveObjectsFn =
+    unsafe extern "C" fn(*mut *mut std::ffi::c_char, *mut *mut std::ffi::c_char) -> i32;
+
+/// What a pack holds for the engines loaded now, as `bt_live_objects` answers. All 0 once
+/// every handle is freed; anything else is a leak.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveObjects {
+    /// Handles of `bt_load` not freed.
+    pub engines: i64,
+    /// Compiled packages (graphs) loaded.
+    pub packages: i64,
+    /// Tensor handles made for the weights bound to those packages.
+    pub weight_handles: i64,
 }
 
 /// `bt_read_chars`.

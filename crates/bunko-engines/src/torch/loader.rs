@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use bunko_torch::abi::{
     self, BT_ABI_VERSION, BT_OK, BtCrop, CharsRead, DetectBlocksFn, DetectOut, DevicesReport,
-    InitConfig, LoadInfo, LoadOptions, PACK_JSON, PackManifest, ReadCharsFn,
+    InitConfig, LiveObjects, LiveObjectsFn, LoadInfo, LoadOptions, PACK_JSON, PackManifest,
+    ReadCharsFn,
 };
 
 use super::lasting;
@@ -73,6 +74,8 @@ struct Api {
     read_chars: Option<ReadCharsFn>,
     /// `bt_detect_blocks`, optional: packs before 0.8 lack it.
     detect_blocks: Option<DetectBlocksFn>,
+    /// `bt_live_objects`, optional: packs before 0.8.0-beta.4 lack it.
+    live_objects: Option<LiveObjectsFn>,
 }
 
 /// An opened backend pack.
@@ -439,6 +442,9 @@ impl Pack {
                 detect_blocks: sym(abi::symbols::DETECT_BLOCKS)
                     .ok()
                     .map(|p| std::mem::transmute::<*const c_void, DetectBlocksFn>(p)),
+                live_objects: sym(abi::symbols::LIVE_OBJECTS)
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, LiveObjectsFn>(p)),
             }
         };
         let gpu_archs = manifest.requires.gpu_archs.clone();
@@ -508,6 +514,23 @@ impl Pack {
             .map_err(|e| format!("bt_devices: {e}"))?;
         report.warnings.splice(0..0, self.warnings.iter().cloned());
         Ok(report)
+    }
+
+    /// `bt_live_objects`: what the engines loaded now hold in the pack; all 0 when none
+    /// is. `None` for a pack before 0.8.0-beta.4, which does not count.
+    pub fn live_objects(&self) -> Option<Result<LiveObjects, String>> {
+        let live_objects = self.api.live_objects?;
+        let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: out pointers.
+        let status = unsafe { live_objects(&mut out, &mut err) };
+        let out = take(self.api.free_str, out);
+        let err = take(self.api.free_str, err);
+        Some(if status == BT_OK {
+            serde_json::from_str(&out.unwrap_or_default())
+                .map_err(|e| format!("bt_live_objects: {e}"))
+        } else {
+            Err(err.unwrap_or_else(|| format!("bt_live_objects: status {status}")))
+        })
     }
 
     /// `bt_load`: a handle owned by the returned [`Loaded`].

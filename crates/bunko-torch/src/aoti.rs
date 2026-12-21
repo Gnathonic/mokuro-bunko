@@ -32,6 +32,7 @@ unsafe extern "C" {
         err: *mut *mut c_char,
     ) -> c_int;
     fn bt_tensor_release_storage(t: *mut C_tensor);
+    fn bt_aoti_live(packages: *mut i64, handles: *mut i64);
     #[cfg(test)]
     fn bt_tensor_refs(t: *mut C_tensor) -> i64;
     fn bt_aoti_tf32_off();
@@ -68,6 +69,16 @@ pub(crate) fn tf32_state() -> i32 {
 pub(crate) fn release_storage(t: &Tensor) {
     // SAFETY: a live tensor handle; the shim only resets its storage's data.
     unsafe { bt_tensor_release_storage(t.as_ptr() as *mut C_tensor) }
+}
+
+/// The packages alive in this process, and the tensor handles made for the constants bound
+/// to them. Both are 0 once every package is dropped; a handle the shim did not delete
+/// stays in the count.
+pub(crate) fn live() -> (i64, i64) {
+    let (mut packages, mut handles) = (0, 0);
+    // SAFETY: two out pointers; the shim reads two counters.
+    unsafe { bt_aoti_live(&mut packages, &mut handles) };
+    (packages, handles)
 }
 
 /// References to `t`'s tensor object, `t` included.

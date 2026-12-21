@@ -617,12 +617,16 @@ mod tests {
 
     /// Packages loaded, bound and dropped again and again keep no reference to what they
     /// were bound to: AOTInductor leaves a tensor object per constant behind on each
-    /// load, which the shim deletes. A leaked one shows as one more reference.
+    /// load, which the shim deletes. A leaked one shows as one more reference, stays in
+    /// the count of `bt_live_objects`, and (Linux) in the C heap.
     ///
     /// Nothing is run, so one-element tensors stand in for the weights (binding checks the
     /// dtypes, not the shapes), and a `*-cpu-*` fp32 package of this system needs no GPU:
     ///
-    /// MOKURO_AOTI_CPU_PACKAGE=<hayai-nova_fp32_linux-cpu-x86_64-v3_step.pt2> LIBTORCH=<dir> \
+    /// Unpacked, as installed packages are: a zip is extracted to a new temporary path at
+    /// every load, and the system's loader keeps some 2 KB for each path.
+    ///
+    /// MOKURO_AOTI_CPU_PACKAGE=<hayai-nova_fp32_linux-cpu-x86_64-v3_step.pt2, unpacked> LIBTORCH=<dir> \
     ///   cargo test -p bunko-torch --features libtorch --lib -- --ignored dropped_packages
     #[test]
     #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
@@ -630,7 +634,10 @@ mod tests {
         let pkg = std::env::var_os("MOKURO_AOTI_CPU_PACKAGE")
             .expect("MOKURO_AOTI_CPU_PACKAGE names an fp32 CPU package");
         let mut weights: Vec<(String, Tensor)> = Vec::new();
-        for cycle in 1..=20 {
+        let live = crate::runtime::live_objects;
+        let before = live();
+        let mut warm = 0;
+        for cycle in 1..=40 {
             let g = Aoti::load(Path::new(&pkg), -1).unwrap();
             if weights.is_empty() {
                 weights = g
@@ -649,7 +656,14 @@ mod tests {
                 weights.iter().all(|(_, t)| refs(t) > 1),
                 "a bound package holds its weights"
             );
+            let now = live();
+            assert_eq!(now.packages, before.packages + 1);
+            assert_eq!(
+                now.weight_handles,
+                before.weight_handles + weights.len() as i64
+            );
             drop(g);
+            assert_eq!(live(), before, "after {cycle} load(s)");
             let left: i64 = weights.iter().map(|(_, t)| refs(t) - 1).sum();
             assert_eq!(
                 left,
@@ -657,7 +671,25 @@ mod tests {
                 "references left to {} weights after {cycle} load(s)",
                 weights.len()
             );
+            if cycle == 10 {
+                warm = heap_in_use();
+            }
         }
+        let per_load = (heap_in_use() - warm) / 30;
+        println!("{per_load} bytes a load over loads 10 to 40");
+        assert!(per_load <= 1024, "{per_load} bytes a load");
+    }
+
+    /// Bytes the C heap has handed out (glibc; 0 elsewhere).
+    fn heap_in_use() -> i64 {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // SAFETY: reads the allocator's own counters.
+            let m = unsafe { libc::mallinfo2() };
+            (m.uordblks + m.hblkhd) as i64
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        0
     }
 
     /// Binds the package `g` (on gpu:0) to the weights file `w` loaded with `cast`, by

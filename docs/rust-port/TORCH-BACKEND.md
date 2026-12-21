@@ -867,11 +867,25 @@ instead: worse as soon as pages are read. With a ROCm 7.2 or later runtime in th
 Measure it with live heap bytes (glibc `mallinfo2`: `uordblks`; Windows `HeapSummary`:
 `cbAllocated`) and thread and handle counts, never with resident memory, at quiet points of
 a loop of small sessions: after the first 50 or so, a session must add nothing. Tests
-without a GPU: `dropped_packages_keep_no_reference_to_their_weights` (run by CI's
-`cpu-pack` job), `calls_from_new_threads_share_the_lasting_ones`,
-`cuda_packs_and_every_pack_on_windows_need_lasting_threads`,
-`miopen_and_hip_settings_are_set_only_where_the_user_set_none`. The HIP stream has none: it
-needs an AMD card.
+without a GPU:
+
+- `dropped_packages_keep_no_reference_to_their_weights`, run by CI's `cpu-pack` job: 40
+  loads of a real package, no live object, a flat C heap;
+- `calls_from_new_threads_share_the_lasting_ones` and
+  `cuda_packs_and_every_pack_on_windows_need_lasting_threads`;
+- `miopen_and_hip_settings_are_set_only_where_the_user_set_none`.
+
+The HIP stream has none: it needs an AMD card.
+
+A pack from 0.8.0-beta.4 on exports `bt_live_objects`: the engines, compiled packages and
+weight handles alive in it (`abi::LiveObjects`, `Pack::live_objects`), all 0 once every
+engine is freed. `real_pack_loads_leave_nothing_behind` (bunko-engines `torch_loader`, by
+hand) loads hayai-nova 40 times on an installed pack, on any card, and checks both that and
+the heap.
+
+`GPU_PINNED_MIN_XFER_SIZE=1000000` (set since 0.8.0-beta.3 against a crash; in MiB, unset is
+1) stages every upload, in more and smaller pieces, so on a pack without the copy stream
+each load leaves more signals behind. With the stream it no longer matters. Keep it.
 
 ### Hardware and data tests (`#[ignore]`d)
 

@@ -8,6 +8,7 @@
 #include <ATen/ATen.h>
 #include <ATen/DynamicLibrary.h>
 #include <c10/util/env.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -16,16 +17,26 @@
 #include <unordered_map>
 #include <vector>
 
+// What the packages hold now (`bt_aoti_live`): packages, and tensor handles made for the
+// constants bound to them. A bind counts one for each constant, so one that is not taken
+// over (`own_bound_handles`) stays in the count for good, as it does in memory.
+static std::atomic<int64_t> live_packages{0}, live_handles{0};
+
 // One loaded package: libtorch's loader, and the tensor handles its model library made for
 // the constants bound to it (see `own_bound_handles`).
 struct Package {
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader;
   std::vector<AtenTensorHandle> bound;
 
+  Package() { ++live_packages; }
   ~Package() {
     loader.reset();
     // Nothing reads the constants once the model library's container is gone.
-    for (AtenTensorHandle h : bound) aoti_torch_delete_tensor_object(h);
+    for (AtenTensorHandle h : bound) {
+      aoti_torch_delete_tensor_object(h);
+      --live_handles;
+    }
+    --live_packages;
   }
 };
 
@@ -218,6 +229,7 @@ int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int
       *err = dup_err(msg);
       return -1;
     }
+    live_handles += (int64_t)pairs.size();
     own_bound_handles((Package*)h, lib, container, pairs.size());
     return 0;
   } catch (const std::exception& e) {
@@ -241,6 +253,12 @@ void bt_tensor_release_storage(at::Tensor* t) {
     if (t && t->defined() && t->has_storage()) t->storage().unsafeGetStorageImpl()->reset();
   } catch (...) {
   }
+}
+
+// The packages and the tensor handles alive in this process.
+void bt_aoti_live(int64_t* packages, int64_t* handles) {
+  *packages = live_packages;
+  *handles = live_handles;
 }
 
 // How many references the tensor object behind `t` has, `t` itself included (tests).
