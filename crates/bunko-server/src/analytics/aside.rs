@@ -129,6 +129,8 @@ fn lock(path: &Path, wait: Duration) -> io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        // Windows locks no handle that can only append.
+        .read(true)
         .open(path.with_file_name(LOCK_FILE))?;
     let mut waited = Duration::ZERO;
     loop {
