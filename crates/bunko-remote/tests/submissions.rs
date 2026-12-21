@@ -728,3 +728,51 @@ fn a_compile_overwrites_a_foreign_catalog_json() {
     assert_eq!(t.remote_json("catalog.json")["from"], "bunko");
     assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
 }
+
+fn kept_files(t: &T) -> usize {
+    std::fs::read_dir(t.tmp.path().join("cloud/s/submissions")).map_or(0, |d| d.count())
+}
+
+/// The bytes of a reader's version are kept until the server has answered: a merged one's
+/// go, a refused one's stay.
+#[test]
+fn the_kept_bytes_of_an_applied_submission_go() {
+    let a = series("2026-01-01T00:00:00.000Z", json!({"unit": "volumes"}));
+    let mut t = T::new(
+        FakeBackend::drive_like(),
+        &[("A/series.json", &a), ("B/series.json", &a)],
+    );
+    t.adopted();
+    for n in 2..5 {
+        let v = series(&format!("2026-0{n}-01T00:00:00.000Z"), json!({"n": n}));
+        t.fake.reader_put(&format!("{FOLDER}/A/series.json"), &v);
+        t.sync_feed();
+        wait_until("the merge", || t.server.calls().len() == n + 1);
+    }
+    t.idle();
+    t.server.refuse.lock().insert("B".into());
+    let v = series("2026-06-01T00:00:00.000Z", json!({"n": 6}));
+    t.fake.reader_put(&format!("{FOLDER}/B/series.json"), &v);
+    t.sync_feed();
+    let refused = || t.s().submissions().iter().any(|r| r.2 == "refused");
+    wait_until("the refusal", refused);
+    wait_until("only the refused bytes", || kept_files(&t) == 1);
+    // What an older build left goes too.
+    let applied: i64 = {
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        db.query_row(
+            "SELECT MIN(id) FROM submission WHERE state = 'applied'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    t.stop();
+    let dir = t.tmp.path().join("cloud/s/submissions");
+    for id in [applied, 9999] {
+        std::fs::write(dir.join(format!("{id}.json")), &v).unwrap();
+    }
+    assert_eq!(kept_files(&t), 3);
+    t.start(None);
+    wait_until("the leftovers to go", || kept_files(&t) == 1);
+}

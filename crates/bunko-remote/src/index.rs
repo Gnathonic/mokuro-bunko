@@ -1124,6 +1124,15 @@ impl Index {
         .flatten()
     }
 
+    /// The version the index holds of `pid` (`None`: no such node). A read that failed is
+    /// an error, not "gone".
+    pub fn version_of(&self, pid: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .prepare_cached("SELECT cver FROM node WHERE pid = ?1")?
+            .query_row([pid], |r| r.get(0))
+            .optional()
+    }
+
     /// One node by pid, whatever its role or placement.
     pub fn node(&self, pid: &str) -> Option<RNode> {
         soft(

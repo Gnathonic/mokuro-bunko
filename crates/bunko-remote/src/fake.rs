@@ -428,6 +428,13 @@ impl FakeBackend {
         self
     }
 
+    /// The same provider without its push channel: the feed hears of changes when it
+    /// polls, however long after them.
+    pub fn without_push(mut self) -> Self {
+        self.profile.caps.push = false;
+        self
+    }
+
     /// The same provider, claiming it cannot hold two nodes of one name: a gate that
     /// reads `caps.duplicate_names`, tested on duplicates that are really there.
     pub fn without_duplicate_names(mut self) -> Self {

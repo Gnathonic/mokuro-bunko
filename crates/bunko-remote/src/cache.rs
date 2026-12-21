@@ -1355,6 +1355,43 @@ impl Spool {
         true
     }
 
+    /// Remove every complete entry whose version `gone` says is not in the library any
+    /// more, unless something has it open. `true`: one such is left (open, or its file
+    /// could not be deleted), to be looked at again.
+    pub(crate) fn evict_gone(&self, gone: impl Fn(&str, &str) -> bool) -> bool {
+        // Looked at outside the lock: `gone` reads the index.
+        let keys: Vec<Key> = self.entries.lock().keys().cloned().collect();
+        let dead: Vec<Key> = keys.into_iter().filter(|k| gone(&k.0, &k.1)).collect();
+        let mut left = false;
+        for k in dead {
+            let mut m = self.entries.lock();
+            let Some(e) = m.get(&k) else { continue };
+            // Pins are taken under this lock: an unpinned entry stays unpinned here. One
+            // still filling is pinned by its download.
+            if e.pins.load(Ordering::Acquire) > 0 || !e.done_ok() {
+                left = true;
+                continue;
+            }
+            if let Err(err) = std::fs::remove_file(&e.path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                tracing::debug!(path = %e.path.display(), "spool: not removed yet: {err}");
+                left = true;
+                continue;
+            }
+            m.remove(&k);
+            drop(m);
+            self.db.with("spool gone", |c| {
+                c.execute(
+                    "DELETE FROM spool WHERE pid = ?1 AND cver = ?2",
+                    params![k.0, k.1],
+                )
+            });
+            self.freed.notify_waiters();
+        }
+        left
+    }
+
     /// Bytes of the unpinned complete entries (what eviction could free).
     pub(crate) fn evictable_bytes(&self) -> u64 {
         self.entries

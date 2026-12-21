@@ -17,6 +17,7 @@
 //! shutdown:     ocr.stop().await   (after the HTTP server stops)
 //! ```
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -210,13 +211,20 @@ pub struct Waits {
     pub ask: Duration,
     /// How long a processor's socket waits for the scheduler before it opens.
     pub socket_precheck: Duration,
+    /// How long after the start what a killed server left in `.processing` is removed
+    /// (`leftovers.rs`). Set before [`OcrControl::start`].
+    pub leftovers: Duration,
 }
+
+/// [`Waits::leftovers`]: the worker process of a killed server ends within seconds.
+const LEFTOVERS_AFTER: Duration = Duration::from_secs(30);
 
 impl Default for Waits {
     fn default() -> Self {
         Waits {
             ask: ASK_WAIT,
             socket_precheck: api::SOCKET_PRECHECK_WAIT,
+            leftovers: LEFTOVERS_AFTER,
         }
     }
 }
@@ -479,6 +487,8 @@ impl OcrControl {
             return;
         };
         let local_processing = sched.settings().local_processing;
+        // Before this scheduler can open a session.
+        let leftovers = super::leftovers::find(&self.0.storage.join(".processing"));
         match actor::spawn(
             sched,
             rx,
@@ -497,6 +507,11 @@ impl OcrControl {
         // Layers an earlier 0.7 beta's upgrade kept of the replaced file: gone.
         let up = self.0.upgrade.clone();
         bunko_core::mem::spawn_blocking(move || up.sweep_kept_from_audit());
+        if !leftovers.is_empty() {
+            let me = self.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move { me.sweep_leftovers(leftovers, stop).await });
+        }
         let installer = self.installer();
         if local_processing && let Some(factory) = self.0.local.clone() {
             if installer.as_ref().is_some_and(|i| i.running()) {
@@ -533,6 +548,47 @@ impl OcrControl {
             stop.cancelled().await;
             me.send(Msg::Stop);
         });
+    }
+
+    /// Remove what a killed server left in `.processing` (`leftovers.rs` says what may go
+    /// and when).
+    async fn sweep_leftovers(
+        &self,
+        mut found: Vec<super::leftovers::Leftover>,
+        stop: CancellationToken,
+    ) {
+        let wait = self.0.waits.lock().leftovers;
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        let ours = self
+            .ask(|s| {
+                let mut ours: HashSet<String> = s.sessions.keys().cloned().collect();
+                ours.extend(s.claims.values().filter_map(|c| c.sid.clone()));
+                ours
+            })
+            .await;
+        let Some(ours) = ours else {
+            return; // Stopped, or too busy to say: the next start looks again.
+        };
+        found.retain(|l| !l.sid.as_ref().is_some_and(|sid| ours.contains(sid)));
+        let storage = self.0.storage.clone();
+        let gone = bunko_core::mem::spawn_blocking(move || {
+            // The setup app runs no OCR.
+            let other = bunko_control::file::live_instance(&storage)
+                .is_some_and(|f| f.role != bunko_control::types::Role::Gui);
+            if other {
+                0
+            } else {
+                super::leftovers::remove(&found)
+            }
+        })
+        .await
+        .unwrap_or(0);
+        if gone > 0 {
+            tracing::info!("Removed {gone} unfinished result folder(s) of an earlier run");
+        }
     }
 
     /// The licence classes this server's own OCR runs (none without local OCR).

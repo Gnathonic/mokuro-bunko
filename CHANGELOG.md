@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Added
+- The admin status (`GET /_admin/api/status`) has a `memory` block: the server
+  process's memory as the system counts it, and the memory the server has allocated and
+  not freed. Only growth of the second means the server holds on to more.
+- The Storage status names the part of the outbox that is still waiting to upload
+  (`outbox_owed_bytes`).
+
+### Fixed
+- **A library's outbox empties while Bunko runs.** A file that was replaced, deleted or
+  moved within seconds of its upload stayed in the outbox folder until the next restart,
+  with a second copy of its bytes, and took a little memory. Bunko now drops it as soon as
+  the library shows what became of it. Nothing is dropped on a timer alone, and a write
+  the library does not have yet is never dropped.
+- `outbox_max_gb` and the Storage page now count every file in the outbox folder, also one
+  that is uploaded and waits for the library to show it. When the outbox is full of such
+  files, Bunko asks the library at once instead of at its next check.
+- The local copy of a whole cloud archive is removed when the archive is deleted, moved or
+  replaced in the library, once nothing reads it, instead of only when room runs short.
+- Records of old writes no longer pile up in the store's database: what Bunko wrote and
+  has since been replaced or deleted is forgotten after a day.
+- A folder deleted while its covers or its `series.json` were waiting to upload is no
+  longer reported as lost writes: Bunko makes those files again by itself. The same loss
+  is reported once.
+- After a crash or a kill, the next start removes the unfinished results and half-written
+  status files the old process left behind.
+- The local copy of a reader's `series.json` is removed once its details are merged.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

@@ -10,7 +10,8 @@
 //! reads exactly that version (a pinned read: the provider's pin, or a re-stat that
 //! must still show the cver), keeps its bytes under `<dir>/submissions/<id>.json`
 //! (`queued`), and hands them to [`CloudHooks::series_submission`](crate::feed::CloudHooks::series_submission) on the events
-//! thread: `applied`, or `refused` with a `lost-write` conflict row. A version
+//! thread: `applied` (the kept bytes go), or `refused` with a `lost-write` conflict row
+//! (they stay). A version
 //! superseded before it could be read is dropped (the newer one has its own row). A
 //! merge's losing copy, submitted before its trash (a duplicate merge's, which readers
 //! do not see at its path, or a case merge's losing spelling's), is applied as its
@@ -367,6 +368,8 @@ impl<B: Backend> Core<B> {
         match self.hooks.series_submission(&series, bytes) {
             SubmissionResult::Applied => {
                 self.state.submission_set(row.id, "applied");
+                // Merged: the kept bytes have served.
+                let _ = std::fs::remove_file(self.submission_file(row.id));
                 self.wake.notify_one();
             }
             SubmissionResult::Refused(why) => self.refuse(row, &why),

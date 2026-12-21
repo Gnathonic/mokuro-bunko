@@ -2574,3 +2574,483 @@ fn release_waits_for_the_operation_in_flight() {
     assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
     writer.join().unwrap();
 }
+
+// ---- committed writes leave the outbox (while running, not at the next start) ------
+
+/// Every provider's shape: opaque ids or paths as ids, versions kept or replaced. None
+/// pushes: the feed is delayed until a test asks for a poll.
+fn every_provider() -> Vec<(&'static str, FakeBackend)> {
+    vec![
+        ("drive", FakeBackend::drive_like()),
+        ("onedrive", FakeBackend::onedrive_like()),
+        ("mega", FakeBackend::mega_like().without_push()),
+        ("webdav cas", FakeBackend::webdav_cas()),
+        ("webdav plain", FakeBackend::webdav_plain()),
+        ("folder", FakeBackend::folder_like().without_push()),
+    ]
+}
+
+impl T {
+    /// The files in the outbox folder.
+    fn outbox_files(&self) -> usize {
+        std::fs::read_dir(self.tmp.path().join("cloud/s/outbox")).map_or(0, |d| d.count())
+    }
+
+    /// The feed runs, then the worker: no op is left, and no file of one.
+    fn assert_outbox_empties(&self, what: &str) {
+        self.sync_feed();
+        let t0 = Instant::now();
+        while !(self.s().outbox().is_empty() && self.outbox_files() == 0) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "{what}: {} files, {:?}",
+                self.outbox_files(),
+                self.s().outbox()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The feed has not run: the committed writes are all still there.
+    fn assert_kept(&self, what: &str, n: usize) {
+        std::thread::sleep(Duration::from_millis(500));
+        let ob = self.s().outbox();
+        assert_eq!(ob.len(), n, "{what}: {ob:?}");
+        assert!(ob.iter().all(|o| o.state == "COMMITTED"), "{what}: {ob:?}");
+        assert_eq!(self.outbox_files(), n, "{what}");
+    }
+}
+
+/// Run `f` for every provider, side by side; report every one that fails, not the first
+/// only.
+fn on_every_provider(f: impl Fn(&str, T) + Sync) {
+    let f = &f;
+    let failed: Vec<&str> = std::thread::scope(|s| {
+        let runs: Vec<_> = every_provider()
+            .into_iter()
+            .map(|(what, fake)| {
+                let run = s.spawn(move || {
+                    let t = T::new(fake, &[("S/", b"")]);
+                    t.wait_steady();
+                    f(what, t);
+                });
+                (what, run)
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|(what, run)| run.join().is_err().then_some(what))
+            .collect()
+    });
+    assert!(failed.is_empty(), "failed on {failed:?}");
+}
+
+#[test]
+fn a_write_overtaken_by_another_write_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        fs::write(t.abs("S/v.cbz"), b"first").unwrap();
+        fs::write(t.abs("S/v.cbz"), b"second one").unwrap();
+        t.assert_kept(what, 2);
+        t.assert_outbox_empties(what);
+        assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"second one");
+        assert_eq!(t.remote_bytes("S/v.cbz").unwrap(), b"second one");
+    });
+}
+
+#[test]
+fn a_write_deleted_before_its_echo_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        fs::write(t.abs("S/v.cbz"), b"first").unwrap();
+        fs::remove_file(t.abs("S/v.cbz")).unwrap();
+        t.assert_outbox_empties(what);
+        assert!(t.remote_bytes("S/v.cbz").is_none());
+    });
+}
+
+#[test]
+fn a_write_moved_before_its_echo_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        fs::write(t.abs("S/v.cbz"), b"first").unwrap();
+        fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+        t.assert_outbox_empties(what);
+        assert_eq!(t.remote_bytes("S/w.cbz").unwrap(), b"first");
+        assert_eq!(fs::read(t.abs("S/w.cbz")).unwrap(), b"first");
+    });
+}
+
+#[test]
+fn a_write_whose_folder_moves_before_its_echo_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        fs::write(t.abs("S/v.cbz"), b"first").unwrap();
+        fs::rename(t.abs("S"), t.abs("R")).unwrap();
+        t.assert_outbox_empties(what);
+        assert_eq!(t.remote_bytes("R/v.cbz").unwrap(), b"first");
+    });
+}
+
+#[test]
+fn a_write_a_reader_overtakes_leaves_the_outbox() {
+    for how in ["replace", "delete", "rename"] {
+        on_every_provider(|what, t| {
+            fs::write(t.abs("S/v.cbz"), b"first").unwrap();
+            t.assert_kept(what, 1);
+            let at = format!("{FOLDER}/S/v.cbz");
+            match how {
+                "replace" => drop(t.fake.reader_put(&at, b"a reader's own")),
+                "delete" => t.fake.reader_delete(&at),
+                _ => drop(t.fake.reader_rename(&at, &format!("{FOLDER}/S/w.cbz"))),
+            }
+            // Bunko has not heard of it: the row stays.
+            t.assert_kept(what, 1);
+            t.assert_outbox_empties(&format!("{what}, {how}"));
+        });
+    }
+}
+
+#[test]
+fn a_write_of_the_same_bytes_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        fs::write(t.abs("S/v.cbz"), b"same").unwrap();
+        fs::write(t.abs("S/v.cbz"), b"same").unwrap();
+        t.assert_outbox_empties(what);
+        // Again, once the feed has told of the version.
+        fs::write(t.abs("S/v.cbz"), b"same").unwrap();
+        t.assert_outbox_empties(what);
+    });
+}
+
+#[test]
+fn a_write_the_feed_shows_before_it_is_committed_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        // The answer is slow: the feed brings the new version before the commit.
+        let feed = t.s().clone();
+        let fake = t.fake.clone();
+        t.fake.set_after_hook(Some(Arc::new(move |op: FakeOp| {
+            if op == FakeOp::Upload {
+                let n = fake.calls(FakeOp::Changes);
+                feed.feed().poll_now();
+                let t0 = Instant::now();
+                while fake.calls(FakeOp::Changes) == n && t0.elapsed() < WAIT {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })));
+        fs::write(t.abs("S/v.cbz"), b"first").unwrap();
+        t.fake.set_after_hook(None);
+        t.assert_outbox_empties(what);
+        assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"first");
+    });
+}
+
+#[test]
+fn a_write_from_before_the_cursor_was_lost_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        fs::write(t.abs("S/v.cbz"), b"first").unwrap();
+        t.fake.lose_cursor();
+        t.assert_kept(what, 1);
+        t.assert_outbox_empties(what);
+    });
+}
+
+/// Each version a write waits to hear of is remembered until then, and no longer: the
+/// changes Bunko makes of which no write waits for word leave nothing behind.
+#[test]
+fn nothing_is_remembered_of_settled_writes() {
+    on_every_provider(|what, t| {
+        for i in 0..5 {
+            fs::write(t.abs("S/v.cbz"), format!("take {i}")).unwrap();
+        }
+        fs::create_dir(t.abs("R")).unwrap();
+        fs::rename(t.abs("S/v.cbz"), t.abs("R/w.cbz")).unwrap();
+        assert!(t.s().echoes_waiting() > 0, "{what}");
+        t.assert_outbox_empties(what);
+        fs::remove_file(t.abs("R/w.cbz")).unwrap();
+        t.assert_outbox_empties(what);
+        assert_eq!(t.s().echoes_waiting(), 0, "{what}");
+    });
+}
+
+// ---- the outbox budget counts the files that are there ------------------------------
+
+/// The bytes of the files in the outbox folder.
+fn outbox_on_disk(t: &T) -> u64 {
+    std::fs::read_dir(t.tmp.path().join("cloud/s/outbox"))
+        .unwrap()
+        .map(|f| f.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn the_outbox_part_counts_uploaded_writes_whose_files_are_still_there() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    for i in 0..3 {
+        fs::write(t.abs(&format!("S/{i}.cbz")), vec![7u8; 1000]).unwrap();
+    }
+    assert_eq!(outbox_on_disk(&t), 3000);
+    assert_eq!(t.s().disk_report().outbox.bytes, 3000);
+    // None is owed to the provider: new OCR work is not held up by them.
+    assert_eq!(t.s().outbox_bytes(), 0);
+    assert!(t.s().accepting_claims());
+    t.assert_outbox_empties("three writes");
+    assert_eq!(t.s().disk_report().outbox.bytes, 0);
+}
+
+#[test]
+fn uploaded_writes_count_against_the_outbox_limit_until_the_feed_shows_them() {
+    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], |c| {
+        c.outbox_max_bytes = Some(30);
+    });
+    t.wait_steady();
+    // A Sync write (an upload by a client) is not refused, and it counts.
+    fs::write(t.abs("S/v.cbz"), [1u8; 20]).unwrap();
+    let src = t.local("late", &[2u8; 20]);
+    let w = deferred(ocr(), Mode::CreateNew);
+    let e = fs::publish(&src, t.abs("S/v.mokuro"), &w).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    assert!(src.exists(), "the caller keeps its bytes");
+    // The refusal asked the feed, an hour before its next poll: there is room again.
+    wait_until("room in the outbox", || t.outbox_files() == 0);
+    fs::publish(&src, t.abs("S/v.mokuro"), &w).unwrap();
+    t.idle();
+    assert_eq!(t.remote_bytes("S/v.mokuro").unwrap(), [2u8; 20]);
+}
+
+// ---- what the store lets go of while it runs (prune.rs) -------------------------------
+
+fn spool_files(t: &T) -> usize {
+    std::fs::read_dir(t.tmp.path().join("cloud/s/spool")).map_or(0, |d| d.count())
+}
+
+#[test]
+fn a_spooled_archive_goes_with_its_file() {
+    for how in ["delete", "replace", "reader deletes"] {
+        on_every_provider(|what, t| {
+            let what = format!("{what}, {how}");
+            let v = t.abs("S/v.cbz");
+            t.fake
+                .reader_put(&format!("{FOLDER}/S/v.cbz"), &[5u8; 4000]);
+            t.fake
+                .reader_put(&format!("{FOLDER}/S/other.cbz"), &[6u8; 4000]);
+            t.sync_feed();
+            let open = t.s().local_path(&v, None).unwrap();
+            drop(t.s().local_path(&t.abs("S/other.cbz"), None).unwrap());
+            if t.s().cache_stats().spools == 0 {
+                // A local folder is read in place.
+                return;
+            }
+            assert_eq!(spool_files(&t), 2, "{what}");
+            match how {
+                "delete" => fs::remove_file(&v).unwrap(),
+                "replace" => fs::write(&v, b"another").unwrap(),
+                _ => t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz")),
+            }
+            t.sync_feed();
+            // Something still reads it: it stays, whole.
+            std::thread::sleep(Duration::from_millis(400));
+            assert_eq!(std::fs::read(open.path()).unwrap(), [5u8; 4000], "{what}");
+            drop(open);
+            wait_until(&format!("{what}: the archive to go"), || {
+                spool_files(&t) == 1
+            });
+            // The other one's file is still in the library.
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(t.s().cache_stats().spools, 1, "{what}");
+            assert_eq!(spool_files(&t), 1, "{what}");
+        });
+    }
+}
+
+/// The store looks for rows to prune all the time (an old row still must be a day old).
+fn prune_often(c: &mut RemoteStoreConfig) {
+    c.prune_every = Duration::from_millis(20);
+}
+
+impl T {
+    fn state_db(&self) -> rusqlite::Connection {
+        let c = rusqlite::Connection::open(self.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        c.busy_timeout(WAIT).unwrap();
+        c
+    }
+
+    fn rows(&self, sql: &str) -> i64 {
+        self.state_db().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Every row was written long ago.
+    fn age_rows(&self) {
+        self.state_db()
+            .execute_batch("UPDATE ledger SET at = 1; UPDATE outbox SET created_at = 1;")
+            .unwrap();
+    }
+
+    /// The file's version as the provider has it now.
+    fn remote_version(&self, rel: &str) -> (String, String) {
+        let n = self.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap();
+        (n.pid, n.cver)
+    }
+
+    fn in_ledger(&self, v: &(String, String)) -> bool {
+        self.state_db()
+            .query_row(
+                "SELECT COUNT(*) FROM ledger WHERE pid = ?1 AND cver = ?2",
+                [&v.0, &v.1],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    }
+}
+
+#[test]
+fn ledger_rows_of_versions_that_are_gone_are_pruned_and_the_others_kept() {
+    for (what, fake) in every_provider() {
+        let mut t = T::with(fake, &[("S/", b"")], prune_often);
+        t.wait_steady();
+        for (name, body) in [("gone", "1"), ("again", "1"), ("again", "2"), ("kept", "1")] {
+            let at = t.abs(&format!("S/{name}.mokuro"));
+            fs::write(at, format!("{name} {body}")).unwrap();
+        }
+        let (again, kept) = (
+            t.remote_version("S/again.mokuro"),
+            t.remote_version("S/kept.mokuro"),
+        );
+        fs::remove_file(t.abs("S/gone.mokuro")).unwrap();
+        // A result waits to replace `kept`: its base is a version the row answers for.
+        t.gate(false);
+        let base = fs::metadata(t.abs("S/kept.mokuro"))
+            .unwrap()
+            .version()
+            .cloned();
+        t.publish(
+            "S/kept.mokuro",
+            b"kept 2",
+            deferred(ocr(), Mode::Replace { base }),
+        );
+        t.sync_feed();
+        // Young rows stay, whatever became of their versions.
+        std::thread::sleep(Duration::from_millis(300));
+        let young = t.rows("SELECT COUNT(*) FROM ledger");
+        assert!(young >= 4, "{what}: {young}");
+        t.age_rows();
+        wait_until("old rows to go", || {
+            t.rows("SELECT COUNT(*) FROM ledger") < young
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(t.rows("SELECT COUNT(*) FROM ledger"), 2, "{what}");
+        assert!(t.in_ledger(&again) && t.in_ledger(&kept), "{what}");
+        assert!(fs::metadata(t.abs("S/again.mokuro")).unwrap().own());
+        // What the rows answer for still works: the result replaces the version it was
+        // made from, and a restart knows its own files.
+        t.gate(true);
+        t.idle();
+        assert_eq!(t.remote_bytes("S/kept.mokuro").unwrap(), b"kept 2");
+        assert!(t.hooks.discarded.lock().is_empty(), "{what}");
+        t.stop();
+        t.start();
+        t.wait_steady();
+        for f in ["S/again.mokuro", "S/kept.mokuro"] {
+            assert!(fs::metadata(t.abs(f)).unwrap().own(), "{what}: {f}");
+        }
+        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    }
+}
+
+/// While the provider cannot be heard the index may be behind: nothing is pruned on what
+/// it says.
+#[test]
+fn nothing_is_pruned_before_the_feed_has_caught_up() {
+    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
+    t.wait_steady();
+    fs::write(t.abs("S/v.mokuro"), b"1").unwrap();
+    fs::write(t.abs("S/v.mokuro"), b"2").unwrap();
+    t.sync_feed();
+    t.stop();
+    t.age_rows();
+    let before = t.rows("SELECT COUNT(*) FROM ledger");
+    // The change feed answers only later.
+    let open = Arc::new(AtomicBool::new(false));
+    let gate = open.clone();
+    t.fake.set_call_hook(Some(Arc::new(move |op: FakeOp| {
+        let t0 = Instant::now();
+        while op == FakeOp::Changes && !gate.load(Ordering::Acquire) && t0.elapsed() < WAIT {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })));
+    t.start();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(t.rows("SELECT COUNT(*) FROM ledger"), before);
+    open.store(true, Ordering::Release);
+    wait_until("the prune", || {
+        t.rows("SELECT COUNT(*) FROM ledger") < before
+    });
+}
+
+#[test]
+fn covers_and_compiled_files_of_a_deleted_folder_are_no_lost_writes() {
+    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
+    t.wait_steady();
+    t.gate(false);
+    let new = |o| deferred(o, Mode::CreateNew);
+    t.publish("S/v.webp", b"cover", new(Origin::Thumbs));
+    t.publish("S/series.json", b"{}", new(Origin::Compiler));
+    t.publish("S/v.mokuro", b"ocr", new(ocr()));
+    // What an older build left for such files, and one it settled.
+    {
+        let db = t.state_db();
+        for (path, resolved) in [
+            ("Old/v.webp", 0),
+            ("Old/series.json", 0),
+            ("Old/v.mokuro", 0),
+            ("Old/x.mokuro", 1),
+        ] {
+            db.execute(
+                "INSERT INTO conflict(kind, path, detail, first_seen, resolved) VALUES('lost-write', ?1, \
+                 'its destination was deleted before it was uploaded', 1, ?2)",
+                rusqlite::params![path, resolved],
+            )
+            .unwrap();
+        }
+    }
+    fs::remove_dir_all(t.abs("S")).unwrap();
+    wait_until("the settled rows to go", || {
+        t.rows("SELECT COUNT(*) FROM conflict") == 2
+    });
+    let paths: Vec<String> = t.s().conflicts().into_iter().map(|c| c.1).collect();
+    assert_eq!(paths, ["Old/v.mokuro", "S/v.mokuro"], "real losses stay");
+    // The same loss again is the same report.
+    fs::create_dir(t.abs("S")).unwrap();
+    t.publish("S/v.mokuro", b"ocr", new(ocr()));
+    fs::remove_dir_all(t.abs("S")).unwrap();
+    assert_eq!(t.s().conflicts().len(), 2, "{:?}", t.s().conflicts());
+}
+
+#[test]
+fn the_row_of_a_write_that_gave_up_goes_once_it_is_old() {
+    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
+    t.wait_steady();
+    t.fake
+        .reader_put(&format!("{FOLDER}/S/v.mokuro"), b"theirs");
+    let w = deferred(ocr(), Mode::CreateNew);
+    t.publish("S/v.mokuro", b"ours", w);
+    wait_until("the write to give up", || {
+        t.s().outbox().iter().any(|o| o.state == "CONFLICT")
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        t.rows("SELECT COUNT(*) FROM outbox"),
+        1,
+        "a young row stays"
+    );
+    let reported = t.s().conflicts();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    // Its age is read at a start.
+    t.stop();
+    t.age_rows();
+    t.start();
+    wait_until("the row to go", || {
+        t.rows("SELECT COUNT(*) FROM outbox") == 0
+    });
+    assert_eq!(t.s().conflicts(), reported, "the report stays");
+    assert_eq!(t.remote_bytes("S/v.mokuro").unwrap(), b"theirs");
+}

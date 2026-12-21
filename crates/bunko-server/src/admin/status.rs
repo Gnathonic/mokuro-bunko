@@ -61,6 +61,7 @@ pub(super) async fn status(s: &AdminState, req: &ApiRequest) -> Response {
             .count();
         let storage_path = std::path::absolute(&base).unwrap_or(base);
         let (disk_total, disk_used, disk_free) = disk_usage(&storage_path);
+        let memory = crate::analytics::host::read();
         // Series folders: the immediate directories of the library (0.5.2 counts these
         // as "volumes"), not a cloud root owner's reading history.
         let volume_count = bunko_store::fs::read_dir(&library)
@@ -87,6 +88,14 @@ pub(super) async fn status(s: &AdminState, req: &ApiRequest) -> Response {
             "stats": {},
             // 0.7: the running version (the panel's footer).
             "version": bunko_core::VERSION,
+            // 0.8: the server process's memory: what the system counts, and what the
+            // server has allocated and not freed (null where not known). The first also
+            // holds what the allocator keeps for reuse; only growth of the second is
+            // growth of what the server holds on to.
+            "memory": {
+                "rss_bytes": memory.rss,
+                "heap_live_bytes": bunko_core::mem::heap_live(),
+            },
             // 0.8: where the library lives (spec §11, the Storage panel).
             "library": {"storage": storage_block(&storage)},
             // What the panel shows: without readers, the tabs of an install that

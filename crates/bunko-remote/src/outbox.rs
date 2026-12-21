@@ -54,7 +54,7 @@
 //! none) are dropped whatever their state, with the conflicts they left: none is ever
 //! sent, and the lease holder's series-file sink deletes the file itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,6 +76,7 @@ use crate::index::{IndexChange, ROOT_EID, RelPath};
 use crate::names::nfc;
 use crate::state::{ConflictRow, LedgerRow};
 use crate::store::{Core, Ver};
+use parking_lot::Mutex;
 
 /// Decides whether Deferred ops may run (the lease fence, or a caller's gate).
 pub type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -205,6 +206,15 @@ fn origin_str(o: &Origin) -> String {
     }
 }
 
+/// How often a full outbox may ask the feed to poll.
+const ASK_FEED_EVERY: Duration = Duration::from_secs(5);
+
+/// A file Bunko derives and writes again whenever it is due (a cover, a compiled file, a
+/// queue file): one that was not written is no loss to report.
+pub(crate) fn remade(o: &Origin) -> bool {
+    matches!(o, Origin::Thumbs | Origin::Compiler | Origin::Status)
+}
+
 fn origin_parse(s: &str) -> Origin {
     match s {
         "compiler" => Origin::Compiler,
@@ -251,6 +261,9 @@ pub(crate) struct Op {
     pub reconcile_only: bool,
     /// Not persisted: overwrites of foreign versions so far.
     pub overwrites: u32,
+    /// Not persisted: COMMITTED put the version into the index, so the index no longer
+    /// holding it means something overtook it ([`Core::settle_committed`]).
+    pub indexed: bool,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
     pub group: Option<String>,
@@ -289,6 +302,7 @@ impl Op {
             created_at: now_ms(),
             reconcile_only: false,
             overwrites: 0,
+            indexed: false,
             group: None,
             extra: None,
         }
@@ -311,7 +325,7 @@ impl Op {
             && matches!(self.origin, Origin::Compiler | Origin::Status)
     }
 
-    fn series_compile(&self) -> bool {
+    pub(crate) fn series_compile(&self) -> bool {
         self.kind == OpKind::Put
             && self.origin == Origin::Compiler
             && crate::submissions::is_series_json(&self.dest)
@@ -344,6 +358,72 @@ impl From<&Op> for OpSummary {
             last_error: op.last_error.clone(),
         }
     }
+}
+
+/// The versions COMMITTED writes made, and which of them the provider's feed (or a
+/// listing) has shown since. An entry stands only while a write waits for it, so what
+/// the feed shows of anything else costs nothing.
+#[derive(Default)]
+pub(crate) struct Echoes {
+    /// `(pid, cver)` → shown.
+    waiting: Mutex<HashMap<(Pid, String), bool>>,
+}
+
+impl Echoes {
+    /// A write is committing as `cver` of `pid`. Called under the index lock, which a
+    /// feed page applies under, before the index takes the version in. `known`: the
+    /// index holds that version already, so no later page has to bring it (the feed
+    /// showed it between the provider's answer and this commit, or the provider kept
+    /// its version for the same bytes). While an earlier write still waits for the same
+    /// version, both wait: the index may hold it on that write's word alone.
+    fn expect(&self, pid: &str, cver: &str, known: bool) {
+        self.waiting
+            .lock()
+            .entry((pid.to_string(), cver.to_string()))
+            .or_insert(known);
+    }
+
+    /// The feed or a listing shows `cver` of `pid`, wherever it is now.
+    pub(crate) fn shown(&self, pid: &str, cver: &str) {
+        let mut w = self.waiting.lock();
+        if w.is_empty() {
+            return;
+        }
+        if let Some(s) = w.get_mut(&(pid.to_string(), cver.to_string())) {
+            *s = true;
+        }
+    }
+
+    fn seen(&self, pid: &str, cver: &str) -> bool {
+        self.waiting
+            .lock()
+            .get(&(pid.to_string(), cver.to_string()))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Forget what no write waits for any more.
+    fn keep(&self, still: &HashSet<(Pid, String)>) {
+        self.waiting.lock().retain(|k, _| still.contains(k));
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.waiting.lock().len()
+    }
+
+    /// How many are shown and not yet settled (the worker's cue).
+    fn shown_len(&self) -> usize {
+        self.waiting.lock().values().filter(|s| **s).count()
+    }
+}
+
+/// What [`Core::settle_committed`] last looked at.
+#[derive(PartialEq, Eq)]
+struct Seen {
+    changes: u64,
+    shown: usize,
+    count: usize,
+    newest: u64,
 }
 
 /// The store stopped at a failpoint (a simulated crash).
@@ -580,6 +660,17 @@ impl<B: Backend> Core<B> {
         })
     }
 
+    /// Delete `op`'s bytes. `false`: they are still there (something holds the file).
+    fn unstage(&self, op: &Op) -> bool {
+        match self.staged_path(op).map(std::fs::remove_file) {
+            Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => {
+                tracing::debug!(op = op.id, dest = %op.dest, "outbox: bytes not deleted yet: {e}");
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// Forget a finished op: its row, its bytes (unless `keep_bytes`).
     pub(crate) fn drop_op(&self, op: &Op, keep_bytes: bool) {
         if !keep_bytes && let Some(p) = self.staged_path(op) {
@@ -678,6 +769,7 @@ impl<B: Backend> Core<B> {
                         created_at: created,
                         reconcile_only: false,
                         overwrites: 0,
+                        indexed: false,
                         group,
                         extra,
                     });
@@ -872,7 +964,35 @@ impl<B: Backend> Core<B> {
         self.feed.state() == EngineState::Steady && self.gov.health().is_none()
     }
 
-    /// Bytes of Deferred writes still owed to the provider (§5.11 outbox limits).
+    /// Bytes the outbox holds on this disk (§5.11, `outbox_max`): of every write whose
+    /// file is still there, also a Sync one under way, one that is uploaded and waits for
+    /// the feed to show it, and a FAILED one that keeps its bytes. A CONFLICT one's are
+    /// deleted.
+    pub(crate) fn outbox_disk_bytes(&self) -> u64 {
+        self.ops
+            .lock()
+            .values()
+            .filter(|o| o.staged.is_some() && o.state != OpState::Conflict)
+            .map(|o| o.size)
+            .sum()
+    }
+
+    /// The outbox is full with `held` bytes. If part of them is uploaded already and waits
+    /// only for the feed to show it, ask the feed now, not at its next poll (every
+    /// [`ASK_FEED_EVERY`] at most, however often a caller tries).
+    pub(crate) fn ask_feed_for_room(&self, held: u64) {
+        if held <= self.outbox_bytes() {
+            return;
+        }
+        let mut asked = self.asked_feed.lock();
+        if asked.is_none_or(|t| t.elapsed() >= ASK_FEED_EVERY) {
+            *asked = Some(std::time::Instant::now());
+            self.feed.poll_now();
+        }
+    }
+
+    /// Bytes of Deferred writes still owed to the provider (§5.11, `outbox_hold`: what
+    /// new OCR work waits for).
     pub(crate) fn outbox_bytes(&self) -> u64 {
         self.ops
             .lock()
@@ -1796,6 +1916,8 @@ impl<B: Backend> Core<B> {
         });
         let rel = {
             let idx = self.index.lock();
+            let known = idx.node(&node.pid).is_some_and(|n| n.cver == node.cver);
+            self.echoes.expect(&node.pid, &node.cver, known);
             let r = idx.begin().and_then(|tx| {
                 let ch =
                     idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
@@ -1805,6 +1927,7 @@ impl<B: Backend> Core<B> {
             if let Err(e) = &r {
                 tracing::warn!("outbox commit: index: {e}");
             }
+            op.indexed = r.is_ok();
             let _ = idx.clear_pending(&op.op_id());
             idx.entry_by_pid(&node.pid)
                 .and_then(|e| idx.path_of(e.eid))
@@ -1831,7 +1954,11 @@ impl<B: Backend> Core<B> {
         op.state = OpState::Committed;
         op.result_pid = Some(node.pid.clone());
         op.result_cver = Some(node.cver.clone());
-        let _ = self.save_op(op);
+        if self.save_op(op).is_err() {
+            // Not saved (a full disk): it is committed all the same, and must not stand
+            // as an upload in flight until the next start.
+            self.ops.lock().insert(op.id, op.clone());
+        }
         self.fail_at("COMMITTED")?;
         Ok(Step::Done(Published {
             version: Some(Version::new(node.cver)),
@@ -2216,7 +2343,28 @@ impl<B: Backend> Core<B> {
 
     // ---- the worker -----------------------------------------------------------------
 
-    /// COMMITTED ops whose echo the feed delivered: CONFIRMED, bytes deleted.
+    /// COMMITTED ops whose outcome is known: CONFIRMED, row and bytes deleted.
+    ///
+    /// A COMMITTED write is on the provider and in the ledger (the provider answered with
+    /// its version), so its bytes are owed to nobody: a start drops every such row
+    /// ([`Self::replay`]). While running, one stays until the provider has said what
+    /// became of its version, never for a length of time:
+    ///
+    /// - the feed or a listing showed that version ([`Echoes`]), at the path it was
+    ///   written to or, renamed since, at another;
+    /// - or the index, which held the version from the commit on, does not any more:
+    ///   overtaken. Nothing else takes a version out of the index than the provider's
+    ///   word: a feed page or a completed listing (a newer version, a removal), or an
+    ///   answer to one of Bunko's own calls (a later write, a move that gives the file
+    ///   another id or version, a delete). A version a later write of Bunko's own
+    ///   replaced waits until that write is settled itself.
+    ///
+    /// Waiting for the exact version alone is not enough on any provider, because a feed
+    /// says how things are, not everything that happened: the folder and WebDAV feeds are
+    /// the difference between two walks, so a version replaced, moved or removed between
+    /// them is in neither; Drive and OneDrive report an item's present state once per
+    /// page; MEGA reports each step, but the last one of a page counts here. Drive also
+    /// keeps the version when the bytes did not change, and then reports nothing at all.
     ///
     /// Under the op lock (`exec`), which every run of an op holds: an op can be
     /// COMMITTED in the middle of its run (a MEGA-style replace commits, then removes
@@ -2224,35 +2372,72 @@ impl<B: Backend> Core<B> {
     /// that step still had to run, or right after the step had written it: a stop at
     /// SUPERSEDE_OLD then left the replaced node for good, and a run that went on
     /// wrote the op back as COMMITTED with its echo used up.
-    async fn confirm_echoes(&self) {
-        if !self
+    ///
+    /// `at` is what the last look saw (the index's change count, the shown versions, the
+    /// COMMITTED ops): with nothing new there is nothing to settle, and an idle store
+    /// does not look at its rows again.
+    async fn settle_committed(&self, at: &mut Option<Seen>) {
+        let (count, newest) = self
             .ops
             .lock()
             .values()
-            .any(|o| o.state == OpState::Committed)
-        {
+            .filter(|o| o.state == OpState::Committed)
+            .fold((0, 0), |(n, _), o| (n + 1, o.id));
+        if count == 0 {
+            return;
+        }
+        let now = Seen {
+            changes: self.index.lock().conn().total_changes(),
+            shown: self.echoes.shown_len(),
+            count,
+            newest,
+        };
+        if at.as_ref() == Some(&now) {
             return;
         }
         let _g = self.exec.lock().await;
         if self.crashed.load(Ordering::Acquire) {
             return;
         }
-        let committed: Vec<Op> = self
+        *at = Some(now);
+        // Newest first: a later write of a path is judged before what it replaced.
+        let written: Vec<Op> = self
             .ops
             .lock()
             .values()
-            .filter(|o| o.state == OpState::Committed)
+            .rev()
+            .filter(|o| matches!(o.state, OpState::Committed | OpState::SupersedeOld))
             .cloned()
             .collect();
-        let mut echoed = self.echoed.lock();
-        for mut op in committed {
-            if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver)
-                && echoed.remove(&(p.clone(), c.clone()))
-            {
+        let mut waiting: HashSet<(Pid, String)> = HashSet::new();
+        let mut later: HashSet<String> = HashSet::new();
+        for mut op in written {
+            let (Some(pid), Some(cver)) = (op.result_pid.clone(), op.result_cver.clone()) else {
+                continue;
+            };
+            let dest = op.dest.to_string();
+            let settled = op.state == OpState::Committed
+                && (self.echoes.seen(&pid, &cver)
+                    || (op.indexed
+                        && !later.contains(&dest)
+                        && self
+                            .index
+                            .lock()
+                            .version_of(&pid)
+                            .is_ok_and(|v| v.as_deref() != Some(cver.as_str()))));
+            if settled && !self.unstage(&op) {
+                // Row and file go together: tried again.
+                *at = None;
+                waiting.insert((pid, cver));
+            } else if settled {
                 op.state = OpState::Confirmed;
-                self.drop_op(&op, false);
+                self.drop_op(&op, true);
+            } else {
+                later.insert(dest);
+                waiting.insert((pid, cver));
             }
         }
+        self.echoes.keep(&waiting);
     }
 
     /// The next op the worker may run, by `seq`; live Deferred ops that must wait
@@ -2313,11 +2498,14 @@ impl<B: Backend> Core<B> {
 
     /// Drain Deferred ops (and reconcile interrupted Sync ones) until the store stops.
     pub(crate) async fn worker(self: Arc<Self>) {
+        let mut settled_at = None;
+        let mut pruned = crate::prune::Pruned::default();
         loop {
             if self.crashed.load(Ordering::Acquire) {
                 return;
             }
-            self.confirm_echoes().await;
+            self.settle_committed(&mut settled_at).await;
+            self.prune(&mut pruned);
             let Ok(next) = self.next_ready() else {
                 return;
             };
@@ -2446,7 +2634,8 @@ impl<B: Backend> Core<B> {
                     }
                     self.ops.lock().insert(op.id, op);
                 }
-                // The node and its ledger row are durable; the echo is not needed.
+                // The node and its ledger row are durable; the echo is not needed
+                // ([`Core::settle_committed`] is the same rule while running).
                 OpState::Committed
                 | OpState::Confirmed
                 | OpState::Discarded
@@ -2456,6 +2645,11 @@ impl<B: Backend> Core<B> {
                     if op.state == OpState::SupersedeOld {
                         // A restart tries a failed removal again at once.
                         op.next_at = 0;
+                        // Its write is settled by this start, as a COMMITTED one's is
+                        // above: only the removal is left.
+                        if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver) {
+                            self.echoes.expect(p, c, true);
+                        }
                     }
                     self.ops.lock().insert(op.id, op);
                 }

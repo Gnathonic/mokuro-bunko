@@ -5,6 +5,7 @@
 //!
 //! * [`control`] — [`OcrControl`], the public handle, its [`OcrDeps`] and the wiring.
 //! * [`sched`] — the scheduler: all state, one message at a time ([`actor`] runs it).
+//!   [`leftovers`] — sweeping what a killed server left in `.processing`.
 //! * [`owed`] — what the library is owed; [`collect`] — installing a result;
 //!   [`upgrade`] — generation upgrades; [`profiles`] — `processors/*.json`;
 //!   [`busy`] — the volumes OCR work touches now (the case merge waits for them);
@@ -21,6 +22,7 @@ pub mod api;
 pub mod busy;
 pub mod collect;
 pub mod control;
+mod leftovers;
 pub mod orphans;
 pub mod owed;
 pub mod profiles;

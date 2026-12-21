@@ -151,6 +151,10 @@ pub struct RemoteStoreConfig {
     pub also_ours: Vec<crate::status::OtherStore>,
     /// The first retry delay of an outbox op (doubles per attempt, capped at 5 min).
     pub retry_base: Duration,
+    /// How often rows of `state.sqlite` nothing needs are looked for, and how old one
+    /// must be (`prune.rs`; tests shorten them).
+    pub prune_every: Duration,
+    pub prune_after: Duration,
     /// The series queue files' batch window W (queue file v2 §6.4); `None`: per
     /// provider (a local folder 15 s, WebDAV 30 s, Drive and OneDrive 120 s, MEGA
     /// 300 s).
@@ -246,6 +250,8 @@ impl RemoteStoreConfig {
             lease_ttl: None,
             also_ours: Vec::new(),
             retry_base: Duration::from_secs(1),
+            prune_every: crate::prune::PRUNE_EVERY,
+            prune_after: crate::prune::PRUNE_AFTER,
             queue_floor: None,
             status_files: true,
             series_queue_timing: SeriesQueueTiming::default(),
@@ -563,8 +569,8 @@ pub(crate) struct Core<B: Backend> {
     /// this, then the index.
     pub commit_gate: Arc<tokio::sync::RwLock<()>>,
     pub wake: tokio::sync::Notify,
-    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED).
-    pub echoed: Arc<Mutex<HashSet<(String, String)>>>,
+    /// The versions COMMITTED writes wait to hear of from the feed (→ CONFIRMED).
+    pub echoes: Arc<crate::outbox::Echoes>,
     pub gate: Mutex<Option<Gate>>,
     pub fence: OnceLock<Fence>,
     pub lease_on: bool,
@@ -573,6 +579,10 @@ pub(crate) struct Core<B: Backend> {
     pub hooks: Arc<dyn CloudHooks>,
     pub emit: Arc<dyn Fn(WatchEvent) + Send + Sync>,
     pub retry_base: Duration,
+    pub prune_every: Duration,
+    pub prune_after: Duration,
+    /// When a full outbox last asked the feed to poll.
+    pub asked_feed: Mutex<Option<std::time::Instant>>,
     pub instance_id: String,
     /// The series queue files' window W.
     pub queue_floor: Duration,
@@ -627,7 +637,7 @@ impl JsonRelay {
 /// The ledger's answers to the feed (D20).
 struct LedgerFeed {
     state: Arc<StateDb>,
-    echoed: Arc<Mutex<HashSet<(String, String)>>>,
+    echoes: Arc<crate::outbox::Echoes>,
     ops: Arc<Mutex<BTreeMap<u64, Op>>>,
 }
 
@@ -641,13 +651,11 @@ impl FeedState for LedgerFeed {
     }
 
     fn is_own_echo(&self, pid: &str, parent_pid: Option<&str>, name: &str, cver: &str) -> bool {
-        let echo = self.state.is_echo(pid, parent_pid, name, cver);
-        if echo {
-            self.echoed
-                .lock()
-                .insert((pid.to_string(), cver.to_string()));
-        }
-        echo
+        self.state.is_echo(pid, parent_pid, name, cver)
+    }
+
+    fn shown(&self, pid: &str, cver: &str) {
+        self.echoes.shown(pid, cver);
     }
 
     fn is_own_delete(&self, pid: &str, cver: &str) -> bool {
@@ -971,7 +979,7 @@ impl<B: Backend> RemoteStore<B> {
         };
         let instance_id = state.instance_id()?;
         let ops: Arc<Mutex<BTreeMap<u64, Op>>> = Arc::default();
-        let echoed: Arc<Mutex<HashSet<(String, String)>>> = Arc::default();
+        let echoes: Arc<crate::outbox::Echoes> = Arc::default();
         let index_path = cfg.dir.join("index.sqlite");
         let room = Arc::new(crate::room::Room::new(
             cfg.disk.clone(),
@@ -1053,7 +1061,7 @@ impl<B: Backend> RemoteStore<B> {
             .with_commit_gate(commit_gate.clone())
             .with_state(Arc::new(LedgerFeed {
                 state: state.clone(),
-                echoed: echoed.clone(),
+                echoes: echoes.clone(),
                 ops: ops.clone(),
             }))
             .on_foreign_json({
@@ -1156,7 +1164,7 @@ impl<B: Backend> RemoteStore<B> {
             exec: tokio::sync::Mutex::new(()),
             commit_gate,
             wake: tokio::sync::Notify::new(),
-            echoed,
+            echoes,
             gate: Mutex::new(None),
             fence: OnceLock::new(),
             lease_on: cfg.lease,
@@ -1165,6 +1173,9 @@ impl<B: Backend> RemoteStore<B> {
             hooks: hooks.clone() as Arc<dyn CloudHooks>,
             emit,
             retry_base: cfg.retry_base,
+            prune_every: cfg.prune_every,
+            prune_after: cfg.prune_after,
+            asked_feed: Mutex::new(None),
             instance_id,
             queue_floor,
             series_queue,
@@ -1290,6 +1301,13 @@ impl<B: Backend> RemoteStore<B> {
     /// Every op in the outbox, by `seq`.
     pub fn outbox(&self) -> Vec<OpSummary> {
         self.core.ops.lock().values().map(OpSummary::from).collect()
+    }
+
+    /// How many versions the outbox waits to hear of from the feed (tests: bounded by
+    /// the writes that wait).
+    #[doc(hidden)]
+    pub fn echoes_waiting(&self) -> usize {
+        self.core.echoes.len()
     }
 
     /// Wait (blocking) until no op is waiting to commit; `false` on timeout.
@@ -1500,6 +1518,11 @@ impl<B: Backend> RemoteStore<B> {
         self.core.gov.stats()
     }
 
+    /// Bytes of every file in the outbox (what `outbox_max` bounds).
+    pub fn outbox_disk_bytes(&self) -> u64 {
+        self.core.outbox_disk_bytes()
+    }
+
     /// Bytes of Deferred writes waiting in the outbox.
     pub fn outbox_bytes(&self) -> u64 {
         self.core.outbox_bytes()
@@ -1598,9 +1621,10 @@ impl<B: Backend> RemoteStore<B> {
                 budget: None,
             },
             outbox: Part {
-                bytes: self.core.outbox_bytes(),
+                bytes: self.core.outbox_disk_bytes(),
                 budget: Some(b.outbox_max),
             },
+            outbox_owed: self.core.outbox_bytes(),
             outbox_hold: b.outbox_hold,
         }
     }

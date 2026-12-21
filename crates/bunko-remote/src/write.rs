@@ -514,12 +514,13 @@ impl<B: Backend> RemoteStore<B> {
         // outage cannot fill the disk; the caller keeps its bytes.
         if w.durability == Durability::Deferred {
             let size = std::fs::metadata(&src)?.len();
-            let queued = self.core.outbox_bytes();
-            if queued.saturating_add(size) > self.core.outbox_max {
+            let held = self.core.outbox_disk_bytes();
+            if held.saturating_add(size) > self.core.outbox_max {
+                self.core.ask_feed_for_room(held);
                 return Err(kind_err(
                     io::ErrorKind::StorageFull,
                     dest,
-                    &format!("the outbox is full ({queued} bytes wait for the provider)"),
+                    &format!("the outbox is full ({held} bytes on this disk)"),
                 ));
             }
         }
@@ -795,13 +796,14 @@ impl<B: Backend> RemoteStore<B> {
             };
             for mut o in doomed {
                 // Deleting the pending file itself is intended; anything under a deleted
-                // folder is a lost write.
-                if o.dest != *rel {
+                // folder is a lost write, unless Bunko makes the file again by itself
+                // whenever its volume or series is there.
+                if o.dest != *rel && !crate::outbox::remade(&o.origin) {
                     self.core.state.conflict_add(
                         ConflictRow::LostWrite,
                         &o.dest.to_string(),
                         None,
-                        "its destination was deleted before it was uploaded",
+                        crate::state::LOST_WITH_FOLDER,
                     );
                 }
                 self.core.finish(&mut o, OpState::Superseded);

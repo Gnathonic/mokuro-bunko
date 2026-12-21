@@ -492,3 +492,41 @@ fn an_own_delete_stays_deleted_when_a_walk_from_before_it_applies() {
     assert!(!fs::exists(t.abs("S/v.cbz")));
     assert!(fs::exists(t.abs("S/keep.cbz")));
 }
+
+/// Files written again, deleted and moved within moments of each other, on a real folder
+/// and with only its watcher to tell of them: the outbox is empty a little later, twice
+/// over, and every file is in the library folder with its last bytes.
+#[test]
+fn a_burst_of_overtaken_writes_leaves_nothing_in_the_outbox() {
+    let t = T::new(&[("S/seed.cbz", b"zip")]);
+    let outbox = t.state_dir().join("outbox");
+    for round in 0..2 {
+        for i in 0..10 {
+            let v = t.abs(&format!("S/v{i}.cbz"));
+            fs::write(&v, format!("round {round}, first {i}")).unwrap();
+            fs::write(&v, format!("round {round}, second {i}")).unwrap();
+            let d = t.abs(&format!("S/d{i}.cbz"));
+            fs::write(&d, b"deleted at once").unwrap();
+            fs::remove_file(&d).unwrap();
+            let m = t.abs(&format!("S/m{i}.cbz"));
+            fs::write(&m, format!("round {round}, moved {i}")).unwrap();
+            fs::rename(&m, t.abs(&format!("S/moved{round}-{i}.cbz"))).unwrap();
+        }
+        wait_until("an empty outbox", || {
+            t.s().outbox().is_empty() && std::fs::read_dir(&outbox).unwrap().next().is_none()
+        });
+        assert_eq!(t.s().echoes_waiting(), 0);
+        for i in 0..10 {
+            let on_disk = |f: String| std::fs::read(t.disk(&f)).unwrap();
+            assert_eq!(
+                on_disk(format!("S/v{i}.cbz")),
+                format!("round {round}, second {i}").as_bytes()
+            );
+            assert_eq!(
+                on_disk(format!("S/moved{round}-{i}.cbz")),
+                format!("round {round}, moved {i}").as_bytes()
+            );
+            assert!(!t.disk(&format!("S/d{i}.cbz")).exists());
+        }
+    }
+}

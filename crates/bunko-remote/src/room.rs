@@ -158,8 +158,11 @@ pub struct DiskReport {
     pub zipdir: Part,
     /// `index.sqlite` with its WAL (no budget: it holds the listing).
     pub index_file: Part,
-    /// Writes waiting for the provider; the budget is `outbox_max_gb`.
+    /// Every file in the outbox: writes waiting for the provider, and uploaded ones the
+    /// feed has yet to show; the budget is `outbox_max_gb`.
     pub outbox: Part,
+    /// The part of it still owed to the provider (what `outbox_hold` is compared with).
+    pub outbox_owed: u64,
     /// New OCR claims wait above this much in the outbox.
     pub outbox_hold: u64,
 }

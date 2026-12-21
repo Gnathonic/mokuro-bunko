@@ -193,6 +193,9 @@ pub trait FeedState: Send + Sync {
     fn is_own_echo(&self, _pid: &str, _parent_pid: Option<&str>, _name: &str, _cver: &str) -> bool {
         false
     }
+    /// The feed or a listing shows `pid` at `cver`: whatever its name and folder are
+    /// now, a write of Bunko's own that made the version is on the provider.
+    fn shown(&self, _pid: &str, _cver: &str) {}
     /// The removal of `pid` (last indexed at `cver`) is Bunko's own trash.
     fn is_own_delete(&self, _pid: &str, _cver: &str) -> bool {
         false
@@ -370,6 +373,8 @@ struct Signals {
     pinned: AtomicBool,
     /// How long a note keeps the feed active.
     active_for: i64,
+    /// [`FeedHandle::caught_up`].
+    caught_up: AtomicBool,
 }
 
 fn slot(why: Activity) -> usize {
@@ -386,6 +391,7 @@ impl Signals {
             last: std::array::from_fn(|_| AtomicI64::new(i64::MIN)),
             pinned: AtomicBool::new(false),
             active_for: ms(active_for),
+            caught_up: AtomicBool::new(false),
         }
     }
 
@@ -855,6 +861,7 @@ impl<B: Backend> Core<B> {
         let echo = self
             .fstate
             .is_own_echo(&n.pid, n.parent.as_deref(), &nfc(&n.name_raw), &n.cver);
+        self.fstate.shown(&n.pid, &n.cver);
         let changes = idx.upsert(tx, n, generation, self.caps.mtime_granularity_ns)?;
         let c: &Connection = tx;
         if echo && pre_node.is_some() {
@@ -1541,6 +1548,12 @@ impl FeedHandle {
         *self.page_hook.lock() = hook;
     }
 
+    /// Every change the provider had to tell has been applied at least once since the
+    /// store opened, or since the last full sync began.
+    pub fn caught_up(&self) -> bool {
+        self.signals.caught_up.load(Ordering::Acquire)
+    }
+
     /// Poll now instead of at the next interval.
     pub fn poll_now(&self) {
         let _ = self.ctl.send(Ctl::Wake);
@@ -2054,6 +2067,7 @@ impl<B: Backend> Engine<B> {
             SyncMode::Normal
         };
         self.sync_done = 0;
+        self.core.signals.caught_up.store(false, Ordering::Release);
         self.publish_state();
         let start = self.core.backend.start_cursor().await?;
         let (generation, roots) = {
@@ -2256,6 +2270,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        self.core.signals.caught_up.store(true, Ordering::Release);
         self.core.expire_tombstones(self.grace())?;
         if self.suspect && self.next_relist.is_some_and(|t| Instant::now() >= t) {
             self.phase = Phase::FullSync;

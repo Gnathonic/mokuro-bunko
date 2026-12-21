@@ -906,6 +906,7 @@ pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
             "index_file": part(&d.index_file),
             "outbox": part(&d.outbox),
         },
+        "outbox_owed_bytes": d.outbox_owed,
         "outbox_hold_bytes": d.outbox_hold,
     })
 }
@@ -1628,6 +1629,7 @@ mod tests {
             zipdir: part,
             index_file: part,
             outbox: part,
+            outbox_owed: 0,
             outbox_hold: 0,
         };
         let later = disk_json(&report(Some(10_000_000_000)));

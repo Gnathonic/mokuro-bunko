@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS series_queue(series_fold TEXT PRIMARY KEY, folder TEX
   last_write_ms INTEGER NOT NULL);
 ";
 
+/// The `lost-write` detail of a queued write whose folder was deleted before it was sent.
+pub(crate) const LOST_WITH_FOLDER: &str = "its destination was deleted before it was uploaded";
+
 /// Columns added after a table first shipped: `(table, column, definition)`. `SCHEMA`
 /// creates a new database with them; an older one gets each missing column added (an
 /// additive change, nothing rewritten).
@@ -451,11 +454,68 @@ impl StateDb {
     /// `pid` (every version) went to the trash or was deleted by Bunko.
     pub fn ledger_trash(&self, pid: &str) -> std::io::Result<()> {
         self.with("ledger_trash", |c| {
-            c.execute("UPDATE ledger SET trashed = 1 WHERE pid = ?1", [pid])
-                .map(|_| ())
+            // `at` anew: a row's age counts from the last thing Bunko did with it.
+            c.execute(
+                "UPDATE ledger SET trashed = 1, at = ?2 WHERE pid = ?1",
+                params![pid, now_ms()],
+            )
+            .map(|_| ())
         })?;
         self.own.lock().retain(|(p, _)| p != pid);
         Ok(())
+    }
+
+    /// `(rowid, pid, cver)` of up to `limit` rows older than `before` (unix ms), after
+    /// rowid `after` (`prune.rs`).
+    pub(crate) fn ledger_older(
+        &self,
+        before: i64,
+        after: i64,
+        limit: usize,
+    ) -> Vec<(i64, String, String)> {
+        self.with("ledger_older", |c| {
+            c.prepare(
+                "SELECT rowid, pid, cver FROM ledger WHERE at < ?1 AND rowid > ?2 \
+                 ORDER BY rowid LIMIT ?3",
+            )?
+            .query_map(params![before, after, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Delete the rows `dead` that are still older than `before` (one written again since
+    /// is a new fact). Returns how many went.
+    pub(crate) fn ledger_forget(&self, dead: &[(String, String)], before: i64) -> usize {
+        if dead.is_empty() {
+            return 0;
+        }
+        // Held over the delete: a version written again meanwhile is not taken out of the
+        // set after its new row is in.
+        let mut own = self.own.lock();
+        let gone = self
+            .with("ledger_forget", |c| {
+                let tx = c.transaction()?;
+                let mut gone = Vec::new();
+                for k in dead {
+                    if tx.execute(
+                        "DELETE FROM ledger WHERE pid = ?1 AND cver = ?2 AND at < ?3",
+                        params![k.0, k.1, before],
+                    )? > 0
+                    {
+                        gone.push(k);
+                    }
+                }
+                tx.commit()?;
+                Ok(gone)
+            })
+            .unwrap_or_default();
+        for k in &gone {
+            own.remove(*k);
+        }
+        gone.len()
     }
 
     /// `(pid, cver)` is a version Bunko wrote (not an `echo_only` row).
@@ -537,10 +597,14 @@ impl StateDb {
 
     // ---- conflicts and submissions ----------------------------------------------------
 
+    /// Report a conflict. One that says the same of the same path as an unresolved one
+    /// adds nothing.
     pub fn conflict_add(&self, kind: ConflictRow, path: &str, pid: Option<&str>, detail: &str) {
         let _ = self.with("conflict_add", |c| {
             c.execute(
-                "INSERT INTO conflict(kind, path, pid, detail, first_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO conflict(kind, path, pid, detail, first_seen) \
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM conflict \
+                 WHERE kind = ?1 AND path = ?2 AND detail = ?4 AND resolved = 0)",
                 params![kind.as_str(), path, pid, detail, now_ms()],
             )
         });
@@ -646,6 +710,33 @@ impl StateDb {
                 [path],
             )
         });
+    }
+
+    /// Delete the resolved rows, which nothing reads, but the newest row of all (its id
+    /// must not be given to another conflict). Reports an older build made of lost files
+    /// that Bunko makes again by itself (covers, compiled files) are resolved first: this
+    /// one no longer makes them ([`crate::outbox::remade`]). Returns how many went.
+    pub(crate) fn conflicts_prune(&self) -> usize {
+        self.with("conflicts_prune", |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE conflict SET resolved = 1 WHERE resolved = 0 AND kind = 'lost-write' \
+                 AND detail = ?1 AND (path LIKE '%.webp' OR path LIKE '%/series.json' \
+                 OR path LIKE '%/.mokuro-series-queue.json')",
+                [LOST_WITH_FOLDER],
+            )?;
+            let old = "resolved = 1 AND id < (SELECT MAX(id) FROM conflict)";
+            tx.execute(
+                &format!(
+                    "DELETE FROM merge_block WHERE conflict_id IN (SELECT id FROM conflict WHERE {old})"
+                ),
+                [],
+            )?;
+            let n = tx.execute(&format!("DELETE FROM conflict WHERE {old}"), [])?;
+            tx.commit()?;
+            Ok(n)
+        })
+        .unwrap_or(0)
     }
 
     /// Mark a conflict resolved.
@@ -793,6 +884,19 @@ impl StateDb {
                 params![id, state],
             )
         });
+    }
+
+    /// The kept bytes of submission `id` are of no more use: it was applied, or its row is
+    /// gone.
+    pub(crate) fn submission_bytes_done(&self, id: i64) -> bool {
+        self.with("submission_bytes_done", |c| {
+            c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM submission WHERE id = ?1 AND state != 'applied')",
+                [id],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(false)
     }
 
     /// Forget a row whose version was superseded before its bytes were read.

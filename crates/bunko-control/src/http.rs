@@ -559,6 +559,9 @@ impl ControlListener {
                 ),
             ));
         }
+        // No other instance: what a killed one left half written is nobody's. (The setup
+        // app, which hands over, keeps none of these files open.)
+        crate::file::sweep_temp_files(&storage);
         let url = self.url();
         let role = control.role();
         let stop = CancellationToken::new();

@@ -42,7 +42,7 @@ use rusqlite::ffi;
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The shortest time between two releases on one blocking thread.
@@ -113,6 +113,7 @@ pub fn configure_server() {
     }
     bunko_core::mem::set_work_start(begin_blocking_work);
     bunko_core::mem::set_thread_release(release_blocking_thread);
+    bunko_core::mem::set_heap_live(heap_live);
 }
 
 /// Make SQLite allocate through mimalloc (`SQLITE_CONFIG_MALLOC`), so that what it frees
@@ -206,13 +207,20 @@ static SQLITE_ON_MIMALLOC: MemMethods = MemMethods(ffi::sqlite3_mem_methods {
 unsafe extern "C" fn sqlite_malloc(n: c_int) -> *mut c_void {
     count(usize::try_from(n).unwrap_or(0));
     // SAFETY: mi_malloc takes any size and returns null when out of memory, as SQLite
-    // expects of xMalloc.
-    unsafe { mi_malloc(usize::try_from(n).unwrap_or(0)) }
+    // expects of xMalloc; mi_usable_size takes what it returned (0 for null).
+    unsafe {
+        let p = mi_malloc(usize::try_from(n).unwrap_or(0));
+        grew(mi_usable_size(p));
+        p
+    }
 }
 
 unsafe extern "C" fn sqlite_free(p: *mut c_void) {
     // SAFETY: SQLite frees only pointers sqlite_malloc or sqlite_realloc returned.
-    unsafe { mi_free(p) }
+    unsafe {
+        shrank(mi_usable_size(p));
+        mi_free(p)
+    }
 }
 
 unsafe extern "C" fn sqlite_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
@@ -222,7 +230,14 @@ unsafe extern "C" fn sqlite_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
     count(usize::try_from(n).unwrap_or(0).saturating_sub(old));
     // SAFETY: `p` came from sqlite_malloc or sqlite_realloc; on failure mi_realloc
     // returns null and leaves `p` valid, as SQLite expects of xRealloc.
-    unsafe { mi_realloc(p, usize::try_from(n).unwrap_or(0)) }
+    unsafe {
+        let new = mi_realloc(p, usize::try_from(n).unwrap_or(0));
+        if !new.is_null() {
+            grew(mi_usable_size(new));
+            shrank(old);
+        }
+        new
+    }
 }
 
 unsafe extern "C" fn sqlite_size(p: *mut c_void) -> c_int {
@@ -352,25 +367,79 @@ pub fn allocated_by_this_thread() -> usize {
     ALLOCATED.try_with(Cell::get).unwrap_or(0)
 }
 
+/// The bytes allocated and not yet freed, in parts, so that threads do not wait on one
+/// another's cache line: each thread adds to and takes from one of them, and a part goes
+/// below zero when its threads free what others allocated. Only the sum means anything.
+/// Exact, not gathered per thread and added up now and then: a thread that ends would
+/// take what it had gathered with it, and a server starts and ends threads all day.
+static LIVE: [Live; 16] = [const { Live(AtomicI64::new(0)) }; 16];
+
+#[repr(align(128))]
+struct Live(AtomicI64);
+
+fn live_part() -> &'static AtomicI64 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        // const and without Drop, as ALLOCATED.
+        static PART: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+    let part = PART
+        .try_with(|p| {
+            if p.get() == usize::MAX {
+                p.set(NEXT.fetch_add(1, Ordering::Relaxed) % LIVE.len());
+            }
+            p.get()
+        })
+        .unwrap_or(0);
+    &LIVE[part].0
+}
+
+#[inline]
+fn grew(bytes: usize) {
+    live_part().fetch_add(bytes as i64, Ordering::Relaxed);
+}
+
+#[inline]
+fn shrank(bytes: usize) {
+    live_part().fetch_sub(bytes as i64, Ordering::Relaxed);
+}
+
+/// The bytes the process has allocated and not yet freed, by Rust and by SQLite (once it
+/// uses this allocator). What other C libraries allocate and what mimalloc keeps for
+/// reuse is not in it. While threads allocate it is off by what they do as it is read.
+pub fn heap_live() -> u64 {
+    let sum: i64 = LIVE.iter().map(|l| l.0.load(Ordering::Relaxed)).sum();
+    u64::try_from(sum).unwrap_or(0)
+}
+
 // SAFETY: every method forwards to mimalloc's GlobalAlloc with the same arguments and
-// returns what it returns; the count touches only a thread-local integer.
+// returns what it returns; the counts touch only thread-local integers and atomics.
 unsafe impl GlobalAlloc for Allocator {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(layout.size());
         // SAFETY: the caller's contract for `alloc` is mimalloc's.
-        unsafe { MiMalloc.alloc(layout) }
+        let p = unsafe { MiMalloc.alloc(layout) };
+        if !p.is_null() {
+            grew(layout.size());
+        }
+        p
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count(layout.size());
         // SAFETY: as in `alloc`.
-        unsafe { MiMalloc.alloc_zeroed(layout) }
+        let p = unsafe { MiMalloc.alloc_zeroed(layout) };
+        if !p.is_null() {
+            grew(layout.size());
+        }
+        p
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        shrank(layout.size());
         // SAFETY: `ptr` came from this allocator, that is from mimalloc.
         unsafe { MiMalloc.dealloc(ptr, layout) }
     }
@@ -379,7 +448,12 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         count(new_size.saturating_sub(layout.size()));
         // SAFETY: as in `dealloc`; the caller's contract for `realloc` is mimalloc's.
-        unsafe { MiMalloc.realloc(ptr, layout, new_size) }
+        let p = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            grew(new_size);
+            shrank(layout.size());
+        }
+        p
     }
 }
 

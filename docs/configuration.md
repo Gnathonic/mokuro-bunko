@@ -171,8 +171,8 @@ storage:
 | `webdav.allow_http` | boolean | `false` | Allow a plain `http://` URL (the password then travels unencrypted). Not needed for a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`). `MOKURO_WEBDAV_ALLOW_HTTP`. |
 | `cache_mb` | integer | sized to the disk | Local cache of small cloud files (sidecars, JSON), in MiB. Not set: 5 % of the disk, at most 1024. |
 | `spool_gb` | integer | sized to the disk | Room for whole archives being OCR'd or read through, in GiB; at least 2 × OCR lanes × the largest archive. Not set: 15 % of the disk, at most 4. |
-| `outbox_hold_mb` | integer | sized to the disk | New OCR claims wait while this many MiB of results are still uploading. At most `outbox_max_gb`. Not set: a quarter of the outbox's maximum, at most 2048. |
-| `outbox_max_gb` | integer | sized to the disk | Uploads beyond this many GiB waiting in the outbox are refused. Not set: 15 % of the disk, at most 8. |
+| `outbox_hold_mb` | integer | sized to the disk | New OCR claims wait while this many MiB of results are still uploading (an uploaded one does not count). At most `outbox_max_gb`. Not set: a quarter of the outbox's maximum, at most 2048. |
+| `outbox_max_gb` | integer | sized to the disk | Results, covers and compiled files are refused while the outbox folder holds this many GiB. Every file in it counts, also an uploaded one the library has yet to show. Not set: 15 % of the disk, at most 8. |
 | `quiet_s` | integer | `120` | Seconds a removed file counts as recently removed (a reader replacing a file deletes it first). |
 | `poll.active_s`, `poll.idle_s` | integer | provider default | How often the cloud folder is checked for changes, while busy and while idle. A library folder is watched, so changes usually show within seconds; these are its fallback (60 s and 300 s), for network shares and Docker Desktop, where the watcher sees nothing. |
 | `drive_background_units_per_min` | integer | `20000` | Google Drive API quota units per minute for background work. |

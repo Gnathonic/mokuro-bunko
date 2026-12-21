@@ -293,3 +293,37 @@ fn a_trickle_does_not_keep_the_whole_blocking_pool_alive() {
         "{left} threads of the request runtime still alive under a trickle"
     );
 }
+
+/// What is allocated is counted until it is freed, also by another thread, by threads
+/// that end and by SQLite: a long run's growth is what the server holds on to.
+#[test]
+fn the_live_heap_is_what_was_allocated_and_not_freed() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    memory::configure_server();
+    let live = || i64::try_from(bunko_core::mem::heap_live().unwrap()).unwrap();
+    // This process's first thread and first connection leave their own things behind.
+    let churn = || {
+        for _ in 0..200 {
+            let made = std::thread::spawn(|| {
+                let mut v: Vec<Vec<u8>> = (0..50).map(|i| vec![1u8; 100 * i + 1]).collect();
+                v.iter_mut().for_each(|v| v.resize(3 * v.len(), 2));
+                v
+            });
+            drop(made.join().unwrap());
+        }
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (randomblob(3000000));")
+            .unwrap();
+    };
+    churn();
+    let before = live();
+    churn();
+    let kept = live() - before;
+    assert!(kept.abs() < 64 * 1024, "{kept} bytes left by finished work");
+    let held = vec![1u8; 20 * MIB as usize];
+    let grown = live() - before;
+    assert!((20 * MIB..21 * MIB).contains(&grown), "{grown}");
+    drop(held);
+    let kept = live() - before;
+    assert!(kept.abs() < 64 * 1024, "{kept} bytes left by freed memory");
+}

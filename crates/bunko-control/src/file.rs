@@ -59,6 +59,35 @@ pub fn live_instance(storage: &Path) -> Option<ControlFile> {
         .map(|_| file)
 }
 
+/// Remove the temp files ([`write_atomic`]) an earlier process that was killed in the
+/// middle of a write left beside the files this crate keeps in `storage`. Call it once no
+/// other live instance has the storage. Returns how many went.
+pub(crate) fn sweep_temp_files(storage: &Path) -> usize {
+    use crate::types::{PAUSE_FILE, STATS_FILE, UPDATE_FILE};
+    let ours = [
+        CONTROL_FILE,
+        PAUSE_FILE,
+        STATS_FILE,
+        UPDATE_FILE,
+        crate::http::RESUME_FILE,
+    ];
+    let left = |name: &str| {
+        let Some((of, pid)) = name.strip_suffix(".tmp").and_then(|n| n.rsplit_once('.')) else {
+            return false;
+        };
+        // This process may be writing one now.
+        ours.contains(&of) && pid.parse::<u32>().is_ok_and(|p| p != std::process::id())
+    };
+    std::fs::read_dir(storage)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(left) && std::fs::remove_file(e.path()).is_ok()
+        })
+        .count()
+}
+
 /// Remove `<storage>/.control.json` if it is still ours (a newer instance on the same
 /// storage may have replaced it).
 pub fn remove_control_file(storage: &Path, token: &str) {
@@ -75,6 +104,34 @@ pub fn remove_control_file(storage: &Path, token: &str) {
 mod tests {
     use super::*;
     use crate::types::Role;
+
+    #[test]
+    fn temp_files_of_dead_processes_go_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = format!(".stats.json.{}.tmp", std::process::id());
+        let gone = [
+            ".stats.json.99999999.tmp",
+            ".pause.json.1.tmp",
+            ".control-resume.json.77.tmp",
+        ];
+        let kept = [
+            own.as_str(),
+            ".stats.json",
+            ".stats.json.tmp",
+            ".stats.json.x.tmp",
+            "library.99999999.tmp",
+        ];
+        for n in gone.iter().chain(&kept) {
+            std::fs::write(dir.path().join(n), "{}").unwrap();
+        }
+        assert_eq!(sweep_temp_files(dir.path()), gone.len());
+        for n in gone {
+            assert!(!dir.path().join(n).exists(), "{n}");
+        }
+        for n in kept {
+            assert!(dir.path().join(n).exists(), "{n}");
+        }
+    }
 
     #[test]
     fn control_file_is_private_and_only_ours_is_removed() {
