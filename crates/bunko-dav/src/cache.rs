@@ -318,7 +318,14 @@ fn compress_identity(body: impl FnOnce(&mut dyn FnMut(&str))) -> Option<LiveIden
 
 /// The listings being generated, by key: requests for one listing take turns, so the
 /// first generates it and the rest find it cached.
-type Flights = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+type Flights = Mutex<HashMap<String, Turns>>;
+
+#[derive(Default)]
+struct Turns {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The requests in it, counted under the map's lock.
+    here: usize,
+}
 
 /// One request's part in a [`Flights`] entry. The last to leave takes the entry with it,
 /// also when its request is given up while it waits.
@@ -330,22 +337,27 @@ struct Flight<'a> {
 
 impl<'a> Flight<'a> {
     fn join(flights: &'a Flights, key: &'a str) -> Self {
-        let turn = flights.lock().entry(key.to_string()).or_default().clone();
+        let mut map = flights.lock();
+        let turns = map.entry(key.to_string()).or_default();
+        turns.here += 1;
+        let turn = turns.turn.clone();
         Self { flights, key, turn }
+    }
+
+    fn leave(&self) {
+        let mut map = self.flights.lock();
+        if let Some(turns) = map.get_mut(self.key) {
+            turns.here -= 1;
+            if turns.here == 0 {
+                map.remove(self.key);
+            }
+        }
     }
 }
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        // Handles are only cloned under this lock: two are the map's and this one.
-        let mut flights = self.flights.lock();
-        if Arc::strong_count(&self.turn) == 2
-            && flights
-                .get(self.key)
-                .is_some_and(|turn| Arc::ptr_eq(turn, &self.turn))
-        {
-            flights.remove(self.key);
-        }
+        self.leave();
     }
 }
 
@@ -942,6 +954,22 @@ mod tests {
             assert!(cache.get("/mokuro-reader").await.is_some());
             assert_eq!(cache.flights.lock().len(), 0);
         }
+    }
+
+    /// The last two leave together: the second is out of the map before the first has let
+    /// go of what it holds. One that joins between them still finds the entry.
+    #[test]
+    fn two_that_leave_a_listing_together_leave_no_flight() {
+        use std::mem::ManuallyDrop;
+        let flights = Flights::default();
+        let join = || ManuallyDrop::new(Flight::join(&flights, "/a"));
+        let (first, second) = (join(), join());
+        first.leave();
+        let third = join();
+        assert!(Arc::ptr_eq(&second.turn, &third.turn));
+        second.leave();
+        third.leave();
+        assert_eq!(flights.lock().len(), 0);
     }
 }
 

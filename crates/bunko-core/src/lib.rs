@@ -20,10 +20,12 @@ pub mod presets;
 pub mod reader_tree;
 pub mod roles;
 pub mod sidecar_names;
+mod stalled;
 pub mod storage;
 
 pub use config::{Config, ConfigError, LibraryBackend};
 pub use roles::{Perm, Role, has_perm};
+pub use stalled::BodyStalled;
 pub use storage::StorageLayout;
 
 /// The version string reported everywhere (`generator`, update checks, `/api/version`).

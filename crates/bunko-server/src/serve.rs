@@ -3,17 +3,18 @@
 
 use axum::Router;
 use axum::extract::ConnectInfo;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower::Service;
 use tracing::{debug, info, warn};
 
-use crate::stall::{self, ClientLimits, SendStall, StallLimitedBody};
+use crate::stall::{self, ClientLimits, SendStall, StallLimitedBody, Untaken};
 
 /// Peer address of the connection, inserted into every request's extensions.
 pub type PeerAddr = ConnectInfo<SocketAddr>;
@@ -126,60 +127,20 @@ pub async fn serve_limited(
         };
         let _ = stream.set_nodelay(true);
         stall::keepalive(&stream);
-        let stream = SendStall::new(stream, limits.send);
-        let app = app.clone();
-        let acceptor = acceptor.clone();
-        let conn_stop = conn_stop.clone();
-        let conn_abort = conn_abort.clone();
         let open = gauges.as_ref().map(|g| g.connection());
-        let tls = acceptor.is_some();
+        let conn = serve_stream(
+            stream,
+            peer,
+            app.clone(),
+            acceptor.clone(),
+            limits,
+            conn_stop.clone(),
+            conn_abort.clone(),
+        );
         tracker.spawn(async move {
             let _permit = permit;
             let _open = open;
-            let svc = hyper::service::service_fn(
-                move |mut req: hyper::Request<hyper::body::Incoming>| {
-                    req.extensions_mut().insert(ConnectInfo(peer));
-                    if tls {
-                        req.extensions_mut().insert(Tls);
-                    }
-                    let mut app = app.clone();
-                    // Every handler reads its body through the stall limit.
-                    let req = req.map(|body| {
-                        axum::body::Body::new(StallLimitedBody::new(body, limits.body))
-                    });
-                    async move { app.call(req).await }
-                },
-            );
-            // HTTP/1.1 only (as 0.5.2): no h2c surface with its own limits to tune.
-            let mut builder = auto::Builder::new(TokioExecutor::new()).http1_only();
-            builder
-                .http1()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(30))
-                .keep_alive(true);
-            let result = match acceptor {
-                Some(acceptor) => {
-                    match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream))
-                        .await
-                    {
-                        Ok(Ok(tls)) => {
-                            serve_conn(&builder, TokioIo::new(tls), svc, &conn_stop, &conn_abort)
-                                .await
-                        }
-                        Ok(Err(e)) => {
-                            debug!("TLS handshake with {peer} failed: {e}");
-                            return;
-                        }
-                        Err(_) => return,
-                    }
-                }
-                None => {
-                    serve_conn(&builder, TokioIo::new(stream), svc, &conn_stop, &conn_abort).await
-                }
-            };
-            if let Err(e) = result {
-                debug!("connection {peer}: {e}");
-            }
+            conn.await;
         });
     }
     info!("Shutting down...");
@@ -197,25 +158,72 @@ pub async fn serve_limited(
     Ok(())
 }
 
+/// One client's connection, from its first byte to its last.
+async fn serve_stream<S>(
+    stream: S,
+    peer: SocketAddr,
+    app: Router,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    limits: ClientLimits,
+    stop: CancellationToken,
+    abort: CancellationToken,
+) where
+    S: AsyncRead + AsyncWrite + Untaken + Unpin + Send + 'static,
+{
+    let stream = SendStall::new(stream, limits.send);
+    let tls = acceptor.is_some();
+    let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        req.extensions_mut().insert(ConnectInfo(peer));
+        if tls {
+            req.extensions_mut().insert(Tls);
+        }
+        let mut app = app.clone();
+        // Every handler reads its body through the stall limit.
+        let req = req.map(|body| axum::body::Body::new(StallLimitedBody::new(body, limits.body)));
+        async move { app.call(req).await }
+    });
+    let result = match acceptor {
+        Some(acceptor) => {
+            match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => serve_conn(TokioIo::new(tls), svc, limits.head, stop, abort).await,
+                Ok(Err(e)) => {
+                    debug!("TLS handshake with {peer} failed: {e}");
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+        None => serve_conn(TokioIo::new(stream), svc, limits.head, stop, abort).await,
+    };
+    if let Err(e) = result {
+        debug!("connection {peer}: {e}");
+    }
+}
+
+/// HTTP/1.1 only (as 0.5.2), by hyper's own HTTP/1 server: hyper-util's automatic one
+/// looks for HTTP/2 whatever it is told once upgrades are on, and an HTTP/2 client that
+/// gives a response no credit leaves the socket writable, out of [`SendStall`]'s sight.
 async fn serve_conn<I, S>(
-    builder: &auto::Builder<TokioExecutor>,
     io: I,
     svc: S,
-    stop: &CancellationToken,
-    abort: &CancellationToken,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    head: Duration,
+    stop: CancellationToken,
+    abort: CancellationToken,
+) -> hyper::Result<()>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-    S: hyper::service::Service<
-            hyper::Request<hyper::body::Incoming>,
-            Response = axum::response::Response,
+    S: hyper::service::HttpService<
+            hyper::body::Incoming,
+            ResBody = axum::body::Body,
             Error = std::convert::Infallible,
-        > + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
+        >,
 {
-    let conn = builder.serve_connection_with_upgrades(io, svc);
+    let conn = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(head)
+        .keep_alive(true)
+        .serve_connection(io, svc)
+        .with_upgrades();
     tokio::pin!(conn);
     tokio::select! {
         r = conn.as_mut() => r,
@@ -234,7 +242,8 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::task::JoinHandle;
 
     struct Dropped(Arc<AtomicBool>);
     impl Drop for Dropped {
@@ -304,45 +313,32 @@ mod tests {
         reader.abort();
     }
 
-    const LIMITS: ClientLimits = ClientLimits {
-        body: Duration::from_millis(300),
-        send: Duration::from_millis(300),
-    };
-
-    /// `app` served with [`LIMITS`], its connections counted.
-    async fn limited(
-        app: Router,
+    /// A client's connection to `app`, in memory and in the test's own time, with the
+    /// limits a server has. The task ends with the connection.
+    fn connect(
+        app: &Router,
         tls: Option<Arc<rustls::ServerConfig>>,
-    ) -> (SocketAddr, Arc<crate::analytics::Gauges>, CancellationToken) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, gauges) = (CancellationToken::new(), Arc::default());
-        tokio::spawn(serve_limited(
-            listener,
-            app,
-            tls,
-            stop.clone(),
-            Duration::from_millis(100),
-            Some(Arc::clone(&gauges)),
-            LIMITS,
-        ));
-        (addr, gauges, stop)
+    ) -> (DuplexStream, JoinHandle<()>) {
+        let (near, far) = tokio::io::duplex(16 * 1024);
+        let conn = serve_stream(
+            near,
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            app.clone(),
+            tls.map(tokio_rustls::TlsAcceptor::from),
+            ClientLimits::default(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        (far, tokio::spawn(conn))
     }
 
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        let t0 = std::time::Instant::now();
-        while !done() {
-            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-    /// A client that sends a request's headers and never its body is let go, on every
-    /// kind of handler that reads a small body: its connection closes, and it no longer
-    /// counts as a write in flight (which would hold an automatic update, and new OCR
-    /// work with it, for good).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_request_whose_body_never_comes_is_let_go() {
+    /// A client that sends a request's head and never its body is told so, by every kind
+    /// of handler that reads one, and is let go: it no longer counts as a write in flight
+    /// (which would hold an automatic update, and new OCR work with it, for good).
+    #[tokio::test(start_paused = true)]
+    async fn a_request_whose_body_never_comes_is_answered_and_let_go() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = bunko_core::Config::default();
         config.storage.base_path = dir.path().join("storage");
@@ -352,60 +348,56 @@ mod tests {
         config.ocr.local_processing = false;
         config.ocr.autobench = false;
         config.catalog.enrich_community = false;
+        let admin = format!("{}/api/users", config.admin.path);
         let opts = crate::app::ServeOptions::default();
+        let series = config.storage.layout().library().join("S");
         let services = crate::app::Services::new(config, None, &opts).unwrap();
+        bunko_store::fs::create_dir_all(series).unwrap();
+        let (role, active) = (bunko_core::Role::Admin, bunko_db::UserStatus::Active);
         services
             .db
-            .create_user(
-                "alice",
-                "alice-password",
-                bunko_core::Role::Admin,
-                bunko_db::UserStatus::Active,
-                "",
-            )
+            .create_user("alice", "alice-password", role, active, "")
             .unwrap();
-        let (addr, gauges, stop) = limited(crate::app::assemble(&services, &opts), None).await;
+        let app = crate::app::assemble(&services, &opts);
         let auth = {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD.encode("alice:alice-password")
         };
-        for round in [1, 3] {
-            let mut clients = Vec::new();
-            for _ in 0..round {
-                for (method, path) in [
-                    ("POST", "/login/api/check"),
-                    ("POST", "/login/api/token"),
-                    ("POST", "/api/register"),
-                    ("LOCK", "/mokuro-reader/volume-data.json"),
-                ] {
-                    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-                    let head = format!(
-                        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\n\
-                         Content-Type: application/json\r\nContent-Length: 20\r\n\r\n"
-                    );
-                    c.write_all(head.as_bytes()).await.unwrap();
-                    clients.push((path, c));
-                }
-            }
-            let sent = clients.len();
-            until("the requests are not being served", || {
-                services.writes.count() == sent
-            })
-            .await;
-            for (path, c) in &mut clients {
-                let mut answer = Vec::new();
-                tokio::time::timeout(Duration::from_secs(10), c.read_to_end(&mut answer))
-                    .await
-                    .unwrap_or_else(|_| panic!("{path} is still held"))
-                    .unwrap();
-            }
-            assert_eq!(services.writes.count(), 0);
-            until("the connections stay counted", || {
-                gauges.take_peaks().connections == 0
-            })
-            .await;
+        for (method, path, status) in [
+            ("POST", "/login/api/check", 408),
+            ("POST", "/login/api/token", 408),
+            ("POST", "/api/register", 408),
+            ("POST", admin.as_str(), 408),
+            ("LOCK", "/mokuro-reader/volume-data.json", 408),
+            ("PROPFIND", "/mokuro-reader/", 408),
+            ("PUT", "/mokuro-reader/S/series.json", 408),
+            // An upload keeps its own answer, which says that it can be sent again.
+            ("PUT", "/mokuro-reader/S/v.cbz", 422),
+        ] {
+            let (mut client, conn) = connect(&app, None);
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\n\
+                 Origin: http://localhost\r\nDepth: 0\r\nContent-Type: application/json\r\n\
+                 Content-Length: 20\r\n\r\nhalf"
+            );
+            let t0 = tokio::time::Instant::now();
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            ends(client.read_to_end(&mut answer)).await.unwrap();
+            let answer = String::from_utf8_lossy(&answer);
+            let first = answer.lines().next().unwrap_or_default();
+            assert!(
+                first.contains(&format!(" {status} ")),
+                "{method} {path}: {answer}"
+            );
+            assert!(
+                status == 408 || answer.contains(r#""retry": true"#),
+                "{answer}"
+            );
+            assert_eq!(t0.elapsed().as_secs(), 120, "{method} {path}");
+            conn.await.unwrap();
+            assert_eq!(services.writes.count(), 0, "{method} {path}");
         }
-        stop.cancel();
     }
 
     /// A response of endless zeros, and whether it was dropped.
@@ -430,53 +422,168 @@ mod tests {
         (app, dropped)
     }
 
-    /// A client that stops reading a download but stays connected is let go while the
-    /// server runs: the response, and the file it has open, goes with the connection.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_client_that_stops_reading_is_let_go() {
-        let (app, dropped) = endless();
-        let (addr, gauges, stop) = limited(app, None).await;
-        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        assert!(client.read(&mut [0u8; 256]).await.unwrap() > 0);
-        until("the response is still held", || {
-            dropped.load(Ordering::SeqCst)
-        })
-        .await;
-        until("the connection stays counted", || {
-            gauges.take_peaks().connections == 0
-        })
-        .await;
-        drop(client);
-        stop.cancel();
+    /// `client` takes a little every nine and a half minutes, then nothing more.
+    async fn reads_slowly_then_stops(
+        mut client: impl AsyncRead + AsyncWrite + Unpin,
+        conn: JoinHandle<()>,
+        dropped: &AtomicBool,
+    ) {
+        client.write_all(GET).await.unwrap();
+        let t0 = tokio::time::Instant::now();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(570)).await;
+            // More than one TLS record, or it may come from what the client has already.
+            client.read_exact(&mut [0u8; 64 * 1024]).await.unwrap();
+        }
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "cut off while it was reading"
+        );
+        ends(conn).await.unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(t0.elapsed().as_secs(), 6 * 570 + 600);
     }
 
-    /// The same over TLS: the limit sits below the encryption.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_tls_client_that_stops_reading_is_let_go() {
+    /// A client may take a download as slowly as it likes. One that stops, but stays
+    /// connected, is let go after ten minutes: the response, and the file it has open,
+    /// goes with the connection. The same over TLS: the limit sits below the encryption.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_is_let_go() {
+        let (app, dropped) = endless();
+        let (client, conn) = connect(&app, None);
+        reads_slowly_then_stops(client, conn, &dropped).await;
+
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
         let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        crate::tls::generate_self_signed(&cert, &key, "localhost").unwrap();
         let ssl = bunko_core::config::SslConfig {
             enabled: true,
-            auto_cert: true,
-            cert_file: dir.path().join("c.pem").display().to_string(),
-            key_file: dir.path().join("k.pem").display().to_string(),
+            auto_cert: false,
+            cert_file: cert.display().to_string(),
+            key_file: key.display().to_string(),
         };
         let tls = crate::tls::server_config(&ssl).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        let pem = bunko_store::fs::read(&cert).unwrap();
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let trusts = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let (app, dropped) = endless();
-        let (addr, _, stop) = limited(app, tls).await;
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
+        let (client, conn) = connect(&app, tls);
+        let client = tokio_rustls::TlsConnector::from(Arc::new(trusts))
+            .connect("localhost".try_into().unwrap(), client)
+            .await
             .unwrap();
-        let mut answer = client.get(format!("https://{addr}/")).send().await.unwrap();
-        assert!(answer.chunk().await.unwrap().is_some());
-        until("the response is still held", || {
-            dropped.load(Ordering::SeqCst)
-        })
-        .await;
+        reads_slowly_then_stops(client, conn, &dropped).await;
+    }
+
+    /// The same on a real socket, with a limit short enough to wait for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_socket_that_nobody_reads_is_closed() {
+        let (app, dropped) = endless();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, gauges) = (CancellationToken::new(), Arc::default());
+        let server = tokio::spawn(serve_limited(
+            listener,
+            app,
+            None,
+            stop.clone(),
+            Duration::from_millis(100),
+            Some(Arc::clone(&gauges)),
+            ClientLimits {
+                send: Duration::from_millis(300),
+                ..Default::default()
+            },
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(GET).await.unwrap();
+        let let_go = async {
+            while !dropped.load(Ordering::SeqCst) || gauges.take_peaks().connections > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(50), let_go)
+            .await
+            .expect("the response is still held");
         stop.cancel();
+        server.await.unwrap().unwrap();
+        drop(client);
+    }
+
+    /// What `wait` gives, within a day of the test's own time.
+    async fn ends<T>(wait: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(24 * 3600), wait)
+            .await
+            .expect("the connection is held for good")
+    }
+
+    /// A connection that says nothing, stops within a request's head, or says no more
+    /// after an answer, is closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_is_closed() {
+        let app = Router::new().route("/", axum::routing::get(|| async { "hello" }));
+        for (sent, answered) in [(&b""[..], false), (&GET[..20], false), (GET, true)] {
+            let (mut client, conn) = connect(&app, None);
+            let t0 = tokio::time::Instant::now();
+            client.write_all(sent).await.unwrap();
+            let mut got = Vec::new();
+            ends(client.read_to_end(&mut got)).await.unwrap();
+            conn.await.unwrap();
+            assert_eq!(t0.elapsed().as_secs(), 30, "{sent:?}");
+            assert_eq!(got.ends_with(b"hello"), answered, "{sent:?}");
+        }
+    }
+
+    /// A client that starts with HTTP/2 is turned away at once: a response it gives no
+    /// credit would leave the socket writable, and the send limit blind.
+    #[tokio::test(start_paused = true)]
+    async fn http2_is_turned_away() {
+        let (app, dropped) = endless();
+        let (mut client, conn) = connect(&app, None);
+        let t0 = tokio::time::Instant::now();
+        // The preface and an empty SETTINGS frame.
+        let hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        client.write_all(hello).await.unwrap();
+        let mut got = Vec::new();
+        ends(client.read_to_end(&mut got)).await.unwrap();
+        conn.await.unwrap();
+        assert_eq!(t0.elapsed().as_secs(), 0);
+        assert!(
+            got.is_empty() || got.starts_with(b"HTTP/1.1 400 "),
+            "{got:?}"
+        );
+        assert!(!dropped.load(Ordering::SeqCst), "no handler ran");
+    }
+
+    /// A processor's WebSocket still upgrades, and may be silent for as long as it likes.
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_upgrades_and_has_no_limit() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let app = Router::new().route(
+            "/socket",
+            axum::routing::get(|up: WebSocketUpgrade| async {
+                up.on_upgrade(|mut ws| async move {
+                    while let Some(Ok(m)) = ws.recv().await {
+                        let _ = ws.send(m).await;
+                    }
+                })
+            }),
+        );
+        let (client, _conn) = connect(&app, None);
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/socket", client)
+            .await
+            .unwrap();
+        for said in ["one", "two"] {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            ws.send(Message::text(said)).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), Message::text(said));
+        }
     }
 }

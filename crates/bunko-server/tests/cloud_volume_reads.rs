@@ -645,23 +645,29 @@ fn measure_read_costs() {
 /// that stops reading lets go of it at the send limit, so the next volume finds room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_stops_reading_gives_its_spool_file_back() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
 
     let ((a, _), (b, _)) = (volume(700), volume(800));
     let room = a.len() as u64 + b.len() as u64 / 2;
     let t = bunko_core::mem::block_in_place(|| {
         T::start_with(&[("S/a.cbz", &a), ("S/b.cbz", &b)], |cfg| {
             cfg.spool_bytes = Some(room);
-            cfg.spool_wait = Duration::from_secs(10);
+            cfg.spool_wait = Duration::from_secs(45);
         })
     });
     let first = t.root.join("S/a.cbz");
+    let (tell, mut begun) = tokio::sync::mpsc::unbounded_channel();
+    let spools = t.store.clone();
     let app = axum::Router::new().route(
         "/a",
         axum::routing::get(move || async move {
             let file = bunko_store::afs::File::open(&first).await.unwrap();
             let len = bunko_store::afs::metadata(&first).await.unwrap().len();
-            axum::body::Body::from_stream(file.into_stream(0, len))
+            let chunks = file.into_stream(0, len).inspect(move |_| {
+                let _ = tell.send(spools.cache_stats().spools);
+            });
+            axum::body::Body::from_stream(chunks)
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -686,11 +692,9 @@ async fn a_client_that_stops_reading_gives_its_spool_file_back() {
         .write_all(b"GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n")
         .await
         .unwrap();
-    let mut head = [0u8; 1024];
-    client.read_exact(&mut head).await.unwrap();
-    assert_eq!(t.store.cache_stats().spools, 1, "the download spools");
+    assert_eq!(begun.recv().await, Some(1), "the download spools");
 
-    // The client reads no more. The other volume waits for room, and gets it.
+    // The client reads nothing. The other volume waits for room, and gets it.
     let (store, second) = (t.store.clone(), t.root.join("S/b.cbz"));
     let spooled =
         bunko_core::mem::spawn_blocking(move || store.local_path(&second, None).map(|_| ()))

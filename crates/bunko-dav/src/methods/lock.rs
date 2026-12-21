@@ -354,33 +354,30 @@ pub(crate) async fn proppatch(inner: &Arc<Inner>, req: &Req, body: Body) -> DavR
             }
         }
     }
-    // Dry run: live DAV: properties are protected; the store must have room.
-    let verdicts: Vec<Option<StatusCode>> = updates
-        .iter()
-        .map(|(p, set)| {
-            if p.ns.as_deref() == Some(DAV_NS) {
-                Some(StatusCode::FORBIDDEN)
-            } else if *set && !inner.dead.can_hold(&key, p) {
-                Some(StatusCode::INSUFFICIENT_STORAGE)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let failed = verdicts.iter().any(Option::is_some);
+    // Live DAV: properties are protected; the store must have room. One that is refused
+    // refuses the others, and nothing changes.
+    let protected = |p: &xml::Element| p.ns.as_deref() == Some(DAV_NS);
+    let refused = if updates.iter().any(|(p, _)| protected(p)) {
+        Some(None)
+    } else {
+        inner.dead.patch(&key, &updates).err().map(Some)
+    };
+    // The body may have taken its time. A MOVE or a DELETE meanwhile took the resource's
+    // properties with it: these must not stay behind for a later file of that name.
+    if refused.is_none() {
+        let now = lookup(inner, &req.path, req).await?;
+        if now.is_none_or(|r| resource_key(&r, user) != key) {
+            inner.dead.remove_tree(&key);
+            return Err(DavError::new(StatusCode::NOT_FOUND, &req.path));
+        }
+    }
     let mut groups: Vec<(StatusCode, String)> = Vec::new();
-    for ((p, set), verdict) in updates.iter().zip(&verdicts) {
-        let status = match verdict {
-            Some(s) => *s,
-            None if failed => StatusCode::FAILED_DEPENDENCY,
-            None => {
-                let value = set.then(|| p.clone());
-                if inner.dead.set(&key, p.ns.as_deref(), &p.local, value) {
-                    StatusCode::OK
-                } else {
-                    StatusCode::INSUFFICIENT_STORAGE
-                }
-            }
+    for (n, (p, _)) in updates.iter().enumerate() {
+        let status = match refused {
+            None => StatusCode::OK,
+            Some(_) if protected(p) => StatusCode::FORBIDDEN,
+            Some(Some(full)) if full == n => StatusCode::INSUFFICIENT_STORAGE,
+            Some(_) => StatusCode::FAILED_DEPENDENCY,
         };
         let tag = xml::prop_open_tag(p.ns.as_deref(), &p.local, true);
         match groups.iter_mut().find(|(s, _)| *s == status) {

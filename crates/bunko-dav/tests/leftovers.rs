@@ -9,21 +9,32 @@ use std::time::{Duration, SystemTime};
 
 use bunko_dav::leftovers::{self, LEFTOVER_AGE, SHOWN};
 use common::{Env, request};
-use tokio::sync::mpsc;
+use futures_util::future::{Either, select};
+use tokio::sync::{mpsc, oneshot};
 
 const VOL: &str = "/mokuro-reader/series/vol1.cbz";
 
 /// A request body that arrives when the test sends it.
 struct SlowBody {
     send: mpsc::UnboundedSender<Vec<u8>>,
+    /// Told once the server has asked for the body.
+    asked: oneshot::Receiver<()>,
 }
 
 fn slow_body() -> (SlowBody, axum::body::Body) {
     let (send, mut rx) = mpsc::unbounded_channel();
+    let (tell, asked) = oneshot::channel();
+    let mut tell = Some(tell);
     let body = futures_util::stream::poll_fn(move |cx| {
+        if let Some(tell) = tell.take() {
+            let _ = tell.send(());
+        }
         rx.poll_recv(cx).map(|b| b.map(Ok::<_, std::io::Error>))
     });
-    (SlowBody { send }, axum::body::Body::from_stream(body))
+    (
+        SlowBody { send, asked },
+        axum::body::Body::from_stream(body),
+    )
 }
 
 /// The staging file of an upload that is under way has the name the report looks for,
@@ -175,6 +186,62 @@ async fn a_property_is_short_and_leaves_with_its_file() {
     let to = [("destination", "/mokuro-reader/series/vol9.cbz")];
     let moved = env.req(Some("admin"), "MOVE", VOL, &to, b"").await;
     assert_eq!(moved.code(), 204, "{}", moved.text());
+    std::fs::write(env.lib("series/vol1.cbz"), b"another").unwrap();
+    let found = properties(&env).await;
+    assert!(!found.contains("mine"), "{found}");
+}
+
+/// Two values that fit one by one and not together: the whole request is refused, and
+/// what it would have removed or replaced first is still there.
+#[tokio::test]
+async fn a_refused_property_update_changes_nothing() {
+    let env = Env::new();
+    let first = [("set", "one", "mine".into()), ("set", "two", "too".into())];
+    assert!(patch(&env, &first).await.contains("200 OK"));
+    let refused = patch(
+        &env,
+        &[
+            ("remove", "one", String::new()),
+            ("set", "two", "y".repeat(3000)),
+            ("set", "three", "z".repeat(3000)),
+        ],
+    )
+    .await;
+    let at = |what: &str| {
+        refused
+            .find(what)
+            .unwrap_or_else(|| panic!("{what}: {refused}"))
+    };
+    assert!(!refused.contains("200 OK"), "{refused}");
+    // The two before failed with the one there was no room for.
+    assert!(at("two") < at("424") && at("424") < at("three") && at("three") < at("507"));
+    let still = properties(&env).await;
+    assert!(still.contains("mine") && still.contains("too"), "{still}");
+}
+
+/// A PROPPATCH whose body takes longer than a MOVE of its file leaves nothing at the old
+/// name for the next file there.
+#[tokio::test]
+async fn a_property_update_that_a_move_overtakes_leaves_nothing() {
+    let env = Env::new();
+    let (slow, body) = slow_body();
+    let mut req = request("PROPPATCH", VOL, &[("transfer-encoding", "chunked")], b"");
+    *req.body_mut() = body;
+    let mut update = Box::pin(env.send(Some("admin"), req));
+    let asked = select(&mut update, slow.asked);
+    let asked = tokio::time::timeout(Duration::from_secs(60), asked).await;
+    assert!(
+        matches!(asked, Ok(Either::Right(_))),
+        "its body is not read"
+    );
+    let to = [("destination", "/mokuro-reader/series/vol9.cbz")];
+    let moved = env.req(Some("admin"), "MOVE", VOL, &to, b"").await;
+    assert_eq!(moved.code(), 204, "{}", moved.text());
+    let value = property_update(&[("set", "one", "mine".into())]);
+    slow.send.send(value.into_bytes()).unwrap();
+    drop(slow.send);
+    let late = update.await;
+    assert_eq!(late.code(), 404, "{}", late.text());
     std::fs::write(env.lib("series/vol1.cbz"), b"another").unwrap();
     let found = properties(&env).await;
     assert!(!found.contains("mine"), "{found}");

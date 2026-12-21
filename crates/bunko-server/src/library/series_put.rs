@@ -101,6 +101,9 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
     }
     let body = match axum::body::to_bytes(req.into_body(), length as usize).await {
         Ok(bytes) => bytes.to_vec(),
+        Err(e) if bunko_core::BodyStalled::caused(&e) => {
+            return text(408, "The metadata update did not arrive in time");
+        }
         // Shorter or longer than declared: the body is not the update the client meant.
         Err(_) => return text(400, "Invalid metadata update"),
     };

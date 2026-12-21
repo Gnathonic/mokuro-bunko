@@ -6,8 +6,8 @@
 
 use super::AccountsDeps;
 use super::util::{
-    JsonBody, blocking, db_failed, json_error, json_response, options_response, parse_object,
-    read_body, serve_page_json_errors,
+    JsonBody, blocking, body_stalled, db_failed, json_error, json_response, options_response,
+    parse_object, read_body, serve_page_json_errors,
 };
 use axum::Router;
 use axum::body::Body;
@@ -98,6 +98,7 @@ async fn register(State(d): State<AccountsDeps>, headers: HeaderMap, body: Body)
     }
     let data = match read_body(&headers, body).await {
         JsonBody::TooLarge => return json_error(413, "Request body too large"),
+        JsonBody::Stalled => return body_stalled(),
         JsonBody::Empty => return json_error(400, "Invalid JSON body"),
         // A non-object body (a 500 in 0.5.2) is refused like bad JSON.
         JsonBody::Bytes(b) => match parse_object(&b) {

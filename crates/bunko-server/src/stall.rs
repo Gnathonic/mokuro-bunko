@@ -3,31 +3,45 @@
 //! task and whatever the response has open (a file, a cloud volume's spool file) until
 //! the server stops.
 //!
-//! Both limits count time WITHOUT progress, never the time a transfer takes: any byte
-//! that moves starts them again, so a phone on a slow link has as long as it needs for
-//! a volume of any size.
+//! Both limits count time WITHOUT progress, never the time a transfer takes: what moves
+//! starts them again, so a phone on a slow link has as long as it needs for a volume of
+//! any size.
+//!
+//! The client is whoever is connected here. Behind a proxy that is the proxy, which may
+//! take a response faster than its own client does, and lets go of that one by its own
+//! rules.
 
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use bunko_core::BodyStalled;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 
-/// The longest silence in the middle of a request body, and the longest time a response
-/// may wait for a client that takes none of it. Two minutes: the figure uploads have
-/// always had, twice nginx's own default, and longer than a phone needs to change
-/// networks or come back from a dead spot.
-pub const CLIENT_STALL: Duration = Duration::from_secs(120);
+/// The longest silence in the middle of a request body: the figure uploads have always
+/// had. The client is told (408, or a retryable 422 for an upload) and sends it again.
+pub const BODY_STALL: Duration = Duration::from_secs(120);
+
+/// The longest time a response may wait for a client that takes none of it. What it is
+/// for is a response held for good, so it is generous: a phone that sleeps or loses its
+/// network for minutes goes on where it was. It also covers the hosts that say nothing
+/// but "writable again" ([`Untaken`]): they do once a few hundred KiB at most have
+/// gone, for which ten minutes are enough at 1 KiB a second.
+pub const SEND_STALL: Duration = Duration::from_secs(600);
+
+/// The longest wait for a request's head, from the first byte on or from the connection
+/// (also between two requests).
+pub const HEAD_WAIT: Duration = Duration::from_secs(30);
 
 /// How long a connection may be quiet before TCP asks whether the client is still there,
 /// how often it asks again, and how many unanswered questions end the connection. A
-/// second line for a client that vanished while nothing was being sent; the sum is
-/// longer than [`CLIENT_STALL`], which stays the limit that decides.
+/// second line for a client that vanished while nothing was being sent (while something
+/// is, the system asks nothing): a WebSocket whose other end lost its power.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(20);
 const KEEPALIVE_PROBES: u32 = 4;
@@ -39,13 +53,16 @@ pub struct ClientLimits {
     pub body: Duration,
     /// The longest wait for a client that takes nothing of what is sent.
     pub send: Duration,
+    /// The longest wait for a request's head.
+    pub head: Duration,
 }
 
 impl Default for ClientLimits {
     fn default() -> Self {
         Self {
-            body: CLIENT_STALL,
-            send: CLIENT_STALL,
+            body: BODY_STALL,
+            send: SEND_STALL,
+            head: HEAD_WAIT,
         }
     }
 }
@@ -59,13 +76,6 @@ pub(crate) fn keepalive(stream: &TcpStream) {
     if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&ask) {
         tracing::debug!("TCP keepalive could not be set: {e}");
     }
-}
-
-fn stalled(what: &str, limit: Duration) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!("the client {what} for {} s", limit.as_secs()),
-    )
 }
 
 /// A timer that runs only while something waits for the client.
@@ -103,7 +113,8 @@ impl Patience {
     }
 }
 
-/// A request body that fails when a handler has waited for its next bytes for too long.
+/// A request body that fails ([`BodyStalled`]) when a handler has waited for its next bytes
+/// for too long.
 /// Nothing runs while no handler asks for them, so a WebSocket, a request without a body
 /// and a long answer are untouched, and every handler that reads a body is covered.
 pub(crate) struct StallLimitedBody<B> {
@@ -138,8 +149,7 @@ where
             return Poll::Ready(frame.map(|f| f.map_err(Into::into)));
         }
         ready!(this.patience.poll_over(cx));
-        let e = stalled("sent nothing of its request body", this.patience.limit);
-        Poll::Ready(Some(Err(e.into())))
+        Poll::Ready(Some(Err(BodyStalled(this.patience.limit).into())))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -173,6 +183,13 @@ impl Untaken for TcpStream {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn untaken(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+impl Untaken for tokio::io::DuplexStream {
     fn untaken(&self) -> Option<usize> {
         None
     }
@@ -220,7 +237,13 @@ impl<S: Untaken> SendStall<S> {
                 self.patience.progress();
                 continue;
             }
-            return Poll::Ready(Err(stalled("took nothing", self.patience.limit)));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the client took nothing for {} s",
+                    self.patience.limit.as_secs()
+                ),
+            )));
         }
     }
 }
@@ -311,10 +334,7 @@ mod tests {
         let t0 = Instant::now();
         let e = body.frame().await.unwrap().unwrap_err();
         assert_eq!(t0.elapsed().as_secs(), 120);
-        assert_eq!(
-            e.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::TimedOut
-        );
+        assert!(BodyStalled::caused(&*e), "{e}");
     }
 
     /// A pipe that says how much of what was written the "kernel" still holds.
