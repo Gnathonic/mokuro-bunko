@@ -1978,12 +1978,54 @@ async fn a_benchmark_finishes_before_its_worker_is_replaced() {
     drains(&mut link, &mut child).await;
 }
 
+/// What is logged by this thread while it is held.
+struct Logged {
+    lines: Arc<Mutex<Vec<u8>>>,
+    _here: tracing::subscriber::DefaultGuard,
+}
+
+impl Logged {
+    fn here() -> Logged {
+        let lines: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let to = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Line(to.clone()))
+            .finish();
+        Logged {
+            lines,
+            _here: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    fn count(&self, says: &str) -> usize {
+        let lines = String::from_utf8(self.lines.lock().clone()).unwrap();
+        lines.lines().filter(|l| l.contains(says)).count()
+    }
+}
+
+struct Line(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A worker that does not leave when it is to be replaced is killed as any that does not
-/// leave. If its process does not go even then, no work is taken until it has, or until
-/// it has been waited for as long as any start waits for a killed one.
+/// leave. If its process does not go even then, no work is taken until it has, however
+/// long that is (the log says so once, when any start would have given it up); a benchmark
+/// that comes meanwhile is told what it waits for, and runs once the old worker is gone.
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_ignores_its_replacement_is_killed() {
-    for (lingers, dies) in [(false, true), (true, true), (true, false)] {
+    for (lingers, long) in [(false, false), (true, false), (true, true)] {
+        let logged = Logged::here();
+        let not_left = "has not left 30 s after it was killed";
         let dir = tempfile::tempdir().unwrap();
         let (spawner, mut children) = stubborn();
         let (mut options, ends) = options_ends(dir.path());
@@ -2007,41 +2049,54 @@ async fn a_worker_that_ignores_its_replacement_is_killed() {
         told(&mut link, child, exit("s1", Some(0))).await;
         child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
         let told_at = Instant::now();
-        let mut stub = Some(stub);
+        let killed = host::LEAVE_WAIT + host::KILL_GRACE;
         if !lingers {
             // It exits when it is killed, a moment later.
-            tokio::time::sleep(host::LEAVE_WAIT + host::KILL_GRACE).await;
+            tokio::time::sleep(killed).await;
             no_event(&mut link, Duration::from_millis(500)).await;
-            stub.take().unwrap().die();
         } else {
             no_event(&mut link, Duration::from_secs(20)).await;
             assert!(ends.lock().is_empty());
-            if dies {
-                stub.take().unwrap().die();
+        }
+        if long {
+            let due = told_at + killed + host::EXIT_WAIT;
+            tokio::time::sleep_until(due - Duration::from_secs(1)).await;
+            assert_eq!(logged.count(not_left), 0);
+            no_event(&mut link, Duration::from_secs(2)).await;
+            assert_eq!(logged.count(not_left), 1);
+            // (An hour, with work coming all the time.)
+            for n in 0..60 {
+                let (sid, bid) = (format!("o{n}"), format!("bench-o{n}"));
+                link.ops.send(open(&sid)).await.unwrap();
+                assert_eq!(event(&mut link).await, exit(&sid, None));
+                link.ops.send(bench(&bid)).await.unwrap();
+                let why = Availability::REPLACING_REFUSAL;
+                assert!(is_fatal(&event(&mut link).await, &bid, why));
+                assert_eq!(event(&mut link).await, exit(&bid, None));
+                no_event(&mut link, Duration::from_secs(60)).await;
             }
+            assert!(*link.replacing.borrow());
+            assert!(ends.lock().is_empty());
+            assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
         }
+        assert_eq!(logged.count(not_left), usize::from(long));
+        let dies = Instant::now();
+        stub.die();
         assert_eq!(event(&mut link).await, replacing(false));
-        let waited = told_at.elapsed();
-        let least = host::LEAVE_WAIT + host::KILL_GRACE;
-        if dies {
-            assert!(waited < least + Duration::from_secs(10), "{waited:?}");
-            until_ends(&ends, 1).await;
-            assert_eq!(
-                ends.lock()[0].by,
-                EndedBy::Host("it did not leave in time".into())
-            );
-            link.ops.send(open("s2")).await.unwrap();
-            let mut next = next_stub(&mut children).await;
-            next.script.hello().await;
-            next.script.expect(ToWorker::Pause(None)).await;
-            next.script.expect(ToWorker::Op(open("s2"))).await;
-        } else {
-            assert!(waited >= least + host::EXIT_WAIT, "{waited:?}");
-            // As after any other: the starts fail, which backs them off.
-            link.ops.send(open("s2")).await.unwrap();
-            let said = event(&mut link).await;
-            assert!(is_spawn_failed(&said, "s2", "has not exited"), "{said:?}");
-        }
+        assert!(!*link.replacing.borrow());
+        let waited = dies.elapsed();
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        until_ends(&ends, 1).await;
+        assert_eq!(
+            ends.lock()[0].by,
+            EndedBy::Host("it did not leave in time".into())
+        );
+        link.ops.send(bench("bench-1")).await.unwrap();
+        let mut next = next_stub(&mut children).await;
+        next.script.hello().await;
+        next.script.expect(ToWorker::Pause(None)).await;
+        next.script.expect(ToWorker::Op(bench("bench-1"))).await;
+        no_event(&mut link, Duration::from_secs(60)).await;
     }
 }
 
@@ -2395,7 +2450,13 @@ async fn a_processors_worker_stuck_in_a_closed_session_costs_no_connection() {
     told(&mut link, &mut child, volume_done("s1", "v1")).await;
     drains(&mut link, &mut child).await;
     assert_eq!(event(&mut link).await, exit("s1", None));
-    assert_eq!(event(&mut link).await, replacing(false));
+    // Said apart from the end of any other pause, to whoever merges them (`remote.rs`).
+    let over = Event::Availability(Availability {
+        reason: Some("replaced".into()),
+        ..Default::default()
+    });
+    assert_eq!(event(&mut link).await, over);
+    no_event(&mut link, Duration::from_secs(1)).await;
     assert!(lost.try_recv().is_err());
     link.ops.send(open("s2")).await.unwrap();
     let mut child = next_up(&mut children).await;
@@ -2463,7 +2524,8 @@ async fn work_that_ends_while_it_waits_starts_no_worker() {
 
 /// A worker that crashes while it is being replaced is a crash like any other: every
 /// session it had ready ends as one, naming what its runner had (not what went back
-/// before), and only then is work taken again.
+/// before, nor what was sent to it behind the pause, which it would have given back), and
+/// only then is work taken again.
 #[tokio::test(start_paused = true)]
 async fn a_crash_during_the_replacement_is_a_crash() {
     let dir = tempfile::tempdir().unwrap();
@@ -2481,6 +2543,10 @@ async fn a_crash_during_the_replacement_is_a_crash() {
     told(&mut link, &mut child, volume_done("s2", "w1")).await;
     drains(&mut link, &mut child).await;
     told(&mut link, &mut child, released(&["v2"])).await;
+    // Topped up before the scheduler heard: it goes to the worker, which has no time to
+    // give it back.
+    hand(&mut link, &mut child, volume("s1", "v3")).await;
+    hand(&mut link, &mut child, volume("s2", "w2")).await;
     child.exit(3);
     for (sid, had) in [("s1", &["v1"][..]), ("s2", &[])] {
         let said = event(&mut link).await;

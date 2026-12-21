@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use bunko_processor::config::{LibrarySettings, ProcessorSettings, TlsVerify};
+use bunko_processor::worker::host::WorkerEnd;
 use bunko_processor::worker::in_process::{InProcessSpawner, serving_link};
 use bunko_processor::worker::wire::{FromWorker, Hello, ToWorker, WORKER_PROTOCOL, write_frame};
 use bunko_processor::{
@@ -23,7 +24,7 @@ use bunko_processor::{
     remote, serve,
 };
 use bunko_proto::{Availability, Event, Op, RegisterRequest, VersionMismatch, VolumeOp};
-use common::script::{next_child, scripted};
+use common::script::{SOON, next_child_within, scripted};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -1216,17 +1217,31 @@ async fn a_volume_still_downloaded_as_the_runner_dies_is_not_its_failure() {
     stop(shutdown, task).await;
 }
 
-/// Fails each install as the test lets it.
-struct FailsWhenTold(Arc<Semaphore>);
+/// Fails each install: at once while `told` has permits, else when the test gives it one.
+#[derive(Clone)]
+struct FailsWhenTold {
+    told: Arc<Semaphore>,
+    /// Installs asked for.
+    asked: Arc<AtomicUsize>,
+    /// One waits for the test.
+    waits: Arc<AtomicBool>,
+}
 
 impl bunko_update::auto::ReleaseInstaller for FailsWhenTold {
     fn install(
         &self,
         _version: String,
     ) -> BoxFuture<'static, Result<String, bunko_update::auto::InstallFailure>> {
-        let told = self.0.clone();
+        let FailsWhenTold { told, asked, waits } = self.clone();
+        asked.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            told.acquire().await.unwrap().forget();
+            match told.try_acquire() {
+                Ok(now) => now.forget(),
+                Err(_) => {
+                    waits.store(true, Ordering::SeqCst);
+                    told.acquire().await.unwrap().forget();
+                }
+            }
             Err(bunko_update::auto::InstallFailure::retry("no such release"))
         })
     }
@@ -1258,7 +1273,12 @@ async fn work_is_taken_again_only_when_no_hold_is_left() {
         let (url, lib) = library(Mode::Backlog(0), true, 200).await;
         let mut config = config(&url, dir.path());
         let (spawner, mut children, _) = scripted();
-        let fails = Arc::new(Semaphore::new(1));
+        // Every try fails at once until there is work, however many come before it.
+        let fails = FailsWhenTold {
+            told: Arc::new(Semaphore::new(1_000_000)),
+            asked: Arc::default(),
+            waits: Arc::default(),
+        };
         if updates {
             config.processor.auto_update = true;
             lib.0.lock().version = Some("99.0.0".into());
@@ -1269,7 +1289,12 @@ async fn work_is_taken_again_only_when_no_hold_is_left() {
         options.worker.leave_wait = Duration::from_secs(60);
         options.worker.respawn_gap = Duration::from_millis(50);
         options.retry_first = Duration::from_millis(300);
-        options.installer = Some(Arc::new(FailsWhenTold(fails.clone())));
+        options.installer = Some(Arc::new(fails.clone()));
+        let gone = Arc::new(AtomicUsize::new(0));
+        let ends = gone.clone();
+        options.worker.on_exit = Some(Arc::new(move |_: &WorkerEnd| {
+            ends.fetch_add(1, Ordering::SeqCst);
+        }));
         let control = bunko_control::Control::new(bunko_control::ControlConfig::new(
             bunko_control::Role::Processor,
             "tower",
@@ -1279,28 +1304,30 @@ async fn work_is_taken_again_only_when_no_hold_is_left() {
         options.control = Some(control.clone());
         let shutdown = options.shutdown.clone();
         let task = tokio::spawn(serve(options));
-        let mut child = next_child(&mut children).await;
+        let mut child = next_child_within(&mut children, SOON).await;
         child.hello().await;
         // (The first try of the update has failed when there is work.)
-        let failed = |l: &Lib, n: usize| {
+        let updates_said = |l: &Lib, state: &str| {
             let said = l
                 .events
                 .iter()
-                .filter(|(_, e)| matches!(e, Event::UpdateStatus(r) if r.state == "failed"));
-            said.count() >= n
+                .filter(|(_, e)| matches!(e, Event::UpdateStatus(r) if r.state == state));
+            said.count()
         };
         if updates {
-            wait_for(&lib, 15, |l| failed(l, 1)).await;
+            wait_for(&lib, 15, |l| updates_said(l, "failed") > 0).await;
         }
         lib.0.lock().queue.push_back("v1".into());
         lib.1.notify_waiters();
         let sid = loop {
-            match child.recv().await {
+            match child.recv_within(SOON).await {
                 Some(ToWorker::Op(Op::OpenSession { sid, .. })) => break sid,
                 Some(ToWorker::Pause(_) | ToWorker::Library(_)) => {}
                 other => panic!("{other:?}"),
             }
         };
+        // It has work: from here on a try waits for the test.
+        fails.told.forget_permits(usize::MAX);
         child
             .say(Event::Ready {
                 sid: sid.clone(),
@@ -1316,7 +1343,7 @@ async fn work_is_taken_again_only_when_no_hold_is_left() {
         // It leaves the volume to the replacement (or to the update's wait): what is of
         // interest here is what is said of its going.
         loop {
-            match child.recv().await {
+            match child.recv_within(SOON).await {
                 Some(ToWorker::Op(Op::Volume(v))) => {
                     child
                         .say(Event::VolumeStarted {
@@ -1356,7 +1383,9 @@ async fn work_is_taken_again_only_when_no_hold_is_left() {
         let last = |l: &Lib| l.reasons().last().cloned().unwrap_or_default();
         wait_for(&lib, 15, |l| !last(l).is_empty()).await;
         let began = lib.0.lock().reasons().len();
-        let settle = || tokio::time::sleep(Duration::from_millis(300));
+        let free = |l: &Lib| l.reasons()[began..].iter().filter(|r| r.is_empty()).count();
+        // The old worker is gone, as its host says it.
+        let is_gone = |_: &Lib| gone.load(Ordering::SeqCst) == 1;
         match order {
             Order::OwnerWithin | Order::OwnerLonger => {
                 control
@@ -1366,36 +1395,39 @@ async fn work_is_taken_again_only_when_no_hold_is_left() {
                 if order == Order::OwnerWithin {
                     control.resume().unwrap();
                     wait_for(&lib, 15, |l| last(l) == Availability::REPLACING).await;
-                    settle().await;
                     child.exit(0);
                 } else {
                     child.exit(0);
-                    settle().await;
+                    wait_for(&lib, 15, is_gone).await;
                     control.resume().unwrap();
                 }
             }
             Order::UpdateWithin | Order::UpdateLonger => {
-                // Nothing is running, so it installs at once when its wait is over.
-                wait_for(&lib, 15, |l| last(l) == "update").await;
+                // Nothing is running, so it installs at once when its wait is over: this
+                // try (none before it, still being told of) waits for the test.
+                let waits = |l: &Lib| {
+                    fails.waits.load(Ordering::SeqCst)
+                        && updates_said(l, "installing") == fails.asked.load(Ordering::SeqCst)
+                        && last(l) == "update"
+                };
+                wait_for(&lib, 30, waits).await;
+                let before = updates_said(&lib.0.lock(), "failed");
                 if order == Order::UpdateWithin {
-                    fails.add_permits(1);
-                    wait_for(&lib, 15, |l| failed(l, 2)).await;
-                    wait_for(&lib, 15, |l| last(l) == Availability::REPLACING).await;
-                    settle().await;
+                    fails.told.add_permits(1);
+                    wait_for(&lib, 15, |l| updates_said(l, "failed") > before).await;
                     child.exit(0);
                 } else {
                     child.exit(0);
-                    settle().await;
-                    fails.add_permits(1);
+                    wait_for(&lib, 15, is_gone).await;
+                    fails.told.add_permits(1);
                 }
             }
         }
-        wait_for(&lib, 15, |l| last(l).is_empty()).await;
+        wait_for(&lib, 15, |l| free(l) > 0).await;
+        wait_for(&lib, 15, is_gone).await;
         {
             let l = lib.0.lock();
-            let reasons = l.reasons();
-            let free = reasons[began..].iter().filter(|r| r.is_empty()).count();
-            assert_eq!(free, 1, "{order:?}: {reasons:?}");
+            assert_eq!(free(&l), 1, "{order:?}: {:?}", l.reasons());
             assert_eq!((l.registers.len(), l.sockets), (1, 1), "{:?}", l.log);
         }
         assert_eq!(spawner.spawned(), 1);

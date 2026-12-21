@@ -14,7 +14,7 @@ use bunko_control::{
 use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, HubControl, LocalConfig, LocalLink, LocalProcessor,
 };
-use bunko_proto::{Availability, Event, Op, VolumeOp};
+use bunko_proto::{Availability, BenchOp, Event, Op, VolumeOp};
 use common::*;
 use tokio::sync::watch;
 
@@ -319,5 +319,60 @@ async fn a_bare_pause_watch_pauses_and_resumes_without_files() {
         for place in [dir.path(), &storage, &results] {
             assert!(!place.join(file).exists(), "{}", place.join(file).display());
         }
+    }
+}
+
+/// A benchmark that comes while paused is told why nothing of it runs: that the OCR worker
+/// is being replaced is said apart, for the library keeps such a one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_benchmark_is_told_which_pause_it_met() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+    let mut link = LocalProcessor::spawn_with_control(
+        Arc::new(FakePipeline::new(FakeConfig::default())),
+        LocalConfig {
+            results_dir: dir.path().join(".processing"),
+        },
+        BenchConfig::default(),
+        HubControl {
+            pause: Some(watched),
+            activity: None,
+        },
+    );
+    for (bid, reason, says) in [
+        ("b1", "user", "this processor is paused by its owner"),
+        (
+            "b2",
+            Availability::REPLACING,
+            Availability::REPLACING_REFUSAL,
+        ),
+    ] {
+        pause.send_replace(Some(PauseState {
+            mode: PauseMode::AfterVolume,
+            until: None,
+            reason: reason.into(),
+            since: chrono::Utc::now(),
+        }));
+        assert!(matches!(
+            next_said(&mut link).await,
+            Event::Availability(a) if a.reason.as_deref() == Some(reason)
+        ));
+        let op = Op::Bench(BenchOp {
+            bid: bid.into(),
+            spec: row("fake"),
+            sample: "/samples/sample.cbz".into(),
+            pages: 4,
+            precision_only: false,
+            budget_seconds: None,
+            evidence: bunko_proto::BENCH_EVIDENCE,
+            mode: None,
+        });
+        link.ops.send(op).await.unwrap();
+        let refused = Event::Fatal {
+            sid: bid.into(),
+            error: says.into(),
+        };
+        assert_eq!(next_said(&mut link).await, refused);
+        assert!(matches!(next_said(&mut link).await, Event::Exit { sid, .. } if sid == bid));
     }
 }

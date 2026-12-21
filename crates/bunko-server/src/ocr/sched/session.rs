@@ -610,6 +610,11 @@ impl Scheduler {
         let mut overdue: Vec<String> = Vec::new();
         for (sid, s) in &self.sessions {
             if s.closing {
+                // One whose machine replaces its OCR worker may still load its models, and
+                // fail at it: its host says how it ended before the machine is back.
+                if self.machine_replacing(&s.pid) {
+                    continue;
+                }
                 if now - s.closing_since > CLOSE_GRACE_SECONDS {
                     overdue.push(sid.clone());
                 }

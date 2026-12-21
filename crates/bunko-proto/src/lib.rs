@@ -225,6 +225,10 @@ impl Availability {
     /// a worker that fails meanwhile has failed as at any other time.
     pub const REPLACING: &'static str = "replacing";
 
+    /// The `fatal` of a benchmark refused because of [`Self::REPLACING`]: nothing of it
+    /// ran, and the library keeps it for the new worker, whatever pause it hears of next.
+    pub const REPLACING_REFUSAL: &'static str = "this processor is replacing its OCR worker";
+
     /// Not available because its OCR does not start, for `error`; `needs_owner`: it will
     /// not by itself.
     pub fn no_ocr(error: impl Into<String>, needs_owner: bool) -> Availability {

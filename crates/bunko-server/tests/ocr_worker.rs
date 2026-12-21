@@ -68,12 +68,12 @@ struct Engine {
 }
 
 impl Engine {
-    fn new() -> Engine {
+    fn new(overlap: usize) -> Engine {
         Engine {
             fake: FakePipeline::new(FakeConfig {
                 engines: vec!["hayai-nova".into()],
                 page_delay: Duration::from_millis(5),
-                overlap: 1,
+                overlap,
                 ..Default::default()
             }),
             held: Arc::default(),
@@ -357,6 +357,7 @@ struct WorkerLocal {
     idle_exit: Duration,
     hello_wait: Duration,
     recycle_sessions: Option<u32>,
+    exit_wait: Duration,
     /// Volumes that crossed their session's end ([`crossing`]), where a test asks for it.
     crossed: Option<Arc<AtomicUsize>>,
     starts: AtomicUsize,
@@ -372,6 +373,7 @@ impl LocalProcessorFactory for WorkerLocal {
         options.pause = Some(self.pause.clone());
         options.idle_exit = self.idle_exit;
         options.hello_wait = self.hello_wait;
+        options.exit_wait = self.exit_wait;
         options.respawn_gap = Duration::from_millis(100);
         options.recycle = self.recycle_sessions.map(|n| Recycle {
             max_sessions: n,
@@ -486,6 +488,10 @@ struct Setup {
     load_held: bool,
     /// A worker is replaced once it has opened this many sessions.
     recycle_sessions: Option<u32>,
+    /// How many volumes a session reads at once.
+    overlap: usize,
+    /// When a killed worker that is still there is given up by the starts that wait.
+    exit_wait: Duration,
     /// Volumes handed out after a failure cross their session's end ([`crossing`]).
     late_volumes: bool,
 }
@@ -504,6 +510,8 @@ impl Default for Setup {
             fail_open: None,
             load_held: false,
             recycle_sessions: None,
+            overlap: 1,
+            exit_wait: HostOptions::new(PathBuf::new()).exit_wait,
             late_volumes: false,
         }
     }
@@ -567,7 +575,7 @@ impl Env {
         for v in setup.volumes {
             ocr_common::write_cbz(&lib.join(v), setup.pages);
         }
-        let engine = Engine::new();
+        let engine = Engine::new(setup.overlap);
         engine
             .held
             .lock()
@@ -593,6 +601,7 @@ impl Env {
             idle_exit: setup.idle_exit,
             hello_wait: setup.hello_wait,
             recycle_sessions: setup.recycle_sessions,
+            exit_wait: setup.exit_wait,
             crossed: setup.late_volumes.then(Arc::default),
             starts: AtomicUsize::new(0),
             exits: Arc::default(),
@@ -1179,14 +1188,13 @@ async fn a_worker_that_crashes_while_it_is_replaced_fails_the_volume_it_read() {
         held: &["V1", "V2"],
         poll_interval: 600,
         recycle_sessions: Some(1),
+        overlap: 2,
         ..Default::default()
     });
+    // Both are being read when V1 ends.
     env.until_held("V1").await;
-    env.until_local("V2 handed out", 10, |l| l.claims.len() == 2)
-        .await;
-    // Both are in the engine (it reads one ahead), so V2 is under way when V1 ends.
-    env.release("V1");
     env.until_held("V2").await;
+    env.release("V1");
     env.until_local("being replaced", 10, |l| l.paused).await;
     env.spawner.child(0).unwrap().crash();
     env.until_installed(&["A/V1.mokuro", "A/V3.mokuro"]).await;
@@ -1235,6 +1243,61 @@ async fn a_benchmark_sent_as_the_worker_is_replaced_runs() {
     assert_eq!(done["state"], "done", "{done}");
     env.until_installed(&["A/V1.mokuro", "A/V2.mokuro"]).await;
     assert!(env.spawner.spawned() >= 2, "{}", env.spawner.spawned());
+    env.stop().await;
+}
+
+/// The process of a worker that crashed while it was being replaced takes longer to go than
+/// a start would wait for it (a GPU driver's teardown). A benchmark asked for meanwhile
+/// waits for that, is sent once, and runs on the new worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_benchmark_waits_for_an_old_worker_that_is_slow_to_go() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz"],
+        pages: 8,
+        held: &["V1", "V2"],
+        poll_interval: 600,
+        recycle_sessions: Some(1),
+        overlap: 2,
+        exit_wait: Duration::from_secs(1),
+        ..Default::default()
+    });
+    env.until_held("V1").await;
+    env.until_held("V2").await;
+    env.release("V1");
+    env.until_local("being replaced", 10, |l| l.paused).await;
+    let old = env.spawner.child(0).unwrap();
+    // (The host gives its sessions up 4 s after a crash, and starts would fail from then.)
+    old.crash_slowly(Duration::from_secs(7), ExitInfo::signal(9));
+    env.until_local("the crash settled", 15, |l| l.sessions.is_empty())
+        .await;
+    let req = bunko_server::ocr::BenchRequest {
+        key: "g-1".into(),
+        processor: "local".into(),
+        pages: Some(json!(6)),
+        ..Default::default()
+    };
+    env.ocr
+        .ask(move |s| s.bench_enqueue(req))
+        .await
+        .unwrap()
+        .expect("queued");
+    let until = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let there = old.running();
+        let now = env.ocr.ask(|s| s.bench_get("g-1", "local")).await.unwrap();
+        if there && old.running() {
+            assert_eq!(now["state"], "queued", "{now}");
+            assert!(env.local().await.paused || !old.running());
+        }
+        if now["state"] != "running" && now["state"] != "queued" {
+            break now;
+        }
+        assert!(Instant::now() < until, "the benchmark did not end: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(env.exits()[0], ExitInfo::signal(9));
+    assert_eq!(env.spawner.spawned(), 2, "one start for one benchmark");
     env.stop().await;
 }
 

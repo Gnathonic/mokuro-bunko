@@ -133,14 +133,10 @@ impl Announced {
 /// What a pause says in a `fatal` to a benchmark it refuses.
 pub(crate) const PAUSED: &str = "this processor is paused by its owner";
 
-/// The same while its OCR worker is being replaced. (A library that knows that reason
-/// keeps the benchmark for after it.)
-const REPLACING: &str = "this processor is replacing its OCR worker";
-
 /// What a benchmark refused for `reason`'s pause is told.
 pub(crate) fn paused_text(reason: &str) -> &'static str {
     match reason {
-        Availability::REPLACING => REPLACING,
+        Availability::REPLACING => Availability::REPLACING_REFUSAL,
         _ => PAUSED,
     }
 }
@@ -466,7 +462,7 @@ pub(crate) struct Hub {
     control: HubControl,
     /// The pause in force (GUI.md §3), as this hub last applied it. Held while the
     /// pause is applied, so an op handled meanwhile sees it complete.
-    paused: Mutex<Option<PauseMode>>,
+    paused: Mutex<Option<PauseState>>,
     /// Ends the pause watcher with the hub.
     watcher: CancellationToken,
     /// The last `availability` told.
@@ -559,8 +555,7 @@ impl Hub {
     ///   abandoned (each session says only its `exit`).
     fn apply_pause(&self, state: Option<&PauseState>) {
         let mut paused = self.paused.lock();
-        let before = *paused;
-        *paused = state.map(|s| s.mode);
+        let before = std::mem::replace(&mut *paused, state.cloned()).map(|p| p.mode);
         let Some(state) = state else {
             if before.is_some() {
                 tracing::info!("Resumed: taking work again");
@@ -636,7 +631,7 @@ impl Hub {
         // straight back; the library blames nobody for it. The lock is held through
         // the op, so a pause applied meanwhile never misses a claim being offered.
         let paused = self.paused.lock();
-        if paused.is_some() {
+        if let Some(pause) = &*paused {
             match &op {
                 Op::Volume(v) => {
                     tracing::info!("volume {}: paused, giving it back", v.claim);
@@ -658,7 +653,7 @@ impl Hub {
                     tracing::info!("benchmark {}: paused, not running it", b.bid);
                     self.say(Event::Fatal {
                         sid: b.bid.clone(),
-                        error: PAUSED.to_string(),
+                        error: paused_text(&pause.reason).to_string(),
                     });
                     self.say(Event::Exit {
                         sid: b.bid.clone(),

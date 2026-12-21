@@ -114,7 +114,8 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    (or whichever pause is left) once the old worker is gone and all it said is passed on.
    The connection and the registration stay. The library shows "Replacing OCR worker",
    queues a benchmark asked for meanwhile, and sends again one that crossed the word and
-   was refused. Unlike the other pauses this one excuses nothing: a session that ends
+   was refused (`fatal` "this processor is replacing its OCR worker", then `exit`). As in
+   any pause, a benchmark that is queued starts only when the machine takes work again. Unlike the other pauses this one excuses nothing: a session that ends
    badly meanwhile is judged as at any other time. Older libraries show an ordinary pause.
    The pauses are held apart: work is taken again when none is left, whichever ends last.
 
@@ -224,11 +225,14 @@ and it is always there while OCR on this machine is on:
   leaving because it was idle.
 - **Start failure.** A worker that cannot be spawned, says `failed`, ends, is refused,
   says an `event` before its `hello`, or says no `hello` within 120 s did not start: every
-  waiting `open_session` and `bench` gets `spawn_failed`, a session's volumes `released`,
-  and then `exit{1}`. No worker saw those
-  volumes, so the scheduler only backs the row's start off: it blames no volume, counts no
-  strike, and the claims go back to the queue unrecorded. From the `spawn_failed` (or a
-  `fatal`) on the session drains: what it gives back is not handed to it again.
+  waiting `open_session` and `bench` gets `spawn_failed`, then `exit{1}`, a session's with
+  an empty `unfinished`: no worker saw its volumes, and they go back to the queue
+  unrecorded with the `exit` (no `released` comes first). The scheduler blames no volume
+  and backs the row's start off on that machine. On this server that is all. From a
+  processor, whose host answers the same way over the socket, it is a strike on that
+  machine too, as for any runner of a processor that ends before its `ready` (two in a row
+  stop the row there for the scan). From the `spawn_failed` (or a `fatal`) on the session
+  drains: nothing more is handed to it.
 - **Idle exit.** With no session and no benchmark open for 60 s the worker is told to
   `leave`; its memory, GPU memory included, goes with it. Two workers never run at
   once: ops that arrive while one leaves wait for it to be gone, then start the next. A
@@ -253,11 +257,16 @@ and it is always there while OCR on this machine is on:
   by the rules of the idle exit. Every volume is the scheduler's at every moment: nothing
   is kept for the next worker. An `open_session` or `bench` that crosses the word is
   refused as in any pause, by the worker, or by the server while the worker leaves; the
-  scheduler queues such a benchmark again. A worker that has read all it had and does not
+  scheduler queues such a benchmark again (its `fatal` names the replacement, so also when
+  the owner's pause is what the machine said last). A worker that has read all it had and does not
   end its closed sessions within 60 s (10 min if one of them is still loading its models)
   is wedged: it is killed, and no volume is blamed. One that does not leave is killed as in
-  "Retire"; the replacement ends only when it has exited (30 s after the kill at the
-  latest). A crash meanwhile ends as any crash.
+  "Retire". The replacement ends only when the old worker has exited, however long that
+  takes: work taken before could only fail. If it is still there 30 s after its kill, the
+  log says so once, and the machine stays `replacing`. A crash meanwhile ends as any crash,
+  and a volume sent behind the pause is not among what it can be blamed on. A closed session
+  that still loads its models stays with the scheduler until its `exit`, so a load that
+  fails then backs the row off as at any other time.
 - **What comes too late.** After a session's `fatal` or `spawn_failed` a volume that comes
   for it is dropped, and so is any op after its `exit`: they crossed, and the `exit`
   settles them ("Lifecycle" 7). A resume that comes with new work is told to the worker

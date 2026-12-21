@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use bunko_core::generations::{Generation, parse_bench_spec};
-use bunko_proto::{BenchOp, Event, Op, PoolsSpec, RowSpec};
+use bunko_proto::{Availability, BenchOp, Event, Op, PoolsSpec, RowSpec};
 use bunko_sched::precision as policy;
 use bunko_sched::py::as_float;
 use serde_json::{Map, Value, json};
@@ -1177,9 +1177,11 @@ impl Scheduler {
         if self.update_drain && !run.sent && !run.building {
             return;
         }
-        // Its machine is replacing its OCR worker: started when it takes work again
-        // ([`Scheduler::set_availability`]).
-        if !run.sent && !run.building && self.bench_awaits_worker(machine) {
+        // Its machine is paused, whatever for: it would cancel what still finishes there,
+        // only to be refused. Started when the machine takes work again
+        // ([`Scheduler::set_availability`]). (An automatic one cancels nothing before
+        // [`Self::autobench_may_start`] has looked at the same.)
+        if !run.autobench && !run.sent && !run.building && self.bench_awaits_machine(machine) {
             return;
         }
         // Held before anything else (once per line, however many heads it starts): a
@@ -1272,10 +1274,11 @@ impl Scheduler {
         }));
     }
 
-    /// The machine is replacing its OCR worker: it would refuse a benchmark sent now.
-    fn bench_awaits_worker(&self, machine: &str) -> bool {
+    /// The machine is paused (by its owner, an update, the replacement of its OCR worker,
+    /// or several at once: only one is shown): it would refuse a benchmark sent now.
+    fn bench_awaits_machine(&self, machine: &str) -> bool {
         self.machine_by_name(machine)
-            .is_some_and(|m| self.machine_replacing(&m.pid))
+            .is_some_and(|m| self.machine_paused(&m.pid))
     }
 
     /// Claims `machine` holds, settling ones included: work an automatic benchmark
@@ -1470,9 +1473,9 @@ impl Scheduler {
 
     /// Hand the line's head, its sample packed, to its machine.
     fn bench_send(&mut self, machine: &str, bid: &str, pages: i64, volumes: i64) {
-        if self.update_drain || self.bench_awaits_worker(machine) {
-            // Packed while an update began to hold new work, or the machine to replace its
-            // OCR worker: sent when that ends.
+        if self.update_drain || self.bench_awaits_machine(machine) {
+            // Packed while an update began to hold new work, or the machine paused: sent
+            // when that ends.
             if let Some(head) = self.head_mut(machine) {
                 head.built = Some((pages, volumes));
             }
@@ -1948,7 +1951,7 @@ impl Scheduler {
         }
         let mut finish: Option<(&str, Option<String>)> = None;
         let now = self.mono();
-        let replacing = self.machine_replacing(pid);
+        let (paused, replacing) = (self.machine_paused(pid), self.machine_replacing(pid));
         {
             let Some(run) = self
                 .bench
@@ -2016,7 +2019,14 @@ impl Scheduler {
                 }
                 // It crossed the word that the machine replaces its OCR worker, and was
                 // refused: nothing of it ran. It is sent again when the new one is there.
-                Event::Exit { .. } if replacing && run.ready.is_none() => {
+                // (Its refusal says so, whatever pause the machine said since.)
+                Event::Exit { .. }
+                    if run.ready.is_none()
+                        && (replacing
+                            || paused
+                                && run.fatal.as_deref()
+                                    == Some(Availability::REPLACING_REFUSAL)) =>
+                {
                     run.start_over(now);
                 }
                 Event::Exit { returncode, .. } => {

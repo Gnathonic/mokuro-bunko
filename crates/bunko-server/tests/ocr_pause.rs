@@ -8,6 +8,7 @@
 mod ocr_common;
 
 use bunko_proto::{Availability, Event, Op};
+use bunko_server::ocr::profiles::Profiles;
 use bunko_server::ocr::sched::{Msg, RegisterInput, RegisterOutcome};
 use bunko_server::ocr::types::Job;
 use ocr_common::*;
@@ -535,7 +536,8 @@ fn enqueue(h: &mut H, p: &Proc) -> serde_json::Value {
 /// A benchmark that crosses the word that its machine replaces its OCR worker is refused
 /// there, nothing of it ran, and it is sent again when the machine takes work again. One
 /// asked for meanwhile waits too, as does one whose sample was still being packed. One
-/// refused by the owner's pause ends, as before.
+/// refused by the owner's pause ends, as before. The owner may pause the machine at any
+/// point of that (`hidden`): the pause shown is then not why it was refused.
 #[test]
 fn a_benchmark_waits_for_the_new_worker() {
     #[derive(Clone, Copy, PartialEq)]
@@ -544,7 +546,8 @@ fn a_benchmark_waits_for_the_new_worker() {
         Packing,
         Meanwhile,
     }
-    for asked in [Asked::Sent, Asked::Packing, Asked::Meanwhile] {
+    let all = [Asked::Sent, Asked::Packing, Asked::Meanwhile];
+    for (asked, hidden) in all.into_iter().flat_map(|a| [(a, false), (a, true)]) {
         let mut h = harness(vec![primary()]);
         h.add("A/V1.cbz", 2);
         h.at(0.0);
@@ -561,23 +564,32 @@ fn a_benchmark_waits_for_the_new_worker() {
             first = benches(&p.drain()).pop();
             assert!(first.is_some(), "it is on its way");
         }
-        h.event(&p, replacing());
+        // (Hidden from the start where a sample is packed: that is over with the first
+        // word of a pause.)
+        if !(hidden && asked == Asked::Packing) {
+            h.event(&p, replacing());
+        }
         if let Some(first) = &first {
             h.event(
                 &p,
                 Event::Fatal {
                     sid: first.bid.clone(),
-                    error: "this processor is replacing its OCR worker".into(),
+                    error: Availability::REPLACING_REFUSAL.into(),
                 },
             );
-            h.event(&p, exit(&first.bid, None));
         }
         if asked == Asked::Meanwhile {
             enqueue(&mut h, &p);
         }
-        for t in 1..20 {
-            h.at(f64::from(t));
+        if hidden {
+            h.event(&p, paused(None));
         }
+        if let Some(first) = &first {
+            h.event(&p, exit(&first.bid, None));
+        }
+        // (However long the old one takes to go.)
+        let ops = wait(&mut h, &mut p, 0.0, 200.0);
+        assert!(benches(&ops).is_empty(), "it would be refused");
         let waiting = h.s.bench_get("g-1", "box");
         // (One that packed its sample has begun, as far as anyone is told.)
         let state = if asked == Asked::Packing {
@@ -587,9 +599,8 @@ fn a_benchmark_waits_for_the_new_worker() {
         };
         assert_eq!(waiting["state"], state, "{waiting:#}");
         assert_eq!(waiting["error"], serde_json::Value::Null);
-        assert!(benches(&p.drain()).is_empty(), "it would be refused");
         h.event(&p, resumed());
-        h.at(20.0);
+        h.at(201.0);
         let ops = p.drain();
         let sent = benches(&ops);
         assert_eq!(sent.len(), 1, "sent once: {ops:?}");
@@ -612,36 +623,214 @@ fn a_benchmark_waits_for_the_new_worker() {
     assert_eq!(h.s.bench_get("g-1", "box")["state"], "failed");
 }
 
-/// A replacement asks for no benchmark of its own: none was due before it, none is after.
-#[test]
-fn a_replacement_asks_for_no_benchmark() {
-    let mut h = harness(vec![primary()]);
-    for n in 1..=6 {
-        h.add(&format!("A/V{n}.cbz"), 2);
+/// The clock moves on from `from` to `to`, the processor alive all the while: what it was
+/// sent.
+fn wait(h: &mut H, p: &mut Proc, from: f64, to: f64) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut t = from;
+    while t < to {
+        t = (t + 20.0).min(to);
+        h.s.handle(Msg::Seen { pid: p.pid.clone() });
+        h.at(t);
+        ops.extend(p.drain());
     }
-    h.at(0.0);
-    let mut p = h.connect("box", 1);
-    let mut ops = p.drain();
-    for round in 0..3 {
+    ops
+}
+
+/// The models of a session still load while the machine drains for a new OCR worker. It
+/// has given everything back and was closed, and the load fails long after a closed
+/// session is usually given up: that is a start that failed, as at any other time. One of
+/// which nothing more is ever heard is let go of when the machine is back (or gone).
+#[test]
+fn a_load_that_fails_after_its_session_was_closed_backs_its_row_off() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        Fails,
+        Back,
+        Gone,
+    }
+    for then in [Then::Fails, Then::Back, Then::Gone] {
+        let mut h = harness(vec![primary()]);
+        for rel in ["A/V1.cbz", "A/V2.cbz"] {
+            h.add(rel, 2);
+        }
+        h.at(0.0);
+        let mut p = h.connect("box", 1);
+        let ops = p.drain();
         let sid = opened(&ops)[0].clone();
         let v = volumes(&ops);
-        h.event(&p, ready(&sid));
-        h.event(&p, started(&sid, &v[0].1, 2));
         h.event(&p, replacing());
-        h.event(&p, released(&[&v[1].1]));
-        let name = v[0]
-            .2
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .replace(".cbz", ".mokuro");
-        h.done(&p, &sid, &v[0].1, &name, 2, 1.0);
-        h.event(&p, exit(&sid, Some(0)));
+        h.event(&p, released(&[&v[0].1, &v[1].1]));
+        assert!(closes(&p.drain(), &sid) && h.s.claims.is_empty());
+        let ops = wait(&mut h, &mut p, 0.0, 31.0);
+        assert!(ops.is_empty(), "{ops:?}");
+        let ops = wait(&mut h, &mut p, 31.0, 400.0);
+        assert!(ops.is_empty(), "{ops:?}");
+        assert!(h.s.sessions.contains_key(&sid), "{then:?}");
+        if then == Then::Gone {
+            h.s.handle(Msg::Drop {
+                pid: p.pid.clone(),
+                reason: "the socket closed".into(),
+            });
+            assert!(h.s.sessions.is_empty());
+        }
+        if then == Then::Fails {
+            h.event(&p, volume_fatal(&sid));
+            h.event(&p, ended(&sid, Some(1), &[]));
+            assert!(h.s.sessions.is_empty());
+        }
+        let failed = usize::from(then == Then::Fails);
+        assert_eq!(h.s.start_backoff.len(), failed, "{then:?}");
+        assert_eq!(h.s.strikes.values().sum::<u32>() as usize, failed);
+        assert!(h.s.failures.is_empty(), "nobody read anything");
+        if then == Then::Gone {
+            continue;
+        }
         h.event(&p, resumed());
-        h.at(f64::from(round + 1));
-        ops.clear();
-        ops.extend(p.drain());
-        assert!(benches(&ops).is_empty(), "{ops:?}");
-        ops.retain(|o| !matches!(o, Op::CloseSession { .. }));
+        h.at(401.0);
+        assert!(!h.s.sessions.contains_key(&sid));
+        // The same load is not tried again at once; without a failure work goes on.
+        assert_eq!(opened(&p.drain()).len(), 1 - failed, "{then:?}");
+    }
+}
+
+/// The owner's pause may hide that the machine replaces its OCR worker. What is queued
+/// there waits all the same: the next benchmark in line does not start when the first is
+/// called off, which would cancel the volume that still finishes, only to be refused.
+#[test]
+fn a_queued_benchmark_waits_whatever_pause_is_shown() {
+    let mut h = harness(vec![primary(), layer("g-2", "Second")]);
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let v = volumes(&ops);
+    h.event(&p, ready(&sid));
+    h.event(&p, started(&sid, &v[0].1, 2));
+    h.event(&p, replacing());
+    enqueue(&mut h, &p);
+    let second = bunko_server::ocr::sched::BenchRequest {
+        key: "g-2".into(),
+        processor: p.name.clone(),
+        ..Default::default()
+    };
+    h.s.bench_enqueue(second).expect("queued");
+    h.event(&p, paused(None));
+    h.s.bench_cancel("g-1", "box").unwrap();
+    let ops = wait(&mut h, &mut p, 0.0, 60.0);
+    assert!(benches(&ops).is_empty(), "it would be refused: {ops:?}");
+    let cancels = |o: &Op| matches!(o, Op::Cancel { .. });
+    assert!(!ops.iter().any(cancels), "V1 still finishes: {ops:?}");
+    assert!(h.s.claims.contains_key(&Job::new("A/V1.cbz", "g-1")));
+    assert_eq!(h.s.bench_get("g-2", "box")["state"], "queued");
+    h.done(&p, &sid, &v[0].1, "V1.mokuro", 2, 60.0);
+    h.event(&p, exit(&sid, Some(0)));
+    assert!(h.s.failures.is_empty() && h.s.strikes.is_empty());
+    h.event(&p, resumed());
+    h.at(61.0);
+    let sent = benches(&p.drain());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].spec.id, "g-2");
+}
+
+/// With automatic benchmarks on and the machine measured, replacements ask for none and
+/// leave what was measured there as it is. A search that was due anyway comes once: not
+/// while the worker is being replaced, however long that takes, and not twice after.
+#[test]
+fn a_replacement_asks_for_no_benchmark() {
+    const DAY: f64 = 86_400.0;
+    for due in [false, true] {
+        let row = primary();
+        let recipe = row.output_affecting();
+        let mut h = harness(vec![row.clone()]);
+        h.s.settings.autobench = true;
+        for n in 1..=6 {
+            h.add(&format!("A/V{n}.cbz"), 2);
+        }
+        h.at(0.0);
+        // An automatic search of this release, for this one lane (an old one is asked
+        // again, when the machine is idle).
+        let prof = Profiles::new(&h.storage());
+        let measured = json!({"pages_per_second": 0.4, "precision": "fp32"});
+        prof.set_bench("box", &row.id, measured.as_object().unwrap(), Some(&recipe));
+        let age = if due { 31.0 * DAY } else { DAY };
+        let record = json!({"evidence": bunko_proto::BENCH_EVIDENCE, "lanes": 1, "at": h.t0 - age});
+        let pools =
+            json!({"stage_workers": {"detect": 2}, "queue_capacity": {}, "stage_device": {}});
+        prof.set_pools_marked(
+            "box",
+            &row.id,
+            pools.as_object().unwrap(),
+            Some(&recipe),
+            false,
+            Some(record.as_object().unwrap()),
+        );
+        let profile = |h: &H| {
+            let kept = Profiles::new(&h.storage()).row("box", &row.id, Some(&recipe));
+            let kept = kept.expect("measured");
+            assert!(!kept.stale_bench);
+            (kept.bench, kept.pools, kept.auto_search)
+        };
+        let before = profile(&h);
+        assert!(before.0.is_some());
+        let catalog = json!({"engines": ENGINES, "detectors": ["ppocr-manga"],
+            "devices": [{"id": "cpu", "label": "CPU"}],
+            "engine_revisions": current_revisions(ENGINES)});
+        let host = json!({"cpu": "Test CPU (8 cores)", "backend": "cpu",
+            "version": env!("CARGO_PKG_VERSION"), "bench_modes": ["quick"]});
+        let mut p = h.connect_host("box", 1, catalog, host);
+        let mut now = 0.0;
+        let mut ops = p.drain();
+        let mut rounds = 0;
+        while let Some(sid) = opened(&ops).first().cloned() {
+            rounds += 1;
+            let v = volumes(&ops);
+            h.event(&p, ready(&sid));
+            h.event(&p, started(&sid, &v[0].1, 2));
+            h.event(&p, replacing());
+            if let Some(next) = v.get(1) {
+                h.event(&p, released(&[&next.1]));
+            }
+            let file = v[0].2.rsplit('/').next().unwrap();
+            h.done(&p, &sid, &v[0].1, &file.replace(".cbz", ".mokuro"), 2, 1.0);
+            h.event(&p, exit(&sid, Some(0)));
+            // (The last one takes its time, with nothing left to read.)
+            let long = if rounds == 6 { 300.0 } else { 1.0 };
+            ops = p.drain();
+            ops.extend(wait(&mut h, &mut p, now, now + long));
+            now += long;
+            assert!(benches(&ops).is_empty(), "{ops:?}");
+            h.event(&p, resumed());
+            ops = p.drain();
+            assert!(benches(&ops).is_empty() || rounds == 6, "{ops:?}");
+        }
+        assert_eq!(rounds, 6);
+        assert_eq!(profile(&h), before);
+        ops.extend(wait(&mut h, &mut p, now, now + 600.0));
+        now += 600.0;
+        let sent = benches(&ops);
+        assert_eq!(sent.len(), usize::from(due), "{ops:?}");
+        let Some(op) = sent.first() else { continue };
+        assert_eq!(op.mode, None, "the full search: {op:?}");
+        assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "refresh");
+        let on = |keys: &[&str], v: serde_json::Value| {
+            let all = keys.iter().map(|k| (k.to_string(), v.clone()));
+            serde_json::Value::Object(all.collect())
+        };
+        let mut said = Said::new(
+            on(row.device_stage_keys(), json!("cpu")),
+            on(row.stage_keys(), json!(1)),
+        );
+        let best = said.trial("auto", Some("fp32"), json!({}), json!({}), 4.0);
+        said.done(best, Some("fp32"), "auto-accuracy");
+        h.say(&p, op, &said);
+        assert_eq!(h.s.bench_get(&row.id, "box")["state"], "done");
+        p.drain();
+        h.event(&p, replacing());
+        let mut ops = wait(&mut h, &mut p, now, now + 300.0);
+        h.event(&p, resumed());
+        ops.extend(wait(&mut h, &mut p, now + 300.0, now + 900.0));
+        assert!(benches(&ops).is_empty(), "once: {ops:?}");
     }
 }

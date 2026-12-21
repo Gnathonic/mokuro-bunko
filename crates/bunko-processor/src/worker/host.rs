@@ -46,8 +46,10 @@
 //!   pause after the running volume of the host's own ([`Replacing`]): said to the
 //!   scheduler (`availability`, [`Availability::REPLACING`]), then to the child, whose hub
 //!   gives back what it has not started. The scheduler closes the sessions as in any
-//!   pause; once nothing is open the child is told to leave. When it is gone, and
+//!   pause; once nothing is open the child is told to leave. When it has exited, and
 //!   everything it said is passed on, the pause ends; the next work starts the next child.
+//!   A killed one that does not exit keeps the machine paused for as long as it is there:
+//!   no other could start beside it. [`EXIT_WAIT`] after its kill the log says so, once.
 //!   So the scheduler owns every volume at every moment: nothing waits here for the next
 //!   child. New work that crosses the pause is refused as in any pause, by the child
 //!   while it is Up, by the host while it leaves. While a benchmark is open no
@@ -348,6 +350,8 @@ pub struct HostOptions {
     pub cancel_wait: Duration,
     pub load_cancel_wait: Duration,
     pub input_wait: Duration,
+    /// [`EXIT_WAIT`] (tests shorten it).
+    pub exit_wait: Duration,
     pub respawn_gap: Duration,
     pub whose: Whose,
     /// A processor's: where its children's archives come from.
@@ -371,6 +375,7 @@ impl HostOptions {
             cancel_wait: CANCEL_WAIT,
             load_cancel_wait: LOAD_CANCEL_WAIT,
             input_wait: INPUT_WAIT,
+            exit_wait: EXIT_WAIT,
             respawn_gap: RESPAWN_GAP,
             whose: Whose::Server,
             library: None,
@@ -395,7 +400,8 @@ pub struct HostLink {
     pub changed: watch::Receiver<u64>,
     /// The child is being replaced ([`Recycle`]), whatever pause of the owner's hides it.
     /// True before the `availability` that says so; false before the one that says it is
-    /// over, which always comes, after all the old child said.
+    /// over, which always comes, after all the old child said (a processor's host says
+    /// that as [`replaced`]).
     pub replacing: watch::Receiver<bool>,
 }
 
@@ -785,8 +791,19 @@ pub(crate) fn replacing_pause() -> PauseState {
     }
 }
 
-/// The child is being replaced: from when it was past its limits until it is gone and all
-/// it said is passed on.
+/// A replacement is over, as a processor's host says it to whoever merges its events with
+/// the pauses (`remote.rs`), after the last of the old child's events: another
+/// `availability` read late tells of the owner's pause, and ends no replacement. It stays
+/// within the process.
+pub(crate) fn replaced() -> Availability {
+    Availability {
+        reason: Some("replaced".into()),
+        ..Availability::default()
+    }
+}
+
+/// The child is being replaced: from when it was past its limits until it has exited and
+/// all it said is passed on.
 struct Replacing {
     /// What the scheduler and the child are told: a pause after the running volume.
     pause: PauseState,
@@ -820,6 +837,8 @@ struct Lingering {
     pid: Option<u32>,
     /// When the starts that wait for it fail.
     give_up_at: Instant,
+    /// The log said that a replacement waits for it ([`Host::on_timer`]).
+    told: bool,
 }
 
 /// How a child's end came about: what ended it, never how its process went.
@@ -1029,12 +1048,13 @@ impl Host {
     /// The next time something is due.
     fn deadline(&self) -> Option<Instant> {
         match &self.phase {
-            // A replaced child that was killed and is not gone (`lift`; its exit is a wake
-            // of its own).
+            // A replaced child that was killed and has not exited (its exit is a wake of
+            // its own): said once, and waited for on.
             Phase::Down => self
                 .replacing
                 .as_ref()
                 .and(self.lingering.as_ref())
+                .filter(|l| !l.told)
                 .map(|l| l.give_up_at),
             Phase::Starting {
                 child: None,
@@ -1301,6 +1321,8 @@ impl Host {
             }
         };
         let now = Instant::now();
+        // What its hub refuses it never had: nothing it could fail (or crash) over.
+        let taken = hub_takes(&op, self.told_pause.is_some());
         match &op {
             Op::OpenSession { sid, .. } => {
                 self.opened = self.opened.saturating_add(1);
@@ -1309,7 +1331,8 @@ impl Host {
                 }
             }
             Op::Volume(v) => {
-                if let Some(given) = self.given.get_mut(&v.sid)
+                if taken
+                    && let Some(given) = self.given.get_mut(&v.sid)
                     && !given.claims.contains(&v.claim)
                 {
                     given.claims.push(v.claim.clone());
@@ -1344,7 +1367,7 @@ impl Host {
             Op::Heartbeat => {}
         }
         if let Some(a) = &self.options.activity
-            && hub_takes(&op, self.told_pause.is_some())
+            && taken
         {
             a.op(&op);
         }
@@ -1661,7 +1684,7 @@ impl Host {
                 self.something_ended |= self.replacing.is_some();
             }
             Event::Availability(a) => {
-                self.said = (*a != Availability::default()).then(|| a.clone());
+                self.said = a.paused.then(|| a.clone());
             }
             _ => {}
         }
@@ -1755,22 +1778,28 @@ impl Host {
         }
     }
 
-    /// The child being replaced is gone and all it said is passed on: the machine takes
+    /// The child being replaced has exited and all it said is passed on: the machine takes
     /// work again, which starts the next one. (One killed that does not exit is waited for
-    /// as a start would wait for it.) Said even while the owner's pause goes on: whoever
-    /// merges the two hears from it that this one is over ([`HostLink::replacing`]).
+    /// however long that takes: work would only fail beside it.) Said even while the
+    /// owner's pause goes on: whoever merges the two hears from it that this one is over
+    /// ([`HostLink::replacing`]).
     async fn lift(&mut self) {
-        let lingers = |l: &Lingering| l.give_up_at > Instant::now();
         if self.replacing.is_none()
             || !matches!(self.phase, Phase::Down)
-            || self.lingering.as_ref().is_some_and(lingers)
+            || self.lingering.is_some()
         {
             return;
         }
         self.replacing = None;
         self.hold.send_replace(false);
-        let now = self.pause_now().map(|s| s.availability());
-        self.say(Event::Availability(now.unwrap_or_default())).await;
+        let now = if self.options.library.is_some() {
+            replaced()
+        } else {
+            self.pause_now()
+                .map(|s| s.availability())
+                .unwrap_or_default()
+        };
+        self.say(Event::Availability(now)).await;
     }
 
     /// Why the child in Up is to be replaced (None: it is not), as its log line says it.
@@ -1893,6 +1922,18 @@ impl Host {
         }
         let now = Instant::now();
         match &mut self.phase {
+            Phase::Down => {
+                if let Some(l) = &mut self.lingering
+                    && l.give_up_at <= now
+                {
+                    l.told = true;
+                    tracing::error!(
+                        "This {whose}'s old OCR worker ({}) has not left {} s after it was killed: no OCR is done here until it has",
+                        l.pid.map(|p| format!("pid {p}")).unwrap_or_default(),
+                        self.options.exit_wait.as_secs()
+                    );
+                }
+            }
             Phase::Starting {
                 child: None,
                 spawn_at,
@@ -1902,7 +1943,7 @@ impl Host {
                     let error = format!(
                         "the last one ({}) has not exited {} s after it was killed",
                         l.pid.map(|p| format!("pid {p}")).unwrap_or_default(),
-                        EXIT_WAIT.as_secs()
+                        self.options.exit_wait.as_secs()
                     );
                     if let Phase::Starting { buffer, .. } =
                         std::mem::replace(&mut self.phase, Phase::Down)
@@ -2163,7 +2204,8 @@ impl Host {
                             exit,
                             by: child.ended_by(),
                             pid: child.pid,
-                            give_up_at: killed_at + EXIT_WAIT,
+                            give_up_at: killed_at + self.options.exit_wait,
+                            told: false,
                         });
                         child.exited = Some((ExitInfo::default(), Instant::now()));
                         child.lingers = true;
@@ -2889,9 +2931,14 @@ mod tests {
             }
             // Until it is read, its worker is gone, and work is taken again.
             let mut said = Vec::new();
+            let mut wakes = 0;
             while !(said.len() > 3 && said.last() == Some(&Event::Availability(Default::default())))
             {
-                let wake = host.next().await;
+                // (Bounded both ways: nothing more to come, and no end of it.)
+                let wake = tokio::time::timeout(Duration::from_secs(24 * 3600), host.next()).await;
+                let wake = wake.unwrap_or_else(|_| panic!("worker {n} is not replaced: {said:?}"));
+                wakes += 1;
+                assert!(wakes < 100, "worker {n} is not replaced: {said:?}");
                 host.on_wake(wake).await;
                 host.check_size().await;
                 said.extend(all_said(&mut events));

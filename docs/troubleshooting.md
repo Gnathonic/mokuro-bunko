@@ -362,6 +362,11 @@ lines say `This processor's OCR worker` and name `processor.worker_memory_mb`.
 - **`did not leave in time: killing it`** after such a line: the process was stuck
   and was ended; the next one starts as usual. `it was to be replaced and had read all
   its volumes, but did not close ... in time` is the same, one step earlier.
+- **`old OCR worker (pid 1234) has not left 30 s after it was killed`**: the graphics
+  driver does not let go of the stopped process. The list of processors goes on saying
+  "Replacing OCR worker" and nothing is read there until that process is gone, because a
+  second one beside it could fill the card. If it does not go by itself, restart the
+  machine.
 
 ## "OCR does not start" at a processor
 

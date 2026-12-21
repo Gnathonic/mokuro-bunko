@@ -1374,7 +1374,8 @@ async fn pump(
     let failed = no_ocr.clone();
     // The worker is being replaced: a hold of its own beside the owner's pause, the
     // update's, the install's. It starts with the watch, whatever hides it, and ends with
-    // the worker's own word for it, so never before the last of the old one's events.
+    // the host's own word for its end (`replaced`) and no other: what it said of the
+    // owner's pause may be read late, with events of the old worker still behind it.
     let hold = worker.link.replacing.clone();
     let mut replacing = false;
     let available = |drain: Option<&PauseState>, replacing: bool| {
@@ -1617,7 +1618,12 @@ async fn pump(
                 // is being replaced, or no longer.
                 let event = match event {
                     Event::Availability(a) => {
-                        replacing = a.is_replacing() || *hold.borrow();
+                        if a == worker::host::replaced() {
+                            // (The next one may have begun.)
+                            replacing = *hold.borrow();
+                        } else {
+                            replacing |= a.is_replacing();
+                        }
                         announced.tell(available(drain.as_ref(), replacing), true)
                     }
                     event => Some(event),
@@ -1684,5 +1690,168 @@ struct AbortOnDrop(tokio::task::JoinHandle<Result<String, InstallFailure>>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bunko_control::{Control, ControlConfig, Role};
+    use tokio_tungstenite::tungstenite::protocol::Role as Side;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    use super::*;
+    use crate::config::{LibrarySettings, ProcessorSettings, TlsVerify};
+    use crate::fake::FakePipeline;
+    use crate::worker::wire::{Hello, WORKER_PROTOCOL};
+
+    /// The next event the library hears.
+    async fn heard(library: &mut WebSocketStream<tokio::net::TcpStream>) -> Event {
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(10), library.next()).await;
+            match next.expect("nothing was said").unwrap().unwrap() {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    fn pause_said(reason: Option<&str>) -> Event {
+        Event::Availability(Availability {
+            paused: reason.is_some(),
+            reason: reason.map(str::to_string),
+            ..Default::default()
+        })
+    }
+
+    /// The owner pauses and resumes while the old worker leaves, and the connection hears
+    /// of it only once that worker is gone: what the host said of the owner's pause is
+    /// read then, with no pause of the owner's and no replacement left, and the last of
+    /// the old worker's events still to come. Work is not taken before those are told.
+    #[tokio::test]
+    async fn work_is_taken_again_only_behind_the_old_workers_last_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ProcessorConfig {
+            library: LibrarySettings {
+                url: "http://localhost".into(),
+                username: "gpu".into(),
+                password: "pw".into(),
+                tls_verify: TlsVerify::Yes,
+            },
+            processor: ProcessorSettings {
+                name: "tower".into(),
+                public_name: None,
+                max_sessions: 1,
+                storage: dir.path().to_path_buf(),
+                archive_memory_mb: 0,
+                worker_memory_mb: None,
+                auto_update: false,
+            },
+            update: Default::default(),
+        };
+        let mut options = ServeOptions::new(config, Arc::new(FakePipeline::default()));
+        let control = Control::new(ControlConfig::new(
+            Role::Processor,
+            "tower",
+            "0.8.0-test",
+            dir.path(),
+        ));
+        options.control = Some(control.clone());
+
+        // The socket, and the worker's host, whose part the test plays.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (ours, theirs) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let plain = MaybeTlsStream::Plain(ours.unwrap());
+        let mut ws = WebSocketStream::from_raw_socket(plain, Side::Client, None).await;
+        let theirs = theirs.unwrap().0;
+        let mut library = WebSocketStream::from_raw_socket(theirs, Side::Server, None).await;
+        let (ops, _ops) = mpsc::channel(8);
+        let (say, events) = mpsc::channel(8);
+        let (_changed, changed) = watch::channel(0);
+        let (hold, replacing) = watch::channel(false);
+        let (_lost, lost) = mpsc::unbounded_channel();
+        let machine = FakePipeline::default().describe();
+        let mut worker = Worker {
+            link: HostLink {
+                ops,
+                events,
+                hello: Hello {
+                    protocol: WORKER_PROTOCOL,
+                    version: worker::VERSION.into(),
+                    pid: 1,
+                    catalog: machine.catalog,
+                    host: machine.host,
+                    report: serde_json::Value::Null,
+                },
+                finished: tokio::spawn(async {}),
+                changed,
+                replacing,
+            },
+            pause: watch::channel(None).0,
+            library: watch::channel(None).0,
+            lost,
+        };
+        let reply = RegisterReply {
+            protocol: 3,
+            processor_id: "p1".into(),
+            socket: String::new(),
+            results: String::new(),
+            archives: String::new(),
+            version: String::new(),
+            version_mismatch: None,
+            engines: None,
+        };
+        let mut track = UpdateTrack {
+            retry: Retry::with_first(Duration::from_secs(600)),
+            report: None,
+            installing: None,
+        };
+        let mut running = Running::default();
+        let connection = pump(
+            &options,
+            &reply,
+            &mut ws,
+            &mut worker,
+            &mut running,
+            &mut track,
+            None,
+            None,
+            None,
+            None,
+        );
+        let exit = Event::Exit {
+            sid: "s1".into(),
+            returncode: Some(0),
+            unfinished: Some(Vec::new()),
+        };
+        let test = async {
+            hold.send_replace(true);
+            say.send(pause_said(Some(Availability::REPLACING)))
+                .await
+                .unwrap();
+            let replacing = pause_said(Some(Availability::REPLACING));
+            assert_eq!(heard(&mut library).await, replacing);
+            // All of this before the connection is looked at again (nothing here waits).
+            control.pause_mode(PauseMode::AfterVolume, None).unwrap();
+            control.resume().unwrap();
+            for event in [
+                pause_said(Some("user")),
+                replacing,
+                exit.clone(),
+                Event::Availability(worker::host::replaced()),
+            ] {
+                say.try_send(event).unwrap();
+            }
+            hold.send_replace(false);
+            assert_eq!(heard(&mut library).await, exit);
+            assert_eq!(heard(&mut library).await, pause_said(None));
+        };
+        tokio::select! {
+            ended = connection => panic!("the connection ended: {}", ended.is_ok()),
+            () = test => {}
+        }
     }
 }

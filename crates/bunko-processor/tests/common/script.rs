@@ -24,10 +24,17 @@ pub struct Script {
     pub quit: Option<oneshot::Sender<i32>>,
 }
 
+/// The same on real time: long for a busy machine, short for whoever waits for the test.
+pub const SOON: Duration = Duration::from_secs(20);
+
 impl Script {
     pub async fn recv(&mut self) -> Option<ToWorker> {
+        self.recv_within(NEVER).await
+    }
+
+    pub async fn recv_within(&mut self, wait: Duration) -> Option<ToWorker> {
         tokio::time::timeout(
-            NEVER,
+            wait,
             read_frame::<_, ToWorker>(&mut self.from_host, MAX_FRAME_BYTES),
         )
         .await
@@ -115,7 +122,14 @@ pub fn scripted() -> (
 }
 
 pub async fn next_child(children: &mut mpsc::UnboundedReceiver<Script>) -> Script {
-    tokio::time::timeout(NEVER, children.recv())
+    next_child_within(children, NEVER).await
+}
+
+pub async fn next_child_within(
+    children: &mut mpsc::UnboundedReceiver<Script>,
+    wait: Duration,
+) -> Script {
+    tokio::time::timeout(wait, children.recv())
         .await
         .expect("no child started")
         .unwrap()
