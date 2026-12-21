@@ -2624,13 +2624,17 @@ impl T {
 /// Run `f` for every provider, side by side; report every one that fails, not the first
 /// only.
 fn on_every_provider(f: impl Fn(&str, T) + Sync) {
+    on_every_provider_tuned(no_tune, f);
+}
+
+fn on_every_provider_tuned(tune: fn(&mut RemoteStoreConfig), f: impl Fn(&str, T) + Sync) {
     let f = &f;
     let failed: Vec<&str> = std::thread::scope(|s| {
         let runs: Vec<_> = every_provider()
             .into_iter()
             .map(|(what, fake)| {
                 let run = s.spawn(move || {
-                    let t = T::new(fake, &[("S/", b"")]);
+                    let t = T::with(fake, &[("S/", b"")], tune);
                     t.wait_steady();
                     f(what, t);
                 });
@@ -2684,6 +2688,17 @@ fn a_write_whose_folder_moves_before_its_echo_leaves_the_outbox() {
         fs::rename(t.abs("S"), t.abs("R")).unwrap();
         t.assert_outbox_empties(what);
         assert_eq!(t.remote_bytes("R/v.cbz").unwrap(), b"first");
+    });
+}
+
+#[test]
+fn a_write_whose_folder_is_deleted_before_its_echo_leaves_the_outbox() {
+    on_every_provider(|what, t| {
+        fs::create_dir(t.abs("S/In")).unwrap();
+        fs::write(t.abs("S/In/v.cbz"), b"first").unwrap();
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        t.assert_outbox_empties(what);
+        assert!(t.remote_bytes("S/In/v.cbz").is_none(), "{what}");
     });
 }
 
@@ -2824,17 +2839,18 @@ fn spool_files(t: &T) -> usize {
 
 #[test]
 fn a_spooled_archive_goes_with_its_file() {
-    for how in ["delete", "replace", "reader deletes"] {
+    for how in ["delete", "replace", "reader deletes", "delete the folder"] {
         on_every_provider(|what, t| {
             let what = format!("{what}, {how}");
             let v = t.abs("S/v.cbz");
+            t.fake.reader_mkdir(&format!("{FOLDER}/R"));
             t.fake
                 .reader_put(&format!("{FOLDER}/S/v.cbz"), &[5u8; 4000]);
             t.fake
-                .reader_put(&format!("{FOLDER}/S/other.cbz"), &[6u8; 4000]);
+                .reader_put(&format!("{FOLDER}/R/other.cbz"), &[6u8; 4000]);
             t.sync_feed();
             let open = t.s().local_path(&v, None).unwrap();
-            drop(t.s().local_path(&t.abs("S/other.cbz"), None).unwrap());
+            drop(t.s().local_path(&t.abs("R/other.cbz"), None).unwrap());
             if t.s().cache_stats().spools == 0 {
                 // A local folder is read in place.
                 return;
@@ -2843,6 +2859,7 @@ fn a_spooled_archive_goes_with_its_file() {
             match how {
                 "delete" => fs::remove_file(&v).unwrap(),
                 "replace" => fs::write(&v, b"another").unwrap(),
+                "delete the folder" => fs::remove_dir_all(t.abs("S")).unwrap(),
                 _ => t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz")),
             }
             t.sync_feed();
@@ -2986,6 +3003,44 @@ fn nothing_is_pruned_before_the_feed_has_caught_up() {
     });
 }
 
+/// What was in a deleted folder is forgotten with it, below it too; what is still there,
+/// and a folder that comes back, is not.
+#[test]
+fn the_index_forgets_what_was_in_a_deleted_folder() {
+    on_every_provider_tuned(prune_often, |what, t| {
+        for d in ["Gone", "Gone/In", "Kept", "Back"] {
+            fs::create_dir(t.abs(d)).unwrap();
+        }
+        for f in ["Gone/a.cbz", "Gone/In/b.cbz", "Kept/c.cbz", "Back/d.cbz"] {
+            fs::write(t.abs(f), f.as_bytes()).unwrap();
+        }
+        t.sync_feed();
+        fs::remove_dir_all(t.abs("Gone")).unwrap();
+        fs::remove_dir_all(t.abs("Back")).unwrap();
+        let count = || {
+            let db = t.tmp.path().join("cloud/s/index.sqlite");
+            let c = rusqlite::Connection::open(db).unwrap();
+            c.busy_timeout(WAIT).unwrap();
+            c.query_row("SELECT COUNT(*) FROM node WHERE eid IS NULL", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        t.sync_feed();
+        wait_until(&format!("{what}: no row without a place"), || {
+            t.s().feed().poll_now();
+            count() == 0
+        });
+        assert_eq!(fs::read(t.abs("Kept/c.cbz")).unwrap(), b"Kept/c.cbz");
+        // The folder comes back, by another hand, with a file in it.
+        t.fake.reader_mkdir(&format!("{FOLDER}/Back"));
+        t.fake.reader_put(&format!("{FOLDER}/Back/d.cbz"), b"again");
+        t.sync_feed();
+        assert_eq!(fs::read(t.abs("Back/d.cbz")).unwrap(), b"again", "{what}");
+        assert!(!fs::exists(t.abs("Gone")), "{what}");
+    });
+}
+
 #[test]
 fn covers_and_compiled_files_of_a_deleted_folder_are_no_lost_writes() {
     let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
@@ -3023,6 +3078,26 @@ fn covers_and_compiled_files_of_a_deleted_folder_are_no_lost_writes() {
     t.publish("S/v.mokuro", b"ocr", new(ocr()));
     fs::remove_dir_all(t.abs("S")).unwrap();
     assert_eq!(t.s().conflicts().len(), 2, "{:?}", t.s().conflicts());
+}
+
+/// The same when the folder is found gone only as the file is sent.
+#[test]
+fn a_derived_file_whose_folder_is_gone_when_it_is_sent_is_no_lost_write() {
+    let t = T::new(FakeBackend::webdav_cas(), &[("S/", b"")]);
+    t.wait_steady();
+    t.gate(false);
+    let new = |o| deferred(o, Mode::CreateNew);
+    t.publish("S/series.json", b"{}", new(Origin::Status));
+    t.publish("S/v.mokuro", b"ocr", new(ocr()));
+    t.fake.reader_delete(&format!("{FOLDER}/S"));
+    t.gate(true);
+    t.idle();
+    wait_until("both to be given up", || {
+        t.s().outbox().iter().all(|o| o.state == "CONFLICT")
+    });
+    let told: Vec<String> = t.s().conflicts().into_iter().map(|c| c.1).collect();
+    assert_eq!(told, ["S/v.mokuro"], "{:?}", t.s().conflicts());
+    assert_eq!(t.s().outbox().len(), 1, "{:?}", t.s().outbox());
 }
 
 #[test]

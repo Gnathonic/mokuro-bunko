@@ -493,7 +493,8 @@ fn an_own_delete_stays_deleted_when_a_walk_from_before_it_applies() {
     assert!(fs::exists(t.abs("S/keep.cbz")));
 }
 
-/// Files written again, deleted and moved within moments of each other, on a real folder
+/// Files written again, deleted (alone and with their folder) and moved within moments of
+/// each other, on a real folder
 /// and with only its watcher to tell of them: the outbox is empty a little later, twice
 /// over, and every file is in the library folder with its last bytes.
 #[test]
@@ -511,6 +512,11 @@ fn a_burst_of_overtaken_writes_leaves_nothing_in_the_outbox() {
             let m = t.abs(&format!("S/m{i}.cbz"));
             fs::write(&m, format!("round {round}, moved {i}")).unwrap();
             fs::rename(&m, t.abs(&format!("S/moved{round}-{i}.cbz"))).unwrap();
+            // A whole folder: only the folder's own removal is ever told of.
+            let c = format!("C{round}-{i}");
+            fs::create_dir(t.abs(&c)).unwrap();
+            fs::write(t.abs(&format!("{c}/v.cbz")), b"with its folder").unwrap();
+            fs::remove_dir_all(t.abs(&c)).unwrap();
         }
         wait_until("an empty outbox", || {
             t.s().outbox().is_empty() && std::fs::read_dir(&outbox).unwrap().next().is_none()

@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS series_queue(series_fold TEXT PRIMARY KEY, folder TEX
 /// The `lost-write` detail of a queued write whose folder was deleted before it was sent.
 pub(crate) const LOST_WITH_FOLDER: &str = "its destination was deleted before it was uploaded";
 
+/// The same of one whose folder was found gone as it was sent.
+pub(crate) const PARENT_GONE: &str = "the parent folder is gone";
+
 /// Columns added after a table first shipped: `(table, column, definition)`. `SCHEMA`
 /// creates a new database with them; an older one gets each missing column added (an
 /// additive change, nothing rewritten).
@@ -721,9 +724,9 @@ impl StateDb {
             let tx = c.transaction()?;
             tx.execute(
                 "UPDATE conflict SET resolved = 1 WHERE resolved = 0 AND kind = 'lost-write' \
-                 AND detail = ?1 AND (path LIKE '%.webp' OR path LIKE '%/series.json' \
+                 AND detail IN (?1, ?2) AND (path LIKE '%.webp' OR path LIKE '%/series.json' \
                  OR path LIKE '%/.mokuro-series-queue.json')",
-                [LOST_WITH_FOLDER],
+                [LOST_WITH_FOLDER, PARENT_GONE],
             )?;
             let old = "resolved = 1 AND id < (SELECT MAX(id) FROM conflict)";
             tx.execute(

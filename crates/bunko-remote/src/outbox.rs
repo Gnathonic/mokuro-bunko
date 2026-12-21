@@ -74,7 +74,7 @@ use crate::feed::EngineState;
 use crate::governor::{self, ApiClass};
 use crate::index::{IndexChange, ROOT_EID, RelPath};
 use crate::names::nfc;
-use crate::state::{ConflictRow, LedgerRow};
+use crate::state::{ConflictRow, LedgerRow, PARENT_GONE};
 use crate::store::{Core, Ver};
 use parking_lot::Mutex;
 
@@ -1346,6 +1346,11 @@ impl<B: Backend> Core<B> {
                 };
                 None
             }
+            _ if op.kind == OpKind::Put && why == PARENT_GONE && remade(&op.origin) => {
+                // Made again whenever its folder is there: nothing is lost.
+                self.finish(op, OpState::Superseded);
+                Some(Step::Gave(conflict(format!("{dest}: {why}"))))
+            }
             _ => {
                 if op.durability == Durability::Deferred {
                     self.state.conflict_add(
@@ -1491,9 +1496,7 @@ impl<B: Backend> Core<B> {
         let mut dest = self.current_dest(op);
         let name = last_name(&dest).to_string();
         let Some(parent) = self.parent_pid_of(&dest) else {
-            return Ok(self
-                .on_conflict(op, "the parent folder is gone".into(), None)
-                .await);
+            return Ok(self.on_conflict(op, PARENT_GONE.into(), None).await);
         };
         // The folder at the destination's path is no longer the one the write was
         // queued for (deleted and recreated while Bunko was down, say): never land
@@ -1513,9 +1516,7 @@ impl<B: Backend> Core<B> {
         let mut existing = match self.backend.find_named(&parent, &name).await {
             Ok((nodes, _)) => nodes,
             Err(BErr::NotFound) => {
-                return Ok(self
-                    .on_conflict(op, "the parent folder is gone".into(), None)
-                    .await);
+                return Ok(self.on_conflict(op, PARENT_GONE.into(), None).await);
             }
             Err(e) => return Ok(self.on_error(op, e, None).await),
         };
@@ -2022,9 +2023,7 @@ impl<B: Backend> Core<B> {
         let dest = op.dest.clone();
         let name = last_name(&dest).to_string();
         let Some(parent) = self.parent_pid_of(&dest) else {
-            return Ok(self
-                .on_conflict(op, "the parent folder is gone".into(), None)
-                .await);
+            return Ok(self.on_conflict(op, PARENT_GONE.into(), None).await);
         };
         if uncertain && let Ok((nodes, _)) = self.backend.find_named(&parent, &name).await {
             if let Some(n) = nodes.into_iter().find(|n| n.is_dir) {
@@ -2352,11 +2351,12 @@ impl<B: Backend> Core<B> {
     ///
     /// - the feed or a listing showed that version ([`Echoes`]), at the path it was
     ///   written to or, renamed since, at another;
-    /// - or the index, which held the version from the commit on, does not any more:
-    ///   overtaken. Nothing else takes a version out of the index than the provider's
-    ///   word: a feed page or a completed listing (a newer version, a removal), or an
-    ///   answer to one of Bunko's own calls (a later write, a move that gives the file
-    ///   another id or version, a delete). A version a later write of Bunko's own
+    /// - or the library as the index has it, which held the version from the commit on,
+    ///   does not any more: overtaken, or gone with a folder above it (whose files no feed
+    ///   need name). Nothing else takes a version out of it than the provider's word: a
+    ///   feed page or a completed listing (a newer version, a removal), or an answer to one
+    ///   of Bunko's own calls (a later write, a move that gives the file another id or
+    ///   version, a delete). A version a later write of Bunko's own
     ///   replaced waits until that write is settled itself.
     ///
     /// Waiting for the exact version alone is not enough on any provider, because a feed
@@ -2423,7 +2423,7 @@ impl<B: Backend> Core<B> {
                         && self
                             .index
                             .lock()
-                            .version_of(&pid)
+                            .placed_version(&pid)
                             .is_ok_and(|v| v.as_deref() != Some(cver.as_str()))));
             if settled && !self.unstage(&op) {
                 // Row and file go together: tried again.

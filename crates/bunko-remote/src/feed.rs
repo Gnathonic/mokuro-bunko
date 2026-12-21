@@ -373,8 +373,8 @@ struct Signals {
     pinned: AtomicBool,
     /// How long a note keeps the feed active.
     active_for: i64,
-    /// [`FeedHandle::caught_up`].
-    caught_up: AtomicBool,
+    /// [`FeedHandle::rounds`].
+    rounds: AtomicU64,
 }
 
 fn slot(why: Activity) -> usize {
@@ -391,7 +391,7 @@ impl Signals {
             last: std::array::from_fn(|_| AtomicI64::new(i64::MIN)),
             pinned: AtomicBool::new(false),
             active_for: ms(active_for),
-            caught_up: AtomicBool::new(false),
+            rounds: AtomicU64::new(0),
         }
     }
 
@@ -1548,10 +1548,10 @@ impl FeedHandle {
         *self.page_hook.lock() = hook;
     }
 
-    /// Every change the provider had to tell has been applied at least once since the
-    /// store opened, or since the last full sync began.
-    pub fn caught_up(&self) -> bool {
-        self.signals.caught_up.load(Ordering::Acquire)
+    /// How often every change the provider had to tell has been applied, since the store
+    /// opened or the last full sync began.
+    pub fn rounds(&self) -> u64 {
+        self.signals.rounds.load(Ordering::Acquire)
     }
 
     /// Poll now instead of at the next interval.
@@ -2067,7 +2067,7 @@ impl<B: Backend> Engine<B> {
             SyncMode::Normal
         };
         self.sync_done = 0;
-        self.core.signals.caught_up.store(false, Ordering::Release);
+        self.core.signals.rounds.store(0, Ordering::Release);
         self.publish_state();
         let start = self.core.backend.start_cursor().await?;
         let (generation, roots) = {
@@ -2270,7 +2270,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
-        self.core.signals.caught_up.store(true, Ordering::Release);
+        self.core.signals.rounds.fetch_add(1, Ordering::AcqRel);
         self.core.expire_tombstones(self.grace())?;
         if self.suspect && self.next_relist.is_some_and(|t| Instant::now() >= t) {
             self.phase = Phase::FullSync;

@@ -21,7 +21,8 @@
 - The local copy of a whole cloud archive is removed when the archive is deleted, moved or
   replaced in the library, once nothing reads it, instead of only when room runs short.
 - Records of old writes no longer pile up in the store's database: what Bunko wrote and
-  has since been replaced or deleted is forgotten after a day.
+  has since been replaced or deleted is forgotten after a day, and so are the files of
+  deleted folders.
 - A folder deleted while its covers or its `series.json` were waiting to upload is no
   longer reported as lost writes: Bunko makes those files again by itself. The same loss
   is reported once.

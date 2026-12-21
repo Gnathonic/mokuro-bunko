@@ -1124,8 +1124,42 @@ impl Index {
         .flatten()
     }
 
-    /// The version the index holds of `pid` (`None`: no such node). A read that failed is
-    /// an error, not "gone".
+    /// The version of `pid` in the library (`None`: no such node, or one with no place in
+    /// the tree: the folder it was in is gone). A read that failed is an error, not "gone".
+    pub fn placed_version(&self, pid: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .prepare_cached("SELECT cver FROM node WHERE pid = ?1 AND eid IS NOT NULL")?
+            .query_row([pid], |r| r.get(0))
+            .optional()
+    }
+
+    /// The nodes with no place in the tree because the folder at their top is not known
+    /// (it was removed: [`Index::remove`] leaves what was in it). Not those a known folder
+    /// holds under a name that cannot be shown.
+    pub fn stranded(&self) -> rusqlite::Result<HashSet<Pid>> {
+        self.conn
+            .prepare(
+                "WITH RECURSIVE s(pid) AS (\
+                   SELECT pid FROM node n WHERE eid IS NULL AND parent_pid IS NOT NULL \
+                     AND NOT EXISTS (SELECT 1 FROM node p WHERE p.pid = n.parent_pid) \
+                   UNION SELECT n.pid FROM node n JOIN s ON n.parent_pid = s.pid WHERE n.eid IS NULL) \
+                 SELECT pid FROM s",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
+    /// Forget these [`stranded`](Index::stranded) nodes.
+    pub fn forget_stranded(&self, pids: &HashSet<Pid>) -> rusqlite::Result<()> {
+        let tx = self.begin()?;
+        for pid in pids {
+            tx.execute("DELETE FROM node WHERE pid = ?1 AND eid IS NULL", [pid])?;
+        }
+        tx.commit()
+    }
+
+    /// The version the index knows of `pid`, placed or not (`None`: no such node). A read
+    /// that failed is an error, not "gone".
     pub fn version_of(&self, pid: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .prepare_cached("SELECT cver FROM node WHERE pid = ?1")?

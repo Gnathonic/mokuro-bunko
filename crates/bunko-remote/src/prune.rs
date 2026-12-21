@@ -3,8 +3,9 @@
 //! `outbox.rs` (`settle_committed`).
 //!
 //! **Spool.** A spooled archive is found by the version the index holds, so one of a
-//! version it no longer holds (the file was deleted, replaced or, with path ids, moved)
-//! can never be opened again. It goes as soon as nothing has it open.
+//! version it no longer holds (the file was deleted, replaced or, with path ids, moved, or
+//! its folder was deleted) can never be opened again. It goes as soon as nothing has it
+//! open.
 //!
 //! **Rows**, at the first moment the feed has caught up after a start and then every
 //! `prune_every`:
@@ -18,6 +19,10 @@
 //!   `prune_after` (a day): long enough for any write under way in the server that still
 //!   has the version as its base. While the index may be incomplete (a full sync, removals
 //!   on hold, an outage) nothing is pruned.
+//! - `node` (in `index.sqlite`): a folder's removal leaves the rows of what was in it,
+//!   without a place in the tree, for a folder that is told of after its files. A row
+//!   still without its folder at the second look in a row, with at least one more round of
+//!   the feed between them, goes. A folder that comes back is listed with its files.
 //! - `conflict`: everything that reads conflicts reads the unresolved ones, so a resolved
 //!   row goes (all but the newest, so that an id is never given out twice). An unresolved
 //!   one is the only report of what happened and stays.
@@ -32,7 +37,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Pid};
 use crate::cache::now_ms;
 use crate::feed::EngineState;
 use crate::outbox::{Op, OpState};
@@ -52,6 +57,8 @@ pub(crate) struct Pruned {
     /// The index's change count at the last look at the spool.
     spool_at: Option<u64>,
     rows_at: Option<tokio::time::Instant>,
+    /// The nodes without a folder at the last look, and the feed's rounds by then.
+    stranded: (HashSet<Pid>, u64),
 }
 
 impl<B: Backend> Core<B> {
@@ -61,13 +68,35 @@ impl<B: Backend> Core<B> {
         let due = at.rows_at.is_none_or(|t| t.elapsed() >= self.prune_every);
         if due && self.feed_caught_up() {
             at.rows_at = Some(tokio::time::Instant::now());
+            self.prune_stranded(&mut at.stranded);
             self.prune_rows();
+        }
+    }
+
+    fn prune_stranded(&self, last: &mut (HashSet<Pid>, u64)) {
+        // Read before the rows: a round that ends in between counts for the next look.
+        let rounds = self.feed.rounds();
+        let idx = self.index.lock();
+        let Ok(mut now) = idx.stranded() else { return };
+        // Fewer rounds: a full sync began since.
+        if rounds > last.1 {
+            let both: HashSet<Pid> = now.intersection(&last.0).cloned().collect();
+            if !both.is_empty() && idx.forget_stranded(&both).is_ok() {
+                tracing::debug!(
+                    rows = both.len(),
+                    "index: forgot what was in deleted folders"
+                );
+                now.retain(|p| !both.contains(p));
+            }
+            *last = (now, rounds);
+        } else if rounds < last.1 {
+            *last = (now, rounds);
         }
     }
 
     /// The index is the library as the provider has it, as far as the feed can tell.
     fn feed_caught_up(&self) -> bool {
-        self.feed.caught_up()
+        self.feed.rounds() > 0
             && self.feed.state() == EngineState::Steady
             && self.gov.health().is_none()
             && !self.crashed.load(Ordering::Acquire)
@@ -82,7 +111,7 @@ impl<B: Backend> Core<B> {
             // A read that failed says nothing: the archive stays.
             self.index
                 .lock()
-                .version_of(pid)
+                .placed_version(pid)
                 .is_ok_and(|v| v.as_deref() != Some(cver))
         });
         // One still open is looked at again until it is closed.
