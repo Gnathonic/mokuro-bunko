@@ -1551,6 +1551,32 @@ mod tests {
         assert!(pick(&f, &store, &again, Some(&golden("a"))).is_ok());
     }
 
+    /// Installing a pack again gives a new key when it is the pack in use, not when that is
+    /// another one ([`PACK_ENV`]).
+    #[test]
+    fn only_the_pack_in_use_changes_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [used, other] = ["used", "other"].map(|n| tmp.path().join(n));
+        let t = SystemTime::now();
+        // As the installer does it: the same content, in a new file of its own time.
+        let install = |dir: &Path, at: SystemTime| {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir(dir).unwrap();
+            let mut f = std::fs::File::create(dir.join(PACK_JSON)).unwrap();
+            std::io::Write::write_all(&mut f, b"{}").unwrap();
+            f.set_modified(at).unwrap();
+        };
+        let key = || verdict_key(&pack_stamp(&used), &dev(), "hayai-nova", None);
+        let later = t + std::time::Duration::from_secs(1);
+        install(&used, t);
+        install(&other, t);
+        let first = key();
+        install(&other, later);
+        assert_eq!(key(), first);
+        install(&used, later);
+        assert_ne!(key(), first);
+    }
+
     /// Review I3: a process that opens ncnn and closes again without reading (the
     /// installer's start-up check) leaves no marker, so the next start finds nothing to
     /// demote: the passed self-test stands.

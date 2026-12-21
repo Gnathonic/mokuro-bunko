@@ -127,8 +127,10 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
   when any of them changes. A new verdict takes the place of the passes of earlier keys for
   that runtime, device UUID and engine; failures stay, as an earlier pack or driver can
-  come back. Only another key gets past a failure; installing the pack again
-  (`install-ocr --variant vulkan --force`) makes one.
+  come back. Only another key gets past a failure. Installing the pack again
+  (`install-ocr --variant vulkan --force`) normally makes one, as it gives the active pack's
+  `pack.json` a new time. If it does not, check whether `MOKURO_VULKAN_PACK` is set: it names
+  the pack in use, and the installer writes to the backends directory.
 * **Covered** is one function for the installer and the engine
   (`bunko_core::gpu_packs::machine_covered`), decided from the hardware: NVIDIA's own
   driver at a version new enough for CUDA 13, or present with its version unread; an AMD
