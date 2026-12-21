@@ -9,7 +9,6 @@
 //! ```
 
 mod archive;
-mod children;
 mod dist;
 mod docker;
 mod interop;

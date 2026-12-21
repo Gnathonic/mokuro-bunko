@@ -2,13 +2,12 @@
 //! timing and pipeline counters.
 //!
 //! ```text
+//! MOKURO_MODELS_DIR=~/.cache/mokuro-bunko-demo/models-v1 \
 //! cargo run -p bunko-engines --release --example ocr_volume -- \
-//!     hayai-nova path/to/volume.cbz out.mokuro --models DIR [--backend cpu] [--precision fp32] \
+//!     hayai-nova path/to/volume.cbz out.mokuro [--backend cpu] [--precision fp32] \
 //!     [--stage-workers detect=3] [--device gpu:0] [--uuids TITLE,VOLUME] \
 //!     [--detector ctd-lines] [--patch-budget 256]
 //! ```
-//!
-//! `--models` is the folder the models are kept in, and downloaded into when missing.
 //!
 //! Memory is reported from `/proc/self/status` (Linux): RSS once the session is
 //! loaded, the mean and largest RSS sampled every 50 ms while the volume runs, the
@@ -50,15 +49,14 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         bail!(
-            "usage: ocr_volume <engine> <archive.cbz> <out.mokuro> --models DIR [--backend B] [--precision P] [--stage-workers k=n,...] [--device D] [--detector D] [--patch-budget N]"
+            "usage: ocr_volume <engine> <archive.cbz> <out.mokuro> [--backend B] [--precision P] [--stage-workers k=n,...] [--device D] [--models DIR] [--detector D] [--patch-budget N]"
         );
     }
     let (engine, archive, out) = (&args[0], PathBuf::from(&args[1]), PathBuf::from(&args[2]));
     let mut backend = Backend::Auto;
     let mut precision = "auto-accuracy".to_string();
     let mut pools = PoolsSpec::default();
-    // Asked for, never a default in the temp folder: it takes gigabytes of downloads.
-    let mut models: Option<PathBuf> = None;
+    let mut models = std::env::temp_dir().join("bunko-engines-models");
     let mut uuids: (Option<String>, Option<String>) = (None, None);
     let mut pick: Option<String> = None;
     let mut detector: Option<String> = None;
@@ -74,7 +72,7 @@ fn main() -> Result<()> {
             "--device" => {
                 pools.stage_device.insert("engine".into(), v.clone());
             }
-            "--models" => models = Some(PathBuf::from(v)),
+            "--models" => models = PathBuf::from(v),
             "--detector" => detector = Some(v.clone()),
             "--patch-budget" => patch_budget = v.parse()?,
             "--uuids" => {
@@ -91,7 +89,6 @@ fn main() -> Result<()> {
         }
         i += 2;
     }
-    let models = models.context("--models DIR: the folder the models are kept in")?;
     let pipeline = EnginePipeline::new(EngineConfig::new(models, backend));
     let info = pipeline.describe();
     println!("catalog: {}", serde_json::to_string(&info.catalog)?);

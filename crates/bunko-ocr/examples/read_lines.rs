@@ -4,12 +4,13 @@
 //!
 //! ```text
 //! cargo run -p bunko-ocr --release --features gpl-models --example read_lines -- \
-//!     <ppocr-manga|ctd-lines> <archive.cbz> <out dir> --storage DIR [--pages 5,20,50] \
+//!     <ppocr-manga|ctd-lines> <archive.cbz> <out dir> [--pages 5,20,50] [--storage DIR] \
 //!     [--threads N] [--overlay]
 //! ```
 //!
 //! `--pages` are indices into the archive's page list (default: every page). Model
-//! files are kept in `<storage>/models` and downloaded there when missing.
+//! files are kept in `<storage>/models` (default: a folder under the temp directory) and
+//! downloaded there when missing.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -78,12 +79,12 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         bail!(
-            "usage: read_lines <detector> <archive.cbz> <out dir> --storage DIR [--pages a,b,c] [--threads N] [--overlay]"
+            "usage: read_lines <detector> <archive.cbz> <out dir> [--pages a,b,c] [--storage DIR] [--threads N] [--overlay]"
         );
     }
     let (detector, archive, out) = (&args[0], PathBuf::from(&args[1]), PathBuf::from(&args[2]));
     let mut pick: Option<Vec<usize>> = None;
-    let mut storage: Option<PathBuf> = None;
+    let mut storage = std::env::temp_dir().join("bunko-ocr-example");
     let mut threads = 4usize;
     let mut draw = false;
     let mut i = 3;
@@ -103,13 +104,12 @@ fn main() -> Result<()> {
                         .collect::<std::result::Result<_, _>>()?,
                 )
             }
-            "--storage" => storage = Some(PathBuf::from(args.get(i + 1).context("--storage DIR")?)),
+            "--storage" => storage = PathBuf::from(args.get(i + 1).context("--storage DIR")?),
             "--threads" => threads = args.get(i + 1).context("--threads N")?.parse()?,
             other => bail!("unknown flag {other}"),
         }
         i += 2;
     }
-    let storage = storage.context("--storage DIR: the folder the models are kept in")?;
     std::fs::create_dir_all(&out)?;
     let store = ModelStore::new(StoreOptions::from_env(&storage), Manifest::builtin());
     let opts = RuntimeOptions {

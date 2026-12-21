@@ -6,7 +6,6 @@ mod cfgfile;
 mod cli;
 mod cmd;
 mod control;
-mod core_dumps;
 mod gui;
 #[cfg(feature = "ocr")]
 mod hwdetect;

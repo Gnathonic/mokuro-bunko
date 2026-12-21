@@ -1,7 +1,6 @@
 //! `rclone serve webdav`, the rig's plain WebDAV cloud: a pinned release, downloaded
 //! once into `target/interop/tools` and checked against its sha256 before use.
 
-use crate::children::Tied;
 use crate::torch_pack;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -193,7 +192,6 @@ impl Rclone {
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
             .stderr(file)
-            .tied()
             .spawn()
             .with_context(|| format!("starting {}", bin.display()))?;
         let mut r = Rclone {

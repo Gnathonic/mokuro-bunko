@@ -4,7 +4,6 @@
 //! served by `vite preview` on a port the rig picks.
 
 use super::ReaderSource;
-use crate::children::Tied;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -110,20 +109,6 @@ fn fetch(repo: &str, sha: &str, dir: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::rename(&part, dir)?;
     Ok(())
-}
-
-/// How many checkouts of other commits `cache` holds. They are reported, not deleted:
-/// somebody may have worked in one, and another run may be serving it.
-pub fn other_checkouts(cache: &Path, keep: &str) -> usize {
-    let is_commit = |n: &str| super::parse_reader_ref(n).is_ok_and(|s| s == n);
-    std::fs::read_dir(cache)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n != keep && is_commit(n))
-        .count()
 }
 
 /// A hash of every uncommitted change (tracked edits, staged or not, and untracked
@@ -408,8 +393,7 @@ impl Preview {
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
-            .stderr(file)
-            .tied();
+            .stderr(file);
         let version_file = dir.join(".svelte-kit/output/client").join(VERSION_FILE);
         let version = std::fs::read(&version_file)
             .with_context(|| format!("{} (is the reader built?)", version_file.display()))?;
@@ -770,22 +754,5 @@ mod tests {
                 "--strictPort"
             ]
         );
-    }
-
-    /// Commit after commit is pinned: those of earlier pins are counted, and stay.
-    #[test]
-    fn checkouts_of_other_commits_are_counted() {
-        let cache = tempfile::tempdir().unwrap();
-        let sha = |c: char| c.to_string().repeat(40);
-        let names = [&sha('a'), &sha('b'), &sha('c'), "stamps", "my-reader"];
-        for name in names {
-            std::fs::create_dir(cache.path().join(name)).unwrap();
-        }
-        assert_eq!(other_checkouts(cache.path(), &sha('a')), 2);
-        assert_eq!(
-            std::fs::read_dir(cache.path()).unwrap().count(),
-            names.len()
-        );
-        assert_eq!(other_checkouts(&cache.path().join("none"), ""), 0);
     }
 }

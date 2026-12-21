@@ -2,7 +2,6 @@
 //! held at a file so a scenario can act while a volume is mid-OCR.
 
 use super::super::server::SEED_PASSWORD;
-use crate::children::Tied;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -65,7 +64,6 @@ impl FakeProcessor {
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
             .stderr(file)
-            .tied()
             .spawn()
             .with_context(|| format!("starting {} processor-fake", bin.display()))?;
         Ok(FakeProcessor {

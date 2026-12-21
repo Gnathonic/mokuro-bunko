@@ -70,16 +70,13 @@ http {
     uwsgi_temp_path /tmp/nginx-uwsgi;
     scgi_temp_path /tmp/nginx-scgi;
 
-    # No line per request in the container's log (the health check alone asks every 30 s);
-    # errors still go to stderr. Requests are logged by the front proxy, or by the server
-    # itself with MOKURO_DEBUG=1.
-    access_log off;
+    access_log /dev/stdout;
 
     # Recover the real client IP. External traffic reaches this internal nginx
     # only through a front proxy (e.g. Caddy) and docker NAT, so the direct peer
     # is a single private address. Trust X-Forwarded-For from private ranges
     # (clients can't reach the backend directly) and peel back to the originating
-    # client so the X-Real-IP we forward to the server reflects the
+    # client so access logs and the X-Real-IP we forward to the server reflect the
     # actual client. If no front proxy sets XFF, $remote_addr is unchanged.
     set_real_ip_from 10.0.0.0/8;
     set_real_ip_from 172.16.0.0/12;

@@ -63,7 +63,6 @@ fn pipeline(storage: &Path, sessions: u32) -> EnginePipeline {
 fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
     let cfg = load_processor_config(config).map_err(Fail::msg)?;
     crate::logging::init_server(&cfg.processor.storage, verbose);
-    crate::core_dumps::limit();
     tracing::info!(
         "mokuro-bunko processor {} ({}) for {}",
         bunko_core::VERSION,

@@ -5,7 +5,6 @@
 //! credentials file and `storage.library`.
 
 use super::http;
-use crate::children::Tied;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
@@ -403,7 +402,6 @@ impl Server {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .tied()
             .spawn()
             .with_context(|| format!("starting {}", self.bin.display()))?;
         self.child = Some(child);

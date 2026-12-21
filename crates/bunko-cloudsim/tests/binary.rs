@@ -15,27 +15,6 @@ impl Drop for Kill {
     }
 }
 
-/// The program. On Linux the kernel ends it with the thread that spawned it: a test
-/// program that is killed or aborts runs no `Drop`.
-fn cloudsim() -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bunko-cloudsim"));
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: prctl is async-signal-safe and touches no memory.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    cmd
-}
-
 #[tokio::test]
 async fn serves_a_seeded_tree_on_every_provider() {
     let seed = tempfile::tempdir().unwrap();
@@ -44,7 +23,7 @@ async fn serves_a_seeded_tree_on_every_provider() {
     std::fs::write(series.join("Vol 1.cbz"), b"volume one").unwrap();
     std::fs::write(series.join("Vol 1.mokuro"), b"{}").unwrap();
 
-    let mut child = cloudsim()
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bunko-cloudsim"))
         .args(["--port", "0", "--seed-dir"])
         .arg(seed.path())
         .args(["--seed-account", "alice"])
@@ -129,7 +108,10 @@ async fn serves_a_seeded_tree_on_every_provider() {
 
 #[test]
 fn a_bad_argument_is_refused_with_usage() {
-    let out = cloudsim().arg("--bogus").output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bunko-cloudsim"))
+        .arg("--bogus")
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("unknown argument \"--bogus\""), "{err}");
@@ -152,7 +134,7 @@ async fn seed_dir_follows_symlinks_and_skips_broken_ones() {
     std::os::unix::fs::symlink(seed.path().join("nowhere"), lib.join("broken")).unwrap();
     std::os::unix::fs::symlink(&lib, lib.join("loop")).unwrap();
 
-    let mut child = cloudsim()
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bunko-cloudsim"))
         .args(["--port", "0", "--seed-dir"])
         .arg(seed.path())
         .stdout(Stdio::piped())
@@ -212,7 +194,7 @@ async fn onedrive_downloads_redirect_to_another_origin_on_any_host() {
         eprintln!("skipped: no IPv6 loopback here");
         return;
     }
-    let mut child = cloudsim()
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bunko-cloudsim"))
         .args(["--port", "0", "--host", "::1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -322,7 +304,7 @@ async fn in_process_downloads_redirect_to_the_second_listener() {
 /// browser, keeps the token across a redirect that only changes the port).
 #[tokio::test]
 async fn preauth_host_renames_the_second_listener() {
-    let mut child = cloudsim()
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bunko-cloudsim"))
         .args(["--port", "0", "--preauth-host", "localhost"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

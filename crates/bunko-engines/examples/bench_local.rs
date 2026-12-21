@@ -31,12 +31,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
         bail!(
-            "usage: bench_local <engine> <sample.cbz> --models DIR [--detector D] [--pages N] [--stage-workers k=n,...] [--budget-seconds S] [--trials N]"
+            "usage: bench_local <engine> <sample.cbz> [--models DIR] [--detector D] [--pages N] [--stage-workers k=n,...] [--budget-seconds S] [--trials N]"
         );
     }
     let (engine, sample) = (&args[0], PathBuf::from(&args[1]));
-    // Asked for, never a default in the temp folder: it takes gigabytes of downloads.
-    let mut models: Option<PathBuf> = None;
+    let mut models = std::env::temp_dir().join("bunko-engines-models");
     let mut detector: Option<String> = None;
     let mut pools = PoolsSpec::default();
     let mut pages: u32 = 24;
@@ -45,7 +44,7 @@ fn main() -> Result<()> {
     while i + 1 < args.len() {
         let v = &args[i + 1];
         match args[i].as_str() {
-            "--models" => models = Some(PathBuf::from(v)),
+            "--models" => models = PathBuf::from(v),
             "--detector" => detector = Some(v.clone()),
             "--pages" => pages = v.parse()?,
             "--budget-seconds" => config.budget = Duration::from_secs(v.parse()?),
@@ -60,7 +59,6 @@ fn main() -> Result<()> {
         }
         i += 2;
     }
-    let models = models.context("--models DIR: the folder the models are kept in")?;
     let pipeline = EnginePipeline::new(EngineConfig::new(models, Backend::Auto));
     let op = BenchOp {
         bid: "b-1".into(),
