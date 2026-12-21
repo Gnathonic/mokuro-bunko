@@ -875,9 +875,22 @@ impl Recognizer for NcnnPaddle {
 mod tests {
     use super::*;
 
-    /// A hayai-nova folder that loads and is not meant to read: its decoder is `layers`
-    /// layers of 16 MiB, with weight ids of its own from `id` on.
-    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    /// Three hayai-nova folders in a new private folder under `parent`, which goes with the
+    /// guard: the first two load and are not meant to read; the last one's step graph is
+    /// broken, so its load fails with the graphs before it on the card.
+    fn small_models(parent: &Path) -> (tempfile::TempDir, [CString; 3]) {
+        let tmp = tempfile::tempdir_in(parent).unwrap();
+        let models = [("a", 1, 4), ("b", 101, 1), ("broken", 201, 2)]
+            .map(|(name, id, layers)| small_model(&tmp.path().join(name), id, layers));
+        std::fs::write(
+            tmp.path().join("broken/step.param"),
+            "7767517\n1 1\nNo n 0 0\n",
+        )
+        .unwrap();
+        (tmp, models)
+    }
+
+    /// Its decoder is `layers` layers of 16 MiB, with weight ids of its own from `id` on.
     fn small_model(dir: &Path, id: usize, layers: usize) -> CString {
         std::fs::create_dir_all(dir).unwrap();
         let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
@@ -921,6 +934,39 @@ mod tests {
         dir_cstring(dir).unwrap()
     }
 
+    /// The models above are made and removed (also by a test that fails half-way) beside
+    /// whatever is there already, a folder of a name they might guess and a link included.
+    #[test]
+    fn the_test_models_leave_what_was_there_alone() {
+        let parent = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), "outside").unwrap();
+        let old = parent
+            .path()
+            .join(format!("bn-small-{}", std::process::id()));
+        std::fs::create_dir_all(old.join("a")).unwrap();
+        std::fs::write(old.join("a/keep"), "keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), old.join("a/vision.param")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(old.join("a/vision.param"), "outside").unwrap();
+
+        drop(small_models(parent.path()));
+        let failed = std::panic::catch_unwind(|| {
+            let _models = small_models(parent.path());
+            panic!("a test that fails here");
+        });
+        assert!(failed.is_err());
+
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(outside.path()), "outside");
+        assert_eq!(read(&old.join("a/keep")), "keep");
+        assert_eq!(read(&old.join("a/vision.param")), "outside");
+        let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        assert_eq!((count(parent.path()), count(&old)), (1, 1));
+        assert_eq!(count(&old.join("a")), 2);
+    }
+
     /// The GPU memory this process holds, on the card and mapped from the host, in MiB: what
     /// the kernel's driver says of each of its open devices.
     #[cfg(all(bunko_ncnn, target_os = "linux"))]
@@ -942,7 +988,8 @@ mod tests {
     }
 
     /// A model that goes gives its GPU memory back at once: its weights while another model
-    /// stays loaded on the card, and the rest with the last one. By hand, on an AMD card
+    /// stays loaded on the card, and the rest with the last one. So does one whose load fails
+    /// half-way. By hand, on an AMD card
     /// (its driver says what a process holds):
     /// `BUNKO_NCNN_DIR=<ncnn install> BN_IGNORE_VRAM=1 cargo test -p bunko-ncnn -- --ignored
     /// --nocapture` (these models need little of the memory a real one is checked for).
@@ -950,18 +997,18 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU"]
     fn a_freed_model_gives_its_memory_back() {
-        let tmp = std::env::temp_dir().join(format!("bn-small-{}", std::process::id()));
-        let (a, b) = (
-            small_model(&tmp.join("a"), 1, 4),
-            small_model(&tmp.join("b"), 101, 1),
-        );
+        let (_tmp, [a, b, broken]) = small_models(&std::env::temp_dir());
         let gpu = devices().first().expect("no GPU").index as c_int;
-        let load = |dir: &CString| {
+        let try_load = |dir: &CString| {
             let mut err = vec![0 as c_char; 1024];
             // SAFETY: a NUL-terminated folder and a buffer of the length given.
             let h =
                 unsafe { ffi::bn_hayai_load(dir.as_ptr(), gpu, 0, err.as_mut_ptr(), err.len()) };
-            assert!(!h.is_null(), "{}", cstr(&err));
+            (h, cstr(&err))
+        };
+        let load = |dir: &CString| {
+            let (h, err) = try_load(dir);
+            assert!(!h.is_null(), "{err}");
             h
         };
         // SAFETY: each handle is freed once.
@@ -978,11 +1025,17 @@ mod tests {
             model = load(&a);
             held.push(gpu_mib());
         }
+        let (none, err) = try_load(&broken);
+        assert!(none.is_null());
+        let failed = gpu_mib();
         free(model);
         free(other);
         let end = gpu_mib();
-        std::fs::remove_dir_all(&tmp).unwrap();
-        println!("MiB: {start} before, {loaded} loaded, {held:?}, {end} after");
+        println!(
+            "MiB: {start} before, {loaded} loaded, {held:?}, {failed} after a failed load \
+             ({err}), {end} after"
+        );
+        assert!(failed <= loaded + 1, "{failed}");
         for round in held.chunks(2) {
             assert!(round[0] <= loaded - 4 * 16 + 1, "{held:?}");
             assert!(round[1] <= loaded + 1, "{held:?}");
@@ -990,19 +1043,86 @@ mod tests {
         assert!(end <= start + 1, "{end} MiB left of {start}");
     }
 
+    /// Two readers that share their weights read a batch each; one goes on another thread,
+    /// the other still reads the right texts, and with it goes what is left. By hand, on an
+    /// AMD card, with the models Bunko downloaded for the Vulkan route:
+    /// `BUNKO_NCNN_DIR=<ncnn install> BN_TEST_MODELS=<storage>/models cargo test
+    /// -p bunko-ncnn -- --ignored --nocapture --test-threads=1`.
+    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a Vulkan GPU and hayai-nova's files"]
+    fn readers_that_go_give_back_what_their_batches_took() {
+        use base64::Engine as _;
+        let models = std::env::var_os("BN_TEST_MODELS").expect("BN_TEST_MODELS is not set");
+        let at = |p: &str| Path::new(&models).join(p);
+        let golden = std::fs::read(at("vulkan/selftest/hayai-nova.json")).unwrap();
+        let golden: serde_json::Value = serde_json::from_slice(&golden).unwrap();
+        let (mut crops, mut texts) = (Vec::new(), Vec::new());
+        for c in golden["crops"].as_array().unwrap() {
+            let rgb = base64::engine::general_purpose::STANDARD.decode(c["rgb"].as_str().unwrap());
+            let size = |k: &str| c[k].as_u64().unwrap() as usize;
+            crops.push(Rgb::from_raw(size("width"), size("height"), rgb.unwrap()).unwrap());
+            texts.push(c["text"].as_str().unwrap().to_owned());
+        }
+        let crops: Vec<&Rgb> = crops.iter().collect();
+        let gpu = devices().first().expect("no GPU").index;
+        let load = || {
+            let files = HayaiFiles {
+                graphs: &at("vulkan/hayai-nova/ncnn"),
+                pos_table: &at("hayai-nova_pos_table.npy"),
+                tokenizer: &at("hayai-nova_tokenizer.json"),
+            };
+            let info = RecognizerInfo {
+                engine: "hayai-nova",
+                recognizer: "",
+                repos: Vec::new(),
+                precision: bunko_vlm::Precision::Fp32,
+                device: bunko_vlm::Device::Gpu(0),
+                token_caps: false,
+                second_read: false,
+                default_max_tokens: 64,
+                batch: hayai::BATCH,
+                patch_budget: Some(HAYAI_BUDGET as u32),
+            };
+            NcnnHayai::load(&files, gpu, 0, HAYAI_BUDGET, info).unwrap()
+        };
+        // What the driver keeps from a first batch is not ours.
+        assert_eq!(load().read_crops(&crops).unwrap(), texts);
+        let start = gpu_mib();
+        let (one, two) = (load(), load());
+        let loaded = gpu_mib();
+        assert_eq!(one.read_crops(&crops).unwrap(), texts);
+        assert_eq!(two.read_crops(&crops).unwrap(), texts);
+        let both = gpu_mib();
+        std::thread::spawn(move || drop(one)).join().unwrap();
+        let left = gpu_mib();
+        assert_eq!(two.read_crops(&crops).unwrap(), texts);
+        let read = gpu_mib();
+        drop(two);
+        let end = gpu_mib();
+        println!(
+            "MiB: {start} before, {loaded} loaded, {both} read, {left} with one gone, {read} \
+             read again, {end} after"
+        );
+        assert!(both > loaded + 1, "the batches took no memory");
+        assert!(left < both, "the first reader kept its memory");
+        assert!(read <= left + 1, "{left} {read}");
+        assert!(end <= start + 1, "{end} MiB left of {start}");
+    }
+
     #[test]
     fn graphs_dir_needs_the_decoder() {
-        let t = std::env::temp_dir().join(format!("bn-graphs-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
         let d = t.join("hayai-nova/fp32");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("step.param"), "").unwrap();
         // SAFETY: tests in this module do not read the variable concurrently
-        unsafe { std::env::set_var("MOKURO_NCNN_MODELS_DIR", &t) };
+        unsafe { std::env::set_var("MOKURO_NCNN_MODELS_DIR", t) };
         assert!(graphs_dir("hayai-nova").is_none());
         std::fs::write(d.join("decoder.bin"), "").unwrap();
         assert_eq!(graphs_dir("hayai-nova"), Some(d));
         assert!(graphs_dir("paddle-manga").is_none());
-        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

@@ -68,7 +68,8 @@ GPU memory: each handle has blob, workspace and staging allocators of its own, a
 of GEMM weights has one, shared by the layers that use it. ncnn's own shared allocators keep
 their memory until the process ends, and its weight allocator returns none while it lives.
 `a_freed_model_gives_its_memory_back` (`bunko-ncnn`, by hand on an AMD card) loads and frees
-one model beside another and reads what the kernel's driver says this process holds.
+one model beside another and reads what the kernel's driver says this process holds;
+`readers_that_go_give_back_what_their_batches_took` does it with batches of a real model.
 
 Device mapping: ncnn numbers devices in loader order — matched to the catalog by name (n-th
 of a name ↔ n-th catalog entry of that name).
@@ -124,8 +125,9 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
   starts (the settings the server runs with, not the file's).
 * **Verdicts** are cached in `<backends>/vulkan-state.json` keyed by (runtime, pack release
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
-  when any of them changes. The new verdict takes the place of the old one for that runtime,
-  device UUID and engine.
+  when any of them changes. A new verdict takes the place of the passes of earlier keys for
+  that runtime, device UUID and engine; failures stay, as an earlier pack or driver can
+  come back.
 * **Covered** is one function for the installer and the engine
   (`bunko_core::gpu_packs::machine_covered`), decided from the hardware: NVIDIA's own
   driver at a version new enough for CUDA 13, or present with its version unread; an AMD
@@ -137,8 +139,11 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
 * **Crash safety:** a marker is written while ncnn loads and self-tests, and again while
   it reads its first batch; a clean open (an installer's start-up check) leaves none. One
   left by a dead process demotes ncnn on that device at the next start (`reap_crashes`;
-  for this server's OCR, the next start of its OCR worker). So does one older than 15
-  minutes, whoever has its pid by then.
+  for this server's OCR, the next start of its OCR worker). A marker whose pid is alive
+  counts as a crash only where that process is provably a later one: another start of the
+  machine or, in the same pid namespace, another begin (Linux and Windows). After a restart
+  of only the container that is not provable, and the crash stays unnoticed for as long as
+  the pid is in use.
 * **Runtime failure** mid-volume: the first read that fails demotes ncnn on that device
   and ends the session through its ordinary fatal path: nothing of the volume is written,
   and the volume is offered again after the usual retry delay (a failure of the machine,

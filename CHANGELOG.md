@@ -9,9 +9,8 @@
   model's weights on the card, until the card was full. With one session at a time, part of
   the memory stayed in use until the program ended. This comes with a new Vulkan pack:
   `mokuro-bunko install-ocr --variant vulkan --force`. The one you have keeps working.
-- **A crash of the graphics driver is noticed after a restart too.** When the machine or the
-  container restarted after such a crash, Bunko could miss it and try the same model on that
-  card again.
+- **A crash of the graphics driver is noticed after a restart of the machine too.** Bunko
+  could miss such a crash and try the same model on that card again.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

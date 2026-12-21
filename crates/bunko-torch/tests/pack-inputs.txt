@@ -1,15 +1,15 @@
 # The sources of a backend pack; see tests/pack_inputs.rs before changing.
 # BUNKO_BLESS=1 cargo test -p bunko-torch --test pack_inputs
 75660354157496479fd9b10bef392070ee5124601364833527714e20cd0ead84  Cargo.toml [profile.*]
-270c97d3d5df673e5f3540e720ecb1f53f77b570a6bf4c9340cf4e1a068466d2  crates/bunko-ncnn/Cargo.toml
+d6f5b5f791b369e30a9219202b56b61f24002034ae147d3af49df00a3ddda203  crates/bunko-ncnn/Cargo.toml
 0ceaebb0a67031fd7c9134ff44dd45d4db5547acad393eb530c3611060d8a3ef  crates/bunko-ncnn/build.rs
 d372f55d2b5929872a917aeafc478d31229e3c0d74d93bc8fbf781abe42bb439  crates/bunko-ncnn/shim/bench/bench.cpp
 768868237682deb23fbd186af80c0b3431d8ee3bbd1500325c409dc5e2442eaf  crates/bunko-ncnn/shim/bench/gemmbench.cpp
 63985c9a3737e4ba80ffb2863d4ed3f1611f89f74ceb75cca4b32cf8972c9435  crates/bunko-ncnn/shim/bench/sgemm.comp
 5651ff57d8a34219815bb12a216aa14db23c950418c1a154f31035e1355f5d3d  crates/bunko-ncnn/shim/build.sh
-1066ea6f2a6216f5d0fa837a9e73bd3e977b73b1d1d4e08be2348c888bcb6796  crates/bunko-ncnn/shim/bunko_ncnn.cpp
+7356621f6a4f8c4f0d0324abb780b219c0e0772ef76bacb5535ee3f4514ada7f  crates/bunko-ncnn/shim/bunko_ncnn.cpp
 c8ff0c5822f0a0ce6d9b5f3cc17ec50d39a99e40431dc5e1785f9fb635b12ed4  crates/bunko-ncnn/shim/bunko_ncnn.h
-450274b9933c9681fd4be332b4b94c929f95f8a34c86847190a4d8c8ce336e57  crates/bunko-ncnn/src/lib.rs
+5f458e46391bd61f3fecffce83ec0b262c11c6a3f36a71295618736b11f96825  crates/bunko-ncnn/src/lib.rs
 796315027a5bd707816542bc227b2348f80999d6e6a8dfd78635821df1d96499  crates/bunko-ocr/Cargo.toml
 34a557816febd1144cf3177f6228593bb88e26116ae3a27d75c28805d2b16fcf  crates/bunko-ocr/src/animetext.rs
 a0ea74856acd845a84d638d40a865ec515b484a9bb9259a2a8acbb365fc8688f  crates/bunko-ocr/src/blocks.rs

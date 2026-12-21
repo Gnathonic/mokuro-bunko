@@ -73,6 +73,28 @@ struct Marker {
     /// This process's token (a pid can be reused).
     process: String,
     at: u64,
+    /// `None`: the system does not say, or an earlier Bunko wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    born: Option<Born>,
+}
+
+/// When a process began, which tells it from a later one with its pid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Born {
+    /// This start of the machine (Linux; empty on Windows, where `at` is a date).
+    boot: String,
+    /// The pid namespace: each container has its own (Linux; empty on Windows).
+    pids: String,
+    at: u64,
+}
+
+impl Born {
+    /// Whether the process that has the pid `now` is another than the one that had it
+    /// `then`. Not from the begin alone where the two pids are of different namespaces:
+    /// the first process may still run in its own.
+    fn reused(then: &Born, now: &Born) -> bool {
+        then.boot != now.boot || (then.pids == now.pids && then.at != now.at)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -90,10 +112,8 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// A marker of another process older than this is a crash, also where its pid is alive or
-/// cannot be checked: a marker stands for a load, a self-test or one batch, which take
-/// seconds, and after a restart of the machine or container the number is soon another
-/// process's.
+/// A marker of another process older than this is a crash even where liveness cannot be
+/// checked (loads and self-tests take seconds).
 const STALE_MARKER_SECS: u64 = 15 * 60;
 
 /// Whether process `pid` exists and has not exited (`None`: cannot tell). The same
@@ -142,6 +162,55 @@ fn pid_alive(pid: u32) -> Option<bool> {
     }
 }
 
+/// When process `pid` began (`None`: cannot tell).
+fn born(pid: u32) -> Option<Born> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22; the name, field 2, is in brackets and may hold anything.
+        let at = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let pids = std::fs::read_link("/proc/self/ns/pid").ok()?;
+        Some(Born {
+            boot: boot.trim().to_string(),
+            pids: pids.to_string_lossy().into_owned(),
+            at: at.parse().ok()?,
+        })
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const ZERO: FILETIME = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut at, mut exit, mut kernel, mut user) = (ZERO, ZERO, ZERO, ZERO);
+        // SAFETY: plain Win32 calls on a handle this function owns and closes.
+        let ok = unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let ok = GetProcessTimes(h, &mut at, &mut exit, &mut kernel, &mut user);
+            CloseHandle(h);
+            ok
+        };
+        (ok != 0).then(|| Born {
+            boot: String::new(),
+            pids: String::new(),
+            at: (u64::from(at.dwHighDateTime) << 32) | u64::from(at.dwLowDateTime),
+        })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// What of a [`verdict_key`] stays when its pack, driver or model files change: runtime,
 /// device and engine. (The pack and driver names in the middle may hold a `|`.)
 fn verdict_slot(key: &str) -> Option<(&str, &str, &str)> {
@@ -151,11 +220,12 @@ fn verdict_slot(key: &str) -> Option<(&str, &str, &str)> {
     Some((runtime, device, engine))
 }
 
-/// Stores a verdict in the place of that of an earlier pack, driver or model file, whose
-/// key does not come back (if it does, it is tested again).
+/// Stores a verdict in the place of a pass of an earlier pack, driver or model file (if
+/// that comes back, it is tested again). A failure stays: its key can come back too, with
+/// another pack chosen or an update undone, and trying it again may crash the driver again.
 fn insert_verdict(verdicts: &mut BTreeMap<String, Verdict>, key: String, v: Verdict) {
     if let Some(slot) = verdict_slot(&key) {
-        verdicts.retain(|k, _| verdict_slot(k) != Some(slot));
+        verdicts.retain(|k, v| !v.pass || verdict_slot(k) != Some(slot));
     }
     verdicts.insert(key, v);
 }
@@ -209,9 +279,22 @@ impl VerdictStore {
     }
 
     /// Turns markers left by processes that died into failed verdicts; returns them.
+    ///
+    /// A marker whose pid lives is left alone however old it is (the machine may have slept
+    /// in the middle of a batch), unless that process is provably a later one ([`Born`]).
+    /// Where the system does not tell them apart (a container that restarted, a marker of
+    /// an earlier Bunko, macOS), a crash stays unnoticed while its pid is another's.
     pub fn reap_crashes(&self) -> Vec<Verdict> {
+        self.reap(now(), pid_alive, born)
+    }
+
+    fn reap(
+        &self,
+        t: u64,
+        pid_alive: impl Fn(u32) -> Option<bool>,
+        born: impl Fn(u32) -> Option<Born>,
+    ) -> Vec<Verdict> {
         let me = self.process.clone();
-        let t = now();
         self.update(|s| {
             let mut out = Vec::new();
             s.markers.retain(|m| {
@@ -221,8 +304,12 @@ impl VerdictStore {
                 // Another process's marker under this process's pid: that process is gone
                 // (on every OS, not only where the pid can be looked up).
                 let dead = m.pid == std::process::id()
-                    || pid_alive(m.pid) == Some(false)
-                    || t.saturating_sub(m.at) > STALE_MARKER_SECS;
+                    || match pid_alive(m.pid) {
+                        Some(true) => (m.born.as_ref().zip(born(m.pid)))
+                            .is_some_and(|(then, now)| Born::reused(then, &now)),
+                        Some(false) => true,
+                        None => t.saturating_sub(m.at) > STALE_MARKER_SECS,
+                    };
                 if dead {
                     let v = Verdict {
                         pass: false,
@@ -271,6 +358,7 @@ impl VerdictStore {
             pid: std::process::id(),
             process: self.process.clone(),
             at: now(),
+            born: born(std::process::id()),
         };
         self.update(|s| {
             s.markers
@@ -1418,11 +1506,11 @@ mod tests {
         assert!(store.reap_crashes().is_empty(), "reaped once");
     }
 
-    /// Updates of the pack, the driver and the model files leave one verdict for a device
-    /// and engine, the last one. Another engine's, and that of a second card of the same
+    /// Updates of the pack, the driver and the model files leave one pass for a device and
+    /// engine, the last one. Another engine's, and that of a second card of the same
     /// name, stay.
     #[test]
-    fn an_update_replaces_the_verdict_it_makes_void() {
+    fn an_update_replaces_the_pass_it_makes_void() {
         let tmp = tempfile::tempdir().unwrap();
         let store = VerdictStore::new(tmp.path().join(STATE_FILE));
         let verdict = |engine: &str, reason: String| Verdict {
@@ -1455,45 +1543,104 @@ mod tests {
         assert!(others.iter().all(|k| all.contains_key(k)));
     }
 
-    /// After a restart the pid of a crashed process soon belongs to another. Its marker
-    /// counts as a crash once it is older than any load; a young one is left alone while
-    /// the pid lives.
+    /// Two packs take turns on one storage (another one chosen, or an update undone): the
+    /// one that crashed the driver is not loaded again after the other passed.
     #[test]
-    fn an_old_marker_is_a_crash_whoever_has_its_pid_now() {
+    fn a_crash_is_remembered_after_another_packs_pass() {
         let tmp = tempfile::tempdir().unwrap();
         let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let c = cand(tmp.path());
-        let marked = |age: u64| {
-            store.update(|s| {
-                s.markers = vec![Marker {
-                    key: c.key.clone(),
-                    runtime: RUNTIME.into(),
-                    engine: "hayai-nova".into(),
-                    device: dev().name,
-                    stage: "loading".into(),
-                    pid: live_pid(),
-                    process: "another process".into(),
-                    at: now() - age,
-                }];
-            });
-            store.reap_crashes()
-        };
-        assert!(marked(60).is_empty());
-        assert_eq!(store.read().markers.len(), 1);
-        assert!(store.verdict(&c.key).is_none());
-        assert_eq!(marked(3600).len(), 1);
-        assert!(store.read().markers.is_empty());
-        assert!(!store.verdict(&c.key).unwrap().pass);
+        let [a, b] = ["pack a", "pack b"].map(|p| of_pack(p, tmp.path()));
+        left_marker(&VerdictStore::new(store.path.clone()), &a, None);
+        assert_eq!(store.reap(now(), |_| Some(false), |_| None).len(), 1);
+        let f = Fake::new("a");
+        for turn in 0..2 {
+            assert!(pick(&f, &store, &b, Some(&golden("a"))).is_ok());
+            let loads = f.loads.load(Ordering::SeqCst);
+            assert!(pick(&f, &store, &a, Some(&golden("a"))).is_err());
+            assert_eq!(f.loads.load(Ordering::SeqCst), loads, "turn {turn}");
+        }
     }
 
-    /// The pid of a process that runs and is not this one: its parent.
-    fn live_pid() -> u32 {
-        #[cfg(unix)]
-        let pid = std::os::unix::process::parent_id();
-        #[cfg(windows)]
-        let pid = 4; // The system's own process.
-        assert_eq!(pid_alive(pid), Some(true));
-        pid
+    /// Two packs' crashes, noticed at one start in either order, are both remembered.
+    #[test]
+    fn crashes_noticed_together_are_all_remembered() {
+        for order in [["pack a", "pack b"], ["pack b", "pack a"]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+            let both = order.map(|p| of_pack(p, tmp.path()));
+            for c in &both {
+                left_marker(&VerdictStore::new(store.path.clone()), c, None);
+            }
+            assert_eq!(store.reap(now(), |_| Some(false), |_| None).len(), 2);
+            let f = Fake::new("a");
+            for c in &both {
+                assert!(pick(&f, &store, c, Some(&golden("a"))).is_err());
+            }
+            assert_eq!(f.loads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// The machine sleeps in the middle of a healthy first batch, and another process opens
+    /// the pack before that batch is done. An hour-old marker is a crash only where its pid
+    /// is provably another process's by now.
+    #[test]
+    fn a_live_reader_keeps_its_pass_however_old_its_marker_is() {
+        let begun = |boot: &str, pids: &str, at: u64| {
+            Some(Born {
+                boot: boot.into(),
+                pids: pids.into(),
+                at,
+            })
+        };
+        let then = || begun("boot 1", "pids 1", 100);
+        let reaped = |born_then: Option<Born>, born_now: Option<Born>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let reader = VerdictStore::new(tmp.path().join(STATE_FILE));
+            let c = cand(tmp.path());
+            let f = Fake::new("a");
+            assert!(pick(&f, &reader, &c, Some(&golden("a"))).is_ok());
+            left_marker(&reader, &c, born_then);
+            let opener = VerdictStore::new(tmp.path().join(STATE_FILE));
+            let crashes = opener.reap(now() + 3600, |_| Some(true), |_| born_now.clone());
+            reader.unmark(&c.key); // The batch is done.
+            assert!(reader.read().markers.is_empty());
+            let open = pick(&f, &opener, &c, Some(&golden("a"))).is_ok();
+            assert_eq!(open, crashes.is_empty());
+            crashes.len()
+        };
+        assert_eq!(reaped(then(), then()), 0, "the reader itself");
+        assert_eq!(reaped(then(), begun("boot 1", "pids 1", 200)), 1, "later");
+        assert_eq!(reaped(then(), begun("boot 2", "pids 1", 100)), 1, "restart");
+        // Not provable: another container's pid, no answer, a marker without it.
+        assert_eq!(reaped(then(), begun("boot 1", "pids 2", 200)), 0);
+        assert_eq!(reaped(then(), None), 0);
+        assert_eq!(reaped(None, then()), 0);
+    }
+
+    /// The system does say when a process began, and says the same each time.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_process_has_one_begin() {
+        let me = born(std::process::id()).unwrap();
+        assert!(me.at > 0);
+        assert_eq!(born(std::process::id()), Some(me));
+    }
+
+    fn of_pack(pack: &str, dir: &Path) -> Candidate {
+        Candidate {
+            model_dir: Some(dir.to_path_buf()),
+            key: verdict_key(pack, &dev(), "hayai-nova", Some(dir)),
+        }
+    }
+
+    /// `store`'s marker for `c`, as left by (or of) a process that is not this one.
+    fn left_marker(store: &VerdictStore, c: &Candidate, born: Option<Born>) {
+        store.mark(&c.key, "hayai-nova", &dev().name, "reading its first batch");
+        store.update(|s| {
+            let m = s.markers.last_mut().unwrap();
+            m.pid = std::process::id() + 1;
+            m.born = born;
+        });
     }
 
     /// Review I3: a process that opens ncnn and closes again without reading (the

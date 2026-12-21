@@ -339,8 +339,10 @@ using WeightKey = std::tuple<int, int, int, bool>;  // id, N, K, fp16 storage
 struct GemmWeights {
     ncnn::VkWeightAllocator alloc;
     ncnn::VkMat W, B;
-    // `bytes`: of both. The default block (8 MiB) would be mostly empty for a small layer.
-    GemmWeights(const ncnn::VulkanDevice* dev, size_t bytes) : alloc(dev, bytes) {}
+    // `min_block`: of the smaller buffer, B. The allocator makes a block of this size or of
+    // the buffer's, whichever is more, and where the driver wants W in memory of its own, B
+    // gets a second block: at the size of both that would be W's again.
+    GemmWeights(const ncnn::VulkanDevice* dev, size_t min_block) : alloc(dev, min_block) {}
 };
 #endif
 
@@ -506,8 +508,7 @@ public:
         }
         if (!shared) {
             const size_t es = opt.use_fp16_storage ? 2u : 4u;
-            auto w = std::make_shared<GemmWeights>(vkdev, ncnn::alignSize(W.total() * es, 4096) +
-                                                              ncnn::alignSize(B.total() * es, 4096));
+            auto w = std::make_shared<GemmWeights>(vkdev, ncnn::alignSize(B.total() * es, 4096));
             ncnn::Option o = opt;
             o.use_fp16_packed = false;
             o.blob_vkallocator = &w->alloc;  // may outlive this net: another one may use the buffer
