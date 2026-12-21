@@ -611,8 +611,10 @@ impl Scheduler {
         for (sid, s) in &self.sessions {
             if s.closing {
                 // One whose machine replaces its OCR worker may still load its models, and
-                // fail at it: its host says how it ended before the machine is back.
-                if self.machine_replacing(&s.pid) {
+                // fail at it: its host says how it ended before the machine is back. The
+                // owner's pause may be the one shown for a while meanwhile.
+                let loading = s.ready_at.is_none() && s.order.is_empty();
+                if self.machine_replacing(&s.pid) || loading && self.machine_paused(&s.pid) {
                     continue;
                 }
                 if now - s.closing_since > CLOSE_GRACE_SECONDS {

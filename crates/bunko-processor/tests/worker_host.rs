@@ -1836,12 +1836,12 @@ async fn a_worker_past_its_limit_is_replaced_between_two_volumes() {
     // Past it in the middle of a volume: nothing happens to it there.
     holds.store(8 * GB + 1, Ordering::SeqCst);
     left_alone(&mut child, Duration::from_secs(300)).await;
-    assert!(!*link.replacing.borrow());
+    assert_eq!(*link.replacements.borrow(), 0);
     child.say(volume_done("s1", "v2")).await;
     child.say(volume_started("s1", "v3")).await;
     assert_eq!(event(&mut link).await, volume_done("s1", "v2"));
     drains(&mut link, &mut child).await;
-    assert!(*link.replacing.borrow());
+    assert_eq!(*link.replacements.borrow(), 1);
     assert_eq!(event(&mut link).await, volume_started("s1", "v3"));
     // One that was on its way goes to the worker, which gives it back.
     hand(&mut link, &mut child, volume("s1", "v4")).await;
@@ -1864,10 +1864,10 @@ async fn a_worker_past_its_limit_is_replaced_between_two_volumes() {
     assert!(is_fatal(&event(&mut link).await, "bench-1", why));
     assert_eq!(event(&mut link).await, exit("bench-1", None));
     no_event(&mut link, Duration::from_secs(5)).await;
-    assert!(*link.replacing.borrow());
+    assert_eq!(*link.replacements.borrow(), 1);
     child.exit(0);
     assert_eq!(event(&mut link).await, replacing(false));
-    assert!(!*link.replacing.borrow());
+    assert_eq!(*link.replacements.borrow(), 1);
     assert_eq!(ends.lock()[0].by, EndedBy::Leaving);
     // The next one starts when there is work, and has that and nothing else.
     no_event(&mut link, Duration::from_secs(100)).await;
@@ -2075,7 +2075,7 @@ async fn a_worker_that_ignores_its_replacement_is_killed() {
                 assert_eq!(event(&mut link).await, exit(&bid, None));
                 no_event(&mut link, Duration::from_secs(60)).await;
             }
-            assert!(*link.replacing.borrow());
+            assert_eq!(*link.replacements.borrow(), 1);
             assert!(ends.lock().is_empty());
             assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
         }
@@ -2083,7 +2083,7 @@ async fn a_worker_that_ignores_its_replacement_is_killed() {
         let dies = Instant::now();
         stub.die();
         assert_eq!(event(&mut link).await, replacing(false));
-        assert!(!*link.replacing.borrow());
+        assert_eq!(*link.replacements.borrow(), 1);
         let waited = dies.elapsed();
         assert!(waited < Duration::from_secs(5), "{waited:?}");
         until_ends(&ends, 1).await;
@@ -2263,7 +2263,7 @@ async fn an_owners_pause_and_a_replacement_do_not_end_each_other() {
             pause.send_replace(None);
             assert_eq!(event(&mut link).await, replacing(true));
         }
-        assert!(*link.replacing.borrow());
+        assert_eq!(*link.replacements.borrow(), 1);
         link.ops.send(open("s2")).await.unwrap();
         assert_eq!(event(&mut link).await, exit("s2", None));
         child.exit(0);
@@ -2271,7 +2271,7 @@ async fn an_owners_pause_and_a_replacement_do_not_end_each_other() {
             // Said once more, though nothing changed for the scheduler: that the
             // replacement is over is news to who merges the two.
             assert_eq!(event(&mut link).await, by_owner);
-            assert!(!*link.replacing.borrow());
+            assert_eq!(*link.replacements.borrow(), 1);
             link.ops.send(open("s3")).await.unwrap();
             assert_eq!(event(&mut link).await, exit("s3", None));
             no_event(&mut link, Duration::from_secs(100)).await;

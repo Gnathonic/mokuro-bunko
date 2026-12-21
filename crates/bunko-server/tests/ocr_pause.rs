@@ -537,7 +537,7 @@ fn enqueue(h: &mut H, p: &Proc) -> serde_json::Value {
 /// there, nothing of it ran, and it is sent again when the machine takes work again. One
 /// asked for meanwhile waits too, as does one whose sample was still being packed. One
 /// refused by the owner's pause ends, as before. The owner may pause the machine at any
-/// point of that (`hidden`): the pause shown is then not why it was refused.
+/// point of that (`hidden`), or resume: the pause shown is then not why it was refused.
 #[test]
 fn a_benchmark_waits_for_the_new_worker() {
     #[derive(Clone, Copy, PartialEq)]
@@ -609,18 +609,26 @@ fn a_benchmark_waits_for_the_new_worker() {
         assert!(first.is_none_or(|first| first.bid != sent[0].bid));
         assert_eq!(h.s.bench_get("g-1", "box")["state"], "running");
     }
-    let mut h = harness(vec![primary()]);
-    h.add("A/V1.cbz", 2);
-    h.at(0.0);
-    let mut p = h.connect("box", 1);
-    let ops = p.drain();
-    h.event(&p, exit(&opened(&ops)[0], None));
-    enqueue(&mut h, &p);
-    h.at(0.0);
-    let sent = benches(&p.drain());
-    h.event(&p, paused(None));
-    h.event(&p, exit(&sent[0].bid, None));
-    assert_eq!(h.s.bench_get("g-1", "box")["state"], "failed");
+    for owner_resumed in [false, true] {
+        let mut h = harness(vec![primary()]);
+        h.add("A/V1.cbz", 2);
+        h.at(0.0);
+        let mut p = h.connect("box", 1);
+        let ops = p.drain();
+        h.event(&p, exit(&opened(&ops)[0], None));
+        enqueue(&mut h, &p);
+        h.at(0.0);
+        let bid = benches(&p.drain())[0].bid.clone();
+        h.event(&p, paused(None));
+        if owner_resumed {
+            let error = "this processor is paused by its owner".into();
+            let sid = bid.clone();
+            h.event(&p, Event::Fatal { sid, error });
+            h.event(&p, replacing());
+        }
+        h.event(&p, exit(&bid, None));
+        assert_eq!(h.s.bench_get("g-1", "box")["state"], "failed");
+    }
 }
 
 /// The clock moves on from `from` to `to`, the processor alive all the while: what it was
@@ -639,8 +647,9 @@ fn wait(h: &mut H, p: &mut Proc, from: f64, to: f64) -> Vec<Op> {
 
 /// The models of a session still load while the machine drains for a new OCR worker. It
 /// has given everything back and was closed, and the load fails long after a closed
-/// session is usually given up: that is a start that failed, as at any other time. One of
-/// which nothing more is ever heard is let go of when the machine is back (or gone).
+/// session is usually given up: that is a start that failed, as at any other time, also
+/// when the owner's pause was the one shown for a while. One of which nothing more is ever
+/// heard is let go of when the machine is back (or gone).
 #[test]
 fn a_load_that_fails_after_its_session_was_closed_backs_its_row_off() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -667,6 +676,10 @@ fn a_load_that_fails_after_its_session_was_closed_backs_its_row_off() {
         let ops = wait(&mut h, &mut p, 31.0, 400.0);
         assert!(ops.is_empty(), "{ops:?}");
         assert!(h.s.sessions.contains_key(&sid), "{then:?}");
+        h.event(&p, paused(None));
+        h.at(401.0);
+        assert!(h.s.sessions.contains_key(&sid), "{then:?}");
+        h.event(&p, replacing());
         if then == Then::Gone {
             h.s.handle(Msg::Drop {
                 pid: p.pid.clone(),
@@ -687,7 +700,7 @@ fn a_load_that_fails_after_its_session_was_closed_backs_its_row_off() {
             continue;
         }
         h.event(&p, resumed());
-        h.at(401.0);
+        h.at(402.0);
         assert!(!h.s.sessions.contains_key(&sid));
         // The same load is not tried again at once; without a failure work goes on.
         assert_eq!(opened(&p.drain()).len(), 1 - failed, "{then:?}");

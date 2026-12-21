@@ -265,8 +265,10 @@ and it is always there while OCR on this machine is on:
   takes: work taken before could only fail. If it is still there 30 s after its kill, the
   log says so once, and the machine stays `replacing`. A crash meanwhile ends as any crash,
   and a volume sent behind the pause is not among what it can be blamed on. A closed session
-  that still loads its models stays with the scheduler until its `exit`, so a load that
-  fails then backs the row off as at any other time.
+  that still loads its models stays with the scheduler until its `exit` (or, if none
+  comes, until the machine takes work again), also when the owner's pause is said
+  meanwhile, so a load that fails then backs the row off as at any other time. (One that
+  fails while the owner's pause is the one in force is nobody's failure, as ever.)
 - **What comes too late.** After a session's `fatal` or `spawn_failed` a volume that comes
   for it is dropped, and so is any op after its `exit`: they crossed, and the `exit`
   settles them ("Lifecycle" 7). A resume that comes with new work is told to the worker

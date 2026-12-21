@@ -1951,7 +1951,7 @@ impl Scheduler {
         }
         let mut finish: Option<(&str, Option<String>)> = None;
         let now = self.mono();
-        let (paused, replacing) = (self.machine_paused(pid), self.machine_replacing(pid));
+        let replacing = self.machine_replacing(pid);
         {
             let Some(run) = self
                 .bench
@@ -2019,13 +2019,14 @@ impl Scheduler {
                 }
                 // It crossed the word that the machine replaces its OCR worker, and was
                 // refused: nothing of it ran. It is sent again when the new one is there.
-                // (Its refusal says so, whatever pause the machine said since.)
+                // (Its refusal says why, whatever pause the machine said since; the pause
+                // only counts where it gave no reason.)
                 Event::Exit { .. }
                     if run.ready.is_none()
-                        && (replacing
-                            || paused
-                                && run.fatal.as_deref()
-                                    == Some(Availability::REPLACING_REFUSAL)) =>
+                        && run
+                            .fatal
+                            .as_deref()
+                            .map_or(replacing, |why| why == Availability::REPLACING_REFUSAL) =>
                 {
                     run.start_over(now);
                 }

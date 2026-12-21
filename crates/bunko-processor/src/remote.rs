@@ -933,7 +933,7 @@ impl Starter {
                 finished,
                 changed,
                 // Never replaced: there is none.
-                replacing: watch::channel(false).1,
+                replacements: watch::channel(0).1,
             },
             pause,
             library,
@@ -1373,15 +1373,16 @@ async fn pump(
     let mut drain: Option<PauseState> = None;
     let failed = no_ocr.clone();
     // The worker is being replaced: a hold of its own beside the owner's pause, the
-    // update's, the install's. It starts with the watch, whatever hides it, and ends with
-    // the host's own word for its end (`replaced`) and no other: what it said of the
-    // owner's pause may be read late, with events of the old worker still behind it.
-    let hold = worker.link.replacing.clone();
-    let mut replacing = false;
-    let available = |drain: Option<&PauseState>, replacing: bool| {
+    // update's, the install's. It begins with the watch, whatever hides it, and ends with
+    // the host's own word for its end (`replaced`), counted here, and no other: what it
+    // said of the owner's pause may be read late, with events of the old worker still
+    // behind it.
+    let begun = worker.link.replacements.clone();
+    let mut replaced = 0;
+    let available = |drain: Option<&PauseState>, replaced: u64| {
         availability_for(
             in_force(owner_pause(options.control.as_ref()), drain)
-                .or_else(|| replacing.then(worker::host::replacing_pause))
+                .or_else(|| (*begun.borrow() != replaced).then(worker::host::replacing_pause))
                 .map(|s| s.availability()),
             options
                 .install
@@ -1394,7 +1395,7 @@ async fn pump(
             failed.as_ref().map(FailedStart::availability)
         })
     };
-    let now = available(None, replacing);
+    let now = available(None, replaced);
     // What the registration said is over is taken back; what holds is said once more.
     let mut announced = Announced::of(registered_availability.filter(|_| now.is_none()));
     if let Some(event) = announced.tell(now, true) {
@@ -1418,8 +1419,7 @@ async fn pump(
     // The pause in force changed: the library first, then the worker.
     macro_rules! apply_pause {
         () => {
-            replacing |= *hold.borrow();
-            if let Some(event) = announced.tell(available(drain.as_ref(), replacing), true) {
+            if let Some(event) = announced.tell(available(drain.as_ref(), replaced), true) {
                 tell(ws, &event, &mut last_sent).await?;
             }
             worker.pause.send_replace(in_force(
@@ -1568,8 +1568,7 @@ async fn pump(
                     return Ok(Ended::Installed);
                 }
                 // Its progress; or it failed: available again with what it has.
-                replacing |= *hold.borrow();
-                if let Some(event) = announced.tell(available(drain.as_ref(), replacing), !running) {
+                if let Some(event) = announced.tell(available(drain.as_ref(), replaced), !running) {
                     tell(ws, &event, &mut last_sent).await?;
                 }
                 install_running = running;
@@ -1580,7 +1579,7 @@ async fn pump(
             true = changed_opt(no_ocr.as_mut()) => {
                 let failed = no_ocr.as_mut().is_some_and(|f| f.borrow_and_update().is_some());
                 if failed {
-                    if let Some(event) = announced.tell(available(drain.as_ref(), replacing), true) {
+                    if let Some(event) = announced.tell(available(drain.as_ref(), replaced), true) {
                         tell(ws, &event, &mut last_sent).await?;
                     }
                     say_connected(options, no_ocr.as_ref());
@@ -1618,13 +1617,8 @@ async fn pump(
                 // is being replaced, or no longer.
                 let event = match event {
                     Event::Availability(a) => {
-                        if a == worker::host::replaced() {
-                            // (The next one may have begun.)
-                            replacing = *hold.borrow();
-                        } else {
-                            replacing |= a.is_replacing();
-                        }
-                        announced.tell(available(drain.as_ref(), replacing), true)
+                        replaced += u64::from(a == worker::host::replaced());
+                        announced.tell(available(drain.as_ref(), replaced), true)
                     }
                     event => Some(event),
                 };
@@ -1771,7 +1765,7 @@ mod tests {
         let (ops, _ops) = mpsc::channel(8);
         let (say, events) = mpsc::channel(8);
         let (_changed, changed) = watch::channel(0);
-        let (hold, replacing) = watch::channel(false);
+        let (begun, replacements) = watch::channel(0);
         let (_lost, lost) = mpsc::unbounded_channel();
         let machine = FakePipeline::default().describe();
         let mut worker = Worker {
@@ -1788,7 +1782,7 @@ mod tests {
                 },
                 finished: tokio::spawn(async {}),
                 changed,
-                replacing,
+                replacements,
             },
             pause: watch::channel(None).0,
             library: watch::channel(None).0,
@@ -1828,7 +1822,7 @@ mod tests {
             unfinished: Some(Vec::new()),
         };
         let test = async {
-            hold.send_replace(true);
+            begun.send_replace(1);
             say.send(pause_said(Some(Availability::REPLACING)))
                 .await
                 .unwrap();
@@ -1839,15 +1833,40 @@ mod tests {
             control.resume().unwrap();
             for event in [
                 pause_said(Some("user")),
-                replacing,
+                replacing.clone(),
                 exit.clone(),
                 Event::Availability(worker::host::replaced()),
             ] {
                 say.try_send(event).unwrap();
             }
-            hold.send_replace(false);
             assert_eq!(heard(&mut library).await, exit);
             assert_eq!(heard(&mut library).await, pause_said(None));
+            // The owner's pause was said before the worker is replaced, so nothing tells
+            // the library of that. The owner resumes with the host's word of the pause
+            // still to be read: with the old worker at work, or with all of its
+            // replacement behind that word. (Each a few times: which of the two is looked
+            // at first is chance.)
+            for n in 0..16 {
+                control.pause_mode(PauseMode::AfterVolume, None).unwrap();
+                assert_eq!(heard(&mut library).await, pause_said(Some("user")));
+                begun.send_replace(2 + n);
+                control.resume().unwrap();
+                say.try_send(pause_said(Some("user"))).unwrap();
+                let rest = [exit.clone(), Event::Availability(worker::host::replaced())];
+                if n % 2 == 0 {
+                    assert_eq!(heard(&mut library).await, replacing);
+                    for event in rest {
+                        say.send(event).await.unwrap();
+                    }
+                } else {
+                    for event in rest {
+                        say.try_send(event).unwrap();
+                    }
+                    assert_eq!(heard(&mut library).await, replacing);
+                }
+                assert_eq!(heard(&mut library).await, exit);
+                assert_eq!(heard(&mut library).await, pause_said(None));
+            }
         };
         tokio::select! {
             ended = connection => panic!("the connection ended: {}", ended.is_ok()),

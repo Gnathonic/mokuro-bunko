@@ -398,11 +398,11 @@ pub struct HostLink {
     pub finished: tokio::task::JoinHandle<()>,
     /// Bumped when a later child's catalog or host differs from the first's.
     pub changed: watch::Receiver<u64>,
-    /// The child is being replaced ([`Recycle`]), whatever pause of the owner's hides it.
-    /// True before the `availability` that says so; false before the one that says it is
-    /// over, which always comes, after all the old child said (a processor's host says
-    /// that as [`replaced`]).
-    pub replacing: watch::Receiver<bool>,
+    /// How many replacements of the child ([`Recycle`]) have begun, whatever pause of the
+    /// owner's hides them: counted before the `availability` that says so. Each ends with
+    /// one more `availability`, after all the old child said (a processor's host says that
+    /// as [`replaced`]): one is going on until as many of those were read.
+    pub replacements: watch::Receiver<u64>,
 }
 
 /// Start a host and its first child, and wait for that child's `hello`. A first child
@@ -419,7 +419,7 @@ pub async fn start(
     let (first_tx, first_rx) = oneshot::channel();
     let mut host = Host::new(spawn, options, events_tx, ops_rx, changed_tx);
     host.first = Some(first_tx);
-    let replacing = host.hold.subscribe();
+    let replacements = host.replacements.subscribe();
     let finished = tokio::spawn(host.run());
     let outcome = tokio::select! {
         outcome = first_rx => outcome.unwrap_or_else(|_| Err("the OCR worker's host stopped".to_string())),
@@ -432,7 +432,7 @@ pub async fn start(
             hello,
             finished,
             changed,
-            replacing,
+            replacements,
         }),
         Err(error) => {
             // Retire it: a child still starting is killed and reaped.
@@ -884,8 +884,8 @@ struct Host {
     something_ended: bool,
     /// Set only while its child is Up or Leaving, or killed and not yet gone.
     replacing: Option<Replacing>,
-    /// `replacing` as others see it ([`HostLink::replacing`]).
-    hold: watch::Sender<bool>,
+    /// How often that was begun ([`HostLink::replacements`]).
+    replacements: watch::Sender<u64>,
     last_exit: Option<Instant>,
     /// A killed child that had not exited when the host stopped waiting for it: no
     /// other is spawned until it has (two on one GPU could run out of its memory).
@@ -951,7 +951,7 @@ impl Host {
             opened: 0,
             something_ended: false,
             replacing: None,
-            hold: watch::channel(false).0,
+            replacements: watch::channel(0).0,
             last_exit: None,
             lingering: None,
             phase: Phase::Starting {
@@ -1749,7 +1749,7 @@ impl Host {
                 pause: replacing_pause(),
                 close_by: None,
             });
-            self.hold.send_replace(true);
+            self.replacements.send_modify(|n| *n += 1);
             self.tell_pause().await;
         }
         if self.open_sids.is_empty() && self.open_bids.is_empty() {
@@ -1782,7 +1782,7 @@ impl Host {
     /// work again, which starts the next one. (One killed that does not exit is waited for
     /// however long that takes: work would only fail beside it.) Said even while the
     /// owner's pause goes on: whoever merges the two hears from it that this one is over
-    /// ([`HostLink::replacing`]).
+    /// ([`HostLink::replacements`]).
     async fn lift(&mut self) {
         if self.replacing.is_none()
             || !matches!(self.phase, Phase::Down)
@@ -1791,7 +1791,6 @@ impl Host {
             return;
         }
         self.replacing = None;
-        self.hold.send_replace(false);
         let now = if self.options.library.is_some() {
             replaced()
         } else {
@@ -2844,7 +2843,7 @@ mod tests {
             opened,
             something_ended: _,
             replacing,
-            hold: _,
+            replacements: _,
             last_exit: _,
             lingering,
             phase,
