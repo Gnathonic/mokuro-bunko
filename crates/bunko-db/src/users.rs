@@ -465,6 +465,24 @@ impl Database {
             .collect())
     }
 
+    /// How many accounts have `status` (`None`: all but the deleted ones). Counted by
+    /// SQLite: the pages anyone may open ask for it.
+    pub fn count_users(&self, status: Option<UserStatus>) -> Result<u64> {
+        let (sql, status) = match status {
+            Some(st) => ("SELECT COUNT(*) FROM users WHERE status = ?", st),
+            None => (
+                "SELECT COUNT(*) FROM users WHERE status != ?",
+                UserStatus::Deleted,
+            ),
+        };
+        self.read(|conn| {
+            let n: i64 = conn
+                .prepare_cached(sql)?
+                .query_row([status.as_str()], |r| r.get(0))?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        })
+    }
+
     /// Set an account's role (any status, deleted included). Tokens are kept: they carry
     /// the account's current role. `false` if there is no such account.
     pub fn update_user_role(&self, username: &str, role: Role) -> Result<bool> {

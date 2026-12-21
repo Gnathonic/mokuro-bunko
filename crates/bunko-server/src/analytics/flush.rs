@@ -10,7 +10,7 @@ use bunko_db::analytics::AnalyticsTx;
 use bunko_db::analytics::clients::ClientDims;
 use bunko_db::analytics::keys;
 use bunko_db::analytics::traffic::{
-    ANON_OTHER, DownloadRow, IpCounts, KindDims, SlowRequest, TrafficDims,
+    ANON_OTHER, DayCaps, DownloadRow, IpCounts, KindDims, OTHER_IP, SlowRequest, TrafficDims,
 };
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -111,6 +111,55 @@ fn anon_overflow(
     Ok(over)
 }
 
+/// What is left of a day's [`DayCaps`] for each key (a day, or a visitor's day): the
+/// rows it has are counted once per flush.
+struct Room<K> {
+    cap: u64,
+    used: HashMap<K, u64>,
+}
+
+impl<K: std::hash::Hash + Eq> Room<K> {
+    fn new(cap: u64) -> Room<K> {
+        Room {
+            cap,
+            used: HashMap::new(),
+        }
+    }
+
+    fn left(
+        &mut self,
+        key: K,
+        count: impl FnOnce() -> bunko_db::Result<u64>,
+    ) -> bunko_db::Result<Slot<'_>> {
+        let used = match self.used.entry(key) {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => v.insert(count()?),
+        };
+        let free = *used < self.cap;
+        Ok(Slot { used, free })
+    }
+}
+
+/// Room for one more row, when `free`.
+struct Slot<'a> {
+    used: &'a mut u64,
+    free: bool,
+}
+
+impl Slot<'_> {
+    fn take(self) {
+        *self.used += 1;
+    }
+}
+
+/// The rows of a map keyed by what a client chooses, the most used first (then by key):
+/// they are the ones a day's cap has room for.
+fn heaviest<K: Ord, V>(m: &HashMap<K, V>, n: impl Fn(&V) -> u64) -> Vec<(&K, &V)> {
+    let mut rows: Vec<_> = m.iter().collect();
+    rows.sort_by(|a, b| n(b.1).cmp(&n(a.1)).then_with(|| a.0.cmp(b.0)));
+    rows
+}
+
 /// Write one window (blocking). `now`: epoch seconds, for the crawl episodes.
 pub(crate) fn write_window(a: &Analytics, w: Window, now: i64) -> bunko_db::Result<()> {
     let dropped = w.dropped_total();
@@ -127,10 +176,10 @@ pub(crate) fn write_window(a: &Analytics, w: Window, now: i64) -> bunko_db::Resu
     // The crawl episodes ride this transaction; the detector applies what it wrote only
     // once it commits.
     let mut crawl = a.crawl().begin_flush(now);
-    let cap = a.0.anon_per_day.load(std::sync::atomic::Ordering::Relaxed);
+    let caps = *a.0.day_caps.lock();
     let out = a
         .db()
-        .write(|tx| write_tx(tx, &w, dropped, cap, &mut crawl));
+        .write(|tx| write_tx(tx, &w, dropped, &caps, &mut crawl));
     crawl.finish(out.is_ok());
     out
 }
@@ -139,15 +188,16 @@ fn write_tx(
     tx: &AnalyticsTx<'_>,
     w: &Window,
     dropped: u64,
-    cap: u64,
+    caps: &DayCaps,
     crawl: &mut super::crawl::CrawlFlush<'_>,
 ) -> bunko_db::Result<()> {
     {
-        let over = anon_overflow(tx, w, cap)?;
+        let over = anon_overflow(tx, w, caps.anon)?;
         if !over.is_empty() {
             tracing::debug!(
                 n = over.len(),
-                "[ANALYTICS] anonymous visitors past the day's {cap} are counted as one"
+                "[ANALYTICS] anonymous visitors past the day's {} are counted as one",
+                caps.anon
             );
         }
         let over_ids: HashSet<&Arc<str>> = over.iter().map(|(_, p)| p).collect();
@@ -192,13 +242,54 @@ fn write_tx(
                 tx.see_principal(p, *first, *last)?;
             }
         }
-        for ((day, p, ip), n) in &w.anon_ips {
+        let mut of_day = Room::new(caps.anon_ips);
+        let mut of_anon = Room::new(caps.ips_per_anon);
+        for ((day, p, ip), n) in heaviest(&w.anon_ips, |n| *n) {
             // The address itself is in `ip_daily` (kept `ip_days`) all the same.
-            if !over_ids.contains(p) {
-                tx.add_anon_ip(*day, p, ip, *n)?;
+            if over_ids.contains(p) {
+                continue;
             }
+            if !tx.any(
+                "anon_ips WHERE day = ?1 AND principal = ?2 AND ip = ?3",
+                (day, &**p, &**ip),
+            )? {
+                let day_row = of_day.left(*day, || tx.count("anon_ips WHERE day = ?1", [day]))?;
+                let anon_row = of_anon.left((*day, p), || {
+                    tx.count("anon_ips WHERE day = ?1 AND principal = ?2", (day, &**p))
+                })?;
+                if !(day_row.free && anon_row.free) {
+                    continue;
+                }
+                day_row.take();
+                anon_row.take();
+            }
+            tx.add_anon_ip(*day, p, ip, *n)?;
         }
-        for ((day, ip), agg) in &w.ips {
+        let mut of_day = Room::new(caps.ips);
+        for ((day, ip), agg) in heaviest(&w.ips, |a| a.requests) {
+            let mut ip: &str = ip;
+            if !tx.any("ip_daily WHERE day = ?1 AND ip = ?2", (day, ip))? {
+                let row = of_day.left(*day, || {
+                    tx.count("ip_daily WHERE day = ?1 AND ip != ?2", (day, OTHER_IP))
+                })?;
+                if row.free {
+                    row.take();
+                } else {
+                    ip = OTHER_IP;
+                }
+            }
+            if ip == OTHER_IP {
+                // Many addresses: whose they were, and from where, says nothing of it.
+                let c = IpCounts {
+                    requests: agg.requests,
+                    bytes_out: agg.bytes_out,
+                    errors: agg.errors,
+                    auth_failures: agg.auth_failures,
+                    ..IpCounts::default()
+                };
+                tx.add_ip(*day, ip, &c)?;
+                continue;
+            }
             let c = IpCounts {
                 requests: agg.requests,
                 bytes_out: agg.bytes_out,
@@ -219,10 +310,40 @@ fn write_tx(
             };
             tx.add_ip(*day, ip, &c)?;
         }
-        for ((day, p, vk), d) in &w.downloads {
+        let mut of_day = Room::new(caps.downloads);
+        let mut of_anon = Room::new(caps.downloads_per_anon);
+        for ((day, p, vk), d) in heaviest(&w.downloads, |d| d.bytes) {
+            let mut p = who(*day, p);
+            if PrincipalKind::of(&p) == PrincipalKind::Anon
+                && &*p != ANON_OTHER
+                && !tx.any(
+                    "volume_downloads WHERE day = ?1 AND principal = ?2 AND volume_key = ?3",
+                    (day, &*p, &**vk),
+                )?
+            {
+                let day_row = of_day.left(*day, || {
+                    tx.count(
+                        "volume_downloads WHERE day = ?1 \
+                         AND principal >= 'a:' AND principal < 'a;' AND principal != ?2",
+                        (day, ANON_OTHER),
+                    )
+                })?;
+                let anon_row = of_anon.left((*day, p.clone()), || {
+                    tx.count(
+                        "volume_downloads WHERE day = ?1 AND principal = ?2",
+                        (day, &*p),
+                    )
+                })?;
+                if day_row.free && anon_row.free {
+                    day_row.take();
+                    anon_row.take();
+                } else {
+                    p = Arc::from(ANON_OTHER);
+                }
+            }
             tx.add_download(&DownloadRow {
                 day: *day,
-                principal: &who(*day, p),
+                principal: &p,
                 volume_key: vk,
                 series_key: &d.series_key,
                 series_title: &d.series_title,
@@ -230,7 +351,34 @@ fn write_tx(
                 size: d.size,
             })?;
         }
-        for ((hour, ip, user), n) in &w.auth_failures {
+        let mut named = Room::new(caps.failures);
+        let mut unnamed = Room::new(caps.failures + caps.failure_ips);
+        for ((hour, ip, user), n) in heaviest(&w.auth_failures, |n| *n) {
+            const ROW: &str =
+                "auth_failures WHERE hour = ?1 AND ip = ?2 AND attempted_username = ?3";
+            let day = hour.div_euclid(24);
+            let rows = || {
+                tx.count(
+                    "auth_failures WHERE hour >= ?1 AND hour < ?2",
+                    (day * 24, day * 24 + 24),
+                )
+            };
+            let (mut ip, mut user): (&str, &str) = (ip, user);
+            if !tx.any(ROW, (hour, ip, user))? {
+                // Both rooms count every row of the day.
+                let a = named.left(day, rows)?;
+                let b = unnamed.left(day, rows)?;
+                if !a.free {
+                    user = "";
+                    if !b.free && !tx.any(ROW, (hour, ip, user))? {
+                        ip = OTHER_IP;
+                    }
+                }
+                if !tx.any(ROW, (hour, ip, user))? {
+                    a.take();
+                    b.take();
+                }
+            }
             tx.add_auth_failures(*hour, ip, user, *n)?;
         }
         let slow: Vec<SlowRequest> = w.slow.values().flatten().cloned().collect();

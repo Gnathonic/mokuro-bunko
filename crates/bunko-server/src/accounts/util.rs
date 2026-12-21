@@ -140,7 +140,7 @@ impl Client {
 
     /// The `ip:username` limiter key every 0.5.2 login surface uses.
     pub fn limiter_key(&self, username: &str) -> String {
-        format!("{}:{username}", self.ip)
+        crate::http::limiter::login_key(&self.ip, username)
     }
 }
 

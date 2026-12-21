@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Fixed
+- **On Windows, a server started without the tray came back only most of the time after a
+  restart** (another library chosen, an update applied). The new server could meet its
+  database while the old one was still closing it, and stopped with "disk I/O error". It
+  now waits a few seconds for the old one to be gone.
+- **Open sign-up can no longer be used to fill the server.** Accounts opened without an
+  invite are limited per client address and for the whole server, and in `approval` mode
+  no more than 100 accounts wait for you at a time. No account is ever removed by this.
+- **Used and expired invites leave the list** 30 days after they ended, when the next
+  invite is made. An invite that still works stays.
+- **Signing in with very long made-up names no longer takes memory** until the attempts
+  are forgotten.
+- **The analytics file no longer grows without end.** A flood of made-up addresses,
+  visitors or sign-in names adds a limited number of rows a day, one account's uploads
+  do too, and visitors not seen for a year are kept as daily totals. Every view shows the
+  same numbers as before, at every range. After a flood the file shrinks again, and
+  analytics kept in memory (when the file cannot be opened) hold a day or two.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

@@ -13,6 +13,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use bunko_core::{Config, Role};
 use bunko_db::UserStatus;
+use bunko_db::analytics::traffic::DayCaps;
 use bunko_server::app::{ServeOptions, Services, assemble};
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -1536,7 +1537,10 @@ async fn every_spelling_of_a_volume_is_one_download() {
 #[tokio::test]
 async fn anonymous_visitors_are_per_slash_64_and_capped_per_day() {
     let env = Env::new();
-    env.services.analytics.set_anon_per_day(3);
+    env.services.analytics.set_day_caps(DayCaps {
+        anon: 3,
+        ..DayCaps::default()
+    });
     for i in 0..40 {
         let ip = format!("2001:db8:aa:1::{:x}", i + 1);
         let (status, _, _) = env.call(None, "GET", "/robots.txt", &[], b"", &ip).await;
@@ -1585,6 +1589,106 @@ async fn anonymous_visitors_are_per_slash_64_and_capped_per_day() {
         env.int("SELECT COUNT(*) FROM anon_ips WHERE principal = 'a:other'"),
         0
     );
+}
+
+/// A flood of made-up addresses, names and visitors adds a bounded number of rows to a
+/// day, in however many windows it comes; every request, byte and failure still counts.
+#[tokio::test]
+async fn a_flood_adds_a_bounded_number_of_rows_to_a_day() {
+    let caps = DayCaps {
+        anon: 1000,
+        downloads_per_anon: 1,
+        downloads: 6,
+        ips: 8,
+        anon_ips: 9,
+        ips_per_anon: 2,
+        failures: 7,
+        failure_ips: 3,
+    };
+    let mut seen = Vec::new();
+    for rounds in [1usize, 3] {
+        let env = Env::new();
+        env.services.analytics.set_day_caps(caps);
+        // Who was there first keeps its own rows.
+        let mut requests = 0;
+        for _ in 0..2 {
+            env.call(Some("reader"), "GET", VOL, &[], b"", IP_A).await;
+            requests += 1;
+        }
+        // One visitor with an address for every request, and two volumes.
+        for (i, vol) in [(1, "vol1"), (2, "vol1"), (3, "small")] {
+            let ip = format!("2001:db8:ffff:1::{i}");
+            let path = format!("/mokuro-reader/series/{vol}.cbz");
+            env.call(None, "GET", &path, &[], b"", &ip).await;
+            requests += 1;
+        }
+        env.flush().await;
+        assert_eq!(env.int("SELECT COUNT(*) FROM anon_ips"), 2);
+        assert_eq!(
+            env.text_rows("SELECT principal FROM volume_downloads WHERE volume_key LIKE '%small%'"),
+            ["a:other"]
+        );
+        for round in 0..rounds {
+            for i in 0..20 {
+                let ip = format!("2001:db8:{round:x}:{i:x}::1");
+                let vol = ["vol1", "small"][i % 2];
+                let path = format!("/mokuro-reader/series/{vol}.cbz");
+                let (status, _, _) = env.call(None, "GET", &path, &[], b"", &ip).await;
+                assert_eq!(status, StatusCode::OK);
+                let ip = format!("198.51.100.{}", round * 20 + i);
+                let body = format!(r#"{{"username": "guess{i}", "password": "nope"}}"#);
+                let json = [("content-type", "application/json")];
+                let (status, _, _) = env
+                    .call(
+                        None,
+                        "POST",
+                        "/login/api/token",
+                        &json,
+                        body.as_bytes(),
+                        &ip,
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                requests += 2;
+            }
+            env.flush().await;
+        }
+        env.call(Some("reader"), "GET", VOL, &[], b"", IP_A).await;
+        env.flush().await;
+        requests += 1;
+
+        let count = |table: &str| env.int(&format!("SELECT COUNT(*) FROM {table}"));
+        assert_eq!(env.int("SELECT SUM(requests) FROM ip_daily"), requests);
+        let bytes = env.int("SELECT SUM(bytes_out) FROM ip_daily");
+        assert_eq!(bytes, traffic(&env, "1=1").1);
+        assert_eq!(
+            env.int("SELECT SUM(bytes) FROM volume_downloads"),
+            traffic(&env, "category = 'volume'").1
+        );
+        let failures = rounds as i64 * 20;
+        assert_eq!(env.int("SELECT SUM(count) FROM auth_failures"), failures);
+        assert_eq!(env.int("SELECT SUM(auth_failures) FROM ip_daily"), failures);
+        // The account's rows are its own.
+        assert_eq!(
+            env.int(&format!(
+                "SELECT requests FROM ip_daily WHERE ip = '{IP_A}'"
+            )),
+            3
+        );
+        assert_eq!(
+            env.int("SELECT bytes FROM volume_downloads WHERE principal = 'u:reader'"),
+            3 * SIZE as i64
+        );
+        // Addresses that failed are still told apart past the names.
+        assert_eq!(
+            env.int("SELECT COUNT(*) FROM auth_failures WHERE attempted_username != ''"),
+            7
+        );
+        seen.push(["ip_daily", "anon_ips", "auth_failures", "volume_downloads"].map(count));
+    }
+    // The caps, a shared row (one per volume for the downloads), and the account's.
+    assert_eq!(seen[0], [8 + 1, 9, 7 + 3 + 1, 6 + 2 + 1]);
+    assert_eq!(seen[1], seen[0]);
 }
 
 /// A one-byte `Range` probe is no download: popularity counts completed downloads.

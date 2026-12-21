@@ -9,8 +9,13 @@
 //! many parallel requests with the right password is never refused. The key table is
 //! bounded; when full, the least recently active keys are evicted (never "stop
 //! recording", which would fail open).
+//!
+//! A key holds a name the client chose: [`login_key`] bounds it.
+//!
+//! [`SignupLimiter`] bounds how many accounts open registration makes.
 
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -36,6 +41,126 @@ pub const MAX_PENDING: usize = 4;
 const PENDING_TTL: Duration = Duration::from_secs(60);
 
 const MAX_KEYS: usize = 10_000;
+
+/// No account name is longer (`bunko_db::validate_username`).
+const LONGEST_USERNAME: usize = 32;
+/// No address is longer as text; a proxy may hand over something that is not one.
+const LONGEST_ADDRESS: usize = 64;
+
+/// The `ip:username` key of a password check. A name no account can have is keyed by a
+/// hash of it: the attempt counts and blocks like any other, and the table never holds
+/// what the client sent (hundreds of kilobytes fit in a header).
+pub fn login_key(client_ip: &str, username: &str) -> String {
+    let short = |s: &str, max: usize| {
+        if s.len() <= max {
+            s.to_string()
+        } else {
+            // `#` is in no account name and no address.
+            format!("#{}", hex::encode(&Sha256::digest(s.as_bytes())[..16]))
+        }
+    };
+    format!(
+        "{}:{}",
+        short(client_ip, LONGEST_ADDRESS),
+        short(username, LONGEST_USERNAME)
+    )
+}
+
+/// Accounts open registration makes in a burst, whoever asks, and how often one more is
+/// allowed after that. This is the bound: a stranger has any number of addresses.
+pub const SIGNUPS: u32 = 60;
+const SIGNUP_REFILL: Duration = Duration::from_secs(60);
+/// The same for one client address, so that one of them does not use up everyone's.
+pub const SIGNUPS_PER_ADDRESS: u32 = 10;
+const ADDRESS_REFILL: Duration = Duration::from_secs(300);
+
+/// A token bucket: `size` at once, then one every `refill`.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    size: u32,
+    refill: Duration,
+    tokens: f64,
+    /// When `tokens` was last brought up to date.
+    at: Instant,
+}
+
+impl Bucket {
+    fn full(size: u32, refill: Duration, now: Instant) -> Bucket {
+        Bucket {
+            size,
+            refill,
+            tokens: f64::from(size),
+            at: now,
+        }
+    }
+
+    fn refilled(mut self, now: Instant) -> Bucket {
+        let gained =
+            now.saturating_duration_since(self.at).as_secs_f64() / self.refill.as_secs_f64();
+        self.tokens = (self.tokens + gained).min(f64::from(self.size));
+        self.at = now;
+        self
+    }
+
+    fn is_full(&self) -> bool {
+        self.tokens >= f64::from(self.size)
+    }
+
+    /// Err(seconds until there is a token) when there is none.
+    fn ready(&self) -> Result<(), u64> {
+        if self.tokens >= 1.0 {
+            return Ok(());
+        }
+        let wait = (1.0 - self.tokens) * self.refill.as_secs_f64();
+        Err(wait.ceil().max(1.0) as u64)
+    }
+}
+
+/// How many accounts strangers may make: a bucket for the whole server and one per
+/// client address. An address leaves the table once its bucket is full again, and a
+/// refused sign-up adds none, so the server's bucket bounds the table too.
+#[derive(Default)]
+pub struct SignupLimiter {
+    inner: Mutex<Signups>,
+}
+
+#[derive(Default)]
+struct Signups {
+    all: Option<Bucket>,
+    per_address: HashMap<String, Bucket>,
+}
+
+impl SignupLimiter {
+    /// Take one sign-up for `address` (an IPv6 client's by its /64); Err(seconds until
+    /// the next one) when there is none.
+    pub fn take(&self, address: &str) -> Result<(), u64> {
+        self.take_at(address, Instant::now())
+    }
+
+    fn take_at(&self, address: &str, now: Instant) -> Result<(), u64> {
+        let mut s = self.inner.lock();
+        let mut all = s
+            .all
+            .unwrap_or(Bucket::full(SIGNUPS, SIGNUP_REFILL, now))
+            .refilled(now);
+        s.per_address.retain(|_, b| {
+            *b = b.refilled(now);
+            !b.is_full()
+        });
+        let mut one = s.per_address.get(address).copied().unwrap_or(Bucket::full(
+            SIGNUPS_PER_ADDRESS,
+            ADDRESS_REFILL,
+            now,
+        ));
+        one.ready()?;
+        all.ready()?;
+        one.tokens -= 1.0;
+        all.tokens -= 1.0;
+        s.all = Some(all);
+        s.per_address.insert(address.to_string(), one);
+        Ok(())
+    }
+}
 
 impl Default for AuthLimiter {
     fn default() -> Self {
@@ -144,6 +269,13 @@ impl AuthLimiter {
         self.freed.notify_all();
     }
 
+    /// Bytes the table's keys hold (tests).
+    #[doc(hidden)]
+    pub fn key_bytes(&self) -> (usize, usize) {
+        let map = self.inner.lock();
+        (map.len(), map.keys().map(String::len).sum())
+    }
+
     pub fn record_failure(&self, key: &str) {
         self.resolve(key, true);
     }
@@ -215,6 +347,62 @@ mod tests {
             l.record_failure("new");
         }
         assert!(l.allow("new").is_err());
+    }
+
+    /// A client that sends oversized names pins no more memory than one with short
+    /// names, and is still counted and blocked.
+    #[test]
+    fn a_key_never_holds_an_oversized_name() {
+        let l = AuthLimiter::default();
+        for i in 0..5_000 {
+            let k = login_key("192.0.2.1", &format!("{i:0>60000}"));
+            l.allow(&k).unwrap();
+            l.record_failure(&k);
+        }
+        let (keys, bytes) = l.key_bytes();
+        assert_eq!(keys, 5_000, "each name counts on its own");
+        assert!(bytes <= keys * 64, "{bytes} bytes in {keys} keys");
+        // A name an account can have is its own key, as before.
+        assert_eq!(login_key("192.0.2.1", "alice"), "192.0.2.1:alice");
+        let longest = "a".repeat(LONGEST_USERNAME);
+        assert!(bunko_db::validate_username(&longest).is_none());
+        assert!(bunko_db::validate_username(&format!("{longest}a")).is_some());
+        assert_eq!(
+            login_key("192.0.2.1", &longest),
+            format!("192.0.2.1:{longest}")
+        );
+        let long = login_key("192.0.2.1", &"x".repeat(100_000));
+        for _ in 0..10 {
+            l.allow(&long).unwrap();
+            l.record_failure(&long);
+        }
+        assert_eq!(l.allow(&long), Err(900));
+    }
+
+    #[test]
+    fn sign_ups_are_bounded_per_address_and_for_the_server() {
+        let l = SignupLimiter::default();
+        let t0 = Instant::now();
+        let granted = |address: &dyn Fn(usize) -> String, at: Instant| {
+            (0..500)
+                .filter(|i| l.take_at(&address(*i), at).is_ok())
+                .count()
+        };
+        let one = |_: usize| "192.0.2.1".to_string();
+        assert_eq!(granted(&one, t0), SIGNUPS_PER_ADDRESS as usize);
+        assert_eq!(l.take_at("192.0.2.1", t0), Err(300));
+        // Any number of addresses: the server's bucket is what is left.
+        let many = |i: usize| format!("2001:db8:{i:x}::/64");
+        assert_eq!(granted(&many, t0), (SIGNUPS - SIGNUPS_PER_ADDRESS) as usize);
+        assert_eq!(l.take_at("198.51.100.1", t0), Err(60));
+        // A refused address is not remembered, and a full bucket is forgotten.
+        assert_eq!(l.inner.lock().per_address.len(), 51);
+        // Half an hour later: one a minute for the server.
+        let later = t0 + Duration::from_secs(1800);
+        assert_eq!(granted(&|i| format!("198.51.100.{i}"), later), 30);
+        let much_later = t0 + Duration::from_secs(86_400);
+        assert!(l.take_at("192.0.2.1", much_later).is_ok());
+        assert_eq!(l.inner.lock().per_address.len(), 1);
     }
 
     #[test]

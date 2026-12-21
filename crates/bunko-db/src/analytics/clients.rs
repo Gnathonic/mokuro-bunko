@@ -399,8 +399,11 @@ impl AnalyticsDb {
     ) -> Result<Vec<(String, u64)>> {
         self.read(|c| {
             let mut st = c.prepare_cached(
-                "SELECT origin, SUM(requests) AS n FROM origins_daily \
-                 WHERE day BETWEEN ?1 AND ?2 GROUP BY origin ORDER BY n DESC, origin LIMIT ?3",
+                "SELECT origin, SUM(requests) AS n FROM (\
+                 SELECT origin, requests FROM origins_daily WHERE day BETWEEN ?1 AND ?2 \
+                 UNION ALL SELECT origin, requests FROM old_origins \
+                 WHERE last_day >= ?1 AND first_day <= ?2) \
+                 GROUP BY origin ORDER BY n DESC, origin LIMIT ?3",
             )?;
             let rows = st
                 .query_map(

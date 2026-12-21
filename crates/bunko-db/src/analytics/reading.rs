@@ -75,6 +75,10 @@ pub(crate) const DDL: &[&str] = &[
         first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, source TEXT NOT NULL,
         PRIMARY KEY (username, device_id)
     ) WITHOUT ROWID",
+    // The rows an account's uploads added on the UTC day `day` ([`NEW_ROWS_PER_DAY`]).
+    "CREATE TABLE IF NOT EXISTS reading_allowance (
+        username TEXT PRIMARY KEY, day INTEGER NOT NULL, rows INTEGER NOT NULL
+    ) WITHOUT ROWID",
 ];
 
 /// `reading_daily.sources` bits.
@@ -90,6 +94,11 @@ pub const FIRST_SEEN_WINDOW_MS: i64 = 48 * 3600 * 1000;
 pub const POSITIONS_KEEP_MS: i64 = 35 * 86_400_000;
 /// One history page view counts for at most this long (a book left open).
 pub const DWELL_CAP_MS: i64 = 15 * 60 * 1000;
+/// New rows an account's uploads may add per UTC day to the tables kept forever (what it
+/// has already is still updated): years of heavy reading, uploaded at once, fit many
+/// times over. A segment past it is not counted at all, a position past it is left
+/// for later: neither is marked as seen, so the file's next upload counts it.
+pub const NEW_ROWS_PER_DAY: u64 = 20_000;
 /// Devices kept per account (the reader's ids come from files the account writes).
 pub const DEVICES_PER_USER: i64 = 64;
 /// A page view faster than this many characters a minute is a skip (the reader's
@@ -150,6 +159,8 @@ pub struct PositionsOutcome {
     pub unchanged: u64,
     /// Pages the deltas added (rows with no history only).
     pub pages: u64,
+    /// Entries past [`NEW_ROWS_PER_DAY`], left as if not uploaded.
+    pub refused: u64,
 }
 
 /// What a decoded history event adds (bunko-server's codec maps the reader's kinds).
@@ -202,6 +213,8 @@ pub struct HistoryOutcome {
     pub pages: u64,
     /// Page views that were skips.
     pub skips: u64,
+    /// Past [`NEW_ROWS_PER_DAY`]: nothing of the segment was written.
+    pub refused: bool,
 }
 
 /// One `volume-data.json` record, as the reader wrote it.
@@ -318,6 +331,8 @@ struct Passes {
     list: Vec<Pass>,
     /// Passes forgotten (past [`PASSES_PER_VOLUME`]): their rows go.
     dropped: Vec<i64>,
+    /// How many were stored.
+    stored: usize,
 }
 
 impl Passes {
@@ -380,6 +395,7 @@ impl AnalyticsTx<'_> {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Passes {
+            stored: list.len(),
             list,
             dropped: Vec::new(),
         })
@@ -404,6 +420,30 @@ impl AnalyticsTx<'_> {
                      pages = excluded.pages, last_ms = MAX(last_ms, excluded.last_ms)",
                 )?
                 .execute(params![username, uuid, p.t, p.bits, p.last_ms])?;
+        }
+        Ok(())
+    }
+
+    /// The new rows `username` may still add today ([`NEW_ROWS_PER_DAY`]).
+    fn allowance(&self, username: &str, now_ms: i64) -> Result<u64> {
+        let used: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT rows FROM reading_allowance WHERE username = ?1 AND day = ?2")?
+            .query_row(params![username, day_of_ms(now_ms)], |r| r.get(0))
+            .optional()?;
+        Ok(NEW_ROWS_PER_DAY.saturating_sub(uint(used.unwrap_or(0))))
+    }
+
+    fn use_allowance(&self, username: &str, now_ms: i64, rows: u64) -> Result<()> {
+        if rows > 0 {
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO reading_allowance (username, day, rows) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (username) DO UPDATE SET \
+                     rows = excluded.rows + CASE WHEN day = excluded.day THEN rows ELSE 0 END, \
+                     day = excluded.day",
+                )?
+                .execute(params![username, day_of_ms(now_ms), int(rows)])?;
         }
         Ok(())
     }
@@ -502,7 +542,8 @@ impl AnalyticsTx<'_> {
     /// covers that row); a first-seen entry is a baseline, and a read only within
     /// [`FIRST_SEEN_WINDOW_MS`] of `now_ms`; an unchanged `t` is another device's merged
     /// copy. A page-0 position is a reset (un-read, restart), never a read. Rows the
-    /// file dropped are forgotten once [`POSITIONS_KEEP_MS`] old.
+    /// file dropped are forgotten once [`POSITIONS_KEEP_MS`] old. An entry that needs a
+    /// new row past the account's [`NEW_ROWS_PER_DAY`] is left as if not uploaded.
     pub fn ingest_positions(
         &self,
         username: &str,
@@ -524,10 +565,14 @@ impl AnalyticsTx<'_> {
             }
         }
         let mut out = PositionsOutcome::default();
+        let allowance = self.allowance(username, now_ms)?;
+        let mut added = 0u64;
         let mut listed: HashSet<&str> = HashSet::with_capacity(entries.len());
         for e in entries {
             listed.insert(e.volume_uuid.as_str());
-            let delta = match stored.get(&e.volume_uuid) {
+            let day = day_of_ms(e.t_ms);
+            let known_position = stored.get(&e.volume_uuid);
+            let delta = match known_position {
                 Some(&(t, page, chars)) => {
                     if e.t_ms <= t {
                         out.unchanged += 1;
@@ -535,11 +580,21 @@ impl AnalyticsTx<'_> {
                     }
                     Some(((e.page - page).max(0), (e.chars - chars).max(0)))
                 }
-                None => {
-                    out.baselines += 1;
-                    (now_ms - e.t_ms <= FIRST_SEEN_WINDOW_MS).then_some((0, 0))
-                }
+                None => (now_ms - e.t_ms <= FIRST_SEEN_WINDOW_MS).then_some((0, 0)),
+            }
+            .filter(|_| e.page > 0);
+            let row = match delta {
+                Some(_) => self.day_row(day, username, &e.volume_uuid)?,
+                None => None,
             };
+            let new_rows =
+                u64::from(known_position.is_none()) + u64::from(delta.is_some() && row.is_none());
+            if added + new_rows > allowance && new_rows > 0 {
+                out.refused += 1;
+                continue;
+            }
+            added += new_rows;
+            out.baselines += u64::from(known_position.is_none());
             self.conn
                 .prepare_cached(
                     "INSERT INTO read_positions (username, volume_uuid, t_ms, page, chars, device) \
@@ -558,12 +613,7 @@ impl AnalyticsTx<'_> {
             let Some((pages, chars)) = delta else {
                 continue;
             };
-            if e.page <= 0 {
-                continue;
-            }
-            let day = day_of_ms(e.t_ms);
             let a = self.attribution_of(username, &e.volume_uuid, known)?;
-            let row = self.day_row(day, username, &e.volume_uuid)?;
             let (old_pages, old_chars, old_dwell, history) = row.map_or((0, 0, 0, false), |r| {
                 (
                     r.pages,
@@ -587,6 +637,7 @@ impl AnalyticsTx<'_> {
             out.observations += 1;
             out.pages += uint(add_pages);
         }
+        self.use_allowance(username, now_ms, added)?;
         let cutoff = now_ms - POSITIONS_KEEP_MS;
         for (uuid, (t, _, _)) in &stored {
             if *t < cutoff && !listed.contains(uuid.as_str()) {
@@ -609,15 +660,18 @@ impl AnalyticsTx<'_> {
     /// views, on the day of the view that credited it. A day's first page events
     /// replace what the positions estimated for that row (the history is the exact
     /// log); adjust deltas apply to a row that holds a read (clamped at zero), never
-    /// make one.
+    /// make one. All of it or, past the account's [`NEW_ROWS_PER_DAY`], nothing: the
+    /// cursors stay, so the segment's next upload is read from where they are.
     pub fn ingest_history(
         &self,
         username: &str,
         segment: &str,
         events: &[HistoryEvent<'_>],
         known: &HashMap<String, Attribution>,
+        now_ms: i64,
     ) -> Result<HistoryOutcome> {
         let mut out = HistoryOutcome::default();
+        let mut added = 0u64;
         // device → (stored last_seq, highest seq ingested now)
         let mut cursors: HashMap<&str, (i64, i64)> = HashMap::new();
         let mut fresh: Vec<&HistoryEvent<'_>> = Vec::new();
@@ -625,15 +679,16 @@ impl AnalyticsTx<'_> {
             let cursor = match cursors.get_mut(e.cursor_device) {
                 Some(c) => c,
                 None => {
-                    let last: i64 = self
+                    let last: Option<i64> = self
                         .conn
                         .prepare_cached(
                             "SELECT last_seq FROM history_cursor \
                              WHERE username = ?1 AND device = ?2 AND segment = ?3",
                         )?
                         .query_row(params![username, e.cursor_device, segment], |r| r.get(0))
-                        .optional()?
-                        .unwrap_or(0);
+                        .optional()?;
+                    added += u64::from(last.is_none());
+                    let last = last.unwrap_or(0);
                     cursors.entry(e.cursor_device).or_insert((last, last))
                 }
             };
@@ -692,14 +747,28 @@ impl AnalyticsTx<'_> {
                 HistoryKind::Other => {}
             }
         }
+        days.retain(|_, a| a.page_events || a.adjust_dwell_ms != 0 || a.adjust_chars != 0);
+        let mut rows = Vec::with_capacity(days.len());
+        for ((day, uuid), agg) in &days {
+            let row = self.day_row(*day, username, uuid)?;
+            added += u64::from(row.is_none() && agg.page_events);
+            rows.push(row);
+        }
+        added += passes
+            .values()
+            .map(|p| p.list.len().saturating_sub(p.stored) as u64)
+            .sum::<u64>();
+        if added > 0 && added > self.allowance(username, now_ms)? {
+            return Ok(HistoryOutcome {
+                refused: true,
+                ..HistoryOutcome::default()
+            });
+        }
+        self.use_allowance(username, now_ms, added)?;
         for (uuid, p) in &passes {
             self.store_passes(username, uuid, p)?;
         }
-        for ((day, uuid), agg) in &days {
-            if !agg.page_events && agg.adjust_dwell_ms == 0 && agg.adjust_chars == 0 {
-                continue;
-            }
-            let row = self.day_row(*day, username, uuid)?;
+        for (((day, uuid), agg), row) in days.iter().zip(rows) {
             let Some(base) = row.or_else(|| {
                 agg.page_events.then_some(DayRow {
                     sources: 0,
@@ -1367,8 +1436,11 @@ impl AnalyticsDb {
     pub fn downloaders_by_volume(&self, series_key: &str) -> Result<Vec<(String, u64)>> {
         self.read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT volume_key, COUNT(DISTINCT principal) FROM volume_downloads \
-                 WHERE series_key = ?1 AND completed GROUP BY volume_key",
+                "SELECT volume_key, COUNT(DISTINCT who) + SUM(old) FROM (\
+                 SELECT volume_key, principal AS who, 0 AS old FROM volume_downloads \
+                 WHERE series_key = ?1 AND completed \
+                 UNION ALL SELECT volume_key, CASE WHEN other THEN 'a:other' END, downloaders \
+                 FROM old_downloads WHERE series_key = ?1 AND downloads > 0) GROUP BY volume_key",
             )?;
             let rows = stmt
                 .query_map([series_key], |r| Ok((r.get(0)?, uint(r.get(1)?))))?
@@ -1382,8 +1454,14 @@ impl AnalyticsDb {
     pub fn downloaders_by_series(&self) -> Result<Vec<(String, String, u64)>> {
         self.read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT series_key, MAX(COALESCE(series_title, '')), COUNT(DISTINCT principal) \
-                 FROM volume_downloads WHERE series_key != '' AND completed GROUP BY series_key",
+                "SELECT v.series_key, MAX(v.series_title), COUNT(DISTINCT v.who) \
+                 + COALESCE((SELECT downloaders FROM old_downloaders o \
+                 WHERE o.series_key = v.series_key), 0) FROM (\
+                 SELECT series_key, series_title, principal AS who FROM volume_downloads \
+                 WHERE series_key != '' AND completed \
+                 UNION ALL SELECT series_key, series_title, CASE WHEN other THEN 'a:other' END \
+                 FROM old_downloads WHERE series_key != '' AND downloads > 0) v \
+                 GROUP BY v.series_key",
             )?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, uint(r.get(2)?))))?
@@ -1398,6 +1476,8 @@ impl AnalyticsDb {
             for sql in [
                 "SELECT series_title FROM volume_downloads WHERE series_key = ?1 \
                  AND series_title IS NOT NULL ORDER BY day DESC LIMIT 1",
+                "SELECT series_title FROM old_downloads WHERE series_key = ?1 \
+                 ORDER BY last_day DESC LIMIT 1",
                 "SELECT series_title FROM reading_daily WHERE series_key = ?1 \
                  AND series_title IS NOT NULL ORDER BY day DESC LIMIT 1",
                 "SELECT series_title FROM volume_progress WHERE series_key = ?1 \
@@ -1728,7 +1808,7 @@ mod tests {
             adjust(5, t + 80_000, "u2", 60_000, 0),
         ];
         let o = db
-            .write(|tx| tx.ingest_history("alice", "2027-01", &events, &k))
+            .write(|tx| tx.ingest_history("alice", "2027-01", &events, &k, NOW))
             .unwrap();
         assert_eq!((o.new_events, o.rows, o.adjust_skipped), (5, 1, 1));
         let r = rows(&db);
@@ -1742,7 +1822,7 @@ mod tests {
         assert_eq!(r[0].3, 1, "opens kept");
         // The same segment again (the reader re-uploads the month): nothing added.
         let o = db
-            .write(|tx| tx.ingest_history("alice", "2027-01", &events, &k))
+            .write(|tx| tx.ingest_history("alice", "2027-01", &events, &k, NOW))
             .unwrap();
         assert_eq!((o.new_events, o.seen_events), (0, 5));
         assert_eq!(rows(&db)[0].4, 4);
@@ -1758,18 +1838,18 @@ mod tests {
             page(6, t + 300_000, 7, &[0.0], Some(-1)),
         ];
         let o = db
-            .write(|tx| tx.ingest_history("alice", "2027-01", &more, &k))
+            .write(|tx| tx.ingest_history("alice", "2027-01", &more, &k, NOW))
             .unwrap();
         assert_eq!((o.new_events, o.seen_events), (1, 1));
         assert_eq!(rows(&db)[0].4, 5);
         // Another month's segment has its own cursor.
         let o = db
-            .write(|tx| tx.ingest_history("alice", "2027-02", &more, &k))
+            .write(|tx| tx.ingest_history("alice", "2027-02", &more, &k, NOW))
             .unwrap();
         assert_eq!(o.new_events, 2);
         // Clamped: a big negative adjust never makes totals negative.
         let neg = [adjust(9, t, "u1", -100 * 60_000, -1_000_000)];
-        db.write(|tx| tx.ingest_history("alice", "2027-01", &neg, &k))
+        db.write(|tx| tx.ingest_history("alice", "2027-01", &neg, &k, NOW))
             .unwrap();
         let r = rows(&db);
         assert_eq!((r[0].5, r[0].6), (0, 0));
@@ -1783,6 +1863,90 @@ mod tests {
     fn pass_rows(db: &AnalyticsDb) -> i64 {
         db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM reading_pages", [], |r| r.get(0))?))
             .unwrap()
+    }
+
+    /// What one account's uploads add in a day stops at the allowance, whatever they
+    /// hold; what is refused is not marked as seen, and what is there still counts on.
+    #[test]
+    fn an_accounts_uploads_add_a_bounded_number_of_rows_a_day() {
+        let (_d, db) = temp_db();
+        let none = HashMap::new();
+        let total = || -> i64 {
+            [
+                "reading_daily",
+                "reading_pages",
+                "history_cursor",
+                "read_positions",
+            ]
+            .iter()
+            .map(|t| {
+                db.read(
+                    |c| Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))?),
+                )
+                .unwrap_or(0i64)
+            })
+            .sum()
+        };
+        let views = |user: &str, seg: &str, from: i64, n: i64, now: i64| {
+            let ids: Vec<String> = (from..from + n).map(|i| format!("vol-{i}")).collect();
+            let events: Vec<HistoryEvent<'_>> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| HistoryEvent {
+                    volume_uuid: id,
+                    ..page(from + i as i64 + 1, NOW - 1000, 0, &[5.0], Some(5_000))
+                })
+                .collect();
+            db.write(|tx| tx.ingest_history(user, seg, &events, &none, now))
+                .unwrap()
+        };
+        // A heavy reader's years, a segment a month, all on one day.
+        for month in 0..60 {
+            let o = views("alice", &format!("m{month}"), month * 100, 100, NOW);
+            assert!(!o.refused, "month {month}");
+        }
+        let own = total();
+        assert_eq!(own, 60 * 201);
+        // A flood: each segment as big as the reader's codec takes.
+        for i in 0..3 {
+            let o = views("mallory", &format!("s{i}"), i * 50_000, 50_000, NOW);
+            assert!(o.refused);
+        }
+        assert_eq!(total(), own, "none of it, and no cursor");
+        for i in 0..30 {
+            views("mallory", &format!("t{i}"), i * 1_000, 1_000, NOW);
+        }
+        assert!(total() - own <= NEW_ROWS_PER_DAY as i64);
+        assert!(total() - own > NEW_ROWS_PER_DAY as i64 - 2_001);
+        let full = total();
+        let flood: Vec<PositionEntry> = (0..100_000)
+            .map(|i| pos(&format!("p-{i}"), NOW, 3, 0, "d"))
+            .collect();
+        let o = db
+            .write(|tx| tx.ingest_positions("mallory", &flood, &none, NOW))
+            .unwrap();
+        assert!(o.refused > 97_000, "{o:?}");
+        assert!(total() - own <= NEW_ROWS_PER_DAY as i64);
+        // Rows that are there still count, for that account and any other.
+        let o = views("mallory", "t0", 0, 1_000, NOW);
+        assert_eq!((o.refused, o.seen_events), (false, 1_000));
+        let more = HistoryEvent {
+            volume_uuid: "vol-0",
+            ..page(2_000, NOW, 7, &[5.0], Some(5_000))
+        };
+        let o = db
+            .write(|tx| tx.ingest_history("mallory", "t0", &[more], &none, NOW))
+            .unwrap();
+        assert_eq!((o.refused, o.pages), (false, 1));
+        assert!(!views("bob", "m1", 0, 100, NOW).refused);
+        // The next day the same upload is read from where it was left.
+        assert!(total() >= full);
+        let o = views("mallory", "t29", 29_000, 1_000, NOW + DAY);
+        assert_eq!((o.refused, o.new_events, o.pages), (false, 1_000, 1_000));
+        let o = db
+            .write(|tx| tx.ingest_positions("mallory", &flood[..5_000], &none, NOW + DAY))
+            .unwrap();
+        assert_eq!(o.refused, 0);
     }
 
     #[test]
@@ -1801,7 +1965,7 @@ mod tests {
             skip(page(5, t + 20_000, 5, &[500.0, 500.0], Some(1_000))),
         ];
         let o = db
-            .write(|tx| tx.ingest_history("alice", "2027-01", &first, &k))
+            .write(|tx| tx.ingest_history("alice", "2027-01", &first, &k, NOW))
             .unwrap();
         assert_eq!((o.pages, o.skips), (4, 1));
         assert_eq!(days(&db), [(day, 4, 32, 21_000)]);
@@ -1812,13 +1976,13 @@ mod tests {
             on("dev-b", page(2, t + 35_000, 3, &[8.0], Some(5_000))),
         ];
         let o = db
-            .write(|tx| tx.ingest_history("alice", "2027-01", &other, &k))
+            .write(|tx| tx.ingest_history("alice", "2027-01", &other, &k, NOW))
             .unwrap();
         assert_eq!(o.pages, 1);
         assert_eq!(days(&db), [(day, 5, 41, 31_000)]);
         // The next day: the new page is that day's; the old one is credited already.
         let next = [page(6, t + DAY, 5, &[9.0, 7.0], Some(5_000))];
-        db.write(|tx| tx.ingest_history("alice", "2027-01", &next, &k))
+        db.write(|tx| tx.ingest_history("alice", "2027-01", &next, &k, NOW))
             .unwrap();
         assert_eq!(days(&db), [(day, 5, 41, 31_000), (day + 1, 1, 7, 5_000)]);
         // A restart starts a new pass: page 1 counts again after it, not before (a view
@@ -1827,13 +1991,13 @@ mod tests {
             restart(7, t + DAY + 10_000),
             page(8, t + DAY + 20_000, 1, &[8.0], Some(5_000)),
         ];
-        db.write(|tx| tx.ingest_history("alice", "2027-01", &again, &k))
+        db.write(|tx| tx.ingest_history("alice", "2027-01", &again, &k, NOW))
             .unwrap();
         let late = [on(
             "dev-b",
             page(3, t + DAY + 5_000, 1, &[8.0, 8.0], Some(5_000)),
         )];
-        db.write(|tx| tx.ingest_history("alice", "2027-01", &late, &k))
+        db.write(|tx| tx.ingest_history("alice", "2027-01", &late, &k, NOW))
             .unwrap();
         assert_eq!(days(&db), [(day, 5, 41, 31_000), (day + 1, 2, 15, 15_000)]);
         assert_eq!(pass_rows(&db), 2);
@@ -1843,7 +2007,7 @@ mod tests {
             page(10, t + DAY + 35_000, -3, &[5.0, 5.0], Some(5_000)),
         ];
         let o = db
-            .write(|tx| tx.ingest_history("alice", "2027-01", &odd, &k))
+            .write(|tx| tx.ingest_history("alice", "2027-01", &odd, &k, NOW))
             .unwrap();
         assert_eq!(o.pages, 0);
         let longest: i64 = db
@@ -1860,7 +2024,7 @@ mod tests {
         let many: Vec<HistoryEvent<'static>> = (0..40)
             .map(|i| restart(100 + i, t + DAY + 60_000 + i))
             .collect();
-        db.write(|tx| tx.ingest_history("alice", "2027-01", &many, &k))
+        db.write(|tx| tx.ingest_history("alice", "2027-01", &many, &k, NOW))
             .unwrap();
         assert_eq!(pass_rows(&db), PASSES_PER_VOLUME as i64);
         // The upkeep lets passes go once nothing touched them for PASS_KEEP_DAYS.

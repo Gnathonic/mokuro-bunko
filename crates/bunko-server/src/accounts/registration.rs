@@ -3,11 +3,16 @@
 //! register.js routes a 400's `error` to a form field by case-insensitive substring
 //! (`invite`, `username`, `password`), so every message keeps 0.5.2's wording. The mode
 //! and default role are read from the live config on every request.
+//!
+//! Without an invite anyone can make an account, and an account's row stays: the server
+//! makes only so many ([`crate::http::limiter::SignupLimiter`]), and with approval no
+//! more while [`PENDING_MAX`] wait for it.
 
 use super::AccountsDeps;
+use super::setup::limit_key;
 use super::util::{
-    JsonBody, blocking, db_failed, json_error, json_response, options_response, parse_object,
-    read_body, serve_page_json_errors,
+    Client, JsonBody, blocking, db_failed, json_error, json_response, options_response,
+    parse_object, read_body, serve_page_json_errors,
 };
 use axum::Router;
 use axum::body::Body;
@@ -19,8 +24,11 @@ use bunko_db::{
     DbError, INVALID_INVITE_MESSAGE, UserStatus, normalize_role, validate_password,
     validate_username,
 };
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue, header};
 use serde_json::{Value, json};
+
+/// Accounts that may wait for approval at once.
+const PENDING_MAX: u64 = 100;
 
 pub fn routes() -> Router<AccountsDeps> {
     Router::new()
@@ -84,8 +92,29 @@ fn created(message: &str, username: &str, status: &str) -> Response {
     )
 }
 
+/// 429: no more accounts for now; the next one in `retry` seconds.
+fn too_many(retry: u64) -> Response {
+    let wait = match retry.div_ceil(60) {
+        1 => "a minute".to_string(),
+        n => format!("{n} minutes"),
+    };
+    let mut resp = json_error(
+        429,
+        &format!("Too many new accounts right now. Try again in {wait}."),
+    );
+    if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
 /// `POST /api/register` (§16.2).
-async fn register(State(d): State<AccountsDeps>, headers: HeaderMap, body: Body) -> Response {
+async fn register(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let (mode, default_role) = {
         let c = d.core.config.read();
         (
@@ -135,6 +164,8 @@ async fn register(State(d): State<AccountsDeps>, headers: HeaderMap, body: Body)
     };
 
     let db = d.db.clone();
+    let core = d.core.clone();
+    let address = limit_key(&client);
     let approval = mode == "approval";
     let outcome = blocking(move || -> bunko_db::Result<Result<(), Response>> {
         // 0.5.2's order of refusals: a bad invite, then a taken name. Both are checked
@@ -146,6 +177,18 @@ async fn register(State(d): State<AccountsDeps>, headers: HeaderMap, body: Body)
         }
         if db.username_taken(&username)? {
             return Ok(Err(json_error(409, "Username already exists")));
+        }
+        // An invite is a bound of its own: one code, one account.
+        if invite_code.is_none() {
+            if approval && db.count_users(Some(UserStatus::Pending))? >= PENDING_MAX {
+                return Ok(Err(json_error(
+                    429,
+                    "Too many accounts are waiting for approval. Try again later.",
+                )));
+            }
+            if let Err(retry) = core.signup_limiter.take(&address) {
+                return Ok(Err(too_many(retry)));
+            }
         }
         let status = if approval {
             UserStatus::Pending

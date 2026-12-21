@@ -123,6 +123,50 @@ const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 /// Prepared statement cache per connection (default 16 thrashes on ~35+ distinct queries).
 const STMT_CACHE_CAPACITY: usize = 64;
 
+/// How long an open keeps trying while another process is letting go of the files.
+const OPEN_RETRY_FOR: Duration = Duration::from_secs(5);
+const OPEN_RETRY_EVERY: Duration = Duration::from_millis(75);
+
+/// Is `e` what an open meets while the process that had the files open is still ending?
+/// On Windows its mapped `-shm` file cannot be cut to a size until that process is gone
+/// (`SQLITE_IOERR_TRUNCATE`); the shared-memory codes are the same moment met one step
+/// earlier or later.
+fn is_still_held(e: &DbError) -> bool {
+    use rusqlite::ffi;
+    matches!(e, DbError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) if matches!(
+        err.extended_code,
+        ffi::SQLITE_IOERR_TRUNCATE
+            | ffi::SQLITE_IOERR_SHMOPEN
+            | ffi::SQLITE_IOERR_SHMSIZE
+            | ffi::SQLITE_IOERR_SHMLOCK
+            | ffi::SQLITE_IOERR_SHMMAP
+    ))
+}
+
+/// Run `open`, a whole open that makes its own connections, again for a few seconds while
+/// it fails with [`is_still_held`]: a restarted server starts before the old one is gone.
+/// [`Database::retry`] is no help here: it waits out locks, and the first statement of a
+/// new connection already fails.
+pub(crate) fn retry_open<T>(path: &Path, mut open: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = Instant::now() + OPEN_RETRY_FOR;
+    let mut waiting = false;
+    loop {
+        match open() {
+            Err(e) if is_still_held(&e) && Instant::now() < deadline => {
+                if !waiting {
+                    waiting = true;
+                    tracing::info!(
+                        "{} is still held by a process that is ending ({e}); waiting for it",
+                        path.display()
+                    );
+                }
+                std::thread::sleep(OPEN_RETRY_EVERY);
+            }
+            other => return other,
+        }
+    }
+}
+
 fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
@@ -142,9 +186,15 @@ impl Database {
     }
 
     /// Open (creating if needed) the database at `path`, bring its schema up to date
-    /// (every 0.5.2 migration step, idempotently) and open the read pool.
+    /// (every 0.5.2 migration step, idempotently) and open the read pool. Waits a few
+    /// seconds for a predecessor that is still ending ([`retry_open`]).
     pub fn open_with(path: impl AsRef<Path>, options: &DbOptions) -> Result<Database> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
+        retry_open(path, || Self::open_once(path, options))
+    }
+
+    fn open_once(path: &Path, options: &DbOptions) -> Result<Database> {
+        let path = path.to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
                 path: parent.to_path_buf(),
@@ -375,7 +425,7 @@ pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn quick() -> DbOptions {
@@ -412,6 +462,35 @@ mod tests {
         // The `-wal` file is cut back to 8 MiB after a checkpoint, as analytics' is.
         assert_eq!(pragma("journal_size_limit"), JOURNAL_SIZE_LIMIT);
         assert_eq!(JOURNAL_SIZE_LIMIT, 8 * 1024 * 1024);
+    }
+
+    /// A file at `<db>-shm` that SQLite cannot use as its shared memory (a FIFO cannot
+    /// be cut to a size), gone after a moment: what a server that starts while its
+    /// predecessor is still ending meets on Windows, where cutting the predecessor's
+    /// `-shm` fails until that process is gone.
+    #[cfg(unix)]
+    pub(crate) fn shm_in_the_way(db: &Path) -> std::thread::JoinHandle<()> {
+        let mut shm = db.as_os_str().to_owned();
+        shm.push("-shm");
+        let made = std::process::Command::new("mkfifo").arg(&shm).status();
+        assert!(made.unwrap().success());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_file(&shm).unwrap();
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_waits_out_a_predecessor_that_is_still_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        drop(Database::open_with(&path, &quick()).unwrap());
+        let gone = shm_in_the_way(&path);
+        let db = Database::open_with(&path, &quick()).unwrap();
+        db.log_audit_event(&crate::NewAuditEvent::new("probe"))
+            .unwrap();
+        gone.join().unwrap();
     }
 
     #[test]

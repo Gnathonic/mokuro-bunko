@@ -19,7 +19,8 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 const LIMIT_DEFAULT: usize = 50;
-const LIMIT_MAX: usize = 500;
+/// The upkeep keeps the rows of as many anonymous visitors.
+const LIMIT_MAX: usize = bunko_db::analytics::LISTED_MAX;
 /// IPs listed per anonymous principal.
 const IPS_MAX: usize = 10;
 

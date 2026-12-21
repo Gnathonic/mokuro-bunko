@@ -14,10 +14,11 @@
 //! |---|---|
 //! | `mod` | `meta` (salt, schema version, `tracking_since`, rollup mark, counters) |
 //! | [`traffic`] | `traffic_*`, `latency_*`, `errors_*`, `principal_*`, `anon_ips`, `ip_daily`, `auth_failures*`, `slow_requests`, `volume_downloads`, `uploads_daily` |
-//! | [`reading`] | `read_positions`, `reading_daily`, `history_cursor`, `reading_pages`, `volume_progress`, `devices` |
+//! | [`reading`] | `read_positions`, `reading_daily`, `history_cursor`, `reading_pages`, `volume_progress`, `devices`, `reading_allowance` |
 //! | [`library`] | `library_scan`, `library_daily`, `archive_pages` |
 //! | [`host`] | `host_minute`, `host_hourly` |
 //! | [`crawl`] | `crawl_episodes` |
+//! | `retain` | `anon_daily`, `anon_days`, `old_downloads`, `old_downloaders`, `old_origins`: what rows too old to be shown one by one still add to |
 //! | [`clients`] | `clients_daily`, `client_principals`, `client_mix_principals`, `origins_daily`, `geo_daily` |
 //!
 //! Buckets are UTC integers: `hour` = epoch seconds / 3600, `day` = epoch seconds /
@@ -31,10 +32,12 @@ pub mod host;
 pub mod library;
 mod maintain;
 pub mod reading;
+mod retain;
 pub mod summary;
 pub mod traffic;
 
 pub use maintain::{MaintainStats, Retention};
+pub use retain::LISTED_MAX;
 
 use crate::error::{DbError, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -168,9 +171,15 @@ fn open_connection(path: &Path) -> Result<Connection> {
 
 impl AnalyticsDb {
     /// Open (creating if needed) `path`: WAL, `synchronous=NORMAL`, every area's DDL,
-    /// the salt, and the read pool.
+    /// the salt, and the read pool. Waits a few seconds for a predecessor that is still
+    /// ending, as the main database does.
     pub fn open(path: impl AsRef<Path>) -> Result<AnalyticsDb> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
+        crate::database::retry_open(path, || Self::open_once(path))
+    }
+
+    fn open_once(path: &Path) -> Result<AnalyticsDb> {
+        let path = path.to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
                 path: parent.to_path_buf(),
@@ -203,7 +212,8 @@ impl AnalyticsDb {
     }
 
     /// A database that lives in memory only (reads share the writer): the fallback when
-    /// the file cannot be opened, and tests.
+    /// the file cannot be opened, and tests. Its upkeep keeps every kind of row a day
+    /// ([`Retention::in_memory`]), so it stays small however long the server runs.
     pub fn open_in_memory() -> Result<AnalyticsDb> {
         let writer = Connection::open_in_memory()?;
         let salt = init(&writer)?;
@@ -369,6 +379,7 @@ fn init(conn: &Connection) -> Result<[u8; 32]> {
             .chain(host::DDL)
             .chain(crawl::DDL)
             .chain(clients::DDL)
+            .chain(retain::DDL)
         {
             conn.execute(ddl, [])?;
         }
@@ -600,6 +611,18 @@ mod tests {
         // Idempotent: a second open keeps the salt and every row.
         let again = AnalyticsDb::open(&path).unwrap();
         assert_eq!(again.salt(), salt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_waits_out_a_predecessor_that_is_still_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        drop(AnalyticsDb::open(&path).unwrap());
+        let gone = crate::database::tests::shm_in_the_way(&path);
+        let db = AnalyticsDb::open(&path).unwrap();
+        db.meta_set("after", "1").unwrap();
+        gone.join().unwrap();
     }
 
     #[test]

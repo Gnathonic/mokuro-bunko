@@ -408,3 +408,70 @@ async fn parallel_registrations_with_one_invite_make_one_account() {
         InviteStatus::Used
     );
 }
+
+/// Open registration makes a bounded number of accounts, whoever asks and from however
+/// many addresses; the ones past it are told when to come back.
+#[tokio::test]
+async fn open_registration_makes_a_bounded_number_of_accounts() {
+    let env = env("self", "registered");
+    let sign_up = async |i: usize, peer: &str| {
+        let r = env
+            .send(json_body(
+                from_peer("POST", "/api/register", peer),
+                json!({"username": format!("user{i}"), "password": "password123"}),
+            ))
+            .await;
+        if r.status == 429 {
+            assert!(r.header("retry-after").unwrap().parse::<u64>().unwrap() > 0);
+            assert!(r.json()["error"].as_str().unwrap().contains("Try again in"));
+        }
+        r.status
+    };
+    let mut made = 0;
+    for i in 0..50 {
+        // One IPv6 network is one client, whatever address of it asks.
+        let status = sign_up(i, &format!("2001:db8:aa:1::{:x}", i + 1)).await;
+        made += usize::from(status == 201);
+    }
+    assert_eq!(made, 10);
+    assert_eq!(env.db.list_users(None).unwrap().len(), 10);
+    for i in 50..200 {
+        let status = sign_up(i, &format!("192.0.2.{i}")).await;
+        assert!([201, 429].contains(&status), "{status}");
+    }
+    assert_eq!(env.db.list_users(None).unwrap().len(), 60);
+    assert_eq!(env.db.count_users(None).unwrap(), 60);
+
+    // A wrong form costs nothing, and an invite is let through.
+    env.config().registration.mode = "invite".into();
+    let code = env.db.create_invite(Role::Registered, "7d", None).unwrap();
+    let r = register(
+        &env,
+        json!({"username": "invited", "password": "password123", "invite_code": code}),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// With approval, sign-ups stop while a hundred accounts wait for it.
+#[tokio::test]
+async fn approval_mode_stops_while_too_many_accounts_wait() {
+    let env = env("approval", "registered");
+    for i in 0..100 {
+        env.db
+            .create_user(
+                &format!("waiting{i}"),
+                "password123",
+                Role::Registered,
+                UserStatus::Pending,
+                "",
+            )
+            .unwrap();
+    }
+    let body = json!({"username": "late", "password": "password123"});
+    let r = register(&env, body.clone()).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    assert!(env.db.get_user("late").unwrap().is_none());
+    env.db.approve_user("waiting0").unwrap();
+    assert_eq!(register(&env, body).await.status, 201);
+}
