@@ -415,6 +415,44 @@ const tests = {
             assert.deepEqual(p.errors, [], name);
             await p.close();
         }
+        // Given up, then overtaken: neither a stop nor a newer read shows the old timeout.
+        for (const [name, before] of Object.entries(OLDER)) {
+            const at = '/control/status';
+            let answer = (call) => call.hold();
+            const p = await open('/app/dashboard.html', (call) => (call.path === at ? (answer(call), true) : false), before);
+            await p.listening();
+            await p.passUntil(() => p.out(at) === 1, 'a read that is held', 5);
+            const held = p.last(at);
+            await p.pass(121, 11);
+            p.event('status', { role: 'server', state: 'working' });
+            await until(async () => (await p.text('dash-live')) === 'live', 'the live status');
+            held.json({ role: 'server', state: 'error' });
+            await held.closed();
+            await p.pass(60, 10);
+            assert.deepEqual([await p.text('dash-state'), await p.text('dash-error')], ['Working', ''], name);
+            await p.close();
+
+            const tail = '/app/api/logs/tail';
+            const id = (call) => new URL(call.req.url, 'http://localhost').searchParams.get('id');
+            answer = (call) => (id(call) === 'a' ? call.hold() : call.json({ text: 'log ' + id(call) }));
+            const q = await open('/app/settings/logs', (call) => {
+                if (call.path === '/app/api/info') return call.json({ role: 'processor', nav: [] }), true;
+                if (call.path === '/app/api/logs') return call.json({ dirs: [], files: [{ id: 'a', role: 'r', name: 'A', size: 1 }, { id: 'b', role: 'r', name: 'B', size: 1 }] }), true;
+                return call.path === tail ? (answer(call), true) : false;
+            }, before);
+            await q.passUntil(() => q.out(tail) === 1, 'a read of A that is held', 5);
+            const a = q.last(tail);
+            await q.pass(121, 11);
+            await q.page.selectOption('#log-file', 'b');
+            await q.pass(1);
+            assert.equal(await q.text('log-text'), 'log b', name);
+            a.json({ text: 'log a' });
+            await a.closed();
+            await q.pass(60, 10);
+            assert.equal(await q.text('log-text'), 'log b', name);
+            assert.deepEqual(q.errors, [], name);
+            await q.close();
+        }
         // The admin panel has a reader of its own.
         const storage = '/_admin/api/storage';
         for (const [name, before] of Object.entries(OLDER)) {

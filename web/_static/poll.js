@@ -40,13 +40,15 @@
       return failures ? Math.max(ms, Math.min(ms * Math.pow(2, failures), options.maxEvery || 60000)) : ms;
     }
 
-    function end(which, why) {
-      if (which.signal.aborted) return;
+    // `stop`: a stop outranks a timeout that came first, while the read is still out.
+    function end(which, why, stop) {
+      if (which.signal.aborted && !stop) return;
       which.signal.why = why;
-      which.abort();
+      if (!which.signal.aborted) which.abort();
     }
 
     // Without AbortController a request runs on; the readers still drop its answer.
+    // There the timer cannot unblock a fetch that never settles: the round waits for it.
     function controller() {
       if (window.AbortController) return new AbortController();
       const signal = { aborted: false };
@@ -84,7 +86,7 @@
         handle.stopped = true;
         clearTimeout(timer);
         document.removeEventListener('visibilitychange', shown);
-        if (out) end(out, new DOMException('stopped', 'AbortError'));
+        if (out) end(out, new DOMException('stopped', 'AbortError'), true);
       },
       // A round now, unless one is out.
       now: round,
