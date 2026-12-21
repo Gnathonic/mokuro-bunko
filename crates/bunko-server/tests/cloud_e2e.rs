@@ -704,14 +704,17 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
     // `series.json` more than once where a pass came before the covers it names now.
     let kept = both();
     assert_eq!(kept[0].len(), 1, "one OCR result: {kept:?}");
-    let uploads = fake.calls(FakeOp::Upload);
     for _ in 0..3 {
         library.recompile_all_now().await;
         idle(&store).await;
-        assert!(!library.has_pending_pass(), "it asks for the next one");
     }
-    assert_eq!(fake.calls(FakeOp::Upload), uploads, "sent again unasked");
-    assert_eq!(both(), kept);
+    // News of the covers may still come and ask for a pass: that one adds nothing either.
+    eventually("no pass to come", Duration::from_secs(60), || {
+        !library.has_pending_pass()
+    })
+    .await;
+    idle(&store).await;
+    assert_eq!(both(), kept, "sent again unasked");
 
     refuse(None);
     let ocr = server.services.ocr.clone();

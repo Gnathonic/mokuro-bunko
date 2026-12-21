@@ -2812,7 +2812,8 @@ fn an_operation_that_does_not_go_through_settles_nothing() {
             t.remote_bytes("S/v.webp").as_deref() == Some(b"queued")
         });
         kept("a write that is not on record");
-        db.execute_batch("DROP TRIGGER full").unwrap();
+        // The worker would try it for as long as the store runs.
+        t.gate(false);
     });
 }
 
