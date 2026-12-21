@@ -989,10 +989,10 @@ mod tests {
 
     /// A model that goes gives its GPU memory back at once: its weights while another model
     /// stays loaded on the card, and the rest with the last one. So does one whose load fails
-    /// half-way. By hand, on an AMD card
-    /// (its driver says what a process holds):
-    /// `BUNKO_NCNN_DIR=<ncnn install> BN_IGNORE_VRAM=1 cargo test -p bunko-ncnn -- --ignored
-    /// --nocapture` (these models need little of the memory a real one is checked for).
+    /// half-way. By hand, on an AMD card (its driver says what a process holds):
+    /// `BUNKO_NCNN_DIR=<ncnn install> BN_IGNORE_VRAM=1 cargo test -p bunko-ncnn
+    /// a_freed_model_gives_its_memory_back -- --ignored --nocapture` (these models need
+    /// little of the memory a real one is checked for).
     #[cfg(all(bunko_ncnn, target_os = "linux"))]
     #[test]
     #[ignore = "needs a Vulkan GPU"]
@@ -1047,7 +1047,8 @@ mod tests {
     /// the other still reads the right texts, and with it goes what is left. By hand, on an
     /// AMD card, with the models Bunko downloaded for the Vulkan route:
     /// `BUNKO_NCNN_DIR=<ncnn install> BN_TEST_MODELS=<storage>/models cargo test
-    /// -p bunko-ncnn -- --ignored --nocapture --test-threads=1`.
+    /// -p bunko-ncnn readers_that_go_give_back_what_their_batches_took -- --ignored
+    /// --nocapture`.
     #[cfg(all(bunko_ncnn, target_os = "linux"))]
     #[test]
     #[ignore = "needs a Vulkan GPU and hayai-nova's files"]

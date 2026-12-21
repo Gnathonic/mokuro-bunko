@@ -127,7 +127,8 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
   when any of them changes. A new verdict takes the place of the passes of earlier keys for
   that runtime, device UUID and engine; failures stay, as an earlier pack or driver can
-  come back.
+  come back. Only another key gets past a failure; installing the pack again
+  (`install-ocr --variant vulkan --force`) makes one.
 * **Covered** is one function for the installer and the engine
   (`bunko_core::gpu_packs::machine_covered`), decided from the hardware: NVIDIA's own
   driver at a version new enough for CUDA 13, or present with its version unread; an AMD
@@ -139,11 +140,7 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
 * **Crash safety:** a marker is written while ncnn loads and self-tests, and again while
   it reads its first batch; a clean open (an installer's start-up check) leaves none. One
   left by a dead process demotes ncnn on that device at the next start (`reap_crashes`;
-  for this server's OCR, the next start of its OCR worker). A marker whose pid is alive
-  counts as a crash only where that process is provably a later one: another start of the
-  machine or, in the same pid namespace, another begin (Linux and Windows). After a restart
-  of only the container that is not provable, and the crash stays unnoticed for as long as
-  the pid is in use.
+  for this server's OCR, the next start of its OCR worker).
 * **Runtime failure** mid-volume: the first read that fails demotes ncnn on that device
   and ends the session through its ordinary fatal path: nothing of the volume is written,
   and the volume is offered again after the usual retry delay (a failure of the machine,
