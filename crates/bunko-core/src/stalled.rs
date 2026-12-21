@@ -1,6 +1,6 @@
 //! A request body that stopped arriving, as an error of its own: the server's listener
-//! makes it, and whoever reads the body answers 408 rather than "too large" or
-//! "malformed". It stays recognisable through the wrappers a body error travels in.
+//! makes it, and a handler that reads the body answers 408 rather than "too large"
+//! or "malformed". WebDAV does not: its clients get the answers they know. It stays recognisable through the wrappers a body error travels in.
 
 use std::error::Error;
 use std::time::Duration;

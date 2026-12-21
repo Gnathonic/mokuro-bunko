@@ -207,10 +207,6 @@ pub(crate) async fn read_body(body: Body, limit: usize) -> DavResult<Bytes> {
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body too large",
         )),
-        Err(e) if bunko_core::BodyStalled::caused(&*e) => Err(DavError::new(
-            StatusCode::REQUEST_TIMEOUT,
-            "the request body did not arrive in time",
-        )),
         Err(_) => Err(DavError::new(
             StatusCode::BAD_REQUEST,
             "could not read the request body",

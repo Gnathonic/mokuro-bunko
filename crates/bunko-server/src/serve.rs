@@ -334,21 +334,17 @@ mod tests {
 
     const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-    /// A client that sends a request's head and never its body is told so, by every kind
-    /// of handler that reads one, and is let go: it no longer counts as a write in flight
-    /// (which would hold an automatic update, and new OCR work with it, for good).
-    #[tokio::test(start_paused = true)]
-    async fn a_request_whose_body_never_comes_is_answered_and_let_go() {
-        let dir = tempfile::tempdir().unwrap();
+    /// Everything a server serves, on a library below `dir` with the series `S`, and the
+    /// credentials of its administrator.
+    fn whole_server(dir: &std::path::Path) -> (crate::app::Services, Router, String) {
         let mut config = bunko_core::Config::default();
-        config.storage.base_path = dir.path().join("storage");
+        config.storage.base_path = dir.join("storage");
         config.registration.mode = "self".into();
         config.update.check = false;
         config.update.auto = false;
         config.ocr.local_processing = false;
         config.ocr.autobench = false;
         config.catalog.enrich_community = false;
-        let admin = format!("{}/api/users", config.admin.path);
         let opts = crate::app::ServeOptions::default();
         let series = config.storage.layout().library().join("S");
         let services = crate::app::Services::new(config, None, &opts).unwrap();
@@ -363,16 +359,27 @@ mod tests {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD.encode("alice:alice-password")
         };
+        (services, app, auth)
+    }
+
+    /// A client that sends a request's head and never its body is told so, by every kind
+    /// of handler that reads one, and is let go: it no longer counts as a write in flight
+    /// (which would hold an automatic update, and new OCR work with it, for good).
+    #[tokio::test(start_paused = true)]
+    async fn a_request_whose_body_never_comes_is_answered_and_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (services, app, auth) = whole_server(dir.path());
+        let admin = format!("{}/api/users", services.core.config.read().admin.path);
         for (method, path, status) in [
             ("POST", "/login/api/check", 408),
             ("POST", "/login/api/token", 408),
             ("POST", "/api/register", 408),
             ("POST", admin.as_str(), 408),
-            ("LOCK", "/mokuro-reader/volume-data.json", 408),
-            ("PROPFIND", "/mokuro-reader/", 408),
+            ("LOCK", "/mokuro-reader/volume-data.json", 400),
+            ("PROPPATCH", "/mokuro-reader/S", 400),
             ("PUT", "/mokuro-reader/S/series.json", 400),
-            // Every PUT there answers as it did before this limit: an upload's says that
-            // it can be sent again.
+            // WebDAV answers as it did before this limit: an upload's answer says that it
+            // can be sent again.
             ("PUT", "/mokuro-reader/volume-data.json", 422),
             ("PUT", "/mokuro-reader/S/v.cbz", 422),
         ] {
@@ -400,6 +407,32 @@ mod tests {
             conn.await.unwrap();
             assert_eq!(services.writes.count(), 0, "{method} {path}");
         }
+    }
+
+    /// A listing whose request body stops coming gets the answer a WebDAV client has
+    /// always had for a body that could not be read, and its connection is let go.
+    #[tokio::test(start_paused = true)]
+    async fn a_propfind_that_stalls_is_answered_as_ever_and_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (services, app, auth) = whole_server(dir.path());
+        let (mut client, conn) = connect(&app, None);
+        let head = format!(
+            "PROPFIND /mokuro-reader/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\n\
+             Depth: 1\r\nContent-Type: application/xml\r\nContent-Length: 200\r\n\r\n<D:propfind"
+        );
+        let t0 = tokio::time::Instant::now();
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        ends(client.read_to_end(&mut answer)).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+        assert!(
+            answer.contains("could not read the request body"),
+            "{answer}"
+        );
+        assert_eq!(t0.elapsed().as_secs(), 120);
+        conn.await.unwrap();
+        assert_eq!(services.writes.count(), 0);
     }
 
     /// A response of endless zeros, and whether it was dropped.
