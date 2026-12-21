@@ -64,7 +64,8 @@ pub fn engine_config(config: &bunko_core::Config) -> bunko_engines::EngineConfig
 pub struct WorkerSettings {
     /// The storage base path (the models and the backend packs are under it).
     pub storage: std::path::PathBuf,
-    /// The device preference (`ocr.backend`; `serve --ocr` when it was given).
+    /// The device preference (`ocr.backend`; `serve --ocr` when it was given). Empty: a
+    /// processor's.
     pub backend: String,
     /// The engines' jobs: `ocr.concurrency`, the scheduler's lanes here.
     pub jobs: u32,
@@ -83,11 +84,22 @@ impl WorkerSettings {
         }
     }
 
+    /// The device preference the worker goes by, where a `processor`'s is that.
+    pub fn backend(&self, processor: impl FnOnce() -> String) -> String {
+        match self.backend.trim() {
+            "" => processor(),
+            _ => self.backend.clone(),
+        }
+    }
+
     /// A configuration holding these settings (the rest defaults), for the worker.
     pub fn config(&self) -> bunko_core::Config {
         let mut config = bunko_core::Config::default();
         config.storage.base_path = self.storage.clone();
-        config.ocr.backend = self.backend.clone();
+        config.ocr.backend = self.backend(|| {
+            use crate::ocr_target::{Role, preference};
+            preference(Role::Processor, std::path::Path::new(""))
+        });
         config.ocr.concurrency = self.jobs.max(1);
         config
     }

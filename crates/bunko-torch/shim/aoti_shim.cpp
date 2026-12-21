@@ -20,8 +20,8 @@
 
 // What the packages hold now (`bt_aoti_live`): packages, and tensor handles made for the
 // constants bound to them. A bind counts one for each constant, so one that is not taken
-// over (`own_bound_handles`) stays in the count for good, as it does in memory. After a
-// bind that failed half way the handles are not known any more (`handles_unknown`).
+// over (`own_bound_handles`) stays in the count for good, as it does in memory. Once a bind
+// has failed in the model library they are not known any more (`handles_unknown`).
 static std::atomic<int64_t> live_packages{0}, live_handles{0};
 static std::atomic<bool> handles_unknown{false};
 
@@ -132,25 +132,31 @@ static std::string dtype_name(c10::ScalarType t) {
   }
 }
 
-// The tensor handles the container holds for its constants, by the container's own order
-// (borrowed pointers, C ABI, so the Windows packages' other STL does not matter). False:
-// the model library cannot say.
-static bool container_handles(at::DynamicLibrary* lib, AOTInductorModelContainerHandle container,
-                              std::vector<AtenTensorHandle>* out) {
+// What a bind calls in the model library (C ABI, so the Windows packages' other STL does not
+// matter). The last two are null in a library without them.
+struct Native {
+  decltype(&AOTInductorModelContainerUpdateUserManagedConstantBufferPairs) bind;
+  decltype(&AOTInductorGetLastError) last_error;
+  decltype(&AOTInductorModelContainerExtractConstantsMapEntries) entries;
+};
+
+static void* optional_sym(at::DynamicLibrary* lib, const char* name) {
   try {
-    using EntriesFn = decltype(&AOTInductorModelContainerExtractConstantsMapEntries);
-    auto entries_of = reinterpret_cast<EntriesFn>(
-        lib->sym("AOTInductorModelContainerExtractConstantsMapEntries"));
-    const AOTInductorConstantMapEntry* entries = nullptr;
-    size_t count = 0;
-    if (entries_of(container, &entries, &count, false) != AOTI_RUNTIME_SUCCESS) return false;
-    out->clear();
-    out->reserve(count);
-    for (size_t i = 0; i < count; i++) out->push_back(entries[i].handle);
-    return true;
+    return lib->sym(name);
   } catch (...) {
-    return false;
+    return nullptr;
   }
+}
+
+static Native native_of(at::DynamicLibrary* lib) {
+  Native n;
+  n.bind = reinterpret_cast<decltype(n.bind)>(
+      lib->sym("AOTInductorModelContainerUpdateUserManagedConstantBufferPairs"));
+  n.last_error =
+      reinterpret_cast<decltype(n.last_error)>(optional_sym(lib, "AOTInductorGetLastError"));
+  n.entries = reinterpret_cast<decltype(n.entries)>(
+      optional_sym(lib, "AOTInductorModelContainerExtractConstantsMapEntries"));
+  return n;
 }
 
 // Takes over the tensor handles the container made for its `n` bound constants.
@@ -163,23 +169,17 @@ static bool container_handles(at::DynamicLibrary* lib, AOTInductorModelContainer
 //
 // Only when it names exactly the constants bound: anything else (a constant the library
 // owns itself, a library without this entry point) is left alone, which leaks as before.
-static void own_bound_handles(Package* p, at::DynamicLibrary* lib,
+static void own_bound_handles(Package* p, const Native& lib,
                               AOTInductorModelContainerHandle container, size_t n) {
+  const AOTInductorConstantMapEntry* entries = nullptr;
+  size_t count = 0;
+  if (!lib.entries || lib.entries(container, &entries, &count, false) != AOTI_RUNTIME_SUCCESS)
+    return;
+  if (count != n) return;
   std::vector<AtenTensorHandle> bound;
-  if (container_handles(lib, container, &bound) && bound.size() == n) p->bound = std::move(bound);
-}
-
-// A bind failed inside the model library, which puts the handles in one after another: it
-// may have made some. When the container holds exactly what it held `before` (null: that is
-// not known), it made none (a new one never equals the one it replaces, which is still
-// alive then). Otherwise the count is not known any more. None is deleted: a handle that
-// libtorch could not make (no memory, the likely reason to be here) is in the container as
-// an uninitialised pointer, which looks like a new one.
-static void after_failed_bind(at::DynamicLibrary* lib, AOTInductorModelContainerHandle container,
-                              const std::vector<AtenTensorHandle>* before) {
-  std::vector<AtenTensorHandle> now;
-  if (!before || !container_handles(lib, container, &now) || now != *before)
-    handles_unknown = true;
+  bound.reserve(n);
+  for (size_t i = 0; i < n; i++) bound.push_back(entries[i].handle);
+  p->bound = std::move(bound);
 }
 
 // Binds the package's constants to caller-owned tensors, given by original FQN (no copy:
@@ -196,9 +196,13 @@ static void after_failed_bind(at::DynamicLibrary* lib, AOTInductorModelContainer
 // `std::unordered_map*`, which a Windows package (MinGW/libc++, cross-built) reads with the
 // wrong STL layout. One path on every platform; the same tensors are bound either way.
 //
-// `fail_after` >= 0 (tests): as if the model library failed once it had put that many in.
-static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int n, int fail_after,
-                          char** err) {
+// A failure in the model library (an exception out of it as well) leaves the count of handles
+// unknown for good, and nothing looks at the container's handles afterwards: it may have made
+// some that its map does not name, and one it could not make is an uninitialised pointer.
+//
+// `stand_in` (tests): called in place of the model library's functions.
+static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int n,
+                          const Native* stand_in, char** err) {
   try {
     auto* runner = loader_of(h)->get_runner();
     if (!runner) {
@@ -240,34 +244,25 @@ static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int 
       *err = dup_err("the package's model library is not loaded");
       return -1;
     }
-    using PairsFn = decltype(&AOTInductorModelContainerUpdateUserManagedConstantBufferPairs);
-    auto bind = reinterpret_cast<PairsFn>(
-        lib->sym("AOTInductorModelContainerUpdateUserManagedConstantBufferPairs"));
-    std::vector<AtenTensorHandle> before;
-    const bool known = container_handles(lib, container, &before);
-    AOTIRuntimeError rc;
-    if (fail_after < 0) {
-      rc = bind(container, pairs.data(), pairs.size(), false, true);
-    } else {
-      if (fail_after > 0)
-        bind(container, pairs.data(), std::min<size_t>(fail_after, pairs.size()), false, false);
-      rc = AOTI_RUNTIME_FAILURE;
-    }
-    if (rc != AOTI_RUNTIME_SUCCESS) {
-      after_failed_bind(lib, container, known ? &before : nullptr);
-      std::string msg = "binding " + std::to_string(pairs.size()) + " constants failed";
-      try {
-        using LastErrorFn = decltype(&AOTInductorGetLastError);
-        auto last = reinterpret_cast<LastErrorFn>(lib->sym("AOTInductorGetLastError"));
-        const char* m = nullptr;
-        if (last(&m) == AOTI_RUNTIME_SUCCESS && m && *m) msg += std::string(": ") + m;
-      } catch (...) {
+    const Native native = stand_in ? *stand_in : native_of(lib);
+    struct Attempt {
+      bool done = false;
+      ~Attempt() {
+        if (!done) handles_unknown = true;
       }
+    } attempt;
+    if (native.bind(container, pairs.data(), pairs.size(), false, true) != AOTI_RUNTIME_SUCCESS) {
+      // First of all: the library's next call clears it.
+      const char* m = nullptr;
+      const bool said = native.last_error && native.last_error(&m) == AOTI_RUNTIME_SUCCESS;
+      std::string msg = "binding " + std::to_string(pairs.size()) + " constants failed";
+      if (said && m && *m) msg += std::string(": ") + m;
       *err = dup_err(msg);
       return -1;
     }
+    attempt.done = true;
     live_handles += (int64_t)pairs.size();
-    own_bound_handles((Package*)h, lib, container, pairs.size());
+    own_bound_handles((Package*)h, native, container, pairs.size());
     return 0;
   } catch (const std::exception& e) {
     *err = dup_err(e.what());
@@ -279,13 +274,37 @@ static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int 
 }
 
 int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int n, char** err) {
-  return load_constants(h, fqns, tensors, n, -1, err);
+  return load_constants(h, fqns, tensors, n, nullptr, err);
 }
 
-// A bind that fails after `fail_after` constants (tests).
-int bt_aoti_fail_constants(void* h, const char** fqns, at::Tensor** tensors, int n, int fail_after,
+// Tests: a model library that makes one handle and then fails, by its status or (`throws`)
+// with an exception, before its map names the handle. Asked for its handles after that, it
+// ends the process.
+static AOTIRuntimeError one_handle(AOTInductorModelContainerHandle,
+                                   const AOTInductorConstantMapEntry* pairs, size_t, bool, bool) {
+  AtenTensorHandle made;
+  aoti_torch_new_tensor_handle(pairs[0].handle, &made);
+  return AOTI_RUNTIME_FAILURE;
+}
+static AOTIRuntimeError one_handle_throws(AOTInductorModelContainerHandle c,
+                                          const AOTInductorConstantMapEntry* pairs, size_t n,
+                                          bool, bool) {
+  one_handle(c, pairs, n, false, true);
+  throw std::runtime_error("stand-in: no memory for the map");
+}
+static AOTIRuntimeError stand_in_error(const char** m) {
+  *m = "stand-in: no memory for the map";
+  return AOTI_RUNTIME_SUCCESS;
+}
+static AOTIRuntimeError no_entries(AOTInductorModelContainerHandle,
+                                   const AOTInductorConstantMapEntry**, size_t*, bool) {
+  std::abort();
+}
+
+int bt_aoti_fail_constants(void* h, const char** fqns, at::Tensor** tensors, int n, int throws,
                            char** err) {
-  return load_constants(h, fqns, tensors, n, fail_after, err);
+  const Native stand_in{throws ? one_handle_throws : one_handle, stand_in_error, no_entries};
+  return load_constants(h, fqns, tensors, n, &stand_in, err);
 }
 
 // Frees the data of `t`'s storage now, whatever else still references that storage.

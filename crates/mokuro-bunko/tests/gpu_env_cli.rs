@@ -1,7 +1,8 @@
 //! The GPU runtimes' settings are in the environment from the start of a process that runs
 //! OCR, before a backend pack's library starts, whenever that is; the user's own values
 //! stay; a process kept to the CPU sets none. A pack that notes what it sees stands in for
-//! a real one. (Linux, where nothing else may set them: `gpu_env.rs`.)
+//! a real one. (Linux, where nothing else may set them: `gpu_env.rs`, whose own test needs
+//! no pack. On a CPU that runs no pack these have nothing to see.)
 #![cfg(all(feature = "ocr", target_os = "linux"))]
 
 mod common;
@@ -23,35 +24,58 @@ const VARS: [&str; 4] = [
 ];
 const DEFAULTS: [&str; 4] = ["FAST", "1000000", "0", "2000"];
 
-/// What the pack noted: at its start and at a `bt_devices`, always the same values.
+const NONE: [&str; 4] = ["-"; 4];
+
+/// Whether a pack can be opened here at all.
+fn packs_run_here() -> bool {
+    let runs = bunko_ocr::models::cpu_runs_packs();
+    if !runs {
+        eprintln!("skipping: no pack is opened on this CPU");
+    }
+    runs
+}
+
+/// What the pack noted: at its start and at a `bt_devices`, always the same values. A pack
+/// kept to the CPU sees none of the defaults, and any other sees them all.
 fn noted(out: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(out).ok()?;
     let mut calls = text.lines().map(|l| l.split_once('\t').unwrap());
     let (first, seen) = calls.next()?;
-    assert_eq!(first, "init", "{text}");
+    let cpu_only = first == "init-cpu";
+    assert!(cpu_only || first == "init", "{text}");
     let (second, _) = calls.next()?;
     assert_eq!(second, "devices", "{text}");
     for line in text.lines() {
         assert!(line.ends_with(seen), "it changed: {text}");
     }
-    Some(seen.split('\t').map(str::to_string).collect())
+    let seen: Vec<String> = seen.split('\t').map(str::to_string).collect();
+    assert_eq!(cpu_only, seen == NONE, "{text}");
+    Some(seen)
 }
 
 /// The settings a pack sees in an OCR worker with the backend `backend` and `own` in its
 /// environment.
 fn in_a_worker(backend: &str, own: &[(&str, &str)]) -> Option<Vec<String>> {
     let env = Env::new();
+    let settings = serde_json::json!({"storage": env.storage(), "backend": backend, "jobs": 1});
+    let results = env.root().join("results").display().to_string();
+    let args = ["ocr-worker", "--results", &results, "--settings"];
+    in_a_command(&env, &[&args[..], &[&settings.to_string()]].concat(), own)
+}
+
+/// The settings a pack sees in the command `args`.
+fn in_a_command(env: &Env, args: &[&str], own: &[(&str, &str)]) -> Option<Vec<String>> {
+    if !packs_run_here() {
+        return None;
+    }
     let (pack, out) = (env.root().join("pack"), env.root().join("noted"));
     std::fs::create_dir_all(&pack).unwrap();
     if !support_ocr::fake_pack_noting_env(&pack, &VARS) {
         return None;
     }
-    let settings = serde_json::json!({"storage": env.storage(), "backend": backend, "jobs": 1});
     let run = env
         .std_cmd()
-        .args(["ocr-worker", "--results"])
-        .arg(env.root().join("results"))
-        .args(["--settings", &settings.to_string()])
+        .args(args)
         .env("MOKURO_TORCH_PACK", &pack)
         .env("MOKURO_MODELS_DOWNLOAD", "0")
         .env("FIXTURE_ENV_OUT", &out)
@@ -83,8 +107,34 @@ fn a_worker_sets_what_the_user_did_not() {
 #[test]
 fn a_worker_kept_to_the_cpu_sets_nothing() {
     if let Some(seen) = in_a_worker("cpu", &[]) {
-        assert_eq!(seen, ["-"; 4]);
+        assert_eq!(seen, NONE);
     }
+}
+
+/// A processor's worker is given no backend: it and its start go by the environment.
+#[test]
+fn a_worker_without_a_backend_goes_by_the_environment() {
+    if let Some(seen) = in_a_worker("", &[("MOKURO_OCR_BACKEND", "cpu")]) {
+        assert_eq!(seen, NONE);
+        assert_eq!(in_a_worker("", &[]).unwrap(), DEFAULTS);
+    }
+}
+
+/// The tools for a processor go by its preference, not by the library's beside it.
+#[test]
+fn a_processors_tools_go_by_its_own_preference() {
+    let env = Env::new();
+    env.write_config("ocr:\n  backend: cpu\n");
+    let list = ["models", "list", "--processor"];
+    let Some(seen) = in_a_command(&env, &list, &[]) else {
+        return;
+    };
+    assert_eq!(seen, DEFAULTS);
+    let env = Env::new();
+    env.write_config("ocr:\n  backend: auto\n");
+    let own = [("MOKURO_OCR_BACKEND", "cpu")];
+    let seen = in_a_command(&env, &["doctor", "--processor"], &own);
+    assert_eq!(seen.unwrap(), NONE);
 }
 
 /// `processor serve` can open its pack long after its start, with its threads running:
@@ -92,6 +142,9 @@ fn a_worker_kept_to_the_cpu_sets_nothing() {
 /// registers again after that.
 #[test]
 fn a_processor_has_them_when_its_pack_comes_later() {
+    if !packs_run_here() {
+        return;
+    }
     let env = Env::new();
     env.write_config(
         "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: false\n",

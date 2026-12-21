@@ -641,6 +641,7 @@ mod tests {
         let mut weights: Vec<(String, Tensor)> = Vec::new();
         let live = crate::runtime::live_objects;
         let before = live();
+        assert_eq!(before.weight_handles, Some(0));
         let mut warm = None;
         for cycle in 1..=40 {
             let g = Aoti::load(Path::new(&pkg), -1).unwrap();
@@ -690,28 +691,31 @@ mod tests {
         }
     }
 
-    /// libtorch failing in the middle of a bind, after its first handle and after its last:
-    /// the handles are not counted as gone, and nothing that is still in use is deleted. A
-    /// failure before the first one leaves the count as it was.
+    /// A bind that fails in the model library once it has made a handle its map does not
+    /// name: the load says why, the count of handles is unknown from then on (never 0), and
+    /// nothing asks the library for its handles (the stand-in would end the process). A bind
+    /// refused before that leaves the count as it was.
     ///
     /// The count stays unknown for the process, so in one of its own: the test runs itself
     /// again. Needs the package of the test above.
     #[test]
     #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
-    fn a_bind_that_fails_half_way_leaves_the_count_unknown() {
-        const CHILD: &str = "BUNKO_TEST_FAIL_AFTER";
-        let Some(after) = std::env::var_os(CHILD) else {
-            for after in ["0", "1", "all"] {
+    fn a_bind_that_fails_in_the_library_leaves_the_count_unknown() {
+        const CHILD: &str = "BUNKO_TEST_BIND_FAILS";
+        let Some(how) = std::env::var_os(CHILD) else {
+            for how in ["status", "exception"] {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "--include-ignored", "--nocapture"])
-                    .arg("package::tests::a_bind_that_fails_half_way_leaves_the_count_unknown")
-                    .env(CHILD, after)
+                    .arg(
+                        "package::tests::a_bind_that_fails_in_the_library_leaves_the_count_unknown",
+                    )
+                    .env(CHILD, how)
                     .output()
                     .unwrap();
                 let text = String::from_utf8_lossy(&out.stdout);
                 assert!(
                     out.status.success() && text.contains("1 passed"),
-                    "after {after}: {text}\n{}",
+                    "{how}: {text}\n{}",
                     String::from_utf8_lossy(&out.stderr)
                 );
             }
@@ -728,42 +732,33 @@ mod tests {
             .map(|fqn| (fqn, Tensor::zeros([1], (Kind::Float, tch::Device::Cpu))))
             .collect();
         let bound: Vec<(String, &Tensor)> = weights.iter().map(|(n, t)| (n.clone(), t)).collect();
-        let refs = || -> Vec<i64> {
+        let refs = || -> i64 {
             let refs = |(_, t): &(String, Tensor)| crate::aoti::tensor_refs(t) - 1;
-            weights.iter().map(refs).collect()
+            weights.iter().map(refs).sum()
         };
         good.bind(&bound).unwrap();
         let held = refs();
-        assert!(held.iter().all(|&n| n > 0));
-        let counted = live().weight_handles;
-        assert_eq!(counted, Some(weights.len() as i64));
+        let counted = Some(weights.len() as i64);
+        assert_eq!(live().weight_handles, counted);
+        assert!(load().bind(&bound[1..]).is_err(), "a constant is missing");
+        assert_eq!(live().weight_handles, counted);
 
-        let after = match after.to_str().unwrap() {
-            "all" => weights.len(),
-            n => n.parse().unwrap(),
-        };
-        // The survivor goes after the failed package, then before it.
-        for survivor_first in [false, true] {
-            let survivor = load();
-            survivor.bind(&bound).unwrap();
+        // The sound package goes after the failed one, then before it.
+        for (n, sound_first) in [(1, false), (2, true)] {
+            let sound = load();
+            sound.bind(&bound).unwrap();
             let failed = load();
-            let e = failed.bind_failing(&bound, after).unwrap_err().to_string();
-            assert!(e.contains("binding"), "{e}");
-            let unknown = after > 0;
-            assert_eq!(live().weight_handles.is_none(), unknown);
-            if survivor_first {
-                drop(survivor);
-                drop(failed);
-            } else {
-                drop(failed);
-                // Both sound packages still hold every weight.
-                assert!(refs().iter().zip(&held).all(|(now, one)| *now >= 2 * one));
-                drop(survivor);
-            }
-            assert!(refs().iter().zip(&held).all(|(now, one)| now >= one));
-            let left: i64 = refs().iter().sum::<i64>() - held.iter().sum::<i64>();
-            assert_eq!(left > 0, unknown, "{left} references left");
-            assert_eq!(live().weight_handles, if unknown { None } else { counted });
+            let e = failed.bind_failing(&bound, how == "exception").unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains("stand-in: no memory for the map"), "{e}");
+            let mut both = [Some(failed), Some(sound)];
+            both[usize::from(sound_first)] = None;
+            let sound_left = i64::from(!sound_first);
+            assert_eq!(refs(), held * (1 + sound_left) + n);
+            drop(both);
+            assert_eq!(refs(), held + n, "the handle of each failed bind is left");
+            let json = serde_json::to_value(live()).unwrap();
+            assert!(json["weight_handles"].is_null(), "{json}");
         }
         assert_eq!(live().packages, 1);
     }

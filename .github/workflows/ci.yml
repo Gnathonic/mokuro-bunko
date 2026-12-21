@@ -262,7 +262,7 @@ jobs:
           LIBTORCH="$libtorch" LD_LIBRARY_PATH="$libtorch/lib" MOKURO_AOTI_CPU_PACKAGE="$RUNNER_TEMP/package/step" \
             cargo test -p bunko-torch --locked --features libtorch --lib -- --include-ignored --show-output \
             package::tests::dropped_packages_keep_no_reference_to_their_weights \
-            package::tests::a_bind_that_fails_half_way_leaves_the_count_unknown copies:: \
+            package::tests::a_bind_that_fails_in_the_library_leaves_the_count_unknown copies:: \
             > "$RUNNER_TEMP/leak.txt" 2>&1 || { cat "$RUNNER_TEMP/leak.txt"; exit 1; }
           cat "$RUNNER_TEMP/leak.txt"
           grep -q "4 passed" "$RUNNER_TEMP/leak.txt"

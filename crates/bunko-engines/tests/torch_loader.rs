@@ -326,21 +326,26 @@ fn note(call: &str) {
 /// Runs the test `name` of this binary again in a process of its own, where `child` is
 /// true; that process has to end within half a minute.
 fn in_child(name: &str) -> bool {
+    in_child_as(name, Duration::from_secs(30), |_| ())
+}
+
+/// [`in_child`] with `limit` for its time, started as `how` sets it up.
+fn in_child_as(name: &str, limit: Duration, how: impl FnOnce(&mut Command)) -> bool {
     const CHILD: &str = "BUNKO_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "--nocapture", name])
-        .env(CHILD, "1")
-        .spawn()
-        .unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "--include-ignored", "--nocapture", name])
+        .env(CHILD, "1");
+    how(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
     let start = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
         }
-        if start.elapsed() > Duration::from_secs(30) {
+        if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
             panic!("{name}: the process does not end");
@@ -349,6 +354,41 @@ fn in_child(name: &str) -> bool {
     };
     assert!(status.success(), "{name}: {status}");
     false
+}
+
+/// Starts a process with the GPU settings the program has, those set here kept.
+fn as_the_program(cmd: &mut Command) {
+    cmd.envs(bunko_torch::abi::missing_gpu_env());
+}
+
+/// A real pack is measured as the program runs it, whatever shell the test is started from:
+/// one without the settings, one with a value of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_measurement_has_the_programs_settings() {
+    use bunko_torch::abi::{GPU_PINNED_MIN_XFER, GPU_PINNED_MIN_XFER_VAR as VAR, gpu_env};
+    const NAME: &str = "a_measurement_has_the_programs_settings";
+    const EXPECTED: &str = "BUNKO_TEST_EXPECTED";
+    let Some(expected) = std::env::var_os(EXPECTED) else {
+        for (own, expected) in [(None, GPU_PINNED_MIN_XFER), (Some("5"), "5")] {
+            let mut shell = Command::new(std::env::current_exe().unwrap());
+            shell.args(["--exact", NAME]).env(EXPECTED, expected);
+            match own {
+                Some(v) => shell.env(VAR, v),
+                None => shell.env_remove(VAR),
+            };
+            let out = shell.output().unwrap();
+            assert!(out.status.success(), "{own:?}: {out:?}");
+        }
+        return;
+    };
+    if !in_child_as(NAME, Duration::from_secs(30), as_the_program) {
+        return;
+    }
+    assert_eq!(std::env::var_os(VAR), Some(expected));
+    for variant in ["rocm7.1", "cu130"] {
+        assert!(gpu_env(variant).iter().all(|(_, v)| v.is_some()));
+    }
 }
 
 /// Every call that runs a model goes to a thread that outlives its caller (a CUDA pack on a
@@ -792,6 +832,14 @@ fn package_for<'a>(
 /// another architecture's package counts, nor one that lacks a graph.
 #[test]
 fn a_package_is_picked_for_the_device_of_the_report() {
+    let name = "a_package_is_picked_for_the_device_of_the_report";
+    // Packages of the developer's own would go first.
+    let without = |c: &mut Command| {
+        c.env_remove(bunko_ocr::models::TORCH_MODELS_DIR_ENV);
+    };
+    if !in_child_as(name, Duration::from_secs(30), without) {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let models = tmp.path().join("test-cpu-rocm-models");
     let os = std::env::consts::OS;
@@ -849,11 +897,11 @@ fn tree(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
 /// live object in the pack (one that counts them: from 0.8.0-beta.4 on), and a C heap whose
 /// low points stay level (glibc only; elsewhere it says that it did not check). The low
 /// points, because on an AMD card the heap climbs until the pack replaces its copy stream
-/// (every 50 loads or so) and then falls back. The models directory is only read. By hand:
+/// (every 50 loads or so) and then falls back. The models directory is only read. In a
+/// process of its own with the program's GPU settings. By hand:
 /// `MOKURO_TORCH_PACK=<pack> MOKURO_MODELS_ROOT=<models dir> [MOKURO_TEST_DEVICE=gpu:0]
-/// ROCPROFILER_REGISTER_ENABLED=0 cargo test -p bunko-engines --test torch_loader --
-/// --ignored --exact real_pack_loads_leave_nothing_behind --nocapture` (the last variable
-/// as the program sets it, on an AMD card).
+/// cargo test -p bunko-engines --test torch_loader -- --ignored --exact
+/// real_pack_loads_leave_nothing_behind --nocapture`.
 #[test]
 #[ignore = "needs a real backend pack in MOKURO_TORCH_PACK and hayai-nova's models"]
 fn real_pack_loads_leave_nothing_behind() {
@@ -864,6 +912,12 @@ fn real_pack_loads_leave_nothing_behind() {
         eprintln!("skipping: MOKURO_TORCH_PACK or MOKURO_MODELS_ROOT is not set");
         return;
     };
+    let name = "real_pack_loads_leave_nothing_behind";
+    if !in_child_as(name, Duration::from_secs(240), as_the_program) {
+        return;
+    }
+    let missing = bunko_torch::abi::missing_gpu_env();
+    assert!(missing.is_empty(), "not as the program runs: {missing:?}");
     let models = PathBuf::from(models);
     let device = std::env::var("MOKURO_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
     let pack = Pack::open(&PathBuf::from(pack), device == "cpu").unwrap_or_else(|e| panic!("{e}"));

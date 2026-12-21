@@ -871,9 +871,11 @@ opens a pack while other threads run must not write to its environment. A progra
 that opens a pack (an example, a test) calls `abi::set_gpu_env_defaults` first; the log warns
 where one did not.
 
-A bind that fails half way: which of the container's handles are new and sound cannot be
-told, so none is deleted, and the pack's count of weight handles is unknown from then on
-(`LiveObjects::weight_handles` is `None`), never 0.
+A bind that fails in the model library may have made handles that its map does not name, or
+left a pointer that is none. So nothing looks at them afterwards, none is deleted, and the
+pack's count of weight handles is unknown from then on (`LiveObjects::weight_handles` is
+`None`), never 0. A bind refused before that call (a constant missing, a wrong dtype) leaves
+the count exact.
 
 Measure growth with live heap bytes (glibc `mallinfo2`: `uordblks`; Windows `HeapSummary`:
 `cbAllocated`) and thread and handle counts, never with resident memory, at quiet points of
@@ -883,18 +885,19 @@ streams. Tests that need no GPU:
 
 - `dropped_packages_keep_no_reference_to_their_weights`: 40 loads of a real package on the
   CPU; no reference left to a weight, no live object, a flat C heap. With
-  `a_bind_that_fails_half_way_leaves_the_count_unknown` run by CI's `cpu-pack` job, which
+  `a_bind_that_fails_in_the_library_leaves_the_count_unknown` run by CI's `cpu-pack` job, which
   has the libtorch they need.
 - `copies::`: the copy stream against a stand-in HIP runtime. Only a ROCm pack uses it; a busy
   card holds up no other; a stream is replaced once.
 - `a_packs_calls_run_on_lasting_threads` (bunko-engines `torch_loader`): load, read,
   read-chars and detect through `Pack`, from threads that end.
-- `gpu_env_cli` (mokuro-bunko): the settings a pack sees in an OCR worker and in a processor
-  whose pack comes after its start.
+- `gpu_env_cli` (mokuro-bunko): the settings a pack sees in an OCR worker, in the tools for a
+  processor and in a processor whose pack comes after its start: all of them where the pack
+  may use a GPU, none where it is kept to the CPU.
 
 `real_pack_loads_leave_nothing_behind` (`torch_loader`, by hand) is the check on a card. It
 takes the package for the device the pack reports, loads hayai-nova 130 times and reads
-nothing. It needs a pack that exports `bt_live_objects` (0.8.0-beta.4 on: the engines,
+nothing, in a process that has the program's GPU settings. It needs a pack that exports `bt_live_objects` (0.8.0-beta.4 on: the engines,
 compiled packages and weight handles alive in it, `Pack::live_objects`), and all three must be
 0 after the loop. The low point of the C heap over loads 71 to 130 is compared with that over
 loads 11 to 70, on Linux with glibc only; elsewhere the test says that the heap was not checked.

@@ -31,6 +31,27 @@ pub fn decide(processor_flag: bool, library_configured: bool, has_processor_conf
     }
 }
 
+/// Whose tools a run with this configuration is, `--processor` given or not.
+pub fn role(config_path: &Path, processor_flag: bool) -> Role {
+    decide(
+        processor_flag,
+        machine::library_configured(config_path),
+        machine::find_processor_config().is_some(),
+    )
+}
+
+/// The device preference of `role`, as [`OcrTarget::backend_preference`] says it, before
+/// there is a target. A library configuration that does not load has none (the command
+/// itself says what is wrong with it).
+pub fn preference(role: Role, config_path: &Path) -> String {
+    match role {
+        Role::Library => cfgfile::load_effective_quiet(config_path)
+            .map(|c| c.ocr.effective_backend().to_string())
+            .unwrap_or_default(),
+        Role::Processor => processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok()).0,
+    }
+}
+
 pub struct OcrTarget {
     pub role: Role,
     /// `<storage>`: `backends/` and `models/` live under it.
@@ -166,9 +187,8 @@ fn processor_storage(config: Option<&Path>) -> Result<PathBuf, Fail> {
 
 /// Pick the target for this run.
 pub fn resolve(ctx: &Ctx, processor_flag: bool) -> Result<OcrTarget, Fail> {
-    let library_configured = machine::library_configured(&ctx.config_path);
     let found = machine::find_processor_config();
-    match decide(processor_flag, library_configured, found.is_some()) {
+    match role(&ctx.config_path, processor_flag) {
         Role::Processor => Ok(OcrTarget {
             role: Role::Processor,
             storage: processor_storage(found.as_deref())?,

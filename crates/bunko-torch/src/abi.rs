@@ -719,15 +719,23 @@ pub const GPU_ENV_DEFAULTS: &[(&str, &str, &str)] = &[
 /// No other thread may run: another one could be reading the environment. So this belongs
 /// at the start of `main`, never where a pack is opened.
 pub unsafe fn set_gpu_env_defaults() {
-    if !cfg!(target_os = "linux") {
-        return;
+    for (name, value) in missing_gpu_env() {
+        // SAFETY: the caller's promise.
+        unsafe { std::env::set_var(name, value) };
     }
-    for (_, name, value) in GPU_ENV_DEFAULTS {
-        if std::env::var_os(name).is_none_or(|v| v.is_empty()) {
-            // SAFETY: the caller's promise.
-            unsafe { std::env::set_var(name, value) };
-        }
-    }
+}
+
+/// The settings of [`GPU_ENV_DEFAULTS`] this process does not have, with their values: what
+/// [`set_gpu_env_defaults`] sets here, or a process gives to one it starts. Linux; elsewhere
+/// none.
+pub fn missing_gpu_env() -> Vec<(&'static str, &'static str)> {
+    GPU_ENV_DEFAULTS
+        .iter()
+        .filter(|(_, name, _)| {
+            cfg!(target_os = "linux") && std::env::var_os(name).is_none_or(|v| v.is_empty())
+        })
+        .map(|(_, name, value)| (*name, *value))
+        .collect()
 }
 
 /// The settings of [`GPU_ENV_DEFAULTS`] a pack of `variant` reads, as this process has
@@ -1295,8 +1303,8 @@ mod tests {
     }
 
     /// The settings each vendor's runtime reads; the pinning threshold, in MiB, times
-    /// 1 MiB fits a 64-bit size_t. (Setting them: bunko-engines `tests/gpu_env.rs`, in
-    /// processes of its own.)
+    /// 1 MiB fits a 64-bit size_t. (Setting them: mokuro-bunko `tests/gpu_env_cli.rs`,
+    /// in processes of its own.)
     #[test]
     fn gpu_env_defaults_go_to_their_vendors_packs() {
         let names = |v: &str| gpu_env(v).into_iter().map(|(n, _)| n).collect::<Vec<_>>();

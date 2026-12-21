@@ -4,7 +4,7 @@
 ///
 /// `mallinfo2` is looked up at run time: glibc before 2.33 (the image the packs are built
 /// in has 2.28) lacks it, and a plain call would not even link there. The older `mallinfo`
-/// has 32-bit counters: past 4 GiB they start again, so None from 2 GiB of heap on.
+/// has 32-bit counters, which start again at 4 GiB: None unless they cannot have ([`narrow`]).
 pub fn heap_in_use() -> Option<i64> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -37,19 +37,40 @@ pub fn heap_in_use() -> Option<i64> {
         let i = unsafe {
             std::mem::transmute::<*mut libc::c_void, extern "C" fn() -> Info<libc::c_int>>(old)()
         };
-        // A counter that has wrapped need not show it, so the memory the process has mapped
-        // for data has to be under the limit as well.
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let data_kb: i64 = status
-            .lines()
-            .find_map(|l| l.strip_prefix("RssAnon:"))?
-            .trim_end_matches("kB")
-            .trim()
-            .parse()
-            .ok()?;
-        let fits = data_kb < 2 << 20 && i.used_bytes >= 0 && i.mapped_bytes >= 0;
-        fits.then_some(i64::from(i.used_bytes) + i64::from(i.mapped_bytes))
+        narrow(i.used_bytes, i.mapped_bytes, &status)
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     None
+}
+
+/// The two counters of the old `mallinfo` together. A counter that has wrapped need not show
+/// it, so None unless everything this process has mapped for its data (`VmData` in its
+/// `status`, resident or not) is under 4 GiB. Then they hold what they say, as unsigned
+/// numbers.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn narrow(used: i32, mapped: i32, status: &str) -> Option<i64> {
+    let data_kb: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmData:"))?
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    (data_kb < 4 << 20).then_some(i64::from(used as u32) + i64::from(mapped as u32))
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_counter_that_may_have_wrapped_is_no_reading() {
+    let status = |data_kb: u64| format!("VmData:\t{data_kb:>8} kB\nRssAnon:\t    1024 kB\n");
+    assert_eq!(narrow(1000, 24, &status(1 << 20)), Some(1024));
+    // Past 2 GiB the counter reads as a negative number.
+    let three_gib = (3u32 << 30) as i32;
+    assert!(three_gib < 0);
+    assert_eq!(narrow(0, three_gib, &status(7 << 19)), Some(3 << 30));
+    // 4 GiB and 4 KiB mapped, hardly any of it touched: the counter says 4096.
+    assert_eq!(narrow(1000, 4096, &status((4 << 20) + 4)), None);
+    assert_eq!(narrow(1000, 24, &status(4 << 20)), None);
+    assert_eq!(narrow(1000, 24, "RssAnon: 1 kB\n"), None);
 }

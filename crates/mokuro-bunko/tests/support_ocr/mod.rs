@@ -25,7 +25,8 @@ pub fn fake_pack_detecting(storage: &Path, gpu: bool) -> bool {
 
 /// Installs a fake ROCm pack in `dir` whose library appends to `$FIXTURE_ENV_OUT`, when it
 /// starts and at each `bt_devices`, a line of the call, a tab, and the values of `vars` as
-/// the process has them then (`-`: unset), tabs between them. False when there is no rustc.
+/// the process has them then (`-`: unset), tabs between them. The call at its start is
+/// `init`, or `init-cpu` when it is told to keep to the CPU. False when there is no rustc.
 pub fn fake_pack_noting_env(dir: &Path, vars: &[&str]) -> bool {
     let scratch = dir.parent().unwrap().join("fixture");
     // The noting functions go around the plain ones, renamed.
@@ -48,7 +49,15 @@ fn note(call: &str) {
     let built = scratch.join("backends/torch-cpu-2.13.0");
     let src = std::fs::read_to_string(built.join("fixture.rs"))
         .unwrap()
-        .replace("-> i32 { 0 }", "-> i32 { note(\"init\"); 0 }")
+        .replace("bt_init(_c:", "bt_init(c:")
+        .replace(
+            "-> i32 { 0 }",
+            "-> i32 {
+                let c = unsafe { std::ffi::CStr::from_ptr(c) }.to_str().unwrap();
+                note(if c.contains(r#\"\"cpu_only\":true\"#) { \"init-cpu\" } else { \"init\" });
+                0
+            }",
+        )
         .replace(
             "    unsafe { *out =",
             "    note(\"devices\");\n    unsafe { *out =",

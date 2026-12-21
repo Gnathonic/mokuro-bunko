@@ -96,10 +96,8 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
 
     #[cfg(feature = "ocr")]
     {
-        let processor_machine = processor
-            || (!crate::machine::library_configured(&ctx.config_path)
-                && crate::machine::find_processor_config().is_some());
-        if processor_machine {
+        use crate::ocr_target::{Role, role};
+        if role(&ctx.config_path, processor) == Role::Processor {
             let mut results = vec![check_build()];
             results.extend(processor_checks(ctx, processor));
             results.extend(check_tray_libs());
@@ -710,9 +708,9 @@ fn check_packages(
     if rows.is_empty() {
         return None;
     }
-    let pipeline = bunko_engines::EnginePipeline::new(target.engine_config(
-        bunko_engines::Backend::parse(config.ocr.effective_backend()),
-    ));
+    let pipeline = bunko_engines::EnginePipeline::new(
+        target.engine_config(bunko_engines::Backend::parse(&target.backend_preference())),
+    );
     // No backend pack: the OCR backend check already says so (and how to install one).
     let tb = pipeline.torch().ok()?;
     let notes: Vec<String> = tb

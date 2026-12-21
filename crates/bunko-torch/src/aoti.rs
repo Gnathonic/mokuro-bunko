@@ -39,7 +39,7 @@ unsafe extern "C" {
         names: *const *const c_char,
         tensors: *const *mut C_tensor,
         n: c_int,
-        fail_after: c_int,
+        throws: c_int,
         err: *mut *mut c_char,
     ) -> c_int;
     #[cfg(test)]
@@ -83,8 +83,8 @@ pub(crate) fn release_storage(t: &Tensor) {
 
 /// The packages alive in this process, and the tensor handles made for the constants bound
 /// to them. Both are 0 once every package is dropped; a handle the shim did not delete
-/// stays in the count. No handle count (None) after libtorch failed in the middle of a
-/// bind: how many it had made by then cannot be told.
+/// stays in the count. No handle count (None) once a bind has failed in the model library:
+/// how many it had made by then cannot be told.
 pub(crate) fn live() -> (i64, Option<i64>) {
     let (mut packages, mut handles) = (0, 0);
     // SAFETY: two out pointers; the shim reads two counters.
@@ -191,16 +191,17 @@ impl Aoti {
         })
     }
 
-    /// [`Aoti::bind`] failing in libtorch after `after` constants.
+    /// [`Aoti::bind`] with a model library that makes one handle and then fails, by its
+    /// status or with an exception (see the shim).
     #[cfg(test)]
     pub(crate) fn bind_failing(
         &self,
         constants: &[(String, &Tensor)],
-        after: usize,
+        throws: bool,
     ) -> Result<(), TorchError> {
         // SAFETY: as in `bind`.
         self.bind_by(constants, |h, names, tensors, n, err| unsafe {
-            bt_aoti_fail_constants(h, names, tensors, n, after as c_int, err)
+            bt_aoti_fail_constants(h, names, tensors, n, throws.into(), err)
         })
     }
 
