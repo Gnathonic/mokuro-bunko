@@ -614,7 +614,7 @@ impl Upgrade {
             }
             super::collect::Existing::Replace(base) => Mode::Replace { base },
         };
-        let intent = WriteIntent::new(mode, Origin::Upgrade, Durability::Sync);
+        let intent = WriteIntent::new(mode, Origin::Upgrade, Durability::Sync).ocr_result();
         if let Err(e) = super::collect::move_into_place(result, &plain, &intent) {
             let what = format!("could not install {}: {e}", plain.display());
             return Err(
@@ -1190,11 +1190,16 @@ impl Upgrade {
             Install::Direct(bytes) => {
                 stage_and_publish(&tmp_beside(bare, "upgrade"), bare, bytes, &intent)
             }
-            Install::Generated(new) => super::collect::move_into_place(new, bare, &intent),
+            Install::Generated(new) => {
+                super::collect::move_into_place(new, bare, &intent.ocr_result())
+            }
         };
         installed.map_err(|e| SwapError {
-            refused: super::collect::refused_now(&e)
-                && bunko_store::store_for(bare).is_some_and(|s| s.caps().remote),
+            // For now, or for good: then the store keeps the refusal, and the next look at
+            // the volume finds it there ([`super::owed::refused_at`]).
+            refused: bunko_store::store_for(bare).is_some_and(|s| {
+                s.caps().remote && (super::collect::refused_now(&e) || s.refused(bare).is_some())
+            }),
             text: format!("could not install {}: {e}", bare.display()),
             edited: false,
         })?;
@@ -1543,6 +1548,16 @@ impl UpgradeProbe for Upgrade {
 
     fn layer_outdated(&self, cbz: &Path, row: &Generation) -> bool {
         Upgrade::layer_outdated(self, cbz, row)
+    }
+
+    /// The main sidecar, or beside one a reader edited, the layer
+    /// ([`Upgrade::install_for_edited`]).
+    fn upgrade_dest(&self, cbz: &Path, rel: &str) -> Option<PathBuf> {
+        if self.judge(cbz, rel).1 != Verdict::Edited {
+            return bunko_library::sidecar::sibling(cbz, ".mokuro");
+        }
+        let layer = self.edited_main_layer()?;
+        super::owed::listed_sidecar_paths(cbz, &layer.sidecar_suffix()).map(|(plain, _)| plain)
     }
 }
 

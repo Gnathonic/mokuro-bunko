@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use bunko_core::Config;
 use bunko_core::config::LibraryBackend;
 use bunko_remote::Backend as _;
-use bunko_remote::fake::FakeBackend;
+use bunko_remote::fake::{FakeBackend, FakeOp};
+use bunko_server::admin::ocr::OcrAdmin as _;
 use bunko_server::app::{ServeOptions, Services, start_library_services};
 use tokio_util::sync::CancellationToken;
 
@@ -648,5 +649,83 @@ async fn ocr_running_turns_the_cloud_feed_to_its_active_interval() {
         || node(&fake, "Series/Vol 2.mokuro").is_some(),
     )
     .await;
+    server.stop().await;
+}
+
+/// The provider refuses every sidecar and every `series.json` for good. One refusal of each
+/// is kept, and the scans and compiles that follow send neither again: each used to be made,
+/// staged and refused anew every time. The admin's retry sends both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let fake = fake_library();
+    let refuse = |e: Option<bunko_remote::BErr>| {
+        for ending in [".mokuro", "series.json"] {
+            fake.refuse_uploads(ending, e.clone());
+        }
+    };
+    refuse(Some(bunko_remote::BErr::Fatal("no access".into())));
+    let opts = ServeOptions {
+        library_policy: Some(bunko_library::DebouncePolicy {
+            debounce: Duration::from_millis(100),
+            startup_delay: Duration::from_millis(50),
+            ..Default::default()
+        }),
+        ..options()
+    };
+    let server = Server::start_with(&base, &fake, Some(quick), |_| {}, opts).await;
+    let store = server.store();
+    let refused = || {
+        let ob = store.outbox().into_iter().filter(|o| o.state == "FAILED");
+        let mut dests: Vec<String> = ob.map(|o| o.dest).collect();
+        dests.sort();
+        dests
+    };
+    let both = ["Series/Vol 2.mokuro", "Series/series.json"];
+    let library = &server.services.library;
+    eventually("both refused", Duration::from_secs(60), || {
+        refused() == both
+            && node(&fake, "Series/Vol 1.webp").is_some()
+            && node(&fake, "Series/Vol 2.webp").is_some()
+            && !library.has_pending_pass()
+            && store.outbox_bytes() == 0
+    })
+    .await;
+    for _ in 0..3 {
+        library.recompile_all_now().await;
+    }
+    idle(&store).await;
+    let uploads = fake.calls(FakeOp::Upload);
+    for _ in 0..3 {
+        library.recompile_all_now().await;
+        idle(&store).await;
+        assert!(!library.has_pending_pass(), "it asks for the next one");
+    }
+    assert_eq!(fake.calls(FakeOp::Upload), uploads, "sent again unasked");
+    assert_eq!(refused(), both);
+
+    refuse(None);
+    let ocr = server.services.ocr.clone();
+    let (_, answer) = bunko_core::mem::spawn_blocking(move || {
+        let path = ["ocr", "failures", "retry"];
+        let c = Config::default();
+        ocr.other(&c, &http::Method::POST, &path, "", &serde_json::json!({}))
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(answer["cleared"], 1, "{answer}");
+    eventually("the OCR in the cloud", Duration::from_secs(30), || {
+        node(&fake, "Series/Vol 2.mokuro").is_some()
+    })
+    .await;
+    library.recompile_all_now().await;
+    eventually("series.json in the cloud", Duration::from_secs(30), || {
+        node(&fake, "Series/series.json").is_some()
+    })
+    .await;
+    assert_eq!(refused(), both, "the refused files are kept as they were");
     server.stop().await;
 }

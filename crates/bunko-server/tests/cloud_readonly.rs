@@ -999,21 +999,84 @@ fn no_lease(c: &mut bunko_remote::RemoteStoreConfig) {
 /// claim spools the archive before it is submitted, and the result lands in the cloud.
 #[test]
 fn local_claims_spool_the_cloud_archive_and_install_into_the_cloud() {
-    run_local_claim(false);
+    run_local_claim(Cloud::Takes);
 }
 
 /// The same, with the store refusing the install (it stopped): the claim goes back to
 /// the queue, the volume is neither lost nor recorded as failed.
 #[test]
 fn an_install_the_cloud_store_refuses_is_held() {
-    run_local_claim(true);
+    run_local_claim(Cloud::Stopped);
 }
 
-fn run_local_claim(refuse: bool) {
+/// The provider refuses the result for good. That volume is not read again, by no scan and
+/// after no restart, and it is listed as failed with the provider's answer. The admin's
+/// retry, which finds no failure record to clear, has it read again.
+#[test]
+fn a_result_the_cloud_refuses_for_good_waits_for_the_admin() {
+    run_local_claim(Cloud::Refuses);
+}
+
+/// What the cloud library does with a result.
+#[derive(Clone, Copy, PartialEq)]
+enum Cloud {
+    Takes,
+    /// The store stopped before it could tell.
+    Stopped,
+    /// The provider refuses the file for good.
+    Refuses,
+}
+
+/// A scheduler of this server's own OCR over the library at `layout`.
+fn local_sched(
+    layout: &bunko_core::StorageLayout,
+    clock: &Arc<bunko_sched::rate::ManualClock>,
+) -> Scheduler {
+    let mut s = settings(vec![primary()]);
+    s.local_processing = true;
+    Scheduler::new(
+        SchedDeps {
+            layout: layout.clone(),
+            db: None,
+            facts: Arc::new(FileFacts),
+            locks: Arc::new(bunko_library::service::NoPathLocks),
+            clock: clock.clone(),
+            exec: Exec::Inline,
+            upgrade: None,
+            generator: "mokuro-bunko test".into(),
+            version: "0.8.0-test".into(),
+        },
+        s,
+    )
+}
+
+/// Its processor comes up: what it is sent.
+fn local_up(sched: &mut Scheduler) -> tokio::sync::mpsc::UnboundedReceiver<Op> {
+    let (tx, ops) = tokio::sync::mpsc::unbounded_channel();
+    let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
+        "engines": ocr_common::ENGINES,
+        "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"}],
+        "engine_revisions": ocr_common::current_revisions(ocr_common::ENGINES),
+    }))
+    .unwrap();
+    sched.handle(Msg::LocalUp {
+        ops: tx,
+        catalog,
+        host: bunko_proto::HostInfo {
+            cpu: "Test CPU".into(),
+            backend: "cpu".into(),
+            ..Default::default()
+        },
+    });
+    ops
+}
+
+fn run_local_claim(cloud: Cloud) {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("storage");
     let (fake, lib) = fake_library();
-    bunko_server::storage::testing::register_tuned(&base, fake, Some(no_lease));
+    bunko_server::storage::testing::register_tuned(&base, fake.clone(), Some(no_lease));
     let config = cloud_config(base.clone(), true);
     let layout = config.storage.layout();
     layout.ensure_directories().unwrap();
@@ -1031,44 +1094,13 @@ fn run_local_claim(refuse: bool) {
 
     let t0 = ocr_common::t0();
     let clock = Arc::new(bunko_sched::rate::ManualClock::new(t0));
-    let mut s = settings(vec![primary()]);
-    s.local_processing = true;
-    let mut sched = Scheduler::new(
-        SchedDeps {
-            layout: layout.clone(),
-            db: None,
-            facts: Arc::new(FileFacts),
-            locks: Arc::new(bunko_library::service::NoPathLocks),
-            clock: clock.clone(),
-            exec: Exec::Inline,
-            upgrade: None,
-            generator: "mokuro-bunko test".into(),
-            version: "0.8.0-test".into(),
-        },
-        s,
-    );
+    let mut sched = local_sched(&layout, &clock);
     sched.handle(Msg::Tick);
     // The census: only the un-OCR'd volume is owed.
     let owed: Vec<String> = sched.owed.volumes.keys().cloned().collect();
     assert_eq!(owed, ["Series/Vol 2.cbz"]);
 
-    let (tx, mut ops) = tokio::sync::mpsc::unbounded_channel();
-    let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
-        "engines": ocr_common::ENGINES,
-        "detectors": ["ppocr-manga"],
-        "devices": [{"id": "cpu", "label": "CPU"}],
-        "engine_revisions": ocr_common::current_revisions(ocr_common::ENGINES),
-    }))
-    .unwrap();
-    sched.handle(Msg::LocalUp {
-        ops: tx,
-        catalog,
-        host: bunko_proto::HostInfo {
-            cpu: "Test CPU".into(),
-            backend: "cpu".into(),
-            ..Default::default()
-        },
-    });
+    let mut ops = local_up(&mut sched);
     clock.set(t0 + 1.0);
     sched.handle(Msg::Tick);
     let mut sent = Vec::new();
@@ -1117,7 +1149,11 @@ fn run_local_claim(refuse: bool) {
         .expect("the claim is held");
     assert!(sched.claims[&job].spool.is_some(), "pinned while claimed");
 
-    if refuse {
+    if cloud == Cloud::Refuses {
+        let no = bunko_remote::BErr::Fatal("no access to this folder".into());
+        remote.backend().refuse_uploads(".mokuro", Some(no));
+    }
+    if cloud == Cloud::Stopped {
         // The store stops at STAGED, where the op is already in the outbox: the gate
         // is shut first, so the worker cannot send it before the store has stopped.
         remote.set_lease_gate(Arc::new(|| false));
@@ -1160,7 +1196,69 @@ fn run_local_claim(refuse: bool) {
     );
     assert!(sched.claims.is_empty(), "the claim ended");
     assert!(sched.failures.is_empty(), "no failure recorded");
-    if !refuse {
+    if cloud == Cloud::Refuses {
+        const VOL: &str = "Series/Vol 2.cbz";
+        assert!(remote.wait_outbox_idle(Duration::from_secs(20)));
+        // Scans, hours apart: the processor is sent nothing.
+        let sent = |ops: &mut tokio::sync::mpsc::UnboundedReceiver<Op>| {
+            std::iter::from_fn(|| ops.try_recv().ok())
+                .filter(|o| matches!(o, Op::Volume(_)))
+                .count()
+        };
+        let waits = |sched: &mut Scheduler, from: f64| {
+            for i in 1..4 {
+                clock.set(t0 + from + 7200.0 * f64::from(i));
+                sched.handle(Msg::Tick);
+            }
+            assert!(sched.claims.is_empty());
+            assert!(sched.failures.is_empty(), "no record of a failure");
+            let failed = sched.failed_list();
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0]["volume"], "Vol 2");
+            assert_eq!(failed[0]["refused"], true);
+            let error = failed[0]["error"].as_str().unwrap();
+            assert!(error.contains("no access to this folder"), "{error}");
+        };
+        waits(&mut sched, 0.0);
+        assert_eq!(sent(&mut ops), 0, "read again");
+        let kept = |r: &bunko_remote::RemoteStore<FakeBackend>| {
+            r.outbox()
+                .iter()
+                .filter(|o| o.state == "FAILED" && o.dest == "Series/Vol 2.mokuro")
+                .count()
+        };
+        assert_eq!(kept(&remote), 1);
+
+        // The same after a restart.
+        drop(sched);
+        drop((remote, handle, _mount, store));
+        bunko_server::storage::testing::register_tuned(&base, fake, Some(no_lease));
+        let (store, _mount, handle) = bunko_server::storage::open_library_store(&config, &layout)
+            .unwrap()
+            .unwrap();
+        assert!(handle.wait_steady(Duration::from_secs(20)));
+        let remote = handle.fake_store().unwrap().clone();
+        let layout = layout.with_library_root(store.root());
+        let mut sched = local_sched(&layout, &clock);
+        let mut ops = local_up(&mut sched);
+        waits(&mut sched, 30_000.0);
+        assert_eq!(sent(&mut ops), 0, "read again after a restart");
+
+        // Another volume's retry is not this one's.
+        remote.backend().refuse_uploads(".mokuro", None);
+        assert_eq!(sched.retry_failed(Some("Series/Vol 9.cbz")).unwrap(), 0);
+        waits(&mut sched, 60_000.0);
+        assert_eq!(sent(&mut ops), 0);
+        assert_eq!(sched.retry_failed(Some(VOL)).unwrap(), 1);
+        clock.set(t0 + 90_000.0);
+        sched.handle(Msg::Tick);
+        assert_eq!(sent(&mut ops), 1, "read again when asked");
+        assert!(sched.failed_list().is_empty());
+        // The refused file and its bytes are kept as they were.
+        assert_eq!(kept(&remote), 1);
+        return;
+    }
+    if cloud == Cloud::Takes {
         assert!(!sched.owed.volumes.contains_key("Series/Vol 2.cbz"));
         assert!(remote.wait_outbox_idle(Duration::from_secs(20)));
         let node = remote

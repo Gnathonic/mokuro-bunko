@@ -86,15 +86,25 @@ pub struct WriteIntent {
     pub mode: Mode,
     pub origin: Origin,
     pub durability: Durability,
+    /// The bytes are what an OCR job made. If the store refuses them for good, the job is
+    /// not run again by itself ([`LibraryStore::refused`]).
+    pub ocr_result: bool,
 }
 
 impl WriteIntent {
     pub fn new(mode: Mode, origin: Origin, durability: Durability) -> Self {
         WriteIntent {
             mode,
+            ocr_result: matches!(origin, Origin::Ocr { .. }),
             origin,
             durability,
         }
+    }
+
+    /// The same write, of bytes an OCR job made.
+    pub fn ocr_result(mut self) -> Self {
+        self.ocr_result = true;
+        self
     }
 
     /// What a plain `rename` into a store means (spec §3.4).
@@ -238,6 +248,17 @@ pub trait LibraryStore: Send + Sync + 'static {
     /// claims nothing there and the upgrade census skips it until the merge ends.
     fn merge_busy(&self, _p: &Path) -> bool {
         false
+    }
+    /// The store took an OCR result for exactly `p`, its provider refused it for good, and
+    /// nothing was written there since: the provider's answer. The same work would only be
+    /// refused again, until [`Self::release_refused`].
+    fn refused(&self, _p: &Path) -> Option<String> {
+        None
+    }
+    /// The refused writes at the paths `which` picks may be tried again, also after a
+    /// restart. How many there were.
+    fn release_refused(&self, _which: &dyn Fn(&Path) -> bool) -> io::Result<usize> {
+        Ok(0)
     }
     /// Can a Sync write at `p` (a bridge PUT, MOVE, DELETE) reach the store now? `Err`
     /// is the error its publish would fail with (a remote store without the lease,

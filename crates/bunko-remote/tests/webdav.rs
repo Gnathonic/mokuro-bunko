@@ -1490,6 +1490,145 @@ async fn a_case_only_rename_is_a_removal_the_listing_explains() {
     assert_eq!(stats(&s), ["Other/a/b.txt"]);
 }
 
+/// What Bunko overtakes itself leaves the outbox over `backend`: written again, deleted,
+/// moved, with their folder too. After the first rounds and after three times as many the
+/// same few writes wait for their echo, and one poll settles those.
+fn overtaken_writes_are_settled(backend: WebDavBackend) {
+    use bunko_store::{LibraryStore, fs};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cloud/s");
+    let root = dir.join("library");
+    let mut cfg = bunko_remote::RemoteStoreConfig::new(&root, dir.clone(), "mokuro-reader");
+    cfg.disk = bunko_remote::disk::DiskProbe::roomy();
+    cfg.lease = false;
+    cfg.mount_id = 9;
+    // No echo until it is asked for.
+    cfg.poll_active = std::time::Duration::from_secs(3600);
+    cfg.poll_idle = cfg.poll_active;
+    let store = bunko_remote::RemoteStore::open_shared(cfg, Arc::new(backend)).unwrap();
+    let _mount = bunko_store::mount(store.clone() as Arc<dyn LibraryStore>);
+    let wait = std::time::Duration::from_secs(30);
+    assert!(store.wait_steady(wait), "{:?}", store.engine_state());
+    let at = |rel: &str| root.join(rel);
+    let round = |i: usize| {
+        let put = |rel: &str, what: &str| {
+            fs::write(at(rel), format!("{what} {i:04}")).unwrap();
+        };
+        put("S/v.webp", "first");
+        put("S/v.webp", "second");
+        put("S/d.webp", "deleted");
+        fs::remove_file(at("S/d.webp")).unwrap();
+        put("S/m.webp", "moved");
+        fs::rename(at("S/m.webp"), at("S/n.webp")).unwrap();
+        fs::remove_file(at("S/n.webp")).unwrap();
+        let (c, d) = (format!("C{i}"), format!("D{i}"));
+        fs::create_dir(at(&c)).unwrap();
+        put(&format!("{c}/v.webp"), "with its folder");
+        fs::rename(at(&c), at(&d)).unwrap();
+        put(&format!("{d}/w.webp"), "with its folder");
+        fs::remove_dir_all(at(&d)).unwrap();
+    };
+    let files = || std::fs::read_dir(dir.join("outbox")).unwrap().count();
+    fs::create_dir(at("S")).unwrap();
+    for (from, to) in [(0, 3), (3, 12)] {
+        (from..to).for_each(round);
+        let left: Vec<String> = store.outbox().into_iter().map(|o| o.dest).collect();
+        assert_eq!((left, files()), (vec!["S/v.webp".to_string()], 1), "{to}");
+        let until = std::time::Instant::now() + wait;
+        while !store.outbox().is_empty() {
+            assert!(std::time::Instant::now() < until, "{:?}", store.outbox());
+            store.feed().poll_now();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!((files(), store.echoes_waiting()), (0, 0));
+        let last = format!("second {:04}", to - 1);
+        assert_eq!(fs::read(at("S/v.webp")).unwrap(), last.as_bytes());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overtaken_writes_leave_the_outbox() {
+    for cas in [true, false] {
+        let s = Server::start().await;
+        let b = WebDavBackend::connect(WebDavConfig {
+            disable_cas: !cas,
+            ..s.cfg()
+        });
+        let b = b.await.unwrap();
+        bunko_core::mem::spawn_blocking(move || overtaken_writes_are_settled(b))
+            .await
+            .unwrap();
+    }
+}
+
+/// The same over rclone, which has no conditional requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs BUNKO_LIVE_RCLONE (the rclone binary)"]
+async fn live_rclone_overtaken_writes_leave_the_outbox() {
+    let Ok(rclone) = std::env::var("BUNKO_LIVE_RCLONE") else {
+        eprintln!("BUNKO_LIVE_RCLONE not set; skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let served = dir.path().join("served");
+    std::fs::create_dir_all(served.join("mokuro-reader")).unwrap();
+    let (_kill, port) = serve_rclone(&rclone, &served).await;
+    let b = WebDavBackend::connect(rclone_cfg(port, &dir.path().join("state")))
+        .await
+        .unwrap();
+    bunko_core::mem::spawn_blocking(move || overtaken_writes_are_settled(b))
+        .await
+        .unwrap();
+}
+
+/// A running `rclone serve webdav`, killed with the test.
+struct Rclone(std::process::Child);
+
+impl Drop for Rclone {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `rclone serve webdav` of the folder `served`, and its port, once it answers.
+async fn serve_rclone(rclone: &str, served: &Path) -> (Rclone, u16) {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let server = std::process::Command::new(rclone)
+        .args(["serve", "webdav"])
+        .arg(served)
+        .args(["--addr", &format!("127.0.0.1:{port}")])
+        .args(["--config", "/dev/null"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("rclone starts");
+    let server = Rclone(server);
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    (server, port)
+}
+
+fn rclone_cfg(port: u16, state: &Path) -> WebDavConfig {
+    WebDavConfig {
+        url: format!("http://127.0.0.1:{port}/"),
+        username: "u".into(),
+        password: "p".into(),
+        folder: "mokuro-reader".into(),
+        allow_http: true,
+        allow_bunko_backend_for_tests: false,
+        state_dir: state.to_path_buf(),
+        disable_cas: false,
+    }
+}
+
 /// rclone's `serve webdav` (Go's `x/net/webdav`) cuts a listing short when an entry
 /// vanishes between its readdir and its stat, and the driver's own staged uploads
 /// (PUT to a temporary name, MOVE into place) make exactly that happen. While one
@@ -1519,44 +1658,9 @@ async fn live_rclone_cut_listings_remove_nothing() {
     }
     std::fs::create_dir_all(lib.join(".bunko")).unwrap();
     stable.insert(".bunko".to_string());
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let mut server = std::process::Command::new(&rclone)
-        .args(["serve", "webdav"])
-        .arg(dir.path().join("served"))
-        .args(["--addr", &format!("127.0.0.1:{port}")])
-        .args(["--config", "/dev/null"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("rclone starts");
-    struct Kill<'a>(&'a mut std::process::Child);
-    impl Drop for Kill<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let _kill = Kill(&mut server);
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    let (_kill, port) = serve_rclone(&rclone, &dir.path().join("served")).await;
     let state = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let cfg = |i: usize| WebDavConfig {
-        url: format!("http://127.0.0.1:{port}/"),
-        username: "u".into(),
-        password: "p".into(),
-        folder: "mokuro-reader".into(),
-        allow_http: true,
-        allow_bunko_backend_for_tests: false,
-        state_dir: state[i].path().to_path_buf(),
-        disable_cas: false,
-    };
+    let cfg = |i: usize| rclone_cfg(port, state[i].path());
     let b = WebDavBackend::connect(cfg(0)).await.unwrap();
     eprintln!("probe: {:?}", b.probe());
     // No conditional requests on this server: uploads are staged.

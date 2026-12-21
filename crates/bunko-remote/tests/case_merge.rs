@@ -1669,3 +1669,31 @@ fn a_write_bunko_queued_for_the_loser_lands_in_the_winner() {
         t.s().conflicts()
     );
 }
+
+/// A merge moves files Bunko uploaded a moment ago, and removes their folder. Its steps are
+/// no later operation of Bunko on those files: they wait for their echoes as before.
+#[test]
+fn a_merge_settles_no_waiting_write() {
+    for (name, make) in profiles() {
+        // Some providers push their changes: the echoes would be here before the merge is.
+        let t = T::new(
+            make().without_push(),
+            &[("Kingdom/Vol 1.cbz", b"one"), ("kingdom/Vol 2.cbz", b"two")],
+        );
+        t.steady();
+        fs::write(t.abs("kingdom/Vol 3.cbz"), b"three").unwrap();
+        fs::write(t.abs("kingdom/Vol 2.webp"), b"cover").unwrap();
+        let waiting = |t: &T| {
+            let ob = t.s().outbox();
+            assert!(ob.iter().all(|o| o.state == "COMMITTED"), "{name}: {ob:?}");
+            ob.into_iter().map(|o| o.id).collect::<Vec<_>>()
+        };
+        let before = waiting(&t);
+        assert_eq!(before.len(), 2, "{name}");
+        t.policy();
+        t.wait_merges(1);
+        assert!(t.at("kingdom").is_none(), "{name}");
+        assert_eq!(t.bytes("Kingdom/Vol 3.cbz").unwrap(), b"three", "{name}");
+        assert_eq!(waiting(&t), before, "{name}");
+    }
+}

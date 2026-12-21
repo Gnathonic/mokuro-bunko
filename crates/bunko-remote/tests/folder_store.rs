@@ -492,3 +492,51 @@ fn an_own_delete_stays_deleted_when_a_walk_from_before_it_applies() {
     assert!(!fs::exists(t.abs("S/v.cbz")));
     assert!(fs::exists(t.abs("S/keep.cbz")));
 }
+
+/// Files written again, deleted and moved, alone and with their folder, within moments of
+/// each other on a real folder, with only its watcher to tell of them. The outbox is empty a
+/// little later, after the first round and after three more, and every file has its last
+/// bytes.
+#[test]
+fn a_burst_of_overtaken_writes_leaves_nothing_in_the_outbox() {
+    let t = T::new(&[("S/seed.cbz", b"zip")]);
+    let outbox = t.state_dir().join("outbox");
+    let round = |round: usize| {
+        for i in 0..10 {
+            let put = |rel: String, what: &str| {
+                fs::write(t.abs(&rel), format!("{what} {round} {i}")).unwrap();
+            };
+            put(format!("S/v{i}.cbz"), "first");
+            put(format!("S/v{i}.cbz"), "second");
+            put(format!("S/d{i}.cbz"), "deleted");
+            fs::remove_file(t.abs(&format!("S/d{i}.cbz"))).unwrap();
+            put(format!("S/m{i}.cbz"), "moved");
+            let to = t.abs(&format!("S/moved{round}-{i}.cbz"));
+            fs::rename(t.abs(&format!("S/m{i}.cbz")), to).unwrap();
+            // Whole folders: only the folder's own removal or move is told of.
+            let c = format!("C{round}-{i}");
+            fs::create_dir(t.abs(&c)).unwrap();
+            put(format!("{c}/v.cbz"), "with its folder");
+            fs::rename(t.abs(&c), t.abs(&format!("D{c}"))).unwrap();
+            put(format!("D{c}/w.cbz"), "with its folder");
+            fs::remove_dir_all(t.abs(&format!("D{c}"))).unwrap();
+        }
+    };
+    for (from, to) in [(0, 1), (1, 4)] {
+        (from..to).for_each(round);
+        wait_until("an empty outbox", || {
+            t.s().outbox().is_empty() && std::fs::read_dir(&outbox).unwrap().next().is_none()
+        });
+        assert_eq!(t.s().echoes_waiting(), 0);
+        for i in 0..10 {
+            let on_disk = |f: String| std::fs::read_to_string(t.disk(&f)).unwrap();
+            let last = to - 1;
+            assert_eq!(on_disk(format!("S/v{i}.cbz")), format!("second {last} {i}"));
+            assert_eq!(
+                on_disk(format!("S/moved{last}-{i}.cbz")),
+                format!("moved {last} {i}")
+            );
+            assert!(!t.disk(&format!("S/d{i}.cbz")).exists());
+        }
+    }
+}

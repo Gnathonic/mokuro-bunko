@@ -117,6 +117,10 @@ impl<B: Backend> Core<B> {
         op.staged = Some(name);
         op.size = size;
         op.sha256 = Some(sha);
+        if w.ocr_result {
+            op.extra = Some(crate::outbox::OCR_RESULT.into());
+        }
+        op.staging = w.durability == Durability::Deferred;
         self.save_op(&op)?;
         op.state = OpState::Staged;
         self.save_op(&op)?;
@@ -510,6 +514,19 @@ impl<B: Backend> RemoteStore<B> {
                 )));
             }
         }
+        // The provider refused these very bytes there for good: taken, and not sent again
+        // until they change or the admin asks for another try.
+        if w.durability == Durability::Deferred
+            && let Some(op) = self.core.refused_already(&rel, &w.origin, &src)?
+        {
+            let _ = std::fs::remove_file(&src);
+            forget_staging(self);
+            return Ok(Published {
+                version: None,
+                sha256: op.sha256,
+                op: Some(OpId(op.id)),
+            });
+        }
         // §5.11: above `outbox_max_gb` a Deferred write is refused (507), so an
         // outage cannot fill the disk; the caller keeps its bytes.
         if w.durability == Durability::Deferred {
@@ -557,6 +574,8 @@ impl<B: Backend> RemoteStore<B> {
         forget_staging(self);
         match w.durability {
             Durability::Deferred => {
+                // On disk, and not in the index yet.
+                self.core.fail_at("SAVED")?;
                 let op = self.core.stage_deferred(op).map_err(no_room)?;
                 self.core.fail_at("STAGED")?;
                 Ok(Published {
@@ -646,8 +665,10 @@ impl<B: Backend> RemoteStore<B> {
             };
             self.core.emit_changes(&ch);
             op.dest = trel;
+            op.staging = true;
             if let Err(e) = self.core.save_op(&op) {
                 // Not lost for this run: it is sent to the new name all the same.
+                op.staging = false;
                 self.core.ops.lock().insert(op.id, op);
                 return Err(e);
             }

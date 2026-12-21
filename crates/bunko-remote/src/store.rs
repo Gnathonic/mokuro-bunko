@@ -551,6 +551,8 @@ pub(crate) struct Core<B: Backend> {
     pub root: PathBuf,
     pub ops: Arc<Mutex<BTreeMap<u64, Op>>>,
     pub seq: AtomicU64,
+    /// How often the outbox worker came round (tests wait for it).
+    pub rounds: AtomicU64,
     /// The id of the op the worker took (0: none); set and read under `ops`, so a
     /// newer write never supersedes the op being sent (outbox.rs `stage_deferred`).
     pub running: AtomicU64,
@@ -563,7 +565,8 @@ pub(crate) struct Core<B: Backend> {
     /// this, then the index.
     pub commit_gate: Arc<tokio::sync::RwLock<()>>,
     pub wake: tokio::sync::Notify,
-    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED).
+    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED), of versions an op
+    /// here made; an entry goes with its op. Locked last, after `ops`.
     pub echoed: Arc<Mutex<HashSet<(String, String)>>>,
     pub gate: Mutex<Option<Gate>>,
     pub fence: OnceLock<Fence>,
@@ -642,10 +645,15 @@ impl FeedState for LedgerFeed {
 
     fn is_own_echo(&self, pid: &str, parent_pid: Option<&str>, name: &str, cver: &str) -> bool {
         let echo = self.state.is_echo(pid, parent_pid, name, cver);
+        // Whose echo it is, the ledger says. The outbox hears of it only for a write that
+        // waits for it.
         if echo {
-            self.echoed
-                .lock()
-                .insert((pid.to_string(), cver.to_string()));
+            let ops = self.ops.lock();
+            if ops.values().any(|o| o.wrote(pid, cver)) {
+                self.echoed
+                    .lock()
+                    .insert((pid.to_string(), cver.to_string()));
+            }
         }
         echo
     }
@@ -1152,6 +1160,7 @@ impl<B: Backend> RemoteStore<B> {
             root: cfg.root.clone(),
             ops,
             seq: AtomicU64::new(0),
+            rounds: AtomicU64::new(0),
             running: AtomicU64::new(0),
             exec: tokio::sync::Mutex::new(()),
             commit_gate,
@@ -1290,6 +1299,24 @@ impl<B: Backend> RemoteStore<B> {
     /// Every op in the outbox, by `seq`.
     pub fn outbox(&self) -> Vec<OpSummary> {
         self.core.ops.lock().values().map(OpSummary::from).collect()
+    }
+
+    /// How many echoes stand for writes that wait for them (tests: never more than those).
+    #[doc(hidden)]
+    pub fn echoes_waiting(&self) -> usize {
+        self.core.echoed.lock().len()
+    }
+
+    /// How often the outbox worker came round (tests).
+    #[doc(hidden)]
+    pub fn worker_rounds(&self) -> u64 {
+        self.core.rounds.load(Ordering::Acquire)
+    }
+
+    /// Have the outbox worker come round now (tests).
+    #[doc(hidden)]
+    pub fn wake_worker(&self) {
+        self.core.wake.notify_one();
     }
 
     /// Wait (blocking) until no op is waiting to commit; `false` on timeout.
@@ -1598,7 +1625,14 @@ impl<B: Backend> RemoteStore<B> {
                 budget: None,
             },
             outbox: Part {
-                bytes: self.core.outbox_bytes(),
+                // The files that are there, whatever the state of their ops.
+                bytes: std::fs::read_dir(self.cfg.dir.join("outbox")).map_or(0, |d| {
+                    d.flatten()
+                        .filter_map(|f| f.metadata().ok())
+                        .filter(std::fs::Metadata::is_file)
+                        .map(|m| m.len())
+                        .sum()
+                }),
                 budget: Some(b.outbox_max),
             },
             outbox_hold: b.outbox_hold,
@@ -2237,6 +2271,15 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
 
     fn merge_busy(&self, p: &Path) -> bool {
         RemoteStore::merge_busy(self, p)
+    }
+
+    fn refused(&self, p: &Path) -> Option<String> {
+        self.core.refused_ocr(&self.rel(p).ok()?)
+    }
+
+    fn release_refused(&self, which: &dyn Fn(&Path) -> bool) -> io::Result<usize> {
+        self.core
+            .release_refused(|o| which(&self.core.abs(&o.dest)))
     }
 
     /// A Sync write needs the lease fence open (§9.2): otherwise the error its

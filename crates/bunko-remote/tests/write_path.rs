@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker, MarkerState};
-use bunko_remote::{Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
+use bunko_remote::{BErr, Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
 use bunko_store::{
     Durability, Health, LibraryStore, Mode, MountGuard, Origin, WatchEvent, WriteIntent, fs,
 };
@@ -39,6 +39,7 @@ struct Rec {
     submissions: Mutex<Vec<(PathBuf, Vec<u8>)>>,
     moved: Mutex<Vec<(PathBuf, PathBuf)>>,
     removed: Mutex<Vec<PathBuf>>,
+    sidecars: Mutex<Vec<PathBuf>>,
 }
 
 impl CloudHooks for Rec {
@@ -50,7 +51,9 @@ impl CloudHooks for Rec {
     fn removed(&self, path: &Path, _is_dir: bool) {
         self.removed.lock().push(path.to_path_buf());
     }
-    fn sidecar_overwritten(&self, _path: &Path) {}
+    fn sidecar_overwritten(&self, path: &Path) {
+        self.sidecars.lock().push(path.to_path_buf());
+    }
     fn series_submission(&self, dir: &Path, bytes: &[u8]) -> SubmissionResult {
         self.submissions
             .lock()
@@ -2573,4 +2576,658 @@ fn release_waits_for_the_operation_in_flight() {
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
     assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
     writer.join().unwrap();
+}
+
+// ---- receipts: an uploaded write waits for its echo, or for Bunko's own next operation ---
+
+/// Every provider's shape: opaque ids or paths as ids, versions kept or replaced. None
+/// pushes: no echo arrives until a test asks for a poll.
+fn every_provider() -> Vec<(&'static str, FakeBackend)> {
+    vec![
+        ("drive", FakeBackend::drive_like()),
+        ("onedrive", FakeBackend::onedrive_like()),
+        (
+            "mega",
+            FakeBackend::mega_like().replace_keeps_old().without_push(),
+        ),
+        ("webdav cas", FakeBackend::webdav_cas()),
+        ("webdav plain", FakeBackend::webdav_plain()),
+        ("folder", FakeBackend::folder_like().without_push()),
+    ]
+}
+
+/// The providers whose files are known by their path.
+fn by_path(provider: &str) -> bool {
+    provider.starts_with("webdav") || provider == "folder"
+}
+
+/// Run `f` for every provider, side by side; report every one that fails, not the first
+/// only.
+fn on_every_provider(f: impl Fn(&str, T) + Sync) {
+    let f = &f;
+    let failed: Vec<&str> = std::thread::scope(|s| {
+        let runs: Vec<_> = every_provider()
+            .into_iter()
+            .map(|(what, fake)| {
+                let run = s.spawn(move || {
+                    let t = T::new(fake, &[("S/", b"")]);
+                    t.wait_steady();
+                    f(what, t);
+                });
+                (what, run)
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|(what, run)| run.join().is_err().then_some(what))
+            .collect()
+    });
+    assert!(failed.is_empty(), "failed on {failed:?}");
+}
+
+const TOO_LARGE: BErr = BErr::TooLarge;
+
+impl T {
+    fn state_db(&self) -> rusqlite::Connection {
+        let c = rusqlite::Connection::open(self.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        c.busy_timeout(WAIT).unwrap();
+        c
+    }
+
+    fn rows(&self, sql: &str) -> i64 {
+        self.state_db().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn outbox_dir(&self) -> PathBuf {
+        self.tmp.path().join("cloud/s/outbox")
+    }
+
+    fn outbox_files(&self) -> usize {
+        std::fs::read_dir(self.outbox_dir()).map_or(0, |d| d.count())
+    }
+
+    /// The files with a receipt, in the order they were taken in. Each has its row and its
+    /// bytes, and there is no other of either.
+    fn receipts(&self) -> Vec<String> {
+        let ob = self.s().outbox();
+        assert!(ob.iter().all(|o| o.state == "COMMITTED"), "{ob:?}");
+        assert_eq!(self.rows("SELECT COUNT(*) FROM outbox"), ob.len() as i64);
+        assert_eq!(self.outbox_files(), ob.len(), "{ob:?}");
+        ob.into_iter().map(|o| o.dest).collect()
+    }
+
+    /// The outbox worker has looked at all there is now, twice over.
+    fn worker_looks(&self) {
+        let n = self.s().worker_rounds();
+        wait_until("the worker's rounds", || {
+            self.s().wake_worker();
+            self.s().worker_rounds() > n + 2
+        });
+    }
+
+    fn put(&self, rel: &str, bytes: &[u8]) {
+        fs::write(self.abs(rel), bytes).unwrap();
+    }
+}
+
+#[test]
+fn a_replaced_write_is_settled_by_the_write_that_replaced_it() {
+    on_every_provider(|what, t| {
+        t.put("S/v.cbz", b"first");
+        assert_eq!(t.receipts(), ["S/v.cbz"], "{what}");
+        for i in 0..4 {
+            t.put("S/v.cbz", format!("again {i}").as_bytes());
+            // No echo has come: only the newest waits for one.
+            assert_eq!(t.receipts(), ["S/v.cbz"], "{what}, {i}");
+        }
+        assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"again 3");
+        assert_eq!(t.remote_bytes("S/v.cbz").unwrap(), b"again 3");
+        t.sync_feed();
+        wait_until("the echo", || t.s().outbox().is_empty());
+        assert!(t.receipts().is_empty(), "{what}");
+    });
+}
+
+#[test]
+fn a_deleted_write_is_settled_by_the_delete() {
+    on_every_provider(|what, t| {
+        t.put("S/v.cbz", b"first");
+        t.put("S/other.cbz", b"other");
+        fs::remove_file(t.abs("S/v.cbz")).unwrap();
+        assert_eq!(t.receipts(), ["S/other.cbz"], "{what}");
+        assert!(t.remote_bytes("S/v.cbz").is_none());
+    });
+}
+
+/// A path is free again after a move: what is written there next is another object, though
+/// a provider without ids gives it the same one. Neither is settled for the other.
+#[test]
+fn a_moved_write_is_settled_by_the_move_and_a_later_file_of_its_name_is_not() {
+    on_every_provider(|what, t| {
+        t.put("S/v.cbz", b"first");
+        fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+        assert!(t.receipts().is_empty(), "{what}: {:?}", t.receipts());
+        assert_eq!(t.remote_bytes("S/w.cbz").unwrap(), b"first");
+        // The name again, the same bytes even.
+        t.put("S/v.cbz", b"first");
+        fs::rename(t.abs("S/w.cbz"), t.abs("S/x.cbz")).unwrap();
+        fs::remove_file(t.abs("S/x.cbz")).unwrap();
+        assert_eq!(t.receipts(), ["S/v.cbz"], "{what}");
+        fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+        assert!(t.receipts().is_empty(), "{what}");
+    });
+}
+
+#[test]
+fn writes_in_a_folder_are_settled_by_its_move_and_its_delete() {
+    on_every_provider(|what, t| {
+        for how in ["move", "delete"] {
+            fs::create_dir(t.abs("S/In")).unwrap();
+            fs::create_dir(t.abs("S/In/Deep")).unwrap();
+            fs::create_dir(t.abs("S/Inner")).unwrap();
+            t.put("S/In/a.cbz", b"a");
+            t.put("S/In/Deep/b.cbz", b"b");
+            // A name that begins like the folder's is not in it.
+            t.put("S/Inner/c.cbz", b"c");
+            t.put("S/d.cbz", b"d");
+            match how {
+                "move" => fs::rename(t.abs("S/In"), t.abs("S/Out")).unwrap(),
+                _ => fs::remove_dir_all(t.abs("S/In")).unwrap(),
+            }
+            let mut left = t.receipts();
+            left.sort();
+            assert_eq!(left, ["S/Inner/c.cbz", "S/d.cbz"], "{what}, {how}");
+            let b = t.remote_bytes("S/Out/Deep/b.cbz");
+            assert_eq!(b.as_deref(), (how == "move").then_some(&b"b"[..]), "{what}");
+            fs::remove_dir_all(t.abs("S/Inner")).unwrap();
+            fs::remove_file(t.abs("S/d.cbz")).unwrap();
+            let _ = fs::remove_dir_all(t.abs("S/Out"));
+            assert!(t.receipts().is_empty(), "{what}, {how}");
+        }
+    });
+}
+
+/// The order that counts is the one the writes reached the provider in, not the one they
+/// were taken in: here the older op is the later write.
+#[test]
+fn the_order_of_the_commits_decides_not_the_order_of_staging() {
+    on_every_provider(|what, t| {
+        t.gate(false);
+        let any = Mode::Replace { base: None };
+        let p = t.publish("S/v.webp", b"queued first", deferred(Origin::Thumbs, any));
+        t.put("S/v.webp", b"sent first");
+        let ids = |t: &T| t.s().outbox().iter().map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!(ids(&t).len(), 2, "{what}");
+        t.gate(true);
+        t.idle();
+        assert_eq!(t.remote_bytes("S/v.webp").unwrap(), b"queued first");
+        assert_eq!(ids(&t), [p.op.unwrap().0], "{what}");
+        assert_eq!(t.outbox_files(), 1, "{what}");
+    });
+}
+
+/// A later operation that fails, that is only queued, or whose row could not be written
+/// says nothing about the write before it.
+#[test]
+fn an_operation_that_does_not_go_through_settles_nothing() {
+    on_every_provider(|what, t| {
+        t.put("S/v.webp", b"first");
+        let first = t.s().outbox()[0].id;
+        let kept = |why: &str| {
+            t.worker_looks();
+            let ob = t.s().outbox();
+            let it = ob.iter().find(|o| o.id == first);
+            assert!(
+                it.is_some_and(|o| o.state == "COMMITTED"),
+                "{what}, {why}: {ob:?}"
+            );
+            let bytes = std::fs::read(t.outbox_dir().join(first.to_string()));
+            assert_eq!(bytes.unwrap(), b"first", "{what}, {why}");
+        };
+        t.fake.fail_next(FakeOp::Upload, TOO_LARGE);
+        fs::write(t.abs("S/v.webp"), b"refused").unwrap_err();
+        kept("a refused write");
+        t.fake.fail_next(FakeOp::Update, BErr::InvalidName);
+        fs::rename(t.abs("S/v.webp"), t.abs("S/w.webp")).unwrap_err();
+        kept("a refused move");
+        for op in [FakeOp::Trash, FakeOp::DeletePermanent] {
+            t.fake.fail_next(op, BErr::Fatal("no".into()));
+        }
+        fs::remove_file(t.abs("S/v.webp")).unwrap_err();
+        kept("a refused delete");
+        t.gate(false);
+        let any = Mode::Replace { base: None };
+        t.publish("S/v.webp", b"queued", deferred(Origin::Thumbs, any));
+        kept("a queued write");
+        // It is sent, and the outbox cannot record that it was.
+        let db = t.state_db();
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON outbox WHEN NEW.state = 'COMMITTED' \
+             BEGIN SELECT RAISE(FAIL, 'full'); END",
+        )
+        .unwrap();
+        t.gate(true);
+        wait_until("the queued write", || {
+            t.remote_bytes("S/v.webp").as_deref() == Some(b"queued")
+        });
+        kept("a write that is not on record");
+        db.execute_batch("DROP TRIGGER full").unwrap();
+    });
+}
+
+/// Gone before Bunko's delete reached it: that was somebody else's doing, and says nothing
+/// of what became of the write.
+#[test]
+fn a_file_that_was_gone_already_settles_nothing() {
+    on_every_provider(|what, t| {
+        t.put("S/v.cbz", b"first");
+        t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz"));
+        let _ = fs::remove_file(t.abs("S/v.cbz"));
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{what}");
+        assert_eq!(t.receipts(), ["S/v.cbz"], "{what}");
+    });
+}
+
+/// A replace that lands while its answer is lost is found by its content at the next try.
+/// That look settles nothing; the write itself waits for its echo.
+#[test]
+fn a_write_found_landed_settles_nothing() {
+    on_every_provider(|what, t| {
+        t.put("S/v.cbz", b"first");
+        // The provider has the second version, and the answer never came.
+        let fake = t.fake.clone();
+        let cut = Arc::new(AtomicBool::new(false));
+        let once = cut.clone();
+        t.fake.set_call_hook(Some(Arc::new(move |op: FakeOp| {
+            if op == FakeOp::Upload && !once.swap(true, Ordering::AcqRel) {
+                fake.reader_put(&format!("{FOLDER}/S/v.cbz"), b"second");
+                fake.fail_next(FakeOp::Upload, BErr::Transient("cut".into()));
+            }
+        })));
+        let put = fs::write(t.abs("S/v.cbz"), b"second");
+        t.fake.set_call_hook(None);
+        assert!(cut.load(Ordering::Acquire));
+        // Without a checksum to compare there is no telling, and the write is sent again.
+        if t.fake.calls(FakeOp::Upload) == 2 {
+            put.unwrap();
+            assert_eq!(t.receipts(), ["S/v.cbz", "S/v.cbz"], "{what}");
+        }
+    });
+}
+
+/// Another file came to the path by somebody else's hand. Where a file is its path, Bunko's
+/// next operation there is on that other file. A provider's id is the same file still.
+#[test]
+fn a_path_somebody_else_wrote_to_is_not_taken_for_the_same_file() {
+    on_every_provider(|what, t| {
+        t.put("S/v.cbz", b"first");
+        t.fake
+            .reader_put(&format!("{FOLDER}/S/v.cbz"), b"a reader's own");
+        t.sync_feed();
+        t.worker_looks();
+        let before = t.receipts();
+        fs::remove_file(t.abs("S/v.cbz")).unwrap();
+        if by_path(what) {
+            assert_eq!(before, ["S/v.cbz"], "{what}");
+            assert_eq!(t.receipts(), before, "{what}");
+        }
+        // The same folder's name, and another folder.
+        fs::create_dir(t.abs("S/In")).unwrap();
+        t.put("S/In/w.cbz", b"first");
+        t.fake.reader_delete(&format!("{FOLDER}/S/In"));
+        t.fake.reader_mkdir(&format!("{FOLDER}/S/In"));
+        t.fake
+            .reader_put(&format!("{FOLDER}/S/In/w.cbz"), b"a reader's own");
+        t.sync_feed();
+        t.worker_looks();
+        let before = t.receipts();
+        // Drive has told of the write itself by now, and it is settled by that.
+        assert_eq!(before.is_empty(), what == "drive", "{what}: {before:?}");
+        fs::remove_dir_all(t.abs("S/In")).unwrap();
+        assert_eq!(t.receipts(), before, "{what}");
+    });
+}
+
+/// Where a replace makes a new file and removes the old one after it, the write is settled
+/// by that removal, and only when the provider has done it.
+#[test]
+fn an_old_version_that_stays_keeps_its_receipt() {
+    let t = T::new(
+        FakeBackend::mega_like().replace_keeps_old().without_push(),
+        &[("S/", b"")],
+    );
+    t.wait_steady();
+    t.put("S/v.cbz", b"first");
+    let refuse = |e: BErr| {
+        for op in [FakeOp::Trash, FakeOp::DeletePermanent] {
+            t.fake.fail_next(op, e.clone());
+        }
+    };
+    refuse(BErr::Fatal("no".into()));
+    t.put("S/v.cbz", b"second");
+    assert_eq!(t.receipts().len(), 2);
+    // Not now: the worker removes it a little later, and that settles it.
+    refuse(BErr::Transient("busy".into()));
+    t.put("S/v.cbz", b"third");
+    t.idle();
+    wait_until("the late removal", || t.s().outbox().len() == 2);
+    assert_eq!(t.receipts(), ["S/v.cbz", "S/v.cbz"]);
+    assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"third");
+}
+
+/// The ledger, not the receipt, says whose an echo is: one that comes after its receipt was
+/// settled is Bunko's own still. No hook hears of it, nothing is announced, and nothing is
+/// remembered of it.
+#[test]
+fn an_echo_that_comes_after_its_receipt_is_still_bunkos_own() {
+    on_every_provider(|what, t| {
+        let sidecar = |n: u8| format!("{{\"version\":\"0.2.1\",\"n\":{n}}}").into_bytes();
+        t.put("S/v.mokuro", &sidecar(1));
+        t.put("S/v.mokuro", &sidecar(2));
+        t.put("S/x.mokuro", &sidecar(3));
+        fs::rename(t.abs("S/x.mokuro"), t.abs("S/y.mokuro")).unwrap();
+        t.put("S/z.mokuro", &sidecar(4));
+        fs::remove_file(t.abs("S/z.mokuro")).unwrap();
+        assert_eq!(t.receipts(), ["S/v.mokuro"], "{what}");
+        assert_eq!(t.s().echoes_waiting(), 0, "{what}");
+        t.events();
+        t.fake.duplicate_deliveries(true);
+        t.sync_feed();
+        assert_eq!(t.events(), vec![], "{what}");
+        assert!(t.hooks.moved.lock().is_empty() && t.hooks.removed.lock().is_empty());
+        assert!(t.hooks.sidecars.lock().is_empty(), "{what}");
+        wait_until("the echo", || t.s().outbox().is_empty());
+        assert_eq!(t.s().echoes_waiting(), 0, "{what}");
+        assert_eq!(fs::read(t.abs("S/v.mokuro")).unwrap(), sidecar(2));
+        assert_eq!(fs::read(t.abs("S/y.mokuro")).unwrap(), sidecar(3));
+        assert!(!fs::exists(t.abs("S/z.mokuro")));
+    });
+}
+
+/// What is left does not grow with the number of writes, before any echo and after them.
+#[test]
+fn three_times_the_writes_leave_no_more_behind() {
+    on_every_provider(|what, t| {
+        let round = |i: usize| {
+            let body = |s: &str| format!("{s} {i:04}").into_bytes();
+            t.put("S/v.cbz", &body("one"));
+            t.put("S/v.cbz", &body("two"));
+            fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+            fs::remove_file(t.abs("S/w.cbz")).unwrap();
+            fs::create_dir(t.abs("R")).unwrap();
+            t.put("R/a.cbz", &body("a"));
+            t.put("R/b.cbz", &body("b"));
+            let q = format!("Q{i}");
+            fs::rename(t.abs("R"), t.abs(&q)).unwrap();
+            t.put(&format!("{q}/a.cbz"), &body("c"));
+            fs::remove_dir_all(t.abs(&q)).unwrap();
+            t.put("catalog.json", &body("{}"));
+            let any = Mode::Replace { base: None };
+            t.publish("S/v.webp", &body("cover"), deferred(Origin::Thumbs, any));
+            t.idle();
+        };
+        let mut left = Vec::new();
+        for (from, to) in [(0, 3), (3, 12)] {
+            (from..to).for_each(round);
+            let waiting = t.receipts();
+            t.sync_feed();
+            wait_until("the echoes", || t.s().outbox().is_empty());
+            left.push((waiting, t.receipts(), t.s().echoes_waiting()));
+        }
+        assert_eq!(left[0].0, ["catalog.json", "S/v.webp"], "{what}");
+        assert_eq!(left[0], left[1], "{what}");
+        assert_eq!((left[1].1.len(), left[1].2), (0, 0), "{what}");
+    });
+}
+
+// ---- refused writes --------------------------------------------------------------------
+
+fn refusal() -> BErr {
+    BErr::Fatal("no such thing here".into())
+}
+
+impl T {
+    fn refused(&self, rel: &str) -> Option<String> {
+        LibraryStore::refused(&**self.s(), &self.abs(rel))
+    }
+
+    /// Publish and wait for what comes of it, with the provider refusing it for good.
+    fn publish_refused(&self, rel: &str, bytes: &[u8], w: WriteIntent) {
+        self.fake.fail_next(FakeOp::Upload, refusal());
+        self.publish(rel, bytes, w);
+        self.idle();
+    }
+
+    fn failed(&self) -> usize {
+        let ob = self.s().outbox();
+        ob.iter().filter(|o| o.state == "FAILED").count()
+    }
+}
+
+/// A refused OCR result stands for exactly its file, also after a restart, until something
+/// else lands there or it is released; and neither of those is forgotten at a restart, when
+/// the write that overtook it has long left the outbox.
+#[test]
+fn a_refused_ocr_result_stands_until_it_is_overtaken_or_released() {
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    let restart = |t: &mut T| {
+        t.stop();
+        t.start();
+        t.wait_steady();
+    };
+    let new = || deferred(ocr(), Mode::CreateNew);
+    t.publish_refused("S/v.mokuro", b"ocr", new());
+    let why = t.refused("S/v.mokuro").unwrap();
+    assert!(why.contains("no such thing here"), "{why}");
+    for other in [
+        "S/w.mokuro",
+        "S/v.fast.mokuro",
+        "S/v.mokuro.gz",
+        "S",
+        "v.mokuro",
+    ] {
+        assert_eq!(t.refused(other), None, "{other}");
+    }
+    restart(&mut t);
+    assert_eq!(t.refused("S/v.mokuro"), Some(why));
+    // Released: on record, and the row and its bytes are still there.
+    let v = t.abs("S/v.mokuro");
+    let s = t.s().clone();
+    assert_eq!(s.release_refused(&|p| p != v).unwrap(), 0);
+    assert_eq!(s.release_refused(&|p| p == v).unwrap(), 1);
+    drop(s);
+    assert_eq!(t.refused("S/v.mokuro"), None);
+    restart(&mut t);
+    assert_eq!(t.refused("S/v.mokuro"), None);
+    assert_eq!((t.failed(), t.outbox_files()), (1, 1));
+    // Refused again, then a write lands, and its receipt goes.
+    t.publish_refused("S/v.mokuro", b"ocr", new());
+    assert!(t.refused("S/v.mokuro").is_some());
+    t.put("S/v.mokuro", b"a reader's");
+    assert_eq!(t.refused("S/v.mokuro"), None);
+    fs::remove_file(t.abs("S/v.mokuro")).unwrap();
+    assert_eq!(t.refused("S/v.mokuro"), None);
+    restart(&mut t);
+    assert_eq!(t.refused("S/v.mokuro"), None);
+    assert_eq!((t.failed(), t.outbox_files()), (2, 2));
+}
+
+/// An upgrade's result is a direct write: refused, its caller hears it, and the store
+/// remembers it as an OCR result. A file Bunko only renames is no OCR result.
+#[test]
+fn a_refused_upgrade_stands_too_and_a_refused_rename_does_not() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.mokuro", b"old")]);
+    t.wait_steady();
+    let sync = |mode| WriteIntent::new(mode, Origin::Upgrade, Durability::Sync);
+    let refused = |rel: &str, w: WriteIntent| {
+        t.fake.fail_next(FakeOp::Upload, refusal());
+        let src = t.local("up", b"new");
+        fs::publish(&src, t.abs(rel), &w).unwrap_err();
+    };
+    refused("S/v.mokuro", sync(Mode::Replace { base: None }));
+    assert_eq!(t.refused("S/v.mokuro"), None);
+    refused(
+        "S/v.mokuro",
+        sync(Mode::Replace { base: None }).ocr_result(),
+    );
+    assert!(t.refused("S/v.mokuro").is_some());
+    refused("S/w.mokuro", sync(Mode::CreateNew));
+    assert_eq!(t.refused("S/w.mokuro"), None);
+}
+
+/// Bytes the outbox itself lost are not the provider's word on the file.
+#[test]
+fn bytes_that_changed_in_the_outbox_are_no_refusal() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    t.gate(false);
+    let p = t.publish("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
+    let staged = t.outbox_dir().join(p.op.unwrap().0.to_string());
+    std::fs::write(staged, b"other bytes").unwrap();
+    t.gate(true);
+    t.idle();
+    assert_eq!(t.failed(), 1);
+    assert_eq!(t.refused("S/v.mokuro"), None);
+}
+
+#[test]
+fn an_unchanged_refused_file_is_not_staged_again() {
+    for (rel, origin) in [
+        ("S/v.webp", Origin::Thumbs),
+        ("S/series.json", Origin::Compiler),
+    ] {
+        let mut t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let any = || deferred(origin.clone(), Mode::Replace { base: None });
+        t.publish_refused(rel, b"{\"n\":1}", any());
+        let uploads = || t.fake.calls(FakeOp::Upload);
+        let n = uploads();
+        for _ in 0..3 {
+            t.publish(rel, b"{\"n\":1}", any());
+            t.idle();
+        }
+        assert_eq!((uploads(), t.failed(), t.outbox_files()), (n, 1, 1));
+        assert_eq!(t.s().conflicts().len(), 1);
+        // Another file's bytes, or another maker's, are not this one's.
+        t.publish_refused("S/other.webp", b"{\"n\":1}", any());
+        assert_eq!(uploads(), n + 1, "{rel}");
+        // Changed: sent. Refused again, that is what stands now.
+        t.publish_refused(rel, b"{\"n\":2}", any());
+        t.publish(rel, b"{\"n\":2}", any());
+        t.idle();
+        assert_eq!(uploads(), n + 2, "{rel}");
+        // The bytes in the outbox are damaged: nothing is held back for them.
+        let last = t.s().outbox().last().unwrap().id;
+        std::fs::write(t.outbox_dir().join(last.to_string()), b"{\"n\":0}").unwrap();
+        t.publish_refused(rel, b"{\"n\":2}", any());
+        assert_eq!(uploads(), n + 3, "{rel}");
+        // Asked for: sent, once, also after a restart.
+        let s = t.s().clone();
+        assert!(s.release_refused(&|_| true).unwrap() > 0);
+        drop(s);
+        let sent = uploads();
+        t.stop();
+        t.start();
+        t.wait_steady();
+        t.publish(rel, b"{\"n\":2}", any());
+        t.idle();
+        assert_eq!(t.fake.calls(FakeOp::Upload), sent + 1, "{rel}");
+        assert_eq!(t.remote_bytes(rel).unwrap(), b"{\"n\":2}");
+    }
+}
+
+/// A was refused, then B landed. A again is a change of the file, however long ago B left
+/// the outbox and whatever was restarted since.
+#[test]
+fn going_back_to_refused_bytes_after_another_write_landed_is_sent() {
+    for way in ["at once", "receipt gone", "restarted", "moved", "deleted"] {
+        let mut t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let any = || deferred(Origin::Thumbs, Mode::Replace { base: None });
+        t.publish_refused("S/v.webp", b"A", any());
+        t.publish("S/v.webp", b"B", any());
+        t.idle();
+        match way {
+            "receipt gone" | "restarted" => {
+                t.sync_feed();
+                wait_until("the echo", || t.s().outbox().len() == 1);
+            }
+            "moved" => fs::rename(t.abs("S/v.webp"), t.abs("S/w.webp")).unwrap(),
+            "deleted" => fs::remove_file(t.abs("S/v.webp")).unwrap(),
+            _ => {}
+        }
+        if way == "restarted" {
+            t.stop();
+            t.start();
+            t.wait_steady();
+        }
+        t.publish("S/v.webp", b"A", any());
+        t.idle();
+        assert_eq!(t.remote_bytes("S/v.webp").unwrap(), b"A", "{way}");
+        assert_eq!(fs::read(t.abs("S/v.webp")).unwrap(), b"A", "{way}");
+    }
+}
+
+/// The write that is on its way counts too: A refused, B waiting, A again must end with A.
+#[test]
+fn refused_bytes_after_a_waiting_change_are_staged() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    let any = || deferred(Origin::Thumbs, Mode::Replace { base: None });
+    t.publish_refused("S/v.webp", b"A", any());
+    t.gate(false);
+    t.publish("S/v.webp", b"B", any());
+    t.publish("S/v.webp", b"A", any());
+    assert_eq!(fs::read(t.abs("S/v.webp")).unwrap(), b"A");
+    t.gate(true);
+    t.idle();
+    assert_eq!(t.remote_bytes("S/v.webp").unwrap(), b"A");
+    assert_eq!(fs::read(t.abs("S/v.webp")).unwrap(), b"A");
+}
+
+// ---- the outbox folder ------------------------------------------------------------------
+
+#[test]
+fn the_disk_report_counts_the_outbox_files_that_are_there() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    t.put("S/v.cbz", &[7; 1000]);
+    t.publish_refused(
+        "S/v.webp",
+        &[7; 500],
+        deferred(Origin::Thumbs, Mode::CreateNew),
+    );
+    assert_eq!(t.s().disk_report().outbox.bytes, 1500);
+    // What waits for the provider is another figure: nothing does.
+    assert_eq!(t.s().outbox_bytes(), 0);
+    t.sync_feed();
+    wait_until("the echo", || t.s().disk_report().outbox.bytes == 500);
+}
+
+/// With a row unread nobody knows which files no write names: every one is kept.
+#[test]
+fn a_start_that_cannot_read_every_row_deletes_no_outbox_file() {
+    // A row of a later version, and one the table cannot give at all.
+    for damage in ["state = 'LATER'", "size = 'many'"] {
+        let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+        t.wait_steady();
+        t.gate(false);
+        for name in ["a", "b"] {
+            let w = deferred(ocr(), Mode::CreateNew);
+            t.publish(&format!("S/{name}.mokuro"), name.as_bytes(), w);
+        }
+        t.stop();
+        let sql = format!("UPDATE outbox SET {damage} WHERE dest = 'S/a.mokuro'");
+        assert_eq!(t.state_db().execute(&sql, []).unwrap(), 1);
+        std::fs::write(t.outbox_dir().join("9999"), b"no row").unwrap();
+        t.start();
+        assert_eq!(t.outbox_files(), 3, "{damage}");
+        t.stop();
+        // Read in full again, the start sweeps as ever.
+        t.state_db()
+            .execute("DELETE FROM outbox WHERE dest = 'S/a.mokuro'", [])
+            .unwrap();
+        t.start();
+        assert_eq!(t.outbox_files(), 1, "{damage}");
+    }
 }

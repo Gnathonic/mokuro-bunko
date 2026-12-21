@@ -49,10 +49,24 @@
 //! Status file's is dropped (its writer writes it again), any other is a `lost-write`
 //! conflict.
 //!
+//! **Receipts.** A COMMITTED put keeps its row and its bytes until the feed brings its echo
+//! (CONFIRMED). No echo ever names a version Bunko itself replaced, moved or removed before
+//! the feed got to it, so that later operation settles the write too (`Core::settle`): once
+//! it went through at the provider and is on record, in the order the operations ran, and
+//! only for exactly the same object. What cannot be told for certain waits, at most until
+//! the next start, which drops every COMMITTED row. Whose an echo is, the ledger says, with
+//! or without a receipt.
+//!
+//! **Refused writes.** A FAILED write of Bunko's own stands for its file until a later
+//! operation of Bunko commits there or the admin asks for another try (`Op::refused`). While
+//! it stands, the OCR that made it is not run again ([`bunko_store::LibraryStore::refused`]),
+//! and the same cover or compiled file is not staged again.
+//!
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
 //! root `.mokuro-queue.json` (a 0.8 pre-release's status writer; queue file v2 writes
 //! none) are dropped whatever their state, with the conflicts they left: none is ever
-//! sent, and the lease holder's series-file sink deletes the file itself.
+//! sent, and the lease holder's series-file sink deletes the file itself. Files no row
+//! names go, unless a row could not be read.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -192,6 +206,13 @@ impl OpState {
     }
 }
 
+/// `Op::extra` of an upgrade's write whose bytes an OCR job made.
+pub(crate) const OCR_RESULT: &str = "ocr";
+/// `Op::extra` of a refused write that no longer stands for its file: a later operation
+/// of this Bunko there committed, or the admin asked for another try. The row and its
+/// bytes stay as they are.
+const RELEASED: &str = "released";
+
 fn origin_str(o: &Origin) -> String {
     match o {
         Origin::Compiler => "compiler".into(),
@@ -249,12 +270,16 @@ pub(crate) struct Op {
     pub created_at: i64,
     /// Not persisted: a Sync op found UPLOADING at startup is only looked up.
     pub reconcile_only: bool,
+    /// Not persisted: saved, and not marked in the index yet ([`Core::stage_deferred`]).
+    /// The worker leaves it: a marker set after the op was sent would never be cleared.
+    pub staging: bool,
     /// Not persisted: overwrites of foreign versions so far.
     pub overwrites: u32,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
     pub group: Option<String>,
-    /// The merge step's own fields (JSON, `merge.rs`).
+    /// The merge step's own fields (JSON, `merge.rs`). On a write outside a merge:
+    /// [`OCR_RESULT`] or [`RELEASED`].
     pub extra: Option<String>,
 }
 
@@ -288,6 +313,7 @@ impl Op {
             superseded_pid: None,
             created_at: now_ms(),
             reconcile_only: false,
+            staging: false,
             overwrites: 0,
             group: None,
             extra: None,
@@ -309,6 +335,34 @@ impl Op {
         self.kind == OpKind::Put
             && self.durability == Durability::Deferred
             && matches!(self.origin, Origin::Compiler | Origin::Status)
+    }
+
+    /// Bunko made this file and the provider refused it for good; its bytes are kept,
+    /// and nothing has overtaken it or released it since ([`RELEASED`]).
+    fn refused(&self) -> bool {
+        self.group.is_none()
+            && self.kind == OpKind::Put
+            && self.state == OpState::Failed
+            && matches!(
+                self.origin,
+                Origin::Ocr { .. } | Origin::Upgrade | Origin::Compiler | Origin::Thumbs
+            )
+            && self.extra.as_deref() != Some(RELEASED)
+    }
+
+    /// The bytes are what an OCR job made: the text of a volume, or its replacement by an
+    /// upgrade (not a file Bunko only copied or renamed, which is `Upgrade` too).
+    fn ocr_result(&self) -> bool {
+        match self.origin {
+            Origin::Ocr { .. } => true,
+            Origin::Upgrade => self.extra.as_deref() == Some(OCR_RESULT),
+            _ => false,
+        }
+    }
+
+    /// Its upload made this version.
+    pub(crate) fn wrote(&self, pid: &str, cver: &str) -> bool {
+        self.result_pid.as_deref() == Some(pid) && self.result_cver.as_deref() == Some(cver)
     }
 
     fn series_compile(&self) -> bool {
@@ -345,6 +399,12 @@ impl From<&Op> for OpSummary {
         }
     }
 }
+
+/// Uploaded writes that wait for their echo (COMMITTED), found just before an operation on
+/// the same objects: `(op, pid, version)`. When that operation is through, they are settled
+/// ([`Core::settle`]).
+#[derive(Default)]
+pub(crate) struct Receipts(Vec<(u64, Pid, String)>);
 
 /// The store stopped at a failpoint (a simulated crash).
 #[derive(Debug)]
@@ -588,11 +648,31 @@ impl<B: Backend> Core<B> {
         let _ = self.state.with("drop_op", |c| {
             c.execute("DELETE FROM outbox WHERE op_id = ?1", [op.op_id()])
         });
-        self.ops.lock().remove(&op.id);
+        let mut ops = self.ops.lock();
+        ops.remove(&op.id);
+        if let (Some(pid), Some(cver)) = (&op.result_pid, &op.result_cver)
+            && !ops.values().any(|o| o.wrote(pid, cver))
+        {
+            self.echoed.lock().remove(&(pid.clone(), cver.clone()));
+        }
     }
 
-    /// Every persisted op, by `seq`.
-    pub(crate) fn load_ops(&self) -> Vec<Op> {
+    /// The state in `op`'s row (`Ok(None)`: it has none).
+    fn row_state(&self, op: &Op) -> io::Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        self.state.with("row_state", |c| {
+            c.query_row(
+                "SELECT state FROM outbox WHERE op_id = ?1",
+                [op.op_id()],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    /// Every persisted op, by `seq`, and whether that is all of them (`false`: the table or
+    /// a row of it could not be read).
+    pub(crate) fn load_ops(&self) -> (Vec<Op>, bool) {
         self.state
             .with("load_ops", |c| {
                 let mut s = c.prepare(
@@ -635,12 +715,14 @@ impl<B: Backend> Core<B> {
                     ))
                 })?;
                 let mut out = Vec::new();
+                let mut all = true;
                 for row in rows {
                     let (seq, kind, dest, src, mode, origin, dur, base, (target, parent), staged, sha, size, state, (attempts, next_at, last_error), (rp, rc, sp), created, (group, extra)) = row?;
                     let (Some(kind), Some(dest), Some(state)) =
                         (OpKind::parse(&kind), RelPath::parse(&dest), OpState::parse(&state))
                     else {
                         tracing::warn!(seq, "outbox: unreadable op row skipped");
+                        all = false;
                         continue;
                     };
                     out.push(Op {
@@ -677,12 +759,13 @@ impl<B: Backend> Core<B> {
                         superseded_pid: sp,
                         created_at: created,
                         reconcile_only: false,
+                        staging: false,
                         overwrites: 0,
                         group,
                         extra,
                     });
                 }
-                Ok(out)
+                Ok((out, all))
             })
             .unwrap_or_default()
     }
@@ -955,7 +1038,18 @@ impl<B: Backend> Core<B> {
     /// under the same lock: it is then left superseded, never saved again. Saved again,
     /// it came back without its bytes, and failed at UPLOADING for good ("the staged
     /// bytes cannot be read", attempts 0).
-    pub(crate) fn stage_deferred(&self, mut op: Op) -> io::Result<Op> {
+    pub(crate) fn stage_deferred(&self, op: Op) -> io::Result<Op> {
+        let id = op.id;
+        let staged = self.mark_staged(op);
+        // After an error too: the op is in the outbox, and is sent.
+        if let Some(o) = self.ops.lock().get_mut(&id) {
+            o.staging = false;
+        }
+        self.wake.notify_one();
+        staged
+    }
+
+    fn mark_staged(&self, mut op: Op) -> io::Result<Op> {
         if op.coalesces() {
             // Taken out of the map under the lock the worker takes an op under: an
             // op is either superseded here or sent, never both (its bytes go with
@@ -1013,8 +1107,164 @@ impl<B: Backend> Core<B> {
         if let Some(c) = change {
             self.emit_changes(&[c]);
         }
-        self.wake.notify_one();
         Ok(op)
+    }
+
+    // ---- receipts: uploaded writes that wait for their echo --------------------------------
+
+    /// The receipts `op` overtakes when it replaces, moves or removes the node `pid`, which
+    /// it found at version `cver`. Taken before the provider is asked, under `exec`.
+    ///
+    /// The same object: where the provider has ids, the id. Where a node's id is its path
+    /// (`path_ids`), another file may be there by now, so the version must be the receipt's
+    /// too.
+    fn receipts_of(&self, op: &Op, pid: &str, cver: Option<&str>) -> Receipts {
+        self.receipts(op, |p, c| {
+            p == pid && (!self.caps.path_ids || cver == Some(c))
+        })
+    }
+
+    /// [`Self::receipts_of`] for a move or removal of `node`, a folder with all that is in
+    /// it: a file belongs to it when the index holds the receipt's very version below the
+    /// folder, parent id by parent id. Anything else is left to its echo.
+    fn receipts_in(&self, op: &Op, node: &RNode) -> Receipts {
+        if !node.is_dir {
+            return self.receipts_of(op, &node.pid, Some(&node.cver));
+        }
+        let mut found = self.receipts(op, |_, _| true);
+        if !found.0.is_empty() {
+            let idx = self.index.lock();
+            found
+                .0
+                .retain(|(_, pid, cver)| idx.holds_below(pid, cver, &node.pid));
+        }
+        found
+    }
+
+    fn receipts(&self, op: &Op, same: impl Fn(&str, &str) -> bool) -> Receipts {
+        if op.group.is_some() {
+            // A merge settles its own steps.
+            return Receipts::default();
+        }
+        let ops = self.ops.lock();
+        Receipts(
+            ops.values()
+                .filter(|o| {
+                    o.id != op.id
+                        && o.group.is_none()
+                        && o.kind == OpKind::Put
+                        && o.state == OpState::Committed
+                })
+                .filter_map(|o| Some((o.id, o.result_pid.clone()?, o.result_cver.clone()?)))
+                .filter(|(_, p, c)| same(p, c))
+                .collect(),
+        )
+    }
+
+    /// `by` went through at the provider, on the objects `receipts` were found for: those
+    /// uploads are over, and nothing will ask for their bytes. Only when `by` is on record as
+    /// COMMITTED (a move or removal: its row is gone), and only the receipts still as they
+    /// were found. Under `exec`, as every run is.
+    ///
+    /// The evidence is Bunko's own operation, which is trusted as far as COMMITTED is: the
+    /// next start drops a COMMITTED row without asking either. A late echo of the old version
+    /// is known by its ledger row, which does not depend on the receipt
+    /// ([`crate::state::StateDb::is_echo`]).
+    fn settle(&self, by: &Op, receipts: Receipts) {
+        if receipts.0.is_empty() || by.state != OpState::Committed {
+            return;
+        }
+        let on_record = match self.row_state(by) {
+            Ok(Some(s)) => by.kind == OpKind::Put && s == OpState::Committed.as_str(),
+            Ok(None) => by.kind != OpKind::Put,
+            Err(_) => false,
+        };
+        if !on_record {
+            return;
+        }
+        for (id, pid, cver) in receipts.0 {
+            let same = self
+                .ops
+                .lock()
+                .get(&id)
+                .filter(|o| o.state == OpState::Committed && o.wrote(&pid, &cver))
+                .cloned();
+            if let Some(o) = same {
+                tracing::debug!(op = o.id, by = by.id, dest = %o.dest, "outbox: overtaken");
+                self.drop_op(&o, false);
+            }
+        }
+    }
+
+    // ---- refused writes --------------------------------------------------------------------
+
+    /// The write that stands for `dest`: the newest one the outbox has, whatever its state,
+    /// if it is a refused one.
+    fn standing_refusal(&self, dest: &RelPath) -> Option<Op> {
+        self.ops
+            .lock()
+            .values()
+            .rev()
+            .find(|o| o.group.is_none() && (o.dest == *dest || o.src.as_ref() == Some(dest)))
+            .filter(|o| o.refused())
+            .cloned()
+    }
+
+    /// The provider's answer to the OCR result for `dest` it refused for good, while that
+    /// refusal stands.
+    pub(crate) fn refused_ocr(&self, dest: &RelPath) -> Option<String> {
+        self.standing_refusal(dest)
+            .filter(Op::ocr_result)
+            .map(|o| o.last_error.unwrap_or_default())
+    }
+
+    /// The bytes in `src` are the ones the provider refused last at `dest`, and the outbox
+    /// still has them: staged again, they would only be refused again. A cover or a compiled
+    /// file only, which Bunko writes on every pass while it is missing.
+    pub(crate) fn refused_already(
+        &self,
+        dest: &RelPath,
+        origin: &Origin,
+        src: &Path,
+    ) -> io::Result<Option<Op>> {
+        if !matches!(origin, Origin::Compiler | Origin::Thumbs) {
+            return Ok(None);
+        }
+        let Some(op) = self.standing_refusal(dest).filter(|o| o.origin == *origin) else {
+            return Ok(None);
+        };
+        let same = |p: &Path| -> io::Result<bool> {
+            Ok(std::fs::metadata(p)?.len() == op.size && Some(digest_file(p)?.sha256) == op.sha256)
+        };
+        let kept = self
+            .staged_path(&op)
+            .is_some_and(|p| same(&p).unwrap_or(false));
+        Ok((kept && same(src)?).then_some(op))
+    }
+
+    /// The refused writes `which` picks no longer stand for their files. Rows and bytes stay.
+    /// How many there were; an error leaves the rest as they are.
+    pub(crate) fn release_refused(&self, which: impl Fn(&Op) -> bool) -> io::Result<usize> {
+        let found: Vec<Op> = {
+            let ops = self.ops.lock();
+            ops.values().filter(|o| o.refused()).cloned().collect()
+        };
+        // Asked with the ops free: the answer may need the index, which is locked first.
+        let mut n = 0;
+        for mut op in found.into_iter().filter(which) {
+            op.extra = Some(RELEASED.into());
+            self.save_op(&op)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// An operation of this Bunko commits at the paths `there`: what was refused there
+    /// before is history. On record before the operation is, whose own row may be gone soon.
+    fn outdate_refusals(&self, there: impl Fn(&RelPath) -> bool) {
+        if let Err(e) = self.release_refused(|o| there(&o.dest)) {
+            tracing::warn!("outbox: an older refusal still stands: {e}");
+        }
     }
 
     // ---- running ops ------------------------------------------------------------------
@@ -1305,7 +1555,7 @@ impl<B: Backend> Core<B> {
     /// content proof ([`StateDb::is_own_proven`](crate::state::StateDb::is_own_proven));
     /// anything else (a foreign file, a folder, a version a reader replaced since
     /// it was judged) goes to the provider trash, guarded by `if_cver` where the
-    /// provider has CAS. `Ok(true)`: deleted permanently.
+    /// provider has CAS. `Ok(false)`: it was in the trash already, by another hand.
     pub(crate) async fn discard_node(
         &self,
         pid: &str,
@@ -1327,11 +1577,11 @@ impl<B: Backend> Core<B> {
                         .backend
                         .trash(pid, cas.as_deref().or(if_cver))
                         .await
-                        .map(|_| false);
+                        .map(|()| true);
                 }
             }
         }
-        self.backend.trash(pid, if_cver).await.map(|_| false)
+        self.backend.trash(pid, if_cver).await.map(|()| true)
     }
 
     /// A compile can replace its own base or a Bunko version. A baseless
@@ -1527,6 +1777,10 @@ impl<B: Backend> Core<B> {
             op_id: op.op_id(),
             resume: None,
         };
+        let overtaken = target
+            .as_ref()
+            .map(|n| self.receipts_of(op, &n.pid, Some(&n.cver)))
+            .unwrap_or_default();
         let r = self
             .backend
             .upload(
@@ -1546,11 +1800,10 @@ impl<B: Backend> Core<B> {
                     return Ok(Some(self.corrupt_upload(op, node, target.is_none()).await));
                 }
                 let step = self.commit_put(op, node.clone(), &parent)?;
-                if let Some(old) = &target
-                    && old.pid != node.pid
-                    && !self.caps.atomic_replace
-                {
-                    self.supersede(op, old).await;
+                match &target {
+                    Some(old) if old.pid == node.pid => self.settle(op, overtaken),
+                    Some(old) if !self.caps.atomic_replace => self.supersede(op, old).await,
+                    _ => {}
                 }
                 Ok(Some(step))
             }
@@ -1620,6 +1873,8 @@ impl<B: Backend> Core<B> {
             return Step::Gave(io::Error::other(why));
         }
         if !gone {
+            // Not the provider's word on the file: the next write of it is sent.
+            op.extra = Some(RELEASED.into());
             return self.give_up(op, why);
         }
         tracing::warn!(op = op.id, dest = %op.dest, "outbox: a write is lost: {why}");
@@ -1690,6 +1945,7 @@ impl<B: Backend> Core<B> {
             op_id: op.op_id(),
             resume: None,
         };
+        let overtaken = self.receipts_of(op, &known.pid, Some(&known.cver));
         let r = self
             .backend
             .overwrite(
@@ -1732,7 +1988,9 @@ impl<B: Backend> Core<B> {
                     return Ok(Some(Some(self.corrupt_upload(op, node, false).await)));
                 }
                 let step = self.commit_put(op, node.clone(), parent)?;
-                if node.pid != known.pid && !self.caps.atomic_replace {
+                if node.pid == known.pid {
+                    self.settle(op, overtaken);
+                } else if !self.caps.atomic_replace {
                     self.supersede(op, &known).await;
                 }
                 Ok(Some(Some(step)))
@@ -1782,6 +2040,20 @@ impl<B: Backend> Core<B> {
     /// COMMITTED (§5.7 step 6): ledger, index, caches, event.
     pub(crate) fn commit_put(&self, op: &mut Op, node: RNode, parent: &str) -> Result<Step, Crash> {
         self.feed.own_write(&node.pid, false);
+        op.result_pid = Some(node.pid.clone());
+        op.result_cver = Some(node.cver.clone());
+        {
+            // From here on the feed may bring the echo (its ledger row is next): the version
+            // this op waits for, and none heard of before.
+            let mut ops = self.ops.lock();
+            if let Some(o) = ops.get_mut(&op.id) {
+                o.result_pid.clone_from(&op.result_pid);
+                o.result_cver.clone_from(&op.result_cver);
+            }
+            self.echoed
+                .lock()
+                .remove(&(node.pid.clone(), node.cver.clone()));
+        }
         let name = nfc(&node.name_raw);
         let sha = op.sha256.map(hex::encode);
         let _ = self.state.ledger_put(&LedgerRow {
@@ -1827,10 +2099,9 @@ impl<B: Backend> Core<B> {
         if op.series_compile() {
             self.state.resolve_series_create_races(&rel.to_string());
         }
+        self.outdate_refusals(|d| *d == op.dest || *d == rel);
         // Last: whoever waits for the op to stop being live sees all of the above.
         op.state = OpState::Committed;
-        op.result_pid = Some(node.pid.clone());
-        op.result_cver = Some(node.cver.clone());
         let _ = self.save_op(op);
         self.fail_at("COMMITTED")?;
         Ok(Step::Done(Published {
@@ -1853,13 +2124,16 @@ impl<B: Backend> Core<B> {
         if self.fail_at("SUPERSEDE_OLD").is_err() {
             return;
         }
+        let overtaken = self.receipts_of(op, &old.pid, None);
+        let mut removed = false;
         // An upgrade swap always trashes (D4); otherwise only a proven own version
         // is deleted permanently (D16, decided by `discard_node`).
         match self
             .discard_node(&old.pid, op.origin != Origin::Upgrade, None)
             .await
         {
-            Ok(_) => {
+            Ok(now) => {
+                removed = now;
                 let _ = self.state.ledger_trash(&old.pid);
             }
             Err(e) => match classify(&e) {
@@ -1886,6 +2160,9 @@ impl<B: Backend> Core<B> {
         }
         op.state = OpState::Committed;
         let _ = self.save_op(op);
+        if removed {
+            self.settle(op, overtaken);
+        }
     }
 
     // ---- Mkdir --------------------------------------------------------------------
@@ -2003,13 +2280,18 @@ impl<B: Backend> Core<B> {
         let new_parent =
             (node.parent.as_deref() != Some(parent.as_str())).then_some(parent.as_str());
         let new_name = (nfc(&node.name_raw) != name).then_some(name.as_str());
+        let moves = new_parent.is_some() || new_name.is_some();
         let window = self.commit_window().await;
+        let overtaken = self.receipts_in(op, &node);
         match self.backend.update(&pid, new_parent, new_name, None).await {
             Ok(n) => {
                 self.fail_at("uploaded")?;
-                let step = self.commit_move(op, &src, &pid, n).map(Some);
+                let step = self.commit_move(op, &src, &pid, n)?;
                 drop(window);
-                step
+                if moves {
+                    self.settle(op, overtaken);
+                }
+                Ok(Some(step))
             }
             Err(e) => {
                 drop(window);
@@ -2111,6 +2393,7 @@ impl<B: Backend> Core<B> {
                 is_dir: node.is_dir,
             });
         }
+        self.outdate_refusals(|d| under(d, src) || under(d, &dest));
         op.state = OpState::Committed;
         self.drop_op(op, true);
         self.fail_at("COMMITTED")?;
@@ -2143,15 +2426,23 @@ impl<B: Backend> Core<B> {
             .filter(|n| self.caps.cas_overwrite && !n.is_dir)
             .map(|n| n.cver.clone());
         let window = self.commit_window().await;
+        let overtaken = node
+            .as_ref()
+            .map(|n| self.receipts_in(op, n))
+            .unwrap_or_default();
         let r = self
             .discard_node(&pid, op.kind == OpKind::Delete, if_cver.as_deref())
             .await;
         match r {
             Ok(_) | Err(BErr::NotFound) => {
                 self.fail_at("uploaded")?;
-                let step = self.commit_trash(op, &pid, node).map(Some);
+                let step = self.commit_trash(op, &pid, node)?;
                 drop(window);
-                step
+                // Not when it was gone already: that was somebody else's doing.
+                if matches!(r, Ok(true)) {
+                    self.settle(op, overtaken);
+                }
+                Ok(Some(step))
             }
             Err(e) => {
                 drop(window);
@@ -2208,6 +2499,7 @@ impl<B: Backend> Core<B> {
                 is_dir,
             });
         }
+        self.outdate_refusals(|d| under(d, &op.dest));
         op.state = OpState::Committed;
         self.drop_op(op, true);
         self.fail_at("COMMITTED")?;
@@ -2244,11 +2536,12 @@ impl<B: Backend> Core<B> {
             .filter(|o| o.state == OpState::Committed)
             .cloned()
             .collect();
-        let mut echoed = self.echoed.lock();
         for mut op in committed {
-            if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver)
-                && echoed.remove(&(p.clone(), c.clone()))
-            {
+            let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver) else {
+                continue;
+            };
+            let echoed = self.echoed.lock().remove(&(p.clone(), c.clone()));
+            if echoed {
                 op.state = OpState::Confirmed;
                 self.drop_op(&op, false);
             }
@@ -2281,7 +2574,7 @@ impl<B: Backend> Core<B> {
                     }
                     continue;
                 }
-                if o.durability != Durability::Deferred || !o.state.live() {
+                if o.durability != Durability::Deferred || !o.state.live() || o.staging {
                     continue;
                 }
                 if gate && self.deps_done(o, &ops) {
@@ -2318,6 +2611,7 @@ impl<B: Backend> Core<B> {
                 return;
             }
             self.confirm_echoes().await;
+            self.rounds.fetch_add(1, Ordering::AcqRel);
             let Ok(next) = self.next_ready() else {
                 return;
             };
@@ -2393,7 +2687,7 @@ impl<B: Backend> Core<B> {
 
     /// Apply the startup table to the persisted ops and load the survivors.
     pub(crate) fn replay(&self) {
-        let ops = self.load_ops();
+        let (ops, all) = self.load_ops();
         let mut keep = std::collections::HashSet::new();
         let root_queue = ops.iter().filter(|o| is_root_queue_put(o)).count();
         if root_queue > 0 {
@@ -2461,7 +2755,11 @@ impl<B: Backend> Core<B> {
                 }
             }
         }
-        // Unreferenced outbox files.
+        // Unreferenced outbox files. With a row unread nobody knows which those are.
+        if !all {
+            tracing::warn!("outbox: its rows could not all be read; every file in it is kept");
+            return;
+        }
         if let Ok(rd) = std::fs::read_dir(self.outbox_dir()) {
             for f in rd.flatten() {
                 let name = f.file_name().to_string_lossy().into_owned();

@@ -124,6 +124,10 @@ pub fn normalize_level(value: &str) -> &'static str {
         .unwrap_or(DEFAULT_LEVEL)
 }
 
+/// A result the cloud library refused for good ([`super::owed::Blocked`]).
+const REASON_REFUSED: &str = "the cloud library refused the result; it is not tried again until \
+     an admin retries failed volumes, which runs this OCR again";
+
 /// `failure_reason(error)`.
 pub fn failure_reason(error: &Value) -> &'static str {
     let text = match error {
@@ -747,7 +751,11 @@ pub fn shape_status(
         }
         out.insert(
             "reason".into(),
-            json!(failure_reason(item.get("error").unwrap_or(&Value::Null))),
+            json!(if bunko_sched::py::truthy(item.get("refused")) {
+                REASON_REFUSED
+            } else {
+                failure_reason(item.get("error").unwrap_or(&Value::Null))
+            }),
         );
         if admin {
             out.extend(pick(&item, ADMIN_FAILED_KEYS));

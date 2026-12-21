@@ -755,3 +755,135 @@ async fn a_cloud_orphan_goes_to_the_trash_after_its_canonical_name_is_settled() 
         "nothing deleted for good"
     );
 }
+
+fn no_access() -> BErr {
+    BErr::Fatal("no access to this folder".into())
+}
+
+impl Cloud {
+    /// What a walk says of `rel` for `rows`, its volume judged afresh.
+    async fn owed(
+        &self,
+        rel: &str,
+        rows: Vec<bunko_core::generations::Generation>,
+    ) -> Option<bunko_server::ocr::owed::OwedVolume> {
+        self.judge(rel).await;
+        let (up, cbz) = (self.up(), self.lib(rel));
+        let library = self.services.core.layout.library();
+        blocking(move || {
+            let facts = bunko_server::ocr::types::FileFacts;
+            bunko_server::ocr::owed::compute(&library, &cbz, &rows, &facts, Some(&*up))
+        })
+        .await
+    }
+
+    /// The admin's retry, as far as the store has a part in it.
+    async fn release(&self) -> usize {
+        let store = self.store().clone();
+        blocking(move || bunko_store::LibraryStore::release_refused(&*store, &|_| true).unwrap())
+            .await
+    }
+}
+
+/// The provider refuses the new main sidecar for good, or the layer that goes beside a main
+/// a reader edited. The job is held, not failed, and the volume is not owed that upgrade
+/// again until the admin asks; then it is, and it goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgrade_the_provider_refused_waits_for_the_admin() {
+    use bunko_server::ocr::collect::Outcome;
+    let edited = {
+        let mut v: Value = serde_json::from_str(BUNKO_OLD).unwrap();
+        v["edited"] = serde_json::json!({"by": "mokuro-reader", "at": "2026-10-29T00:00:00Z"});
+        v.to_string()
+    };
+    for (main, dest) in [
+        (LEGACY, "Series/Vol 1.mokuro"),
+        (&*edited, "Series/Vol 1.hayai-nova.mokuro"),
+    ] {
+        let rel = "Series/Vol 1.cbz";
+        let fake = Arc::new(FakeBackend::drive_like());
+        library(&fake, main);
+        let cloud = Cloud::start(fake.clone()).await;
+        let primary = bunko_core::generations::default_generation("g-1");
+        let rows = || vec![primary.clone()];
+        let owed = cloud.owed(rel, rows()).await.unwrap();
+        assert!(owed.upgrade && owed.blocked.is_empty(), "{dest}: {owed:?}");
+
+        fake.refuse_uploads(".mokuro", Some(no_access()));
+        let job = || bunko_server::ocr::types::Job::upgrade(rel, &primary.id);
+        let run = |c| collect_job(c, job(), primary.clone(), hayai().into(), Some(c.up()));
+        let outcome = run(&cloud).await;
+        let Outcome::Held(reason) = &outcome else {
+            panic!("{dest}: held, not failed: {outcome:?}");
+        };
+        assert!(reason.contains("no access to this folder"), "{reason}");
+        assert_eq!(
+            cloud.cloud_bytes("Series/Vol 1.mokuro").as_deref(),
+            Some(main)
+        );
+        let owed = cloud.owed(rel, rows()).await.unwrap();
+        assert!(!owed.upgrade && owed.rows.is_empty(), "{dest}: {owed:?}");
+        assert_eq!(owed.blocked.len(), 1, "{dest}");
+        assert!(owed.blocked[0].upgrade, "{dest}");
+        assert!(owed.blocked[0].error.contains("no access to this folder"));
+
+        fake.refuse_uploads(".mokuro", None);
+        assert_eq!(cloud.release().await, 1);
+        let owed = cloud.owed(rel, rows()).await.unwrap();
+        assert!(owed.upgrade && owed.blocked.is_empty(), "{dest}: {owed:?}");
+        let outcome = run(&cloud).await;
+        assert!(matches!(outcome, Outcome::Installed(_)), "{outcome:?}");
+        assert!(cloud.cloud_bytes(dest).unwrap().contains("hayai-nova"));
+        assert!(cloud.owed(rel, rows()).await.is_none(), "{dest}");
+    }
+}
+
+/// A plain result that replaces Bunko's own older layer is a direct write too: refused, the
+/// layer waits for the admin. And a volume whose main text was refused has no main text: no
+/// upgrade is owed on it, whatever lies beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_result_is_never_taken_for_done() {
+    use bunko_server::ocr::collect::Outcome;
+    let primary = bunko_core::generations::default_generation("g-1");
+    let mut fast = bunko_core::generations::default_generation("g-2");
+    fast.name = "fast".into();
+    fast.primary = false;
+    let rows = || vec![primary.clone(), fast.clone()];
+    let ids = |v: &[bunko_server::ocr::owed::Blocked]| {
+        let id = |b: &bunko_server::ocr::owed::Blocked| (b.row.to_string(), b.upgrade);
+        v.iter().map(id).collect::<Vec<_>>()
+    };
+
+    let fake = Arc::new(FakeBackend::drive_like());
+    library(&fake, hayai());
+    let old = hayai().replacen(r#""revision":"#, r#""revision":0,"was":"#, 1);
+    fake.reader_put(
+        &format!("{ROOT}/Series/Vol 1.fast.mokuro"),
+        sealed(&old).as_bytes(),
+    );
+    // Its layer is Bunko's own and would be swapped in for an outdated main.
+    fake.reader_put(&format!("{ROOT}/Series/Vol 2.cbz"), &cbz(3));
+    fake.reader_put(
+        &format!("{ROOT}/Series/Vol 2.fast.mokuro"),
+        sealed(hayai()).as_bytes(),
+    );
+    let cloud = Cloud::start(fake.clone()).await;
+    let owed = cloud.owed("Series/Vol 1.cbz", rows()).await.unwrap();
+    assert_eq!(owed.rows, ["g-2".into()], "{owed:?}");
+    fake.refuse_uploads(".mokuro", Some(no_access()));
+
+    let outcome = collect(&cloud, "Series/Vol 1.cbz", fast.clone(), hayai().into()).await;
+    assert!(matches!(outcome, Outcome::Held(_)), "{outcome:?}");
+    let owed = cloud.owed("Series/Vol 1.cbz", rows()).await.unwrap();
+    assert!(owed.rows.is_empty() && !owed.upgrade, "{owed:?}");
+    assert_eq!(ids(&owed.blocked), [("g-2".to_string(), false)]);
+
+    // A new main text is taken first, and refused a moment later.
+    let outcome = collect(&cloud, "Series/Vol 2.cbz", primary.clone(), hayai().into()).await;
+    assert!(matches!(outcome, Outcome::Installed(_)), "{outcome:?}");
+    let store = cloud.store().clone();
+    assert!(blocking(move || store.wait_outbox_idle(Duration::from_secs(20))).await);
+    let owed = cloud.owed("Series/Vol 2.cbz", rows()).await.unwrap();
+    assert!(owed.rows.is_empty() && !owed.upgrade, "{owed:?}");
+    assert_eq!(ids(&owed.blocked), [("g-1".to_string(), false)]);
+}

@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A file Bunko uploads and then replaces, moves or deletes itself no longer stays in the
+  outbox.** Bunko keeps a copy of each upload until the library reports that upload back.
+  Of a file it changed again within moments, no report ever came, and the copy stayed on
+  the disk until the next restart. It now goes when Bunko's own later change of the same
+  file is through. An upload that somebody else changes directly in the library before the
+  report comes still waits for the next restart.
+- **A volume whose OCR the library refuses for good is no longer read over and over.** When
+  a library would not take the text of a volume (a folder Bunko may not write to, a name
+  it does not allow), every scan ran the same OCR again and kept one more copy. The volume
+  is now listed with the failed ones, with the library's answer. Once the cause is fixed,
+  **Retry failed volumes** runs that OCR again.
+- A cover or a `series.json` the library refused is not sent and kept again while it is
+  unchanged.
+- The Storage page's outbox figure counts every file in the outbox folder. It left out the
+  copies of uploaded and refused files.
+- A start that cannot read all records of the outbox no longer deletes the files that seem
+  to belong to none.
+- A `series.json` that a reader and Bunko wrote at almost the same moment could keep only
+  the reader's details until Bunko next had something to write there.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

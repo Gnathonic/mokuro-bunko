@@ -163,10 +163,13 @@ impl Scheduler {
     }
 
     /// An admin's "retry": drop the failure records of `rel` (every row's, any case) or
-    /// of every volume, so they are offered again at once, parked or not. Returns how
-    /// many volumes it cleared.
-    pub fn retry_failed(&mut self, rel: Option<&str>) -> usize {
+    /// of every volume, so they are offered again at once, parked or not. What the cloud
+    /// library refused for good is released too, on record before this returns: those
+    /// volumes are read again, and with no `rel` covers and compiled files are sent again as
+    /// well. Returns how many volumes it cleared.
+    pub fn retry_failed(&mut self, rel: Option<&str>) -> std::io::Result<usize> {
         let wanted = rel.map(bunko_library::pyunicode::casefold);
+        let unblocked = self.release_blocked(wanted.as_deref())?;
         let keys: Vec<String> = self
             .failures
             .keys()
@@ -177,8 +180,7 @@ impl Scheduler {
             })
             .cloned()
             .collect();
-        let mut volumes: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
+        let mut volumes: std::collections::HashSet<(String, String)> = unblocked;
         for key in &keys {
             if let Some(record) = self.failures.shift_remove(key) {
                 let field = |k: &str| {
@@ -193,6 +195,8 @@ impl Scheduler {
         }
         if !keys.is_empty() {
             self.save_failures();
+        }
+        if !volumes.is_empty() {
             self.log(format!(
                 "Cleared the OCR failures of {} volume(s) ({}): retry asked by an admin",
                 volumes.len(),
@@ -204,7 +208,60 @@ impl Scheduler {
                 self.start_scan();
             }
         }
-        volumes.len()
+        Ok(volumes.len())
+    }
+
+    /// [`Self::retry_failed`]'s part in the library's store: the refusals of the volume
+    /// `wanted` (casefolded; `None`: all) are released, and what they blocked is owed again.
+    /// The volumes, as `(series, volume)`.
+    fn release_blocked(
+        &mut self,
+        wanted: Option<&str>,
+    ) -> std::io::Result<std::collections::HashSet<(String, String)>> {
+        let library = self.library();
+        let Some(store) = bunko_store::store_for(&library) else {
+            return Ok(Default::default());
+        };
+        let asked =
+            |rel: &str| wanted.is_none_or(|want| bunko_library::pyunicode::casefold(rel) == want);
+        let released = std::cell::RefCell::new(std::collections::HashSet::new());
+        store.release_refused(&|path| {
+            // The volume the file is the OCR of, in its folder's listing (rule v1).
+            let volume = crate::ocr::types::rel_of(&library, path)
+                .and_then(|rel| crate::ocr::owed::volume_of(&library, &rel));
+            let mine = match &volume {
+                Some(rel) => asked(rel),
+                None => wanted.is_none(),
+            };
+            if mine && let Some(rel) = &volume {
+                let job = Job::new(rel, "");
+                released
+                    .borrow_mut()
+                    .insert((job.series().to_string(), job.volume().to_string()));
+            }
+            mine
+        })?;
+        let order: Vec<&str> = self.settings.rows.iter().map(|r| r.id.as_str()).collect();
+        for (rel, vol) in &mut self.owed.volumes {
+            if vol.blocked.is_empty() || !asked(rel) {
+                continue;
+            }
+            for b in std::mem::take(&mut vol.blocked) {
+                if b.upgrade {
+                    vol.upgrade = true;
+                } else if !vol.rows.contains(&b.row) {
+                    vol.rows.push(b.row);
+                }
+            }
+            vol.rows
+                .sort_by_key(|id| order.iter().position(|o| *o == &**id));
+        }
+        // The walk's judgement of the others may be older than the refusals.
+        let released = released.into_inner();
+        if !released.is_empty() && !self.stopping {
+            self.start_walk();
+        }
+        Ok(released)
     }
 
     /// `release_ocr_job`: give the claim back, recording nothing.
