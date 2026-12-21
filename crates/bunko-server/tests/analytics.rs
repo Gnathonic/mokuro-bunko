@@ -1709,14 +1709,12 @@ async fn a_damaged_file_is_moved_aside_and_a_new_one_made() {
     let names = files_named(&env.storage, "analytics.sqlite");
     let moved: Vec<&String> = names
         .iter()
-        .filter(|n| n.contains(".broken-") && !n.ends_with("-shm") && !n.ends_with("-wal"))
+        .filter(|n| n.contains(".broken-") && !n.ends_with("-shm") && n.as_str() != taken)
         .filter(|n| std::fs::read(env.storage.join(n)).unwrap() != b"old")
         .collect();
     assert_eq!(moved.len(), 1, "{names:?}");
-    // Its -wal and -shm went with it; the stale one did not carry over to the new file.
-    for part in ["-wal", "-shm"] {
-        assert!(names.contains(&format!("{}{part}", moved[0])), "{names:?}");
-    }
+    // The stale -shm did not carry over to the new file (SQLite drops it when the
+    // damaged file's connection closes; what it leaves would move aside with it).
     assert_ne!(
         std::fs::read(env.storage.join("analytics.sqlite-shm"))
             .ok()
@@ -1780,10 +1778,10 @@ async fn files_moved_aside_are_never_deleted() {
     }
     let moved: Vec<_> = bunko_server::analytics::moved_aside(&env.storage.join("mokuro.db"))
         .into_iter()
-        .filter(|(p, _)| std::fs::read(p).unwrap() == mine)
+        .filter(|m| std::fs::read(&m.path).unwrap() == mine)
         .collect();
     assert_eq!(moved.len(), 1, "{moved:?}");
-    assert_eq!(moved[0].1, mine.len() as u64);
+    assert_eq!(*moved[0].size.as_ref().unwrap(), mine.len() as u64);
 }
 
 /// A settings change whose save fails changes nothing: the config, the settings view

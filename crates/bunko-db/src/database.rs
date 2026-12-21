@@ -123,12 +123,10 @@ const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 /// Prepared statement cache per connection (default 16 thrashes on ~35+ distinct queries).
 const STMT_CACHE_CAPACITY: usize = 64;
 
-/// The longest an open takes over errors that may pass ([`may_pass`]), its last try and
-/// what that waits for locks included.
+/// No new try to open a database starts later than this after the first one, while its
+/// errors are ones that may pass ([`may_pass`]).
 const OPEN_RETRY_FOR: Duration = Duration::from_secs(5);
 const OPEN_RETRY_EVERY: Duration = Duration::from_millis(75);
-/// Less time than this is not worth another try.
-const OPEN_RETRY_LEAST: Duration = Duration::from_millis(200);
 
 /// Is `e` an I/O error an open may get over by trying again? These are the codes of the
 /// `-shm` file (it cannot be cut to a size, opened, sized, locked or mapped). On Windows
@@ -156,15 +154,20 @@ fn sqlite_code(e: &DbError) -> Option<i32> {
     }
 }
 
-/// Run `open`, a whole open that makes its own connections, again for up to
-/// [`OPEN_RETRY_FOR`] while it fails with an error that [`may_pass`]. `open` is given
-/// `None` the first time, then the longest it may wait for each lock.
-/// [`Database::retry`] is no help here: it waits out locks, and the first statement of a
-/// new connection already fails.
-pub(crate) fn retry_open<T>(
-    path: &Path,
-    open: impl FnMut(Option<Duration>) -> Result<T>,
-) -> Result<T> {
+/// `e` for the log, with SQLite's code when it has one.
+fn with_code(e: &DbError) -> String {
+    match sqlite_code(e) {
+        Some(code) => format!("{e} (SQLite code {code})"),
+        None => e.to_string(),
+    }
+}
+
+/// Run `open`, a whole open that makes its own connections, again while it fails with an
+/// error that [`may_pass`]. No try starts once [`OPEN_RETRY_FOR`] is over. That bounds
+/// the tries, not the time: one that has started may finish, and it waits for locks as
+/// long as any open does. [`Database::retry`] is no help here: it waits out locks, and
+/// the first statement of a new connection already fails.
+pub(crate) fn retry_open<T>(path: &Path, open: impl FnMut() -> Result<T>) -> Result<T> {
     let pause = |d| {
         #[cfg(test)]
         tests::while_waiting();
@@ -178,47 +181,42 @@ fn retry_open_by<T>(
     path: &Path,
     now: impl Fn() -> Instant,
     mut pause: impl FnMut(Duration),
-    mut open: impl FnMut(Option<Duration>) -> Result<T>,
+    mut open: impl FnMut() -> Result<T>,
 ) -> Result<T> {
-    let started = now();
-    let mut tries = 1;
-    let mut last = match open(None) {
+    let deadline = now() + OPEN_RETRY_FOR;
+    let mut last = match open() {
         Err(e) if may_pass(&e) => e,
-        other => return other,
+        done => return done,
     };
-    let code = |e: &DbError| sqlite_code(e).unwrap_or_default();
-    let first = (last.to_string(), code(&last));
+    let first = with_code(&last);
     tracing::info!(
-        "{} cannot be opened yet ({}, SQLite code {}); trying again for up to {} s",
+        "{} cannot be opened yet: {first}; trying again for up to {} s",
         path.display(),
-        first.0,
-        first.1,
         OPEN_RETRY_FOR.as_secs()
     );
-    loop {
-        let spent = now().saturating_duration_since(started) + OPEN_RETRY_EVERY;
-        let left = OPEN_RETRY_FOR.saturating_sub(spent);
-        if left < OPEN_RETRY_LEAST {
+    let mut tries = 1;
+    while now() < deadline {
+        pause(OPEN_RETRY_EVERY);
+        // The sleep may have taken longer than it was asked to.
+        if now() >= deadline {
             break;
         }
-        pause(OPEN_RETRY_EVERY);
         tries += 1;
-        // An open takes the write lock twice (WAL mode, then the schema).
-        match open(Some(left / 2)) {
-            Err(e) if may_pass(&e) => last = e,
+        match open() {
             Err(e) => {
+                let stop = !may_pass(&e);
                 last = e;
-                break;
+                if stop {
+                    break;
+                }
             }
             done => return done,
         }
     }
     tracing::warn!(
-        "{} could not be opened in {tries} tries: first {} (SQLite code {}), last {last} (SQLite code {})",
+        "{} could not be opened in {tries} tries: first {first}, last {}",
         path.display(),
-        first.0,
-        first.1,
-        code(&last)
+        with_code(&last)
     );
     Err(last)
 }
@@ -246,27 +244,7 @@ impl Database {
     /// a few seconds when the `-shm` file cannot be used yet ([`retry_open`]).
     pub fn open_with(path: impl AsRef<Path>, options: &DbOptions) -> Result<Database> {
         let path = path.as_ref();
-        retry_open(path, |wait| {
-            let Some(wait) = wait else {
-                return Self::open_once(path, options);
-            };
-            // A second try: no longer for a lock than what is left of the time.
-            let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
-            let db = Self::open_once(
-                path,
-                &DbOptions {
-                    busy_timeout_ms: options.busy_timeout_ms.min(wait_ms),
-                    lock_retries: 1,
-                    ..options.clone()
-                },
-            )?;
-            db.configure(
-                Some(options.busy_timeout_ms),
-                Some(options.lock_retries),
-                None,
-            )?;
-            Ok(db)
-        })
+        retry_open(path, || Self::open_once(path, options))
     }
 
     fn open_once(path: &Path, options: &DbOptions) -> Result<Database> {
@@ -586,7 +564,7 @@ pub(crate) mod tests {
         shm_in_the_way(&path);
         let db = Database::open_with(&path, &quick()).unwrap();
         assert_eq!(waits(), 3);
-        // The short lock waits were the retry's only.
+        // A retried open waits for locks as any other does.
         assert_eq!(db.live_busy_timeout_ms().unwrap(), 5000);
         assert_eq!(db.lock_retries(), DbOptions::default().lock_retries);
         db.log_audit_event(&crate::NewAuditEvent::new("probe"))
@@ -600,80 +578,103 @@ pub(crate) mod tests {
         ))
     }
 
-    /// [`retry_open_by`] on a clock only its pauses and `open` move: the result, how often
-    /// it tried, and the time it took.
+    /// [`retry_open_by`] on a clock of its own: a pause takes `slept` times what was asked,
+    /// `open` gets the number of the try and says how long it took. Returns the result
+    /// and when, after the start, each try began.
     fn retried(
-        mut open: impl FnMut(u32, Option<Duration>, &mut Duration) -> Result<()>,
-    ) -> (Result<()>, u32, Duration) {
+        slept: u32,
+        mut open: impl FnMut(usize) -> (Duration, Result<()>),
+    ) -> (Result<()>, Vec<Duration>) {
         let (start, spent) = (Instant::now(), std::cell::Cell::new(Duration::ZERO));
-        let mut tries = 0;
+        let mut began = Vec::new();
         let r = retry_open_by(
             Path::new("m.db"),
             || start + spent.get(),
-            |d| spent.set(spent.get() + d),
-            |wait| {
-                tries += 1;
-                let mut took = Duration::ZERO;
-                let r = open(tries, wait, &mut took);
+            |d| spent.set(spent.get() + d * slept),
+            || {
+                began.push(spent.get());
+                let (took, r) = open(began.len());
                 spent.set(spent.get() + took);
                 r
             },
         );
-        (r, tries, spent.get())
+        (r, began)
     }
 
-    /// An error that stays is returned, the last one met, once the time is up.
+    const QUICK: Duration = Duration::from_millis(1);
+
+    /// An error that stays is returned, the last one met, and no try starts late.
     #[test]
-    fn an_open_that_keeps_failing_gives_up_in_time() {
+    fn no_open_starts_after_the_deadline() {
         use rusqlite::ffi::{SQLITE_IOERR_SHMMAP, SQLITE_IOERR_TRUNCATE};
-        let (r, tries, took) = retried(|n, wait, _| {
-            assert_eq!(wait.is_none(), n == 1, "only the first try is unbounded");
-            Err(io_error(if n == 1 {
+        let (r, began) = retried(1, |n| {
+            let code = if n == 1 {
                 SQLITE_IOERR_TRUNCATE
             } else {
                 SQLITE_IOERR_SHMMAP
-            }))
+            };
+            (QUICK, Err(io_error(code)))
         });
         assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_SHMMAP));
-        assert!(tries > 50, "{tries}");
-        assert!(
-            took > OPEN_RETRY_FOR / 2 && took <= OPEN_RETRY_FOR,
-            "{took:?}"
-        );
-        // A try that waits for both locks as long as it may keeps to the time as well.
-        let (r, _, took) = retried(|_, wait, took| {
-            *took = wait.unwrap_or_default() * 2;
-            Err(io_error(SQLITE_IOERR_TRUNCATE))
-        });
+        let last = *began.last().unwrap();
+        assert!(last < OPEN_RETRY_FOR, "{last:?}");
+        assert!(last > OPEN_RETRY_FOR - 2 * OPEN_RETRY_EVERY, "{last:?}");
+
+        let held = |took| move |_| (took, Err(io_error(SQLITE_IOERR_TRUNCATE)));
+        // A sleep that takes far longer than asked: past the deadline nothing is tried.
+        let (r, began) = retried(30, held(QUICK));
         assert!(r.is_err());
-        assert!(took <= OPEN_RETRY_FOR, "{took:?}");
+        assert_eq!(began.len(), 3, "{began:?}");
+        assert!(began.iter().all(|at| *at < OPEN_RETRY_FOR), "{began:?}");
+        let (r, began) = retried(1000, held(QUICK));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 1, "{began:?}");
+        // The first try alone took the time.
+        let (r, began) = retried(1, held(OPEN_RETRY_FOR));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 1, "{began:?}");
+    }
+
+    /// A try that has begun counts, however long it takes.
+    #[test]
+    fn an_open_under_way_at_the_deadline_may_finish() {
+        let (r, began) = retried(1, |n| match n {
+            1 => (
+                OPEN_RETRY_FOR / 2,
+                Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMLOCK)),
+            ),
+            _ => (OPEN_RETRY_FOR * 2, Ok(())),
+        });
+        r.unwrap();
+        assert_eq!(began.len(), 2);
     }
 
     #[test]
     fn an_open_stops_at_an_error_that_does_not_pass() {
         use rusqlite::ffi::{SQLITE_IOERR_SHMOPEN, SQLITE_IOERR_WRITE, SQLITE_NOTADB};
-        let (r, tries, _) = retried(|n, _, _| {
-            Err(io_error(if n < 3 {
+        let (r, began) = retried(1, |n| {
+            let code = if n < 3 {
                 SQLITE_IOERR_SHMOPEN
             } else {
                 SQLITE_NOTADB
-            }))
+            };
+            (QUICK, Err(io_error(code)))
         });
         assert!(r.unwrap_err().is_corrupt());
-        assert_eq!(tries, 3);
-        let (r, tries, took) = retried(|_, _, _| Err(io_error(SQLITE_IOERR_WRITE)));
+        assert_eq!(began.len(), 3);
+        let (r, began) = retried(1, |_| (QUICK, Err(io_error(SQLITE_IOERR_WRITE))));
         assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_WRITE));
-        assert_eq!((tries, took), (1, Duration::ZERO));
+        assert_eq!(began.len(), 1);
     }
 
     #[test]
     fn an_open_gets_over_an_error_that_passes() {
-        let (r, tries, took) = retried(|n, _, _| match n {
-            1..=4 => Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMSIZE)),
-            _ => Ok(()),
+        let (r, began) = retried(1, |n| match n {
+            1..=4 => (QUICK, Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMSIZE))),
+            _ => (QUICK, Ok(())),
         });
         r.unwrap();
-        assert_eq!((tries, took), (5, OPEN_RETRY_EVERY * 4));
+        assert_eq!(began.len(), 5);
     }
 
     #[test]

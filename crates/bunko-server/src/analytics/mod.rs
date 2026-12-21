@@ -31,7 +31,7 @@ pub mod popular;
 pub mod principal;
 pub mod reading;
 
-pub use aside::moved_aside;
+pub use aside::{MovedAside, moved_aside};
 pub use gauges::Gauges;
 pub use layer::layer;
 
@@ -135,6 +135,49 @@ pub(crate) struct Inner {
     task: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
 }
 
+/// Move a damaged `analytics.sqlite` and its `-wal`/`-shm` to
+/// `analytics.sqlite.broken-<ts>[-<n>]` (never over an earlier one), so the new file
+/// inherits none of them. Nothing deletes them afterwards ([`moved_aside`] lists them).
+/// Returns the new name of the main file.
+fn move_aside(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ts = now_s();
+    let mut n = 0u32;
+    let aside = loop {
+        let base = if n == 0 {
+            format!("{name}.broken-{ts}")
+        } else {
+            format!("{name}.broken-{ts}-{n}")
+        };
+        let candidate = path.with_file_name(&base);
+        let taken = ["", "-wal", "-shm"]
+            .iter()
+            .any(|s| bunko_store::fs::exists(path.with_file_name(format!("{base}{s}"))));
+        if !taken {
+            break candidate;
+        }
+        n += 1;
+        if n > 1000 {
+            return Err(std::io::Error::other("no free name to move it to"));
+        }
+    };
+    let aside_name = aside
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    bunko_store::fs::rename(path, &aside)?;
+    for side in ["-wal", "-shm"] {
+        let from = path.with_file_name(format!("{name}{side}"));
+        if bunko_store::fs::exists(&from) {
+            bunko_store::fs::rename(&from, path.with_file_name(format!("{aside_name}{side}")))?;
+        }
+    }
+    Ok(aside)
+}
+
 /// Epoch seconds now.
 pub fn now_s() -> i64 {
     SystemTime::now()
@@ -163,7 +206,7 @@ fn retention_of(cfg: &AnalyticsConfig) -> Retention {
 impl Analytics {
     /// Open `analytics.sqlite` beside the main database. A damaged file (SQLite says
     /// corrupt or not a database, or `quick_check` fails) is moved aside with its
-    /// `-wal` and `-shm` (never deleted) and made again; a healthy file that cannot be opened now
+    /// `-wal` and `-shm` and made again; a healthy file that cannot be opened now
     /// (locked by another process, read-only, unreachable) stays where it is, and the
     /// analytics live in memory for this run (logged), as they do when even a new file
     /// cannot be made: the server never fails to start over its analytics. Only a
@@ -183,10 +226,25 @@ impl Analytics {
         };
         let db = match AnalyticsDb::open(&path) {
             Ok(db) => db,
-            Err(e) if e.is_corrupt() => match aside::replace_damaged(&path, now_s()) {
-                Ok(db) => db,
-                Err(why) => in_memory(&why)?,
-            },
+            Err(first) if first.is_corrupt() => {
+                let moved = move_aside(&path);
+                match &moved {
+                    Ok(aside) => tracing::warn!(
+                        "[ANALYTICS] {} is damaged ({first}); moved it to {} and starting a new one",
+                        path.display(),
+                        aside.display()
+                    ),
+                    Err(e) => tracing::warn!(
+                        "[ANALYTICS] {} is damaged ({first}) and cannot be moved aside ({e})",
+                        path.display()
+                    ),
+                }
+                match moved.map(|_| AnalyticsDb::open(&path)) {
+                    Ok(Ok(db)) => db,
+                    Ok(Err(e)) => in_memory(&format!("cannot be made either ({e})"))?,
+                    Err(_) => in_memory("stays as it is")?,
+                }
+            }
             Err(e) => in_memory(&format!(
                 "cannot be opened ({e}); it is left as it is, its history untouched"
             ))?,
@@ -356,8 +414,7 @@ impl Analytics {
         .map_err(anyhow::Error::from)
     }
 
-    /// Roll up and prune as of `now_s` (the hourly upkeep; tests pass a future time),
-    /// and delete the damaged files moved aside `retention.ip_days` ago.
+    /// Roll up and prune as of `now_s` (the hourly upkeep; tests pass a future time).
     pub async fn maintain_at(&self, now_s: i64) -> anyhow::Result<MaintainStats> {
         let db = self.0.db.clone();
         let retention = retention_of(&self.config());

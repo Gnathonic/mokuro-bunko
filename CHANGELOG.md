@@ -7,17 +7,19 @@
   restart** (another library chosen, an update applied). The new server could meet its
   database while the old one was still closing it, and stopped with "disk I/O error". It
   now tries again for a few seconds.
-- **Open sign-up can no longer be used to fill the server.** Accounts opened without an
-  invite are limited per client address and for the whole server, and in `approval` mode
-  no more than 100 accounts wait for you at a time. No account is ever removed by this.
-- **Signing in with very long made-up names no longer takes memory** until the attempts
-  are forgotten.
-- **A file moved aside as damaged is no longer deleted.** When `analytics.sqlite` cannot
-  be read, the server renames it and starts a new one. It used to delete the renamed file
-  after a while, and any other file with such a name; now `mokuro-bunko doctor` lists them
-  with their size and you decide. Two servers starting at once no longer both move it.
-- **Analytics kept in memory** (when their file cannot be opened) no longer fill it: a day
-  or two of traffic stays, whatever the retention settings say.
+- **Open sign-up is limited.** Accounts opened without an invite are limited per client
+  address and for the whole server, and in `approval` mode no more than 100 accounts wait
+  for you at a time. No account is ever removed by this.
+- **Signing in with very long made-up names no longer keeps those names in memory** until
+  the attempts are forgotten.
+- **An analytics file moved aside as damaged is no longer deleted.** When
+  `analytics.sqlite` cannot be read, the server renames it and starts a new one. It used
+  to delete the renamed file after a while, and any other file with such a name. Now
+  `mokuro-bunko doctor` lists them with their size, and you decide. 0.8.0-beta.3 and
+  earlier still delete them, so move them elsewhere before you go back to one.
+- **Analytics kept in memory** (when their file cannot be opened) hold their daily and
+  hourly figures for a day or two, whatever the retention settings say. They used to
+  grow for as long as the server ran. Reading progress is still kept for all of that time.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

@@ -979,23 +979,30 @@ fn check_failures(storage: &Path) -> Check {
     )
 }
 
-/// The analytics files the server moved aside because it could not read them. It never
-/// deletes one, so here is what they are and how much they hold.
+/// The files that look like analytics files the server moved aside because it could not
+/// read them. It never deletes one, so here is what there is and how much it holds.
 fn moved_aside(config: &Config) -> Vec<Check> {
     bunko_server::analytics::moved_aside(&config.storage.layout().database())
         .into_iter()
-        .map(|(path, size)| {
-            Check::info(
-                "Moved aside",
-                format!(
-                    "{} ({}): not an analytics database the server could read. It is not \
-                     used and may hold visitors' addresses; delete it if you do not want it",
-                    path.display(),
-                    bunko_server::storage::human_bytes(size)
-                ),
-            )
-        })
+        .map(|m| Check::info("Moved aside", moved_aside_text(&m)))
         .collect()
+}
+
+fn moved_aside_text(m: &bunko_server::analytics::MovedAside) -> String {
+    let path = m.path.display();
+    match &m.size {
+        Ok(size) => format!(
+            "{path} ({}): by its name an analytics file the server could not read and moved \
+             aside. The server deletes none of these. It may hold visitors' addresses, and \
+             data you want back: check it, with its -wal and -shm if there are any, before \
+             you delete it",
+            bunko_server::storage::human_bytes(*size)
+        ),
+        Err(e) => format!(
+            "{path} cannot be read ({e}): there may be analytics files moved aside that are \
+             not listed here, or not with their size"
+        ),
+    }
 }
 
 /// Where the library lives (0.8): the store, the Google pairing (D25), the spool and

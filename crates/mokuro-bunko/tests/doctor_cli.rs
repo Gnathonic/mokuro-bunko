@@ -53,24 +53,44 @@ fn healthy_storage_passes_core_checks() {
     assert!(!env.storage().join(".mokuro-doctor-probe").exists());
 }
 
-/// What the server moved aside is listed, with its size, and stays.
+/// What looks moved aside is listed with its size, says what to check first, and stays.
 #[test]
 fn analytics_files_moved_aside_are_listed() {
     let env = Env::new();
     env.write_config("server:\n  port: 0\n");
     std::fs::create_dir_all(env.storage()).unwrap();
-    let moved = env.storage().join("analytics.sqlite.broken-1700000000-1");
+    let main = env.storage().join("analytics.sqlite.broken-1700000000-1");
+    let wal = env
+        .storage()
+        .join("analytics.sqlite.broken-1700000000-1-wal");
+    // Not made by a server: a name proves nothing, so the words must hold for it too.
+    let mine = env.storage().join("analytics.sqlite.broken-1");
     let other = env.storage().join("analytics.sqlite.broken-1700000000.txt");
-    for f in [&moved, &other] {
-        std::fs::write(f, vec![7u8; 3 << 20]).unwrap();
+    let files = [(&main, 3 << 20), (&wal, 5 << 10), (&mine, 7), (&other, 9)];
+    for (f, size) in files {
+        std::fs::write(f, vec![7u8; size]).unwrap();
     }
     let out = env.cmd().arg("doctor").output().unwrap();
     let s = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{s}");
-    let line = format!(" INFO  Moved aside: {} (", moved.display());
-    assert!(s.contains(&line), "{s}");
-    assert_eq!(s.matches("Moved aside").count(), 1, "{s}");
-    assert!(moved.exists() && other.exists());
+    for (f, size) in &files[..3] {
+        let size = bunko_server::storage::human_bytes(*size as u64);
+        let start = format!(" INFO  Moved aside: {} ({size}): ", f.display());
+        let line = s.lines().find(|l| l.contains(&start));
+        let line = line.unwrap_or_else(|| panic!("{start}\n{s}"));
+        for said in [
+            "by its name",
+            "check it, with its -wal and -shm",
+            "addresses",
+        ] {
+            assert!(line.contains(said), "{line}");
+        }
+        assert!(!line.contains("not used"), "{line}");
+    }
+    assert_eq!(s.matches("Moved aside").count(), 3, "{s}");
+    for (f, size) in files {
+        assert_eq!(std::fs::read(f).unwrap(), vec![7u8; size]);
+    }
 }
 
 /// Regression (upgrade test): with `ocr.local_processing` off, the full build's doctor

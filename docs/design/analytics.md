@@ -377,9 +377,11 @@ stored path is decoded, cut to 256 characters and has no query.
   for a day whatever the settings say. Reading cursors, positions and passes stay for the
   run: without them an upload seen before would count twice.
 - **Built:** an open that finds a damaged file, or something that is no database, moves it
-  aside with its `-wal`/`-shm` to `analytics.sqlite.broken-<epoch s>[-<n>]`, under a lock
-  (`.analytics.lock`) and replacing nothing (`analytics/aside.rs`). What was moved is never
-  deleted by the server: nothing proves it was its own file. `doctor` lists it.
+  aside with its `-wal`/`-shm` to `analytics.sqlite.broken-<epoch s>[-<n>]`. The upkeep
+  leaves these files alone, though they can hold raw IPs and the salt: a name does not
+  prove who made a file. `doctor` lists them (`analytics/aside.rs`). 0.8.0-beta.3 and
+  earlier delete them `retention.ip_days` after the time in the name, so they do not
+  survive a downgrade.
 - A crash loses at most one flush window.
 
 ## 5. Tables (`analytics.sqlite`)

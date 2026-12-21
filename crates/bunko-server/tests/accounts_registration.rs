@@ -490,3 +490,48 @@ async fn approval_mode_stops_while_too_many_accounts_wait() {
     env.db.approve_user("waiting0").unwrap();
     assert_eq!(register(&env, body).await.status, 201);
 }
+
+/// A sign-up the database refuses at the last moment, after its place was taken, gives
+/// that place back: the client's and the server's.
+#[tokio::test]
+async fn a_failed_account_costs_no_sign_up() {
+    let env = env("self", "registered");
+    // One moment for the whole test: no place comes back by itself.
+    env.deps.core.signup_limiter.set_now(Instant::now());
+    let sign_up = async |name: String, peer: &str| {
+        env.send(json_body(
+            from_peer("POST", "/api/register", peer),
+            json!({"username": name, "password": "password123"}),
+        ))
+        .await
+        .status
+    };
+    let database = rusqlite::Connection::open(env.config().storage.layout().database()).unwrap();
+    for mode in ["self", "approval"] {
+        env.config().registration.mode = mode.into();
+        database
+            .execute_batch(
+                "CREATE TRIGGER no_more BEFORE INSERT ON users \
+                 BEGIN INSERT INTO not_there VALUES (1); END;",
+            )
+            .unwrap();
+        // More than one address may (10), and in all more than the server may (60).
+        for i in 0..72 {
+            let peer = format!("192.0.2.{}", 1 + i % 6);
+            assert_eq!(sign_up(format!("lost{i}"), &peer).await, 500, "{mode} {i}");
+        }
+        database.execute_batch("DROP TRIGGER no_more").unwrap();
+        assert_eq!(env.db.count_users(None).unwrap(), 0, "{mode}");
+    }
+    env.config().registration.mode = "self".into();
+    for address in 1..=6 {
+        let peer = format!("192.0.2.{address}");
+        for i in 0..10 {
+            let name = format!("made{address}-{i}");
+            assert_eq!(sign_up(name, &peer).await, 201, "{peer} {i}");
+        }
+        assert_eq!(sign_up(format!("over{address}"), &peer).await, 429);
+    }
+    assert_eq!(env.db.count_users(None).unwrap(), 60);
+    assert_eq!(sign_up("late".into(), "192.0.2.99").await, 429);
+}

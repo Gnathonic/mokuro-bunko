@@ -658,13 +658,15 @@ mod tests {
         };
         let open = || Database::open_with(dir.path().join("m.db"), &options).unwrap();
         let handles = [open(), open()];
-        let start = std::sync::Barrier::new(16);
+        // Shut until every thread is there. Whatever goes wrong in between, it opens.
+        let gate = std::sync::RwLock::new(());
         let made = std::thread::scope(|scope| {
+            let shut = gate.write();
             let threads: Vec<_> = (0..16)
                 .map(|i| {
-                    let (db, start) = (&handles[i % 2], &start);
+                    let (db, gate) = (&handles[i % 2], &gate);
                     scope.spawn(move || {
-                        start.wait();
+                        drop(gate.read());
                         let name = format!("waiting{i}");
                         db.create_waiting_user(&name, "password123", Role::Registered, MOST)
                             .unwrap()
@@ -672,6 +674,7 @@ mod tests {
                     })
                 })
                 .collect();
+            drop(shut);
             let made = threads.into_iter().map(|t| t.join().unwrap());
             made.filter(|made| *made).count()
         });
