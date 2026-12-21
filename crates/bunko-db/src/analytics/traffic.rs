@@ -339,48 +339,6 @@ pub enum AnonRows {
 /// per day.
 pub const ANON_PER_DAY: u64 = 10_000;
 
-/// Most rows a UTC day's visitors add to each table a flood of made-up addresses would
-/// fill (design §3). What comes past them is still counted, in a shared row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DayCaps {
-    /// Anonymous visitors ([`ANON_PER_DAY`]); the rest are [`ANON_OTHER`].
-    pub anon: u64,
-    /// Volumes of one anonymous visitor in `volume_downloads`; the rest are
-    /// [`ANON_OTHER`]'s, which has a row per volume at most.
-    pub downloads_per_anon: u64,
-    /// `volume_downloads` rows of all anonymous visitors together.
-    pub downloads: u64,
-    /// Addresses in `ip_daily`; the rest are [`OTHER_IP`].
-    pub ips: u64,
-    /// Rows of `anon_ips`, and of one visitor in it (the admin page shows 10). The rest
-    /// are left out: `ip_daily` has the requests.
-    pub anon_ips: u64,
-    pub ips_per_anon: u64,
-    /// Rows of `auth_failures` that name what was tried; the next [`DayCaps::failure_ips`]
-    /// keep the address alone, so one that tries many names is still seen, and the rest
-    /// are [`OTHER_IP`]'s.
-    pub failures: u64,
-    pub failure_ips: u64,
-}
-
-impl Default for DayCaps {
-    fn default() -> Self {
-        DayCaps {
-            anon: ANON_PER_DAY,
-            downloads_per_anon: 1_000,
-            downloads: 20_000,
-            ips: 20_000,
-            anon_ips: 20_000,
-            ips_per_anon: 64,
-            failures: 20_000,
-            failure_ips: 2_000,
-        }
-    }
-}
-
-/// The addresses past a day's [`DayCaps`], as one.
-pub const OTHER_IP: &str = "(other)";
-
 /// A download is complete once 95 % of the file was sent (over every request of the
 /// day: resumed downloads add up).
 pub const COMPLETED_FRACTION: f64 = 0.95;
@@ -675,20 +633,6 @@ impl AnalyticsTx<'_> {
             .is_some())
     }
 
-    /// `SELECT EXISTS (SELECT 1 FROM {from})`.
-    pub fn any(&self, from: &str, bound: impl rusqlite::Params) -> Result<bool> {
-        let sql = format!("SELECT EXISTS (SELECT 1 FROM {from})");
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        Ok(stmt.query_row(bound, |r| r.get(0))?)
-    }
-
-    /// `SELECT COUNT(*) FROM {from}`.
-    pub fn count(&self, from: &str, bound: impl rusqlite::Params) -> Result<u64> {
-        let sql = format!("SELECT COUNT(*) FROM {from}");
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        Ok(uint(stmt.query_row(bound, |r| r.get(0))?))
-    }
-
     pub fn add_uploads(&self, day: i64, username: &str, volumes: u64, bytes: u64) -> Result<()> {
         self.conn
             .prepare_cached(
@@ -815,23 +759,6 @@ pub(crate) fn rolled_through(conn: &Connection) -> Result<i64> {
     Ok(super::meta_get(conn, super::keys::ROLLED_THROUGH_DAY)?
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(-1))
-}
-
-/// Downloads in days `?1..=?2`: `n` whole ones of `volume_key` by `who`. The visitors no
-/// longer kept one by one (`super::retain`) are a row per volume that names none of them
-/// ([`old_downloaders`] counts them), only [`ANON_OTHER`], who may be in both tables.
-pub(crate) const DOWNLOAD_ROWS: &str = "SELECT series_key, volume_key, series_title, \
-     principal AS who, completed AS n, bytes FROM volume_downloads WHERE day >= ?1 AND day <= ?2 \
-     UNION ALL SELECT series_key, volume_key, series_title, CASE WHEN other THEN 'a:other' END, \
-     downloads, bytes FROM old_downloads WHERE last_day >= ?1 AND first_day <= ?2";
-
-/// How many downloaders of a series ([`DOWNLOAD_ROWS`]; `''`: of any) are no longer kept
-/// one by one. `key`: an SQL expression.
-fn old_downloaders(key: &str) -> String {
-    format!(
-        "COALESCE((SELECT downloaders FROM old_downloaders WHERE series_key = {key} \
-         AND last_day >= ?1 AND first_day <= ?2), 0)"
-    )
 }
 
 /// Latency of one kind of request over a span.
@@ -1165,11 +1092,7 @@ impl AnalyticsDb {
                 &format!(
                     "CASE WHEN substr(principal, 1, 2) = 'a:' THEN '{ANON_GROUP}' ELSE principal END"
                 ),
-                // And the visitors no longer kept one by one (`super::retain`).
-                &format!(
-                    "UNION ALL SELECT '{ANON_GROUP}', category, requests, bytes_out, bytes_in \
-                     FROM anon_daily WHERE day >= ?1 AND day <= ?2"
-                ),
+                "",
             ),
             AnonRows::Only => self.principals_keyed(
                 from_day,
@@ -1182,8 +1105,7 @@ impl AnalyticsDb {
     }
 
     /// The grouped and anonymous-only lists: principals keyed by `key` (an SQL
-    /// expression over `principal`), rows of `principal_daily` narrowed (or added to) by
-    /// `filter`.
+    /// expression over `principal`), rows of `principal_daily` narrowed by `filter`.
     fn principals_keyed(
         &self,
         from_day: i64,
@@ -1264,11 +1186,9 @@ impl AnalyticsDb {
             }
             if let Some(i) = anon_idx {
                 let mut stmt = c.prepare_cached(
-                    "SELECT category, SUM(requests), SUM(bytes_out), SUM(bytes_in) FROM (\
-                     SELECT category, requests, bytes_out, bytes_in FROM principal_daily \
-                     WHERE day >= ?1 AND day <= ?2 AND principal >= 'a:' AND principal < 'a;' \
-                     UNION ALL SELECT category, requests, bytes_out, bytes_in FROM anon_daily \
-                     WHERE day >= ?1 AND day <= ?2) GROUP BY category",
+                    "SELECT category, SUM(requests), SUM(bytes_out), SUM(bytes_in) \
+                     FROM principal_daily WHERE day >= ?1 AND day <= ?2 \
+                     AND principal >= 'a:' AND principal < 'a;' GROUP BY category",
                 )?;
                 let mut rows = stmt.query(params![from_day, to_day])?;
                 while let Some(r) = rows.next()? {
@@ -1302,13 +1222,10 @@ impl AnalyticsDb {
             if let Some(i) = anon_idx {
                 out[i].last_seen = c
                     .prepare_cached(
-                        "SELECT MAX(at) FROM (\
-                         SELECT MAX(last_seen) AS at FROM principal_seen \
+                        "SELECT MAX(last_seen) FROM principal_seen \
                          WHERE principal >= 'a:' AND principal < 'a;' \
                          AND principal IN (SELECT principal FROM principal_daily \
-                         WHERE day >= ?1 AND day <= ?2 AND principal >= 'a:' AND principal < 'a;') \
-                         UNION ALL SELECT MAX(last_seen) FROM anon_days \
-                         WHERE day >= ?1 AND day <= ?2)",
+                         WHERE day >= ?1 AND day <= ?2 AND principal >= 'a:' AND principal < 'a;')",
                     )?
                     .query_row(params![from_day, to_day], |r| r.get(0))?;
             }
@@ -1423,7 +1340,7 @@ impl AnalyticsDb {
                     _ => {}
                 }
             }
-            Ok((u, a + super::retain::old_visitors(c, from_day, to_day)?, p))
+            Ok((u, a, p))
         })
     }
 
@@ -1431,14 +1348,13 @@ impl AnalyticsDb {
     /// `from..=to`: DAU/WAU/MAU.
     pub fn active_principals(&self, from_day: i64, to_day: i64) -> Result<u64> {
         self.read(|c| {
-            let listed = uint(
+            Ok(uint(
                 c.prepare_cached(
                     "SELECT COUNT(DISTINCT principal) FROM principal_daily \
                      WHERE day >= ?1 AND day <= ?2 AND substr(principal, 1, 2) != 'p:'",
                 )?
                 .query_row(params![from_day, to_day], |r| r.get(0))?,
-            );
-            Ok(listed + super::retain::old_visitors(c, from_day, to_day)?)
+            ))
         })
     }
 
@@ -1465,10 +1381,8 @@ impl AnalyticsDb {
     pub fn active_per_day(&self, from_day: i64, to_day: i64) -> Result<Vec<(i64, u64)>> {
         self.read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT day, SUM(n) FROM (\
-                 SELECT day, COUNT(DISTINCT principal) AS n FROM principal_daily \
-                 WHERE day >= ?1 AND day <= ?2 AND substr(principal, 1, 2) != 'p:' GROUP BY day \
-                 UNION ALL SELECT day, visitors FROM anon_days WHERE day >= ?1 AND day <= ?2) \
+                "SELECT day, COUNT(DISTINCT principal) FROM principal_daily \
+                 WHERE day >= ?1 AND day <= ?2 AND substr(principal, 1, 2) != 'p:' \
                  GROUP BY day ORDER BY day",
             )?;
             let rows = stmt
@@ -1539,11 +1453,10 @@ impl AnalyticsDb {
     /// `Range: bytes=0-0` probe is no download).
     pub fn download_totals(&self, from_day: i64, to_day: i64) -> Result<(u64, u64)> {
         self.read(|c| {
-            Ok(c.prepare_cached(&format!(
-                "SELECT COALESCE(SUM(n), 0), COUNT(DISTINCT CASE WHEN n THEN who END) + {} \
-                 FROM ({DOWNLOAD_ROWS})",
-                old_downloaders("''")
-            ))?
+            Ok(c.prepare_cached(
+                "SELECT COUNT(*), COUNT(DISTINCT principal) FROM volume_downloads \
+                 WHERE day >= ?1 AND day <= ?2 AND completed",
+            )?
             .query_row(params![from_day, to_day], |r| {
                 Ok((uint(r.get(0)?), uint(r.get(1)?)))
             })?)
@@ -1555,18 +1468,15 @@ impl AnalyticsDb {
     /// partial ones included. The title is the most recent spelling seen.
     pub fn series_downloads(&self, from_day: i64, to_day: i64) -> Result<Vec<SeriesDownloads>> {
         self.read(|c| {
-            let mut stmt = c.prepare_cached(&format!(
-                "SELECT series_key, COALESCE(\
+            let mut stmt = c.prepare_cached(
+                "SELECT series_key, \
                  (SELECT v2.series_title FROM volume_downloads v2 WHERE v2.series_key = v.series_key \
                   AND v2.day >= ?1 AND v2.day <= ?2 ORDER BY v2.day DESC LIMIT 1), \
-                 (SELECT o.series_title FROM old_downloads o WHERE o.series_key = v.series_key \
-                  ORDER BY o.last_day DESC LIMIT 1)), \
-                 SUM(n) AS whole, COUNT(DISTINCT CASE WHEN n THEN who END) + {}, \
-                 SUM(bytes), COUNT(DISTINCT CASE WHEN n THEN volume_key END) \
-                 FROM ({DOWNLOAD_ROWS}) v WHERE series_key != '' \
-                 GROUP BY series_key ORDER BY whole DESC, series_key ASC",
-                old_downloaders("v.series_key")
-            ))?;
+                 SUM(completed) AS n, COUNT(DISTINCT CASE WHEN completed THEN principal END), \
+                 SUM(bytes), COUNT(DISTINCT CASE WHEN completed THEN volume_key END) \
+                 FROM volume_downloads v WHERE day >= ?1 AND day <= ?2 AND series_key != '' \
+                 GROUP BY series_key ORDER BY n DESC, series_key ASC",
+            )?;
             let rows = stmt
                 .query_map(params![from_day, to_day], |r| {
                     Ok(SeriesDownloads {

@@ -14,11 +14,10 @@
 //! |---|---|
 //! | `mod` | `meta` (salt, schema version, `tracking_since`, rollup mark, counters) |
 //! | [`traffic`] | `traffic_*`, `latency_*`, `errors_*`, `principal_*`, `anon_ips`, `ip_daily`, `auth_failures*`, `slow_requests`, `volume_downloads`, `uploads_daily` |
-//! | [`reading`] | `read_positions`, `reading_daily`, `history_cursor`, `reading_pages`, `volume_progress`, `devices`, `reading_allowance` |
+//! | [`reading`] | `read_positions`, `reading_daily`, `history_cursor`, `reading_pages`, `volume_progress`, `devices` |
 //! | [`library`] | `library_scan`, `library_daily`, `archive_pages` |
 //! | [`host`] | `host_minute`, `host_hourly` |
 //! | [`crawl`] | `crawl_episodes` |
-//! | `retain` | `anon_daily`, `anon_days`, `old_downloads`, `old_downloaders`, `old_origins`: what rows too old to be shown one by one still add to |
 //! | [`clients`] | `clients_daily`, `client_principals`, `client_mix_principals`, `origins_daily`, `geo_daily` |
 //!
 //! Buckets are UTC integers: `hour` = epoch seconds / 3600, `day` = epoch seconds /
@@ -32,12 +31,10 @@ pub mod host;
 pub mod library;
 mod maintain;
 pub mod reading;
-mod retain;
 pub mod summary;
 pub mod traffic;
 
 pub use maintain::{MaintainStats, Retention};
-pub use retain::LISTED_MAX;
 
 use crate::error::{DbError, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -212,8 +209,7 @@ impl AnalyticsDb {
     }
 
     /// A database that lives in memory only (reads share the writer): the fallback when
-    /// the file cannot be opened, and tests. Its upkeep keeps every kind of row a day
-    /// ([`Retention::in_memory`]), so it stays small however long the server runs.
+    /// the file cannot be opened, and tests.
     pub fn open_in_memory() -> Result<AnalyticsDb> {
         let writer = Connection::open_in_memory()?;
         let salt = init(&writer)?;
@@ -379,7 +375,6 @@ fn init(conn: &Connection) -> Result<[u8; 32]> {
             .chain(host::DDL)
             .chain(crawl::DDL)
             .chain(clients::DDL)
-            .chain(retain::DDL)
         {
             conn.execute(ddl, [])?;
         }

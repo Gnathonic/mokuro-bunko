@@ -37,10 +37,9 @@ use crate::core::{Core, RequestCtx};
 use bunko_core::Role;
 use bunko_core::config::AnalyticsConfig;
 use bunko_db::Database;
-use bunko_db::analytics::traffic::DayCaps;
 use bunko_db::analytics::{AnalyticsDb, MaintainStats, Retention};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
@@ -117,7 +116,7 @@ pub(crate) struct Inner {
     pub db: Arc<AnalyticsDb>,
     enabled: AtomicBool,
     /// [`bunko_db::analytics::traffic::ANON_PER_DAY`] (tests lower it).
-    pub(crate) day_caps: Mutex<DayCaps>,
+    pub(crate) anon_per_day: AtomicU64,
     /// The settings changed: the flush task works its wait out again.
     pub(crate) flush_wake: tokio::sync::Notify,
     pub collector: collector::Collector,
@@ -245,7 +244,6 @@ fn retention_of(cfg: &AnalyticsConfig) -> Retention {
         hourly_days: cfg.retention.hourly_days,
         host_minute_days: cfg.retention.host_minute_days,
         crawl_days: cfg.retention.crawl_days,
-        forever_days: None,
     }
 }
 
@@ -314,7 +312,7 @@ impl Analytics {
             collector: collector::Collector::default(),
             db: Arc::new(db),
             enabled: AtomicBool::new(enabled),
-            day_caps: Mutex::new(DayCaps::default()),
+            anon_per_day: AtomicU64::new(bunko_db::analytics::traffic::ANON_PER_DAY),
             flush_wake: tokio::sync::Notify::new(),
             gauges,
             deps,
@@ -338,10 +336,10 @@ impl Analytics {
         self.0.library.settings_changed();
     }
 
-    /// Lower a day's caps (tests).
+    /// Lower the day's anonymous-visitor cap (tests: the real one is 10,000).
     #[doc(hidden)]
-    pub fn set_day_caps(&self, caps: DayCaps) {
-        *self.0.day_caps.lock() = caps;
+    pub fn set_anon_per_day(&self, n: u64) {
+        self.0.anon_per_day.store(n, Ordering::Relaxed);
     }
 
     /// The live `analytics:` settings.
@@ -475,9 +473,6 @@ impl Analytics {
         Ok(bunko_core::mem::spawn_blocking(move || {
             remove_old_moved_aside(&path, now_s, retention.ip_days);
             let stats = db.maintain(now_s, &retention)?;
-            if let Err(e) = db.give_back_space() {
-                tracing::warn!("[ANALYTICS] free space stays in the file: {e}");
-            }
             // The prune may have been the biggest write of the day: cut the WAL.
             db.checkpoint()?;
             Ok::<_, bunko_db::DbError>(stats)

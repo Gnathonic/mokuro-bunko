@@ -1,8 +1,7 @@
 //! Hourly upkeep (design §4.6): roll complete days of hourly rows into the daily
-//! tables, fold the daily rows too old to be shown one by one ([`super::retain`]), then
-//! prune what the retention settings let go. Daily aggregates are kept forever.
+//! tables, then prune what the retention settings let go. Daily aggregates are kept
+//! forever.
 
-use super::retain::{Keep, RULES, fold};
 use super::traffic::{Histogram, LATENCY_BUCKETS, merge_histogram, parse_hist};
 use super::{AnalyticsDb, keys};
 use crate::error::Result;
@@ -19,22 +18,6 @@ pub struct Retention {
     pub hourly_days: u32,
     pub host_minute_days: u32,
     pub crawl_days: u32,
-    /// Everything else (`None`: for ever).
-    pub forever_days: Option<u32>,
-}
-
-impl Retention {
-    /// A day of everything: analytics that live in memory, because their file cannot be
-    /// opened, would otherwise fill it with what is meant to be kept on disk.
-    pub fn in_memory() -> Retention {
-        Retention {
-            ip_days: 1,
-            hourly_days: 1,
-            host_minute_days: 1,
-            crawl_days: 1,
-            forever_days: Some(1),
-        }
-    }
 }
 
 impl Default for Retention {
@@ -44,7 +27,6 @@ impl Default for Retention {
             hourly_days: 90,
             host_minute_days: 7,
             crawl_days: 90,
-            forever_days: None,
         }
     }
 }
@@ -57,7 +39,7 @@ pub const SLOW_DAYS: u32 = 7;
 pub struct MaintainStats {
     /// Days (re)computed in the daily tables.
     pub days_rolled: u32,
-    /// Rows deleted (the folded ones among them).
+    /// Rows deleted.
     pub pruned: u64,
     /// A new salt period began: the anonymous ids' salt was replaced.
     pub salt_rotated: bool,
@@ -66,20 +48,12 @@ pub struct MaintainStats {
 const DAY: i64 = 86400;
 
 impl AnalyticsDb {
-    /// Roll up, fold, then prune, as of `now_s` (epoch seconds), in one transaction. In
-    /// memory [`Retention::in_memory`] applies whatever `retention` says.
+    /// Roll up, then prune, as of `now_s` (epoch seconds), in one transaction.
     pub fn maintain(&self, now_s: i64, retention: &Retention) -> Result<MaintainStats> {
-        let in_memory = Retention::in_memory();
-        let retention = if self.path().is_none() {
-            &in_memory
-        } else {
-            retention
-        };
         let current = self.salt();
         let (stats, salt) = self.write(|tx| {
             let days_rolled = rollup(tx.conn, now_s)?;
-            let folded = fold(tx.conn, now_s, retention.ip_days)?;
-            let pruned = folded + prune(tx.conn, now_s, retention, &current)?;
+            let pruned = prune(tx.conn, now_s, retention, &current)?;
             let salt = rotate_salt(tx.conn, now_s, retention.ip_days)?;
             let stats = MaintainStats {
                 days_rolled,
@@ -272,33 +246,37 @@ fn prune(conn: &Connection, now_s: i64, r: &Retention, salt: &[u8; 32]) -> Resul
     // day from what is left of it and lose the rest. Neither are a not-yet-rolled
     // day's (it would vanish).
     let hour_cut = (now_hour - i64::from(r.hourly_days) * 24).min((rolled - 1) * 24);
-    let days_ago = |days: u32| now_s - i64::from(days) * DAY;
-    let ip_cut = (today - i64::from(r.ip_days)) * DAY;
+    let ip_day_cut = today - i64::from(r.ip_days);
+    let slow_cut = now_s - i64::from(r.ip_days.min(SLOW_DAYS)) * DAY;
+    let crawl_cut = now_s - i64::from(r.crawl_days) * DAY;
+    let minute_cut = now_s.div_euclid(60) - i64::from(r.host_minute_days) * 1440;
     let mut n = 0u64;
-    for rule in RULES {
-        let cut_s = match rule.keep {
-            Keep::HourlyDays => hour_cut * 3600,
-            Keep::IpDays => ip_cut,
-            Keep::SlowDays => days_ago(r.ip_days.min(SLOW_DAYS)),
-            Keep::HostMinuteDays => days_ago(r.host_minute_days),
-            Keep::CrawlDays => days_ago(r.crawl_days),
-            Keep::PassDays => now_s - super::reading::PASS_KEEP_DAYS * DAY,
-            Keep::Forever(_) | Keep::State(_) => match r.forever_days {
-                Some(days) => (today - i64::from(days)) * DAY,
-                None => continue,
-            },
-        };
-        let Some((column, unit)) = rule.at else {
-            continue;
-        };
-        n += conn.execute(
-            &format!("DELETE FROM {} WHERE {column} < ?1", rule.table),
-            [unit.of(cut_s)],
-        )? as u64;
-    }
+    let mut del = |sql: &str, cut: i64| -> Result<()> {
+        n += conn.execute(sql, [cut])? as u64;
+        Ok(())
+    };
+    del("DELETE FROM traffic_hourly WHERE hour < ?1", hour_cut)?;
+    del("DELETE FROM latency_hourly WHERE hour < ?1", hour_cut)?;
+    del("DELETE FROM errors_hourly WHERE hour < ?1", hour_cut)?;
+    del("DELETE FROM host_hourly WHERE hour < ?1", hour_cut)?;
+    del("DELETE FROM ip_daily WHERE day < ?1", ip_day_cut)?;
+    del("DELETE FROM anon_ips WHERE day < ?1", ip_day_cut)?;
+    del("DELETE FROM client_principals WHERE day < ?1", ip_day_cut)?;
+    del(
+        "DELETE FROM client_mix_principals WHERE day < ?1",
+        ip_day_cut,
+    )?;
+    del("DELETE FROM auth_failures WHERE hour < ?1", ip_day_cut * 24)?;
+    del("DELETE FROM slow_requests WHERE at < ?1", slow_cut)?;
+    del("DELETE FROM crawl_episodes WHERE last_at < ?1", crawl_cut)?;
     // An episode outlives its address: past `ip_days` it keeps the salted id of the
     // address's network (as an anonymous visitor's), never the address itself.
-    anonymize_crawl_ips(conn, ip_cut, salt)?;
+    anonymize_crawl_ips(conn, ip_day_cut * DAY, salt)?;
+    del("DELETE FROM host_minute WHERE minute < ?1", minute_cut)?;
+    // The pages a reading pass credited: kept while its volume may still see views of
+    // that pass (a device syncing late), not with the reading rows (kept forever).
+    let pass_cut = (now_s - super::reading::PASS_KEEP_DAYS * DAY).saturating_mul(1000);
+    del("DELETE FROM reading_pages WHERE last_ms < ?1", pass_cut)?;
     Ok(n)
 }
 

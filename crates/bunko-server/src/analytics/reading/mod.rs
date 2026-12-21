@@ -665,10 +665,7 @@ fn segment(
         .events
         .iter()
         .filter(|e| {
-            // An id no reader makes would be kept for ever (as in `positions.json`).
-            let ok = e.t >= MIN_EVENT_MS
-                && e.t <= now_ms.saturating_add(FUTURE_EVENT_MS)
-                && seg.volume(e).chars().count() <= files::MAX_ID_CHARS;
+            let ok = e.t >= MIN_EVENT_MS && e.t <= now_ms.saturating_add(FUTURE_EVENT_MS);
             out_of_range += u64::from(!ok);
             ok
         })
@@ -726,8 +723,8 @@ fn segment(
     let known = a.reading().resolver.attributions(a.main_db(), uuids);
     let segment_key = month.unwrap_or("legacy");
     let seen = at_ms.div_euclid(1000);
-    let refused = a.db().write(|tx| {
-        let out = tx.ingest_history(username, segment_key, &events, &known, now_ms)?;
+    a.db().write(|tx| {
+        tx.ingest_history(username, segment_key, &events, &known)?;
         tx.see_device(
             username,
             &DeviceSeen {
@@ -738,11 +735,8 @@ fn segment(
                 source: "history",
             },
         )?;
-        Ok(out.refused)
+        Ok(())
     })?;
-    if refused {
-        return Ok(Outcome::TooLarge);
-    }
     Ok(Outcome::Segment)
 }
 

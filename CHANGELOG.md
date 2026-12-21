@@ -12,11 +12,6 @@
   no more than 100 accounts wait for you at a time. No account is ever removed by this.
 - **Signing in with very long made-up names no longer takes memory** until the attempts
   are forgotten.
-- **The analytics file no longer grows without end.** A flood of made-up addresses,
-  visitors or sign-in names adds a limited number of rows a day, one account's uploads
-  do too, and visitors not seen for a year are kept as daily totals. Every view shows the
-  same numbers as before, at every range. After a flood the file shrinks again, and
-  analytics kept in memory (when the file cannot be opened) hold a day or two.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

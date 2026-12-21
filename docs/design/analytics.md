@@ -108,8 +108,7 @@ any change to what the reader sends.
     principals: the flush folds that day's later newcomers into `a:other` (their
     traffic and downloads still count; they get no `principal_seen` or `anon_ips` row,
     the address stays in `ip_daily`). The daily tables are kept forever and anyone can
-    make up addresses, so this bounds what a flood adds per day. **Built:** so do the
-    other per-day caps (`traffic::DayCaps`, §4.5).
+    make up addresses, so this bounds what a flood adds per day.
 - **Raw client IPs** are kept only in rows with an IP retention (`retention.ip_days`,
   default 30): `ip_daily`, `anon_ips`, `auth_failures`, `slow_requests`. After that
   only principals remain. **Built:** a `crawl_episodes` row is kept
@@ -344,20 +343,6 @@ stored path is decoded, cut to 256 characters and has no query.
   a 10 MiB text budget, so a flood of new addresses with long origins and user agents
   stays around 10 MiB per window (two windows can be in memory during a flush).
 - `slow`: 20 per hour; `origins`: 500 per day; principals seen per IP: 8.
-- **Built:** rows a UTC day's visitors add (`traffic::DayCaps`; the rows a day has are
-  counted once per flush, and the heaviest of a window go first). Past a cap nothing is
-  lost from the sums, only the row of its own:
-  - `volume_downloads`: 1 000 volumes per anonymous visitor and 20 000 rows of all of
-    them; the rest are `a:other`'s (at most a row per volume);
-  - `ip_daily`: 20 000 addresses; the rest add to one row, `(other)`;
-  - `anon_ips`: 64 addresses per visitor and 20 000 rows; the rest are left out;
-  - `auth_failures`: 20 000 rows; the next 2 000 keep the address without the username
-    tried, the rest are `(other)`'s.
-- **Built:** an account's uploads (§6) add at most 20 000 rows per UTC day to the reading
-  tables (`reading::NEW_ROWS_PER_DAY`, counted in `reading_allowance`); rows that are
-  there are still updated. A history segment that needs more is not counted at all
-  (`too_large`), a position that does is left out; neither is marked as seen, so the
-  file's next upload counts it.
 - Crawl trackers: 4 096 IPs, LRU (section 8). Geo cache: 16 384 IPs, LRU.
 
 ### 4.6 Flushing and retention (`analytics/flush.rs`)
@@ -382,31 +367,12 @@ stored path is decoded, cut to 256 characters and has no query.
   - prunes hourly rows older than `retention.hourly_days` (90); IP-bearing rows older
     than `retention.ip_days` (30), and a crawl episode's address (replaced by its
     salted id); `crawl_episodes` older than `retention.crawl_days` (90); `host_minute`
-    older than `retention.host_minute_days` (7); `slow_requests` older than 7 days. Daily aggregates are kept forever. **Built:** every
-    table has its rule in one list (`analytics/retain.rs`, `RULES`), and a test fails for
-    a table without one. **Built:** the last two
+    older than `retention.host_minute_days` (7); `slow_requests` older than 7 days. Daily aggregates are kept forever. **Built:** the last two
     complete days keep their hourly rows whatever `hourly_days` says (the rollup still
     rebuilds them), so a short retention never erodes a day's total.
   - **Built:** deletes the damaged files an open moved aside
     (`analytics.sqlite.broken-<epoch s>[-<n>]` with their `-wal`/`-shm`) once they were
     moved `retention.ip_days` ago: they hold raw IPs and the salt like the live file.
-  - **Built:** once a UTC day, folds the daily rows no view reads one by one any more
-    (`analytics/retain.rs`). `range=all` reaches back to the first record, so an old row
-    is never just dropped: what it adds to is kept and every view answers as before.
-    An anonymous visitor goes whole, once its last day is out of every shorter range
-    (366 days; 731 for its downloads, because the popular series compare a year with the
-    year before; never while its salt lives). A fold cannot be undone, so the server must
-    also have recorded traffic on that many later days and 30 more: a clock that runs
-    ahead for a while folds nothing. Its traffic goes into `anon_daily`, one more
-    visitor of its days in `anon_days`, its downloads into `old_downloads` with the
-    distinct downloaders counted at that moment (`old_downloaders`). The 500 heaviest
-    visitors of all time keep their rows, because the list of visitors shows that many.
-    Origins older than 366 days become one row each (`old_origins`). Accounts' and
-    processors' rows are not folded.
-  - **Built:** gives the disk back what a prune freed (`VACUUM`), when more than half of
-    the file, and at least 16 MiB, is free.
-- **Built:** analytics that live in memory (the file could not be opened) keep every kind
-  of row for one day, whatever the settings say, so they stay small.
 - A crash loses at most one flush window.
 
 ## 5. Tables (`analytics.sqlite`)
@@ -445,15 +411,6 @@ volume_downloads(day, principal, volume_key, series_key, series_title, bytes, si
   -- index (series_key, day), index (day)
 uploads_daily(day, username, volumes, bytes, PRIMARY KEY(day, username)) WITHOUT ROWID
 
--- retain.rs: what rows too old to be shown one by one still add to (§4.6)
-anon_daily(day, category, requests, bytes_out, bytes_in, PRIMARY KEY(day, category)) WITHOUT ROWID
-anon_days(day INTEGER PRIMARY KEY, visitors, last_seen)
-old_downloads(series_key, volume_key, series_title, downloads, downloaders, other, bytes,
-  first_day, last_day, PRIMARY KEY(series_key, volume_key)) WITHOUT ROWID
-old_downloaders(series_key TEXT PRIMARY KEY, downloaders, other, first_day, last_day) WITHOUT ROWID
-  -- series_key '': of the whole server
-old_origins(origin TEXT PRIMARY KEY, requests, first_day, last_day) WITHOUT ROWID
-
 -- reading.rs
 read_positions(username, volume_uuid, t_ms, page, chars, device, PRIMARY KEY(username, volume_uuid)) WITHOUT ROWID
 reading_daily(day, username, volume_uuid, volume_key, series_key, series_title, volume_title,
@@ -468,7 +425,6 @@ volume_progress(username, volume_uuid, series_uuid, series_key, series_title, vo
   progress, chars, completed, completed_at, time_read_min, last_progress_update, updated_at,
   PRIMARY KEY(username, volume_uuid)) WITHOUT ROWID
 devices(username, device_id, label, first_seen, last_seen, source, PRIMARY KEY(username, device_id)) WITHOUT ROWID
-reading_allowance(username TEXT PRIMARY KEY, day, rows) WITHOUT ROWID   -- the rows its uploads added on that day
 
 -- library.rs
 library_scan(id INTEGER PRIMARY KEY CHECK (id = 1), scanned_at INTEGER, json TEXT)   -- latest file-type scan
@@ -535,8 +491,7 @@ account. Skipped and refused files are counted (`reading.worker` in the API).
   per uploading device, because every converting device uploads the same converted
   events; a second device's `legacy.events` adds nothing. A segment whose header names
   another device or month than its path is refused (as the reader's importer refuses
-  it), and events dated before 2015 or more than a day ahead, or of a volume id over 128
-  characters (as in `positions.json`), are skipped and counted
+  it), and events dated before 2015 or more than a day ahead are skipped and counted
   (`events_out_of_range`). Page rows
   (kind 0): `dwell_ms += min(dwell, 15 min)` when dwell ≥ 0, on `day(t)`; adjust rows
   (kind 1): `dwell_ms += time_delta_ms`, `chars += chars_delta` (clamped so totals

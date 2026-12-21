@@ -942,19 +942,14 @@ pseudonymous id, the start of a salted SHA-256 of its client IPv4 address or IPv
 keeping the address. The salt is replaced every `retention.ip_days` and the old one
 deleted, so once the raw IPs are gone an id can no longer be traced back to its
 address (a visitor is one id within such a period only); a day keeps at most 10,000
-anonymous visitors apart, the rest count together as `a:other`. The other tables a flood
-of made-up addresses could fill have a cap per day too: what comes past it is still
-counted, in one row called `(other)`. Visitors not seen for a year are kept as daily
-totals instead of one by one; every range, "all" included, shows the same numbers. After
-a flood's rows are gone the file shrinks again. A download counts
+anonymous visitors apart, the rest count together as `a:other`. A download counts
 toward popularity once most of the file (95 %) was sent that day, so a one-byte range
 probe is no download. If `analytics.sqlite` is damaged (SQLite or its `quick_check`
 says so) it is moved aside as `analytics.sqlite.broken-<time>` and a new one is made
 (the moved file holds raw IPs too, so the hourly upkeep deletes it once it is
 `retention.ip_days` old);
 if it is healthy but cannot be opened (locked by another process, read-only) it is
-left as it is and the analytics are kept in memory for that run, a day or two of them.
-The client
+left as it is and the analytics are kept in memory for that run. The client
 IP is the one the server resolves, so `server.trusted_proxies` applies. Byte counts
 are response and request **body** bytes (headers and TLS are not counted); behind the
 image's nginx (`MOKURO_NGINX_ACCEL=1`) the archives nginx sends are counted from the

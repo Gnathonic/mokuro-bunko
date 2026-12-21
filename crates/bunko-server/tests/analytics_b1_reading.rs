@@ -976,55 +976,6 @@ async fn the_readers_own_segments_and_unknown_formats() {
     );
 }
 
-/// A segment is a user's own file and stays as uploaded; what it adds to the analytics is
-/// bounded: no volume id longer than `positions.json` may have, and no part of a segment
-/// past the account's daily rows, whose next upload is read once there is room.
-#[tokio::test]
-async fn an_oversized_segment_adds_nothing_and_stays_as_uploaded() {
-    let env = Env::new();
-    let now = base_ms();
-    let month = month_of(now);
-    let path = format!("history/{DEVICE}/{month}.events");
-    env.mkcol_history("reader", DEVICE).await;
-    let long = "x".repeat(129);
-    let longest = "y".repeat(128);
-    let views = |n: usize| -> Vec<(i64, i64, Value)> {
-        (0..n)
-            .map(|i| (i as i64 + 1, now, page(i, 1, 1, &[50], 10_000)))
-            .collect()
-    };
-    let few = segment(DEVICE, &month, &[U1, &long, &longest], &views(3));
-    assert!(env.reader_put("reader", &path, &few).await.is_success());
-    env.settle().await;
-    let ids: Vec<String> = env.reads().into_iter().map(|r| r.1).collect();
-    assert_eq!(ids, [U1.to_string(), longest.clone()]);
-
-    let made_up: Vec<String> = (0..20_100).map(|i| format!("vol-{i}")).collect();
-    let made_up: Vec<&str> = made_up.iter().map(String::as_str).collect();
-    let mut events = views(20_100);
-    for e in &mut events {
-        e.0 += 10;
-    }
-    let flood = segment(DEVICE, &month, &made_up, &events);
-    assert!(env.reader_put("reader", &path, &flood).await.is_success());
-    env.settle().await;
-    let stats = env.services.analytics.reading().stats();
-    assert_eq!((stats.segments, stats.too_large, stats.failed), (1, 1, 0));
-    assert_eq!(env.reads().len(), 2);
-    assert_eq!(env.int("SELECT last_seq FROM history_cursor"), 3);
-    let stored = env.storage.join("users/reader").join(&path);
-    assert_eq!(std::fs::read(stored).unwrap(), flood);
-
-    // The month's real file again: read on from where it was.
-    let mut events = views(1);
-    events.push((4, now, page(0, 2, 2, &[50], 10_000)));
-    let next = segment(DEVICE, &month, &[U1], &events);
-    assert!(env.reader_put("reader", &path, &next).await.is_success());
-    env.settle().await;
-    let r = env.reads();
-    assert_eq!((r.len(), r[0].3), (2, 2));
-}
-
 /// Mokuro Reader's own segments of two devices reading in two-page spreads, turning a
 /// page at a time (views 1, 2-3, 3-4, ...; `testdata/spreads-*.events`, written by the
 /// reader in an end-to-end run): its stats engine credits each page once, 12 + 5 + 4
