@@ -2654,10 +2654,15 @@ impl T {
     /// The files with a receipt, in the order they were taken in. Each has its row and its
     /// bytes, and there is no other of either.
     fn receipts(&self) -> Vec<String> {
-        let ob = self.s().outbox();
+        // A settled write goes in steps (its row, its map entry, its bytes): wait until the
+        // three agree.
+        let mut ob = self.s().outbox();
+        wait_until("rows, map and bytes to agree", || {
+            ob = self.s().outbox();
+            let n = ob.len();
+            self.rows("SELECT COUNT(*) FROM outbox") == n as i64 && self.outbox_files() == n
+        });
         assert!(ob.iter().all(|o| o.state == "COMMITTED"), "{ob:?}");
-        assert_eq!(self.rows("SELECT COUNT(*) FROM outbox"), ob.len() as i64);
-        assert_eq!(self.outbox_files(), ob.len(), "{ob:?}");
         ob.into_iter().map(|o| o.dest).collect()
     }
 
@@ -2767,15 +2772,20 @@ fn the_order_of_the_commits_decides_not_the_order_of_staging() {
         assert_eq!(both.len(), 2, "{what}");
         t.gate(true);
         t.idle();
-        assert_eq!(t.remote_bytes("S/v.webp").unwrap(), b"queued first");
+        // On MEGA the old file goes in a step after the commit: wait for it, not for idle.
+        wait_until("the later write alone", || {
+            t.remote_bytes("S/v.webp").as_deref() == Some(&b"queued first"[..])
+        });
         let left = if new_file_each_put(what) {
             both
         } else {
             vec![p.op.unwrap().0]
         };
-        // Idle once the later write is COMMITTED; it settles the earlier one right after.
-        wait_until("the settlement", || ids(&t) == left);
-        assert_eq!(t.outbox_files(), left.len(), "{what}");
+        // Idle once the later write is COMMITTED; it settles the earlier one right after,
+        // its row first, then its bytes.
+        wait_until("the settlement", || {
+            ids(&t) == left && t.outbox_files() == left.len()
+        });
     });
 }
 
