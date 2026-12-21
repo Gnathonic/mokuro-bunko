@@ -1,23 +1,33 @@
 //! A server stopped inside a process that goes on (the Android app restarts its server
-//! that way) is freed: its database closes and nothing of it stays open, however many
-//! servers come after it. Each later server gets its own refused processor logins.
+//! that way) is freed: its database and library go, and nothing of it stays open,
+//! however many servers come after it. Each later server gets its own refused
+//! processor logins.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use bunko_core::Config;
 use bunko_server::admin::OcrAdmin;
 use bunko_server::app::{ServeOptions, Services, assemble, serve_router};
 
 const CYCLES: usize = 5;
 
-fn config(base: std::path::PathBuf, port: u16) -> Config {
+/// How long a stopped server may take to finish closing (work it had started, such as
+/// a first OCR walk, may still hold its database for a moment).
+const SETTLE: Duration = Duration::from_secs(10);
+
+fn config(base: std::path::PathBuf) -> Config {
     let mut c = Config::default();
     c.storage.base_path = base;
     c.server.host = "127.0.0.1".into();
-    c.server.port = port;
+    // The network port starts closed and is opened on a listener the test bound itself
+    // (port zero), so no other test can take the port in between.
+    c.server.port = 0;
+    c.admin.in_app = true;
+    c.server.serve_readers = false;
     c.update.check = false;
     c.update.auto = false;
     c.ocr.local_processing = false;
@@ -26,19 +36,37 @@ fn config(base: std::path::PathBuf, port: u16) -> Config {
     c
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+/// Takes samples until one is `done`. Once `give_up` says so, `Err` with the last one.
+fn wait_for<S>(
+    mut sample: impl FnMut() -> S,
+    done: impl Fn(&S) -> bool,
+    mut give_up: impl FnMut() -> bool,
+) -> Result<S, S> {
+    loop {
+        let s = sample();
+        if done(&s) {
+            return Ok(s);
+        }
+        if give_up() {
+            return Err(s);
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn deadline(after: Duration) -> impl FnMut() -> bool {
+    let until = Instant::now() + after;
+    move || Instant::now() >= until
 }
 
 /// A `GET` with the credentials of an account that does not exist: its status line.
-fn refused_get(port: u16, path: &str) -> String {
+fn refused_get(port: u16, path: &str, user: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    // `ghost:wrong`
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{user}:wrong"));
     write!(
         s,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic Z2hvc3Q6d3Jvbmc=\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {auth}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut out = String::new();
@@ -47,10 +75,10 @@ fn refused_get(port: u16, path: &str) -> String {
 }
 
 /// What this process has open, one entry per descriptor (empty for one that closed
-/// while it was being read).
+/// while it was being read), sorted.
 #[cfg(target_os = "linux")]
 fn open_now() -> Vec<String> {
-    bunko_store::fs::read_dir("/proc/self/fd")
+    let mut open: Vec<String> = bunko_store::fs::read_dir("/proc/self/fd")
         .unwrap()
         .flatten()
         .map(|e| {
@@ -58,60 +86,86 @@ fn open_now() -> Vec<String> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         })
-        .collect()
+        .collect();
+    open.sort();
+    open
 }
 
-/// Descriptors this process has open once the stopped server has finished closing. A
-/// thread of it may still be closing its runtime or its files when `shutdown_timeout`
-/// returns, so this reads until two readings agree with no runtime open and nothing
-/// half-closed (up to a deadline), then counts.
+/// What `now` has open beyond `then`, and what of `then` it lacks.
 #[cfg(target_os = "linux")]
-fn open_descriptors() -> usize {
-    let until = Instant::now() + Duration::from_secs(5);
-    let mut last = open_now();
-    loop {
-        let open = open_now();
-        let settled = open == last
-            && !open
-                .iter()
-                .any(|d| d.is_empty() || d == "anon_inode:[eventpoll]");
-        if settled || Instant::now() >= until {
-            return open.len();
+fn difference(now: &[String], then: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut extra = now.to_vec();
+    let mut missing = Vec::new();
+    for d in then {
+        match extra.iter().position(|e| e == d) {
+            Some(i) => {
+                extra.remove(i);
+            }
+            None => missing.push(d.clone()),
         }
-        last = open;
-        std::thread::yield_now();
     }
+    (extra, missing)
+}
+
+/// What must be gone once a server has stopped, and the refused logins its admin
+/// panel listed while it ran.
+struct Stopped {
+    db: Weak<bunko_db::Database>,
+    library: Weak<bunko_server::library::LibraryRuntime>,
+    refused: Vec<serde_json::Value>,
+}
+
+/// What every server sets up once per process (the stop signal's handlers), set up
+/// before the idle descriptors are taken, on a runtime of its own that is dropped.
+fn warm_up() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = bunko_server::serve::shutdown_signal() => {}
+            _ = std::future::ready(()) => {}
+        }
+    });
 }
 
 /// One server as the Android app runs it: its own runtime, built, served until it
-/// accepts connections, stopped and dropped. Returns what must be gone afterwards, and
-/// the refused logins its admin panel listed while it ran.
-fn one_server(base: &std::path::Path) -> (Weak<bunko_db::Database>, Vec<serde_json::Value>) {
+/// answered one refused processor login (`user`), stopped and dropped.
+fn one_server(base: &std::path::Path, user: &str) -> Stopped {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let port = free_port();
     let opts = ServeOptions::default();
     let services = {
         let _in = runtime.enter();
-        Services::new(config(base.to_path_buf(), port), None, &opts).unwrap()
+        Services::new(config(base.to_path_buf()), None, &opts).unwrap()
     };
     let db = Arc::downgrade(&services.db);
+    let library = Arc::downgrade(&services.library);
     let refused = runtime.block_on(async {
         let router = assemble(&services, &opts);
         let serve = async { serve_router(&services, router).await.unwrap() };
         let drive = async {
+            let core = &services.core;
             let until = Instant::now() + Duration::from_secs(30);
-            while TcpStream::connect(("127.0.0.1", port)).is_err() {
-                assert!(Instant::now() < until, "the server did not listen");
+            while !core.network.waiting() {
+                assert!(Instant::now() < until, "the server did not start");
                 tokio::task::yield_now().await;
             }
-            let status =
-                bunko_core::mem::spawn_blocking(move || refused_get(port, "/_processor/jobs"))
-                    .await
-                    .unwrap();
+            let listener = core.bind_network().await.unwrap();
+            let listener = listener.expect("a server waits for its port");
+            let port = listener.local_addr().unwrap().port();
+            core.open_network(Some(listener));
+            let user = user.to_string();
+            let status = bunko_core::mem::spawn_blocking(move || {
+                refused_get(port, "/_processor/jobs", &user)
+            })
+            .await
+            .unwrap();
             assert!(status.contains(" 401 "), "{status}");
             let (ocr, config) = (services.ocr.clone(), services.core.config.read().clone());
             let listed = bunko_core::mem::spawn_blocking(move || ocr.processors(&config))
@@ -127,39 +181,120 @@ fn one_server(base: &std::path::Path) -> (Weak<bunko_db::Database>, Vec<serde_js
     });
     drop(services);
     runtime.shutdown_timeout(Duration::from_secs(5));
-    (db, refused)
+    Stopped {
+        db,
+        library,
+        refused,
+    }
+}
+
+/// Waits until stopped server `n` is gone: its database and library dropped and, on
+/// Linux, exactly the idle descriptors open. Fails naming what is still there. Returns
+/// the number of open descriptors.
+fn wait_freed(n: usize, s: &Stopped, idle: &[String]) -> usize {
+    let held = wait_for(
+        || (s.db.strong_count(), s.library.strong_count()),
+        |&(db, library)| db == 0 && library == 0,
+        deadline(SETTLE),
+    );
+    if let Err((db, library)) = held {
+        panic!(
+            "server {n} still held {SETTLE:?} after its stop: its database by {db} references, its library by {library}"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match wait_for(open_now, |open| open == idle, deadline(SETTLE)) {
+            Ok(open) => open.len(),
+            Err(open) => {
+                let (extra, missing) = difference(&open, idle);
+                panic!(
+                    "server {n}: {SETTLE:?} after its stop, still open {extra:?}, closed {missing:?}"
+                )
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = idle;
+        0
+    }
 }
 
 #[test]
 fn a_stopped_server_is_freed_and_the_next_one_hears_its_own_refusals() {
+    warm_up();
+    #[cfg(target_os = "linux")]
+    let idle = open_now();
+    #[cfg(not(target_os = "linux"))]
+    let idle = Vec::new();
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("storage");
-    let mut kept = Vec::new();
-    let mut refused = Vec::new();
-    #[cfg(target_os = "linux")]
     let mut open = Vec::new();
-    for _ in 0..CYCLES {
-        let (db, listed) = one_server(&base);
-        kept.push(db.upgrade().is_some());
-        refused.push(listed.len());
-        #[cfg(target_os = "linux")]
-        open.push(open_descriptors());
+    let mut refused = Vec::new();
+    for n in 1..=CYCLES {
+        let user = format!("ghost{n}");
+        let stopped = one_server(&base, &user);
+        open.push(wait_freed(n, &stopped, &idle));
+        let names: Vec<String> = stopped
+            .refused
+            .iter()
+            .map(|f| f["username"].as_str().unwrap_or_default().to_string())
+            .collect();
+        refused.push(names);
     }
-    #[cfg(target_os = "linux")]
-    eprintln!("open descriptors after each stop: {open:?}");
-    eprintln!("database held after its stop: {kept:?}; refused logins listed: {refused:?}");
-    // Each server's database is closed once it is dropped.
-    assert_eq!(
-        kept, [false; CYCLES],
-        "databases still held after their stop"
-    );
-    // Each server lists the processor login it refused itself, the first and every later one.
-    assert_eq!(refused, [1; CYCLES], "refused logins each server listed");
+    // Each server lists the processor login it refused itself, and only that one.
+    let expected: Vec<Vec<String>> = (1..=CYCLES).map(|n| vec![format!("ghost{n}")]).collect();
+    assert_eq!(refused, expected, "refused logins each server listed");
     // Nothing of a stopped server stays open.
-    #[cfg(target_os = "linux")]
     assert_eq!(
         open[CYCLES - 1],
         open[1],
         "open descriptors after each stop: {open:?}"
     );
+}
+
+/// The wait above ends on what it waits for, not on two equal readings, and only a
+/// state that never clears runs out its time.
+#[test]
+fn the_wait_ends_on_the_settled_state_only() {
+    let idle = vec!["pipe".to_string(), "socket".to_string()];
+    let mut extra = idle.clone();
+    extra.push("anon_inode:[eventfd]".into());
+    // Two equal readings with an eventfd still open, then the idle ones.
+    let mut samples = vec![extra.clone(), extra.clone(), idle.clone()].into_iter();
+    let mut tries = 0;
+    let got = wait_for(
+        || samples.next().unwrap(),
+        |s| *s == idle,
+        || {
+            tries += 1;
+            tries > 10
+        },
+    );
+    assert_eq!(got, Ok(idle.clone()));
+    // A last reference dropped late.
+    let mut counts = [2usize, 1, 1, 0].into_iter();
+    let mut tries = 0;
+    let got = wait_for(
+        || counts.next().unwrap(),
+        |&c| c == 0,
+        || {
+            tries += 1;
+            tries > 10
+        },
+    );
+    assert_eq!(got, Ok(0));
+    // A descriptor that stays open: the wait runs out and fails with it.
+    let mut tries = 0;
+    let got = wait_for(
+        || extra.clone(),
+        |s| *s == idle,
+        || {
+            tries += 1;
+            tries > 10
+        },
+    );
+    assert_eq!(got, Err(extra.clone()));
+    assert_eq!(tries, 11);
 }

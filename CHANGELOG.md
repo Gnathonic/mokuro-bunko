@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Android: a server restarted inside the app gives back what the previous one held.**
+  The stopped server's database, files and threads used to stay open until the app
+  itself was closed, one more set with every restart.
+- **Android: refused processor logins show on the admin page after a restart.** Only
+  the first server started since the app opened used to list them; a restarted one
+  showed none.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron
