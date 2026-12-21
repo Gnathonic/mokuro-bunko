@@ -62,7 +62,10 @@ is no separate non-SSL path).
 bytes) is cut by cheroot. The production image puts nginx in front (`proxy_request_buffering off`,
 `client_max_body_size 2048M`, `proxy_read_timeout 300s`; `deploy/nginx-internal.conf.template`), so
 the effective limits behind the bundled nginx are nginx's. Open question Q1: what read/idle timeouts the Rust server
-should use.
+should use. *Rust: the head of a request has 30 s; a body 120 s without data arriving
+(WebDAV then answers as it does for any body it cannot read); a response 600 s without a
+write going through, more on Linux while the client still takes some of what was sent.
+Neither counts the length of a transfer.*
 
 TLS details:
 

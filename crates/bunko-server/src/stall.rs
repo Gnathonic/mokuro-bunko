@@ -32,10 +32,14 @@ use tokio::time::{Instant, Sleep};
 pub const BODY_STALL: Duration = Duration::from_secs(120);
 
 /// The longest a response may wait for a write to go through. What it is for is a response
-/// held for good, so it is generous: a phone that sleeps or loses its network for minutes
-/// goes on where it was. On Linux a queue that has drained since the last look
-/// ([`Untaken`]) gives it another ten minutes. A client slower than that is cut off.
+/// held for good, so it is generous: a phone that sleeps or loses its network for a few
+/// minutes goes on where it was, if its connection lived through that. On Linux a queue
+/// that has drained since the last look ([`Untaken`]) gives it another ten minutes. A
+/// client slower than that is cut off.
 pub const SEND_STALL: Duration = Duration::from_secs(600);
+
+/// The target of the event that a write has started to wait for its client.
+pub const WAITS: &str = "bunko_server::stall::waits";
 
 /// The longest wait for a request's head, from the first byte on or from the connection
 /// (also between two requests).
@@ -174,7 +178,8 @@ impl Untaken for TcpStream {
     /// Linux calls a socket writable again only once a third of its send buffer is free,
     /// which can be over a megabyte: on a very slow link the client takes data for
     /// minutes before a write goes through. The unacknowledged bytes tell that client
-    /// from one that takes nothing. The other hosts wake a writer after a few KiB.
+    /// from one that takes nothing. How much the other hosts let drain before a writer
+    /// wakes is theirs to choose, and not asked here.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn untaken(&self) -> Option<usize> {
         use std::os::fd::AsRawFd;
@@ -231,6 +236,7 @@ impl<S: Untaken> SendStall<S> {
         }
         if !self.patience.running {
             self.left = self.inner.untaken();
+            tracing::trace!(target: WAITS, "a write waits for the client");
         }
         loop {
             ready!(self.patience.poll_over(cx));

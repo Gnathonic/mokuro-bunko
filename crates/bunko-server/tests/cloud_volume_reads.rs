@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tracing_subscriber::layer::SubscriberExt as _;
+
 use bunko_remote::fake::{FakeBackend, FakeRead};
 use bunko_remote::{RemoteStore, RemoteStoreConfig};
 use bunko_server::thumbs::{Cover, cover_image};
@@ -653,14 +655,46 @@ fn a_client_that_stops_reading_gives_its_spool_file_back() {
         cfg.spool_bytes = Some(room);
         cfg.spool_wait = WAIT;
     });
+    // Told when a write of the server starts to wait for its client.
+    let (waits, mut write_waits) = tokio::sync::mpsc::unbounded_channel();
+    let _told =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(WriteWaits(waits)));
+    // Told when a volume waits for room in the spool.
+    let (room_waits, mut spool_waits) = tokio::sync::mpsc::unbounded_channel();
+    t.store.set_disk_fault(Some(Arc::new(move |what: &str| {
+        if what == "spool wait" {
+            let _ = room_waits.send(());
+        }
+        false
+    })));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(next_volume_waits_for_the_send_limit(&t));
+    // Each wait inside has a bound of real time: a bound around the whole would run out
+    // when the test moves the clock.
+    runtime.block_on(next_volume_waits_for_the_send_limit(
+        &t,
+        &mut write_waits,
+        &mut spool_waits,
+    ));
 }
 
-async fn next_volume_waits_for_the_send_limit(t: &T) {
+struct WriteWaits(tokio::sync::mpsc::UnboundedSender<()>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WriteWaits {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == bunko_server::stall::WAITS {
+            let _ = self.0.send(());
+        }
+    }
+}
+
+async fn next_volume_waits_for_the_send_limit(
+    t: &T,
+    write_waits: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    spool_waits: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     use tokio::time::timeout;
@@ -703,31 +737,41 @@ async fn next_volume_waits_for_the_send_limit(t: &T) {
         .await
         .unwrap();
     assert_eq!(timeout(WAIT, chunks.recv()).await, Ok(Some(true)));
-    // The server has sent what it can once no further chunk is asked for.
-    while let Ok(chunk) = timeout(Duration::from_millis(200), chunks.recv()).await {
-        assert_eq!(chunk, Some(true), "the download goes on");
-    }
+    // The server is stuck on a write.
+    assert_eq!(timeout(WAIT, write_waits.recv()).await, Ok(Some(())));
     assert_eq!(t.store.cache_stats().spools, 1, "the download spools");
 
     let (store, second) = (t.store.clone(), t.root.join("S/b.cbz"));
-    let next = bunko_core::mem::spawn_blocking(move || store.local_path(&second, None).map(|_| ()));
-    // Real time: nothing but the send limit makes room.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let next = bunko_core::mem::spawn_blocking(move || {
+        // Late on purpose: the test must wait for it, not for time to pass.
+        std::thread::sleep(Duration::from_millis(300));
+        store.local_path(&second, None).map(|_| ())
+    });
+    assert_eq!(timeout(WAIT, spool_waits.recv()).await, Ok(Some(())));
     assert!(!next.is_finished(), "there is no room for it");
     assert!(!chunks.is_closed(), "the download is still held");
 
-    // The send limit passes, on this runtime's clock (again if the client's system had
-    // taken a little more meanwhile). Without it `next` gives up after `WAIT`.
-    while !next.is_finished() {
+    // The send limit passes, on this runtime's clock. A write that went through meanwhile,
+    // or a queue that became shorter on Linux, starts it again: then once more.
+    let mut rounds = 0;
+    while !chunks.is_closed() {
+        rounds += 1;
+        assert!(rounds <= 3, "the download is held past the send limit");
         tokio::time::pause();
         tokio::time::advance(limits.send).await;
         tokio::time::resume();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let gone = async {
+            while let Some(chunk) = chunks.recv().await {
+                assert!(chunk, "a chunk of the download failed");
+            }
+        };
+        // Still held: the wait started again. On Linux the queue has usually become
+        // shorter by the first round: the client's system took in what fit after the wait
+        // began.
+        let _ = timeout(Duration::from_secs(2), gone).await;
     }
-    let spooled = next.await.unwrap();
+    let spooled = timeout(WAIT, next).await.expect("the next volume").unwrap();
     assert!(spooled.is_ok(), "{spooled:?}");
-    let let_go = async { while chunks.recv().await.is_some() {} };
-    assert_eq!(timeout(WAIT, let_go).await, Ok(()), "the download went");
     drop(client);
     stop.cancel();
     server.await.unwrap().unwrap();

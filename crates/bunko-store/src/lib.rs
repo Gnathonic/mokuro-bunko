@@ -13,7 +13,6 @@ pub mod latency;
 pub mod local;
 pub mod meta;
 pub mod mount;
-pub mod nofollow;
 pub mod store;
 pub mod watch;
 

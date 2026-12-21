@@ -20,7 +20,6 @@ mod conditional;
 #[cfg(test)]
 mod diff_gen;
 mod hooks;
-pub mod leftovers;
 mod locks;
 mod methods;
 mod path_case;

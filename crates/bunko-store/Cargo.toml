@@ -22,13 +22,6 @@ bytes = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 
-# nofollow: opening relative to an open folder; not in std yet.
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
-
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

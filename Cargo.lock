@@ -925,6 +925,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "which",
  "windows-sys 0.61.2",
  "x509-parser 0.16.0",
@@ -940,11 +941,9 @@ dependencies = [
  "futures-util",
  "notify",
  "parking_lot",
- "rustix",
  "tempfile",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

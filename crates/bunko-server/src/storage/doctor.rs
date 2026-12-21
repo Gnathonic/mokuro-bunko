@@ -3,8 +3,7 @@
 //! can hold what OCR spools at once, how the credentials file is protected, a local
 //! series named like the reader's reading history (0.8), names a local library holds in
 //! two spellings (case variants, which only a case-sensitive disk can hold), and files
-//! the filename fold ties to a volume that sidecar names rule v1 does not give it, and
-//! what may be left of uploads that were cut short.
+//! the filename fold ties to a volume that sidecar names rule v1 does not give it.
 //! Offline: no provider is asked.
 
 use std::path::Path;
@@ -13,7 +12,6 @@ use bunko_remote::disk::{DiskSpace, OsDisk};
 
 use bunko_core::Config;
 use bunko_core::config::LibraryBackend;
-use bunko_dav::leftovers;
 
 use super::connect::{pairing_label, provider_name};
 
@@ -98,7 +96,6 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
             None,
         ));
         out.extend(case_variant_rows(&config.storage.layout().library()));
-        out.extend(leftovers_row(&config.storage.layout()));
         out.extend(credentials_row(&config.storage.layout().cloud_dir()));
         return out;
     }
@@ -106,7 +103,6 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     let offline = super::describe_offline(config);
     let name = provider_name(lib.backend);
     let mut out = Vec::new();
-    out.extend(leftovers_row(&config.storage.layout()));
     if lib.backend == LibraryBackend::Folder {
         out.extend(folder_rows(config, &offline));
         let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
@@ -166,39 +162,6 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
     out.extend(credentials_row(&cloud));
     out
-}
-
-/// Files that may be left over from uploads that were cut short, on this disk: the
-/// accounts' own, and the library's when it is here (nothing but a finished file reaches
-/// another kind). They are the owner's to look at: nothing is removed. Blocking.
-pub fn leftovers_row(layout: &bunko_core::StorageLayout) -> Option<Row> {
-    let mut roots = vec![layout.users()];
-    if !layout.cloud_library() {
-        roots.push(layout.library());
-    }
-    let left = leftovers::find(&roots, std::time::SystemTime::now());
-    if left.is_empty() {
-        return None;
-    }
-    let (detail, hint) = match left.count {
-        0 => (
-            "not every folder could be searched for leftovers of interrupted uploads".to_string(),
-            left.listed(),
-        ),
-        _ => (
-            format!("{} may be left over from interrupted uploads", left.total()),
-            format!(
-                "Bunko does not remove them: check each one before you delete it. {}",
-                left.listed()
-            ),
-        ),
-    };
-    Some(row(
-        Verdict::Info,
-        "Interrupted uploads",
-        detail,
-        Some(hint),
-    ))
 }
 
 /// A folder library's rows: where it is (and its store), whether the folder can be
@@ -917,44 +880,6 @@ mod tests {
         c.storage.base_path = dir.to_path_buf();
         c.storage.library.backend = b;
         c
-    }
-
-    /// What a hard stop may have left is named with its size, and left where it is; an
-    /// upload in progress is not one, and a library without any has no such row.
-    #[test]
-    #[allow(clippy::disallowed_methods)]
-    fn possible_leftovers_of_uploads_are_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = cloud_config(dir.path(), LibraryBackend::Local);
-        let left = [
-            ["library", "S", ".V.cbz.upload-0123456789ab.tmp"],
-            ["users", "ann", ".goals.json.upload-0123456789ab.tmp"],
-        ]
-        .map(|rel| dir.path().join(rel.iter().collect::<std::path::PathBuf>()));
-        let row = || {
-            let mut rows = checks(&c).into_iter();
-            rows.find(|r| r.label == "Interrupted uploads")
-        };
-        for path in &left {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, vec![0u8; 1_500_000]).unwrap();
-        }
-        assert_eq!(row(), None);
-        for path in &left {
-            let file = std::fs::File::options().write(true).open(path).unwrap();
-            let age = 2 * leftovers::LEFTOVER_AGE;
-            file.set_modified(std::time::SystemTime::now() - age)
-                .unwrap();
-        }
-        let r = row().unwrap();
-        assert_eq!(r.verdict, Verdict::Info);
-        assert!(r.detail.starts_with("2 file(s) (3.0 MB) may be"), "{r:?}");
-        let hint = r.hint.unwrap();
-        for path in &left {
-            let named = format!("{} (1.5 MB)", path.display());
-            assert!(hint.contains(&named), "{hint}");
-            assert!(path.exists());
-        }
     }
 
     #[test]

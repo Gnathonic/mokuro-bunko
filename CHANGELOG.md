@@ -8,13 +8,9 @@
   A response that nobody reads is let go after ten minutes in which nothing more could be
   sent, together with its file and, on a cloud library, the copy of the volume kept on
   disk for it. On Linux, a client that still takes what was sent before gets more time. A
-  link slower than that can still be cut off, and the download has to be started again.
-  This is about whoever is connected to Bunko: behind a proxy, that is the proxy.
-- **What interrupted uploads may have left can be seen.** A power cut in the middle of an
-  upload can leave a hidden temporary file that no listing shows. `mokuro-bunko doctor`
-  and the log at the start now name such files older than a day, with their size, and the
-  folders that could not be searched. Bunko does not remove them: check each one before
-  you delete it.
+  link slower than that can still be cut off; whether the download then goes on from
+  where it stopped is up to the client. This is about whoever is connected to Bunko:
+  behind a proxy, that is the proxy.
 - **WebDAV locks have limits.** A lock ends after a week at most, and one account can no
   longer take all of them. Mokuro Reader uses none.
 

@@ -1007,13 +1007,6 @@ pub fn start_library_services(
 ) -> tokio::task::JoinHandle<()> {
     let config = services.core.config.clone();
     let library_dir = services.core.layout.library();
-    let layout = services.core.layout.clone();
-    // One walk that only reads, on a thread of its own: a share may be slow to list.
-    std::thread::spawn(move || {
-        if let Some(r) = crate::storage::doctor::leftovers_row(&layout) {
-            tracing::warn!("[STORAGE] {}. {}", r.detail, r.hint.unwrap_or_default());
-        }
-    });
     let Some(storage) = services.storage.clone() else {
         services.library.start();
         {
