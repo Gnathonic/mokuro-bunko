@@ -2291,7 +2291,7 @@ not during a full sync, not while it waits for removals to be confirmed, not whi
 another Bunko holds the library. A pass held back that way looks again a minute
 later, and keeps doing so until the library is back in step.
 
-A file that cannot be written, or a library folder that cannot be read, is logged once
+A file that cannot be written, or a library root that cannot be read, is logged once
 for each kind of failure and tried again after 5 seconds, then after twice as long each
 time, up to the 6-hour rescan. A change in the series, or any other pass over the whole
 library, tries it at once. Repairing only the permissions of a folder is no change Bunko

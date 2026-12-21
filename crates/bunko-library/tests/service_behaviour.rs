@@ -7,8 +7,8 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bunko_library::index::LibraryIndexCache;
@@ -20,7 +20,7 @@ use bunko_library::service::{
 use bunko_library::store::{
     CachedEntryRow, CachedEntryWrite, CatalogSeriesRow, MetadataStore, SeriesFactsRow, StoreResult,
 };
-use common::{SqliteStore, fixture_library, load_json};
+use common::{SqliteStore, load_json};
 use parking_lot::Mutex;
 
 fn schema() -> Vec<String> {
@@ -53,16 +53,23 @@ impl MetadataHooks for RecordingHooks {
     }
 }
 
-/// A store that can be made slow, to hold the pass lock.
+/// A store that can be made slow, to hold the pass lock, and that says which series a
+/// pass comes to (under that lock).
 struct SlowStore {
     inner: SqliteStore,
     slow: AtomicBool,
+    visit: Mutex<Option<Visit>>,
 }
+
+type Visit = Box<dyn Fn(&str) + Send + Sync>;
 
 impl MetadataStore for SlowStore {
     fn series_facts(&self, key: &str) -> StoreResult<Option<SeriesFactsRow>> {
         if self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(300));
+        }
+        if let Some(visit) = &*self.visit.lock() {
+            visit(key);
         }
         self.inner.series_facts(key)
     }
@@ -193,6 +200,7 @@ fn a_put_waiting_too_long_for_the_pass_lock_is_busy() {
     let store = Arc::new(SlowStore {
         inner: SqliteStore::new(&schema()),
         slow: AtomicBool::new(false),
+        visit: Mutex::default(),
     });
     let policy = DebouncePolicy {
         update_lock_timeout: Duration::from_millis(20),
@@ -598,15 +606,32 @@ impl std::io::Write for Warnings {
     }
 }
 
+/// Two subscribers that live as long as the process. While there are fewer, a warning first
+/// met by a test that has none is switched off for the tests that count it as well.
+static WARNINGS_ARE_ON: LazyLock<[tracing::Dispatch; 2]> =
+    LazyLock::new(|| std::array::from_fn(|_| tracing::Dispatch::new(warnings_to(std::io::sink))));
+
+/// The fixture, with [`WARNINGS_ARE_ON`] before a service logs anything.
+fn fixture_library() -> (tempfile::TempDir, PathBuf) {
+    LazyLock::force(&WARNINGS_ARE_ON);
+    common::fixture_library()
+}
+
+fn warnings_to<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish()
+}
+
 impl Warnings {
     fn during<T>(&self, work: impl FnOnce() -> T) -> T {
         let writer = self.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, work)
+        tracing::subscriber::with_default(warnings_to(move || writer.clone()), work)
     }
 
     fn take(&self) -> Vec<String> {
@@ -799,6 +824,233 @@ fn a_busy_path_keeps_the_short_retry() {
         service.recompile_all().unwrap();
     }
     assert_eq!(*hooks.scheduled.lock(), [Some(Duration::from_secs(5)); 5]);
+}
+
+/// A path's lock that another writer holds while `held`.
+struct LockedWhile {
+    path: PathBuf,
+    held: AtomicBool,
+}
+
+impl PathWriteLocks for LockedWhile {
+    fn try_lock(&self, path: &Path) -> Option<Box<dyn Send>> {
+        (path != self.path || !self.held.load(Ordering::SeqCst))
+            .then(|| Box::new(()) as Box<dyn Send>)
+    }
+}
+
+/// Finding the path busy says nothing about the error known of it: that is neither
+/// forgotten (and logged again) nor does its wait start over.
+#[test]
+fn a_busy_pass_does_not_forget_a_refusal() {
+    use std::io::ErrorKind::PermissionDenied;
+    let (_temp, root) = fixture_library();
+    let gated = Arc::new(GatedStore {
+        inner: bunko_store::LocalStore::new(&root),
+        health: Mutex::new(bunko_store::Health::Online),
+        fails: Mutex::default(),
+    });
+    let _mount = bunko_store::mount(gated.clone());
+    let hooks = Arc::new(RecordingHooks::default());
+    let series = root.join("Dr Stone/series.json");
+    let locks = Arc::new(LockedWhile {
+        path: series.clone(),
+        held: AtomicBool::new(false),
+    });
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        locks.clone(),
+        DebouncePolicy::default(),
+    );
+    service.recompile_all().unwrap();
+    let warnings = Warnings::default();
+    // The file is to be written: is it held by another writer, does the disk refuse it?
+    let pass = |held: bool, refused: bool| {
+        std::fs::write(&series, b"stale").unwrap();
+        locks.held.store(held, Ordering::SeqCst);
+        *gated.fails.lock() = refused.then(|| (series.clone(), PermissionDenied));
+        warnings.during(|| assert_ok(&service));
+        let delay = hooks.scheduled.lock().pop().flatten();
+        (warnings.take().len(), delay.map_or(0, |d| d.as_secs()))
+    };
+    assert_eq!(pass(false, true), (1, 5));
+    assert_eq!(pass(true, true), (0, 5), "busy: the short retry");
+    assert_eq!(pass(false, true), (0, 10));
+    assert_eq!(pass(false, false), (0, 0));
+    assert_eq!(pass(false, true), (1, 5));
+}
+
+/// A PUT is refused while a full pass runs that has been to its folder already: that
+/// pass, which met no refusal, does not make it news again.
+#[test]
+fn a_full_pass_does_not_forget_a_newer_refusal() {
+    let (_temp, root) = fixture_library();
+    // Room for the PUT between two folders.
+    for n in 0..40 {
+        let dir = root.join(format!("Z{n:02}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("v1.cbz"), b"").unwrap();
+    }
+    let store = Arc::new(SlowStore {
+        inner: SqliteStore::new(&schema()),
+        slow: AtomicBool::new(false),
+        visit: Mutex::default(),
+    });
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = Arc::new(MetadataService::new(
+        &root,
+        store.clone(),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    ));
+    service.recompile_all().unwrap();
+    let series = root.join("Dr Stone/series.json");
+    let (done, is_done) = std::sync::mpsc::channel();
+    let put = Arc::new(Mutex::new(None));
+    *store.visit.lock() = Some(Box::new({
+        let (service, series, put) = (service.clone(), series.clone(), put.clone());
+        let full_pass = std::thread::current().id();
+        let finished = AtomicBool::new(false);
+        let is_done = Mutex::new(is_done);
+        move |key| {
+            if std::thread::current().id() != full_pass || !key.starts_with('z') {
+                return;
+            }
+            let mut put = put.lock();
+            if put.is_none() {
+                std::fs::remove_file(&series).unwrap();
+                std::fs::create_dir(&series).unwrap();
+                let (service, done) = (service.clone(), done.clone());
+                *put = Some(std::thread::spawn(move || {
+                    let answer = service.apply_series_update("Dr Stone", PUT, None);
+                    done.send(()).unwrap();
+                    answer.unwrap()
+                }));
+            } else if !finished.load(Ordering::SeqCst) {
+                // Hold this folder until the PUT is done, or waits for its turn.
+                let wait = Duration::from_millis(50);
+                let is_done = is_done.lock().recv_timeout(wait).is_ok();
+                finished.store(is_done, Ordering::SeqCst);
+            }
+            assert!(key != "z39" || finished.load(Ordering::SeqCst), "no PUT");
+        }
+    }));
+    assert_ok(&service);
+    store.visit.lock().take();
+    assert!(put.lock().take().unwrap().join().unwrap(), "accepted");
+    let warnings = Warnings::default();
+    warnings.during(|| assert_ok(&service));
+    assert_eq!(warnings.take(), Vec::<String>::new());
+    let secs = |s| Some(Duration::from_secs(s));
+    assert_eq!(*hooks.scheduled.lock(), [secs(5), secs(10)]);
+}
+
+/// The `series.json` of a series without volumes could not be removed. A pass over that
+/// series alone that removes it, or finds it gone, asks for a full pass soon: the retry
+/// that is armed may be hours away. Refused again, it is news again.
+#[test]
+fn a_retired_file_is_no_longer_refused() {
+    use std::io::ErrorKind::PermissionDenied;
+    // Spelled as Bunko writes it, and as a cloud library may hold it.
+    for name in ["series.json", "Series.json"] {
+        let (_temp, root) = fixture_library();
+        std::fs::create_dir(root.join("Emptied")).unwrap();
+        let file = root.join("Emptied").join(name);
+        let gated = Arc::new(GatedStore {
+            inner: bunko_store::LocalStore::new(&root),
+            health: Mutex::new(bunko_store::Health::Online),
+            fails: Mutex::default(),
+        });
+        let _mount = bunko_store::mount(gated.clone());
+        let hooks = Arc::new(RecordingHooks::default());
+        let service = MetadataService::new(
+            &root,
+            Arc::new(SqliteStore::new(&schema())),
+            hooks.clone(),
+            Arc::new(NoPathLocks),
+            DebouncePolicy::default(),
+        );
+        service
+            .store()
+            .put_series_facts(&facts_row("emptied", "Emptied"))
+            .unwrap();
+        let warnings = Warnings::default();
+        let delays = || {
+            std::mem::take(&mut *hooks.scheduled.lock())
+                .into_iter()
+                .map(|delay| delay.unwrap().as_secs())
+                .collect::<Vec<_>>()
+        };
+        let batch = || service.recompile_series_batch(&["Emptied".into()]).unwrap();
+        for by_hand in [false, true, false] {
+            std::fs::write(&file, b"{}").unwrap();
+            *gated.fails.lock() = Some((file.clone(), PermissionDenied));
+            warnings.during(|| (0..4).for_each(|_| assert_ok(&service)));
+            assert_eq!(delays(), [5, 10, 20, 40]);
+            assert_eq!(warnings.take().len(), 1, "news, {name}");
+            warnings.during(batch);
+            assert_eq!(delays(), [40], "still refused");
+            *gated.fails.lock() = None;
+            if by_hand {
+                std::fs::remove_file(&file).unwrap();
+            }
+            warnings.during(batch);
+            assert!(!file.exists());
+            assert_eq!(delays(), [5]);
+            warnings.during(|| assert_ok(&service));
+            assert_eq!(delays(), [0; 0]);
+        }
+    }
+}
+
+/// A PUT, or a submission found in a cloud library, can be the first to read the library
+/// again after it could not be read: that ends the long wait too.
+#[test]
+fn an_update_that_reads_the_library_again_ends_the_long_wait() {
+    let (temp, root) = fixture_library();
+    let away = temp.path().join("away");
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let secs = |s| Some(Duration::from_secs(s));
+    let updates: [&dyn Fn(); 3] = [
+        &|| {
+            let answer = service.apply_series_update("Dr Stone", PUT, None);
+            assert!(answer.unwrap());
+        },
+        // Refused, but it read the library.
+        &|| {
+            let answer = service.apply_series_update("Nope", PUT, None);
+            assert!(!answer.unwrap());
+        },
+        &|| {
+            let answer = service.ingest_series_submission("Not here yet", PUT, None);
+            assert_eq!(answer.unwrap(), SeriesUpdate::Applied);
+        },
+    ];
+    for update in updates {
+        std::fs::rename(&root, &away).unwrap();
+        (0..3).for_each(|_| assert_ok(&service));
+        assert_eq!(
+            std::mem::take(&mut *hooks.scheduled.lock()),
+            [secs(5), secs(10), secs(20)]
+        );
+        std::fs::rename(&away, &root).unwrap();
+        update();
+        assert_eq!(std::mem::take(&mut *hooks.scheduled.lock()), [secs(5)]);
+        // Once: the next one finds nothing to end.
+        update();
+        assert!(hooks.scheduled.lock().is_empty());
+        assert_ok(&service);
+    }
 }
 
 /// The library root as a "remote" store whose health the test sets; files are local.

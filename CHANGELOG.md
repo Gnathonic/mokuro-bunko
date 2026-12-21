@@ -4,7 +4,7 @@
 
 ### Fixed
 - **A series folder the server may not write no longer makes it walk the whole library
-  every few seconds for good.** The same goes for a library folder it cannot read. Bunko
+  every few seconds for good.** The same goes for a library root it cannot read. Bunko
   now waits longer after each failed try, up to the regular rescan, and logs each kind of
   failure once until the folder works again, with the reason. If you repair only a
   folder's permissions, restart the server or change something in that series to have it

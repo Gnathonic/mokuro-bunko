@@ -148,15 +148,19 @@ pub fn tail_file(path: &Path, n: usize) -> std::io::Result<String> {
 
 /// What a page shows of a start that did not come up: the last `n` lines of its console
 /// file (what was said before its log was open, a crash), then of the `server.log` beside
-/// it (the rest).
+/// it (the rest). Each under its name, as recent lines: both files are appended to, so
+/// some may be an earlier run's.
 pub fn tail_start(console: &Path, n: usize) -> String {
     [
         console,
         &console.with_file_name(crate::logging::SERVER_LOG_NAME),
     ]
-    .map(|path| tail_file(path, n).unwrap_or_default())
     .into_iter()
-    .filter(|text| !text.is_empty())
+    .filter_map(|path| {
+        let text = tail_file(path, n).ok().filter(|text| !text.is_empty())?;
+        let name = path.file_name()?.to_string_lossy();
+        Some(format!("--- recent lines of {name} ---\n{text}"))
+    })
     .collect::<Vec<_>>()
     .join("\n")
 }
@@ -209,16 +213,21 @@ mod tests {
         assert_eq!(out, "NO_COLOR=1.");
     }
 
-    /// A start's own log lines are no longer in its console file: the page shows both.
+    /// A start's own log lines are no longer in its console file: the page shows both, and
+    /// says which is which. An earlier run's lines do not read as this start's.
     #[test]
     fn the_page_shows_the_console_and_the_log() {
         let dir = tempfile::tempdir().unwrap();
         let console = dir.path().join("serve-console.log");
         assert_eq!(tail_start(&console, 2), "");
         std::fs::write(dir.path().join("server.log"), "a\nb\nc\n").unwrap();
-        assert_eq!(tail_start(&console, 2), "b\nc");
+        let log = "--- recent lines of server.log ---\nb\nc";
+        assert_eq!(tail_start(&console, 2), log);
         std::fs::write(&console, "Port in use\n").unwrap();
-        assert_eq!(tail_start(&console, 2), "Port in use\nb\nc");
+        assert_eq!(
+            tail_start(&console, 2),
+            format!("--- recent lines of serve-console.log ---\nPort in use\n{log}")
+        );
     }
 
     #[test]

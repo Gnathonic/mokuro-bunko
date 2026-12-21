@@ -340,20 +340,34 @@ async fn a_burst_of_series_changes_is_compiled_in_a_few_batches() {
     env.runtime.stop().await;
 }
 
-/// Step the paused clock by `by`, let the timers that are due fire, and wait for the
-/// metadata thread to finish what they gave it.
+/// Let `by` pass on the paused clock, and wait for the metadata thread to finish what
+/// the timers that came due gave it.
+///
+/// The clock itself waits for the timers. It moves only when no task has anything left to
+/// do, and only as far as the next one that is due: so every timer asked for before is
+/// registered when it starts to move, and has dispatched its work when it moves on.
 async fn step(runtime: &bunko_server::library::LibraryRuntime, by: Duration) {
-    // Every timer is a task of its own on this thread: let the new ones begin to wait,
-    // and those that are due run, before we go on.
-    let let_them_run = || async {
-        for _ in 0..10 {
+    tokio::time::sleep(by).await;
+    assert!(runtime.wait_idle(Duration::from_secs(30)));
+}
+
+/// The clock of `step` waits for a pass that is asked for late, however late.
+#[tokio::test(start_paused = true)]
+async fn a_step_waits_for_a_late_dispatch() {
+    let env = Env::with(|_| {}, Options::default());
+    env.runtime.start();
+    step(&env.runtime, Duration::from_secs(1)).await;
+    assert_eq!(env.runtime.passes_run(), 1);
+    let runtime = env.runtime.clone();
+    tokio::spawn(async move {
+        for _ in 0..1000 {
             tokio::task::yield_now().await;
         }
-    };
-    let_them_run().await;
-    tokio::time::advance(by).await;
-    let_them_run().await;
-    assert!(runtime.wait_idle(Duration::from_secs(30)));
+        runtime.schedule_regeneration(None);
+    });
+    step(&env.runtime, Duration::from_secs(1)).await;
+    assert_eq!(env.runtime.passes_run(), 2);
+    env.runtime.stop().await;
 }
 
 /// An env whose refused paths are first tried again after half an hour.
@@ -386,7 +400,7 @@ async fn a_refused_folder_waits_for_its_long_retry() {
     step(&env.runtime, Duration::from_secs(1790)).await;
     assert_eq!(env.runtime.passes_run(), 1, "not before its time");
     assert!(env.runtime.has_pending_pass());
-    step(&env.runtime, Duration::from_secs(10)).await;
+    step(&env.runtime, Duration::from_secs(20)).await;
     assert_eq!(env.runtime.passes_run(), 2);
     assert!(dir.join("series.json").is_file());
     assert!(!env.runtime.has_pending_pass(), "nothing is left to retry");
@@ -412,10 +426,47 @@ async fn another_pass_goes_ahead_of_the_long_retry() {
 }
 
 /// Finished OCR jobs of every series wait while any full pass is due, the retry of a
-/// refused folder too. So once a pass over that series alone wrote its file, the armed
-/// retry, which may be hours away, does not hold them any longer than a short one.
+/// refused folder too. So once a pass over that series alone wrote its file, or removed
+/// the one of a series without volumes, the armed retry, which may be hours away, does
+/// not hold them any longer than a short one.
 #[tokio::test(start_paused = true)]
 async fn a_repaired_folder_does_not_leave_the_long_retry_armed() {
+    let write = |env: &Env| {
+        let file = env.library.join("Sealed/series.json");
+        std::fs::create_dir(&file).unwrap();
+        move |refused: bool| match refused {
+            true => assert!(file.is_dir()),
+            false => std::fs::remove_dir(&file).unwrap(),
+        }
+    };
+    long_retry_ends_soon(write, true).await;
+}
+
+/// The same for a file that could not be removed.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_retired_file_does_not_leave_the_long_retry_armed() {
+    use std::os::unix::fs::PermissionsExt;
+    let remove = |env: &Env| {
+        let dir = env.library.join("Sealed");
+        std::fs::remove_file(dir.join("s1.cbz")).unwrap();
+        std::fs::write(dir.join("series.json"), SAYS_NOTHING).unwrap();
+        move |refused: bool| {
+            let mode = if refused { 0o555 } else { 0o755 };
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    long_retry_ends_soon(remove, false).await;
+}
+
+/// A `series.json` as Bunko compiles it for a series nobody gave facts to.
+#[cfg(unix)]
+const SAYS_NOTHING: &str =
+    r#"{"version":2,"series_title":"Sealed","updated_at":"1970-01-01T00:00:00Z","volumes":[]}"#;
+
+/// `refusing`: makes the folder "Sealed" one whose file is refused, and returns what sets
+/// whether it is. `there`: the file is there once it is not.
+async fn long_retry_ends_soon<F: Fn(bool)>(refusing: impl FnOnce(&Env) -> F, there: bool) {
     let env = Env::with(
         |_| {},
         Options {
@@ -427,9 +478,9 @@ async fn a_repaired_folder_does_not_leave_the_long_retry_armed() {
         },
     );
     write_cbz(&env.series_dir("Open").join("o1.cbz"), 1);
-    let dir = env.series_dir("Sealed");
-    write_cbz(&dir.join("s1.cbz"), 1);
-    std::fs::create_dir(dir.join("series.json")).unwrap();
+    write_cbz(&env.series_dir("Sealed").join("s1.cbz"), 1);
+    let refused = refusing(&env);
+    refused(true);
     env.runtime.start();
     for _ in 0..6 {
         env.runtime.schedule_regeneration(None);
@@ -440,12 +491,13 @@ async fn a_repaired_folder_does_not_leave_the_long_retry_armed() {
     let passes = env.runtime.passes_run();
     assert!(env.runtime.series_regeneration_pending("Open"));
 
-    std::fs::remove_dir(dir.join("series.json")).unwrap();
+    refused(false);
     env.runtime.schedule_series_regeneration("Sealed", None);
     step(&env.runtime, Duration::from_secs(1)).await;
-    assert!(dir.join("series.json").is_file());
+    let file = env.library.join("Sealed/series.json");
+    assert_eq!((file.is_file(), file.exists()), (there, there));
     assert!(env.runtime.series_regeneration_pending("Open"));
-    step(&env.runtime, Duration::from_secs(60)).await;
+    step(&env.runtime, Duration::from_secs(70)).await;
     assert_eq!(env.runtime.passes_run(), passes + 2);
     for series in ["Open", "Sealed"] {
         assert!(!env.runtime.series_regeneration_pending(series));

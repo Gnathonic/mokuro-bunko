@@ -238,11 +238,15 @@ fn index_of(row: &SeriesFactsRow) -> SeriesIndexData {
     }
 }
 
-/// What one pass could not do because the disk refused it. A busy path is not among these:
+/// What one pass could not do because the disk refused it. A busy path is not a refusal:
 /// it frees itself, and is asked for again after `retry_delay`.
 #[derive(Default)]
 struct Refusals {
     paths: HashSet<PathBuf>,
+    /// Paths another writer held: an error known of one is neither met again nor gone.
+    busy: HashSet<PathBuf>,
+    /// [`Refused::seen`] when the pass began.
+    began: u64,
     /// One of `paths` was not refused before, or not for this reason.
     new: bool,
     /// A path refused before was accepted.
@@ -260,11 +264,22 @@ enum Operation {
 /// The refusals that last, across passes.
 #[derive(Default)]
 struct Refused {
-    /// Paths refused when last tried, with every operation and kind of error met since
-    /// (each is a warning once). A complete full pass keeps only the paths it met again.
-    known: HashMap<PathBuf, HashSet<(Operation, std::io::ErrorKind)>>,
+    /// Paths refused when last tried. A complete full pass keeps only those refused since
+    /// it began (by a PUT too) and those it found busy.
+    known: HashMap<PathBuf, Known>,
+    /// Counts the refusals.
+    seen: u64,
     /// Full passes in a row that met a refusal.
     streak: u32,
+}
+
+/// A refused path.
+#[derive(Default)]
+struct Known {
+    /// Every operation and kind of error met since it last worked: each a warning once.
+    errors: HashSet<(Operation, std::io::ErrorKind)>,
+    /// [`Refused::seen`] at the last one.
+    at: u64,
 }
 
 /// Owns `<Series>/series.json` and the root `catalog.json`.
@@ -336,20 +351,42 @@ impl MetadataService {
         error: &std::io::Error,
     ) -> bool {
         pass.paths.insert(path.to_path_buf());
-        let new = self
-            .refused
-            .lock()
-            .known
-            .entry(path.to_path_buf())
-            .or_default()
-            .insert((operation, error.kind()));
+        let mut state = self.refused.lock();
+        state.seen += 1;
+        let at = state.seen;
+        let known = state.known.entry(path.to_path_buf()).or_default();
+        known.at = at;
+        let new = known.errors.insert((operation, error.kind()));
         pass.new |= new;
         new
     }
 
-    /// `path` was written, or needed no writing: refused again, it is news again.
+    /// `path` was written or removed, or needed neither: refused again, it is news again.
     fn accepted(&self, pass: &mut Refusals, path: &Path) {
         pass.recovered |= self.refused.lock().known.remove(path).is_some();
+    }
+
+    /// Accept the refused `series.json` files of the series `only` that are gone (removed
+    /// by hand, say): no pass meets them again.
+    fn accept_gone(&self, pass: &mut Refusals, only: &HashSet<String>) {
+        let refused: Vec<PathBuf> = self.refused.lock().known.keys().cloned().collect();
+        for path in refused {
+            let Some(folder) = path.parent() else {
+                continue;
+            };
+            let asked = folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| only.contains(&normalize_volume_title_key(name)));
+            if asked
+                && !pass.paths.contains(&path)
+                && !pass.busy.contains(&path)
+                && fs::symlink_metadata(fsutil::spelled(folder, SERIES_FILE_NAME))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.accepted(pass, &path);
+            }
+        }
     }
 
     /// Ask for the retry `pass` needs. The wait doubles with every full pass in a row
@@ -361,13 +398,15 @@ impl MetadataService {
         let streak = {
             let mut state = self.refused.lock();
             if full && complete {
-                state.known.retain(|path, _| pass.paths.contains(path));
+                state
+                    .known
+                    .retain(|path, known| known.at > pass.began || pass.busy.contains(path));
             }
             if pass.new {
                 state.streak = 1;
             } else if full && refused {
                 state.streak = state.streak.saturating_add(1);
-            } else if full && complete {
+            } else if full && complete && state.known.is_empty() {
                 state.streak = 0;
             }
             state.streak.max(1)
@@ -468,6 +507,7 @@ impl MetadataService {
             }
             Err(WriteError::Busy(_)) => {
                 tracing::info!(series = %folder.title, "[METADATA] skipped busy series folder");
+                pass.busy.insert(path);
                 self.retry_later();
                 0
             }
@@ -495,6 +535,7 @@ impl MetadataService {
             }
             Err(WriteError::Busy(_)) => {
                 tracing::info!("[METADATA] skipped busy catalog.json");
+                pass.busy.insert(path);
                 self.retry_later();
                 0
             }
@@ -624,6 +665,9 @@ impl MetadataService {
         pass: &mut Refusals,
         only: Option<&HashSet<String>>,
     ) -> Result<usize, StoreError> {
+        if let Some(only) = only {
+            self.accept_gone(pass, only);
+        }
         let orphans = orphan_series_files_where(&self.library_path, |key| {
             only.is_none_or(|only| only.contains(key))
         });
@@ -643,6 +687,8 @@ impl MetadataService {
         }
         let mut retired = 0;
         for (title, path) in orphans {
+            // One name for the file in every spelling, as when it is written.
+            let known_as = path.with_file_name(SERIES_FILE_NAME);
             if fsutil::frozen_path(&self.library_path, &path).is_some()
                 || !self.regenerable(&normalize_volume_title_key(&title), &path)?
             {
@@ -650,17 +696,21 @@ impl MetadataService {
             }
             let Some(_guard) = self.locks.try_lock(&path) else {
                 tracing::info!(series = %title, "[METADATA] skipped busy series folder");
+                pass.busy.insert(known_as);
                 self.retry_later();
                 continue;
             };
             match fs::remove_file(&path) {
                 Ok(()) => {
                     tracing::info!(series = %title, "[METADATA] retired series.json of empty folder");
+                    self.accepted(pass, &known_as);
                     retired += 1;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.accepted(pass, &known_as);
+                }
                 Err(error) => {
-                    if self.refuse(pass, &path, Operation::Remove, &error) {
+                    if self.refuse(pass, &known_as, Operation::Remove, &error) {
                         tracing::warn!(series = %title, %error, "[METADATA] could not retire series.json of empty folder (tried again less and less often; not logged again while it lasts)");
                     } else {
                         tracing::debug!(series = %title, %error, "[METADATA] still could not retire series.json of empty folder");
@@ -695,7 +745,10 @@ impl MetadataService {
         if self.is_stopped() {
             return Ok(0);
         }
-        let mut pass = Refusals::default();
+        let mut pass = Refusals {
+            began: self.refused.lock().seen,
+            ..Refusals::default()
+        };
         let result = self.full_pass(&mut pass);
         self.retry_refused(&pass, true, matches!(result, Ok((_, true))));
         let (changed, _) = result?;
@@ -933,6 +986,10 @@ impl MetadataService {
             let Ok(folders) = self.scan_folders() else {
                 return Ok(SeriesUpdate::NoFolder);
             };
+            // Perhaps the first to find the library readable again.
+            let mut scan = Refusals::default();
+            self.accepted(&mut scan, &self.library_path);
+            self.retry_refused(&scan, false, false);
             let found = folders
                 .iter()
                 .find(|folder| normalize_volume_title_key(&folder.title) == series_key)
