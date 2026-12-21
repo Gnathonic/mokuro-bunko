@@ -253,7 +253,17 @@ pub fn launchd_log() -> PathBuf {
         .join("mokuro-bunko-processor.log")
 }
 
-/// The macOS launchd agent.
+/// [`launchd_log`] when this process is the launchd agent (launchd names the agent in
+/// `XPC_SERVICE_NAME`). launchd never shortens that file, so the agent does.
+pub fn launchd_console() -> Option<PathBuf> {
+    (cfg!(target_os = "macos")
+        && std::env::var_os("XPC_SERVICE_NAME").is_some_and(|name| name == LAUNCHD_LABEL))
+    .then(launchd_log)
+}
+
+/// The macOS launchd agent. Its stdout goes nowhere: the processor's own log
+/// (`<storage>/logs/server.log`, rotated) has every line. stderr is kept for a start
+/// that fails before that log is open, and for a crash.
 pub fn render_launchd_plist(config: &Path, exe: &Path) -> Result<String, ServiceError> {
     let args = [
         exe.to_string_lossy().into_owned(),
@@ -287,8 +297,6 @@ pub fn render_launchd_plist(config: &Path, exe: &Path) -> Result<String, Service
          \x20 </dict>\n\
          \x20 <key>ThrottleInterval</key>\n\
          \x20 <integer>10</integer>\n\
-         \x20 <key>StandardOutPath</key>\n\
-         \x20 <string>{log}</string>\n\
          \x20 <key>StandardErrorPath</key>\n\
          \x20 <string>{log}</string>\n\
          </dict>\n\
@@ -426,7 +434,10 @@ pub fn install(config: &Path) -> Result<Installed, ServiceError> {
         ServiceKind::Launchd => {
             let text = render_launchd_plist(config, &exe)?;
             let path = install_launchd(&text)?;
-            let log = launchd_log();
+            let log = crate::load_processor_config(config).map_or_else(
+                |_| launchd_log(),
+                |c| c.processor.storage.join("logs").join("server.log"),
+            );
             Ok(Installed {
                 kind,
                 messages: vec![format!(
@@ -486,5 +497,19 @@ mod tests {
         assert!(text.contains("<string>/usr/local/bin/mokuro-bunko</string>"));
         assert!(text.contains("p&amp;q.yaml"));
         assert!(text.contains(LAUNCHD_LABEL));
+    }
+
+    /// launchd never shortens the files it writes: the processor's every line went to
+    /// one, for as long as the agent was installed. Only stderr has a file now.
+    #[test]
+    fn the_plist_captures_stderr_only() {
+        let text = render_launchd_plist(Path::new("/p.yaml"), Path::new("/mokuro-bunko")).unwrap();
+        assert!(!text.contains("StandardOutPath"), "{text}");
+        assert!(text.contains("StandardErrorPath"), "{text}");
+    }
+
+    #[test]
+    fn only_the_launchd_agent_has_a_launchd_console() {
+        assert_eq!(launchd_console(), None);
     }
 }

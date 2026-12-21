@@ -5,6 +5,7 @@
 
 use crate::model::SupervisedView;
 use crate::trayconf::Managed;
+use bunko_control::console;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -455,22 +456,16 @@ fn spawn(
     role: &str,
 ) -> std::io::Result<Child> {
     // stdout/stderr: the instance logs to its own files; this catches what happens
-    // before its logging starts (a bad config, a panic).
-    std::fs::create_dir_all(log_dir)?;
-    let console = log_dir.join(format!("tray-{role}-console.log"));
-    if std::fs::metadata(&console).is_ok_and(|m| m.len() > 4 << 20) {
-        let _ = std::fs::rename(&console, log_dir.join(format!("tray-{role}-console.log.1")));
-    }
-    let out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&console)?;
+    // before its logging starts (a bad config, a panic). The instance keeps it short.
+    let console = std::path::absolute(log_dir.join(format!("tray-{role}-console.log")))?;
+    let out = console::open(&console)?;
     let err = out.try_clone()?;
     let mut cmd = Command::new(cli);
     cmd.args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
         // bunko-control: an instance the tray started accepts `POST /control/stop`.
         .env("MOKURO_CONTROL_MANAGED", "1")
+        .env(console::CONSOLE_LOG_ENV, &console)
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
@@ -694,10 +689,17 @@ exec sleep 30",
         let cli = fake_cli(
             dir.path(),
             &format!(
-                "echo run >> '{c}'\nn=$(wc -l < '{c}')\n[ \"$n\" -le 2 ] && exit 3\nexec sleep 30",
+                "echo run >> '{c}'\necho \"to $MOKURO_CONSOLE_LOG\"\nn=$(wc -l < '{c}')\n[ \"$n\" -le 2 ] && exit 3\nexec sleep 30",
                 c = count.display()
             ),
         );
+        // Left by a release that never looked at the file while the instance ran.
+        let console = dir.path().join("logs/tray-processor-console.log");
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
+        std::fs::File::create(&console)
+            .unwrap()
+            .set_len(3 * console::MAX_BYTES)
+            .unwrap();
         let world = Arc::new(FakeWorld {
             live: Mutex::new(None),
             service: None,
@@ -735,7 +737,13 @@ exec sleep 30",
         );
         assert_eq!(slot.state(), SlotState::Stopped);
         assert_eq!(runs(), 3);
-        assert!(dir.path().join("logs/tray-processor-console.log").exists());
+        // The instance is told which file its console is (it keeps it short itself).
+        assert_eq!(
+            std::fs::read_to_string(&console).unwrap(),
+            format!("to {}\n", console.display()).repeat(3)
+        );
+        let backup = std::fs::metadata(console::backup_of(&console)).unwrap();
+        assert_eq!(backup.len(), console::MAX_BYTES);
     }
 
     #[cfg(unix)]

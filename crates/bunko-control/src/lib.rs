@@ -4,6 +4,8 @@
 //!
 //! * [`types`] — the JSON (status, pause body, `.control.json`); no features needed
 //!   (what the tray links).
+//! * [`console`] — the file a started instance's stdout and stderr go to, and its size
+//!   limit; no features needed either.
 //! * [`pause`] — the pause state machine (`after_volume` / `now`, `until`,
 //!   `.pause.json`). The processor runtime subscribes and does the pausing.
 //! * [`activity`] — current volumes, rates, today/total counts (`.stats.json`), fed
@@ -23,6 +25,7 @@
 //! server.shutdown().await;                         // removes .control.json
 //! ```
 
+pub mod console;
 pub mod types;
 
 #[cfg(feature = "runtime")]

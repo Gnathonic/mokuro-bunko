@@ -974,6 +974,7 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
     } else {
         &[]
     };
+    let mark = spawn::file_len(&log);
     let pid = match spawn::spawn_detached_env(&state.exe, &args, &log, envs) {
         Ok(p) => p,
         Err(e) => {
@@ -987,7 +988,7 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
     let tail = if up {
         String::new()
     } else {
-        spawn::tail_file(&log, 30).unwrap_or_default()
+        spawn::start_output(&log, mark, 30)
     };
     (
         up,
@@ -1134,6 +1135,7 @@ pub(crate) async fn start_processor(
     } else {
         &[]
     };
+    let mark = spawn::file_len(&log);
     let pid = spawn::spawn_detached_env(exe, &args, &log, envs)
         .map_err(|e| format!("could not start the processor: {e}"))?;
     let end = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -1160,7 +1162,7 @@ pub(crate) async fn start_processor(
     let output = if state_s == "connected" {
         String::new()
     } else {
-        spawn::tail_file(&log, 30).unwrap_or_default()
+        spawn::start_output(&log, mark, 30)
     };
     Ok(json!({"pid": pid, "state": state_s, "status": status,
               "running": spawn::pid_alive(pid), "log": log, "output": output}))

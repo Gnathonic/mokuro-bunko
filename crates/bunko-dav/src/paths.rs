@@ -325,12 +325,14 @@ fn lexical_normpath(path: &str) -> String {
 }
 
 /// Bunko's own temporary names, hidden from listings and never walked: the staging
-/// files of in-flight uploads (`.<name>.upload-<random>.tmp`, spec Q3) and the name a
+/// files of in-flight uploads (`.<name>.upload-<random>.tmp`, spec Q3), those of the
+/// compiled files ([`bunko_core::names::is_compile_temp_name`]) and the name a
 /// case-only rename passes through (`.bunko-case-...`,
 /// [`bunko_store::fs::CASE_RENAME_PREFIX`]; one an interrupted rename left behind is
 /// doctor's to report, never a client's to delete).
 pub fn is_staging_name(name: &str) -> bool {
     (name.starts_with('.') && name.ends_with(".tmp") && name.contains(".upload-"))
+        || bunko_core::names::is_compile_temp_name(name)
         || name.starts_with(bunko_store::fs::CASE_RENAME_PREFIX)
 }
 
@@ -338,6 +340,20 @@ pub fn is_staging_name(name: &str) -> bool {
 #[allow(clippy::disallowed_methods)] // fixtures are written with std::fs
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_names_are_hidden() {
+        for name in [
+            ".v.cbz.upload-x1.tmp",
+            ".series.json.compile-abcdefgh.tmp",
+            ".bunko-case-1",
+        ] {
+            assert!(is_staging_name(name), "{name}");
+        }
+        for name in ["series.json", ".v.cbz.compile-abcdefgh.tmp", "a.tmp"] {
+            assert!(!is_staging_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn classify_paths() {

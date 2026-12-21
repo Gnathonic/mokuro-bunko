@@ -194,6 +194,12 @@ pub trait MetadataStore: Send + Sync {
 
     /// Delete every `catalog_folders` row whose `folder_name` is not in `keep`.
     fn prune_catalog_series(&self, keep: &HashSet<String>) -> StoreResult<usize>;
+
+    /// Delete the community details nobody has fetched for a long time and whose series
+    /// has no `catalog_folders` row. A store without such a table has none.
+    fn prune_community_details(&self) -> StoreResult<usize> {
+        Ok(0)
+    }
 }
 
 impl<T: MetadataStore + ?Sized> MetadataStore for std::sync::Arc<T> {
@@ -217,6 +223,9 @@ impl<T: MetadataStore + ?Sized> MetadataStore for std::sync::Arc<T> {
     }
     fn prune_catalog_series(&self, keep: &HashSet<String>) -> StoreResult<usize> {
         (**self).prune_catalog_series(keep)
+    }
+    fn prune_community_details(&self) -> StoreResult<usize> {
+        (**self).prune_community_details()
     }
 }
 

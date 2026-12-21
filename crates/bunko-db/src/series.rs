@@ -516,6 +516,50 @@ impl Database {
         })
     }
 
+    /// The provider has nothing for this series' id: remember that it was asked at
+    /// `fetched_at`, keeping what an earlier answer gave.
+    pub fn touch_community_details(
+        &self,
+        series_key: &str,
+        source: &str,
+        fetched_at: &str,
+    ) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "INSERT INTO community_details (series_key, score, tags, genres, source, fetched_at) \
+                 VALUES (?, NULL, '[]', '[]', ?, ?) \
+                 ON CONFLICT(series_key) DO UPDATE SET fetched_at = excluded.fetched_at",
+                params![series_key, source, fetched_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drop the community rows of series with no catalog folder; how many. Only those
+    /// not fetched for 30 days (a series in the library is fetched every week): a disk
+    /// that was not mounted for an hour empties the catalog, not these.
+    pub fn prune_community_details(&self) -> Result<usize> {
+        self.write(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM community_details \
+                 WHERE series_key NOT IN \
+                 (SELECT series_key FROM catalog_folders WHERE series_key IS NOT NULL) \
+                 AND coalesce(datetime(fetched_at) < datetime('now', '-30 days'), 1)",
+                [],
+            )?)
+        })
+    }
+
+    /// The series keys that have a catalog folder.
+    pub fn list_catalog_series_keys(&self) -> Result<HashSet<String>> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached("SELECT DISTINCT series_key FROM catalog_folders")?
+                .query_map([], |r| text(r, 0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Every community row.
     pub fn list_community_details(&self) -> Result<Vec<CommunityDetails>> {
         self.read(|conn| {

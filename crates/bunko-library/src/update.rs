@@ -16,6 +16,12 @@ use crate::schema::{ID_KEYS, SeriesFacts, SeriesIndexData, TITLE_KEYS, TRACKING_
 /// Largest accepted PUT body (`MAX_UPDATE_BODY_BYTES`, 4 MiB).
 pub const MAX_UPDATE_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Volumes one update may name, and shelf offsets one series may store: far above any
+/// real series. What an update names beyond it is ignored.
+pub const MAX_VOLUME_OFFSETS: usize = 5000;
+/// A longer `volume_uuid` is no volume's: ignored.
+pub const MAX_VOLUME_UUID_CHARS: usize = 128;
+
 /// A validated update REQUEST — not a file, and not authoritative.
 #[derive(Debug, Clone)]
 pub struct SeriesUpdate {
@@ -124,12 +130,18 @@ pub fn parse_series_update(payload: &[u8], now: f64) -> Option<SeriesUpdate> {
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(JsonValue::Array(volumes)) = decoded.get("volumes") {
         for raw_entry in volumes {
+            if listed.len() >= MAX_VOLUME_OFFSETS {
+                break;
+            }
             let JsonValue::Object(entry) = raw_entry else {
                 continue;
             };
             let Some(uuid) = entry.get("volume_uuid").and_then(JsonValue::as_str) else {
                 continue;
             };
+            if uuid.chars().nth(MAX_VOLUME_UUID_CHARS).is_some() {
+                continue;
+            }
             if pyunicode::strip(uuid).is_empty() || !seen.insert(uuid.to_owned()) {
                 continue;
             }

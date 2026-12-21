@@ -104,6 +104,11 @@ struct Timers {
     stopped: bool,
     generation: u64,
     full: Slot,
+    /// The retry of what the disk or the store refused, and when it fires. Apart from
+    /// `full`: it may be hours away, holds no change anyone waits for
+    /// ([`LibraryRuntime::series_regeneration_pending`]) and any full pass replaces it.
+    retry: Slot,
+    retry_at: Option<tokio::time::Instant>,
     /// Per series key: the slot and the latest raw title scheduled for it.
     series: HashMap<String, (Slot, String)>,
     periodic: Option<AbortHandle>,
@@ -144,6 +149,8 @@ struct WorkQueue {
     /// A pass (or a batch) is running now.
     running: bool,
     full: bool,
+    /// A full pass that only tries refused paths again (logged at debug).
+    retry: bool,
     /// Series to recompile, by key: the latest raw title for each.
     series: HashMap<String, String>,
     /// When the last series batch started (batches are spaced by [`batch_gap`]).
@@ -161,7 +168,7 @@ fn batch_gap(policy: &DebouncePolicy) -> Duration {
 
 impl WorkQueue {
     fn is_idle(&self) -> bool {
-        !self.running && !self.full && self.series.is_empty()
+        !self.running && !self.full && !self.retry && self.series.is_empty()
     }
 }
 
@@ -178,7 +185,7 @@ struct MetadataWorker {
 }
 
 enum Work {
-    Full,
+    Full { retry: bool },
     Series(Vec<String>),
 }
 
@@ -195,11 +202,13 @@ impl MetadataWorker {
             if queue.stopped {
                 return None;
             }
-            if queue.full {
+            if queue.full || queue.retry {
+                let retry = !queue.full;
                 queue.full = false;
+                queue.retry = false;
                 queue.series.clear();
                 queue.running = true;
-                return Some(Work::Full);
+                return Some(Work::Full { retry });
             }
             if !queue.series.is_empty() {
                 if let Some(next) = queue.last_batch.map(|at| at + queue.batch_gap)
@@ -223,6 +232,7 @@ impl MetadataWorker {
             let mut queue = self.queue.lock();
             queue.stopped = true;
             queue.full = false;
+            queue.retry = false;
             queue.series.clear();
         }
         self.wake.notify_all();
@@ -236,6 +246,12 @@ impl MetadataHooks for ServiceHooks {
     fn schedule_regeneration(&self, delay: Option<Duration>) {
         if let Some(rt) = self.0.upgrade() {
             rt.schedule_regeneration(delay);
+        }
+    }
+
+    fn schedule_retry(&self, delay: Duration) {
+        if let Some(rt) = self.0.upgrade() {
+            rt.schedule_retry(delay);
         }
     }
 
@@ -454,6 +470,7 @@ impl LibraryRuntime {
             let mut timers = self.timers.lock();
             timers.stopped = true;
             timers.full.cancel();
+            timers.retry.cancel();
             for (slot, _) in timers.series.values_mut() {
                 slot.cancel();
             }
@@ -520,6 +537,49 @@ impl LibraryRuntime {
             }
         });
         timers.full.task = Some(task.abort_handle());
+    }
+
+    /// A full pass in `delay` for what the disk or the store refused, past the
+    /// debounce's cap. The sooner of two asked for stands; a full pass that starts
+    /// before it fires replaces it (and asks again when it is refused too).
+    pub fn schedule_retry(&self, delay: Duration) {
+        if self.held() {
+            return;
+        }
+        let (Some(handle), Some(rt)) = (self.handle(), self.arc()) else {
+            return;
+        };
+        let at = tokio::time::Instant::now() + delay;
+        let mut timers = self.timers.lock();
+        if timers.stopped || timers.retry_at.is_some_and(|armed| armed <= at) {
+            return;
+        }
+        timers.retry.cancel();
+        timers.retry_at = Some(at);
+        timers.generation += 1;
+        let generation = timers.generation;
+        timers.retry.generation = generation;
+        let me = Arc::downgrade(&rt);
+        let task = handle.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            if let Some(rt) = me.upgrade() {
+                rt.fire_retry(generation);
+            }
+        });
+        timers.retry.task = Some(task.abort_handle());
+    }
+
+    fn fire_retry(&self, generation: u64) {
+        {
+            let mut timers = self.timers.lock();
+            if timers.stopped || timers.retry.generation != generation || timers.retry_at.is_none()
+            {
+                return;
+            }
+            timers.retry.task = None;
+            timers.retry_at = None;
+        }
+        self.enqueue(|queue| queue.retry = true);
     }
 
     /// Debounced single-series recompile (`schedule_series_regeneration`), keyed by
@@ -617,9 +677,22 @@ impl LibraryRuntime {
     fn run_work(&self, work: Work) {
         self.worker.passes.fetch_add(1, Ordering::SeqCst);
         match work {
-            Work::Full => {
-                tracing::info!("[METADATA] full pass fired");
+            Work::Full { retry } => {
+                {
+                    // This pass tries everything again and asks for its own retry.
+                    let mut timers = self.timers.lock();
+                    timers.retry.cancel();
+                    timers.retry_at = None;
+                }
+                if retry {
+                    tracing::debug!("[METADATA] full pass fired (retry)");
+                } else {
+                    tracing::info!("[METADATA] full pass fired");
+                }
                 match self.service.recompile_all() {
+                    Ok(0) if retry => {
+                        tracing::debug!("[METADATA] full pass done (retry, changed=0)")
+                    }
                     Ok(changed) => tracing::info!("[METADATA] full pass done (changed={changed})"),
                     Err(error) => tracing::warn!(%error, "[METADATA] regeneration failed"),
                 }
@@ -663,7 +736,9 @@ impl LibraryRuntime {
     }
 
     /// Whether series `title`'s compiled metadata may still change from work already
-    /// asked for: its own recompile (or a full pass) is armed, queued or running. The
+    /// asked for: its own recompile (or a full pass) is armed, queued or running. An
+    /// armed retry of refused paths does not count: it may be hours away, and what it
+    /// waits for is not a finished job. The
     /// queue file v2's settle rule (§5.4): a finished job leaves the file only once
     /// this is false, so a reader that sees it gone finds the new `series.json`.
     pub fn series_regeneration_pending(&self, title: &str) -> bool {
@@ -680,14 +755,15 @@ impl LibraryRuntime {
             return true;
         }
         let queue = self.worker.queue.lock();
-        queue.running || queue.full || queue.series.contains_key(&key)
+        queue.running || queue.full || queue.retry || queue.series.contains_key(&key)
     }
 
-    /// Whether a timer (full or any series) is armed. For tests and diagnostics.
+    /// Whether a timer (full, retry or any series) is armed. For tests and diagnostics.
     pub fn has_pending_pass(&self) -> bool {
         let armed = {
             let timers = self.timers.lock();
             timers.full.task.is_some()
+                || timers.retry.task.is_some()
                 || timers.series.values().any(|(slot, _)| slot.task.is_some())
         };
         armed || !self.worker.queue.lock().is_idle()

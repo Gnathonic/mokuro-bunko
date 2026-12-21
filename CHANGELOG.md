@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A series folder the server may not write no longer keeps it busy for good.** One such
+  folder, or a library folder that could not be read, made Bunko go through the whole
+  library again every few seconds and log a warning each time. It now waits longer after
+  each failed try, up to the regular rescan, and logs a folder once until it can be
+  written again. A finished OCR job also no longer stays in its series' queue file
+  because of such a folder.
+- **A cloud library that stays offline is no longer walked every minute** while it holds
+  an empty series folder: those tries get rarer too.
+- **Temporary files of `series.json` and `catalog.json` that a killed server left in the
+  library are removed**, and WebDAV no longer lists them.
+- **Made-up volume ids no longer pile up in a series' stored shelf offsets.** A series
+  keeps at most 5,000 of them; past that, only those of the volumes it holds.
+- **Ratings and genres are no longer fetched for series that left the library**, and what
+  was stored for them is dropped after a month. An id that AniList or MyAnimeList no
+  longer has is asked for once a week instead of every hour.
+- **The console logs beside `server.log` stay small.** `serve-console.log`,
+  `processor-console.log`, `tray-*-console.log` and the macOS agent's
+  `mokuro-bunko-processor.log` were a second copy of the whole log that nothing ever
+  shortened. They now hold only warnings, failed starts and crashes, and a file over
+  4 MiB is moved to one `.1` file while Bunko runs. Files that grew large under an
+  earlier version are cut at the next start. The macOS agent installed by an earlier
+  version needs no reinstall. `-v` or `MOKURO_LOG` still sends more there. Docker and
+  systemd logs are as before.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

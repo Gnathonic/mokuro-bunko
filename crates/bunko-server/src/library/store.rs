@@ -204,6 +204,10 @@ impl MetadataStore for DbMetadataStore {
     fn prune_catalog_series(&self, keep: &HashSet<String>) -> StoreResult<usize> {
         Ok(self.db.prune_catalog_series(keep)?)
     }
+
+    fn prune_community_details(&self) -> StoreResult<usize> {
+        Ok(self.db.prune_community_details()?)
+    }
 }
 
 #[cfg(test)]

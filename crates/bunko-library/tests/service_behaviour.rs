@@ -252,6 +252,255 @@ fn busy_and_unwritable_paths_are_skipped_and_retried() {
     assert!(leftovers.is_empty());
 }
 
+/// Counts the warnings logged on this thread while it is the default subscriber.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Warnings {
+    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, work)
+    }
+
+    fn take(&self) -> Vec<String> {
+        String::from_utf8(std::mem::take(&mut *self.0.lock()))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn assert_ok(service: &MetadataService) {
+    assert!(service.recompile_all().is_ok());
+}
+
+/// A folder that stays unwritable is tried less and less often and logged once. Before,
+/// every pass asked for the next one 5 s later, for good, with a warning each time.
+#[test]
+fn an_unwritable_folder_is_retried_with_growing_waits_and_logged_once() {
+    let (_temp, root) = fixture_library();
+    let hooks = Arc::new(RecordingHooks::default());
+    let squatter = root.join("Dr Stone/series.json");
+    std::fs::create_dir(&squatter).unwrap();
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let warnings = Warnings::default();
+    let delays = |passes: usize| {
+        warnings.during(|| (0..passes).for_each(|_| assert_ok(&service)));
+        std::mem::take(&mut *hooks.scheduled.lock())
+            .into_iter()
+            .map(|delay| delay.unwrap().as_secs())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        delays(16),
+        [
+            5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560, 5120, 10240, 20480, 21600, 21600, 21600
+        ]
+    );
+    let logged = warnings.take();
+    assert_eq!(logged.len(), 1, "{logged:#?}");
+    assert!(logged[0].contains("Dr Stone"), "{logged:#?}");
+
+    // Work on another series neither shortens the wait nor logs anything.
+    warnings.during(|| {
+        service
+            .recompile_series_batch(&["Nested/Inner".into()])
+            .unwrap()
+    });
+    assert!(hooks.scheduled.lock().is_empty());
+    // A change of the folder itself tries it, at the same pace.
+    warnings.during(|| {
+        service
+            .recompile_series_batch(&["Dr Stone".into()])
+            .unwrap()
+    });
+    assert_eq!(delays(0), [21600]);
+    assert!(warnings.take().is_empty());
+
+    // A second folder is news: logged, and tried again soon.
+    let second = root.join("Odd.Name. With.Dots/series.json");
+    std::fs::remove_file(&second).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    assert_eq!(delays(3), [5, 10, 20]);
+    let logged = warnings.take();
+    assert_eq!(logged.len(), 1, "{logged:#?}");
+    assert!(logged[0].contains("Odd.Name"), "{logged:#?}");
+
+    // Writable again: written, and nothing is left to retry.
+    std::fs::remove_dir(&squatter).unwrap();
+    std::fs::remove_dir(&second).unwrap();
+    assert!(delays(2).is_empty());
+    assert!(squatter.is_file() && second.is_file());
+    // Unwritable once more: that is news again.
+    std::fs::remove_file(&squatter).unwrap();
+    std::fs::create_dir(&squatter).unwrap();
+    assert_eq!(delays(2), [5, 10]);
+    assert_eq!(warnings.take().len(), 1);
+}
+
+/// The library root cannot be listed (a disk that went away): the same growing waits,
+/// one warning.
+#[test]
+fn an_unreadable_root_is_retried_with_growing_waits_and_logged_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        temp.path().join("gone"),
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let warnings = Warnings::default();
+    warnings.during(|| (0..4).for_each(|_| assert_ok(&service)));
+    let secs = |s| Some(Duration::from_secs(s));
+    assert_eq!(
+        *hooks.scheduled.lock(),
+        [secs(5), secs(10), secs(20), secs(40)]
+    );
+    assert_eq!(warnings.take().len(), 1);
+}
+
+/// A busy path frees itself: asked for again after the same 5 s however often it is met.
+#[test]
+fn a_busy_path_keeps_the_short_retry() {
+    let (_temp, root) = fixture_library();
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(BusyLocks(root.join("catalog.json"))),
+        DebouncePolicy::default(),
+    );
+    for _ in 0..5 {
+        service.recompile_all().unwrap();
+    }
+    assert_eq!(*hooks.scheduled.lock(), [Some(Duration::from_secs(5)); 5]);
+}
+
+/// What a process killed between writing and renaming leaves in the library goes at the
+/// next full pass; a young one, and any name that is not exactly ours, stays.
+#[test]
+fn a_full_pass_removes_the_temp_files_of_a_killed_write() {
+    let (_temp, root) = fixture_library();
+    let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    let put = |rel: &str, old_file: bool| {
+        let file = std::fs::File::create(root.join(rel)).unwrap();
+        if old_file {
+            file.set_modified(old).unwrap();
+        }
+        root.join(rel)
+    };
+    let gone = [
+        put("Dr Stone/.series.json.compile-abcdefgh.tmp", true),
+        put("Dr Stone/.Series.JSON.compile-0_9zyxwv.tmp", true),
+        put(".catalog.json.compile-abcdefgh.tmp", true),
+    ];
+    let kept = [
+        put("Dr Stone/.series.json.compile-younger1.tmp", false),
+        put("Dr Stone/.series.json.compile-abc.tmp", true),
+        put("Dr Stone/.notes.json.compile-abcdefgh.tmp", true),
+        put("Dr Stone/series.json.compile-abcdefgh.tmp", true),
+        put("Dr Stone/.v1.cbz.upload-abcdefgh.tmp", true),
+    ];
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    service.recompile_all().unwrap();
+    for path in gone {
+        assert!(!path.exists(), "{} was left", path.display());
+    }
+    for path in kept {
+        assert!(path.exists(), "{} was removed", path.display());
+    }
+}
+
+/// Shelf offsets for volumes nobody has do not add up without end; those of the volumes
+/// the series holds stay, and so do absent ones below the limit.
+#[test]
+fn made_up_volume_offsets_do_not_pile_up() {
+    use bunko_library::update::MAX_VOLUME_OFFSETS;
+    let (_temp, root) = fixture_library();
+    let store = Arc::new(SqliteStore::new(&schema()));
+    let service = MetadataService::new(
+        &root,
+        store.clone(),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    service.recompile_all().unwrap();
+    let compiled = std::fs::read_to_string(root.join("Dr Stone/series.json")).unwrap();
+    let at = compiled.find(r#""volume_uuid":""#).unwrap() + 15;
+    let real = compiled[at..].split('"').next().unwrap().to_owned();
+    let put = |ids: &mut dyn Iterator<Item = String>| {
+        let volumes: Vec<String> = ids
+            .map(|id| format!(r#"{{"volume_uuid":"{id}","offset":3}}"#))
+            .collect();
+        let body = format!(
+            r#"{{"version":2,"updated_at":"2026-08-18T19:36:24.324Z","volumes":[{}]}}"#,
+            volumes.join(",")
+        );
+        assert!(
+            service
+                .apply_series_update("Dr Stone", body.as_bytes(), None)
+                .unwrap()
+        );
+        let row = store.series_facts("dr stone").unwrap().unwrap();
+        (
+            row.volume_offsets.len(),
+            row.volume_offsets.contains_key(&real),
+            row.volume_offsets.contains_key("absent"),
+        )
+    };
+    assert_eq!(
+        put(&mut [real.clone(), "absent".into(), "x".repeat(129)].into_iter()),
+        (2, true, true)
+    );
+    let round = |n: usize| put(&mut (0..2000).map(|i| format!("made-up-{n}-{i}")));
+    assert_eq!(round(0), (2002, true, true));
+    assert_eq!(round(1), (4002, true, true));
+    assert_eq!(
+        round(2),
+        (1, true, false),
+        "over the limit: the real one stays"
+    );
+    for n in 3..9 {
+        let (stored, kept, _) = round(n);
+        assert!(stored <= MAX_VOLUME_OFFSETS && kept, "{stored}");
+    }
+    // One request alone.
+    let (stored, kept, _) = put(&mut (0..3 * MAX_VOLUME_OFFSETS).map(|i| format!("one-{i}")));
+    assert!(stored <= MAX_VOLUME_OFFSETS && kept, "{stored}");
+}
+
 #[cfg(unix)]
 #[test]
 fn compiled_files_get_umask_permissions() {
@@ -712,6 +961,14 @@ fn a_remote_library_retires_only_while_online() {
             "{health:?}"
         );
     }
+    // A store that stays away is not worth a walk of the library every minute.
+    for _ in 0..4 {
+        service.recompile_all().unwrap();
+    }
+    assert_eq!(
+        std::mem::take(&mut *hooks.scheduled.lock()),
+        [80, 160, 320, 640].map(|s| Some(Duration::from_secs(s)))
+    );
     *gated.health.lock() = Health::Online;
     service.recompile_all().unwrap();
     assert!(!root.join("Gone/series.json").exists());

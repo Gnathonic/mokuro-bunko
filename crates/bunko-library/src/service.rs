@@ -25,12 +25,16 @@ use crate::compiler::{
 };
 use crate::fsutil;
 use crate::paths::{CATALOG_FILE_NAME, SERIES_FILE_NAME};
+use crate::pyjson::JsonObject;
 use crate::schema::{
     FACTLESS_UPDATED_AT, SeriesFacts, SeriesIndexData, VolumeEntry, dump_catalog_file,
     dump_series_file,
 };
 use crate::store::{CatalogSeriesRow, MetadataStore, SeriesFactsRow, StoreError};
-use crate::update::{StoredSeries, merge_series_update, parse_series_update};
+use crate::update::{
+    MAX_VOLUME_OFFSETS, SeriesUpdate as ParsedUpdate, StoredSeries, merge_series_update,
+    parse_series_update,
+};
 
 /// Timing policy of the metadata service (0.5.2's fixed constants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +43,8 @@ pub struct DebouncePolicy {
     pub debounce: Duration,
     /// A pending pass never drifts more than this past its first scheduling.
     pub max_debounce: Duration,
-    /// Self-reschedule after a busy path, an unwritable file or an unreadable root.
+    /// Self-reschedule after a busy path; the first wait after an unwritable file or an
+    /// unreadable root (doubled per failed full pass, up to `periodic_rescan`).
     pub retry_delay: Duration,
     /// First full pass after startup.
     pub startup_delay: Duration,
@@ -106,6 +111,12 @@ pub trait MetadataHooks: Send + Sync {
     /// busy path or an unreadable library root.
     fn schedule_regeneration(&self, delay: Option<Duration>) {
         let _ = delay;
+    }
+    /// The disk or the store refused something: the service wants a full pass in
+    /// `delay`, however long that is (the debounce's cap does not apply). Any full pass
+    /// before then replaces it.
+    fn schedule_retry(&self, delay: Duration) {
+        self.schedule_regeneration(Some(delay));
     }
     /// One or more compiled files changed on disk (invalidate the library
     /// index, refresh PROPFIND caches). Must not trigger a regeneration.
@@ -232,6 +243,27 @@ fn index_of(row: &SeriesFactsRow) -> SeriesIndexData {
     }
 }
 
+/// What one pass could not do because the disk or the store refused it. A busy path is
+/// not among these: it frees itself, and is asked for again after `retry_delay`.
+#[derive(Default)]
+struct Refusals {
+    paths: HashSet<PathBuf>,
+    /// One of `paths` was not refused before.
+    new: bool,
+    /// The store was not steady, so folders that look empty were left alone.
+    unsteady: bool,
+}
+
+/// The refusals that last, across passes.
+#[derive(Default)]
+struct Refused {
+    /// Paths refused when last tried (each is a warning once). A complete full pass
+    /// keeps only those it met again.
+    known: HashSet<PathBuf>,
+    /// Full passes in a row that met a refusal.
+    streak: u32,
+}
+
 /// Owns `<Series>/series.json` and the root `catalog.json`.
 pub struct MetadataService {
     library_path: PathBuf,
@@ -242,6 +274,7 @@ pub struct MetadataService {
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
     pass_lock: Mutex<()>,
     full_pass_lock: Mutex<()>,
+    refused: Mutex<Refused>,
     stopped: AtomicBool,
 }
 
@@ -262,6 +295,7 @@ impl MetadataService {
             clock: Box::new(wall_clock),
             pass_lock: Mutex::new(()),
             full_pass_lock: Mutex::new(()),
+            refused: Mutex::new(Refused::default()),
             stopped: AtomicBool::new(false),
         }
     }
@@ -289,6 +323,54 @@ impl MetadataService {
             .schedule_regeneration(Some(self.policy.retry_delay));
     }
 
+    /// Note that `path` was refused; true when that is news (worth a warning).
+    fn refuse(&self, pass: &mut Refusals, path: &Path) -> bool {
+        pass.paths.insert(path.to_path_buf());
+        let new = self.refused.lock().known.insert(path.to_path_buf());
+        pass.new |= new;
+        new
+    }
+
+    /// `path` was written, or needed no writing: refused again, it is news again.
+    fn accepted(&self, path: &Path) {
+        self.refused.lock().known.remove(path);
+    }
+
+    /// Ask for the retry `pass` needs. The wait doubles with every full pass in a row
+    /// that met a refusal (a folder of another user stays unwritable for months, and
+    /// every retry walks the whole library) and starts over when something new is
+    /// refused. `full`: this was a full pass; `complete`: it saw the whole library.
+    fn retry_refused(&self, pass: &Refusals, full: bool, complete: bool) {
+        let wanted = pass.unsteady || !pass.paths.is_empty();
+        let streak = {
+            let mut refused = self.refused.lock();
+            if full && complete {
+                refused.known.retain(|path| pass.paths.contains(path));
+            }
+            if pass.new {
+                refused.streak = 1;
+            } else if full && wanted {
+                refused.streak = refused.streak.saturating_add(1);
+            } else if full && complete {
+                refused.streak = 0;
+            }
+            refused.streak.max(1)
+        };
+        if !wanted {
+            return;
+        }
+        let mut delay = self
+            .policy
+            .retry_delay
+            .saturating_mul(1 << (streak - 1).min(30))
+            .min(self.policy.periodic_rescan);
+        if pass.paths.is_empty() {
+            // Only the store's state is in the way: 5 s would spin while it syncs.
+            delay = delay.max(self.policy.max_debounce);
+        }
+        self.hooks.schedule_retry(delay);
+    }
+
     fn row_for(&self, series_key: &str) -> Result<(SeriesFacts, SeriesIndexData), StoreError> {
         Ok(match self.store.series_facts(series_key)? {
             Some(row) => (facts_of(&row), index_of(&row)),
@@ -301,6 +383,19 @@ impl MetadataService {
     fn scan_folders(&self) -> Option<Vec<SeriesFolder>> {
         fs::read_dir(&self.library_path).ok()?;
         Some(iter_series_folders(&self.library_path))
+    }
+
+    /// [`Self::scan_folders`] for a pass: an unreadable root is a refusal.
+    fn scan_for_pass(&self, pass: &mut Refusals) -> Option<Vec<SeriesFolder>> {
+        let folders = self.scan_folders();
+        if folders.is_some() {
+            self.accepted(&self.library_path);
+        } else if self.refuse(pass, &self.library_path) {
+            tracing::warn!(library = %self.library_path.display(), "[METADATA] library root unreadable, skipping pass");
+        } else {
+            tracing::debug!(library = %self.library_path.display(), "[METADATA] library root still unreadable, skipping pass");
+        }
+        folders
     }
 
     fn publish_series(
@@ -339,37 +434,56 @@ impl MetadataService {
     /// Publish one series file, logging and rescheduling on failure.
     fn publish_series_logged(
         &self,
+        pass: &mut Refusals,
         folder: &SeriesFolder,
         facts: &SeriesFacts,
         index: &SeriesIndexData,
         volumes: &[VolumeEntry],
     ) -> usize {
+        let path = folder.path.join(SERIES_FILE_NAME);
         match self.publish_series(folder, facts, index, volumes) {
-            Ok(written) => usize::from(written),
+            Ok(written) => {
+                self.accepted(&path);
+                usize::from(written)
+            }
             Err(WriteError::Busy(_)) => {
                 tracing::info!(series = %folder.title, "[METADATA] skipped busy series folder");
                 self.retry_later();
                 0
             }
             Err(WriteError::Io(error)) => {
-                tracing::warn!(series = %folder.title, %error, "[METADATA] skipped unwritable series folder");
-                self.retry_later();
+                if self.refuse(pass, &path) {
+                    tracing::warn!(series = %folder.title, %error, "[METADATA] skipped unwritable series folder (tried again less and less often; not logged again while it lasts)");
+                } else {
+                    tracing::debug!(series = %folder.title, %error, "[METADATA] series folder still unwritable");
+                }
                 0
             }
         }
     }
 
-    fn publish_catalog_logged(&self, entries: &[(String, SeriesFacts)]) -> usize {
+    fn publish_catalog_logged(
+        &self,
+        pass: &mut Refusals,
+        entries: &[(String, SeriesFacts)],
+    ) -> usize {
+        let path = self.library_path.join(CATALOG_FILE_NAME);
         match self.publish_catalog(entries) {
-            Ok(written) => usize::from(written),
+            Ok(written) => {
+                self.accepted(&path);
+                usize::from(written)
+            }
             Err(WriteError::Busy(_)) => {
                 tracing::info!("[METADATA] skipped busy catalog.json");
                 self.retry_later();
                 0
             }
             Err(WriteError::Io(error)) => {
-                tracing::warn!(%error, "[METADATA] skipped unwritable catalog.json");
-                self.retry_later();
+                if self.refuse(pass, &path) {
+                    tracing::warn!(%error, "[METADATA] skipped unwritable catalog.json (tried again less and less often; not logged again while it lasts)");
+                } else {
+                    tracing::debug!(%error, "[METADATA] catalog.json still unwritable");
+                }
                 0
             }
         }
@@ -389,6 +503,11 @@ impl MetadataService {
         let mut files: Vec<String> = Vec::new();
         let mut dirs: Vec<String> = Vec::new();
         for (name, path) in entries {
+            // What a killed process left of a `series.json` it was writing (this runs
+            // under the pass lock, so none of them is ours).
+            if fsutil::sweep_stale_temp(&name, &path) {
+                continue;
+            }
             let lower = crate::pyunicode::lower(&name);
             let Some(meta) = fsutil::stat(&path) else {
                 continue;
@@ -487,6 +606,7 @@ impl MetadataService {
     /// itself. Returns the number retired.
     fn retire_orphan_series_files(
         &self,
+        pass: &mut Refusals,
         only: Option<&HashSet<String>>,
     ) -> Result<usize, StoreError> {
         let orphans = orphan_series_files_where(&self.library_path, |key| {
@@ -497,13 +617,12 @@ impl MetadataService {
         }
         if !self.may_retire() {
             // Nothing else looks again before the periodic rescan: the watcher ignores
-            // .json and no hook fires when the store comes back. A slow retry (the
-            // longest the debounce allows), not the 5 s one, which would spin while
-            // a Suspect or Offline store lasts. Checked before `regenerable`, which
-            // may have to read the file from a store that is not in step.
+            // .json and no hook fires when the store comes back. A slow retry, not the
+            // 5 s one, which would spin while a Suspect or Offline store lasts. Checked
+            // before `regenerable`, which may have to read the file from a store that
+            // is not in step.
             tracing::debug!("[METADATA] library not steady, empty folders keep series.json");
-            self.hooks
-                .schedule_regeneration(Some(self.policy.max_debounce));
+            pass.unsteady = true;
             return Ok(0);
         }
         let mut retired = 0;
@@ -525,8 +644,11 @@ impl MetadataService {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    tracing::warn!(series = %title, %error, "[METADATA] could not retire series.json of empty folder");
-                    self.retry_later();
+                    if self.refuse(pass, &path) {
+                        tracing::warn!(series = %title, %error, "[METADATA] could not retire series.json of empty folder (tried again less and less often; not logged again while it lasts)");
+                    } else {
+                        tracing::debug!(series = %title, %error, "[METADATA] still could not retire series.json of empty folder");
+                    }
                 }
             }
         }
@@ -557,16 +679,25 @@ impl MetadataService {
         if self.is_stopped() {
             return Ok(0);
         }
+        let mut pass = Refusals::default();
+        let result = self.full_pass(&mut pass);
+        let complete = matches!(result, Ok((_, true)));
+        self.retry_refused(&pass, true, complete);
+        let (changed, _) = result?;
+        self.published(changed);
+        Ok(changed)
+    }
+
+    /// The full pass: the number of files written, and whether it saw the whole library.
+    fn full_pass(&self, pass: &mut Refusals) -> Result<(usize, bool), StoreError> {
         let mut changed = 0;
         {
             let _full = self.full_pass_lock.lock();
             if self.is_stopped() {
-                return Ok(0);
+                return Ok((0, false));
             }
-            let Some(folders) = self.scan_folders() else {
-                tracing::warn!(library = %self.library_path.display(), "[METADATA] library root unreadable, skipping pass");
-                self.retry_later();
-                return Ok(0);
+            let Some(folders) = self.scan_for_pass(pass) else {
+                return Ok((0, false));
             };
             let mut keep: HashSet<String> = HashSet::new();
             let mut catalog_entries: Vec<(String, SeriesFacts)> = Vec::new();
@@ -591,26 +722,32 @@ impl MetadataService {
                         keep.insert(volume_key_for(&folder.title, &volume.volume_title));
                     }
                     self.materialize_catalog_row(folder, &volumes)?;
-                    changed += self.publish_series_logged(folder, &facts, &index, &volumes);
+                    changed += self.publish_series_logged(pass, folder, &facts, &index, &volumes);
                     Ok(())
                 })();
                 MutexGuard::unlock_fair(guard);
                 result?;
             }
-            if !aborted && !self.is_stopped() {
+            if aborted || self.is_stopped() {
+                return Ok((changed, false));
+            }
+            {
                 let _guard = self.pass_lock.lock();
+                for (name, path) in fsutil::list_dir(&self.library_path).unwrap_or_default() {
+                    fsutil::sweep_stale_temp(&name, &path);
+                }
                 self.store.prune_series_entry_cache(&keep)?;
                 // Kept by FOLDER (0.5.3): case-variant folders share a series key but
                 // each has its own catalog row.
                 let folder_names: HashSet<String> =
                     folders.iter().map(|folder| folder.title.clone()).collect();
                 self.store.prune_catalog_series(&folder_names)?;
-                changed += self.retire_orphan_series_files(None)?;
-                changed += self.publish_catalog_logged(&catalog_entries);
+                self.store.prune_community_details()?;
+                changed += self.retire_orphan_series_files(pass, None)?;
+                changed += self.publish_catalog_logged(pass, &catalog_entries);
             }
         }
-        self.published(changed);
-        Ok(changed)
+        Ok((changed, true))
     }
 
     /// `regenerate_series`: recompile ONE series (matched by
@@ -619,10 +756,13 @@ impl MetadataService {
         if self.is_stopped() {
             return Ok(false);
         }
-        let changed = {
+        let mut pass = Refusals::default();
+        let result = {
             let _guard = self.pass_lock.lock();
-            self.recompile_series_locked(series_title, true)?
+            self.recompile_series_locked(&mut pass, series_title, true)
         };
+        self.retry_refused(&pass, false, false);
+        let changed = result?;
         self.published(changed);
         Ok(changed > 0)
     }
@@ -641,11 +781,22 @@ impl MetadataService {
             .iter()
             .map(|title| normalize_volume_title_key(title))
             .collect();
+        let mut pass = Refusals::default();
+        let result = self.series_batch(&mut pass, &keys);
+        self.retry_refused(&pass, false, false);
+        let changed = result?;
+        self.published(changed);
+        Ok(changed)
+    }
+
+    fn series_batch(
+        &self,
+        pass: &mut Refusals,
+        keys: &HashSet<String>,
+    ) -> Result<usize, StoreError> {
         let mut changed = 0;
         {
-            let Some(folders) = self.scan_folders() else {
-                tracing::warn!(library = %self.library_path.display(), "[METADATA] library root unreadable, skipping pass");
-                self.retry_later();
+            let Some(folders) = self.scan_for_pass(pass) else {
                 return Ok(0);
             };
             let mut catalog_entries = Vec::with_capacity(folders.len());
@@ -662,7 +813,8 @@ impl MetadataService {
                         let volumes =
                             compile_series_volumes(folder, Some(self.store.as_ref()), true)?;
                         self.materialize_catalog_row(folder, &volumes)?;
-                        changed += self.publish_series_logged(folder, &facts, &index, &volumes);
+                        changed +=
+                            self.publish_series_logged(pass, folder, &facts, &index, &volumes);
                     }
                     Ok(())
                 })();
@@ -672,29 +824,28 @@ impl MetadataService {
             if !self.is_stopped() {
                 let _guard = self.pass_lock.lock();
                 // The DELETE/MOVE hooks drive this path for a series that lost a volume.
-                changed += self.retire_orphan_series_files(Some(&keys))?;
-                changed += self.publish_catalog_logged(&catalog_entries);
+                changed += self.retire_orphan_series_files(pass, Some(keys))?;
+                changed += self.publish_catalog_logged(pass, &catalog_entries);
             }
         }
-        self.published(changed);
         Ok(changed)
     }
 
     fn recompile_series_locked(
         &self,
+        pass: &mut Refusals,
         series_title: &str,
         fill_hashes: bool,
     ) -> Result<usize, StoreError> {
-        let Some(folders) = self.scan_folders() else {
-            tracing::warn!(library = %self.library_path.display(), "[METADATA] library root unreadable, skipping pass");
-            self.retry_later();
+        let Some(folders) = self.scan_for_pass(pass) else {
             return Ok(0);
         };
-        self.recompile_series_with_folders(series_title, fill_hashes, &folders)
+        self.recompile_series_with_folders(pass, series_title, fill_hashes, &folders)
     }
 
     fn recompile_series_with_folders(
         &self,
+        pass: &mut Refusals,
         series_title: &str,
         fill_hashes: bool,
         folders: &[SeriesFolder],
@@ -711,10 +862,10 @@ impl MetadataService {
             }
             let volumes = compile_series_volumes(folder, Some(self.store.as_ref()), fill_hashes)?;
             self.materialize_catalog_row(folder, &volumes)?;
-            changed += self.publish_series_logged(folder, &facts, &index, &volumes);
+            changed += self.publish_series_logged(pass, folder, &facts, &index, &volumes);
         }
-        changed += self.retire_orphan_series_files(Some(&HashSet::from([key])))?;
-        changed += self.publish_catalog_logged(&catalog_entries);
+        changed += self.retire_orphan_series_files(pass, Some(&HashSet::from([key])))?;
+        changed += self.publish_catalog_logged(pass, &catalog_entries);
         Ok(changed)
     }
 
@@ -743,6 +894,40 @@ impl MetadataService {
         actor: Option<&str>,
     ) -> Result<SeriesUpdate, UpdateError> {
         self.update_series(series_title, payload, actor, true)
+    }
+
+    /// More offsets are stored for a series than any real one has: keep those of the
+    /// volumes it holds now (when no folder holds one, those this update names). Below
+    /// the limit none is ever dropped: a volume that comes back gets its offset back.
+    fn keep_known_offsets(
+        &self,
+        index: &mut SeriesIndexData,
+        update: &ParsedUpdate,
+        series_key: &str,
+        folders: &[SeriesFolder],
+    ) -> Result<(), StoreError> {
+        let mut known: HashSet<String> = HashSet::new();
+        let mut held = false;
+        for folder in folders {
+            if normalize_volume_title_key(&folder.title) == series_key {
+                held = true;
+                let volumes = compile_series_volumes(folder, Some(self.store.as_ref()), false)?;
+                known.extend(volumes.into_iter().map(|volume| volume.volume_uuid));
+            }
+        }
+        if !held {
+            known.extend(update.listed_uuids.iter().cloned());
+        }
+        let before = index.volume_offsets.len();
+        let mut kept = JsonObject::new();
+        for (uuid, offset) in index.volume_offsets.iter() {
+            if known.contains(uuid) {
+                kept.0.push((uuid.to_owned(), offset.clone()));
+            }
+        }
+        index.volume_offsets = kept;
+        tracing::warn!(series = %series_key, before, kept = index.volume_offsets.len(), "[METADATA] too many shelf offsets stored for one series: kept those of its volumes");
+        Ok(())
     }
 
     fn update_series(
@@ -790,13 +975,18 @@ impl MetadataService {
                     facts: facts_of(&row),
                     index: index_of(&row),
                 });
-            let result = merge_series_update(stored.as_ref(), &update);
+            let mut result = merge_series_update(stored.as_ref(), &update);
+            let shrunk = result.index.volume_offsets.len() > MAX_VOLUME_OFFSETS;
+            if shrunk {
+                self.keep_known_offsets(&mut result.index, &update, &series_key, &folders)
+                    .map_err(UpdateError::Store)?;
+            }
             let ids_after = &result.facts.external_ids;
             ids_changed = !ids_after.is_empty()
                 && stored
                     .as_ref()
                     .is_none_or(|stored| !ids_after.py_eq(&stored.facts.external_ids));
-            if stored.is_none() || result.changed() {
+            if stored.is_none() || result.changed() || shrunk {
                 self.store
                     .put_series_facts(&SeriesFactsRow {
                         series_key: series_key.clone(),
@@ -814,7 +1004,11 @@ impl MetadataService {
                     .map_err(UpdateError::Store)?;
             }
             if compile {
-                match self.recompile_series_with_folders(series_title, false, &folders) {
+                let mut pass = Refusals::default();
+                let compiled =
+                    self.recompile_series_with_folders(&mut pass, series_title, false, &folders);
+                self.retry_refused(&pass, false, false);
+                match compiled {
                     Ok(count) => changed = count,
                     Err(error) => {
                         // The facts are durable; the PUT is still accepted.

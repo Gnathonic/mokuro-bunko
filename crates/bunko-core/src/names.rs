@@ -96,6 +96,33 @@ pub fn is_fixed_name(name: &str, fixed: &str) -> bool {
     fold_name(name) == fold_name(fixed)
 }
 
+/// The characters of a compiled file's temporary suffix.
+pub const COMPILE_TEMP_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
+/// How many of them.
+pub const COMPILE_TEMP_LEN: usize = 8;
+
+/// The temporary file a compiled `series.json` or `catalog.json` is written to beside
+/// it: `.<name>.compile-<suffix>.tmp`. The one place that spells it, with
+/// [`is_compile_temp_name`], which finds what a killed process left.
+pub fn compile_temp_name(name: &str, suffix: &str) -> String {
+    format!(".{name}.compile-{suffix}.tmp")
+}
+
+/// Is `name` exactly a name [`compile_temp_name`] makes for a compiled file (in any
+/// spelling the file is listed in), and nothing looser: such a file may be deleted.
+pub fn is_compile_temp_name(name: &str) -> bool {
+    let Some((target, suffix)) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|rest| rest.rsplit_once(".compile-"))
+    else {
+        return false;
+    };
+    suffix.len() == COMPILE_TEMP_LEN
+        && suffix.bytes().all(|b| COMPILE_TEMP_ALPHABET.contains(&b))
+        && (is_fixed_name(target, "series.json") || is_fixed_name(target, "catalog.json"))
+}
+
 /// Stack-allocated buffer size for [`FoldKey::Ascii`] hashing.
 const FOLD_KEY_STACK: usize = 256;
 
@@ -180,6 +207,26 @@ pub fn has_fold_collision<'a>(names: impl IntoIterator<Item = &'a str>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::fold_name;
+
+    #[test]
+    fn only_the_compilers_own_temp_names_are_compile_temps() {
+        let made = super::compile_temp_name("series.json", "abc_0129");
+        assert_eq!(made, ".series.json.compile-abc_0129.tmp");
+        for name in [made.as_str(), ".Catalog.json.compile-abcdefgh.tmp"] {
+            assert!(super::is_compile_temp_name(name), "{name:?}");
+        }
+        for name in [
+            "series.json.compile-abcdefgh.tmp",
+            ".series.json.compile-abcdefg.tmp",
+            ".series.json.compile-ABCDEFGH.tmp",
+            ".series.json.compile-abcdefgh.tmp.bak",
+            ".v.cbz.compile-abcdefgh.tmp",
+            ".series.json.upload-abcdefgh.tmp",
+            ".compile-abcdefgh.tmp",
+        ] {
+            assert!(!super::is_compile_temp_name(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn fixed_names_are_recognised_in_every_spelling_the_fold_joins() {

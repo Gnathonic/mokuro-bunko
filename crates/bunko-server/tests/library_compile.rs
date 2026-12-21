@@ -340,6 +340,69 @@ async fn a_burst_of_series_changes_is_compiled_in_a_few_batches() {
     env.runtime.stop().await;
 }
 
+/// The retry of an unwritable folder waits as long as it was asked to, past the
+/// debounce's cap (it used to be cut to it, so passes went on every minute for good), any
+/// other full pass goes ahead of it, and it does not keep a finished job in its series'
+/// queue file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_folder_waits_for_its_long_retry() {
+    let env = Env::with(
+        |_| {},
+        Options {
+            policy: bunko_library::DebouncePolicy {
+                retry_delay: Duration::from_secs(1800),
+                ..fast_policy()
+            },
+            ..Options::default()
+        },
+    );
+    let dir = env.series_dir("Sealed");
+    write_cbz(&dir.join("s1.cbz"), 1);
+    std::fs::create_dir(dir.join("series.json")).unwrap();
+    env.runtime.start();
+    assert!(wait_for(Duration::from_secs(10), || env.runtime.passes_run() == 1).await);
+    assert!(env.runtime.wait_idle(Duration::from_secs(10)));
+    // Twice the cap: nothing ran again, and the retry is armed.
+    tokio::time::sleep(2 * fast_policy().max_debounce).await;
+    assert_eq!(env.runtime.passes_run(), 1);
+    assert!(env.runtime.has_pending_pass());
+    assert!(!env.runtime.series_regeneration_pending("Sealed"));
+
+    // A change elsewhere is not held up, and the folder is tried again with it.
+    std::fs::remove_dir(dir.join("series.json")).unwrap();
+    env.runtime.schedule_regeneration(None);
+    assert!(
+        wait_for(Duration::from_secs(10), || dir
+            .join("series.json")
+            .is_file())
+        .await
+    );
+    assert!(env.runtime.wait_idle(Duration::from_secs(10)));
+    assert!(!env.runtime.has_pending_pass(), "nothing is left to retry");
+    env.runtime.stop().await;
+}
+
+/// The retry itself runs, and takes the folder that is writable again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_writes_the_folder_once_it_can() {
+    let env = Env::new(|_| {});
+    let dir = env.series_dir("Sealed");
+    write_cbz(&dir.join("s1.cbz"), 1);
+    std::fs::create_dir(dir.join("series.json")).unwrap();
+    env.runtime.start();
+    assert!(wait_for(Duration::from_secs(10), || env.runtime.passes_run() >= 2).await);
+    std::fs::remove_dir(dir.join("series.json")).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(20), || dir
+            .join("series.json")
+            .is_file())
+        .await
+    );
+    assert!(env.runtime.wait_idle(Duration::from_secs(10)));
+    assert!(!env.runtime.has_pending_pass());
+    env.runtime.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_rows_match_what_the_compiler_serialises() {
     let env = Env::new(|_| {});
