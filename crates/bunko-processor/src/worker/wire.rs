@@ -8,8 +8,15 @@
 //! | worker → server | `event`  | every protocol [`Event`], as is                          |
 //! | server → worker | `op`     | every protocol [`Op`], as is                             |
 //! | server → worker | `pause`  | right after `hello`, then on every change of the pause   |
+//! | server → worker | `library`| a processor's worker, once registered: where its archives |
+//! |                 |          | come from and its sidecars go                            |
+//! | worker → server | `lost`   | the library refused the account for a download: the      |
+//! |                 |          | worker says nothing more                                 |
 //! | server → worker | `leave`  | the worker leaves silently (waiting up to `wait_ms` for  |
 //! |                 |          | its sessions) and exits 0; the end of its input does too |
+//!
+//! "Server" is whoever started the worker: a library, or a processor (`processor
+//! serve`), whose worker does its own downloads and uploads.
 
 use bunko_control::PauseState;
 use bunko_proto::{Catalog, Event, HostInfo, Op};
@@ -17,6 +24,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::config::LibrarySettings;
 
 /// The longest frame either side reads (the remote link's `MAX_EVENT_BYTES` too).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -40,6 +49,29 @@ pub struct Hello {
     pub report: Value,
 }
 
+/// What a processor's worker needs of its registration. It holds the account's
+/// password, so it only ever travels through the worker's input: never on a command
+/// line, and never into a log (its `Debug` leaves the secrets out).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryLink {
+    pub library: LibrarySettings,
+    /// The processor's name (a token's label).
+    pub name: String,
+    /// The bearer token the registration went with.
+    pub token: Option<String>,
+    /// The registration's upload path, with `{sid}` and `{claim}`.
+    pub results: String,
+}
+
+impl std::fmt::Debug for LibraryLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibraryLink")
+            .field("name", &self.name)
+            .field("results", &self.results)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Server to worker.
 // One frame at a time is on its way through a pipe: the protocol's own `Op` and
 // `Event` stay unboxed, as everywhere else they travel.
@@ -50,6 +82,7 @@ pub enum ToWorker {
     Op(Op),
     /// The owner's pause now in force (None: not paused).
     Pause(Option<PauseState>),
+    Library(Box<LibraryLink>),
     Leave {
         wait_ms: u64,
     },
@@ -63,6 +96,7 @@ pub enum FromWorker {
     Hello(Box<Hello>),
     Failed { error: String },
     Event(Event),
+    Lost { reason: String },
 }
 
 /// Why a line was not a frame.

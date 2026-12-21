@@ -200,6 +200,7 @@ impl Worker {
             machine: pipeline.describe(),
             report: serde_json::json!({"load_seconds": 0.5}),
             bench: BenchConfig::default(),
+            remote: None,
         };
         let task = tokio::spawn(serve_child(pipeline, options, child_in, child_out));
         Worker {
@@ -486,4 +487,29 @@ async fn an_unread_output_keeps_the_events_that_matter_and_drops_progress() {
     );
     worker.send(ToWorker::Leave { wait_ms: 1000 }).await;
     worker.ends().await;
+}
+
+/// A processor's worker gets its library's account over its input: the frame is
+/// whole, and no log line made of it shows a secret.
+#[test]
+fn the_library_link_travels_whole_and_prints_no_secret() {
+    let frame = ToWorker::Library(Box::new(bunko_processor::worker::wire::LibraryLink {
+        library: bunko_processor::config::LibrarySettings {
+            url: "https://library.example.com".into(),
+            username: "gpu".into(),
+            password: "a-password".into(),
+            tls_verify: bunko_processor::TlsVerify::Yes,
+        },
+        name: "tower".into(),
+        token: Some("a-token".into()),
+        results: "/_processor/p1/results/{sid}/{claim}".into(),
+    }));
+    let json = serde_json::to_string(&frame).unwrap();
+    assert_eq!(serde_json::from_str::<ToWorker>(&json).unwrap(), frame);
+    let shown = format!("{frame:?}");
+    assert!(shown.contains("tower"), "{shown}");
+    assert!(
+        !shown.contains("a-password") && !shown.contains("a-token"),
+        "{shown}"
+    );
 }

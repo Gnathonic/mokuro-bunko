@@ -252,6 +252,7 @@ fn options(url: &str, storage: &std::path::Path, auto: bool, page_ms: u64) -> Se
             max_sessions: 1,
             storage: storage.to_path_buf(),
             archive_memory_mb: 0,
+            worker_memory_mb: None,
             auto_update: auto,
         },
         update: Default::default(),

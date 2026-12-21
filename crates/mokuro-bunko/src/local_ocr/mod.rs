@@ -17,6 +17,9 @@
 //! the backend, `serve --ocr` winning, `ocr.concurrency`), never
 //! the configuration file's, so a backend chosen since is the one used and its jobs
 //! are the scheduler's lanes.
+//!
+//! A processor (`processor serve`) runs its OCR in the same worker process, kept by the
+//! same host: [`ProcessorWorkers`] starts them for it.
 
 #[cfg(feature = "ocr")]
 pub mod spawn;
@@ -56,8 +59,8 @@ pub fn engine_config(config: &bunko_core::Config) -> bunko_engines::EngineConfig
     }
 }
 
-/// The OCR settings a worker runs with, as the server's scheduler has them when it
-/// spawns the worker (`ocr-worker --settings <JSON>`). Nothing secret: it goes on the
+/// The OCR settings a worker runs with, as the server's scheduler (or the processor)
+/// has them when it spawns the worker (`ocr-worker --settings <JSON>`). Nothing secret: it goes on the
 /// command line.
 #[cfg(feature = "ocr")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,8 +69,22 @@ pub struct WorkerSettings {
     pub storage: std::path::PathBuf,
     /// The device preference (`ocr.backend`; `serve --ocr` when it was given).
     pub backend: String,
-    /// The engines' jobs: `ocr.concurrency`, the scheduler's lanes here.
+    /// The engines' jobs: `ocr.concurrency`, the scheduler's lanes here (a processor's
+    /// `max_sessions`).
     pub jobs: u32,
+    /// The worker of a processor: it downloads the volumes it reads and uploads what it
+    /// read. None: the worker of a library server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor: Option<ProcessorSettings>,
+}
+
+/// What only a processor's worker is told ([`WorkerSettings::processor`]). The library
+/// it works for and its account are not here: they go over the worker's input.
+#[cfg(feature = "ocr")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProcessorSettings {
+    /// `processor.archive_memory_mb`.
+    pub archive_memory_mb: u64,
 }
 
 #[cfg(feature = "ocr")]
@@ -80,6 +97,20 @@ impl WorkerSettings {
                 .unwrap_or(config.ocr.effective_backend())
                 .to_string(),
             jobs: config.ocr.concurrency.max(1),
+            processor: None,
+        }
+    }
+
+    /// What `processor.yaml` says.
+    pub fn of_processor(config: &bunko_processor::config::ProcessorSettings) -> WorkerSettings {
+        WorkerSettings {
+            storage: config.storage.clone(),
+            // (`MOKURO_OCR_BACKEND`, which the worker inherits.)
+            backend: String::new(),
+            jobs: config.max_sessions.max(1),
+            processor: Some(ProcessorSettings {
+                archive_memory_mb: config.archive_memory_mb,
+            }),
         }
     }
 
@@ -148,14 +179,18 @@ pub fn factory(
 }
 
 #[cfg(feature = "ocr")]
+pub use full::ProcessorWorkers;
+
+#[cfg(feature = "ocr")]
 mod full {
     use std::ffi::OsString;
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use bunko_processor::HubControl;
     use bunko_processor::worker::wire::Hello;
-    use bunko_processor::worker::{self, HostOptions, Spawn, Spawned};
+    use bunko_processor::worker::{self, HostOptions, Recycle, Spawn, Spawned, memory};
     use bunko_proto::{Catalog, HostInfo};
     use bunko_server::ocr::{LocalChannels, LocalProcessorFactory, LocalStart};
     use futures_util::future::BoxFuture;
@@ -163,6 +198,7 @@ mod full {
     use tokio_util::sync::CancellationToken;
 
     use super::spawn::{ProcessSpawner, WorkerCommand};
+    use super::state::WorkerState;
     use super::{WorkerSettings, WorkerSetup};
 
     pub struct Factory {
@@ -172,6 +208,9 @@ mod full {
         /// What the scheduler runs with ([`LocalProcessorFactory::configure`]); each
         /// spawn takes it as it is then.
         settings: Arc<Mutex<Option<WorkerSettings>>>,
+        /// `ocr.worker_memory_mb` in bytes, as last configured: the worker that runs is
+        /// held to it too.
+        memory_limit: Arc<AtomicU64>,
     }
 
     impl Factory {
@@ -185,6 +224,7 @@ mod full {
                 installer,
                 worker,
                 settings: Arc::default(),
+                memory_limit: Arc::new(AtomicU64::new(memory::limit_bytes(None))),
             }
         }
     }
@@ -207,6 +247,10 @@ mod full {
                 config,
                 self.worker.cli_backend.as_deref(),
             ));
+            self.memory_limit.store(
+                memory::limit_bytes(config.ocr.worker_memory_mb),
+                Ordering::Relaxed,
+            );
         }
 
         fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart {
@@ -288,13 +332,125 @@ mod full {
                     }
                 }
             }
-            // Testing build: the worker runs the fake pipeline (no models, no GPU).
-            #[cfg(feature = "testing")]
-            if let Some(fake) = std::env::var_os("MOKURO_TEST_OCR_WORKER") {
-                args.push("--fake".into());
-                args.push(fake);
-            }
+            fake_args(&mut args);
             args
+        }
+    }
+
+    /// Testing build: the worker runs the fake pipeline (no models, no GPU).
+    fn fake_args(_args: &mut Vec<OsString>) {
+        #[cfg(feature = "testing")]
+        if let Some(fake) = std::env::var_os("MOKURO_TEST_OCR_WORKER") {
+            _args.push("--fake".into());
+            _args.push(fake);
+        }
+    }
+
+    /// Testing build: how long a worker with nothing to do stays, and past how many
+    /// sessions it is replaced.
+    fn test_settings(_options: &mut HostOptions) {
+        #[cfg(feature = "testing")]
+        {
+            let set = |name: &str| std::env::var(name).ok()?.trim().parse::<u64>().ok();
+            if let Some(ms) = set("MOKURO_TEST_OCR_WORKER_IDLE_MS") {
+                _options.idle_exit = std::time::Duration::from_millis(ms);
+            }
+            if let (Some(n), Some(recycle)) = (
+                set("MOKURO_TEST_OCR_WORKER_SESSIONS"),
+                _options.recycle.as_mut(),
+            ) {
+                recycle.max_sessions = n as u32;
+                recycle.sessions_age = std::time::Duration::ZERO;
+            }
+        }
+    }
+
+    /// Start a worker process with `args`, waiting while a switch of the OCR backend (an
+    /// update, a removal) holds [`WorkerState::lock_out_when_gone`]: none starts between
+    /// "no worker runs" and the switch.
+    fn spawn_gated(
+        args: Vec<OsString>,
+        state: Arc<WorkerState>,
+    ) -> BoxFuture<'static, std::io::Result<Spawned>> {
+        let spawn = ProcessSpawner::new(WorkerCommand::this_exe(args), state.clone()).spawn();
+        Box::pin(async move {
+            // Held until the process counts as running (the spawn says so before it
+            // hands the pipes over).
+            let _permit = state.spawn_permit().await;
+            spawn.await
+        })
+    }
+
+    /// The workers of `processor serve`.
+    pub struct ProcessorWorkers {
+        verbose: bool,
+        results_dir: std::path::PathBuf,
+        settings: WorkerSettings,
+        state: Arc<WorkerState>,
+    }
+
+    impl ProcessorWorkers {
+        /// `state`: what the updater waits for.
+        pub fn new(
+            config: &bunko_processor::ProcessorConfig,
+            verbose: bool,
+            state: Arc<WorkerState>,
+        ) -> ProcessorWorkers {
+            ProcessorWorkers {
+                verbose,
+                results_dir: bunko_processor::remote::work_dir(config),
+                settings: WorkerSettings::of_processor(&config.processor),
+                state,
+            }
+        }
+
+        /// `[-v] ocr-worker --results <dir> --parent <pid> --settings <JSON>`.
+        pub(super) fn args(&self) -> Vec<OsString> {
+            let mut args: Vec<OsString> = Vec::new();
+            if self.verbose {
+                args.push("-v".into());
+            }
+            args.push("ocr-worker".into());
+            args.push("--results".into());
+            args.push(self.results_dir.clone().into());
+            args.push("--parent".into());
+            args.push(std::process::id().to_string().into());
+            args.push("--settings".into());
+            args.push(
+                serde_json::to_string(&self.settings)
+                    .unwrap_or_default()
+                    .into(),
+            );
+            fake_args(&mut args);
+            args
+        }
+
+        /// What the host tells of its workers.
+        pub fn watch(&self, options: &mut HostOptions) {
+            test_settings(options);
+            let state = self.state.clone();
+            options.on_hello = Some(Arc::new(move |hello: &Hello| {
+                state.hello(hello.pid, &hello.report)
+            }));
+            let state = self.state.clone();
+            options.on_exit = Some(Arc::new(move |end| state.ended(end)));
+        }
+    }
+
+    impl Spawn for ProcessorWorkers {
+        /// Never beside a worker of the connection before, should that one be stuck in
+        /// its teardown (the host keeps its own next worker back itself).
+        fn spawn(&self) -> BoxFuture<'static, std::io::Result<Spawned>> {
+            let (args, state) = (self.args(), self.state.clone());
+            Box::pin(async move {
+                if !state.wait_gone(worker::host::EXIT_WAIT).await {
+                    return Err(std::io::Error::other(format!(
+                        "the last OCR worker has not exited {} s after it was let go: none starts beside it",
+                        worker::host::EXIT_WAIT.as_secs()
+                    )));
+                }
+                spawn_gated(args, state).await
+            })
         }
     }
 
@@ -312,18 +468,16 @@ mod full {
             .build()
         }
 
-        fn host_options(&self, results_dir: &Path) -> HostOptions {
+        pub(super) fn host_options(&self, results_dir: &Path) -> HostOptions {
             let mut options = HostOptions::new(results_dir.to_path_buf());
             let hub = HubControl::from_control(self.control.as_ref());
             options.pause = hub.pause;
             options.activity = hub.activity;
-            #[cfg(feature = "testing")]
-            if let Some(ms) = std::env::var("MOKURO_TEST_OCR_WORKER_IDLE_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            {
-                options.idle_exit = std::time::Duration::from_millis(ms);
-            }
+            options.recycle = Some(Recycle::new(
+                self.memory_limit.clone(),
+                "ocr.worker_memory_mb",
+            ));
+            test_settings(&mut options);
             let control = self.control.clone();
             let state = self.worker.state.clone();
             let said: Mutex<Option<(Catalog, HostInfo)>> = Mutex::new(None);
@@ -345,29 +499,16 @@ mod full {
         }
     }
 
-    /// A spawner whose workers get the settings as they are at their spawn, and wait
-    /// while a switch of the OCR backend (an update, a removal) holds
-    /// [`super::state::WorkerState::lock_out_when_gone`]: none starts between "no worker
-    /// runs" and the switch.
+    /// A spawner whose workers get the settings as they are at their spawn
+    /// ([`spawn_gated`]).
     struct Gated {
         args: Args,
-        state: Arc<super::state::WorkerState>,
+        state: Arc<WorkerState>,
     }
 
     impl Spawn for Gated {
         fn spawn(&self) -> BoxFuture<'static, std::io::Result<Spawned>> {
-            let permit = self.state.clone();
-            let spawn = ProcessSpawner::new(
-                WorkerCommand::this_exe(self.args.build()),
-                self.state.clone(),
-            )
-            .spawn();
-            Box::pin(async move {
-                // Held until the process counts as running (the spawn says so before it
-                // hands the pipes over).
-                let _permit = permit.spawn_permit().await;
-                spawn.await
-            })
+            spawn_gated(self.args.build(), self.state.clone())
         }
     }
 
@@ -430,6 +571,7 @@ mod tests {
                 storage: dir.path().join("storage"),
                 backend: "cpu".into(),
                 jobs: 3,
+                processor: None,
             }
         );
         // Settings written before 0.8.0-beta.3 (with `vulkan_backends`) still parse.
@@ -443,7 +585,21 @@ mod tests {
         assert_eq!(engines.models_dir, dir.path().join("storage/models"));
         // Applied again (a settings save), the next worker gets the new ones.
         config.ocr.concurrency = 2;
+        config.ocr.worker_memory_mb = Some(5000);
+        // Its memory limit applies to the one that runs.
+        let options = factory.host_options(&dir.path().join("storage/.processing"));
+        let limit = options.recycle.expect("a worker that grows is replaced");
+        assert_eq!(limit.setting, "ocr.worker_memory_mb");
+        let held_to = || {
+            limit
+                .memory_limit
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let default = bunko_processor::worker::memory::limit_bytes(None);
+        assert!(default >= 3 << 30);
+        assert_eq!(held_to(), default);
         factory.configure(&config);
+        assert_eq!(held_to(), 5000 << 20);
         let args = factory.args(&dir.path().join("storage/.processing"));
         assert!(
             args.iter()

@@ -4,7 +4,9 @@
 //!
 //! * `serve`: log to `<processor storage>/logs`, then the processor's loop (log in,
 //!   register, hold the socket, reconnect with backoff). SIGINT/SIGTERM stop it
-//!   cleanly; a refused login exits 1.
+//!   cleanly; a refused login exits 1. The OCR itself runs in a worker process of its
+//!   own, as a server's does (`crate::local_ocr`): this process never opens an OCR
+//!   backend.
 //! * `setup`: the wizard (account check, `processor.yaml`, service); `--no-install` and
 //!   `--backend` are accepted for 0.5 scripts (nothing to install; the backend is picked
 //!   from what this build and machine can run).
@@ -40,24 +42,28 @@ pub fn run(ctx: &Ctx, cmd: ProcessorCmd) -> CmdResult {
 /// build has (`MOKURO_OCR_BACKEND` narrows it), cores shared by its sessions. Backend
 /// packs: `MOKURO_BACKENDS_DIR`, `<storage>/backends`, then the library storage's
 /// (`install-ocr` without `--processor` on this machine put it there).
-fn pipeline(storage: &Path, sessions: u32) -> EnginePipeline {
-    let (backend, webgpu) =
+pub(super) fn engine_config(storage: &Path, sessions: u32) -> EngineConfig {
+    let (backend, _) =
         crate::ocr_target::processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok());
     let mut config = EngineConfig::new(storage.join("models"), Backend::parse(&backend));
     config.jobs = sessions.max(1) as usize;
+    config.fallback_backends = crate::ocr_target::library_fallback_backends();
+    config
+        .fallback_backends
+        .extend(crate::ocr_target::shipped_backends());
+    config
+}
+
+/// Say which of the environment's OCR settings no longer do anything.
+fn warn_old_settings() {
     if std::env::var_os("MOKURO_VULKAN_BACKENDS").is_some() {
         tracing::warn!(
             "MOKURO_VULKAN_BACKENDS is no longer used (since 0.8.0-beta.3 the Vulkan pack runs ncnn only): ignored"
         );
     }
-    if webgpu {
+    if crate::ocr_target::processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok()).1 {
         tracing::warn!("{}", bunko_core::config::WEBGPU_GONE);
     }
-    config.fallback_backends = crate::ocr_target::library_fallback_backends();
-    config
-        .fallback_backends
-        .extend(crate::ocr_target::shipped_backends());
-    EnginePipeline::new(config)
 }
 
 fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
@@ -90,22 +96,30 @@ fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
             "Automatic updates are on (processor.auto_update): this processor follows its library's version"
         );
     }
-    let installer: Arc<dyn bunko_update::auto::ReleaseInstaller> =
-        Arc::new(crate::autoupdate::Installer::new(
-            &cfg.update.manifest_url,
-            "stable",
-            &cfg.update.public_key,
-            who,
-            &cfg.processor.storage,
-        ));
-    let engines = Arc::new(pipeline(&cfg.processor.storage, cfg.processor.max_sessions));
-    let backends = engines.config().backends_dirs();
+    let release_installer = crate::autoupdate::Installer::new(
+        &cfg.update.manifest_url,
+        "stable",
+        &cfg.update.public_key,
+        who,
+        &cfg.processor.storage,
+    );
+    // This processor's OCR worker, as an update's switch sees it.
+    let worker = Arc::new(crate::local_ocr::state::WorkerState::new());
+    release_installer.wait_for_worker(worker.clone());
+    let installer: Arc<dyn bunko_update::auto::ReleaseInstaller> = Arc::new(release_installer);
+    warn_old_settings();
+    let backends =
+        engine_config(&cfg.processor.storage, cfg.processor.max_sessions).backends_dirs();
     let (name, storage, library_url) = (
         cfg.processor.name.clone(),
         cfg.processor.storage.clone(),
         cfg.library.url.clone(),
     );
-    let mut options = ServeOptions::new(cfg, engines);
+    let workers = Arc::new(crate::local_ocr::ProcessorWorkers::new(
+        &cfg, verbose, worker,
+    ));
+    let mut options = ServeOptions::with_workers(cfg, workers.clone());
+    workers.watch(&mut options.worker);
     options.verbose = verbose;
     options.installer = self_updating.then_some(installer);
     // The OCR backend installs in the background when it is missing: the processor
@@ -291,7 +305,11 @@ fn setup(ctx: &Ctx, args: ProcessorSetupArgs) -> CmdResult {
     let tls_verify =
         bunko_processor::setup::parse_tls_verify(&args.tls_verify).map_err(Fail::msg)?;
     let machine = {
-        let probe = pipeline(&bunko_processor::config::default_storage_path(), 1);
+        warn_old_settings();
+        let probe = EnginePipeline::new(engine_config(
+            &bunko_processor::config::default_storage_path(),
+            1,
+        ));
         Some(probe.describe())
     };
     let exe = std::env::current_exe()

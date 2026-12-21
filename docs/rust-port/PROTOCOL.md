@@ -160,6 +160,8 @@ read yet: past 1024 waiting events it drops new progress events (`page`, `stats`
 | worker → server | `event` | a protocol `Event`, as is | every event |
 | server → worker | `op` | a protocol `Op`, as is | every op the scheduler sends |
 | server → worker | `pause` | the owner's pause (`null`: none) | right after `hello`, then at every change |
+| server → worker | `library` | the library's address and account, the processor's name, its token, the results path | a processor's worker only (below): once, before the first `op` |
+| worker → server | `lost` | `reason` | a processor's worker only: its library refuses it, so the connection has to end |
 | server → worker | `leave` | `wait_ms` | the worker leaves silently, giving its sessions up to `wait_ms`, and exits 0; the end of its input does the same |
 
 `protocol` is `WORKER_PROTOCOL` (1); `report` is what the binary shows on the admin
@@ -201,6 +203,19 @@ and it is always there while OCR on this machine is on:
   rows back off) rather than put a second worker on the GPU beside it. So it is across
   a retire: the first worker of the next start of this server's OCR waits (at most
   30 s, else that start fails and is retried) for every earlier one to have exited.
+- **Recycle.** What the engines hold grows while they work and goes only with their
+  process, so a worker past its share is replaced between two volumes. After a volume, a
+  session or a benchmark ends, the host looks at it: past the memory limit
+  (`ocr.worker_memory_mb`; default half of the machine's memory from 3 to 12 GB) once it
+  is 10 minutes old, or after 250 sessions once it is an hour old, whichever is first. A benchmark in progress
+  is waited for. Every session the scheduler has not ended is told to `close` in that
+  worker, which finishes the volumes it has; new sessions, volumes and benchmarks
+  wait. Its `exit{0}` is not passed on: the session is carried over, opened again in the
+  next worker with the volumes that waited, and the scheduler sees one session (a second
+  `ready` is all that tells). While it waits, an empty `stats` a minute says the session
+  is alive. With nothing open the worker is told to `leave`, and the next starts when it
+  is gone, by the rules of the idle exit. A crash or a kill meanwhile ends as below, but a
+  session that had finished what it was given is carried over, not blamed.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
   protocol: a line over the cap, a second `hello`; it is wedged: its input is not read,
   a cancelled session does not end, or it does not leave in time), takes its sessions
@@ -246,6 +261,19 @@ and it is always there while OCR on this machine is on:
   with at its spawn, on its command line (`--settings`: the storage, the backend with
   `serve --ocr` winning, `ocr.concurrency` as its jobs; nothing secret); it reads no configuration file. The server hands them over before each start
   and at each settings apply, so a worker the host starts later gets what was applied.
+
+**A processor's worker.** `processor serve` keeps the same host over the same worker,
+one host for each connection to its library. The process that holds the socket passes ops
+and events on; the worker downloads the archives, reads them and uploads the sidecars. It
+gets the library's address and account in a `library` frame, never on its command line,
+and no log line shows them. The login comes first, so no worker starts for a library that
+cannot be reached; then the first worker's `hello` is what the machine registers with. A
+later worker that offers other engines or devices makes the processor register again. The
+owner's pause, an update's drain and the background install are kept by the process that
+holds the socket. A worker that dies with work in hand ends the connection without a word,
+as the processor's own death did: the library takes the claims back and blames nothing.
+One that dies or leaves with nothing to do costs nothing. Its limit is
+`processor.worker_memory_mb`.
 
 The scheduler registers the local processor as machine `local` with a few rules of its
 own: it gets work only while `ocr.local_processing` is on, the silence timeout and the

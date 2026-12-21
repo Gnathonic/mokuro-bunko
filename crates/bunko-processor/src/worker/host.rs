@@ -40,6 +40,16 @@
 //!   loaded); one that says neither within [`LOAD_CANCEL_WAIT`] is wedged too.
 //! * **Leaving**: ops wait; once the child is gone, a waiting `open_session` or `bench`
 //!   starts the next (never two children at once).
+//! * **Replaced** ([`Recycle`]): a child that never runs out of work never leaves for
+//!   being idle, and an OCR process grows for as long as it reads. After a volume, a
+//!   session or a benchmark ends, a child past its limits is moved out: it is told to
+//!   close every session it has (each finishes the volumes it was given), it is given no
+//!   new session, benchmark or volume, and once nothing is open in it it is told to
+//!   leave; the next child takes over what waited. A session that was not over goes on
+//!   there under its own id: its `exit` is not passed on, it is opened again with the
+//!   volumes that were not read, so the scheduler sees one session that paused between
+//!   two volumes (told [`ALIVE_EVERY`] that it is alive). While a benchmark is open
+//!   nothing is moved: the check comes again when it ends.
 //! * **Crash** (the child ends, is killed, or breaks the protocol while Up): the events
 //!   it said before are passed on first, then, after the scratch the open sessions and
 //!   benchmarks leave is removed (every claim directory but those whose `volume_done`
@@ -65,10 +75,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bunko_control::{Activity, PauseState};
-use bunko_proto::{Availability, Catalog, Event, HostInfo, Op, valid_id};
+use bunko_proto::{Availability, Catalog, Event, HostInfo, Op, RowSpec, VolumeOp, valid_id};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -76,8 +87,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::wire::{
-    FrameError, FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, encode_frame,
-    read_frame,
+    FrameError, FromWorker, Hello, LibraryLink, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL,
+    encode_frame, read_frame,
 };
 
 /// A child with no session and no benchmark for this long is told to leave.
@@ -108,6 +119,20 @@ pub const PENDING_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How long after its kill a child that has not exited holds the next spawn back
 /// before the starts that wait for it fail.
 pub const EXIT_WAIT: Duration = Duration::from_secs(30);
+/// How many sessions a child opens before it is replaced, whatever it holds: the limit
+/// that is left where a process's memory cannot be read ([`super::memory`]).
+pub const RECYCLE_SESSIONS: u32 = 250;
+/// How long a child runs at least before its sessions' number replaces it: by volume a
+/// short volume is a session for each engine, all over in seconds, and that many of them
+/// leave little behind for what loading the models again costs.
+pub const RECYCLE_SESSIONS_AGE: Duration = Duration::from_secs(60 * 60);
+/// How long a child runs at least before what it holds replaces it: under a limit below
+/// what the engines need just to run, a new child would be past it at once, and
+/// replacing it at every volume would cost more than the reading.
+pub const RECYCLE_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+/// How often a session that waits for the next child is said to be alive (the scheduler
+/// takes one silent for [`bunko_proto::SESSION_WEDGE_SECONDS`] as wedged).
+pub const ALIVE_EVERY: Duration = Duration::from_secs(60);
 /// The least time between one child's end and the next spawn.
 pub const RESPAWN_GAP: Duration = Duration::from_secs(2);
 /// The most ops that wait for a child to start (or to finish leaving).
@@ -216,6 +241,68 @@ pub struct WorkerEnd {
 /// exited, with its real status).
 pub type OnExit = Arc<dyn Fn(&WorkerEnd) + Send + Sync>;
 
+/// When a child is replaced by a new one for what it has grown to.
+#[derive(Clone)]
+pub struct Recycle {
+    /// The most it may hold, in bytes (0: no limit). Read at each check, so a changed
+    /// setting applies to the child that runs.
+    pub memory_limit: Arc<AtomicU64>,
+    /// The setting that limit comes from, as the log line names it.
+    pub setting: &'static str,
+    pub max_sessions: u32,
+    /// The least age for `max_sessions` to count.
+    pub sessions_age: Duration,
+    /// The least age for the memory limit to count.
+    pub min_age: Duration,
+    /// What a process holds, in bytes ([`super::memory::held`]; tests bring their own).
+    pub held: Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>,
+}
+
+impl Recycle {
+    /// The defaults, with the memory limit `setting` gives.
+    pub fn new(memory_limit: Arc<AtomicU64>, setting: &'static str) -> Recycle {
+        Recycle {
+            memory_limit,
+            setting,
+            max_sessions: RECYCLE_SESSIONS,
+            sessions_age: RECYCLE_SESSIONS_AGE,
+            min_age: RECYCLE_MIN_AGE,
+            held: Arc::new(super::memory::held),
+        }
+    }
+}
+
+/// Who runs the OCR worker, as its log lines name them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// A library's own OCR ("this server's OCR worker").
+    Server,
+    /// `processor serve`.
+    Processor,
+}
+
+impl std::fmt::Display for Whose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Whose::Server => "server",
+            Whose::Processor => "processor",
+        })
+    }
+}
+
+/// What a processor's host needs besides: its children serve a library elsewhere.
+#[derive(Clone)]
+pub struct Library {
+    /// The registration in force, once there is one: every child is told before its
+    /// first op.
+    pub link: watch::Receiver<Option<LibraryLink>>,
+    /// Told why the connection to the library must end: the library refused the account
+    /// for a download, or the child died with work in hand. In the second case the host
+    /// has ended without a word of its sessions: to the library that is a processor that
+    /// went away, which takes its volumes back and blames none of them.
+    pub lost: mpsc::UnboundedSender<String>,
+}
+
 /// How the host runs.
 #[derive(Clone)]
 pub struct HostOptions {
@@ -233,6 +320,11 @@ pub struct HostOptions {
     pub load_cancel_wait: Duration,
     pub input_wait: Duration,
     pub respawn_gap: Duration,
+    pub whose: Whose,
+    /// A processor's: where its children's archives come from.
+    pub library: Option<Library>,
+    /// When a child that grew is replaced (None: only an idle one leaves).
+    pub recycle: Option<Recycle>,
     pub on_hello: Option<OnHello>,
     pub on_exit: Option<OnExit>,
 }
@@ -251,6 +343,9 @@ impl HostOptions {
             load_cancel_wait: LOAD_CANCEL_WAIT,
             input_wait: INPUT_WAIT,
             respawn_gap: RESPAWN_GAP,
+            whose: Whose::Server,
+            library: None,
+            recycle: None,
             on_hello: None,
             on_exit: None,
         }
@@ -293,12 +388,17 @@ pub async fn start(
         registered: None,
         child_bench_modes: Vec::new(),
         told_pause: None,
+        told_library: false,
         said: None,
         open_sids: HashSet::new(),
         open_bids: HashSet::new(),
         ready: HashSet::new(),
         done: HashSet::new(),
         wedged_by: HashMap::new(),
+        given: HashMap::new(),
+        opened: 0,
+        something_ended: false,
+        moving: None,
         last_exit: None,
         lingering: None,
         phase: Phase::Starting {
@@ -422,7 +522,7 @@ impl Child {
             Ok(line) => self.send_line(line),
             // Only an op can be that big, and ops are checked before (`Host::forward`).
             Err(e) => {
-                tracing::error!("a frame for this server's OCR worker was dropped: {e}");
+                tracing::error!("a frame for the OCR worker was dropped: {e}");
                 Ok(())
             }
         }
@@ -654,7 +754,28 @@ enum Phase {
         child: Child,
         buffer: Vec<Op>,
         kill_at: Instant,
+        /// It leaves to be replaced, not for being idle.
+        replaced: bool,
     },
+}
+
+/// What a session was given that it has not finished: what the next child needs to go on
+/// with it.
+struct Given {
+    generation: RowSpec,
+    /// Its volumes with no terminal event yet, in order.
+    volumes: Vec<VolumeOp>,
+    /// The scheduler ended it (a close or a cancel was passed on): its `exit` is its own.
+    ending: bool,
+}
+
+/// The child in Up is being replaced: its sessions finish what they have.
+struct Moving {
+    /// What the next child takes over: new sessions and benchmarks, and the sessions that
+    /// go on, each opened again before its volumes.
+    held: Vec<Op>,
+    /// When the sessions that wait are next said to be alive.
+    alive_at: Instant,
 }
 
 enum Wake {
@@ -708,6 +829,8 @@ struct Host {
     child_bench_modes: Vec<String>,
     /// The pause the child in Up was last told (what its hub obeys).
     told_pause: Option<PauseState>,
+    /// The child in Up was told its library (a processor's).
+    told_library: bool,
     /// The `availability` last said (None: none, or not paused).
     said: Option<Availability>,
     open_sids: HashSet<String>,
@@ -719,6 +842,13 @@ struct Host {
     /// Cancelled sessions and benchmarks not yet ended, and when their runner counts
     /// as wedged.
     wedged_by: HashMap<String, Instant>,
+    /// Per open session, what the child in Up was given of it.
+    given: HashMap<String, Given>,
+    /// Sessions the child in Up opened.
+    opened: u32,
+    /// A volume, a session or a benchmark ended since the child's size was last looked at.
+    something_ended: bool,
+    moving: Option<Moving>,
     last_exit: Option<Instant>,
     /// A killed child that had not exited when the host stopped waiting for it: no
     /// other is spawned until it has (two on one GPU could run out of its memory).
@@ -760,6 +890,9 @@ impl Host {
         while !self.ended {
             let wake = self.next().await;
             self.on_wake(wake).await;
+            if !self.ended {
+                self.check_size().await;
+            }
         }
         // A killed child still exiting: its end is still told, when it comes.
         if let (Some(l), Some(on_exit)) = (self.lingering.take(), self.options.on_exit.clone()) {
@@ -852,13 +985,23 @@ impl Host {
                 let idle = idle_since.map(|t| t + self.options.idle_exit);
                 let wedged = self.wedged_by.values().min().copied();
                 let stuck = child.unread_deadline(self.options.input_wait);
-                idle.into_iter().chain(wedged).chain(stuck).min()
+                let alive = self
+                    .moving
+                    .as_ref()
+                    .filter(|m| m.held.iter().any(|op| matches!(op, Op::OpenSession { .. })))
+                    .map(|m| m.alive_at);
+                idle.into_iter()
+                    .chain(wedged)
+                    .chain(stuck)
+                    .chain(alive)
+                    .min()
             }
             Phase::Leaving { kill_at, .. } => Some(*kill_at),
         }
     }
 
     async fn on_wake(&mut self, wake: Wake) {
+        let whose = self.options.whose;
         match wake {
             Wake::Op(op) => self.on_op(op).await,
             Wake::OpsClosed => self.retire().await,
@@ -882,7 +1025,7 @@ impl Host {
                 let now = Instant::now();
                 if let Some(l) = self.lingering.take() {
                     tracing::info!(
-                        "the last OCR worker of this server ({}) has exited ({exit}) since it was killed",
+                        "the last OCR worker of this {whose} ({}) has exited ({exit}) since it was killed",
                         l.pid.map(|p| format!("pid {p}")).unwrap_or_default()
                     );
                     // Its end is told now that it is known (`child_gone` did not).
@@ -915,7 +1058,7 @@ impl Host {
                 };
                 child.write_failed = None;
                 if let Some(e) = failed {
-                    tracing::warn!("could not write to this server's OCR worker: {e}");
+                    tracing::warn!("could not write to this {whose}'s OCR worker: {e}");
                     // It ended by itself: one that does not exit is killed to be reaped.
                     let why = Some(format!("its input could not be written ({e})"));
                     self.on_child_end(why, Ending::ByItself).await;
@@ -955,10 +1098,11 @@ impl Host {
     // --- ops ---------------------------------------------------------------------------
 
     async fn on_op(&mut self, op: Op) {
+        let whose = self.options.whose;
         match &mut self.phase {
             Phase::Down => {
                 if !matches!(op, Op::OpenSession { .. } | Op::Bench(_)) {
-                    tracing::debug!("this server's OCR worker is not running; dropped {op:?}");
+                    tracing::debug!("this {whose}'s OCR worker is not running; dropped {op:?}");
                     return;
                 }
                 // Paused: refused here as the child's hub would refuse it, rather than
@@ -982,10 +1126,14 @@ impl Host {
                 }
             }
             Phase::Starting { buffer, .. } | Phase::Leaving { buffer, .. } => {
-                buffer.push(op);
-                if buffer.len() > BUFFER_MAX {
+                let settled = queue_behind(buffer, op);
+                if buffer.len() <= BUFFER_MAX {
+                    for event in settled {
+                        self.say(event).await;
+                    }
+                } else {
                     let error =
-                        format!("more than {BUFFER_MAX} ops waited for this server's OCR worker");
+                        format!("more than {BUFFER_MAX} ops waited for this {whose}'s OCR worker");
                     match std::mem::replace(&mut self.phase, Phase::Down) {
                         Phase::Starting {
                             mut child, buffer, ..
@@ -1008,14 +1156,58 @@ impl Host {
                 }
             }
             Phase::Up { .. } => {
-                self.forward(op).await;
+                if self.moving.is_some() {
+                    self.hold_or_forward(op).await;
+                } else {
+                    self.forward(op).await;
+                }
             }
+        }
+    }
+
+    /// An op while the child in Up is being replaced: what starts something new, or goes
+    /// on with a session that is moving, waits for the next child; what is about work the
+    /// child still has goes to it.
+    async fn hold_or_forward(&mut self, op: Op) {
+        let whose = self.options.whose;
+        let Some(moving) = &mut self.moving else {
+            return;
+        };
+        // In the child, and to go on in the next one.
+        let moves = |sid: &String| self.given.get(sid).is_some_and(|g| !g.ending);
+        let waits = match &op {
+            Op::OpenSession { .. } | Op::Bench(_) => true,
+            Op::Volume(v) => moves(&v.sid) || opens(&moving.held, &v.sid),
+            // A close comes after the volumes the session still waits for.
+            Op::CloseSession { sid } => {
+                opens(&moving.held, sid) || (moves(sid) && has_volumes(&moving.held, sid))
+            }
+            Op::Cancel { sid, bid, .. } => {
+                sid.as_ref().is_some_and(|sid| opens(&moving.held, sid))
+                    || bid.as_ref().is_some_and(|bid| benches(&moving.held, bid))
+            }
+            Op::Heartbeat => false,
+        };
+        if !waits {
+            self.forward(op).await;
+            return;
+        }
+        let settled = queue_behind(&mut moving.held, op);
+        if moving.held.len() > BUFFER_MAX {
+            let why = format!("more than {BUFFER_MAX} ops waited for it to be replaced");
+            tracing::error!("{why}: killing this {whose}'s OCR worker");
+            self.on_child_end(Some(why), Ending::Killed(None)).await;
+            return;
+        }
+        for event in settled {
+            self.say(event).await;
         }
     }
 
     /// Hand an op to the child in Up, and keep the books the crash handling needs.
     /// False: the child is gone (killed: it is too far behind its input).
     async fn forward(&mut self, op: Op) -> bool {
+        let whose = self.options.whose;
         // A benchmark in a mode this child does not run would be read as the full
         // search (an older child ignores the mode): it fails instead, as the library
         // expects of a benchmark that could not start.
@@ -1025,17 +1217,20 @@ impl Host {
         {
             self.refuse(
                 op,
-                "this server's OCR worker does not run that benchmark (it was replaced by another build; restart the server)".into(),
+                format!("this {whose}'s OCR worker does not run that benchmark (it was replaced by another build; restart the {whose})"),
             )
             .await;
             return true;
+        }
+        if !self.tell_library().await {
+            return false;
         }
         let line = match encode_frame(&ToWorker::Op(op.clone())) {
             Ok(line) => line,
             Err(e) => {
                 self.refuse(
                     op,
-                    format!("its op could not be sent to this server's OCR worker: {e}"),
+                    format!("its op could not be sent to this {whose}'s OCR worker: {e}"),
                 )
                 .await;
                 return true;
@@ -1043,13 +1238,38 @@ impl Host {
         };
         let now = Instant::now();
         match &op {
-            Op::OpenSession { sid, .. } => {
-                self.open_sids.insert(sid.clone());
+            Op::OpenSession { sid, generation } => {
+                self.opened = self.opened.saturating_add(1);
+                if self.open_sids.insert(sid.clone()) {
+                    self.given.insert(
+                        sid.clone(),
+                        Given {
+                            generation: generation.clone(),
+                            volumes: Vec::new(),
+                            ending: false,
+                        },
+                    );
+                }
+            }
+            Op::Volume(v) => {
+                if let Some(given) = self.given.get_mut(&v.sid)
+                    && !given.volumes.iter().any(|had| had.claim == v.claim)
+                {
+                    given.volumes.push(v.clone());
+                }
+            }
+            Op::CloseSession { sid } => {
+                if let Some(given) = self.given.get_mut(sid) {
+                    given.ending = true;
+                }
             }
             Op::Bench(b) => {
                 self.open_bids.insert(b.bid.clone());
             }
             Op::Cancel { sid, bid, .. } => {
+                if let Some(given) = sid.as_ref().and_then(|sid| self.given.get_mut(sid)) {
+                    given.ending = true;
+                }
                 for id in [sid, bid].into_iter().flatten() {
                     if self.open_sids.contains(id) || self.open_bids.contains(id) {
                         // Still loading: its wait starts at its ready (`say`).
@@ -1062,7 +1282,7 @@ impl Host {
                     }
                 }
             }
-            _ => {}
+            Op::Heartbeat => {}
         }
         if let Some(a) = &self.options.activity
             && hub_takes(&op, self.told_pause.is_some())
@@ -1077,11 +1297,38 @@ impl Host {
             *idle_since = None;
         }
         if let Err(why) = child.send_line(line) {
-            tracing::error!("{why}: killing this server's OCR worker");
+            tracing::error!("{why}: killing this {whose}'s OCR worker");
             self.on_child_end(Some(why), Ending::Killed(None)).await;
             return false;
         }
         true
+    }
+
+    /// Tell the child in Up its library, once there is one to tell (a processor's child
+    /// may be up before the registration). False: the child is gone.
+    async fn tell_library(&mut self) -> bool {
+        if self.told_library {
+            return true;
+        }
+        let Some(link) = self
+            .options
+            .library
+            .as_ref()
+            .and_then(|l| l.link.borrow().clone())
+        else {
+            return true;
+        };
+        let Phase::Up { child, .. } = &mut self.phase else {
+            return true;
+        };
+        self.told_library = true;
+        match child.send(&ToWorker::Library(Box::new(link))) {
+            Ok(()) => true,
+            Err(why) => {
+                self.on_child_end(Some(why), Ending::Killed(None)).await;
+                false
+            }
+        }
     }
 
     /// An op that cannot reach the child (too big for a frame) fails what it is for, as
@@ -1128,6 +1375,8 @@ impl Host {
 
     /// An `open_session` or `bench` while paused with no child: what the hub says.
     async fn refuse_paused(&mut self, op: Op) {
+        // Before the first `exit`: what ends in a pause is nobody's failure.
+        self.announce().await;
         match op {
             Op::OpenSession { sid, .. } => {
                 tracing::info!("session {sid}: paused, not opening it");
@@ -1157,6 +1406,7 @@ impl Host {
     // --- the pause -----------------------------------------------------------------------
 
     async fn on_pause(&mut self) {
+        let whose = self.options.whose;
         let state = match self.options.pause.as_mut() {
             Some(rx) => rx.borrow_and_update().clone(),
             None => return,
@@ -1165,7 +1415,7 @@ impl Host {
             let sent = child.send(&ToWorker::Pause(state.clone()));
             self.told_pause = state;
             if let Err(why) = sent {
-                tracing::error!("{why}: killing this server's OCR worker");
+                tracing::error!("{why}: killing this {whose}'s OCR worker");
                 self.on_child_end(Some(why), Ending::Killed(None)).await;
             }
         } else if matches!(self.phase, Phase::Down | Phase::Leaving { .. }) {
@@ -1203,8 +1453,9 @@ impl Host {
                 self.on_child_end(why, Ending::Killed(None)).await;
             }
             ("up" | "leaving", FromWorker::Event(event)) => {
-                self.say(event).await;
+                self.pass_on(event).await;
             }
+            ("up" | "leaving", FromWorker::Lost { reason }) => self.lost(reason),
             ("up", FromWorker::Hello(_)) => {
                 let why = Some("it said hello twice".into());
                 self.on_child_end(why, Ending::Killed(None)).await;
@@ -1220,6 +1471,7 @@ impl Host {
     }
 
     async fn on_hello(&mut self, hello: Hello) {
+        let whose = self.options.whose;
         let Phase::Starting {
             child: Some(child),
             buffer,
@@ -1230,12 +1482,12 @@ impl Host {
         };
         let refused = if hello.protocol != WORKER_PROTOCOL {
             Some(format!(
-                "it speaks worker protocol {} and this server {WORKER_PROTOCOL}",
+                "it speaks worker protocol {} and this {whose} {WORKER_PROTOCOL}",
                 hello.protocol
             ))
         } else if hello.version != super::VERSION {
             Some(format!(
-                "it is version {} and this server {} (restart the server)",
+                "it is version {} and this {whose} {} (restart the {whose})",
                 hello.version,
                 super::VERSION
             ))
@@ -1254,14 +1506,14 @@ impl Host {
             None => self.registered = Some(machine),
             Some(registered) if *registered != machine => {
                 tracing::warn!(
-                    "this server's OCR worker offers other engines or devices than when its OCR started"
+                    "this {whose}'s OCR worker offers other engines or devices than when its OCR started"
                 );
                 self.changed.send_modify(|n| *n += 1);
             }
             Some(_) => {}
         }
         tracing::info!(
-            "This server's OCR worker started ({}, {:.1} s)",
+            "This {whose}'s OCR worker started ({}, {:.1} s)",
             child.pid_text(),
             child.spawned_at.elapsed().as_secs_f64()
         );
@@ -1273,6 +1525,9 @@ impl Host {
         // Its input has room for the first frame.
         let _ = child.send(&ToWorker::Pause(pause.clone()));
         self.told_pause = pause;
+        self.told_library = false;
+        self.opened = 0;
+        self.something_ended = false;
         self.phase = Phase::Up {
             child,
             idle_since: None,
@@ -1292,7 +1547,23 @@ impl Host {
         }
     }
 
-    /// Pass an event on, keeping the books.
+    /// An event of the child: said, unless it is the end of a session that goes on in the
+    /// next one.
+    async fn pass_on(&mut self, event: Event) {
+        match &event {
+            Event::Exit {
+                sid,
+                returncode: Some(0),
+            } if self.moving.is_some()
+                && self.given.get(sid).is_some_and(|given| !given.ending) =>
+            {
+                self.carry_over(sid.clone());
+            }
+            _ => self.say(event).await,
+        }
+    }
+
+    /// Say an event, keeping the books.
     async fn say(&mut self, event: Event) {
         match &event {
             Event::Exit { sid, .. } => {
@@ -1301,6 +1572,11 @@ impl Host {
                 self.ready.remove(sid);
                 self.wedged_by.remove(sid);
                 self.done.retain(|(s, _)| s != sid);
+                self.given.remove(sid);
+                if let Some(moving) = &mut self.moving {
+                    moving.held.retain(|op| !is_about(op, sid));
+                }
+                self.something_ended = true;
             }
             Event::Ready { sid: id, .. } | Event::BenchReady { bid: id, .. } => {
                 if self.open_sids.contains(id) || self.open_bids.contains(id) {
@@ -1313,6 +1589,15 @@ impl Host {
             }
             Event::VolumeDone { sid, id, .. } => {
                 self.done.insert((sid.clone(), id.clone()));
+                self.volume_ended(sid, id);
+            }
+            Event::VolumeFailed { sid, id, .. } | Event::VolumeReturned { sid, id, .. } => {
+                self.volume_ended(sid, id);
+            }
+            Event::Released { claims } => {
+                for given in self.given.values_mut() {
+                    given.volumes.retain(|v| !claims.contains(&v.claim));
+                }
             }
             Event::Availability(a) => {
                 self.said = (*a != Availability::default()).then(|| a.clone());
@@ -1334,6 +1619,177 @@ impl Host {
             }
         }
         self.check_idle();
+    }
+
+    fn volume_ended(&mut self, sid: &str, claim: &str) {
+        if let Some(given) = self.given.get_mut(sid) {
+            given.volumes.retain(|v| v.claim != claim);
+        }
+        self.something_ended = true;
+    }
+
+    /// A processor's connection has to end: whoever holds it is told.
+    fn lost(&self, reason: String) {
+        if let Some(library) = &self.options.library {
+            let _ = library.lost.send(reason);
+        }
+    }
+
+    // --- replacing a child that grew ---------------------------------------------------------
+
+    /// After something ended in the child in Up: move it out if it is past its limits, and
+    /// tell it to leave once nothing is open in it.
+    async fn check_size(&mut self) {
+        let whose = self.options.whose;
+        if !std::mem::take(&mut self.something_ended) || !matches!(self.phase, Phase::Up { .. }) {
+            return;
+        }
+        if self.moving.is_none() {
+            // A benchmark in progress is measured to its end; its `exit` looks again.
+            if !self.open_bids.is_empty() {
+                return;
+            }
+            let Some(why) = self.outgrown() else {
+                return;
+            };
+            tracing::info!(
+                "This {whose}'s OCR worker {why}: {}",
+                if self.open_sids.is_empty() {
+                    "it leaves, and a new one starts when there is work"
+                } else {
+                    "it finishes the volumes it has, then a new one takes over"
+                }
+            );
+            self.moving = Some(Moving {
+                held: Vec::new(),
+                alive_at: Instant::now() + ALIVE_EVERY,
+            });
+            let mut going_on: Vec<String> = self
+                .given
+                .iter()
+                .filter(|(_, given)| !given.ending)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            going_on.sort();
+            for sid in going_on {
+                let Phase::Up { child, .. } = &mut self.phase else {
+                    return;
+                };
+                if let Err(why) = child.send(&ToWorker::Op(Op::CloseSession { sid })) {
+                    tracing::error!("{why}: killing this {whose}'s OCR worker");
+                    self.on_child_end(Some(why), Ending::Killed(None)).await;
+                    return;
+                }
+            }
+        }
+        if self.open_sids.is_empty() && self.open_bids.is_empty() {
+            let held = self.moving.take().map(|m| m.held).unwrap_or_default();
+            self.tell_to_leave(held, true);
+        }
+    }
+
+    /// Why the child in Up is to be replaced (None: it is not), as its log line says it.
+    fn outgrown(&self) -> Option<String> {
+        let recycle = self.options.recycle.as_ref()?;
+        let Phase::Up { child, .. } = &self.phase else {
+            return None;
+        };
+        let age = child.spawned_at.elapsed();
+        let limit = recycle.memory_limit.load(Ordering::Relaxed);
+        if limit > 0
+            && age >= recycle.min_age
+            && let Some(held) = child.pid.and_then(|pid| (recycle.held)(pid))
+            && held > limit
+        {
+            return Some(format!(
+                "holds {:.1} GB of memory after {} min and {} session(s), more than its limit of {:.1} GB ({})",
+                gb(held),
+                age.as_secs() / 60,
+                self.opened,
+                gb(limit),
+                recycle.setting
+            ));
+        }
+        (self.opened >= recycle.max_sessions && age >= recycle.sessions_age).then(|| {
+            format!(
+                "has run {} sessions in {} min",
+                self.opened,
+                age.as_secs() / 60
+            )
+        })
+    }
+
+    /// A session of the child being replaced finished the volumes it was given, and the
+    /// scheduler has not ended it: the next child goes on with it.
+    fn carry_over(&mut self, sid: String) {
+        self.open_sids.remove(&sid);
+        self.ready.remove(&sid);
+        self.wedged_by.remove(&sid);
+        self.something_ended = true;
+        let (Some(given), Some(moving)) = (self.given.remove(&sid), &mut self.moving) else {
+            return;
+        };
+        // Told again when the next child gets them; the volumes wait meanwhile.
+        if let Some(a) = &self.options.activity
+            && !given.volumes.is_empty()
+        {
+            a.event(&Event::Released {
+                claims: given.volumes.iter().map(|v| v.claim.clone()).collect(),
+            });
+        }
+        let mut held = vec![Op::OpenSession {
+            sid,
+            generation: given.generation,
+        }];
+        held.extend(given.volumes.into_iter().map(Op::Volume));
+        held.append(&mut moving.held);
+        moving.held = held;
+    }
+
+    /// Say that the sessions waiting for the next child are alive.
+    async fn say_alive(&mut self) {
+        let Some(moving) = &mut self.moving else {
+            return;
+        };
+        moving.alive_at = Instant::now() + ALIVE_EVERY;
+        let waiting: Vec<String> = moving
+            .held
+            .iter()
+            .filter_map(|op| match op {
+                Op::OpenSession { sid, .. } => Some(sid.clone()),
+                _ => None,
+            })
+            .collect();
+        for sid in waiting {
+            self.say(Event::Stats {
+                sid,
+                pipeline: serde_json::Value::Null,
+                cpu_pressure: None,
+                other_cpu: None,
+            })
+            .await;
+        }
+    }
+
+    /// Up, with nothing open: the child is told to leave; `buffer` waits for the next.
+    fn tell_to_leave(&mut self, buffer: Vec<Op>, replaced: bool) {
+        match std::mem::replace(&mut self.phase, Phase::Down) {
+            Phase::Up { mut child, .. } => {
+                // One too far behind to take it is killed when the leave's wait ends.
+                let _ = child.send(&ToWorker::Leave {
+                    wait_ms: self.options.leave_wait.as_millis() as u64,
+                });
+                child.told_to_leave = true;
+                child.close();
+                self.phase = Phase::Leaving {
+                    child,
+                    buffer,
+                    kill_at: Instant::now() + self.options.leave_wait + KILL_GRACE,
+                    replaced,
+                };
+            }
+            other => self.phase = other,
+        }
     }
 
     /// Before a wedge decision in Up: hand the child's input what it has room for, take
@@ -1397,6 +1853,7 @@ impl Host {
     // --- time --------------------------------------------------------------------------------
 
     async fn on_timer(&mut self) {
+        let whose = self.options.whose;
         // Up: what the child said already and what its input has room for come first.
         // No wedge is decided over an answer that came, or over input it would take.
         if matches!(self.phase, Phase::Up { .. }) && !self.catch_up().await {
@@ -1462,7 +1919,7 @@ impl Host {
                             self.options.load_cancel_wait.as_secs()
                         )
                     };
-                    tracing::error!("{why}: killing this server's OCR worker");
+                    tracing::error!("{why}: killing this {whose}'s OCR worker");
                     self.on_child_end(Some(why), Ending::Killed(Some(id))).await;
                     return;
                 }
@@ -1474,30 +1931,18 @@ impl Host {
                         "it read none of its input for {} s",
                         self.options.input_wait.as_secs()
                     );
-                    tracing::error!("{why}: killing this server's OCR worker");
+                    tracing::error!("{why}: killing this {whose}'s OCR worker");
                     self.on_child_end(Some(why), Ending::Killed(None)).await;
                     return;
                 }
                 if idle_since.is_some_and(|t| t + self.options.idle_exit <= now) {
-                    // One too far behind to take it is killed when the leave's wait ends.
-                    let _ = child.send(&ToWorker::Leave {
-                        wait_ms: self.options.leave_wait.as_millis() as u64,
-                    });
-                    child.told_to_leave = true;
-                    child.close();
-                    let kill_at = now + self.options.leave_wait + KILL_GRACE;
-                    if let Phase::Up { child, .. } = std::mem::replace(&mut self.phase, Phase::Down)
-                    {
-                        self.phase = Phase::Leaving {
-                            child,
-                            buffer: Vec::new(),
-                            kill_at,
-                        };
-                    }
+                    self.tell_to_leave(Vec::new(), false);
+                } else if self.moving.as_ref().is_some_and(|m| m.alive_at <= now) {
+                    self.say_alive().await;
                 }
             }
             Phase::Leaving { kill_at, .. } if *kill_at <= now => {
-                tracing::warn!("this server's OCR worker did not leave in time: killing it");
+                tracing::warn!("this {whose}'s OCR worker did not leave in time: killing it");
                 let why = Some(LEFT_LATE.into());
                 self.on_child_end(why, Ending::Killed(None)).await;
             }
@@ -1535,9 +1980,10 @@ impl Host {
     /// The child ended, or the host ends it (`why`): what that means depends on the
     /// phase.
     async fn on_child_end(&mut self, why: Option<String>, ending: Ending) {
+        let whose = self.options.whose;
         let kill = matches!(ending, Ending::Killed(_));
         if kill && let Some(child) = self.child_mut() {
-            child.kill_for(why.as_deref().unwrap_or("this server killed it"));
+            child.kill_for(why.as_deref().unwrap_or("its host killed it"));
         }
         match std::mem::replace(&mut self.phase, Phase::Down) {
             Phase::Starting {
@@ -1569,9 +2015,18 @@ impl Host {
                     Ending::ByItself => None,
                 };
                 self.crashed(child, why, culprit).await;
+                // What waited for its successor (its own sessions ended with it) goes to
+                // the child that starts now.
+                let held = self.moving.take().map(|m| m.held).unwrap_or_default();
+                for op in held {
+                    Box::pin(self.on_op(op)).await;
+                }
             }
             Phase::Leaving {
-                mut child, buffer, ..
+                mut child,
+                buffer,
+                replaced,
+                ..
             } => {
                 let kill_at = if kill {
                     Instant::now()
@@ -1581,14 +2036,19 @@ impl Host {
                 self.reap(&mut child, kill_at, None, true).await;
                 self.child_gone(&child);
                 let status = child.status();
-                if status.code == Some(0) {
+                if status.code == Some(0) && replaced {
                     tracing::info!(
-                        "This server's OCR worker stopped: idle for {} s",
+                        "This {whose}'s OCR worker ({}) stopped and gave its memory back",
+                        child.pid_text()
+                    );
+                } else if status.code == Some(0) {
+                    tracing::info!(
+                        "This {whose}'s OCR worker stopped: idle for {} s",
                         self.options.idle_exit.as_secs()
                     );
                 } else {
                     tracing::warn!(
-                        "This server's OCR worker stopped while leaving ({status}){}",
+                        "This {whose}'s OCR worker stopped while leaving ({status}){}",
                         why.map(|w| format!(": {w}")).unwrap_or_default()
                     );
                 }
@@ -1614,6 +2074,7 @@ impl Host {
         why: Option<&str>,
         forward: bool,
     ) -> Option<String> {
+        let whose = self.options.whose;
         let mut failed = None;
         loop {
             if child.gone() {
@@ -1628,7 +2089,7 @@ impl Host {
             tokio::select! {
                 _ = room_sender(room.as_ref()) => child.flush(),
                 incoming = child.from.recv(), if !child.output_ended => match incoming {
-                    Some(Incoming::Frame(FromWorker::Event(event))) if forward => self.say(event).await,
+                    Some(Incoming::Frame(FromWorker::Event(event))) if forward => self.pass_on(event).await,
                     Some(Incoming::Frame(FromWorker::Failed { error })) => failed = Some(error),
                     Some(_) => {}
                     None => child.output_ended = true,
@@ -1647,7 +2108,7 @@ impl Host {
                     } else {
                         // Gone as far as its sessions go; the next child waits for its exit.
                         tracing::warn!(
-                            "this server's OCR worker ({}) did not end within {} s of its kill: no other starts until it has",
+                            "this {whose}'s OCR worker ({}) did not end within {} s of its kill: no other starts until it has",
                             child.pid_text(),
                             REAP_WAIT.as_secs()
                         );
@@ -1694,6 +2155,7 @@ impl Host {
     /// it fails as one whose runner could not be started (`spawn_failed`), which backs
     /// the start off and blames none of the volumes it never saw.
     async fn start_failed(&mut self, child: Option<Child>, buffer: Vec<Op>, error: String) {
+        let whose = self.options.whose;
         if let Some(mut child) = child {
             if !child.gone() {
                 self.reap(&mut child, Instant::now() + REAP_WAIT, None, false)
@@ -1702,12 +2164,12 @@ impl Host {
             self.child_gone(&child);
         }
         if let Some(first) = self.first.take() {
-            tracing::error!("This server's OCR worker did not start: {error}");
+            tracing::error!("This {whose}'s OCR worker did not start: {error}");
             let _ = first.send(Err(error));
             self.ended = true;
             return;
         }
-        let error = format!("this server's OCR worker did not start: {error}");
+        let error = format!("this {whose}'s OCR worker did not start: {error}");
         tracing::error!("{error}");
         self.down().await;
         for op in buffer {
@@ -1732,8 +2194,22 @@ impl Host {
     /// The child in Up is gone: its sessions and benchmarks end with it. `killed`: the
     /// host killed it, for the session named (if any); else it ended by itself.
     async fn crashed(&mut self, child: Child, why: Option<String>, killed: Option<Option<String>>) {
+        let whose = self.options.whose;
         self.child_gone(&child);
         let status = child.status();
+        if self.moving.is_some() {
+            // Those that had finished what this child was given go on in the next one: the
+            // volumes they still have waited here, and none of them was read.
+            let finished: Vec<String> = self
+                .given
+                .iter()
+                .filter(|(_, given)| !given.ending && given.volumes.is_empty())
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            for sid in finished {
+                self.carry_over(sid);
+            }
+        }
         let mut sids: Vec<String> = self.open_sids.drain().collect();
         let mut bids: Vec<String> = self.open_bids.drain().collect();
         sids.sort();
@@ -1768,24 +2244,55 @@ impl Host {
                 }
         };
         if sids.is_empty() && bids.is_empty() {
-            tracing::warn!("This server's OCR worker {how} while idle");
+            tracing::warn!("This {whose}'s OCR worker {how} while idle");
         } else {
             let crashes = sids.iter().filter(|s| blamed(s)).count();
             tracing::error!(
-                "This server's OCR worker {how}: {}",
+                "This {whose}'s OCR worker {how}: {}",
                 what_ends(crashes, sids.len() - crashes, bids.len())
             );
         }
-        let done = std::mem::take(&mut self.done);
-        self.wedged_by.clear();
+        // A session that already waits for the next child keeps its own.
+        let done = {
+            let (done, others) = std::mem::take(&mut self.done)
+                .into_iter()
+                .partition(|(sid, _)| sids.contains(sid));
+            self.done = others;
+            done
+        };
+        let cancelled = std::mem::take(&mut self.wedged_by);
         let results = self.options.results_dir.clone();
         let scratch = (sids.clone(), bids.clone());
         let _ = tokio::task::spawn_blocking(move || {
             clean_scratch(&results, &scratch.0, &scratch.1, &done)
         })
         .await;
+        let error = format!("this {whose}'s OCR worker {how}");
+        if self.options.library.is_some() {
+            // As when the processor itself died: the library takes back what it had, and
+            // blames nothing. Not for work it had cancelled, which only ends.
+            let in_hand = |id: &String| !cancelled.contains_key(id);
+            if sids.iter().any(in_hand) || bids.iter().any(in_hand) {
+                self.phase = Phase::Down;
+                self.moving = None;
+                self.ended = true;
+                if let Some(a) = &self.options.activity {
+                    a.clear();
+                }
+                self.lost(error);
+                return;
+            }
+            self.down().await;
+            for sid in sids.into_iter().chain(bids) {
+                self.say(Event::Exit {
+                    sid,
+                    returncode: None,
+                })
+                .await;
+            }
+            return;
+        }
         self.down().await;
-        let error = format!("this server's OCR worker {how}");
         for sid in sids {
             if blamed(&sid) {
                 self.say(Event::Fatal {
@@ -1870,6 +2377,77 @@ impl Host {
     }
 }
 
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1 << 30)
+}
+
+/// Is `op` about session or benchmark `id`?
+fn is_about(op: &Op, id: &str) -> bool {
+    match op {
+        Op::OpenSession { sid, .. } | Op::CloseSession { sid } => sid == id,
+        Op::Volume(v) => v.sid == id,
+        Op::Cancel { sid, bid, .. } => sid.as_deref() == Some(id) || bid.as_deref() == Some(id),
+        Op::Bench(b) => b.bid == id,
+        Op::Heartbeat => false,
+    }
+}
+
+fn opens(ops: &[Op], id: &str) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, Op::OpenSession { sid, .. } if sid == id))
+}
+
+fn benches(ops: &[Op], id: &str) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, Op::Bench(b) if b.bid == id))
+}
+
+fn has_volumes(ops: &[Op], id: &str) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, Op::Volume(v) if v.sid == id))
+}
+
+/// Put `op` behind the ops that wait for a child, unless it ends one of them that no
+/// child has seen: that one is taken out, and its end is what is returned (no child is
+/// started, and no model loaded, for work that is over).
+fn queue_behind(ops: &mut Vec<Op>, op: Op) -> Vec<Event> {
+    let (id, end) = match &op {
+        Op::CloseSession { sid } if opens(ops, sid) && !has_volumes(ops, sid) => {
+            let end = vec![Event::Exit {
+                sid: sid.clone(),
+                returncode: Some(0),
+            }];
+            (sid.clone(), end)
+        }
+        Op::Cancel { sid: Some(sid), .. } if opens(ops, sid) => {
+            let end = vec![Event::Exit {
+                sid: sid.clone(),
+                returncode: None,
+            }];
+            (sid.clone(), end)
+        }
+        Op::Cancel { bid: Some(bid), .. } if benches(ops, bid) => {
+            let end = vec![
+                Event::Fatal {
+                    sid: bid.clone(),
+                    error: "cancelled".into(),
+                },
+                Event::Exit {
+                    sid: bid.clone(),
+                    returncode: Some(1),
+                },
+            ];
+            (bid.clone(), end)
+        }
+        _ => {
+            ops.push(op);
+            return Vec::new();
+        }
+    };
+    ops.retain(|op| !is_about(op, &id));
+    end
+}
+
 /// What a crash ends, as its log line says: sessions, counted as such (what becomes of
 /// their volumes is the scheduler's to say), and benchmarks.
 fn what_ends(crashes: usize, blame_free: usize, benches: usize) -> String {
@@ -1880,20 +2458,23 @@ fn what_ends(crashes: usize, blame_free: usize, benches: usize) -> String {
     format!("{crashes} session(s) end as a crash, {blame_free} session(s) end blame-free{benches}")
 }
 
+/// Are all the ids `op` names ids? The child's hub drops one that has any other.
+pub(crate) fn valid_ids(op: &Op) -> bool {
+    let ids: [Option<&String>; 3] = match op {
+        Op::OpenSession { sid, .. } | Op::CloseSession { sid } => [Some(sid), None, None],
+        Op::Volume(v) => [Some(&v.sid), Some(&v.claim), None],
+        Op::Cancel { sid, claim, bid } => [sid.as_ref(), claim.as_ref(), bid.as_ref()],
+        Op::Bench(b) => [Some(&b.bid), None, None],
+        Op::Heartbeat => [None, None, None],
+    };
+    ids.into_iter().flatten().all(|id| valid_id(id))
+}
+
 /// Would the child's hub take this op (and tap it into its activity)? Ids must be ids,
 /// and work offered while paused goes straight back untapped.
 fn hub_takes(op: &Op, paused: bool) -> bool {
-    let ids: Vec<Option<&String>> = match op {
-        Op::OpenSession { sid, .. } | Op::CloseSession { sid } => vec![Some(sid)],
-        Op::Volume(v) => vec![Some(&v.sid), Some(&v.claim)],
-        Op::Cancel { sid, claim, bid } => vec![sid.as_ref(), claim.as_ref(), bid.as_ref()],
-        Op::Bench(b) => vec![Some(&b.bid)],
-        Op::Heartbeat => Vec::new(),
-    };
-    if ids.into_iter().flatten().any(|id| !valid_id(id)) {
-        return false;
-    }
-    !(paused && matches!(op, Op::Volume(_) | Op::OpenSession { .. } | Op::Bench(_)))
+    valid_ids(op)
+        && !(paused && matches!(op, Op::Volume(_) | Op::OpenSession { .. } | Op::Bench(_)))
 }
 
 /// The scratch a crashed child leaves: every claim directory of its open sessions but
@@ -2004,12 +2585,17 @@ mod tests {
             registered: None,
             child_bench_modes: Vec::new(),
             told_pause: None,
+            told_library: false,
             said: None,
             open_sids: sessions.clone(),
             open_bids: HashSet::new(),
             ready: sessions,
             done: HashSet::new(),
             wedged_by: [("s1".to_string(), Instant::now())].into(),
+            given: HashMap::new(),
+            opened: 0,
+            something_ended: false,
+            moving: None,
             last_exit: None,
             lingering: None,
             phase: Phase::Up {

@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Added
+- `ocr.worker_memory_mb` (`MOKURO_OCR_WORKER_MEMORY_MB`) and, in `processor.yaml`,
+  `processor.worker_memory_mb`: how much memory the OCR worker may hold before a fresh one
+  takes over. Unset, it is half of the machine's memory, but at least 3 GB and at most
+  12 GB. `0` turns the limit off.
+
+### Fixed
+- **OCR no longer uses more and more memory while it works through a long queue.** The
+  process that reads the volumes gives its memory back when it exits, a minute after its
+  last volume. On a queue that never paused, it never exited. It is now replaced by a
+  fresh one between two volumes once it holds more than its limit, and in any case after
+  250 OCR sessions and an hour. A volume or a benchmark in progress is always finished first, no
+  volume is read twice, and the queue goes on by itself once the new process has loaded
+  its models. The log says why each time.
+- **A processor (`processor serve`) gives its memory back too.** It read the volumes in
+  its own process, so it grew until it was restarted, and on a busy one the system could
+  end it for lack of memory. It now reads them in the same kind of separate process as a
+  library server (`mokuro-bunko ocr-worker`), which is replaced in the same way and exits
+  a minute after the last volume. The library sees the same processor as before.
+  - If that process crashes, the processor stays up, connects again and goes on. The
+    library gets the volumes back and counts nothing against them, as before.
+  - After a quiet minute the next volume waits for the models to load again.
+  - An automatic update of a processor now waits for that process to exit before it
+    switches, as on a library server.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

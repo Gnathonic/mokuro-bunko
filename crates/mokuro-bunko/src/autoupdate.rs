@@ -14,7 +14,7 @@
 //!    installed pack is one X opens (the same pack), it loads that one instead and stages
 //!    nothing: only the executable switches. Nothing installed has changed yet; any
 //!    failure ends the attempt here;
-//! 3. switch both together (once this server's OCR worker, which has the pack open, is
+//! 3. switch both together (once the OCR worker, which has the pack open, is
 //!    gone: [`WORKER_GONE_WAIT`]): the running executable is copied aside
 //!    (`.mokuro-bunko-previous`), the installed pack moves to `.prev-<name>`, the staged
 //!    one takes its place, the executable is replaced, and `<storage>/.update.json`
@@ -34,7 +34,7 @@ use futures_util::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// How long an update waits for this server's OCR worker to be gone before the switch.
+/// How long an update waits for the OCR worker (a server's or a processor's) to be gone before the switch.
 /// While the update waits nothing new is claimed and no benchmark starts (the manual
 /// "Update now" holds new work as the automatic update does), so the worker leaves when
 /// idle (a minute after its last volume). Still running after that, the switch does not
@@ -102,7 +102,7 @@ struct InstallerInner {
     who: Who,
     /// Where the marker goes (the instance's storage).
     storage: PathBuf,
-    /// The library server's OCR worker, waited for before the switch.
+    /// This instance's OCR worker, waited for before the switch.
     #[cfg(feature = "ocr")]
     worker: std::sync::OnceLock<Arc<crate::local_ocr::state::WorkerState>>,
 }
@@ -140,8 +140,8 @@ impl Installer {
         }
     }
 
-    /// The switch waits (at most [`WORKER_GONE_WAIT`]) for this server's OCR worker to
-    /// be gone.
+    /// The switch waits (at most [`WORKER_GONE_WAIT`]) for this instance's OCR
+    /// worker to be gone.
     #[cfg(feature = "ocr")]
     pub fn wait_for_worker(&self, worker: Arc<crate::local_ocr::state::WorkerState>) {
         let _ = self.inner.worker.set(worker);
@@ -303,8 +303,8 @@ pub fn update_failure(e: bunko_update::UpdateError) -> InstallFailure {
     }
 }
 
-/// Run `switch` (on a blocking thread) once this server's OCR worker is gone, none
-/// starting until it is done (`worker`: none for a processor, which has no worker).
+/// Run `switch` (on a blocking thread) once this instance's OCR worker is gone, none
+/// starting until it is done (`worker`: none where the OCR has no worker).
 /// Still running after `wait`, the worker has the pack open: nothing is switched, the
 /// staged release is discarded, and the attempt fails to be tried again later (the
 /// automatic update's backoff; "Update now" says why).
@@ -321,11 +321,11 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
             None => {
                 discard(staged);
                 tracing::warn!(
-                    "Update: this server's OCR worker still runs after {} s; nothing was switched",
+                    "Update: the OCR worker still runs after {} s; nothing was switched",
                     wait.as_secs()
                 );
                 return Err(InstallFailure::retry(format!(
-                    "this server's OCR worker was still running after {} s (it has the OCR backend open); nothing was changed",
+                    "the OCR worker was still running after {} s (it has the OCR backend open); nothing was changed",
                     wait.as_secs()
                 )));
             }
@@ -337,7 +337,7 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
         .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
 }
 
-/// What the switch waits for ([`switch_once_gone`]): this server's OCR worker gone, and
+/// What the switch waits for ([`switch_once_gone`]): this instance's OCR worker gone, and
 /// none started until the guard goes.
 trait WorkerGone: Sync {
     type Locked: Send;
@@ -358,7 +358,7 @@ impl WorkerGone for crate::local_ocr::state::WorkerState {
     fn lock_out(&self, wait: std::time::Duration) -> BoxFuture<'_, Option<Self::Locked>> {
         Box::pin(async move {
             if let Some(pid) = self.running() {
-                tracing::info!("Update: waiting for this server's OCR worker (pid {pid}) to stop");
+                tracing::info!("Update: waiting for the OCR worker (pid {pid}) to stop");
             }
             self.lock_out_when_gone(wait).await
         })
@@ -847,7 +847,7 @@ mod tests {
         assert!(!e.needs_owner, "tried again later");
         assert!(
             e.message
-                .contains("this server's OCR worker was still running after 0 s"),
+                .contains("the OCR worker was still running after 0 s"),
             "{}",
             e.message
         );

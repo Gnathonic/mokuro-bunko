@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use bunko_control::PauseState;
 use bunko_proto::{Event, Op};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -14,22 +15,28 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::wire::{
-    FrameError, FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, encode_frame,
-    read_frame, write_frame,
+    FrameError, FromWorker, Hello, LibraryLink, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL,
+    encode_frame, read_frame, write_frame,
 };
 use crate::bench::BenchConfig;
+use crate::client::{LibraryClient, http_client};
+use crate::fetch::{ArchiveFetcher, FetchTiming};
 use crate::pipeline::{MachineInfo, PagePipeline};
-use crate::session::{Hub, HubControl, Link, LocalLink as LocalPaths};
+use crate::session::{Hub, HubControl, Link, LocalLink as LocalPaths, RemoteLink};
+use crate::spool::ArchiveSpool;
 
 /// How long the worker gives its sessions to wind down when its input ends without a
 /// `leave` (the server is gone; nobody waits for the rest).
 const INPUT_END_WAIT: Duration = Duration::from_secs(10);
 /// How long the events said before the leave may take to reach the server.
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
+/// How often archives kept too long are looked for.
+const EXPIRE_EVERY: Duration = Duration::from_secs(1);
 
 /// What a worker serves with.
 pub struct ChildOptions {
-    /// `<storage>/.processing`: where sidecars land, as for the in-process processor.
+    /// `<storage>/.processing`: where sidecars land, as for the in-process processor
+    /// (a processor's worker: where they wait for their upload).
     pub results_dir: PathBuf,
     /// What `hello` says this machine can run ([`PagePipeline::describe`], taken once
     /// by the caller).
@@ -37,6 +44,61 @@ pub struct ChildOptions {
     /// Sent in `hello` as is.
     pub report: Value,
     pub bench: BenchConfig,
+    /// A processor's worker: archives are downloaded from the library and sidecars
+    /// uploaded to it, once a `library` frame says how. None: the library's own, whose
+    /// archives are read in place.
+    pub remote: Option<RemoteOptions>,
+}
+
+/// How a processor's worker keeps the archives it downloads.
+#[derive(Debug, Clone)]
+pub struct RemoteOptions {
+    /// The processor's storage (archives too big for memory go there).
+    pub storage: PathBuf,
+    /// `processor.archive_memory_mb`.
+    pub archive_memory_mb: u64,
+    /// Archives kept for a volume's next job: one per session slot.
+    pub kept_archives: usize,
+    pub timing: FetchTiming,
+}
+
+/// A processor's worker connected to its library.
+struct Remote {
+    link: Box<RemoteLink>,
+    spool: Arc<ArchiveSpool>,
+    /// The library refused the account for a download.
+    lost: CancellationToken,
+}
+
+impl RemoteOptions {
+    fn connect(self, work: PathBuf, library: &LibraryLink) -> Result<Remote, String> {
+        let client = LibraryClient::for_link(library).map_err(|e| e.to_string())?;
+        let http = http_client(&client.tls(), self.timing.connect_timeout, false)
+            .map_err(|e| e.to_string())?;
+        let spool = Arc::new(
+            ArchiveSpool::new(&self.storage, self.archive_memory_mb).keeping(self.kept_archives),
+        );
+        // What a worker that was killed left there: no other runs beside this one.
+        spool.sweep();
+        let lost = CancellationToken::new();
+        Ok(Remote {
+            link: Box::new(RemoteLink {
+                fetcher: ArchiveFetcher::new(
+                    http,
+                    client.url(),
+                    client.credentials(),
+                    spool.clone(),
+                    self.timing,
+                ),
+                client,
+                results: library.results.clone(),
+                work,
+                lost: lost.clone(),
+            }),
+            spool,
+            lost,
+        })
+    }
 }
 
 /// Serve one server over `input` / `output` until it says `leave` or closes `input`:
@@ -72,6 +134,7 @@ pub(crate) async fn run<R, W>(
         machine,
         report,
         bench,
+        remote,
     } = options;
     let mut host = machine.host;
     crate::bench::announce(&mut host);
@@ -87,21 +150,64 @@ pub(crate) async fn run<R, W>(
         tracing::error!("could not say hello to the server: {e}");
         return;
     }
+    let mut input = BufReader::new(input);
+    // A processor's worker first hears where its archives come from; a pause that comes
+    // before is applied once there is something to pause.
+    let mut pause_before = None;
+    let (link, spool, lost) = match remote {
+        None => (Link::Local(LocalPaths { results_dir }), None, None),
+        Some(remote) => {
+            let library = tokio::select! {
+                _ = killed.cancelled() => return,
+                library = wait_for_library(&mut input, &mut pause_before) => library,
+            };
+            let Some(library) = library else {
+                return;
+            };
+            match remote.connect(results_dir, &library) {
+                Ok(r) => (Link::Remote(r.link), Some(r.spool), Some(r.lost)),
+                Err(reason) => {
+                    tracing::error!("this OCR worker cannot reach the library: {reason}");
+                    let _ = write_frame(&mut output, &FromWorker::Lost { reason }).await;
+                    return;
+                }
+            }
+        }
+    };
     let (events_tx, events_rx) = mpsc::unbounded_channel::<Event>();
     // The pause comes as frames and is applied as each arrives, in order with the ops:
     // an op sent after a pause is handled under it.
     let hub = Hub::new(
         pipeline,
-        Link::Local(LocalPaths { results_dir }),
+        link,
         events_tx,
         Arc::new(AtomicBool::new(false)),
         bench,
         HubControl::default(),
-        None,
     );
+    if pause_before.is_some() {
+        hub.owner_paused(pause_before.as_ref());
+    }
+    let gone = CancellationToken::new();
+    if let Some(spool) = spool.clone() {
+        let gone = gone.clone();
+        tokio::spawn(async move {
+            while tokio::time::timeout(EXPIRE_EVERY, gone.cancelled())
+                .await
+                .is_err()
+            {
+                spool.expire_idle_kept();
+            }
+        });
+    }
     let flush = CancellationToken::new();
-    let writer = tokio::spawn(write_events(output, events_rx, flush.clone(), hub.clone()));
-    let mut input = BufReader::new(input);
+    let writer = tokio::spawn(write_events(
+        output,
+        events_rx,
+        flush.clone(),
+        lost,
+        hub.clone(),
+    ));
     let wait = loop {
         let frame = tokio::select! {
             _ = killed.cancelled() => break None,
@@ -110,14 +216,15 @@ pub(crate) async fn run<R, W>(
         match frame {
             Ok(Some(ToWorker::Op(op))) => hub.handle(op),
             Ok(Some(ToWorker::Pause(state))) => hub.owner_paused(state.as_ref()),
+            Ok(Some(ToWorker::Library(_))) => {
+                tracing::warn!("the library of this OCR worker was already named: ignored");
+            }
             Ok(Some(ToWorker::Leave { wait_ms })) => break Some(Duration::from_millis(wait_ms)),
             Ok(None) => {
                 tracing::info!("the server closed this OCR worker's input: leaving");
                 break Some(INPUT_END_WAIT);
             }
-            Err(FrameError::NotFrame(line)) => {
-                tracing::warn!("ignoring a line from the server that is not a frame: {line}");
-            }
+            Err(FrameError::NotFrame(line)) => not_a_frame(&line),
             Err(e) => {
                 tracing::error!("could not read from the server ({e}): leaving");
                 break Some(INPUT_END_WAIT);
@@ -138,6 +245,42 @@ pub(crate) async fn run<R, W>(
             hub.leave(Duration::ZERO).await;
         }
     }
+    gone.cancel();
+    if let Some(spool) = spool {
+        spool.clear_kept();
+    }
+}
+
+/// Log a line that is no frame, but never one that may hold the account.
+fn not_a_frame(line: &str) {
+    if line.contains("password") {
+        tracing::warn!("ignoring a line from the server that is not a frame");
+    } else {
+        tracing::warn!("ignoring a line from the server that is not a frame: {line}");
+    }
+}
+
+/// Read until the library is named, keeping the last pause said meanwhile. None: told
+/// to leave (or its input ended) first.
+async fn wait_for_library<R: AsyncRead + Unpin>(
+    input: &mut BufReader<R>,
+    pause: &mut Option<PauseState>,
+) -> Option<Box<LibraryLink>> {
+    loop {
+        match read_frame::<_, ToWorker>(input, MAX_FRAME_BYTES).await {
+            Ok(Some(ToWorker::Library(library))) => return Some(library),
+            Ok(Some(ToWorker::Pause(state))) => *pause = state,
+            Ok(Some(ToWorker::Op(op))) => {
+                tracing::error!("an op before this OCR worker knows its library: dropped {op:?}");
+            }
+            Ok(Some(ToWorker::Leave { .. })) | Ok(None) => return None,
+            Err(FrameError::NotFrame(line)) => not_a_frame(&line),
+            Err(e) => {
+                tracing::error!("could not read from the server ({e}): leaving");
+                return None;
+            }
+        }
+    }
 }
 
 /// Write the hub's events until it is gone, or until `flush`: then only what is already
@@ -151,8 +294,11 @@ async fn write_events<W: AsyncWrite + Unpin + Send + 'static>(
     output: W,
     mut events: mpsc::UnboundedReceiver<Event>,
     flush: CancellationToken,
+    lost: Option<CancellationToken>,
     hub: Arc<Hub>,
 ) {
+    // Said once: the hub says nothing more by then.
+    let mut lost = lost;
     let mut queue = Backlog::default();
     let mut output = Some(output);
     // The write under way; it hands the output back when done.
@@ -191,6 +337,15 @@ async fn write_events<W: AsyncWrite + Unpin + Send + 'static>(
                 Some(event) => queue.push(event, &hub),
                 None => taking = false,
             },
+            _ = async {
+                match &lost {
+                    Some(lost) => lost.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            }, if taking => {
+                lost = None;
+                queue.push_lost("the library refused this account for a download");
+            }
             _ = flush.cancelled(), if taking => {
                 while let Ok(event) = events.try_recv() {
                     queue.push(event, &hub);
@@ -252,6 +407,15 @@ impl Backlog {
             (Err(_), _) => return,
         };
         self.lines.push_back(line);
+    }
+
+    fn push_lost(&mut self, reason: &str) {
+        let frame = FromWorker::Lost {
+            reason: reason.to_string(),
+        };
+        if let Ok(line) = encode_frame(&frame) {
+            self.lines.push_back(line);
+        }
     }
 
     fn pop(&mut self) -> Option<Vec<u8>> {

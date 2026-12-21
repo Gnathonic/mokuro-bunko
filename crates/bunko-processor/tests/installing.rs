@@ -139,6 +139,7 @@ fn options(url: &str, storage: &std::path::Path) -> ServeOptions {
             max_sessions: 1,
             storage: storage.to_path_buf(),
             archive_memory_mb: 0,
+            worker_memory_mb: None,
             auto_update: false,
         },
         update: Default::default(),

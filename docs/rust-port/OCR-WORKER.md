@@ -87,7 +87,8 @@ in §9.8 and §11.3 lives in one place.
   (`bunko_processor::worker::host`): the session hub (`worker::serve_child`, with the
   local link's semantics) and the real engines (bunko-ocr, bunko-vlm, bunko-layout) run
   in `mokuro-bunko ocr-worker`, a child process that starts with the server's OCR and
-  when there is a volume or a benchmark to run, and leaves 60 s after the last one
+  when there is a volume or a benchmark to run, and leaves 60 s after the last one, or
+  between two volumes once it has grown past its limit
   (PROTOCOL.md "Local processing" has the frames and the rules). The server
   loads no OCR backend, model or GPU runtime. Local lanes number `ocr.concurrency`. The
   machine key is `local`; its profile is `processors/@local.json`. `local` stays

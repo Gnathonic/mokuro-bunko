@@ -571,15 +571,45 @@ pub fn mem_available() -> Option<u64> {
 /// What this process's memory cgroup still allows (the smallest `max - current` over
 /// its cgroup v2 ancestors, or the v1 controller's `limit - usage`); None for no limit.
 pub fn cgroup_headroom() -> Option<u64> {
-    cgroup_headroom_at(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"))
+    let (proc_cgroup, root) = own_cgroup();
+    cgroup_headroom_at(proc_cgroup, root)
+}
+
+/// The memory this process's cgroup may use at all (the smallest limit over its
+/// ancestors); None for no limit.
+pub fn cgroup_limit() -> Option<u64> {
+    let (proc_cgroup, root) = own_cgroup();
+    cgroup_limit_at(proc_cgroup, root)
+}
+
+fn own_cgroup() -> (&'static Path, &'static Path) {
+    (Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"))
 }
 
 fn cgroup_headroom_at(proc_cgroup: &Path, root: &Path) -> Option<u64> {
+    smallest_of_cgroups(proc_cgroup, root, |limit, usage| {
+        Some(limit.saturating_sub(usage?))
+    })
+}
+
+fn cgroup_limit_at(proc_cgroup: &Path, root: &Path) -> Option<u64> {
+    smallest_of_cgroups(proc_cgroup, root, |limit, _| Some(limit))
+}
+
+/// The smallest `value(limit, usage)` over the limited memory cgroups of a process.
+fn smallest_of_cgroups(
+    proc_cgroup: &Path,
+    root: &Path,
+    value: impl Fn(u64, Option<u64>) -> Option<u64>,
+) -> Option<u64> {
     const UNLIMITED: u64 = 1 << 60;
     let text = std::fs::read_to_string(proc_cgroup).ok()?;
     let mut best: Option<u64> = None;
-    let mut consider = |v: Option<u64>| {
-        if let Some(v) = v {
+    let mut consider = |node: &Path, limit: &str, usage: &str| {
+        let found = read_int(&node.join(limit))
+            .filter(|&limit| limit < UNLIMITED)
+            .and_then(|limit| value(limit, read_int(&node.join(usage))));
+        if let Some(v) = found {
             best = Some(best.map_or(v, |b| b.min(v)));
         }
     };
@@ -598,12 +628,7 @@ fn cgroup_headroom_at(proc_cgroup: &Path, root: &Path) -> Option<u64> {
                 root.join(relative)
             };
             loop {
-                if let (Some(limit), Some(current)) = (
-                    read_int(&node.join("memory.max")),
-                    read_int(&node.join("memory.current")),
-                ) {
-                    consider(Some(limit.saturating_sub(current)));
-                }
+                consider(&node, "memory.max", "memory.current");
                 if node == root || !node.starts_with(root) {
                     break;
                 }
@@ -614,13 +639,7 @@ fn cgroup_headroom_at(proc_cgroup: &Path, root: &Path) -> Option<u64> {
             }
         } else if controllers.split(',').any(|c| c == "memory") {
             let node = root.join("memory").join(relative);
-            if let (Some(limit), Some(usage)) = (
-                read_int(&node.join("memory.limit_in_bytes")),
-                read_int(&node.join("memory.usage_in_bytes")),
-            ) && limit < UNLIMITED
-            {
-                consider(Some(limit.saturating_sub(usage)));
-            }
+            consider(&node, "memory.limit_in_bytes", "memory.usage_in_bytes");
         }
     }
     best
@@ -918,6 +937,9 @@ mod tests {
         let proc = dir.path().join("cgroup");
         std::fs::write(&proc, "0::/a/b\n").unwrap();
         assert_eq!(cgroup_headroom_at(&proc, &root), Some(600));
+        assert_eq!(cgroup_limit_at(&proc, &root), Some(1000));
+        std::fs::write(root.join("a/memory.max"), "max\n").unwrap();
+        assert_eq!(cgroup_limit_at(&proc, &root), None, "no limit anywhere");
         let _ = memory_headroom();
     }
 }

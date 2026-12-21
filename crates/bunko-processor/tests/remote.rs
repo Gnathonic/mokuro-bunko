@@ -15,7 +15,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use bunko_processor::config::{LibrarySettings, ProcessorSettings, TlsVerify};
-use bunko_processor::{FakeConfig, FakePipeline, ProcessorConfig, ServeError, ServeOptions, serve};
+use bunko_processor::worker::in_process::{InProcessSpawner, serving_link};
+use bunko_processor::{
+    BenchConfig, FakeConfig, FakePipeline, ProcessorConfig, ServeError, ServeOptions, remote, serve,
+};
 use bunko_proto::{Event, Op, RegisterRequest, VolumeOp};
 use parking_lot::Mutex;
 use serde_json::json;
@@ -36,6 +39,10 @@ enum Mode {
         second_etag: &'static str,
         let_go: bool,
     },
+    /// One session handed `v1`, then `v2` once that is done, then closed.
+    TwoVolumes,
+    /// One session handed `v1`; the test ends it.
+    OneVolume,
 }
 
 struct Lib {
@@ -52,6 +59,10 @@ struct Lib {
     sockets: u32,
     /// Archive GETs answered.
     gets: u32,
+    /// Archive GETs are refused (401) while its first socket is open.
+    refuse_first: bool,
+    /// How long the library waits before it opens the second session.
+    gap: Duration,
 }
 
 type Shared = Arc<(Mutex<Lib>, Notify)>;
@@ -126,6 +137,9 @@ async fn archive(
     headers: HeaderMap,
 ) -> Response {
     if !bearer_ok(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if lib.0.lock().refuse_first {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if path != "Series A/Vol 1.cbz" {
@@ -231,6 +245,7 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
         .await
         .unwrap();
     }
+    let mut opened = false;
     while let Some(Ok(message)) = ws.recv().await {
         let Message::Text(text) = message else {
             continue;
@@ -277,6 +292,8 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
                         .unwrap();
                 }
                 Event::Exit { sid, .. } if sid == "s1" => {
+                    let gap = lib.0.lock().gap;
+                    tokio::time::sleep(gap).await;
                     ws.send(op(&Op::OpenSession {
                         sid: "s2".into(),
                         generation: common::row("fake"),
@@ -289,8 +306,22 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
             continue;
         }
         match (&event, mode) {
-            (Event::Ready { .. }, _) => ws.send(op(&volume())).await.unwrap(),
+            // (A worker that takes the session over says `ready` again.)
+            (Event::Ready { .. }, _) if !opened => {
+                opened = true;
+                ws.send(op(&volume())).await.unwrap();
+            }
             (Event::Page { .. }, Mode::DropOnFirstPage) => return,
+            (Event::VolumeDone { id, .. }, Mode::TwoVolumes) if id == "v1" => {
+                ws.send(op(&volume_of("s1", "v2", "\"a1\"", false, None)))
+                    .await
+                    .unwrap();
+            }
+            (Event::VolumeDone { .. }, Mode::TwoVolumes) => {
+                ws.send(op(&Op::CloseSession { sid: "s1".into() }))
+                    .await
+                    .unwrap();
+            }
             (Event::VolumeDone { .. } | Event::VolumeFailed { .. }, Mode::RoundTrip) => {
                 ws.send(op(&Op::CloseSession { sid: "s1".into() }))
                     .await
@@ -314,6 +345,8 @@ async fn library(mode: Mode, token_ok: bool, upload_status: u16) -> (String, Sha
             uploads: HashMap::new(),
             sockets: 0,
             gets: 0,
+            refuse_first: false,
+            gap: Duration::ZERO,
         }),
         Notify::new(),
     ));
@@ -344,6 +377,7 @@ fn config(url: &str, storage: &std::path::Path) -> ProcessorConfig {
             max_sessions: 2,
             storage: storage.to_path_buf(),
             archive_memory_mb: 0,
+            worker_memory_mb: None,
             auto_update: false,
         },
         update: Default::default(),
@@ -780,4 +814,184 @@ async fn a_failed_run_keeps_no_copy() {
     let (gets, ready) = two_claims_with(true, "\"a1\"", false, fake).await;
     assert_eq!(gets, 2, "the failed claim's copy was not kept");
     assert!(ready.get("reused").is_none(), "{ready}");
+}
+
+/// A processor whose workers are tasks the test can look at and end, over `fake`.
+fn with_workers(
+    config: ProcessorConfig,
+    fake: FakeConfig,
+) -> (ServeOptions, Arc<InProcessSpawner>) {
+    let pipeline = Arc::new(FakePipeline::new(fake));
+    let (work, storage) = (remote::work_dir(&config), config.processor.storage.clone());
+    let spawner = InProcessSpawner::new(move |_| {
+        Ok(serving_link(
+            pipeline.clone(),
+            work.clone(),
+            BenchConfig::default(),
+            Some(remote::remote_options(storage.clone(), 0, 2)),
+        ))
+    });
+    let mut options = ServeOptions::with_workers(config, spawner.clone());
+    options.backoff_start = Duration::from_millis(100);
+    (options, spawner)
+}
+
+/// The worker is replaced between two volumes of one session, and the library sees
+/// nothing of it but a second `ready`: one registration, one socket, one session that
+/// ends once, each volume downloaded, read and uploaded once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_is_replaced_between_two_volumes_and_the_library_sees_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library(Mode::TwoVolumes, true, 200).await;
+    let (mut options, workers) = with_workers(config(&url, dir.path()), FakeConfig::default());
+    let recycle = options.worker.recycle.as_mut().expect("on");
+    (recycle.max_sessions, recycle.sessions_age) = (1, Duration::ZERO);
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "1:exit")).await;
+    let (log, exits, uploads, gets) = {
+        let l = lib.0.lock();
+        let exits: Vec<_> = l
+            .events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Event::Exit { returncode, .. } => Some(*returncode),
+                _ => None,
+            })
+            .collect();
+        (l.log.clone(), exits, l.uploads.len(), l.gets)
+    };
+    assert!(workers.spawned() >= 2, "{} worker(s)", workers.spawned());
+    assert!(
+        !workers.child(0).unwrap().killed_by_host(),
+        "the first one left by itself"
+    );
+    let count = |entry: &str| log.iter().filter(|e| *e == entry).count();
+    for once in [
+        "register",
+        "socket",
+        "upload:v1",
+        "upload:v2",
+        "1:volume_started:v1",
+        "1:volume_done:v1",
+        "1:volume_started:v2",
+        "1:volume_done:v2",
+        "1:exit",
+    ] {
+        assert_eq!(count(once), 1, "{once}: {log:?}");
+    }
+    assert_eq!((exits, uploads, gets), (vec![Some(0)], 2, 2), "{log:?}");
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// A worker that dies while it reads ends the connection, as the processor's own death
+/// did when it read by itself: the library hears neither a failure nor an exit (nothing
+/// is blamed, it takes the volume back), and the processor registers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_dies_reading_is_a_processor_that_went_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library(Mode::OneVolume, true, 200).await;
+    let (options, workers) = with_workers(
+        config(&url, dir.path()),
+        FakeConfig {
+            page_delay: Duration::from_millis(100),
+            ..Default::default()
+        },
+    );
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    wait_for(&lib, 15, |l| l.log.iter().any(|e| e.starts_with("1:page"))).await;
+    assert_eq!(workers.spawned(), 1);
+    workers.child(0).unwrap().crash();
+    wait_for(&lib, 15, |l| l.sockets >= 2).await;
+    assert_eq!(workers.spawned(), 2);
+    {
+        let l = lib.0.lock();
+        assert_eq!(l.registers.len(), 2, "{:?}", l.log);
+        let blamed = l.events.iter().any(|(_, e)| {
+            matches!(
+                e,
+                Event::Exit { .. } | Event::VolumeFailed { .. } | Event::VolumeReturned { .. }
+            )
+        });
+        assert!(!blamed, "{:?}", l.log);
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// The library refuses the account for a download (its token was revoked): the worker says
+/// so and the processor connects again, blaming no volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_whose_downloads_are_refused_makes_the_processor_register_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library(Mode::OneVolume, true, 200).await;
+    lib.0.lock().refuse_first = true;
+    let (options, workers) = with_workers(config(&url, dir.path()), FakeConfig::default());
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    wait_for(&lib, 15, |l| l.sockets >= 2).await;
+    assert_eq!(workers.spawned(), 2);
+    {
+        let l = lib.0.lock();
+        assert!(l.log.iter().filter(|e| *e == "token").count() >= 2);
+        assert!(
+            !l.events
+                .iter()
+                .any(|(_, e)| matches!(e, Event::Exit { .. } | Event::VolumeFailed { .. })),
+            "{:?}",
+            l.log
+        );
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// A worker that dies with nothing to do is no reason to leave the library: the next
+/// session starts another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_leaves_when_idle_keeps_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = Mode::TwoClaims {
+        keep: false,
+        second_etag: "\"a1\"",
+        let_go: false,
+    };
+    let (url, lib) = library(mode, true, 200).await;
+    let (mut options, workers) = with_workers(config(&url, dir.path()), FakeConfig::default());
+    options.worker.idle_exit = Duration::ZERO;
+    lib.0.lock().gap = Duration::from_millis(300);
+    let shutdown = options.shutdown.clone();
+    let task = tokio::spawn(serve(options));
+    wait_for(&lib, 15, |l| {
+        l.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Exit { sid, .. } if sid == "s2"))
+    })
+    .await;
+    assert!(workers.spawned() >= 2, "{} worker(s)", workers.spawned());
+    {
+        let l = lib.0.lock();
+        assert_eq!((l.registers.len(), l.sockets), (1, 1), "{:?}", l.log);
+        assert_eq!(l.uploads.len(), 2, "{:?}", l.log);
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

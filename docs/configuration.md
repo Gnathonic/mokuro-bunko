@@ -1104,7 +1104,7 @@ the channel starts an update:
    and fetches its model files with it. When the installed pack is one it opens,
    it loads that one instead and downloads no pack. Nothing installed has changed
    yet.
-3. The switch, once this server's OCR worker has exited (it does a minute after
+3. The switch, once the machine's OCR worker has exited (it does a minute after
    its last volume, and none starts during the switch; still running after 90 s,
    nothing is switched and the update is tried again later): the
    running program is copied aside (`.mokuro-bunko-previous`;
@@ -1212,6 +1212,7 @@ run on this machine.
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
+| `worker_memory_mb` | integer | unset | How many megabytes this server's OCR worker may hold before a fresh one takes over between two volumes (see [Backends](#ocr-backends)). Unset (or `auto`): half of the machine's memory (of the container's limit, in one), but at least 3072 and at most 12288. At least 1024; `0`: no limit. `MOKURO_OCR_WORKER_MEMORY_MB` sets it. At startup. | Lower it on a machine that also does other work; raise it if the log shows the worker being replaced over and over. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
 | `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in their configured order (the queue's order unless a measured preset runs them fastest first). | To add OCR layers, change engines, or reorder. See below. |
@@ -1292,6 +1293,18 @@ admin panel's **This server** applies without restarting the server: it
 installs what is missing, then restarts only this server's OCR. The first
 volume after a quiet minute waits for the worker to start and open the
 backend.
+
+A worker that is busy for hours slowly holds more memory than it needs, and
+gives it back only when it exits. So on a queue that never pauses, a worker
+that holds more than `ocr.worker_memory_mb` (and is at least 10 minutes old),
+or that has run 250 OCR sessions and for an hour, is replaced: it finishes the volumes it has, a
+benchmark included, exits, and a fresh one goes on with the queue. That costs
+one load of the models. The log says so each time (see
+[troubleshooting](troubleshooting.md#this-servers-ocr-worker-holds-x-gb-of-memory)).
+The limit counts the process's own memory: not the card's, and not the files
+the system keeps cached for it. It is read from `/proc` on Linux, as the
+physical footprint on macOS and as the working set on Windows; on any other
+system only the number of sessions counts.
 
 #### Presets: ready-made sets of layers
 
@@ -2174,8 +2187,15 @@ while that runs.
 | `processor.max_sessions` | `1` | How many OCR pipelines this machine runs at once: one per card is the rule, like `ocr.concurrency`. |
 | `processor.storage` | `$XDG_DATA_HOME/mokuro-bunko-processor` (`~/.local/share/...`) on Linux and macOS, `%LOCALAPPDATA%\mokuro-bunko-processor` on Windows | Logs, working directories, archives too big for memory, the status file, the downloaded OCR models (`<storage>/models`, several GB), the backend pack (`<storage>/backends`) and update state. One per processor; a second processor on the same storage refuses to start. |
 | `processor.archive_memory_mb` | `2048` | RAM for the archives being read and the one on deck, shared by every session (in-memory files on Linux), and, when the library takes work [by volume](#queue-order-by-generation-or-by-volume), the copy of a volume's archive kept for its next job; an archive that does not fit goes to `storage`. `0` keeps every archive on disk. Other platforms always use `storage`. |
+| `processor.worker_memory_mb` | unset | How many megabytes this machine's OCR worker may hold before a fresh one takes over between two volumes. As `ocr.worker_memory_mb` on a library server (see [OCR](#ocr)): unset or `auto` is half of the machine's memory, from 3072 to 12288; `0` is no limit. |
 | `processor.auto_update` | `true` | On by default. Follow the library: when it reports a newer version, finish the running volume, install exactly the library's release and restart (never a downgrade). Set `false` to update the machine yourself. Docker and package-managed installs never update themselves. See [Automatic updates](#automatic-updates). |
 | `update.manifest_url`, `update.public_key` | GitHub latest, empty | A mirror or fork's latest `release.json`, and its signing key (from this file only; logged loudly). Used by `auto_update` and by the processor's OCR backend pack downloads. |
+
+The processor reads the volumes in a process of its own, its OCR worker
+(`mokuro-bunko ocr-worker`), as a library server does (see
+[Backends](#ocr-backends)): it starts with each connection and whenever there is
+work, exits a minute after the last volume, and is replaced when it holds too much
+memory. The library sees nothing of it.
 
 A 0.5 `ocr:` section in the file (`ocr.backend` chose a torch build) is
 accepted and ignored. The processor uses every device its backend pack and
@@ -2386,6 +2406,7 @@ Other variables:
 | `MOKURO_PROCESSOR_PASSWORD` | — | The processor's password; overrides `library.password` and `password_file`. |
 | `MOKURO_DEBUG` | unset | Any value but empty/`0`/`false`: one line per request on stderr (`[REQUEST] METHOD path -> status (seconds)`), as in 0.5.2. |
 | `MOKURO_OCR_INSTALL_FROM` | unset | `ocr.install_from`: a folder the OCR backend pack is installed from instead of the release (see [OCR](#ocr)). |
+| `MOKURO_OCR_WORKER_MEMORY_MB` | unset | `ocr.worker_memory_mb`: the most memory this server's OCR worker may hold (see [OCR](#ocr)). A processor has `processor.worker_memory_mb` instead. |
 | `MOKURO_OCR_AUTO_INSTALL` | `true` | `false`: `serve` / `processor serve` never install a missing OCR backend by themselves (anywhere, not only in Docker); the missing backend is a problem with an Install button (dashboard, admin panel), or run `mokuro-bunko install-ocr`. The setup wizard's own install still runs: it is asked for. 0.5.2's `OCR_AUTO_INSTALL=true` also keeps it on; `OCR_AUTO_INSTALL=false` is ignored. |
 
 The 0.5 variables `MOKURO_THREADS` (use `MOKURO_SERVER_THREADS`), `MOKURO_EFT_TRACE`,

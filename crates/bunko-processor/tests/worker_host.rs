@@ -6,11 +6,13 @@ mod common;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bunko_control::{Activity, Changes, PauseMode, PauseState};
-use bunko_processor::worker::host::{self, EndedBy, ExitInfo, HostLink, HostOptions, WorkerEnd};
+use bunko_processor::worker::host::{
+    self, EndedBy, ExitInfo, HostLink, HostOptions, Recycle, WorkerEnd,
+};
 use bunko_processor::worker::in_process::{ChildIo, ChildMain, InProcessSpawner};
 use bunko_processor::worker::wire::{
     FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame, write_frame,
@@ -1790,6 +1792,441 @@ async fn a_killed_worker_that_never_exits_fails_the_next_starts() {
     second.script.expect(ToWorker::Op(open("s4"))).await;
 }
 
+// --- paused time: replacing a worker that grew ---------------------------------------------------
+
+const GB: u64 = 1 << 30;
+
+/// A limit of 8 GB on workers that hold what the returned number says.
+fn recycling(options: &mut HostOptions) -> Arc<AtomicU64> {
+    let holds = Arc::new(AtomicU64::new(4 * GB));
+    let reads = holds.clone();
+    options.recycle = Some(Recycle {
+        held: Arc::new(move |_| Some(reads.load(Ordering::SeqCst))),
+        ..Recycle::new(Arc::new(AtomicU64::new(8 * GB)), "ocr.worker_memory_mb")
+    });
+    holds
+}
+
+fn volume(sid: &str, claim: &str) -> Op {
+    volume_op(sid, claim, Path::new("/library/a.cbz"))
+}
+
+fn volume_done(sid: &str, claim: &str) -> Event {
+    Event::VolumeDone {
+        sid: sid.into(),
+        id: claim.into(),
+        pages: 5,
+        failed_pages: 0,
+        seconds: 1.0,
+        stats: serde_json::Value::Null,
+        cpu_pressure: None,
+        other_cpu: None,
+        sidecar_sha256: None,
+    }
+}
+
+fn close(sid: &str) -> Op {
+    Op::CloseSession { sid: sid.into() }
+}
+
+/// Send `op` and see the child get it.
+async fn hand(link: &mut HostLink, child: &mut Script, op: Op) {
+    link.ops.send(op.clone()).await.unwrap();
+    child.expect(ToWorker::Op(op)).await;
+}
+
+/// The child says `said`, and it is passed on.
+async fn told(link: &mut HostLink, child: &mut Script, said: Event) {
+    child.say(said.clone()).await;
+    assert_eq!(event(link).await, said);
+}
+
+/// The child gets nothing for `wait`.
+async fn left_alone(child: &mut Script, wait: Duration) {
+    if let Ok(frame) = tokio::time::timeout(wait, child.recv()).await {
+        panic!("unexpected {frame:?}");
+    }
+}
+
+/// Past the age at which what a worker holds counts.
+async fn grow_old() {
+    tokio::time::sleep(host::RECYCLE_MIN_AGE).await;
+}
+
+/// The next child, up and told the pause.
+async fn next_up(children: &mut mpsc::UnboundedReceiver<Script>) -> Script {
+    let mut child = next_child(children).await;
+    child.hello().await;
+    child.expect(ToWorker::Pause(None)).await;
+    child
+}
+
+/// A session under a backlog that never ends: its worker is replaced once it is past the
+/// limit and not before, only when the volumes it was given are read, and the session
+/// goes on in the next worker with what waited. The scheduler never hears of it.
+#[tokio::test(start_paused = true)]
+async fn a_worker_past_its_limit_is_replaced_between_two_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, ends) = options_ends(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    grow_old().await;
+    // Not past the limit: the next volume starts in the same worker.
+    holds.store(8 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    hand(&mut link, &mut child, volume("s1", "v3")).await;
+    told(&mut link, &mut child, volume_started("s1", "v2")).await;
+    // Past it in the middle of a volume: nothing happens to it there.
+    holds.store(8 * GB + 1, Ordering::SeqCst);
+    left_alone(&mut child, Duration::from_secs(300)).await;
+    // At the volume's end the session is closed: it finishes v3, which it has.
+    told(&mut link, &mut child, volume_done("s1", "v2")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    link.ops.send(volume("s1", "v4")).await.unwrap();
+    told(&mut link, &mut child, volume_started("s1", "v3")).await;
+    // v3 is in hand: v4 waits, and the worker is not told to leave.
+    left_alone(&mut child, Duration::from_secs(300)).await;
+    told(&mut link, &mut child, volume_done("s1", "v3")).await;
+    left_alone(&mut child, Duration::from_secs(5)).await;
+    link.ops.send(volume("s1", "v5")).await.unwrap();
+    child.say(exit("s1", Some(0))).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    assert_eq!(spawner.spawned(), 1, "never two at once");
+    child.exit(0);
+
+    holds.store(4 * GB, Ordering::SeqCst);
+    let mut child = next_up(&mut children).await;
+    for op in [open("s1"), volume("s1", "v4"), volume("s1", "v5")] {
+        child.expect(ToWorker::Op(op)).await;
+    }
+    // Nothing of the change was said: the next event is the new worker's.
+    told(&mut link, &mut child, ready("s1")).await;
+    told(&mut link, &mut child, volume_done("s1", "v4")).await;
+    told(&mut link, &mut child, volume_done("s1", "v5")).await;
+    hand(&mut link, &mut child, close("s1")).await;
+    told(&mut link, &mut child, exit("s1", Some(0))).await;
+    let first = ends.lock()[0].clone();
+    assert_eq!(first.by, EndedBy::Leaving);
+    // And it leaves for being idle as before.
+    idle_out(&mut child).await;
+    until_ends(&ends, 2).await;
+    assert_eq!(spawner.spawned(), 2);
+}
+
+/// A limit below what the engines need just to run does not replace worker after worker:
+/// each reads for ten minutes first.
+#[tokio::test(start_paused = true)]
+async fn a_young_worker_is_not_replaced_for_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    recycling(&mut options).store(20 * GB, Ordering::SeqCst);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    grow_old().await;
+    told(&mut link, &mut child, volume_done("s1", "v2")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+}
+
+/// Without a memory limit, or where a process's memory cannot be read, the number of
+/// sessions alone replaces a worker (once it has run for an hour: short volumes make many
+/// sessions in no time), and a limit set while it runs applies to it.
+#[tokio::test(start_paused = true)]
+async fn the_number_of_sessions_replaces_a_worker_too() {
+    let dir = tempfile::tempdir().unwrap();
+    for readable in [false, true] {
+        let (spawner, mut children, _) = scripted();
+        let (mut options, _) = options(dir.path());
+        options.idle_exit = NEVER;
+        // 0: no limit.
+        let limit = Arc::new(AtomicU64::new(if readable { 0 } else { GB }));
+        options.recycle = Some(Recycle {
+            max_sessions: 3,
+            held: Arc::new(move |_| readable.then_some(100 * GB)),
+            ..Recycle::new(limit.clone(), "ocr.worker_memory_mb")
+        });
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        grow_old().await;
+        for sid in ["s1", "s2"] {
+            hand(&mut link, &mut child, open(sid)).await;
+            hand(&mut link, &mut child, close(sid)).await;
+            told(&mut link, &mut child, exit(sid, Some(0))).await;
+            left_alone(&mut child, Duration::from_secs(30)).await;
+        }
+        if readable {
+            limit.store(GB, Ordering::SeqCst);
+        } else {
+            for sid in ["y1", "y2"] {
+                hand(&mut link, &mut child, open(sid)).await;
+                hand(&mut link, &mut child, close(sid)).await;
+                told(&mut link, &mut child, exit(sid, Some(0))).await;
+                left_alone(&mut child, Duration::from_secs(30)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(50 * 60)).await;
+        }
+        hand(&mut link, &mut child, open("s3")).await;
+        hand(&mut link, &mut child, close("s3")).await;
+        told(&mut link, &mut child, exit("s3", Some(0))).await;
+        // At once, not after a minute of being idle.
+        let ended = Instant::now();
+        child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+        assert!(ended.elapsed() < Duration::from_secs(1));
+        child.exit(0);
+        // No work: no other starts.
+        no_event(&mut link, Duration::from_secs(100)).await;
+        assert_eq!(spawner.spawned(), 1);
+    }
+}
+
+/// A benchmark in progress is measured to its end before anything is moved.
+#[tokio::test(start_paused = true)]
+async fn a_benchmark_finishes_before_its_worker_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, bench("bench-1")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    // Sessions go on beside it too.
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    left_alone(&mut child, Duration::from_secs(1800)).await;
+    told(&mut link, &mut child, exit("bench-1", Some(0))).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    // One that is asked for meanwhile runs in the next worker.
+    link.ops.send(bench("bench-2")).await.unwrap();
+    told(&mut link, &mut child, volume_done("s1", "v2")).await;
+    child.say(exit("s1", Some(0))).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    child.exit(0);
+    let mut child = next_up(&mut children).await;
+    child.expect(ToWorker::Op(open("s1"))).await;
+    child.expect(ToWorker::Op(bench("bench-2"))).await;
+}
+
+/// A worker that does not leave when it is to be replaced is killed as any that does not
+/// leave, and what waited still goes to the next one.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_ignores_its_replacement_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, ends) = options_ends(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    child.say(exit("s1", Some(0))).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    let told_at = Instant::now();
+    link.ops.send(volume("s1", "v2")).await.unwrap();
+    until_ends(&ends, 1).await;
+    assert_eq!(
+        ends.lock()[0].by,
+        EndedBy::Host("it did not leave in time".into())
+    );
+    assert!(told_at.elapsed() >= Duration::from_secs(12));
+    let mut child = next_up(&mut children).await;
+    child.expect(ToWorker::Op(open("s1"))).await;
+    child.expect(ToWorker::Op(volume("s1", "v2"))).await;
+}
+
+/// A volume the session was given and did not read (its download was cut by the close)
+/// is given again to the next worker, once.
+#[tokio::test(start_paused = true)]
+async fn a_volume_cut_by_the_replacement_is_given_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let activity = Activity::new(dir.path(), Changes::default());
+    options.activity = Some(activity.clone());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    assert_eq!((activity.sessions(), activity.held()), (1, 2));
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    child.say(exit("s1", Some(0))).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    child.exit(0);
+    let mut child = next_up(&mut children).await;
+    child.expect(ToWorker::Op(open("s1"))).await;
+    child.expect(ToWorker::Op(volume("s1", "v2"))).await;
+    left_alone(&mut child, Duration::from_secs(5)).await;
+    assert_eq!((activity.sessions(), activity.held()), (1, 1));
+}
+
+/// Work that ends while it waits for the next worker ends at once, and no worker is
+/// started for it.
+#[tokio::test(start_paused = true)]
+async fn work_that_ends_while_it_waits_starts_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    for sid in ["s2", "s3"] {
+        hand(&mut link, &mut child, open(sid)).await;
+        told(&mut link, &mut child, ready(sid)).await;
+        hand(&mut link, &mut child, volume(sid, &format!("{sid}-v1"))).await;
+    }
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s2", "s2-v1")).await;
+    for sid in ["s1", "s2", "s3"] {
+        child.expect(ToWorker::Op(close(sid))).await;
+    }
+    child.say(exit("s2", Some(0))).await;
+    // (Seen before the close: a close that crosses it goes to the worker.)
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // s1 reads on, so all this waits: a session with nothing left is closed, one is
+    // cancelled, and a benchmark is.
+    link.ops.send(close("s2")).await.unwrap();
+    assert_eq!(event(&mut link).await, exit("s2", Some(0)));
+    link.ops.send(open("s4")).await.unwrap();
+    link.ops.send(volume("s4", "s4-v1")).await.unwrap();
+    link.ops.send(cancel("s4")).await.unwrap();
+    assert_eq!(event(&mut link).await, exit("s4", None));
+    link.ops.send(bench("bench-1")).await.unwrap();
+    link.ops
+        .send(Op::Cancel {
+            sid: None,
+            claim: None,
+            bid: Some("bench-1".into()),
+        })
+        .await
+        .unwrap();
+    assert!(is_fatal(&event(&mut link).await, "bench-1", "cancelled"));
+    assert_eq!(event(&mut link).await, exit("bench-1", Some(1)));
+    // One the worker still has is cancelled there, and its end is its own.
+    link.ops.send(volume("s3", "s3-v2")).await.unwrap();
+    hand(&mut link, &mut child, cancel("s3")).await;
+    told(&mut link, &mut child, exit("s3", None)).await;
+    // So is the end of one the scheduler closed.
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    hand(&mut link, &mut child, close("s1")).await;
+    told(&mut link, &mut child, exit("s1", Some(0))).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    child.exit(0);
+    no_event(&mut link, Duration::from_secs(100)).await;
+    assert_eq!(spawner.spawned(), 1);
+}
+
+/// A worker that crashes while it is being replaced takes down the session that was
+/// reading; one that had read all it was given goes on in the next, and the volume that
+/// waited for it is blamed for nothing.
+#[tokio::test(start_paused = true)]
+async fn a_crash_during_the_replacement_blames_only_what_was_being_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, open("s2")).await;
+    told(&mut link, &mut child, ready("s2")).await;
+    hand(&mut link, &mut child, volume("s2", "w1")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s2", "w1")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    child.expect(ToWorker::Op(close("s2"))).await;
+    link.ops.send(volume("s1", "v2")).await.unwrap();
+    link.ops.send(volume("s2", "w2")).await.unwrap();
+    link.ops.send(open("s3")).await.unwrap();
+    left_alone(&mut child, Duration::from_secs(5)).await;
+    child.exit(3);
+    assert!(is_fatal(
+        &event(&mut link).await,
+        "s1",
+        "stopped unexpectedly (exit status 3)"
+    ));
+    assert_eq!(event(&mut link).await, exit("s1", Some(3)));
+    let mut child = next_up(&mut children).await;
+    for op in [open("s2"), volume("s2", "w2"), open("s3")] {
+        child.expect(ToWorker::Op(op)).await;
+    }
+    left_alone(&mut child, Duration::from_secs(5)).await;
+}
+
+/// A session that waits while another finishes a long volume is said to be alive, so the
+/// scheduler does not take it for a wedged one.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_waits_for_the_next_worker_is_said_to_be_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, open("s2")).await;
+    told(&mut link, &mut child, ready("s2")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    hand(&mut link, &mut child, volume("s2", "w1")).await;
+    told(&mut link, &mut child, volume_done("s2", "w1")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    child.expect(ToWorker::Op(close("s2"))).await;
+    child.say(exit("s2", Some(0))).await;
+    for _ in 0..20 {
+        let before = Instant::now();
+        let said = event(&mut link).await;
+        assert!(
+            matches!(&said, Event::Stats { sid, pipeline, cpu_pressure: None, other_cpu: None }
+                if sid == "s2" && pipeline.is_null()),
+            "{said:?}"
+        );
+        assert!(before.elapsed() <= host::ALIVE_EVERY);
+    }
+    // The session that reads speaks for itself.
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+}
+
+/// Paused while a worker is being replaced: the sessions that wait are ended as a paused
+/// processor ends them, and no worker starts for them.
+#[tokio::test(start_paused = true)]
+async fn a_pause_during_the_replacement_starts_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+    let (mut options, _) = options(dir.path());
+    options.pause = Some(watched);
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    link.ops.send(volume("s1", "v2")).await.unwrap();
+    child.say(exit("s1", Some(0))).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    let state = paused(PauseMode::AfterVolume);
+    pause.send_replace(Some(state.clone()));
+    assert_eq!(
+        event(&mut link).await,
+        Event::Availability(state.availability())
+    );
+    child.exit(0);
+    assert_eq!(event(&mut link).await, exit("s1", None));
+    no_event(&mut link, Duration::from_secs(100)).await;
+    assert_eq!(spawner.spawned(), 1);
+}
+
 // --- real time: the fake engine in the child -------------------------------------------------
 
 fn serving(fake: &FakePipeline, results: &Path) -> Arc<InProcessSpawner> {
@@ -2035,4 +2472,61 @@ async fn wait_said(events: &mut mpsc::Receiver<Event>, what: &str) {
             return;
         }
     }
+}
+
+/// The fake engine under a backlog with a limit every worker is past: one session is
+/// carried from worker to worker, and each volume is read once, by one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_carried_over_reads_every_volume_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let spawner = serving(&FakePipeline::new(FakeConfig::default()), &results);
+    let (mut options, exits) = options(dir.path());
+    options.respawn_gap = Duration::from_millis(50);
+    options.recycle = Some(Recycle {
+        min_age: Duration::ZERO,
+        held: Arc::new(|_| Some(GB)),
+        ..Recycle::new(Arc::new(AtomicU64::new(1)), "ocr.worker_memory_mb")
+    });
+    let mut link = started(&spawner, options).await;
+    link.ops.send(open("s1")).await.unwrap();
+    // Two at a time, as the scheduler offers them.
+    let volumes: Vec<_> = (0..7)
+        .map(|i| write_volume(dir.path(), &format!("Vol {i}.cbz"), 2))
+        .collect();
+    let mut next = volumes.iter().enumerate();
+    let mut said = Vec::new();
+    let mut offered = 0;
+    let mut done = 0;
+    while done < volumes.len() {
+        while offered - done < 2
+            && let Some((i, path)) = next.next()
+        {
+            link.ops
+                .send(volume_op("s1", &format!("v{i}"), path))
+                .await
+                .unwrap();
+            offered += 1;
+        }
+        let e = next_event(&mut link.events, 10).await;
+        done += usize::from(matches!(e, Event::VolumeDone { .. }));
+        said.push(e);
+    }
+    link.ops.send(close("s1")).await.unwrap();
+    said.extend(until_exit(&mut link.events, "s1", 10).await);
+    let told = names(&said);
+    for i in 0..volumes.len() {
+        for what in ["volume_started", "volume_done"] {
+            let what = format!("{what}:v{i}");
+            assert_eq!(told.iter().filter(|t| **t == what).count(), 1, "{told:?}");
+        }
+        let sidecar = results.join(format!("s1/v{i}"));
+        assert!(sidecar.join(bunko_proto::RESULT_FILE).exists(), "{i}");
+    }
+    assert_eq!(told.iter().filter(|t| *t == "exit").count(), 1, "{told:?}");
+    assert_eq!(told.iter().filter(|t| *t == "fatal").count(), 0, "{told:?}");
+    assert!(spawner.spawned() >= 3, "{}", spawner.spawned());
+    assert!(exits.lock().iter().all(|e| *e == ExitInfo::code(0)));
+    drop(link.ops);
+    link.finished.await.unwrap();
 }

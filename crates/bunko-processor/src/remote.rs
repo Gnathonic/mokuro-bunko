@@ -8,6 +8,15 @@
 //! library sees the socket close without the sessions' `exit`s, which is a processor
 //! going away — every claim goes back unrecorded and nothing is blamed.
 //!
+//! The OCR runs in a worker process of its own ([`crate::worker`]), as a library's own
+//! does: this process keeps the registration, the socket, the owner's pause and the
+//! updates, and passes ops and events on; the worker downloads the archives, reads them
+//! and uploads the sidecars. A worker that grew is replaced between two volumes, one
+//! with nothing to do leaves after a minute, and neither is seen by the library. Each
+//! connection starts with a worker of its own, whose `hello` is what the machine
+//! registers with; a worker that dies with work in hand ends the connection, as this
+//! process dying would.
+//!
 //! Automatic update (`processor.auto_update`, on unless the config says off; PROTOCOL.md
 //! "Version mismatch"):
 //! when the registration reply's `version_mismatch` says the library is newer, the hub
@@ -18,30 +27,35 @@
 //! running and is retried with backoff (`bunko_update::auto::Retry`). Progress goes to
 //! the library as `update_status` events and to the control API's `status.update`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use bunko_control::{PauseMode, PauseState};
 use bunko_proto::{
-    Event, HEARTBEAT_SECONDS, Op, PROTOCOL_VERSION, RegisterReply, RegisterRequest, UpdateReport,
-    VersionMismatch,
+    Availability, Event, HEARTBEAT_SECONDS, OcrInstall, Op, PROTOCOL_VERSION, RegisterReply,
+    RegisterRequest, UpdateReport, VersionMismatch,
 };
 use bunko_update::auto::{InstallFailure, ProcessorAction, ReleaseInstaller, Retry};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::bench::BenchConfig;
-use crate::client::{ClientError, LibraryClient, WebSocket, http_client};
+use crate::client::{ClientError, LibraryClient, WebSocket};
 use crate::config::ProcessorConfig;
-use crate::fetch::{ArchiveFetcher, FetchTiming};
+use crate::fetch::FetchTiming;
 use crate::lock::lock_storage;
 use crate::pipeline::PagePipeline;
-use crate::session::{Hub, Link, RemoteLink};
+use crate::session::{Announced, INSTALLING, availability_for};
 use crate::spool::ArchiveSpool;
 use crate::status::{State, write_status};
+use crate::worker::wire::LibraryLink;
+use crate::worker::{
+    self, HostLink, HostOptions, Library, Recycle, RemoteOptions, Spawn, Whose, in_process, memory,
+};
 
 pub const BACKOFF_START: Duration = Duration::from_secs(5);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
@@ -51,13 +65,27 @@ pub const REREGISTER_FLOOR: Duration = Duration::from_secs(1);
 pub const SOCKET_SILENCE: Duration = Duration::from_secs(2 * HEARTBEAT_SECONDS + 5);
 /// The processor says `ping` when it has said nothing for this long.
 pub const KEEPALIVE: Duration = Duration::from_secs(10);
-/// How long a leaving processor waits for its sessions to wind down.
-const LEAVE_WAIT: Duration = Duration::from_secs(10);
+/// The setting that limits what the worker may hold, as its log line names it.
+const MEMORY_SETTING: &str = "processor.worker_memory_mb";
+
+/// Where the OCR runs.
+#[derive(Clone)]
+pub enum Engines {
+    /// In workers this starts (the binary's `ocr-worker` processes).
+    Workers(Arc<dyn Spawn>),
+    /// In workers that are tasks of this process, over this pipeline (tests, the fake
+    /// processor).
+    InProcess(Arc<dyn PagePipeline>),
+}
 
 /// Everything `serve` needs.
 pub struct ServeOptions {
     pub config: ProcessorConfig,
-    pub pipeline: Arc<dyn PagePipeline>,
+    pub engines: Engines,
+    /// How the workers are kept: `serve` adds what a connection brings (the pause, the
+    /// activity, the library).
+    pub worker: HostOptions,
+    /// For [`Engines::InProcess`]; a worker process has its own.
     pub timing: FetchTiming,
     /// Cancel to stop (SIGTERM / Ctrl+C): sessions are abandoned silently.
     pub shutdown: CancellationToken,
@@ -65,7 +93,8 @@ pub struct ServeOptions {
     pub verbose: bool,
     /// The first reconnect wait (doubles up to [`BACKOFF_MAX`]); tests shorten it.
     pub backoff_start: Duration,
-    /// The numbers benchmarks run by (`jobs` = this processor's sessions).
+    /// The numbers benchmarks run by (`jobs` = this processor's sessions), for
+    /// [`Engines::InProcess`]; a worker process has its own.
     pub bench: BenchConfig,
     /// The local control API (GUI.md §2-3): its pause is obeyed, its activity and link
     /// state kept current. None: no control API (tests, `MOKURO_CONTROL=off`).
@@ -95,7 +124,23 @@ pub enum ServeExit {
 }
 
 impl ServeOptions {
+    /// Over `pipeline`, in this process ([`Engines::InProcess`]).
     pub fn new(config: ProcessorConfig, pipeline: Arc<dyn PagePipeline>) -> ServeOptions {
+        ServeOptions::with(config, Engines::InProcess(pipeline))
+    }
+
+    /// With worker processes `spawn` starts, replaced when they grow past
+    /// `processor.worker_memory_mb`.
+    pub fn with_workers(config: ProcessorConfig, spawn: Arc<dyn Spawn>) -> ServeOptions {
+        let limit = memory::limit_bytes(config.processor.worker_memory_mb);
+        let mut options = ServeOptions::with(config, Engines::Workers(spawn));
+        options.worker.recycle = Some(Recycle::new(Arc::new(limit.into()), MEMORY_SETTING));
+        options
+    }
+
+    fn with(config: ProcessorConfig, engines: Engines) -> ServeOptions {
+        let mut worker = HostOptions::new(work_dir(&config));
+        worker.whose = Whose::Processor;
         let bench = BenchConfig {
             jobs: config.processor.max_sessions.max(1) as usize,
             ..BenchConfig::default()
@@ -103,7 +148,8 @@ impl ServeOptions {
         ServeOptions {
             bench,
             config,
-            pipeline,
+            engines,
+            worker,
             timing: FetchTiming::default(),
             shutdown: CancellationToken::new(),
             verbose: false,
@@ -128,6 +174,49 @@ pub enum ServeError {
     Storage(String),
 }
 
+/// How a worker of a processor with this storage and `sessions` session slots keeps the
+/// archives it downloads.
+pub fn remote_options(storage: PathBuf, archive_memory_mb: u64, sessions: u32) -> RemoteOptions {
+    RemoteOptions {
+        storage,
+        archive_memory_mb,
+        // One per session slot: what a library taking work by volume asks to keep for
+        // each session's next job.
+        kept_archives: sessions.max(1) as usize,
+        timing: FetchTiming::default(),
+    }
+}
+
+impl Engines {
+    fn spawner(&self, options: &ServeOptions) -> Arc<dyn Spawn> {
+        match self {
+            Engines::Workers(spawn) => spawn.clone(),
+            Engines::InProcess(pipeline) => {
+                let pipeline = pipeline.clone();
+                let work = work_dir(&options.config);
+                let bench = options.bench.clone();
+                let processor = &options.config.processor;
+                let remote = RemoteOptions {
+                    timing: options.timing.clone(),
+                    ..remote_options(
+                        processor.storage.clone(),
+                        processor.archive_memory_mb,
+                        processor.max_sessions,
+                    )
+                };
+                in_process::InProcessSpawner::new(move |_| {
+                    Ok(in_process::serving_link(
+                        pipeline.clone(),
+                        work.clone(),
+                        bench.clone(),
+                        Some(remote.clone()),
+                    ))
+                })
+            }
+        }
+    }
+}
+
 /// `<storage>/.processing/work`: per-claim workspaces (sidecars before upload).
 pub fn work_dir(config: &ProcessorConfig) -> PathBuf {
     config.processor.storage.join(".processing").join("work")
@@ -142,15 +231,9 @@ pub async fn serve(options: ServeOptions) -> Result<ServeExit, ServeError> {
     let _lock = lock_storage(&storage)
         .map_err(|e| ServeError::Storage(format!("could not lock {}: {e}", storage.display())))?
         .ok_or_else(|| ServeError::StorageLocked(storage.clone()))?;
-    // One kept archive per session slot: what a library taking work by volume asks to
-    // keep for each session's next job.
-    let spool = Arc::new(
-        ArchiveSpool::new(&storage, options.config.processor.archive_memory_mb)
-            .keeping(options.config.processor.max_sessions.max(1) as usize),
-    );
-    spool.sweep();
+    ArchiveSpool::new(&storage, 0).sweep();
     let _ = std::fs::remove_dir_all(work_dir(&options.config));
-    let result = serve_loop(&options, spool).await;
+    let result = serve_loop(&options).await;
     if result == Ok(ServeExit::Stopped) {
         write_status(
             &storage,
@@ -380,10 +463,8 @@ fn on_registered(
     }
 }
 
-async fn serve_loop(
-    options: &ServeOptions,
-    spool: Arc<ArchiveSpool>,
-) -> Result<ServeExit, ServeError> {
+async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
+    let spawner = options.engines.spawner(options);
     let config = &options.config;
     let storage = &config.processor.storage;
     let url = &config.library.url;
@@ -397,7 +478,7 @@ async fn serve_loop(
         if options.shutdown.is_cancelled() {
             return Ok(ServeExit::Stopped);
         }
-        let next = match connect(options).await {
+        let next = match connect(options, &spawner).await {
             Err(ClientError::LoginRefused(e)) => {
                 write_status(storage, State::Refused, url, None, Some(&e));
                 link_state(
@@ -418,7 +499,7 @@ async fn serve_loop(
                 tracing::warn!("{e}; retrying in {}s", backoff.as_secs());
                 Next::Backoff
             }
-            Ok((client, reply, ws, engines, registered_install)) => {
+            Ok(connected) => {
                 backoff = start;
                 write_status(
                     storage,
@@ -429,23 +510,14 @@ async fn serve_loop(
                 );
                 link_state(options, bunko_control::LinkPhase::Connected, None);
                 tracing::info!(
-                    "Connected to {url} as {} ({engines} engine(s), {} session slot(s)); library {}",
+                    "Connected to {url} as {} ({} engine(s), {} session slot(s)); library {}",
                     config.processor.name,
+                    connected.worker.link.hello.catalog.engines.len(),
                     config.processor.max_sessions,
-                    reply.version
+                    connected.reply.version
                 );
-                let update = on_registered(options, &mut track, &reply);
-                let ended = run_connection(
-                    options,
-                    &client,
-                    &reply,
-                    ws,
-                    spool.clone(),
-                    &mut track,
-                    update,
-                    registered_install,
-                )
-                .await;
+                let update = on_registered(options, &mut track, &connected.reply);
+                let ended = run_connection(options, connected, &mut track, update).await;
                 write_status(storage, State::Disconnected, url, None, None);
                 let why = match &ended {
                     Ended::Shutdown | Ended::Updated(_) | Ended::Installed => None,
@@ -488,59 +560,159 @@ async fn serve_loop(
     }
 }
 
-/// Probe, register, open the socket.
-/// The install state the registration went with (`Option<OcrInstall>`): the connection
-/// must say otherwise once the install is over.
-type Connected = (
-    LibraryClient,
-    RegisterReply,
-    WebSocket,
-    usize,
-    Option<bunko_proto::OcrInstall>,
-);
+/// A registration and its socket, and the worker the machine registered with.
+struct Connected {
+    reply: RegisterReply,
+    ws: WebSocket,
+    worker: Worker,
+    /// The install state the registration went with: the connection must say otherwise
+    /// once the install is over.
+    install: Option<OcrInstall>,
+    /// The availability it went with.
+    availability: Option<Availability>,
+}
 
-async fn connect(options: &ServeOptions) -> Result<Connected, ClientError> {
-    let config = &options.config;
-    let client = LibraryClient::new(&config.library, &config.processor.name)?;
-    // Re-probed at every registration: models that finished downloading show up.
-    let pipeline = options.pipeline.clone();
-    let mut info = tokio::task::spawn_blocking(move || pipeline.describe())
-        .await
-        .map_err(|e| ClientError::Library(format!("describing this machine failed: {e}")))?;
-    if info.host.version.is_empty() {
-        info.host.version = env!("CARGO_PKG_VERSION").to_string();
+/// The host of one connection's workers.
+struct Worker {
+    link: HostLink,
+    /// The pause its workers obey ([`in_force`]).
+    pause: watch::Sender<Option<PauseState>>,
+    library: watch::Sender<Option<LibraryLink>>,
+    /// Why the connection must end ([`Library::lost`]).
+    lost: mpsc::UnboundedReceiver<String>,
+}
+
+impl Worker {
+    /// Start the host and its first worker, which says what this machine can run.
+    async fn start(options: &ServeOptions, spawner: &Arc<dyn Spawn>) -> Result<Worker, String> {
+        let (pause, pause_rx) = watch::channel(owner_pause(options));
+        let (library, link) = watch::channel(None);
+        let (lost_tx, lost) = mpsc::unbounded_channel();
+        let mut host = options.worker.clone();
+        host.pause = Some(pause_rx);
+        host.activity = options.control.as_ref().and_then(|c| c.activity().cloned());
+        host.library = Some(Library {
+            link,
+            lost: lost_tx,
+        });
+        let link = worker::start(spawner.clone(), host, options.shutdown.clone()).await?;
+        Ok(Worker {
+            link,
+            pause,
+            library,
+            lost,
+        })
     }
-    let engines = info.catalog.engines.len();
-    if let Some(c) = &options.control {
-        c.set_devices(&info.catalog.devices);
+
+    /// Everything it does stops without a word, and its worker is gone (killed, if it
+    /// must be) when this returns: the next connection's never starts beside it.
+    async fn retire(self) {
+        let HostLink {
+            ops,
+            events,
+            finished,
+            ..
+        } = self.link;
+        drop(ops);
+        // A host waiting to pass an event on is let go at once.
+        drop(events);
+        let _ = finished.await;
     }
-    // A paused processor (or one still installing its OCR backend) says so in its
-    // registration: it is offered nothing at all.
-    let pause = options
+}
+
+/// The owner's pause as it is now.
+fn owner_pause(options: &ServeOptions) -> Option<PauseState> {
+    options
         .control
         .as_ref()
         .and_then(|c| c.pause_ctl())
         .and_then(|p| p.current())
-        .map(|s| s.availability());
+}
+
+/// Start a worker, register with what it can run, open the socket.
+async fn connect(
+    options: &ServeOptions,
+    spawner: &Arc<dyn Spawn>,
+) -> Result<Connected, ClientError> {
+    let config = &options.config;
+    let client = LibraryClient::new(&config.library, &config.processor.name)?;
+    let stopping = || ClientError::Library("stopping".into());
+    // The login first: no worker is started (a GPU runtime's load) for a library that
+    // cannot be reached or refuses the account.
+    tokio::select! {
+        _ = options.shutdown.cancelled() => return Err(stopping()),
+        r = client.issue_token() => r?,
+    };
+    // Its own at every registration: models that finished downloading, or another
+    // backend, show up.
+    let worker = Worker::start(options, spawner)
+        .await
+        .map_err(|e| ClientError::Library(format!("this processor's OCR did not start: {e}")))?;
+    match register(options, &client, &worker.link.hello).await {
+        Ok((reply, ws, install, availability)) => {
+            worker.library.send_replace(Some(LibraryLink {
+                library: config.library.clone(),
+                name: config.processor.name.clone(),
+                token: client.credentials().token(),
+                results: reply.results.clone(),
+            }));
+            Ok(Connected {
+                reply,
+                ws,
+                worker,
+                install,
+                availability,
+            })
+        }
+        Err(e) => {
+            worker.retire().await;
+            Err(e)
+        }
+    }
+}
+
+type Registered = (
+    RegisterReply,
+    WebSocket,
+    Option<OcrInstall>,
+    Option<Availability>,
+);
+
+async fn register(
+    options: &ServeOptions,
+    client: &LibraryClient,
+    machine: &worker::wire::Hello,
+) -> Result<Registered, ClientError> {
+    let config = &options.config;
+    let mut host = machine.host.clone();
+    if host.version.is_empty() {
+        host.version = env!("CARGO_PKG_VERSION").to_string();
+    }
+    if let Some(c) = &options.control {
+        c.set_devices(&machine.catalog.devices);
+    }
+    // A paused processor (or one still installing its OCR backend) says so in its
+    // registration: it is offered nothing at all.
     let install = options.install.as_ref().and_then(|rx| rx.borrow().clone());
-    let availability = crate::session::availability_for(pause, install.as_ref());
-    let mut host = info.host;
-    crate::bench::announce(&mut host);
+    let availability = availability_for(
+        owner_pause(options).map(|s| s.availability()),
+        install.as_ref(),
+    );
     let request = RegisterRequest {
         protocol: PROTOCOL_VERSION,
         name: Some(config.processor.name.clone()),
         public_name: config.processor.public_name.clone(),
         host,
-        catalog: info.catalog,
+        catalog: machine.catalog.clone(),
         max_sessions: config.processor.max_sessions,
-        availability,
+        availability: availability.clone(),
     };
     let reply = tokio::select! {
         _ = options.shutdown.cancelled() => return Err(ClientError::Library("stopping".into())),
         r = client.register(&request) => r?,
     };
     let ws = client.connect_socket(&reply.socket).await?;
-    Ok((client, reply, ws, engines, install))
+    Ok((reply, ws, install, availability))
 }
 
 enum Ended {
@@ -553,75 +725,254 @@ enum Ended {
     Updated(String),
 }
 
+/// The pause the worker obeys: the update's drain (after the running volumes) whatever
+/// the owner's says, but that a `now` pause goes further.
+fn in_force(owner: Option<PauseState>, drain: Option<&PauseState>) -> Option<PauseState> {
+    match (owner, drain) {
+        (Some(owner), _) if owner.mode == PauseMode::Now => Some(owner),
+        (_, Some(drain)) => Some(drain.clone()),
+        (owner, None) => owner,
+    }
+}
+
+/// What the library handed out over this connection and has not heard the end of.
+#[derive(Default)]
+struct Running {
+    sessions: HashSet<String>,
+    /// Claim → session.
+    claims: HashMap<String, String>,
+    benches: HashSet<String>,
+}
+
+impl Running {
+    /// An op passed on (one the worker drops for its ids is not counted).
+    fn op(&mut self, op: &Op) {
+        if !worker::host::valid_ids(op) {
+            return;
+        }
+        match op {
+            Op::OpenSession { sid, .. } => {
+                self.sessions.insert(sid.clone());
+            }
+            Op::Volume(v) if self.sessions.contains(&v.sid) => {
+                self.claims.insert(v.claim.clone(), v.sid.clone());
+            }
+            Op::Bench(b) => {
+                self.benches.insert(b.bid.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn event(&mut self, event: &Event) {
+        match event {
+            Event::VolumeDone { id, .. }
+            | Event::VolumeFailed { id, .. }
+            | Event::VolumeReturned { id, .. } => {
+                self.claims.remove(id);
+            }
+            Event::Released { claims } => {
+                for id in claims {
+                    self.claims.remove(id);
+                }
+            }
+            Event::Exit { sid, .. } => {
+                self.sessions.remove(sid);
+                self.benches.remove(sid);
+                self.claims.retain(|_, of| of != sid);
+            }
+            _ => {}
+        }
+    }
+
+    /// Volumes and benchmarks: what an update waits for.
+    fn in_flight(&self) -> usize {
+        self.claims.len() + self.benches.len()
+    }
+}
+
+/// What `op` is answered while the OCR backend installs: the worker is given nothing
+/// (what it loads is being replaced). None: it is passed on.
+fn refused_installing(op: &Op) -> Option<Vec<Event>> {
+    match op {
+        Op::Volume(v) => {
+            tracing::info!("volume {}: installing, giving it back", v.claim);
+            Some(vec![Event::Released {
+                claims: vec![v.claim.clone()],
+            }])
+        }
+        Op::OpenSession { sid, .. } => {
+            tracing::info!("session {sid}: installing, not opening it");
+            Some(vec![Event::Exit {
+                sid: sid.clone(),
+                returncode: None,
+            }])
+        }
+        Op::Bench(b) => {
+            tracing::info!("benchmark {}: installing, not running it", b.bid);
+            Some(vec![
+                Event::Fatal {
+                    sid: b.bid.clone(),
+                    error: INSTALLING.to_string(),
+                },
+                Event::Exit {
+                    sid: b.bid.clone(),
+                    returncode: None,
+                },
+            ])
+        }
+        _ => None,
+    }
+}
+
 /// The automatic update within one connection.
 enum Phase {
     Idle,
     /// Drained; waiting for the running volumes to finish.
     Draining(String),
-    Installing(
-        String,
-        tokio::task::JoinHandle<Result<String, InstallFailure>>,
-    ),
+    Installing(String, AbortOnDrop),
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One event to the library, over the socket.
+async fn tell(ws: &mut WebSocket, event: &Event, last_sent: &mut Instant) -> Result<(), Ended> {
+    let text = match serde_json::to_string(event) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("could not encode an event: {e}");
+            return Ok(());
+        }
+    };
+    ws.send(Message::Text(text.into()))
+        .await
+        .map_err(|e| Ended::Closed(format!("the socket failed: {e}")))?;
+    *last_sent = Instant::now();
+    Ok(())
+}
+
+async fn changed_opt<T>(rx: Option<&mut watch::Receiver<T>>) -> bool {
+    match rx {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// The most ops that wait for the worker's host before no more are read off the socket.
+const OPS_WAITING: usize = 256;
+
 async fn run_connection(
     options: &ServeOptions,
-    client: &LibraryClient,
-    reply: &RegisterReply,
-    mut ws: WebSocket,
-    spool: Arc<ArchiveSpool>,
+    connected: Connected,
     track: &mut UpdateTrack,
     update: Option<String>,
-    registered_install: Option<bunko_proto::OcrInstall>,
 ) -> Ended {
-    let leaving = Arc::new(AtomicBool::new(false));
-    let lost = CancellationToken::new();
-    let (tx, mut events) = mpsc::unbounded_channel::<Event>();
-    let kept = spool.clone();
-    // A new registration: the library offers nothing it kept for (also a copy a late
-    // worker of the last connection put back after that connection let its copies go).
-    kept.clear_kept();
-    let fetcher = match http_client(&client.tls(), options.timing.connect_timeout, false) {
-        Ok(http) => ArchiveFetcher::new(
-            http,
-            client.url(),
-            client.credentials(),
-            spool,
-            options.timing.clone(),
-        ),
-        Err(e) => return Ended::Closed(e.to_string()),
-    };
-    let link = Link::Remote(Box::new(RemoteLink {
-        fetcher,
-        client: client.clone(),
-        results: reply.results.clone(),
-        work: work_dir(&options.config),
-        lost: lost.clone(),
-    }));
-    let hub = Hub::new(
-        options.pipeline.clone(),
-        link,
-        tx,
-        leaving.clone(),
-        options.bench.clone(),
-        crate::session::HubControl::from_control(options.control.as_ref()),
-        options.install.clone(),
-    );
+    let Connected {
+        reply,
+        mut ws,
+        mut worker,
+        install,
+        availability,
+    } = connected;
+    let mut running = Running::default();
+    let ended = pump(
+        options,
+        &reply,
+        &mut ws,
+        &mut worker,
+        &mut running,
+        track,
+        update,
+        install,
+        availability,
+    )
+    .await
+    .unwrap_or_else(|ended| ended);
+    // Nothing more is said from here on: no event of the teardown may reach the library,
+    // or a processor switched off would read as a runner that crashed.
+    let sessions = running.sessions.len();
+    worker.retire().await;
+    if sessions > 0 {
+        tracing::info!(
+            "{sessions} session(s) ended with the connection; the library returns their volumes"
+        );
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+    ended
+}
+
+/// Pass ops and events between the library and the worker until the connection ends
+/// (either way of the result says how).
+#[allow(clippy::too_many_arguments)]
+async fn pump(
+    options: &ServeOptions,
+    reply: &RegisterReply,
+    ws: &mut WebSocket,
+    worker: &mut Worker,
+    running: &mut Running,
+    track: &mut UpdateTrack,
+    update: Option<String>,
+    registered_install: Option<OcrInstall>,
+    registered_availability: Option<Availability>,
+) -> Result<Ended, Ended> {
     let mut last_heard = Instant::now();
     let mut last_sent = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // Ops the worker's host had no room for yet, oldest first: this never waits for it,
+    // since it may be waiting to pass an event on here.
+    let mut waiting: VecDeque<Op> = VecDeque::new();
+
+    // The availability: the pause in force and the install, told whenever it changes,
+    // before the worker acts on it (it gives volumes back).
+    let mut owner = options
+        .control
+        .as_ref()
+        .and_then(|c| c.pause_ctl())
+        .map(|p| p.subscribe());
+    if let Some(rx) = &mut owner {
+        rx.mark_unchanged();
+    }
+    let mut drain: Option<PauseState> = None;
+    let available = |drain: Option<&PauseState>| {
+        availability_for(
+            in_force(owner_pause(options), drain).map(|s| s.availability()),
+            options
+                .install
+                .as_ref()
+                .and_then(|rx| rx.borrow().clone())
+                .as_ref(),
+        )
+    };
+    let now = available(None);
+    // What the registration said is over is taken back; what holds is said once more.
+    let mut announced = Announced::of(registered_availability.filter(|_| now.is_none()));
+    if let Some(event) = announced.tell(now, true) {
+        tell(ws, &event, &mut last_sent).await?;
+    }
+    worker.pause.send_replace(owner_pause(options));
+
     // The library hears where the update stands (and an older processor's state).
     // Only a library that reported the mismatch hears about the update (an older one
     // would log every report as an unknown event).
     let tells = reply.version_mismatch.is_some();
-    let say = |ev: UpdateReport| {
-        if tells {
-            hub.tell(Event::UpdateStatus(ev));
-        }
-    };
+    macro_rules! say_update {
+        ($report:expr) => {
+            if tells {
+                tell(ws, &Event::UpdateStatus($report), &mut last_sent).await?;
+            }
+        };
+    }
+    // The pause in force changed: the library first, then the worker.
+    macro_rules! apply_pause {
+        () => {
+            if let Some(event) = announced.tell(available(drain.as_ref()), true) {
+                tell(ws, &event, &mut last_sent).await?;
+            }
+            worker
+                .pause
+                .send_replace(in_force(owner_pause(options), drain.as_ref()));
+        };
+    }
     if let Some(r) = &track.report {
-        say(r.clone());
+        say_update!(r.clone());
     }
     let mut phase = Phase::Idle;
     // The version to follow and when to try (now, or after a failure's wait).
@@ -644,32 +995,24 @@ async fn run_connection(
     // processor is available after all (failed). It may have changed since the
     // registration. A watch keeps only the latest value, so a failure that cleared
     // quickly can look like running straight to none: that is an end too.
-    let failed_view = |v: Option<&bunko_proto::OcrInstall>| {
-        v.is_some_and(|i| i.failed() || i.state == bunko_proto::OcrInstall::MISSING)
-    };
+    let failed_view =
+        |v: Option<&OcrInstall>| v.is_some_and(|i| i.failed() || i.state == OcrInstall::MISSING);
+    let is_done = |v: Option<&OcrInstall>| v.is_some_and(|i| i.state == OcrInstall::DONE);
+    let is_running = |v: Option<&OcrInstall>| v.is_some_and(|i| i.running());
     let mut install = options.install.clone();
     let now = install
         .as_mut()
         .and_then(|rx| rx.borrow_and_update().clone());
-    let mut install_running = registered_install.as_ref().is_some_and(|i| i.running());
+    let mut install_running = is_running(registered_install.as_ref());
     let mut install_failed = failed_view(registered_install.as_ref());
-    let mut installed_already = false;
     if now != registered_install {
-        let done = now
-            .as_ref()
-            .is_some_and(|i| i.state == bunko_proto::OcrInstall::DONE);
-        if done || ((install_failed || install_running) && now.is_none()) {
-            installed_already = true;
-        } else if install_running && !now.as_ref().is_some_and(|i| i.running()) {
-            install_running = false;
-            hub.announce(true);
+        if is_done(now.as_ref()) || ((install_failed || install_running) && now.is_none()) {
+            return Ok(Ended::Installed);
         }
+        install_running = install_running && is_running(now.as_ref());
         install_failed = failed_view(now.as_ref());
     }
-    let ended = loop {
-        if std::mem::take(&mut installed_already) {
-            break Ended::Installed;
-        }
+    loop {
         // Start draining when an update is due.
         if let (Phase::Idle, Some(v)) = (&phase, &target)
             && track.retry.may_try(v, Instant::now())
@@ -677,7 +1020,13 @@ async fn run_connection(
             tracing::info!(
                 "Automatic update: the library runs mokuro-bunko {v}; finishing the running volume(s), then updating"
             );
-            hub.drain_for_update();
+            drain = Some(PauseState {
+                mode: PauseMode::AfterVolume,
+                until: None,
+                reason: "update".into(),
+                since: chrono::Utc::now(),
+            });
+            apply_pause!();
             let r = report(
                 "waiting",
                 Some(v),
@@ -685,13 +1034,13 @@ async fn run_connection(
                 None,
             );
             track.set(options, r.clone(), Vec::new());
-            say(r);
+            say_update!(r);
             phase = Phase::Draining(v.clone());
         }
         // Quiet: nothing running, and every event of the finished volumes is out.
         if let Phase::Draining(v) = &phase
-            && hub.in_flight() == 0
-            && events.is_empty()
+            && running.in_flight() == 0
+            && waiting.is_empty()
         {
             let v = v.clone();
             tracing::info!("Automatic update: nothing running; installing mokuro-bunko {v}");
@@ -702,7 +1051,7 @@ async fn run_connection(
                 None,
             );
             track.set(options, r.clone(), Vec::new());
-            say(r);
+            say_update!(r);
             let installer = options.installer.clone();
             let version = v.clone();
             let task = tokio::spawn(async move {
@@ -711,13 +1060,13 @@ async fn run_connection(
                     None => Err(InstallFailure::retry("no installer")),
                 }
             });
-            phase = Phase::Installing(v, task);
+            phase = Phase::Installing(v, AbortOnDrop(task));
         }
         let installing = matches!(phase, Phase::Installing(..));
         tokio::select! {
             done = async {
                 match &mut phase {
-                    Phase::Installing(_, task) => task.await,
+                    Phase::Installing(_, task) => (&mut task.0).await,
                     _ => std::future::pending().await,
                 }
             }, if installing => {
@@ -728,15 +1077,19 @@ async fn run_connection(
                         track.retry.succeeded();
                         let r = report("restarting", Some(&installed), Some(format!("restarting into {installed}")), None);
                         track.set(options, r.clone(), Vec::new());
-                        say(r);
+                        // Installed: this version goes whatever becomes of the socket.
+                        let updated = Ended::Updated(installed);
+                        if tells && tell(ws, &Event::UpdateStatus(r), &mut last_sent).await.is_err() {
+                            return Ok(updated);
+                        }
                         // Let the report reach the library before the socket closes.
                         tokio::time::sleep(Duration::from_millis(300)).await;
-                        while let Ok(event) = events.try_recv() {
-                            if let Ok(text) = serde_json::to_string(&event) {
-                                let _ = ws.send(Message::Text(text.into())).await;
+                        while let Ok(event) = worker.link.events.try_recv() {
+                            if !matches!(event, Event::Availability(_)) {
+                                let _ = tell(ws, &event, &mut last_sent).await;
                             }
                         }
-                        break Ended::Updated(installed);
+                        return Ok(updated);
                     }
                     Err(f) => {
                         let wait = track.retry.failed(&v, &f.message, Instant::now());
@@ -746,7 +1099,8 @@ async fn run_connection(
                             env!("CARGO_PKG_VERSION"),
                             wait.as_secs().div_ceil(60)
                         );
-                        hub.end_drain();
+                        drain = None;
+                        apply_pause!();
                         let (state, problems) = if f.needs_owner {
                             ("blocked", vec![bunko_control::Problem::update_needs_you(
                                 format!("The automatic update to {v} needs you: {}", f.message),
@@ -765,56 +1119,75 @@ async fn run_connection(
                         };
                         let r = report(state, Some(&v), Some(f.message.clone()), f.action.clone());
                         track.set(options, r.clone(), problems);
-                        say(r);
+                        say_update!(r);
                     }
                 }
             }
-            changed = async {
-                match install.as_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
+            alive = changed_opt(owner.as_mut()) => {
+                if !alive {
+                    owner = None;
+                    continue;
                 }
-            } => {
-                if changed.is_err() {
+                if let Some(rx) = &mut owner {
+                    rx.mark_unchanged();
+                }
+                apply_pause!();
+            }
+            alive = changed_opt(install.as_mut()) => {
+                if !alive {
                     install = None;
                     continue;
                 }
                 let now = install.as_mut().and_then(|rx| rx.borrow_and_update().clone());
-                let running = now.as_ref().is_some_and(|i| i.running());
-                let done = now.as_ref().is_some_and(|i| i.state == bunko_proto::OcrInstall::DONE);
+                let running = is_running(now.as_ref());
                 // Installed (whether or not the registration said "installing"), or a
                 // failure cleared (seen, or skipped over: running straight to none):
                 // register again with what this processor runs now.
-                if done || ((install_failed || install_running) && now.is_none()) {
-                    break Ended::Installed;
+                if is_done(now.as_ref()) || ((install_failed || install_running) && now.is_none()) {
+                    return Ok(Ended::Installed);
                 }
-                if install_running && !running {
-                    // Failed: available again with what it has (the hub says so).
-                    hub.announce(true);
+                // Its progress; or it failed: available again with what it has.
+                if let Some(event) = announced.tell(available(drain.as_ref()), !running) {
+                    tell(ws, &event, &mut last_sent).await?;
                 }
                 install_running = running;
                 install_failed = failed_view(now.as_ref());
             }
-            _ = options.shutdown.cancelled() => break Ended::Shutdown,
-            _ = lost.cancelled() => break Ended::Lost("the library refused this account for a download".into()),
-            event = events.recv() => {
-                let Some(event) = event else { continue };
-                let text = match serde_json::to_string(&event) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::error!("could not encode an event: {e}");
-                        continue;
+            _ = options.shutdown.cancelled() => return Ok(Ended::Shutdown),
+            // A later worker (after an idle time, or one that grew) runs other engines
+            // or devices than this machine registered with.
+            Ok(()) = worker.link.changed.changed() => return Ok(Ended::Installed),
+            Some(reason) = worker.lost.recv() => {
+                // What it said before that is still the library's to hear.
+                while let Ok(event) = worker.link.events.try_recv() {
+                    if !matches!(event, Event::Availability(_)) {
+                        running.event(&event);
+                        tell(ws, &event, &mut last_sent).await?;
                     }
-                };
-                if let Err(e) = ws.send(Message::Text(text.into())).await {
-                    break Ended::Closed(format!("the socket failed: {e}"));
                 }
-                last_sent = Instant::now();
+                return Ok(Ended::Lost(reason));
             }
-            message = ws.next() => match message {
-                None => break Ended::Closed("the library closed the socket".into()),
-                Some(Err(e)) => break Ended::Closed(format!("the socket failed: {e}")),
-                Some(Ok(Message::Close(_))) => break Ended::Closed("the library closed the socket".into()),
+            room = worker.link.ops.reserve(), if !waiting.is_empty() => {
+                // A host that ended says why through `lost`, or its events end.
+                if let (Ok(room), Some(op)) = (room, waiting.pop_front()) {
+                    room.send(op);
+                }
+            }
+            event = worker.link.events.recv() => {
+                let Some(event) = event else {
+                    let reason = worker.lost.try_recv();
+                    return Ok(Ended::Lost(reason.unwrap_or_else(|_| "this processor's OCR worker is gone".into())));
+                };
+                running.event(&event);
+                // The availability is said here, the install's part of it too.
+                if !matches!(event, Event::Availability(_)) {
+                    tell(ws, &event, &mut last_sent).await?;
+                }
+            }
+            message = ws.next(), if waiting.len() < OPS_WAITING => match message {
+                None => return Ok(Ended::Closed("the library closed the socket".into())),
+                Some(Err(e)) => return Ok(Ended::Closed(format!("the socket failed: {e}"))),
+                Some(Ok(Message::Close(_))) => return Ok(Ended::Closed("the library closed the socket".into())),
                 Some(Ok(Message::Text(text))) => {
                     last_heard = Instant::now();
                     match serde_json::from_str::<Op>(text.as_str()) {
@@ -822,7 +1195,22 @@ async fn run_connection(
                             if options.verbose {
                                 tracing::debug!("op {}", text.as_str().chars().take(200).collect::<String>());
                             }
-                            hub.handle(op);
+                            let paused = in_force(owner_pause(options), drain.as_ref()).is_some();
+                            let installing = options.install.as_ref().is_some_and(|rx| is_running(rx.borrow().as_ref()));
+                            let refused = (installing && !paused && worker::host::valid_ids(&op))
+                                .then(|| refused_installing(&op))
+                                .flatten();
+                            match refused {
+                                Some(answers) => {
+                                    for event in &answers {
+                                        tell(ws, event, &mut last_sent).await?;
+                                    }
+                                }
+                                None => {
+                                    running.op(&op);
+                                    waiting.push_back(op);
+                                }
+                            }
                         }
                         Err(e) => tracing::warn!("unreadable op from the library ({e}): {}", text.as_str().chars().take(200).collect::<String>()),
                     }
@@ -831,42 +1219,28 @@ async fn run_connection(
                     last_heard = Instant::now();
                     // The pong is queued by the read; send it now.
                     if let Err(e) = ws.flush().await {
-                        break Ended::Closed(format!("the socket failed: {e}"));
+                        return Ok(Ended::Closed(format!("the socket failed: {e}")));
                     }
                 }
                 Some(Ok(_)) => last_heard = Instant::now(),
             },
             _ = tick.tick() => {
-                kept.expire_idle_kept();
-                if last_heard.elapsed() > SOCKET_SILENCE {
-                    break Ended::Closed(format!("the library sent nothing for {}s", SOCKET_SILENCE.as_secs()));
+                if waiting.len() < OPS_WAITING && last_heard.elapsed() > SOCKET_SILENCE {
+                    return Ok(Ended::Closed(format!("the library sent nothing for {}s", SOCKET_SILENCE.as_secs())));
                 }
                 if last_sent.elapsed() >= KEEPALIVE {
-                    if let Ok(text) = serde_json::to_string(&Event::Ping)
-                        && let Err(e) = ws.send(Message::Text(text.into())).await
-                    {
-                        break Ended::Closed(format!("the socket failed: {e}"));
-                    }
-                    last_sent = Instant::now();
+                    tell(ws, &Event::Ping, &mut last_sent).await?;
                 }
             }
         }
-    };
-    if let Phase::Installing(_, task) = phase {
-        task.abort();
     }
-    // Silence BEFORE anything is stopped: no event of the teardown may reach the
-    // library, or a processor switched off would read as a runner that crashed.
-    leaving.store(true, Ordering::SeqCst);
-    let sessions = hub.session_count();
-    hub.leave(LEAVE_WAIT).await;
-    // A new connection is a new registration: the library offers nothing it kept for.
-    kept.clear_kept();
-    if sessions > 0 {
-        tracing::info!(
-            "{sessions} session(s) ended with the connection; the library returns their volumes"
-        );
+}
+
+/// The install of an update, given up with the connection.
+struct AbortOnDrop(tokio::task::JoinHandle<Result<String, InstallFailure>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
-    ended
 }
