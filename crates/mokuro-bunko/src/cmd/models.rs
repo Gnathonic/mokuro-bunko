@@ -9,12 +9,15 @@
 
 use super::Ctx;
 use crate::cli::ModelsCmd;
+use crate::model_prune::Store;
 use crate::ocr_target::{self, OcrTarget, Role};
 use crate::out::{CmdResult, Fail};
+use crate::pack_removal::{self, Kept};
 use bunko_engines::{Backend, models};
 use bunko_ocr::models::ModelStore;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub fn run(ctx: &Ctx, cmd: ModelsCmd) -> CmdResult {
     crate::logging::init_console(ctx.verbose);
@@ -30,14 +33,18 @@ pub fn run(ctx: &Ctx, cmd: ModelsCmd) -> CmdResult {
             println!("{}", target.describe());
             download(&target, engine.as_deref())
         }
-        ModelsCmd::Prune { dry_run, target } => {
+        ModelsCmd::Prune {
+            dry_run,
+            delete,
+            target,
+        } => {
             let target = ocr_target::resolve(ctx, target.processor)?;
             println!("{}", target.describe());
-            prune(
-                &target.storage,
-                &target.engine_config(Backend::Auto).store(),
-                dry_run,
-            )
+            if delete.is_empty() {
+                prune(&target, dry_run)
+            } else {
+                delete_kept(&target, &delete)
+            }
         }
         ModelsCmd::Verify { target } => {
             let target = ocr_target::resolve(ctx, target.processor)?;
@@ -82,7 +89,9 @@ fn list(target: &OcrTarget) -> CmdResult {
             );
         }
     }
-    let old = store.unreferenced().size();
+    let old = Store::of(&target.storage)
+        .plan(SystemTime::now())
+        .map_or(0, |p| p.size());
     if old > 0 {
         println!(
             "Models of earlier releases: {} ('mokuro-bunko models prune' deletes them)",
@@ -103,32 +112,143 @@ fn list(target: &OcrTarget) -> CmdResult {
     Ok(())
 }
 
-/// `models prune`: the models of earlier releases, deleted (or, `dry_run`, listed).
-fn prune(storage: &std::path::Path, store: &ModelStore, dry_run: bool) -> CmdResult {
-    let _lock = crate::model_prune::may_prune(storage)
-        .map_err(|why| Fail::msg(format!("Nothing was deleted: {why}")))?;
-    let found = store.unreferenced();
-    let bytes = found.size();
-    if !dry_run {
-        // First: see `ModelStore::sweep_partials`.
-        store.sweep_partials(std::time::SystemTime::now());
-    }
-    let removed = if dry_run { found.files } else { store.prune() };
-    let verb = if dry_run { "would delete" } else { "deleted" };
-    for p in &removed {
-        println!("  {verb} {}", p.display());
-    }
-    for p in &found.unknown {
-        println!("  kept (not one of this program's) {}", p.display());
-    }
-    if removed.is_empty() {
-        println!("No models of earlier releases here.");
+/// `models prune`: the models of earlier releases, deleted (or, `dry_run`, listed), and
+/// what else is there and stays.
+fn prune(target: &OcrTarget, dry_run: bool) -> CmdResult {
+    let store = Store::of(&target.storage);
+    let plan = store.plan(SystemTime::now()).map_err(|e| {
+        Fail::msg(format!(
+            "{} does not read ({e}): nothing was deleted",
+            target.models_dir().display()
+        ))
+    })?;
+    if dry_run {
+        for d in &plan.delete {
+            println!("  would delete {} ({})", d.path.display(), size(d.size));
+        }
+        if !plan.delete.is_empty() {
+            println!("To free: {}", size(plan.size()));
+        }
     } else {
+        let done = store
+            .carry_out(&plan, SystemTime::now())
+            .map_err(|why| Fail::msg(format!("Nothing was deleted: {why}")))?;
+        for p in &done.removed {
+            println!("  deleted {}", p.display());
+        }
+        for (p, why) in &done.failed {
+            println!("  could not delete {}: {why}", p.display());
+        }
+        if !done.removed.is_empty() {
+            println!("Freed: {}", size(done.freed));
+        }
+    }
+    if plan.delete.is_empty() {
+        println!("No models of earlier releases here.");
+    }
+    let (kept, unread) = kept_here(target, plan.kept);
+    for why in unread {
+        println!("  {why}");
+    }
+    if !kept.is_empty() {
+        println!("Kept, since nothing proves it is only left over:");
+        for k in &kept {
+            println!("  {} ({}): {}", k.path.display(), size(k.size), k.why);
+        }
         println!(
-            "{}: {}",
-            if dry_run { "To free" } else { "Freed" },
-            size(bytes)
+            "If you know that you do not need one of them: 'mokuro-bunko models prune{} --delete <path>'",
+            target.flag()
         );
+    }
+    Ok(())
+}
+
+/// Everything the clean-ups leave alone on this machine: in the models folder (`models`),
+/// the backends folder and the program's own. And which of them do not read.
+fn kept_here(target: &OcrTarget, models: Vec<Kept>) -> (Vec<Kept>, Vec<String>) {
+    let mut unread = Vec::new();
+    let mut read = |dir: &Path, r: std::io::Result<Vec<Kept>>| {
+        r.unwrap_or_else(|e| {
+            unread.push(format!("{} does not read: {e}", dir.display()));
+            Vec::new()
+        })
+    };
+    let mut kept = models;
+    let root = target.backends_dir();
+    let storages = ocr_target::storages_here(&target.storage);
+    kept.extend(read(&root, pack_removal::kept(&root, &storages)));
+    if let Ok(program) = bunko_update::Installation::running() {
+        kept.extend(read(program.dir(), old_updates(program.dir())));
+    }
+    (kept, unread)
+}
+
+/// The unpacked releases old updates left in the program's folder.
+fn old_updates(dir: &Path) -> std::io::Result<Vec<Kept>> {
+    let all = bunko_update::old_staging(dir)?.into_iter();
+    Ok(all
+        .map(|path| Kept {
+            size: bunko_core::temp_names::size(&path),
+            path,
+            why: "an unfinished update".into(),
+        })
+        .collect())
+}
+
+/// How much the clean-ups leave alone here, for `doctor`: how many, their size, and what
+/// does not read.
+pub fn kept_size(target: &OcrTarget) -> (usize, u64, Vec<String>) {
+    let models = Store::of(&target.storage).plan(SystemTime::now());
+    let failed = models.as_ref().err().map(|e| {
+        let dir = target.models_dir();
+        format!("{} does not read: {e}", dir.display())
+    });
+    let (kept, mut unread) = kept_here(target, models.map(|p| p.kept).unwrap_or_default());
+    unread.extend(failed);
+    let bytes = kept.iter().map(|k| k.size).sum();
+    (kept.len(), bytes, unread)
+}
+
+/// `models prune --delete <path>`: exactly what the owner names, out of what is listed as
+/// kept.
+fn delete_kept(target: &OcrTarget, paths: &[PathBuf]) -> CmdResult {
+    let store = Store::of(&target.storage);
+    let root = target.backends_dir();
+    let program = bunko_update::Installation::running().ok();
+    let mut failed = false;
+    for given in paths {
+        let path = std::path::absolute(given).unwrap_or_else(|_| given.clone());
+        let is_in = |dir: &Path| std::path::absolute(dir).is_ok_and(|d| path.starts_with(d));
+        let freed = if is_in(&root) {
+            let storages = ocr_target::storages_here(&target.storage);
+            pack_removal::delete_kept(&root, &storages, &path)
+        } else if is_in(&target.models_dir()) {
+            store.delete_kept(&path)
+        } else {
+            let dir = program.as_ref().map(|p| p.dir().to_path_buf());
+            let old = dir.map_or_else(Vec::new, |d| old_updates(&d).unwrap_or_default());
+            if old.iter().any(|k| k.path == path) {
+                Ok(bunko_core::temp_names::delete_folder(&path))
+            } else {
+                Err("it is not one of those that were kept".into())
+            }
+        };
+        match freed {
+            Ok(_) if std::fs::symlink_metadata(&path).is_ok() => {
+                failed = true;
+                println!("  {}: some of it is still there", path.display());
+            }
+            Ok(freed) => println!("  deleted {} ({})", path.display(), size(freed)),
+            Err(why) => {
+                failed = true;
+                println!("  {} was not deleted: {why}", path.display());
+            }
+        }
+    }
+    if failed {
+        return Err(Fail::msg(
+            "Not everything was deleted ('models prune --dry-run' lists what can be)",
+        ));
     }
     Ok(())
 }
@@ -1072,10 +1192,6 @@ fn download_in(
 ) -> CmdResult {
     if open_backend {
         bunko_engines::runtime::init();
-    }
-    // What a download nobody goes on with left (a changed setting, a stopped install).
-    for p in store.sweep_partials(std::time::SystemTime::now()) {
-        println!("  deleted {} (unfinished, old)", p.display());
     }
     let (rows, refused) = split_refused(wanted_rows(target, engine), refuse);
     for e in &refused {

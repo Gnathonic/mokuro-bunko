@@ -107,6 +107,14 @@ impl OcrTarget {
         self.engine_config(Backend::Auto).backends_dirs()
     }
 
+    /// What the OCR commands need to be told to work on this one again.
+    pub fn flag(&self) -> &'static str {
+        match self.role {
+            Role::Library => "",
+            Role::Processor => " --processor",
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self.role {
             Role::Library => format!(

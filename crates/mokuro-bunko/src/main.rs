@@ -74,12 +74,36 @@ pub fn update_flavor() -> &'static str {
     })
 }
 
+/// Where the libraries this program unpacks to run are kept (bunko-ocr's
+/// `runtime/library.rs`; Windows).
+const RUNTIME_CACHE_ENV: &str = "MOKURO_RUNTIME_CACHE";
+
+/// The [`RUNTIME_CACHE_ENV`] of a Windows portable copy, whose data folder is `data`,
+/// however it was started: the desktop app, a command, `run.bat` (which sets the same
+/// one). The processes it starts inherit it. The owner's own choice (`set`) stays.
+fn portable_runtime_cache(
+    data: Option<std::path::PathBuf>,
+    set: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    match set.filter(|v| !v.is_empty()) {
+        Some(_) => None,
+        None => data.map(|d| d.join("runtime")),
+    }
+}
+
 fn main() {
     // MOKURO_ADMIN_PASSWORD leaves the environment before anything is started, so no
     // child (a processor, the OCR worker, a tunnel, a restart) inherits it; the setup
     // keeps its value.
     // SAFETY: the first thing `main` does: one thread, nothing reads the environment.
     unsafe { bunko_server::accounts::take_admin_password_env() };
+    if let Some(dir) = portable_runtime_cache(
+        bunko_core::storage::portable_data_dir(),
+        std::env::var_os(RUNTIME_CACHE_ENV),
+    ) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(RUNTIME_CACHE_ENV, dir) };
+    }
     // Old macOS versions pass -psn_… to apps the Finder starts.
     let args: Vec<std::ffi::OsString> = std::env::args_os()
         .enumerate()
@@ -201,5 +225,22 @@ pub fn windows_gui_subsystem() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A portable copy keeps the unpacked libraries in its own folder however it is
+    /// started, unless the owner says where; any other copy says nothing.
+    #[test]
+    fn a_portable_copy_has_its_own_library_cache() {
+        let data = || Some(std::path::PathBuf::from("copy").join("data"));
+        let runtime = data().map(|d| d.join("runtime"));
+        assert_eq!(portable_runtime_cache(data(), None), runtime);
+        assert_eq!(portable_runtime_cache(data(), Some("".into())), runtime);
+        assert_eq!(portable_runtime_cache(data(), Some("mine".into())), None);
+        assert_eq!(portable_runtime_cache(None, None), None);
     }
 }

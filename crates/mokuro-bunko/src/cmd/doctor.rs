@@ -134,6 +134,7 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
                 reason: String::new(),
             };
             results.extend(library_ocr_checks(&target, config));
+            results.extend(check_left_over(&target));
             if let Some(p) = crate::machine::find_processor_config() {
                 results.push(Check::pass(
                     "Processor",
@@ -209,8 +210,30 @@ fn processor_checks(ctx: &Ctx, flag: bool) -> Vec<Check> {
     if let Some(c) = check_processor_storage(&target.storage) {
         results.push(c);
     }
+    results.extend(check_left_over(&target));
     results.push(check_disk(&target.storage));
     results
+}
+
+/// What the clean-ups found and leave to the owner. None: nothing.
+#[cfg(feature = "ocr")]
+fn check_left_over(target: &crate::ocr_target::OcrTarget) -> Option<Check> {
+    let (n, bytes, unread) = super::models::kept_size(target);
+    if n == 0 && unread.is_empty() {
+        return None;
+    }
+    let mut detail = format!(
+        "{n} item(s) ({}) in the models, backends and program folders are not in use by this release, or not known to be Bunko's: they stay",
+        super::models::size(bytes)
+    );
+    for why in unread {
+        detail.push_str(&format!("; {why}"));
+    }
+    detail.push_str(&format!(
+        " (mokuro-bunko models prune --dry-run{} lists them)",
+        target.flag()
+    ));
+    Some(Check::info("Left over", detail))
 }
 
 fn report(results: &[Check]) -> CmdResult {

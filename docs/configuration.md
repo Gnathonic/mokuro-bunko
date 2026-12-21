@@ -1109,27 +1109,30 @@ the channel starts an update:
    nothing is switched and the update is tried again later): the
    running program is copied aside (`.mokuro-bunko-previous`;
    on Windows the other program of the pair beside its own), the installed pack
-   moves to `backends/.prev-<name>`, the staged pack takes its place, the
-   program is replaced, and `<storage>/.update.json` records it. The server
-   restarts. (A kept pack stays where it is and only the program switches; step 4
+   moves to `backends/.prev-<name>`, the staged pack takes its place, and the
+   program is replaced; `<storage>/.update.json` records it before anything
+   moves. Nothing is switched while another update here still keeps a pack under
+   that name. The server restarts. (A kept pack stays where it is and only the program switches; step 4
    then has no new pack to check, since step 2 loaded the kept one in the new
    release.)
 4. The new release checks its pack in a child process (`install-ocr --probe`,
    the pack it will really open, with its real environment). If it loads, the
-   kept copies and the model files the release no longer names are deleted, and
-   the status says "Updated to X". If it does not, the program **and** the pack
+   kept copies are deleted, and the status says "Updated to X". If it does not, the program **and** the pack
    are rolled back, the previous release starts again and raises a `fail`
    problem ("The update to X was rolled back: its OCR backend failed to load on
    this machine: …"); X is marked in `.update-blocked.json` and not tried again
    automatically (install it by hand once the cause is fixed). A check without an
-   answer for 5 minutes counts as failed. A start that is stopped during the check
+   answer for 20 minutes counts as failed. A start that is stopped during the check
    leaves it to the next one; after three such starts the update is rolled back.
+   When the program or the pack cannot be put back, or the check's process does not
+   end, nothing is deleted: the status says so and the next start goes on with it.
 
 An update that finds no quiet moment for 6 hours lets new OCR work start again and
 counts as a failed attempt. Stopping the server does not wait for a download: the
 update begins again after the next start. What a stopped attempt left (the
-download beside the program, an unpacked pack, a kept copy no update needs any more)
-is deleted at a later start, and with This server's Remove.
+download beside the program, an unpacked pack) is deleted by a start a day later, the
+pack also by This server's Remove. A pack kept for going back (`.prev-…`) that no
+update deleted stays, and `models prune --dry-run` lists it.
 
 A failed attempt keeps the running release and is tried again after 10 min,
 doubling to 12 h (`MOKURO_UPDATE_RETRY_SECONDS` sets the first wait); never twice
@@ -1702,11 +1705,15 @@ the **compiled libtorch packages** for this machine's devices
 CUDA packages exist for sm_75 and sm_80; newer NVIDIA cards (sm_86, sm_89,
 sm_120) use the sm_80 package.
 `mokuro-bunko install-ocr` and `models download [--engine E]` fetch them up front
-(for example before going offline); `models list|verify` inspect them. The first
-start of a new release (a server's or a processor's, on Docker too) deletes the model
-files an earlier one downloaded and this one no longer names; `models prune` does it
-by hand, and `models prune --dry-run` only lists them. Files the store did not
-download itself, or that were changed since, are left and named in the log. Sizes:
+(for example before going offline); `models list|verify` inspect them. Every start (a
+server's or a processor's, on Docker too) deletes the model files of earlier releases
+that this one no longer uses, recognised by their name and sha256; `models prune` does
+it by hand, and `models prune --dry-run` only lists them. Anything else there is kept
+and listed with its size, with what the clean-ups of the backends and program folders
+leave alone: files of your own, changed files, compiled packages of earlier releases,
+links (never followed). `models prune --delete <path>` deletes one of those. When an
+older release still uses the same models folder, it downloads what was deleted again.
+Sizes:
 hayai-nova about 0.3 GB in bf16/fp16 and 0.6 GB in fp32, ppocr-manga about
 23 MB, paddle-manga about 1.8 GB in bf16/fp16 and 3.6 GB in fp32.
 

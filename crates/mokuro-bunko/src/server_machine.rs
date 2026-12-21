@@ -452,7 +452,7 @@ fn card_name(vendor: &str, name: &str) -> String {
 
 /// The installed size of a directory tree.
 #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
-pub(crate) fn dir_size(dir: &Path) -> u64 {
+fn dir_size(dir: &Path) -> u64 {
     let mut total = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1217,7 +1217,6 @@ mod full {
         let root = t.backends_dir();
         let r = crate::pack_removal::remove_installed(
             &root,
-            super::dir_size,
             &crate::ocr_target::storages_here(&t.storage),
         );
         if !r.removed.is_empty() {
@@ -1234,11 +1233,15 @@ mod full {
                 "{name} could not be removed ({why}); it is left as it was."
             ));
         }
-        if !r.unknown.is_empty() {
+        if !r.kept.is_empty() {
+            let name = |k: &crate::pack_removal::Kept| {
+                let name = k.path.file_name().unwrap_or_default().to_string_lossy();
+                format!("{name} ({})", crate::cmd::models::size(k.size))
+            };
             notes.push(format!(
-                "Not Bunko's, or another release's, and left in {}: {}.",
+                "Left in {} for you to look at: {}.",
                 root.display(),
-                r.unknown.join(", ")
+                r.kept.iter().map(name).collect::<Vec<_>>().join(", ")
             ));
         }
         Ok(json!({

@@ -39,9 +39,7 @@ mod par;
 mod runtime;
 #[cfg(feature = "libtorch")]
 mod textbox;
-// Without libtorch only its tests are built (the normal workspace run has them).
-#[cfg(any(feature = "libtorch", test))]
-#[cfg_attr(not(feature = "libtorch"), allow(dead_code))]
+#[cfg(feature = "libtorch")]
 mod unpack;
 
 #[cfg(feature = "libtorch")]

@@ -15,7 +15,6 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -587,101 +586,6 @@ pub struct ModelStore {
     manifest: Manifest,
 }
 
-/// What [`ModelStore::unreferenced`] found.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Unreferenced {
-    /// Files (with their `.verified` stamps) and package directories (`.unpacked` stamp)
-    /// the store itself put there, by those stamps: these may go.
-    pub files: Vec<PathBuf>,
-    /// Files nothing shows to be the store's: an owner may have put them there.
-    pub unknown: Vec<PathBuf>,
-}
-
-impl Unreferenced {
-    /// The bytes of [`Unreferenced::files`].
-    pub fn size(&self) -> u64 {
-        let size = |p: &PathBuf| match fs::metadata(p) {
-            Ok(m) if m.is_dir() => tree_size(p),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        };
-        self.files.iter().map(size).sum()
-    }
-}
-
-/// How long a partial download of a current model is kept to go on from.
-const RESUME_FOR: Duration = Duration::from_secs(14 * 24 * 3600);
-/// When a partial download or unpack that nothing goes on from is left over, not under way.
-const STALE_PART: Duration = Duration::from_secs(24 * 3600);
-
-/// Last written at least `age` before `now`.
-fn untouched_for(meta: &fs::Metadata, age: Duration, now: SystemTime) -> bool {
-    meta.modified()
-        .is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d >= age))
-}
-
-fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// The size and the mtime a `.verified` stamp (`<sha256> <size> <mtime>`) records.
-fn read_stamp(stamp: &Path) -> Option<(u64, u128)> {
-    let text = fs::read_to_string(stamp).ok()?;
-    let mut words = text.split_whitespace();
-    let (sha, size, mtime) = (words.next()?, words.next()?, words.next()?);
-    if !is_sha256(sha) || words.next().is_some() {
-        return None;
-    }
-    Some((size.parse().ok()?, mtime.parse().ok()?))
-}
-
-/// The stamp was written for this very file: nobody has put another there since.
-fn stamp_fits(stamp: &Path, file: &fs::Metadata) -> bool {
-    read_stamp(stamp) == Some((file.len(), mtime_nanos(file)))
-}
-
-fn mtime_nanos(meta: &fs::Metadata) -> u128 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
-}
-
-/// Where the download of `path` is written until it is complete.
-fn part_of(path: &Path) -> PathBuf {
-    path.with_extension(format!(
-        "{}.part",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("")
-    ))
-}
-
-/// Delete the folders in `dir` that an unpack of a stopped process left
-/// (`.<name>.part-<pid>`, [`unpack_zip`]), untouched for a day.
-fn sweep_unpacks(dir: &Path, now: SystemTime) -> Vec<PathBuf> {
-    let ours = |name: &str| {
-        name.starts_with('.')
-            && name
-                .rsplit_once(".part-")
-                .is_some_and(|(n, pid)| n.len() > 1 && is_number(pid))
-    };
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| ours(&e.file_name().to_string_lossy()))
-        .filter(|e| {
-            e.metadata()
-                .is_ok_and(|m| m.is_dir() && untouched_for(&m, STALE_PART, now))
-        })
-        .map(|e| e.path())
-        .filter(|p| fs::remove_dir_all(p).is_ok())
-        .collect()
-}
-
-fn is_number(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// sha256 of a file, lowercase hex.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path).map_err(|e| Error::io(path, e))?;
@@ -772,199 +676,6 @@ impl ModelStore {
             flatten_unpacked(&dir, &file.sha256);
         }
         Some(dir)
-    }
-
-    /// What of the store this build's manifest does not name (a model a later release
-    /// replaced or dropped), for [`ModelStore::prune`]: see [`Unreferenced`].
-    ///
-    /// Not looked at: what a manifest entry names (its file, its `.verified` stamp, its
-    /// package directory), hidden names, partial downloads
-    /// ([`ModelStore::sweep_partials`]), links, and the override directories
-    /// (`MOKURO_MODELS_DIR` and the like), which are the owner's.
-    pub fn unreferenced(&self) -> Unreferenced {
-        let mut out = Unreferenced::default();
-        let mut keep_files: std::collections::HashSet<PathBuf> = Default::default();
-        for f in &self.manifest.files {
-            let p = self.store_path(f);
-            keep_files.insert(stamp_of(&p));
-            keep_files.insert(p);
-        }
-        self.walk(&mut |path, meta| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if name.ends_with(".part") || keep_files.contains(path) {
-                return false;
-            }
-            if meta.is_dir() {
-                let package = fs::read_to_string(path.join(UNPACKED_STAMP))
-                    .is_ok_and(|t| t.lines().next().is_some_and(|l| is_sha256(l.trim())));
-                if package {
-                    out.files.push(path.to_path_buf());
-                }
-                return !package;
-            }
-            let ours = match name.strip_suffix(".verified") {
-                // A stamp goes with its file; one without a file is of no use.
-                Some(of) => match fs::symlink_metadata(path.with_file_name(of)) {
-                    Ok(m) => m.is_file() && stamp_fits(path, &m),
-                    Err(e) => {
-                        e.kind() == std::io::ErrorKind::NotFound && read_stamp(path).is_some()
-                    }
-                },
-                None => stamp_fits(&stamp_of(path), meta),
-            };
-            if ours {
-                out.files.push(path.to_path_buf());
-            } else {
-                out.unknown.push(path.to_path_buf());
-            }
-            false
-        });
-        out.files.sort();
-        out.unknown.sort();
-        out
-    }
-
-    /// Visit what is in the store outside the package directories the manifest names and
-    /// the override directories; no links, no hidden names. `visit` returns whether to
-    /// look into a directory.
-    fn walk(&self, visit: &mut dyn FnMut(&Path, &fs::Metadata) -> bool) {
-        let root = &self.opts.root;
-        let mut skip: Vec<PathBuf> = Vec::new();
-        for f in &self.manifest.files {
-            skip.extend(f.unpack_to.as_ref().map(|u| root.join(u)));
-        }
-        let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let overrides: Vec<PathBuf> = [
-            self.opts.override_dir.clone(),
-            torch_override_dir(),
-            vulkan_override_dir(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|d| real(&d))
-        .collect();
-        if overrides.iter().any(|o| real(root).starts_with(o)) {
-            return;
-        }
-        let mut stack = vec![root.clone()];
-        while let Some(dir) = stack.pop() {
-            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let path = e.path();
-                // Not through links: `DirEntry::metadata` does not follow them.
-                let Ok(meta) = e.metadata() else { continue };
-                if e.file_name().to_string_lossy().starts_with('.')
-                    || !(meta.is_dir() || meta.is_file())
-                    || skip.iter().any(|k| path.starts_with(k))
-                    || (meta.is_dir() && overrides.contains(&real(&path)))
-                {
-                    continue;
-                }
-                if visit(&path, &meta) && meta.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-    }
-
-    /// Delete the [`Unreferenced::files`], and the directories that leaves empty. Returns
-    /// what was removed. At a start, before anything loads a model: nothing running then
-    /// needs them.
-    pub fn prune(&self) -> Vec<PathBuf> {
-        let mut removed = Vec::new();
-        for p in self.unreferenced().files {
-            let r = if p.is_dir() {
-                fs::remove_dir_all(&p)
-            } else {
-                fs::remove_file(&p)
-            };
-            match r {
-                Ok(()) => {
-                    // Up to the store, as far as nothing else is in them.
-                    let mut dir = p.parent();
-                    while let Some(d) = dir.filter(|d| *d != self.opts.root) {
-                        if fs::remove_dir(d).is_err() {
-                            break;
-                        }
-                        dir = d.parent();
-                    }
-                    removed.push(p);
-                }
-                // Another process pruned it first.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(path = %p.display(), "could not remove an old model file: {e}"),
-            }
-        }
-        removed
-    }
-
-    /// Delete the partial downloads and unpacks nothing goes on from: a `.part` whose
-    /// file this manifest does not name, untouched for a day; one it does name (a
-    /// download goes on from it), for two weeks; the unpack folder of a stopped process,
-    /// for a day. By age, since another process may be downloading. Only in the folders
-    /// the store writes to: those this manifest names, and those with something stamped
-    /// in them (so before [`ModelStore::prune`], which takes the stamps away). Returns
-    /// what was removed.
-    pub fn sweep_partials(&self, now: SystemTime) -> Vec<PathBuf> {
-        let current: std::collections::HashSet<PathBuf> = self
-            .manifest
-            .files
-            .iter()
-            .map(|f| part_of(&self.store_path(f)))
-            .collect();
-        // The kinds of files the store downloads.
-        let kinds: std::collections::HashSet<&str> = self
-            .manifest
-            .files
-            .iter()
-            .filter_map(|f| Path::new(&f.path).extension()?.to_str())
-            .collect();
-        let mut old = Vec::new();
-        let mut dirs: std::collections::HashSet<PathBuf> = Default::default();
-        for f in &self.manifest.files {
-            dirs.extend(self.store_path(f).parent().map(Path::to_path_buf));
-            let to = f.unpack_to.as_ref().map(|u| self.opts.root.join(u));
-            dirs.extend(to.and_then(|d| Some(d.parent()?.to_path_buf())));
-        }
-        self.walk(&mut |path, meta| {
-            let stamped = if meta.is_dir() {
-                path.join(UNPACKED_STAMP).is_file()
-            } else {
-                stamp_fits(&stamp_of(path), meta)
-            };
-            if stamped {
-                dirs.extend(path.parent().map(Path::to_path_buf));
-            }
-            meta.is_dir()
-        });
-        self.walk(&mut |path, meta| {
-            if meta.is_dir() {
-                return true;
-            }
-            let ours = path
-                .to_str()
-                .and_then(|p| p.strip_suffix(".part"))
-                .and_then(|p| Path::new(p).extension()?.to_str())
-                .is_some_and(|k| kinds.contains(k));
-            let keep = if current.contains(path) {
-                RESUME_FOR
-            } else {
-                STALE_PART
-            };
-            let here = path.parent().is_some_and(|d| dirs.contains(d));
-            if ours && here && untouched_for(meta, keep, now) {
-                old.push(path.to_path_buf());
-            }
-            false
-        });
-        let mut removed: Vec<PathBuf> = old
-            .into_iter()
-            .filter(|p| fs::remove_file(p).is_ok())
-            .collect();
-        for d in dirs {
-            removed.extend(sweep_unpacks(&d, now));
-        }
-        removed.sort();
-        removed
     }
 
     /// Whether missing files may be fetched (the `download` feature and
@@ -1098,7 +809,12 @@ impl ModelStore {
         if meta.len() != file.size {
             return Ok(false);
         }
-        let mtime = mtime_nanos(&meta);
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let stamp_path = stamp_of(path);
         let stamp = format!("{} {} {}", file.sha256, meta.len(), mtime);
         if fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == stamp) {
@@ -1232,7 +948,6 @@ fn unpack_zip(zip: &Path, dest: &Path, sha256: &str) -> std::result::Result<(), 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    sweep_unpacks(parent, SystemTime::now());
     let tmp = parent.join(format!(".{name}.part-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let result = (|| {
@@ -1282,7 +997,16 @@ fn unpack_zip(zip: &Path, dest: &Path, sha256: &str) -> std::result::Result<(), 
     result
 }
 
-fn stamp_of(path: &Path) -> PathBuf {
+/// Where the download of `path` is written until it is complete.
+pub fn part_of(path: &Path) -> PathBuf {
+    path.with_extension(format!(
+        "{}.part",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("")
+    ))
+}
+
+/// The `<file>.verified` stamp of `path`: `<sha256> <size> <mtime>`.
+pub fn stamp_of(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".verified");
     PathBuf::from(s)
@@ -1745,7 +1469,7 @@ pub fn vulkan_golden_id(engine: &str) -> String {
     format!("{VULKAN_DIR}/selftest/{engine}")
 }
 
-fn vulkan_override_dir() -> Option<PathBuf> {
+pub fn vulkan_override_dir() -> Option<PathBuf> {
     std::env::var_os(VULKAN_MODELS_DIR_ENV)
         .filter(|v| !v.is_empty())
         .map(|v| expand_home(Path::new(&v)))
@@ -1939,7 +1663,7 @@ pub struct TorchPackage {
     pub target: String,
 }
 
-fn torch_override_dir() -> Option<PathBuf> {
+pub fn torch_override_dir() -> Option<PathBuf> {
     std::env::var_os(TORCH_MODELS_DIR_ENV)
         .filter(|v| !v.is_empty())
         .map(|v| expand_home(Path::new(&v)))
@@ -2377,7 +2101,7 @@ mod tests {
             "bc7418e27d476f86bb5984b45974d69cf9f7623eff6b9b57012df2c8fc9920a3"
         );
         assert_eq!(weights.part_of.as_deref(), Some(NAR_MODEL));
-        // The first release's 213 MB graph is no file of this build: a prune removes it.
+        // The first release's 213 MB graph is no file of this build.
         assert!(
             m.files
                 .iter()
@@ -2432,227 +2156,6 @@ mod tests {
         assert_eq!(w.role, "weights");
         assert_eq!(w.license, "CC-BY-NC-SA-4.0");
         assert!(w.part_of.is_none() && w.requires.is_empty());
-    }
-
-    #[cfg(feature = "nc-models")]
-    #[test]
-    fn prune_removes_the_first_nar_small_graph() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        let store = ModelStore::new(
-            StoreOptions {
-                root: root.clone(),
-                override_dir: None,
-                download: false,
-            },
-            Manifest::builtin(),
-        );
-        let touch = |rel: &str| {
-            let p = root.join(rel);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(&p, b"x").unwrap();
-            p
-        };
-        let old = [
-            touch("nar-small/mangaocr_nar_small_fp32.onnx"),
-            stamp(&root, "nar-small/mangaocr_nar_small_fp32.onnx"),
-        ];
-        let kept = [
-            touch("nar-small/nar_vocabulary_6817.json"),
-            touch("nar-small/nar-small_r16_graph.onnx"),
-            touch("nar-small/r16_model.safetensors"),
-        ];
-        store.prune();
-        for p in &old {
-            assert!(!p.exists(), "removed {}", p.display());
-        }
-        for p in &kept {
-            assert!(p.exists(), "kept {}", p.display());
-        }
-    }
-
-    /// The stamp the store writes for the file `rel` it fetched.
-    fn stamp(root: &Path, rel: &str) -> PathBuf {
-        let p = stamp_of(&root.join(rel));
-        let m = fs::metadata(root.join(rel)).unwrap();
-        let text = format!("{} {} {}", "ab".repeat(32), m.len(), mtime_nanos(&m));
-        fs::write(&p, text).unwrap();
-        p
-    }
-
-    /// A store at `root` with the built-in manifest, and `touch(<relative path>)`.
-    fn builtin_store(root: &Path) -> (ModelStore, impl Fn(&str) -> PathBuf) {
-        let store = ModelStore::new(
-            StoreOptions {
-                root: root.to_path_buf(),
-                override_dir: None,
-                download: false,
-            },
-            Manifest::builtin(),
-        );
-        let root = root.to_path_buf();
-        let touch = move |rel: &str| {
-            let p = root.join(rel);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(&p, b"x").unwrap();
-            p
-        };
-        (store, touch)
-    }
-
-    #[test]
-    fn prune_keeps_what_the_manifest_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("models");
-        let (store, touch) = builtin_store(&root);
-        let m = Manifest::builtin();
-        let mut keep = vec![
-            touch(".lock"),
-            touch("torch/.unpacked/vision-00ff/data/a.so"),
-        ];
-        // Every model this release names, whatever is configured.
-        for f in &m.files {
-            match &f.unpack_to {
-                Some(u) => {
-                    keep.push(touch(&format!("{u}/data/a.so")));
-                    let stamp = root.join(u).join(UNPACKED_STAMP);
-                    fs::write(&stamp, stamp_text(&f.sha256)).unwrap();
-                    keep.push(stamp);
-                }
-                None => {
-                    keep.push(touch(&f.path));
-                    keep.push(stamp(&root, &f.path));
-                }
-            }
-        }
-        for round in 0..3 {
-            let gone = [
-                touch("hayai-nova_tokenizer-r0.json"),
-                stamp(&root, "hayai-nova_tokenizer-r0.json"),
-                touch("oldengine/m.onnx"),
-                stamp(&root, "oldengine/m.onnx"),
-                touch("torch/hayai-nova/fp32/linux-cpu-x86_64-v0/vision/x.so"),
-            ];
-            let pkg = root.join("torch/hayai-nova/fp32/linux-cpu-x86_64-v0/vision");
-            fs::write(pkg.join(UNPACKED_STAMP), stamp_text(&"cd".repeat(32))).unwrap();
-            assert!(store.unreferenced().size() > 5, "round {round}");
-            assert_eq!(store.prune().len(), 5, "round {round}");
-            for p in &gone {
-                assert!(!p.exists(), "removed {}", p.display());
-            }
-            // the folders that leaves empty go with them
-            assert!(!root.join("oldengine").exists());
-            assert!(!pkg.parent().unwrap().exists());
-            assert_eq!(store.unreferenced(), Unreferenced::default());
-        }
-        for p in &keep {
-            assert!(p.exists(), "kept {}", p.display());
-        }
-    }
-
-    /// What the store cannot show to be its own is named, never deleted.
-    #[test]
-    fn prune_leaves_what_the_store_did_not_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("models");
-        let (store, touch) = builtin_store(&root);
-        let theirs = [
-            touch("mine/finetune.onnx"),
-            touch("notes.txt"),
-            touch("torch/hayai-nova/fp32/my-build/vision/data/a.so"),
-        ];
-        // Replaced by the owner since the store fetched it: another size.
-        let swapped = touch("ppocr-old.onnx");
-        let swapped_stamp = stamp(&root, "ppocr-old.onnx");
-        fs::write(&swapped, b"another model").unwrap();
-        // The same size, another time.
-        let retimed = touch("ppocr-older.onnx");
-        let retimed_stamp = stamp(&root, "ppocr-older.onnx");
-        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
-        File::options()
-            .write(true)
-            .open(&retimed)
-            .unwrap()
-            .set_modified(hour_ago)
-            .unwrap();
-        #[cfg(unix)]
-        {
-            let outside = dir.path().join("outside");
-            fs::create_dir_all(&outside).unwrap();
-            fs::write(outside.join("old.onnx"), b"x").unwrap();
-            stamp(&outside, "old.onnx");
-            std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
-        }
-        assert_eq!(store.prune(), Vec::<PathBuf>::new());
-        let mut unknown: Vec<PathBuf> = theirs.to_vec();
-        unknown.extend([swapped, swapped_stamp, retimed, retimed_stamp]);
-        unknown.sort();
-        assert_eq!(store.unreferenced().unknown, unknown);
-        for p in &unknown {
-            assert!(p.exists(), "kept {}", p.display());
-        }
-        #[cfg(unix)]
-        assert!(dir.path().join("outside/old.onnx").exists());
-
-        // Stamped files in an override directory are the owner's too.
-        let old = touch("dev/old.onnx");
-        stamp(&root, "dev/old.onnx");
-        let with = |d: &Path| {
-            let mut opts = store.options().clone();
-            opts.override_dir = Some(d.to_path_buf());
-            ModelStore::new(opts, Manifest::builtin()).prune()
-        };
-        assert_eq!(with(&root.join("dev")), Vec::<PathBuf>::new());
-        assert_eq!(with(&root), Vec::<PathBuf>::new());
-        assert_eq!(with(dir.path()), Vec::<PathBuf>::new());
-        assert!(old.exists());
-        assert_eq!(with(&dir.path().join("elsewhere")).len(), 2);
-    }
-
-    /// Partial downloads and unpacks go by age: a day when nothing goes on from them, two
-    /// weeks for a file this release still names.
-    #[test]
-    fn partial_downloads_and_unpacks_are_swept_by_age() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("models");
-        let (store, touch) = builtin_store(&root);
-        let day = Duration::from_secs(24 * 3600);
-        let (now, hour) = (SystemTime::now(), Duration::from_secs(3600));
-        let m = Manifest::builtin();
-        let f = m.files.iter().find(|f| f.unpack_to.is_none()).unwrap();
-        let current = touch(&format!("{}.part", f.path));
-        assert_eq!(current, part_of(&store.store_path(f)));
-        let theirs = [
-            touch("movie.mkv.part"),
-            touch("torch/.unpacked/a.part-1/x"),
-            touch(".mine.part-two/x"),
-            // the store's kinds of names, in folders it does not write to
-            touch("mine/tune.onnx.part"),
-            touch("mine/.vision.part-12/x.so"),
-        ];
-        // a folder of an earlier release: its stamped file says so
-        touch("oldengine/m.onnx");
-        stamp(&root, "oldengine/m.onnx");
-        for _ in 0..3 {
-            let gone = touch("gone-model.onnx.part");
-            let unpack = touch("torch/hayai-nova/fp32/t/.vision.part-999999/x.so");
-            let unpack = unpack.parent().unwrap().to_path_buf();
-            let pkg = touch("torch/hayai-nova/fp32/t/step/x.so");
-            let pkg = pkg.parent().unwrap().join(UNPACKED_STAMP);
-            fs::write(pkg, stamp_text(&"cd".repeat(32))).unwrap();
-            let retired = touch("oldengine/n.onnx.part");
-            assert_eq!(store.sweep_partials(now + hour), Vec::<PathBuf>::new());
-            assert_eq!(
-                store.sweep_partials(now + day + hour),
-                [gone.clone(), retired, unpack.clone()]
-            );
-            assert!(!gone.exists() && !unpack.exists());
-        }
-        assert!(current.exists());
-        assert_eq!(store.sweep_partials(now + 14 * day + hour), [current]);
-        for p in &theirs {
-            assert!(p.exists(), "kept {}", p.display());
-        }
     }
 
     #[test]

@@ -193,8 +193,9 @@ from memory under the name the graph gives them
 (`bunko_ocr::runtime::Model::load_with`), so the file may sit under any name or folder
 (the store keeps it as `nar-small/r16_model.safetensors`; an override folder or
 `MOKURO_MODELS_MIRROR` may hold it as `nar-small_r16_model.safetensors`). The first
-release's 213 MB ONNX file is no file of the manifest any more, so a store prune
-(at the first start of a release, or `models prune`) removes it, and `nar-small` output is at engine revision 2.
+release's 213 MB ONNX file is no file of the manifest any more. No tagged release put
+it in a store, so `models prune --dry-run` lists it as kept instead of deleting it.
+`nar-small` output is at engine revision 2.
 
 The release's assets: the graph, `NOTICE.md` (source, commit, the weights' sha256 and
 size, "contains no trained weights", both licences) and `nar-small_r16_LICENSE` (the

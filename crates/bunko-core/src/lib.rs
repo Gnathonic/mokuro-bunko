@@ -19,6 +19,7 @@ pub mod names;
 pub mod presets;
 pub mod reader_tree;
 pub mod roles;
+pub mod say_once;
 pub mod sidecar_names;
 pub mod storage;
 pub mod temp_names;

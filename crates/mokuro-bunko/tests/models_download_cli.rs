@@ -111,3 +111,84 @@ fn a_row_this_machine_cannot_run_is_not_a_failure() {
     );
     assert!(!text.contains("FAILED"), "{text}");
 }
+
+/// `models prune`: the dry run and the real run speak of the same files and bytes, what
+/// is not a release's stays and is listed with its size until it is named, `doctor`
+/// counts it, and a server does the same when it starts.
+#[test]
+fn prune_deletes_a_release_s_file_and_lists_the_owner_s() {
+    let env = Env::new();
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: false\n",
+    );
+    let models = env.storage().join("models");
+    let dir = models.join("vulkan/paddle-manga/webgpu");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The smallest model file a release dropped, as it was.
+    let old = dir.join("paddle-manga_webgpu_vision.json");
+    let put = || {
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "{\"layers\": 27, \"whole_max\": 1024, \"chunk\": 512}\n";
+        std::fs::write(&old, text).unwrap();
+    };
+    put();
+    let mine = models.join("vulkan/notes.txt");
+    std::fs::write(&mine, "mine").unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .args(["models", "prune"])
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.success(), stdout(&out))
+    };
+
+    let (ok, dry) = run(&["--dry-run"]);
+    assert!(ok, "{dry}");
+    let line = format!("would delete {} (48 B)", old.display());
+    assert!(
+        dry.contains(&line) && dry.contains("To free: 48 B"),
+        "{dry}"
+    );
+    assert!(dry.contains(&format!("{} (4 B)", mine.display())), "{dry}");
+    assert!(old.is_file());
+    let (ok, real) = run(&[]);
+    assert!(ok, "{real}");
+    assert!(
+        real.contains(&format!("deleted {}", old.display())),
+        "{real}"
+    );
+    assert!(real.contains("Freed: 48 B"), "{real}");
+    assert!(!dir.exists() && mine.is_file());
+
+    let doctor = stdout(&env.cmd().arg("doctor").output().unwrap());
+    assert!(
+        doctor.contains("Left over") && doctor.contains("(4 B)"),
+        "{doctor}"
+    );
+
+    // At a start, off its way.
+    put();
+    let log = env.root().join("serve.log");
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve");
+    let (running, _) = common::serve(cmd, log);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while old.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!old.exists(), "{}", running.log());
+    drop(running);
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+
+    // Only what it lists, by its name.
+    let other = env.root().join("other.txt");
+    std::fs::write(&other, "x").unwrap();
+    let (ok, text) = run(&["--delete", other.to_str().unwrap()]);
+    assert!(!ok && text.contains("was not deleted"), "{text}");
+    assert!(other.is_file());
+    let (ok, text) = run(&["--delete", mine.to_str().unwrap()]);
+    assert!(ok && text.contains("(4 B)"), "{text}");
+    assert!(!mine.exists());
+}

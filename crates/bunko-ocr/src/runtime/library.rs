@@ -105,20 +105,23 @@ mod embedded {
         now: std::time::SystemTime,
     ) -> Vec<std::path::PathBuf> {
         const DAY: u64 = 24 * 3600;
-        // `onnxruntime-<version>-<16 hex digits>.dll`
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        // `onnxruntime-<x.y.z>-<16 hex digits>.dll`
         let library = |n: &str| {
             n.strip_prefix("onnxruntime-")
                 .and_then(|n| n.strip_suffix(".dll"))
                 .and_then(|n| n.rsplit_once('-'))
                 .is_some_and(|(v, digest)| {
-                    v.starts_with(|c: char| c.is_ascii_digit())
+                    v.split('.').count() == 3
+                        && v.split('.').all(number)
                         && digest.len() == 16
-                        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        && digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 })
         };
         // `.<library>.<pid>.<nanoseconds>`
         let temporary = |n: &str| {
-            let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
             let mut parts = n.rsplitn(3, '.');
             let (nanos, pid) = (parts.next(), parts.next());
             nanos.is_some_and(number)
@@ -424,6 +427,10 @@ mod embedded {
                 "onnxruntime-1.27.0-aaaaaaaaaaaaaaaa.dll",
                 ".onnxruntime-1.28.0-00112233445566ff.dll.1234.5678",
                 "onnxruntime-mine.dll",
+                "onnxruntime-1-backup.dll",
+                "onnxruntime-1-backup-aaaaaaaaaaaaaaaa.dll",
+                "onnxruntime-1.27-aaaaaaaaaaaaaaaa.dll",
+                "onnxruntime-1.27.0-AAAAAAAAAAAAAAAA.dll",
                 "onnxruntime.dll",
                 "notes.1.2",
             ] {

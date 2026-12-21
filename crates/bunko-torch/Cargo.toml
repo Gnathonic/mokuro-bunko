@@ -41,5 +41,4 @@ anyhow.workspace = true
 image.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-zip.workspace = true
 

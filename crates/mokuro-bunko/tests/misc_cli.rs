@@ -528,6 +528,29 @@ fn portable_copy_keeps_its_data_next_to_it() {
         !portable.contains(&*local.display().to_string()),
         "{portable}"
     );
+    // ONNX Runtime, which `doctor` loads, is unpacked there too (the full build).
+    let doctor = |cache: Option<&std::path::Path>| {
+        let mut c = std::process::Command::new(&exe);
+        c.arg("doctor")
+            .env_clear()
+            .env("LOCALAPPDATA", &local)
+            .env("USERPROFILE", env.root())
+            .env("NO_COLOR", "1");
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            c.env("SystemRoot", root);
+        }
+        if let Some(cache) = cache {
+            c.env("MOKURO_RUNTIME_CACHE", cache);
+        }
+        common::stdout(&c.output().unwrap())
+    };
+    if doctor(None).contains("ONNX Runtime") {
+        assert!(data.join("runtime").join("onnxruntime").is_dir());
+        assert!(!local.join("mokuro-bunko").join("onnxruntime").exists());
+        let mine = env.root().join("mine");
+        doctor(Some(&mine));
+        assert!(mine.join("onnxruntime").is_dir());
+    }
     let elsewhere = env.root().join("elsewhere");
     let pinned = path(&[("MOKURO_STORAGE", &elsewhere)]);
     assert!(

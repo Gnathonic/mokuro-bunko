@@ -10,6 +10,7 @@
 //! * [`Retry`]: backoff after a failed attempt (10 min doubling to 12 h).
 //! * [`processor_action`]: what a processor does about the library's version.
 
+use bunko_core::temp_names::write_whole;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -78,10 +79,8 @@ impl Blocked {
     }
 
     pub fn write(&self, storage: &Path) -> std::io::Result<()> {
-        std::fs::write(
-            storage.join(BLOCKED_FILE),
-            serde_json::to_string_pretty(self).unwrap_or_default(),
-        )
+        let text = serde_json::to_string_pretty(self)?;
+        write_whole(&storage.join(BLOCKED_FILE), text.as_bytes())
     }
 
     pub fn clear(storage: &Path) {
@@ -215,6 +214,10 @@ pub struct Marker {
     /// earlier ones were stopped before they were done.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub checks: u32,
+    /// Kind `binary`: the update is being undone, and why. A start that finds this goes
+    /// on undoing it and checks nothing: the pack in place may be the previous one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoing: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -227,22 +230,20 @@ impl Marker {
     }
 
     pub fn write(&self, storage: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).unwrap_or_default();
         // Whole or not at all: it is the only record of the pack kept for a rollback.
-        let tmp = storage.join(format!("{MARKER_FILE}.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, Self::path(storage))
+        let text = serde_json::to_string_pretty(self)?;
+        write_whole(&Self::path(storage), text.as_bytes())
     }
 
     /// The marker left by the previous run. It stays (it alone names the pack kept for
-    /// a rollback) until [`Marker::clear`]; one that does not read goes at once.
-    pub fn read(storage: &Path) -> Option<Marker> {
-        let text = std::fs::read_to_string(Self::path(storage)).ok()?;
-        let marker = serde_json::from_str(&text).ok();
-        if marker.is_none() {
-            Self::clear(storage);
+    /// a rollback) until [`Marker::clear`]. Err: there is one that does not read; it
+    /// stays as it is, and so does everything it may speak of.
+    pub fn read(storage: &Path) -> std::io::Result<Option<Marker>> {
+        match std::fs::read(Self::path(storage)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        marker
     }
 
     /// The update is settled.
@@ -502,17 +503,18 @@ mod tests {
             pack_root: None,
             reason: None,
             checks: 0,
+            undoing: None,
         };
         m.write(dir.path()).unwrap();
-        let back = Marker::read(dir.path()).unwrap();
+        let back = Marker::read(dir.path()).unwrap().unwrap();
         assert_eq!(back, m);
-        assert!(Marker::read(dir.path()).is_some(), "it stays until settled");
+        assert!(Marker::path(dir.path()).is_file(), "it stays until settled");
         Marker::clear(dir.path());
-        assert!(Marker::read(dir.path()).is_none());
-        // One that does not read is no record of anything.
+        assert_eq!(Marker::read(dir.path()).unwrap(), None);
+        // One that does not read is an error, and stays.
         std::fs::write(Marker::path(dir.path()), "{").unwrap();
-        assert!(Marker::read(dir.path()).is_none());
-        assert!(!Marker::path(dir.path()).exists());
+        assert!(Marker::read(dir.path()).is_err());
+        assert_eq!(std::fs::read(Marker::path(dir.path())).unwrap(), b"{");
         assert!(back.took("0.7.1"));
         assert!(!back.took("0.7.0"));
     }

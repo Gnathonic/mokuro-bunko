@@ -871,10 +871,18 @@ pub fn activate(staging: &Path, root: &Path, name: &str) -> Result<PathBuf> {
     let dest = root.join(name);
     if dest.exists() {
         let old = root.join(bunko_core::temp_names::BACKEND_OLD.name(name));
-        let _ = std::fs::remove_dir_all(&old);
+        // One that a stopped install left stays under a name the next clean-up knows.
+        if old.exists() {
+            bunko_core::temp_names::remove_folder(root, &old)?;
+        }
         std::fs::rename(&dest, &old)?;
-        std::fs::rename(staging, &dest)?;
-        let _ = std::fs::remove_dir_all(&old);
+        if let Err(e) = std::fs::rename(staging, &dest) {
+            let _ = std::fs::rename(&old, &dest);
+            return Err(e.into());
+        }
+        if let Err(e) = bunko_core::temp_names::remove_folder(root, &old) {
+            bunko_core::say_once::warn(&old, "remove", &e, "the next clean-up looks at it again");
+        }
     } else {
         std::fs::rename(staging, &dest)?;
     }

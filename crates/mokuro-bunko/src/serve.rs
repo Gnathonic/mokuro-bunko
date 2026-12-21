@@ -55,11 +55,11 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
         bunko_server::rt::set_background(rt.handle().clone());
         rt.spawn(crate::memory::purge_periodically());
     }
-    // Before anything loads an OCR backend pack (the update probe below, OCR): delete
-    // what a removal left, and honour an older 0.8's removal put off to this start
-    // (crate::pack_removal).
+    // Before anything loads an OCR backend pack (the update probe below, OCR): put a pack
+    // back that a stopped install had moved away, and honour an older 0.8's removal put
+    // off to this start (crate::pack_removal).
     #[cfg(feature = "ocr")]
-    {
+    let (backends, local_on, storages) = {
         let mut library = config.clone();
         if let Some(b) = &args.ocr {
             library.ocr.backend = b.clone();
@@ -72,12 +72,11 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
             library: Some(library),
             reason: String::new(),
         };
-        crate::pack_removal::at_start(
-            &target.backends_dir(),
-            local_on,
-            &crate::ocr_target::storages_here(&config.storage.base_path),
-        );
-    }
+        let backends = target.backends_dir();
+        let storages = crate::ocr_target::storages_here(&config.storage.base_path);
+        crate::pack_removal::at_start(&backends, local_on, &storages);
+        (backends, local_on, storages)
+    };
     let flavor = crate::update_flavor();
     // An automatic update the previous run made: check the new release's OCR backend
     // (a rollback restarts into the previous release and does not return).
@@ -92,8 +91,14 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
                 Ok(())
             }
         });
+    // Whatever stopped installs and earlier releases left, off the way of the start.
     #[cfg(feature = "ocr")]
-    crate::model_prune::at_start(&config.storage.base_path);
+    crate::model_prune::in_background(
+        config.storage.base_path.clone(),
+        backends,
+        local_on,
+        storages,
+    );
     if config.update.auto && bunko_update::InstallKind::detect().can_apply() {
         info!(
             "Automatic updates are on (update.auto): a newer release on the {} channel installs itself when nothing is running",
@@ -248,9 +253,9 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
                     .load(std::sync::atomic::Ordering::SeqCst),
             )
         });
-    // A stop does not wait for an update being installed, but it does for its switch:
-    // held to the end of this process, so that none begins either.
-    let _no_switch = crate::autoupdate::no_switch();
+    // A stop does not wait for an update being installed, but it does for its switch, and
+    // none begins from here on.
+    crate::autoupdate::SWITCHES.close();
     served.and_then(|restart| {
         if restart {
             info!("Restarting into the updated binary");
