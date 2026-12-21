@@ -6,7 +6,6 @@
   const $ = (id) => document.getElementById(id);
   const SECTIONS = ['processor', 'ocr', 'logs', 'doctor', 'update'];
   const loaded = {};
-  let follow = null;
 
   function current() {
     const m = location.pathname.match(/^\/app\/settings\/([a-z-]+)/);
@@ -22,7 +21,7 @@
       if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
     if (push) history.pushState({ section: section }, '', '/app/settings/' + section);
-    if (section !== 'logs' && follow) { follow.stop(); follow = null; $('log-follow').checked = false; }
+    if (section !== 'logs' && following) followLogs(false);
     if (!loaded[section]) {
       loaded[section] = true;
       (LOADERS[section] || (() => {}))();
@@ -176,34 +175,63 @@
   }
 
   // ---- logs -------------------------------------------------------------
-  async function loadLogs() {
-    try {
-      const l = await get('/app/api/logs');
-      $('logs-dirs').textContent = 'From ' + l.dirs.map((d) => d.dir).join(' and ') + '.';
-      const sel = $('log-file');
-      sel.innerHTML = l.files.length
-        ? l.files.map((f) => '<option value="' + esc(f.id) + '">' + esc(f.role + ' · ' + f.name) + ' (' + fmtBytes(f.size) + ')</option>').join('')
-        : '<option value="">No logs yet</option>';
-      if (l.files.length) tail();
-    } catch (e) { $('log-text').textContent = e.message; }
+  // Every read of this section goes through one poll, so one is out at a time. A newer
+  // wish (another log, Refresh, Follow off) stops the older read: it paints nothing then,
+  // not even its error.
+  let logPoll = null;
+  let following = false;
+  let asked = null; // 'list' (then the log) or 'log': asked for by hand, not shown yet
+
+  function readLogs(what) {
+    if (logPoll) logPoll.stop();
+    asked = what;
+    const mine = logPoll = window.mokuroPoll(async (signal) => {
+      const ok = await showLog(signal);
+      if (!following) mine.stop(); // one read was all
+      return ok;
+    }, { every: 3000, first: what ? 0 : 3000, whileHidden: true });
   }
 
-  async function tail(signal) {
-    const id = $('log-file').value;
-    if (!id) return;
+  function followLogs(on) {
+    following = on;
+    $('log-follow').checked = on;
+    if (on) {
+      if (!logPoll || logPoll.stopped) readLogs(null); // else the read that is out goes on
+    } else if (asked) {
+      readLogs(asked); // what the user waits for, read afresh
+    } else if (logPoll) {
+      logPoll.stop();
+    }
+  }
+
+  async function showLog(signal) {
     const pre = $('log-text');
     try {
-      const t = await get('/app/api/logs/tail?lines=400&id=' + encodeURIComponent(id), signal);
-      if ($('log-file').value !== id) return; // another log was picked meanwhile
-      const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-      pre.textContent = t.text || '(empty)';
-      if (atEnd || !pre.dataset.seen) pre.scrollTop = pre.scrollHeight;
-      pre.dataset.seen = '1';
+      if (asked === 'list') await listLogs(signal);
+      const id = $('log-file').value;
+      if (id) {
+        const t = await get('/app/api/logs/tail?lines=400&id=' + encodeURIComponent(id), signal);
+        const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+        pre.textContent = t.text || '(empty)';
+        if (atEnd || !pre.dataset.seen) pre.scrollTop = pre.scrollHeight;
+        pre.dataset.seen = '1';
+      }
+      asked = null;
     } catch (e) {
       if (e.name === 'AbortError') return false;
+      asked = null;
       pre.textContent = e.message;
       return false;
     }
+  }
+
+  async function listLogs(signal) {
+    const l = await get('/app/api/logs', signal);
+    $('logs-dirs').textContent = 'From ' + l.dirs.map((d) => d.dir).join(' and ') + '.';
+    $('log-file').innerHTML = l.files.length
+      ? l.files.map((f) => '<option value="' + esc(f.id) + '">' + esc(f.role + ' · ' + f.name) + ' (' + fmtBytes(f.size) + ')</option>').join('')
+      : '<option value="">No logs yet</option>';
+    asked = 'log';
   }
 
   // ---- update -----------------------------------------------------------
@@ -255,7 +283,7 @@
     } catch (e) { box.checked = !box.checked; showError($('err-update-auto'), e); }
   }
 
-  const LOADERS = { processor: loadProcessor, ocr: loadOcr, logs: loadLogs, doctor: () => {}, update: loadUpdate };
+  const LOADERS = { processor: loadProcessor, ocr: loadOcr, logs: () => readLogs('list'), doctor: () => {}, update: loadUpdate };
 
   document.addEventListener('DOMContentLoaded', async () => {
     // No processor on this machine: its settings have nothing behind them; pairing does.
@@ -279,12 +307,9 @@
     $('p-test').onclick = testProcessor;
     $('p-save').onclick = saveProcessor;
     $('p-start').onclick = startProcessor;
-    $('log-file').onchange = () => { delete $('log-text').dataset.seen; tail(); };
-    $('log-refresh').onclick = loadLogs;
-    $('log-follow').onchange = () => {
-      if (follow) { follow.stop(); follow = null; }
-      if ($('log-follow').checked) follow = window.mokuroPoll(tail, { every: 3000, whileHidden: true });
-    };
+    $('log-file').onchange = () => { delete $('log-text').dataset.seen; readLogs('log'); };
+    $('log-refresh').onclick = () => readLogs('list');
+    $('log-follow').onchange = () => followLogs($('log-follow').checked);
     $('update-check').onclick = loadUpdate;
     $('update-auto-proc').onchange = saveAutoProcessor;
     show(current() || 'processor', false);

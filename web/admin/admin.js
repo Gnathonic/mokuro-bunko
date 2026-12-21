@@ -616,16 +616,16 @@ function apiError(response, data) {
     return error;
 }
 
-// `signal`: a poll's (_static/poll.js). Once it is aborted this throws its reason, also
+// `signal`: a poll's (_static/poll.js). Once it is aborted this throws `signal.why`, also
 // when the answer's body was already on its way: nothing is painted from it.
 async function apiGet(path, signal) {
     try {
         const data = await apiRead(path, signal);
-        if (signal) signal.throwIfAborted();
-        return data;
+        if (!signal || !signal.aborted) return data;
     } catch (e) {
-        throw signal && signal.aborted ? signal.reason : e;
+        if (!signal || !signal.aborted) throw e;
     }
+    throw signal.why;
 }
 
 async function apiRead(path, signal) {

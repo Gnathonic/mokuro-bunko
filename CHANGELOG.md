@@ -15,6 +15,8 @@
   less often while the server does not answer. The catalog's front page no longer waits
   for OCR progress it does not show.
 - **A queue page in a hidden tab no longer keeps growing** in memory.
+- **The app's log view shows the log you picked.** A slow answer for the log picked before,
+  or its error, could replace it.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

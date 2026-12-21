@@ -149,7 +149,7 @@ fn pages_poll_with_the_shared_helper() {
     assert_eq!(
         bare_intervals(
             "setInterval(a, 1);\nwindow.setInterval (b, 1);\nsetInterval\n  (c, 1);\n\
-             x('http://h'); setInterval(d, 1);\nsetInterval(e, 1); // interval ok: repaint only\n\
+             x('http://localhost'); setInterval(d, 1);\nsetInterval(e, 1); // interval ok: repaint only\n\
              // never a setInterval here\n"
         ),
         [1, 2, 3, 5]

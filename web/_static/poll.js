@@ -14,10 +14,13 @@
   'use strict';
 
   // run(signal): one round; its promise ends the round. `signal` is aborted after
-  // `timeout` ms (an Error), or by stop() (an AbortError: nobody waits, show nothing).
+  // `timeout` ms or by stop(). `signal.why` is then the error to throw: an Error after
+  // the timeout, an AbortError after stop() (nobody waits, show nothing). It stands in
+  // for `signal.reason`, which many browsers in use do not have.
   // options: `every` ms between rounds, or a function giving it; `first` ms before the
   // first one (default `every`); `when()`: false skips a round; `whileHidden: true`;
-  // `timeout` ms (default 2 minutes: long enough for a slow connection); `maxEvery` ms, the longest wait after failures.
+  // `timeout` ms (default 2 minutes: long enough for a slow connection); `maxEvery` ms,
+  // the longest wait after failures.
   window.mokuroPoll = function (run, options) {
     let timer = null;
     let out = null; // the AbortController of the round that is out
@@ -37,15 +40,28 @@
       return failures ? Math.max(ms, Math.min(ms * Math.pow(2, failures), options.maxEvery || 60000)) : ms;
     }
 
+    function end(which, why) {
+      if (which.signal.aborted) return;
+      which.signal.why = why;
+      which.abort();
+    }
+
+    // Without AbortController a request runs on; the readers still drop its answer.
+    function controller() {
+      if (window.AbortController) return new AbortController();
+      const signal = { aborted: false };
+      return { signal: signal, abort: () => { signal.aborted = true; } };
+    }
+
     async function round() {
       if (handle.stopped || out) return;
       clearTimeout(timer);
       missed = hidden();
       if (missed) return; // armed again when the page is shown
       if (options.when && !options.when()) { arm(every()); return; }
-      const mine = new AbortController();
+      const mine = controller();
       out = mine;
-      const limit = setTimeout(() => mine.abort(new Error('no answer from the server')), options.timeout || 120000);
+      const limit = setTimeout(() => end(mine, new Error('no answer from the server')), options.timeout || 120000);
       let ok;
       try {
         ok = (await run(mine.signal)) !== false;
@@ -68,7 +84,7 @@
         handle.stopped = true;
         clearTimeout(timer);
         document.removeEventListener('visibilitychange', shown);
-        if (out) out.abort();
+        if (out) end(out, new DOMException('stopped', 'AbortError'));
       },
       // A round now, unless one is out.
       now: round,

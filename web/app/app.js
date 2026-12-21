@@ -10,8 +10,8 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  // `signal`: a poll's (_static/poll.js). Once it is aborted this throws its reason,
-  // also when the answer's body was already on its way.
+  // `signal`: a poll's (_static/poll.js). Once it is aborted this throws
+  // `signal.why`, also when the answer's body was already on its way.
   async function api(method, path, body, signal) {
     const opts = { method: method, headers: {}, signal: signal };
     if (body !== undefined) {
@@ -22,19 +22,19 @@
     try {
       resp = await fetch(path, opts);
     } catch (e) {
-      if (signal && signal.aborted) throw signal.reason; // stopped or timed out: the app may well run
+      if (signal && signal.aborted) throw signal.why; // stopped or timed out: the app may well run
       throw new Error('This app is not running any more. Start it again from the tray or with `mokuro-bunko gui`.');
     }
     let data = {};
     try {
       data = await resp.json();
     } catch (_) {
-      if (signal && signal.aborted) throw signal.reason;
+      if (signal && signal.aborted) throw signal.why;
       // A read that broke off is not an empty answer.
       if (method === 'GET' && resp.ok) throw new Error('The answer broke off.');
       data = {};
     }
-    if (signal) signal.throwIfAborted();
+    if (signal && signal.aborted) throw signal.why;
     if (!resp.ok) {
       const err = new Error(data.error || ('HTTP ' + resp.status));
       err.status = resp.status;

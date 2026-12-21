@@ -16,8 +16,8 @@ const T0 = Date.UTC(2026, 0, 1);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 
 /** Until `check()` holds. A limit in real time, so a page that never gets there fails. */
-async function until(check, what) {
-    const end = Date.now() + 10_000;
+async function until(check, what, limit = 10_000) {
+    const end = Date.now() + limit;
     for (;;) {
         if (await check()) return;
         if (Date.now() > end) throw new Error('never happened: ' + what);
@@ -28,9 +28,11 @@ async function until(check, what) {
 /** One request the page made. A test answers it now, or keeps it and answers later. */
 class Call {
     constructor(req, res) {
-        Object.assign(this, { path: new URL(req.url, 'http://x').pathname, req, res, open: true, held: null });
-        this.closed = new Promise((resolve) => res.on('close', () => { this.open = false; resolve(); }));
+        Object.assign(this, { path: new URL(req.url, 'http://localhost').pathname, req, res, open: true, held: null });
+        res.on('close', () => { this.open = false; });
     }
+    /** Answered, or given up by the page. */
+    closed(limit) { return until(() => !this.open, `the page ends its request for ${this.path}`, limit); }
     json(value, status = 200) {
         if (!this.res.headersSent) this.res.writeHead(status, { 'Content-Type': 'application/json' });
         this.held = null;
@@ -53,12 +55,40 @@ class Call {
 
 const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
 
-/** `url` on a page whose clock the test moves; `api(call)` answers what is not a file. */
-async function open(url, api) {
+/**
+ * The page's clock at T0, standing still. It runs from install() until pauseAt(), which
+ * refuses a time already past: hence the hour between them. `gap`: ms lost there.
+ */
+async function standStill(page, gap = 0) {
+    await page.clock.install({ time: T0 - 3_600_000 });
+    if (gap) await page.clock.fastForward(gap);
+    await page.clock.pauseAt(T0);
+}
+
+/** What browsers without abort reasons, or without AbortController, do not have. */
+const OLDER = {
+    'no abort reasons': () => {
+        delete AbortSignal.prototype.throwIfAborted;
+        delete AbortSignal.prototype.reason;
+        const abort = AbortController.prototype.abort;
+        AbortController.prototype.abort = function () { abort.call(this); };
+    },
+    'no AbortController': () => {
+        delete window.AbortController;
+        const real = window.fetch;
+        window.fetch = (url, options) => real(url, { ...options, signal: undefined }); // not known there
+    },
+};
+
+/**
+ * `url` on a page whose clock the test moves; `api(call)` answers what is not a file.
+ * `before` runs in the page ahead of its scripts.
+ */
+async function open(url, api, before) {
     const calls = [];
     const events = new Set();
     const server = http.createServer((req, res) => {
-        const at = new URL(req.url, 'http://x').pathname;
+        const at = new URL(req.url, 'http://localhost').pathname;
         const asset = at.replace(/^\/_admin/, '/admin').replace(/^\/app\/settings\/.*/, '/app/settings.html');
         const file = path.join(web, asset + (path.extname(asset) ? '' : '/index.html'));
         const wanted = req.headers['sec-fetch-dest'];
@@ -85,8 +115,8 @@ async function open(url, api) {
     page.setDefaultTimeout(10_000);
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
-    await page.clock.install({ time: T0 - 100 });
-    await page.clock.pauseAt(T0);
+    await standStill(page);
+    if (before) await page.addInitScript(before);
     await page.addInitScript(() => {
         let hidden = false;
         Object.defineProperty(document, 'hidden', { get: () => hidden, configurable: true });
@@ -118,9 +148,9 @@ async function open(url, api) {
             }
         },
         /** Move on until `done()`, at most `seconds`. */
-        async passUntil(done, seconds, step = 1) {
+        async passUntil(done, what, seconds, step = 1) {
             for (let t = 0; !done(); t += step) {
-                assert.ok(t < seconds, `not within ${seconds} s`);
+                assert.ok(t < seconds, `not within ${seconds} s of the page's time: ${what}`);
                 await p.pass(step, step);
             }
         },
@@ -216,7 +246,7 @@ const tests = {
             const first = p.last(at);
             const shown = await toasts();
             await p.page.evaluate(() => openTab('users'));
-            await first.closed;
+            await first.closed();
             await p.pass(60);
             assert.equal(p.count(at), before + 1, `${tab}: polled on after it was left`);
             assert.equal(await toasts(), shown, `${tab}: leaving it was shown as an error`);
@@ -229,7 +259,7 @@ const tests = {
         const p = await open('/_admin#users', (call) => {
             if (call.path === '/_admin/api/machine/jobs') return call.json({ id: 'j1', title: 'Job', state: 'running', output: [], next: 0 }), true;
             if (call.path !== at) return false;
-            const from = Number(new URL(call.req.url, 'http://x').searchParams.get('from'));
+            const from = Number(new URL(call.req.url, 'http://localhost').searchParams.get('from'));
             return call.json({ id: 'j1', state: 'running', output: ['line ' + from], next: from + 1 }), true;
         });
         await p.page.evaluate(() => machineJob('diagnostics'));
@@ -258,7 +288,8 @@ const tests = {
             Object.defineProperty(Element.prototype, '_job', { get() { note(this); return this.job$; }, set(v) { this.job$ = v; } });
         });
         await p.hide(true);
-        for (const rounds = n + 30; n < rounds;) await p.pass(30, 30);
+        const enough = n + 30;
+        await p.passUntil(() => n >= enough, '30 more renders', 1800, 30);
         await p.page.evaluate(() => { window.setHidden(false); window.seen.clear(); });
         await p.page.clock.runFor(250);
         const [gone, here] = await p.page.evaluate(() => {
@@ -286,7 +317,7 @@ const tests = {
             const read = p.last(at);
             await p.listening();
             p.event('status', live);
-            await read.closed;
+            await read.closed();
             await p.idle();
             assert.equal(await p.text('dash-state'), 'Working', hold);
             assert.equal(await p.text('dash-live'), 'live', hold);
@@ -310,7 +341,7 @@ const tests = {
         assert.equal(await q.text('dash-state'), 'Working');
         answer = (call) => call.breakOff();
         const n = q.count(at);
-        await q.passUntil(() => q.count(at) === n + 3, 20);
+        await q.passUntil(() => q.count(at) === n + 3, 'three more reads', 20);
         // Each wait counts from the answer, which came within the step the read began in.
         const times = await q.when(at);
         for (const [i, wait] of [2, 4, 8].entries()) {
@@ -321,23 +352,133 @@ const tests = {
         assert.match(await q.text('dash-error'), /broke off/);
         // One that never comes is not "the app is not running".
         answer = (call) => call.hold();
-        await q.passUntil(() => q.out(at) === 1, 20);
+        await q.passUntil(() => q.out(at) === 1, 'a read that is held', 20);
         const read = q.last(at);
-        await q.passUntil(() => !read.open, 130, 10);
+        await q.passUntil(() => !read.open, 'the read is given up', 130, 10);
         await q.idle();
         assert.match(await q.text('dash-error'), /no answer/);
         await q.close();
     },
 
-    async 'app log: one read at a time, none painted once it is not followed'() {
+    async 'dashboard: polls until the first live status, and not after it'() {
+        const at = '/control/status';
+        const p = await open('/app/dashboard.html', (call) => call.path === at && (call.json({ role: 'server', state: 'idle' }), true));
+        await p.listening();
+        await p.page.clock.runFor(10);
+        await p.idle();
+        assert.equal(p.count(at), 1, 'one read on opening');
+        await p.pass(7);
+        assert.equal(p.count(at), 4, 'every two seconds without a live status');
+        p.event('status', { role: 'server', state: 'working' });
+        await until(async () => (await p.text('dash-live')) === 'live', 'the live status');
+        await p.pass(20);
+        assert.equal(p.count(at), 4, 'polls beside the live status');
+        await p.close();
+    },
+
+    async 'older browsers: reads paint, a stop is silent, a timeout says so, and the next answer paints'() {
+        const at = '/control/status';
+        for (const [name, before] of Object.entries(OLDER)) {
+            let answer = (call) => call.json({ role: 'server', state: 'working' });
+            const p = await open('/app/dashboard.html', (call) => (call.path === at ? (answer(call), true) : false), before);
+            const error = () => p.text('dash-error');
+            await p.pass(1);
+            assert.deepEqual([await p.text('dash-state'), await error()], ['Working', ''], name);
+            // Stopped by the live status while the body is on its way.
+            answer = (call) => call.holdBody();
+            await p.passUntil(() => p.out(at) === 1, 'a read that is held', 5);
+            const read = p.last(at);
+            await p.listening();
+            p.event('status', { role: 'server', state: 'paused' });
+            await until(async () => (await p.text('dash-live')) === 'live', 'the live status');
+            if (name === 'no AbortController') read.res.end('"role":"server","state":"error"}');
+            await read.closed();
+            read.held = null;
+            await p.idle();
+            assert.deepEqual([await p.text('dash-state'), await error()], ['Paused', ''], name);
+            // Polls again once the stream breaks; the answer never comes.
+            answer = (call) => call.hold();
+            p.drop();
+            await until(async () => (await p.text('dash-live')) !== 'live', 'the page sees the stream break');
+            await p.passUntil(() => p.out(at) === 1, 'a read that is held', 5);
+            const late = p.last(at);
+            await p.pass(130, 10);
+            // Without AbortController the request itself cannot be ended.
+            if (name === 'no AbortController') { late.json({ role: 'server', state: 'error' }); await p.idle(); }
+            await late.closed();
+            assert.match(await error(), /no answer/, name);
+            assert.equal(await p.text('dash-state'), 'Paused', name);
+            answer = (call) => call.json({ role: 'server', state: 'working' });
+            for (const held of p.calls(at)) if (held.open) held.json({ role: 'server', state: 'working' });
+            await p.pass(12);
+            assert.deepEqual([await p.text('dash-state'), await error()], ['Working', ''], name);
+            assert.deepEqual(p.errors, [], name);
+            await p.close();
+        }
+        // The admin panel has a reader of its own.
+        const storage = '/_admin/api/storage';
+        for (const [name, before] of Object.entries(OLDER)) {
+            let answer = (call) => call.json({ backend: 'local', provider: 'local' });
+            const p = await open('/_admin#overview', (call) => (call.path === storage ? (answer(call), true) : false), before);
+            await p.page.evaluate(() => { window.said = []; showToast = (text) => window.said.push(text); });
+            const said = () => p.page.evaluate(() => window.said.filter((t) => t.startsWith('Storage')));
+            await p.pass(1);
+            assert.equal(await p.text('st-provider'), 'This computer', name);
+            answer = (call) => call.holdBody();
+            await p.passUntil(() => p.out(storage) === 1, 'a read that is held', 12);
+            const read = p.last(storage);
+            await p.page.evaluate(() => openTab('status'));
+            if (name === 'no AbortController') { read.held = null; read.res.end('}'); }
+            await read.closed();
+            await p.pass(1);
+            assert.deepEqual(await said(), [], name);
+            // Back on the tab: no answer in time, then one.
+            answer = (call) => call.hold();
+            await p.page.evaluate(() => { document.getElementById('st-provider').textContent = '-'; openTab('overview'); });
+            await p.pass(1);
+            const late = p.last(storage);
+            await p.pass(120, 10);
+            if (name === 'no AbortController') { late.json({ backend: 'folder' }); await p.idle(); }
+            await late.closed();
+            assert.deepEqual(await said(), ['Storage: no answer from the server'], name);
+            assert.equal(await p.text('st-provider'), '-', name);
+            answer = (call) => call.json({ backend: 'local', provider: 'local' });
+            await p.pass(20);
+            assert.equal(await p.text('st-provider'), 'This computer', name);
+            await p.close();
+        }
+    },
+
+    async 'app log: one read at a time, and only the newest wish paints'() {
         const at = '/app/api/logs/tail';
-        let answer = (call) => call.json({ text: 'good' });
-        const p = await open('/app/settings/logs', (call) => {
-            if (call.path === '/app/api/info') return call.json({ role: 'processor', nav: [] }), true;
-            if (call.path === '/app/api/logs') return call.json({ dirs: [], files: [{ id: 'a', role: 'r', name: 'n', size: 1 }] }), true;
-            return call.path === at ? (answer(call), true) : false;
-        });
-        await until(async () => (await p.text('log-text')) === 'good', 'the log');
+        const list = '/app/api/logs';
+        const files = [{ id: 'a', role: 'r', name: 'A', size: 1 }, { id: 'b', role: 'r', name: 'B', size: 1 }];
+        const id = (call) => new URL(call.req.url, 'http://localhost').searchParams.get('id');
+        const good = (call) => call.json({ text: 'log ' + id(call) });
+        let answer = good;
+        let answerList = (call) => call.json({ dirs: [], files });
+        let out = [];
+        let most = 0;
+        const start = () => {
+            most = 0;
+            return open('/app/settings/logs', (call) => {
+                if (call.path === '/app/api/info') return call.json({ role: 'processor', nav: [] }), true;
+                if (call.path === list) return answerList(call), true;
+                if (call.path !== at) return false;
+                out = out.filter((c) => c.open).concat(call);
+                most = Math.max(most, out.length);
+                return answer(call), true;
+            });
+        };
+        const text = (p) => p.text('log-text');
+        const pick = (p, log) => p.page.selectOption('#log-file', log);
+
+        // Follow off ends the read that is out.
+        let p = await start();
+        await p.pass(1);
+        assert.equal(await text(p), 'log a');
+        await p.pass(10);
+        assert.equal(p.count(at), 1, 'read again without Follow');
         for (const hold of ['hold', 'holdBody']) {
             answer = (call) => call[hold]();
             const before = p.count(at);
@@ -346,13 +487,93 @@ const tests = {
             assert.equal(p.count(at), before + 1, hold);
             const read = p.last(at);
             await p.page.uncheck('#log-follow');
-            await read.closed;
-            await p.idle();
-            assert.equal(await p.text('log-text'), 'good', hold);
+            await read.closed();
             await p.pass(10);
+            assert.equal(await text(p), 'log a', hold);
             assert.equal(p.count(at), before + 1, hold);
         }
+
+        // Another log is read at once, whatever the older read does then.
+        for (const late of [(call) => call.json({ error: 'late' }, 500), (call) => call.json({ text: 'late' }), () => {}]) {
+            answer = (call) => (id(call) === 'a' ? call.hold() : good(call));
+            await p.page.check('#log-follow');
+            await p.passUntil(() => p.out(at) === 1, 'a read of A that is held', 10);
+            const old = p.last(at);
+            await pick(p, 'b');
+            const before = p.count(at);
+            await p.pass(0.01, 0.01);
+            assert.equal(await text(p), 'log b');
+            late(old);
+            await old.closed();
+            await p.idle();
+            assert.equal(await text(p), 'log b');
+            await p.pass(130, 10); // past the old read's limit too
+            assert.equal(await text(p), 'log b');
+            assert.ok(p.count(at) >= before + 13, 'B is followed');
+            // A, B, A: the first read of A is as old as B's.
+            answer = (call) => call.hold();
+            await pick(p, 'a');
+            await p.pass(0.01, 0.01);
+            const first = p.last(at);
+            await pick(p, 'b');
+            await p.pass(0.01, 0.01);
+            const second = p.last(at);
+            answer = (call) => call.json({ text: 'log a, new' });
+            await pick(p, 'a');
+            late(first);
+            late(second);
+            await p.pass(0.01, 0.01);
+            await Promise.all([first.closed(), second.closed()]);
+            await p.idle();
+            assert.equal(await text(p), 'log a, new');
+            await p.page.uncheck('#log-follow');
+        }
+        // A refresh that is overtaken shows neither its list nor its error.
+        answer = good;
+        answerList = (call) => call.hold();
+        await p.page.click('#log-refresh');
+        await p.pass(0.01, 0.01);
+        const refresh = p.last(list);
+        await pick(p, 'b');
+        refresh.json({ error: 'late' }, 500);
+        await p.pass(1);
+        await refresh.closed();
+        await p.idle();
+        assert.equal(await text(p), 'log b');
+        assert.equal(most, 1, 'reads out at once');
         assert.deepEqual(p.errors, []);
+        await p.close();
+
+        // The first read is still out: Follow does not start a second one beside it.
+        answerList = (call) => call.json({ dirs: [], files });
+        answer = (call) => call.hold();
+        p = await start();
+        await p.pass(1);
+        await p.page.check('#log-follow');
+        await p.pass(5);
+        assert.equal(p.count(at), 1, 'a read beside the first');
+        const old = p.last(at);
+        answer = good;
+        await p.page.uncheck('#log-follow');
+        old.json({ text: 'late' });
+        await old.closed();
+        await p.pass(10);
+        // Read afresh, once: nothing was shown yet.
+        assert.equal(await text(p), 'log a');
+        assert.equal(p.count(at), 2);
+        assert.equal(most, 1, 'reads out at once');
+        await p.close();
+    },
+
+    async 'this script: a lost moment, a request left open and a count that stands still'() {
+        const context = await browser.newContext();
+        await standStill(await context.newPage(), 60_000);
+        await context.close();
+        const p = await open('/_admin#users', (call) => call.path === '/held' && (call.hold(), true));
+        await p.page.evaluate(() => { fetch('/held').catch(() => {}); });
+        await until(() => p.count('/held') === 1, 'the request');
+        await assert.rejects(p.last('/held').closed(50), /never happened: the page ends its request/);
+        await assert.rejects(p.passUntil(() => false, 'more renders', 3), /not within 3 s .*more renders/);
         await p.close();
     },
 
@@ -376,7 +597,7 @@ const tests = {
             window.why = [];
             window.poll = mokuroPoll((signal) => new Promise((_, reject) => {
                 window.at.push(Date.now());
-                signal.addEventListener('abort', () => { window.why.push(signal.reason.name); reject(signal.reason); });
+                signal.addEventListener('abort', () => { window.why.push(signal.why.name); reject(signal.why); });
             }), { every: 1000, timeout: 5000 });
         });
         await p.pass(5);
