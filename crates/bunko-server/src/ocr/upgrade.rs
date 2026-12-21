@@ -352,13 +352,14 @@ impl Install<'_> {
     }
 }
 
-/// The upgrade's staging file beside `path`.
-fn tmp_beside(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(bunko_dav::leftovers::ocr_upgrade_name(&name))
+/// `.<name>.<what>.tmp` beside `path`.
+fn tmp_beside(path: &Path, what: &str) -> PathBuf {
+    path.with_file_name(format!(
+        ".{}.{what}.tmp",
+        path.file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ))
 }
 
 /// The census over the library's bare files, cached against each file's stat.
@@ -1186,7 +1187,9 @@ impl Upgrade {
         };
         let intent = WriteIntent::new(mode_of, Origin::Upgrade, Durability::Sync);
         let installed = match install {
-            Install::Direct(bytes) => stage_and_publish(&tmp_beside(bare), bare, bytes, &intent),
+            Install::Direct(bytes) => {
+                stage_and_publish(&tmp_beside(bare, "upgrade"), bare, bytes, &intent)
+            }
             Install::Generated(new) => super::collect::move_into_place(new, bare, &intent),
         };
         installed.map_err(|e| SwapError {

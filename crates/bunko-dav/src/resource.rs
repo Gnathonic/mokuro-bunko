@@ -323,8 +323,6 @@ pub struct Roots {
     pub library: PathBuf,
     pub users: PathBuf,
     pub history: crate::HistoryLimits,
-    /// Every correction overlay of one account together ([`crate::DavConfig`]).
-    pub max_edits_bytes: u64,
 }
 
 impl Roots {
@@ -1101,34 +1099,25 @@ impl Roots {
     /// Bytes stored in `caller`'s history tree (small: one account's event logs).
     /// Blocking.
     pub fn history_bytes(&self, caller: Caller<'_>) -> u64 {
+        fn walk(dir: &Path) -> u64 {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return 0;
+            };
+            let mut total = 0;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                match fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_dir() => total += walk(&path),
+                    Ok(m) => total += m.len(),
+                    Err(_) => {}
+                }
+            }
+            total
+        }
         self.user_base(caller)
-            .map(|base| tree_bytes(&base.join(reader_tree::HISTORY_DIR)))
+            .map(|base| walk(&base.join(reader_tree::HISTORY_DIR)))
             .unwrap_or(0)
     }
-
-    /// `username`'s overlay folder, when `dest` (a correction's file) is in it: what is
-    /// written there counts towards [`Self::max_edits_bytes`]. The cloud-root owner's
-    /// corrections are files of the library.
-    pub fn edits_holding(&self, username: Option<&str>, dest: &Path) -> Option<PathBuf> {
-        crate::personal::edits_base(&self.users, username?).filter(|base| dest.starts_with(base))
-    }
-}
-
-/// The bytes stored below `dir`. Blocking.
-pub(crate) fn tree_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.is_dir() => total += tree_bytes(&path),
-            Ok(m) => total += m.len(),
-            Err(_) => {}
-        }
-    }
-    total
 }
 
 #[cfg(test)]
@@ -1278,7 +1267,6 @@ mod tests {
             library: base.join("library"),
             users: base.join("users"),
             history: Default::default(),
-            max_edits_bytes: crate::personal::MAX_EDITS_BYTES,
         };
         let alice = Caller {
             username: "alice",
@@ -1344,7 +1332,6 @@ mod tests {
             library: base.join("library"),
             users: base.join("users"),
             history: Default::default(),
-            max_edits_bytes: crate::personal::MAX_EDITS_BYTES,
         };
         let rel = |p: &str| roots.personal(p).map(|f| f.rel);
         assert_eq!(

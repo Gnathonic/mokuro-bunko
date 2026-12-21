@@ -288,13 +288,14 @@ pub fn move_into_place(from: &Path, to: &Path, intent: &WriteIntent) -> std::io:
     if refused_now(&first) || bunko_store::is_conflict(&first) || !fs::is_file(from) {
         return Err(first);
     }
-    let name = to
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = to.with_file_name(bunko_dav::leftovers::ocr_result_name(&name));
-    // A copy the disk has no room for leaves its first part.
-    if let Err(e) = fs::copy(from, &tmp).and_then(|_| fs::publish(&tmp, to, intent)) {
+    let tmp = to.with_file_name(format!(
+        ".{}.part",
+        to.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    fs::copy(from, &tmp)?;
+    if let Err(e) = fs::publish(&tmp, to, intent) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }

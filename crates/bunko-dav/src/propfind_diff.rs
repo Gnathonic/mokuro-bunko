@@ -450,7 +450,6 @@ fn root_listing_and_lookup_allocate_less() {
         library: library.clone(),
         users: library.clone(),
         history: Default::default(),
-        max_edits_bytes: crate::personal::MAX_EDITS_BYTES,
     };
     let ctx = PropCtx {
         caller: None,

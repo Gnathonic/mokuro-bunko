@@ -3,7 +3,8 @@
 //! can hold what OCR spools at once, how the credentials file is protected, a local
 //! series named like the reader's reading history (0.8), names a local library holds in
 //! two spellings (case variants, which only a case-sensitive disk can hold), and files
-//! the filename fold ties to a volume that sidecar names rule v1 does not give it.
+//! the filename fold ties to a volume that sidecar names rule v1 does not give it, and
+//! what may be left of uploads that were cut short.
 //! Offline: no provider is asked.
 
 use std::path::Path;
@@ -12,6 +13,7 @@ use bunko_remote::disk::{DiskSpace, OsDisk};
 
 use bunko_core::Config;
 use bunko_core::config::LibraryBackend;
+use bunko_dav::leftovers;
 
 use super::connect::{pairing_label, provider_name};
 
@@ -96,11 +98,7 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
             None,
         ));
         out.extend(case_variant_rows(&config.storage.layout().library()));
-        out.extend(leftover_row(&config.storage.layout()));
-        out.extend(corrections_row(
-            &config.storage.layout().library(),
-            &config.storage.layout().users(),
-        ));
+        out.extend(leftovers_row(&config.storage.layout()));
         out.extend(credentials_row(&config.storage.layout().cloud_dir()));
         return out;
     }
@@ -108,7 +106,7 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     let offline = super::describe_offline(config);
     let name = provider_name(lib.backend);
     let mut out = Vec::new();
-    out.extend(leftover_row(&config.storage.layout()));
+    out.extend(leftovers_row(&config.storage.layout()));
     if lib.backend == LibraryBackend::Folder {
         out.extend(folder_rows(config, &offline));
         let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
@@ -170,72 +168,30 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     out
 }
 
-/// Temporary files a write that was cut short left behind
-/// ([`bunko_dav::leftovers`]): those the next start removes, and those that are the
-/// owner's to delete, by path.
-fn leftover_row(layout: &bunko_core::StorageLayout) -> Option<Row> {
-    use bunko_dav::leftovers::{Inventory, in_library, in_users};
-    let (library, users) = (layout.library(), layout.users());
-    let mut left = in_users(&users);
+/// Files that may be left over from uploads that were cut short, on this disk: the
+/// accounts' own, and the library's when it is here (nothing but a finished file reaches
+/// another kind). They are the owner's to look at: nothing is removed. Blocking.
+pub fn leftovers_row(layout: &bunko_core::StorageLayout) -> Option<Row> {
+    let mut roots = vec![layout.users()];
     if !layout.cloud_library() {
-        left.extend(in_library(&library));
+        roots.push(layout.library());
     }
+    let left = leftovers::find(&roots, std::time::SystemTime::now());
     if left.is_empty() {
         return None;
     }
-    let recorded = Inventory::new(layout.unfinished(), library, users).recorded();
-    let (ours, unsure): (Vec<_>, Vec<_>) =
-        left.iter().partition(|l| Inventory::removes(l, &recorded));
-    let mb = |bytes: u64| format!("{:.1} MB", bytes as f64 / 1e6);
-    let mut hint = Vec::new();
-    if !ours.is_empty() {
-        hint.push(format!(
-            "Bunko removes {} of them when it next starts.",
-            ours.len()
-        ));
-    }
-    if !unsure.is_empty() {
-        const SHOWN: usize = 20;
-        let mut paths: Vec<String> = unsure
-            .iter()
-            .take(SHOWN)
-            .map(|l| format!("{} ({})", l.path.display(), mb(l.size)))
-            .collect();
-        if unsure.len() > SHOWN {
-            paths.push(format!("and {} more", unsure.len() - SHOWN));
-        }
-        hint.push(format!(
-            "Bunko cannot be sure these are its own and leaves them; delete those that are not yours: {}.",
-            paths.join(", ")
-        ));
-    }
+    let hint = match left.count {
+        0 => left.listed(),
+        _ => format!(
+            "Bunko does not remove them: check each one before you delete it. {}",
+            left.listed()
+        ),
+    };
     Some(row(
         Verdict::Info,
-        "Leftover files",
-        format!(
-            "{} temporary file(s) of writes that were cut short ({})",
-            left.len(),
-            mb(left.iter().map(|l| l.size).sum())
-        ),
-        Some(hint.join(" ")),
-    ))
-}
-
-/// Corrections kept for volumes the library no longer lists.
-fn corrections_row(library: &Path, users: &Path) -> Option<Row> {
-    let left = bunko_dav::corrections_without_volume(library, users);
-    let (user, rel) = left.first()?;
-    Some(row(
-        Verdict::Info,
-        "Corrections without a volume",
-        format!(
-            "{} file(s), for example {user}'s {rel}: the volume was deleted or renamed outside Bunko",
-            left.len()
-        ),
-        Some(format!(
-            "They are used again once a volume of that name is back. Those you do not need can be deleted from {}.",
-            users.join("<account>").join(bunko_dav::EDITS_DIR).display()
-        )),
+        "Interrupted uploads",
+        format!("{} may be left over from interrupted uploads", left.total()),
+        Some(hint),
     ))
 }
 
@@ -957,56 +913,42 @@ mod tests {
         c
     }
 
-    /// What a hard stop left is counted, with an older Bunko's cover files; a library
-    /// with neither has no such row.
+    /// What a hard stop may have left is named with its size, and left where it is; an
+    /// upload in progress is not one, and a library without any has no such row.
     #[test]
     #[allow(clippy::disallowed_methods)]
-    fn leftover_files_are_reported() {
+    fn possible_leftovers_of_uploads_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let c = cloud_config(dir.path(), LibraryBackend::Local);
-        let series = dir.path().join("library/S");
-        bunko_store::fs::create_dir_all(&series).unwrap();
-        bunko_store::fs::create_dir_all(dir.path().join("users/ann/edits/S")).unwrap();
-        bunko_store::fs::write(series.join("V.cbz"), "x").unwrap();
-        let labels = |c: &Config| checks(c).iter().map(|r| r.label).collect::<Vec<_>>();
-        assert!(!labels(&c).contains(&"Leftover files"));
-        for path in [
-            series.join(".V.cbz.upload-0123456789ab.tmp"),
+        let left = [
+            dir.path().join("library/S/.V.cbz.upload-0123456789ab.tmp"),
             dir.path()
                 .join("users/ann/.goals.json.upload-0123456789ab.tmp"),
-        ] {
-            bunko_store::fs::write(&path, vec![0u8; 1_500_000]).unwrap();
-            let file = std::fs::File::options().write(true).open(&path).unwrap();
-            let age = 2 * bunko_dav::leftovers::LEFTOVER_AGE;
+        ];
+        let row = || {
+            let mut rows = checks(&c).into_iter();
+            rows.find(|r| r.label == "Interrupted uploads")
+        };
+        for path in &left {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0u8; 1_500_000]).unwrap();
+        }
+        assert_eq!(row(), None);
+        for path in &left {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let age = 2 * leftovers::LEFTOVER_AGE;
             file.set_modified(std::time::SystemTime::now() - age)
                 .unwrap();
         }
-        bunko_store::fs::write(dir.path().join("users/ann/edits/S/W.edit.mokuro"), "{}").unwrap();
-        let layout = c.storage.layout();
-        bunko_dav::leftovers::Inventory::new(layout.unfinished(), layout.library(), layout.users())
-            .record(
-                &layout
-                    .users()
-                    .join("ann/.goals.json.upload-0123456789ab.tmp"),
-            )
-            .keep();
-        let rows = checks(&c);
-        let left = rows.iter().find(|r| r.label == "Leftover files").unwrap();
-        assert_eq!(left.verdict, Verdict::Info);
-        assert!(left.detail.contains("2 temporary file(s)"), "{left:?}");
-        assert!(left.detail.contains("(3.0 MB)"), "{left:?}");
-        let hint = left.hint.as_deref().unwrap();
-        assert!(hint.contains("removes 1 of them"), "{hint}");
-        let unsure = series.join(".V.cbz.upload-0123456789ab.tmp");
-        assert!(
-            hint.contains(&format!("{} (1.5 MB)", unsure.display())),
-            "{hint}"
-        );
-        let edits = rows
-            .iter()
-            .find(|r| r.label == "Corrections without a volume")
-            .unwrap();
-        assert!(edits.detail.contains("ann's S/W.edit.mokuro"), "{edits:?}");
+        let r = row().unwrap();
+        assert_eq!(r.verdict, Verdict::Info);
+        assert!(r.detail.starts_with("2 file(s) (3.0 MB) may be"), "{r:?}");
+        let hint = r.hint.unwrap();
+        for path in &left {
+            let named = format!("{} (1.5 MB)", path.display());
+            assert!(hint.contains(&named), "{hint}");
+            assert!(path.exists());
+        }
     }
 
     #[test]

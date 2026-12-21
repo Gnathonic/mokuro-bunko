@@ -115,7 +115,6 @@ base_path/
 │   │   └── series.json                  # compiled by the server
 │   └── catalog.json                     # compiled by the server
 ├── inbox/                   # Legacy 0.5 directory: created and must be writable, but unused
-├── unfinished/              # One small record per upload being written, so a start can remove what a power cut left
 ├── users/                   # Per-user reading progress
 │   └── alice/volume-data.json, profiles.json, goals.json, positions.json,
 │       history/<device>/…   # reading history (≤ 16 MiB a file, 256 MiB an account)

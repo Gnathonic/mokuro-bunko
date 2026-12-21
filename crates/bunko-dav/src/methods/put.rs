@@ -313,10 +313,7 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     let history_base = history
         .and_then(|_| req.ctx.caller())
         .and_then(|caller| inner.roots.user_base(caller));
-    let edits = personal
-        .then(|| inner.roots.edits_holding(user, &dest))
-        .flatten();
-    let _history_writer = match history_base.or(edits.clone()) {
+    let _history_writer = match history_base {
         Some(base) => Some(inner.history_writers.lock(base).await),
         None => None,
     };
@@ -371,13 +368,6 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
         (before, None)
     };
     let existed_before = before.is_some();
-    let caps = match edits {
-        Some(edits) => {
-            let replaced = before.as_ref().map_or(0, |m| m.len());
-            Some(edits_caps(inner, edits, expected, replaced).await?)
-        }
-        None => caps,
-    };
     // A stated length is checked against the store's free-space floor before the
     // body is read (without one, the publish checks once the bytes are in). With no
     // remote store mounted there is nothing to ask, so no blocking hop either.
@@ -395,7 +385,6 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     } else {
         Staging::create(&dest, expected, digest).await?
     };
-    staging.put_on_record(&inner.inventory).await?;
     // Admitted by a series owner rule: asked again under this path's write lock, once
     // the body is in, so an archive that landed meanwhile and governs it refuses it.
     if let Some(recheck) = req.ctx.ownership_recheck.clone() {
@@ -579,14 +568,13 @@ fn layer_too_large() -> Rejection {
 
 /// The limits a reading-history PUT is held to: the file cap, and the room left in the
 /// account's tree (its total minus the file being replaced).
-struct TreeCaps {
-    what: &'static str,
+struct HistoryCaps {
     max_file: u64,
     room: u64,
     max_total: u64,
 }
 
-impl TreeCaps {
+impl HistoryCaps {
     fn check(&self, size: u64) -> Result<(), Rejection> {
         if size > self.max_file {
             return Err(Rejection::new(
@@ -604,8 +592,8 @@ impl TreeCaps {
                 507,
                 "quota-exceeded",
                 format!(
-                    "This account's {} limited to {} bytes.",
-                    self.what, self.max_total
+                    "This account's reading history is limited to {} bytes.",
+                    self.max_total
                 ),
                 false,
             ));
@@ -621,7 +609,7 @@ async fn history_caps(
     req: &Req,
     expected: Option<u64>,
     replaced: u64,
-) -> Result<TreeCaps, PutError> {
+) -> Result<HistoryCaps, PutError> {
     let limits = inner.roots.history;
     let (inner2, ctx) = (inner.clone(), req.ctx.clone());
     let stored = super::blocking(move || {
@@ -629,37 +617,12 @@ async fn history_caps(
             .map_or(0, |caller| inner2.roots.history_bytes(caller))
     })
     .await?;
-    let caps = TreeCaps {
-        what: "reading history is",
+    let caps = HistoryCaps {
         max_file: limits.max_file_bytes,
         room: limits
             .max_total_bytes
             .saturating_sub(stored.saturating_sub(replaced)),
         max_total: limits.max_total_bytes,
-    };
-    caps.check(expected.unwrap_or(0))?;
-    Ok(caps)
-}
-
-/// The same for the caller's corrections in `edits` (one file has its own limit,
-/// [`MAX_LAYER_BYTES`]).
-async fn edits_caps(
-    inner: &Arc<Inner>,
-    edits: std::path::PathBuf,
-    expected: Option<u64>,
-    replaced: u64,
-) -> Result<TreeCaps, PutError> {
-    let max_total = inner.roots.max_edits_bytes;
-    let stored = super::blocking(move || crate::resource::tree_bytes(&edits)).await?;
-    let caps = TreeCaps {
-        what: "corrections are",
-        max_file: u64::MAX,
-        // Over the limit already (kept from before there was one), a correction can
-        // still be replaced by one no larger.
-        room: max_total
-            .saturating_sub(stored.saturating_sub(replaced))
-            .max(replaced),
-        max_total,
     };
     caps.check(expected.unwrap_or(0))?;
     Ok(caps)

@@ -921,7 +921,6 @@ mod tests {
             library: dir.path().join("library"),
             users: dir.path().join("users"),
             history: Default::default(),
-            max_edits_bytes: 0,
         };
         let cache = PropfindCache::new(CacheConfig::default(), roots);
         let slots = cache.slots.available_permits() as u32;
@@ -945,3 +944,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cache_diff.rs"]
+mod diff;

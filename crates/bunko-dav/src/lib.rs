@@ -50,9 +50,7 @@ pub use bunko_core::reader_tree::Caller;
 pub use cache::{CacheConfig, PropfindCache};
 pub use hooks::{AuditEvent, DavHooks, HookGuard, NoHooks, PutFollowUp};
 pub use path_case::{LibraryPathCanonicalizer, PathCase, fold_name};
-pub use personal::{
-    EDITS_DIR, MAX_EDITS_BYTES, MAX_LAYER_BYTES, PersonalOverlays, corrections_without_volume,
-};
+pub use personal::{EDITS_DIR, MAX_LAYER_BYTES, PersonalOverlays};
 pub use resource::strong_file_etag;
 pub use upload::{DamageMemory, DigestAlgo, parse_content_digest};
 pub use write_locks::{AccountWriteGuard, AccountWriteLocks, PathWriteLocks, WriteLockGuard};
@@ -62,22 +60,10 @@ use crate::propfind::DeadProps;
 use crate::resource::Roots;
 
 /// Tunables of the DAV layer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DavConfig {
     pub propfind_cache: CacheConfig,
     pub history: HistoryLimits,
-    /// Every correction overlay of one account together (507 beyond).
-    pub max_edits_bytes: u64,
-}
-
-impl Default for DavConfig {
-    fn default() -> Self {
-        Self {
-            propfind_cache: CacheConfig::default(),
-            history: HistoryLimits::default(),
-            max_edits_bytes: personal::MAX_EDITS_BYTES,
-        }
-    }
 }
 
 /// Size limits of an account's reading-history tree (`/mokuro-reader/history`).
@@ -190,7 +176,6 @@ impl DavContext {
 pub(crate) struct Inner {
     pub roots: Roots,
     pub write_locks: PathWriteLocks,
-    /// Also held, keyed by its overlay folder, while an account's correction is written.
     pub history_writers: AccountWriteLocks,
     /// One archive publish per library folder at a time, from the last check of its
     /// name against the folder's archives to the publish
@@ -202,8 +187,6 @@ pub(crate) struct Inner {
     pub damage: DamageMemory,
     pub cache: Arc<PropfindCache>,
     pub path_case: PathCase,
-    /// The uploads and copies being written ([`leftovers::Inventory`]).
-    pub inventory: leftovers::Inventory,
 }
 
 impl Inner {
@@ -213,7 +196,6 @@ impl Inner {
             self.roots.library.clone(),
             self.roots.users.clone(),
             self.write_locks.clone(),
-            self.inventory.clone(),
         )
     }
 }
@@ -239,13 +221,7 @@ impl Dav {
             library: bunko_store::fs::canonicalize(layout.library())?,
             users: bunko_store::fs::canonicalize(layout.users())?,
             history: config.history,
-            max_edits_bytes: config.max_edits_bytes,
         };
-        let inventory = leftovers::Inventory::new(
-            layout.unfinished(),
-            roots.library.clone(),
-            roots.users.clone(),
-        );
         let cache = PropfindCache::new(config.propfind_cache, roots.clone());
         let path_case = PathCase::new(LibraryPathCanonicalizer::new(roots.library.clone()));
         Ok(Dav {
@@ -259,7 +235,6 @@ impl Dav {
                 damage: DamageMemory::default(),
                 cache,
                 path_case,
-                inventory,
             }),
         })
     }

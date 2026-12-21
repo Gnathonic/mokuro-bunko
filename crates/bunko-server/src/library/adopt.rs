@@ -19,8 +19,7 @@ pub struct CorrectionSweep {
     pub unowned: usize,
 }
 
-/// Give each physical correction to its last writer (`adopt`), or only count them. The
-/// walk of a library on this disk (`adopt`) also removes what cut-short writes left.
+/// Give each physical correction to its last writer (`adopt`), or only count them.
 /// Blocking. Idempotent: an adopted file is gone from the library.
 pub fn adopt_unowned_corrections(
     db: &Database,
@@ -28,7 +27,7 @@ pub fn adopt_unowned_corrections(
     adopt: bool,
 ) -> CorrectionSweep {
     let mut out = CorrectionSweep::default();
-    for rel in overlays.start_walk(adopt) {
+    for rel in overlays.physical_corrections() {
         let target = format!("/{}/{rel}", bunko_core::reader_tree::READER_ROOT);
         let writer = adopt.then(|| active_writer(db, &target)).flatten();
         match writer {

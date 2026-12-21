@@ -221,44 +221,6 @@ async fn a_local_library_gives_each_correction_to_its_last_writer() {
     }
 }
 
-/// A start removes the staging files a hard stop left in the library and in the
-/// accounts' folders, once they are a day old.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_start_removes_the_uploads_a_hard_stop_left() {
-    let e = services(LibraryBackend::Local, None).await;
-    let lib = e.library();
-    write(&lib.join("S/V.cbz"), b"volume");
-    let old = |path: PathBuf| {
-        write(&path, b"part of an upload");
-        let file = std::fs::File::options().write(true).open(&path).unwrap();
-        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(48 * 3600))
-            .unwrap();
-        path
-    };
-    let left = [
-        old(lib.join("S/.W.cbz.upload-0123456789ab.tmp")),
-        old(e
-            .storage
-            .join("users/alice/history/d/.a.upload-0123456789ab.tmp")),
-    ];
-    let inventory = bunko_dav::leftovers::Inventory::new(
-        e.storage.join("unfinished"),
-        lib.clone(),
-        e.storage.join("users"),
-    );
-    for temp in &left {
-        inventory.record(temp).keep();
-    }
-    // The same kind of name, but nothing says that Bunko made it.
-    let unsure = old(lib.join("S/.Z.cbz.upload-0123456789ab.tmp"));
-    let renaming = old(lib.join("S/.bunko-case-0123456789ab-X.cbz"));
-    let fresh = lib.join("S/.Y.cbz.upload-0123456789ab.tmp");
-    write(&fresh, b"being uploaded");
-    let _running = start_library_services(&e.services, e.stop.clone());
-    eventually("the sweep", || left.iter().all(|p| !p.exists())).await;
-    assert!(renaming.exists() && fresh.exists() && unsure.exists());
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_library_with_nothing_unowned_reports_nothing() {
     let e = services(LibraryBackend::Local, None).await;

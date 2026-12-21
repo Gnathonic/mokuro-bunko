@@ -1,5 +1,5 @@
-//! The `tokio::fs` mirror: the sync call of [`crate::fs`] on the blocking pool, in one of
-//! the slots of [`crate::jobs`], for a path in a remote store and a local one alike.
+//! The `tokio::fs` mirror. Unmounted and local paths call `tokio::fs`; a path in a
+//! remote store runs the sync store call on the blocking pool.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,11 +17,17 @@ fn local(p: &Path) -> bool {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    crate::jobs::library_job(move || crate::interactive(f)).await?
+    bunko_core::mem::spawn_blocking(move || crate::interactive(f))
+        .await
+        .map_err(io::Error::other)?
 }
 
 pub async fn metadata(p: impl AsRef<Path>) -> io::Result<Meta> {
-    let p = p.as_ref().to_path_buf();
+    let p = p.as_ref();
+    if local(p) {
+        return tokio::fs::metadata(p).await.map(Meta::Std);
+    }
+    let p = p.to_path_buf();
     blocking(move || crate::fs::metadata(&p)).await
 }
 
@@ -36,7 +42,11 @@ pub async fn writable(p: impl AsRef<Path>) -> io::Result<()> {
 }
 
 pub async fn create_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
-    let p = p.as_ref().to_path_buf();
+    let p = p.as_ref();
+    if local(p) {
+        return tokio::fs::create_dir_all(p).await;
+    }
+    let p = p.to_path_buf();
     blocking(move || crate::fs::create_dir_all(&p)).await
 }
 
@@ -46,13 +56,21 @@ pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<
     if local(from) && local(to) {
         // A case-only rename takes two steps (`fs::local_rename`); a plain one is a
         // single `rename(2)` there too.
-        return blocking(move || crate::fs::local_rename(&from_buf, &to_buf)).await;
+        return bunko_core::mem::spawn_blocking(move || {
+            crate::fs::local_rename(&from_buf, &to_buf)
+        })
+        .await
+        .map_err(io::Error::other)?;
     }
     blocking(move || crate::fs::rename(&from_buf, &to_buf)).await
 }
 
 pub async fn remove_file(p: impl AsRef<Path>) -> io::Result<()> {
-    let p = p.as_ref().to_path_buf();
+    let p = p.as_ref();
+    if local(p) {
+        return tokio::fs::remove_file(p).await;
+    }
+    let p = p.to_path_buf();
     blocking(move || crate::fs::remove_file(&p)).await
 }
 
@@ -84,14 +102,17 @@ pub const STREAM_CHUNK: usize = 256 * 1024;
 
 impl File {
     pub async fn open(p: impl AsRef<Path>) -> io::Result<File> {
-        let p = p.as_ref().to_path_buf();
+        let p = p.as_ref();
+        if local(p) {
+            return tokio::fs::File::open(p).await.map(File::Tokio);
+        }
+        let p = p.to_path_buf();
         blocking(move || {
-            let f = match crate::fs::File::open(&p)? {
-                crate::fs::File::Std(std) => {
-                    return Ok(File::Tokio(tokio::fs::File::from_std(std)));
-                }
-                remote => remote,
-            };
+            let f = crate::fs::File::open(&p)?;
+            if let Some(std) = f.as_std() {
+                let std = std.try_clone()?;
+                return Ok(File::Tokio(tokio::fs::File::from_std(std)));
+            }
             let meta = f.metadata()?;
             Ok(File::Stream(RemoteStream {
                 file: parking_lot::Mutex::new(f),
@@ -216,34 +237,6 @@ async fn read_full_async(f: &mut tokio::fs::File, buf: &mut [u8]) -> io::Result<
     Ok(n)
 }
 
-/// `len` bytes of a local file from where it stands, in chunks of at most `chunk`, each
-/// read in one of the library's slots ([`crate::jobs`]). A file that ends early ends the
-/// stream.
-pub fn local_stream(file: std::fs::File, len: u64, chunk: usize) -> BodyStream {
-    use futures_util::StreamExt;
-    futures_util::stream::unfold(Some((file, len)), move |st| async move {
-        let (file, left) = st.filter(|(_, left)| *left > 0)?;
-        let want = left.min(chunk.max(1) as u64);
-        // Made and dropped on the async side: the blocking threads keep no buffers.
-        let mut buf = Vec::with_capacity(want as usize);
-        let read = blocking(move || {
-            use std::io::Read;
-            (&file).take(want).read_to_end(&mut buf)?;
-            Ok((file, buf))
-        })
-        .await;
-        match read {
-            Ok((_, buf)) if buf.is_empty() => None,
-            Ok((file, buf)) => {
-                let left = left - buf.len() as u64;
-                Some((Ok(bytes::Bytes::from(buf)), Some((file, left))))
-            }
-            Err(e) => Some((Err(e), None)),
-        }
-    })
-    .boxed()
-}
-
 /// `tokio::fs::OpenOptions`, store-routed.
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions(crate::file::OpenOptions);
@@ -289,10 +282,14 @@ impl OpenOptions {
     }
 
     pub async fn open(&self, p: impl AsRef<Path>) -> io::Result<tokio::fs::File> {
+        let p = p.as_ref();
+        if local(p) {
+            return tokio::fs::OpenOptions::from(self.0.to_std()).open(p).await;
+        }
         // A remote store's write-open is a local staging file (spec §3.3), written
         // here at local speed and published later; a read-open streams from the
         // provider and has no local file (`File::open` serves those).
-        let (p, o) = (p.as_ref().to_path_buf(), self.0.clone());
+        let (p, o) = (p.to_path_buf(), self.0.clone());
         let f = blocking(move || o.open(&p)).await?;
         f.into_local().map(tokio::fs::File::from_std).map_err(|_| {
             io::Error::new(

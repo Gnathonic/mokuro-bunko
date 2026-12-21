@@ -69,11 +69,6 @@ impl StorageLayout {
     pub fn users(&self) -> PathBuf {
         self.base.join("users")
     }
-    /// One small record per upload or copy being written, so that a start knows the
-    /// temporary files a hard stop left are Bunko's own (new in 0.8).
-    pub fn unfinished(&self) -> PathBuf {
-        self.base.join("unfinished")
-    }
     pub fn database(&self) -> PathBuf {
         self.base.join("mokuro.db")
     }

@@ -3,26 +3,20 @@
 ## [Unreleased]
 
 ### Fixed
-- **A client that goes silent no longer holds on to the server.** A phone that loses its
-  connection in the middle of a request, or stops reading a download, is let go after
-  two minutes without any progress, together with its file and, on a cloud library, the
-  copy of the volume kept on disk for it. A slow transfer that still moves is never cut
-  off, however long it takes.
-- **A library folder that stops answering no longer takes the whole server down.** When
-  a network share hangs, requests for the library's files wait for a while and are then
-  asked to try again later, and signing in and the admin pages go on working. Stopping
-  Bunko no longer waits for such a folder either.
-- **Interrupted uploads no longer leave hidden files in the library.** A power cut in the
-  middle of an upload, a copy or an OCR result left a temporary file that no listing
-  showed. Bunko now keeps a record of the uploads and copies it is writing, and when it
-  starts it removes those left unfinished for a day. It leaves every file it is not sure
-  about, such as those from earlier versions: `mokuro-bunko doctor` lists them with
-  their size, so that you can delete them.
-- **Locks, properties and corrections have limits.** A WebDAV lock ends after a week at
-  most, and one account can no longer take all of them. A moved file's old name keeps no
-  properties. One account's corrections have a total size limit, the folders of deleted
-  corrections go with them, and `mokuro-bunko doctor` lists corrections whose volume is
-  gone from the library (they are kept).
+- **A client that goes silent no longer holds on to the server.** A request whose body
+  stops arriving is ended after two minutes and told so, and a processor then sends its
+  result again. A download that nobody reads any more is let go once its client has taken
+  nothing for ten minutes, together with its file and, on a cloud library, the copy of the
+  volume kept on disk for it. A slow transfer that still moves goes on, however long it
+  takes. Behind a proxy, the proxy decides when to give up on its own clients.
+- **What interrupted uploads may have left can be seen.** A power cut in the middle of an
+  upload can leave a hidden temporary file that no listing shows. `mokuro-bunko doctor`
+  and the log at the start now name such files older than a day, with their size. Bunko
+  does not remove them: check each one before you delete it.
+- **WebDAV locks and properties have limits.** A lock ends after a week at most, and one
+  account can no longer take all of them. The properties of a file no longer stay behind
+  at its old name when it moves, and a change to them is made as a whole or not at all.
+  Mokuro Reader uses neither.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

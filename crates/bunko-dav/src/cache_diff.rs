@@ -181,7 +181,6 @@ async fn live_matches_the_old_live_path() {
         library: dir.path().to_path_buf(),
         users: dir.path().to_path_buf(),
         history: Default::default(),
-        max_edits_bytes: crate::personal::MAX_EDITS_BYTES,
     };
     let cache = PropfindCache::new(CacheConfig::default(), roots);
     let mut rng = Rng::new(0xCAC4E);
@@ -330,7 +329,6 @@ async fn live_respond_matches_old_across_cap_boundaries_and_concurrent_permits()
         library: dir.path().to_path_buf(),
         users: dir.path().to_path_buf(),
         history: Default::default(),
-        max_edits_bytes: crate::personal::MAX_EDITS_BYTES,
     };
     let cache = PropfindCache::new(CacheConfig::default(), roots);
     let mut rng = Rng::new(0x5555);
@@ -535,7 +533,6 @@ async fn cancelled_live_requests_hold_generation_permits_until_workers_exit() {
         library: tmp.path().to_path_buf(),
         users: tmp.path().to_path_buf(),
         history: Default::default(),
-        max_edits_bytes: crate::personal::MAX_EDITS_BYTES,
     };
     let cache = PropfindCache::new(CacheConfig::default(), roots);
 

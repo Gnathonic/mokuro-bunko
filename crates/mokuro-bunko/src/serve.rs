@@ -7,7 +7,6 @@ use crate::cli::ServeArgs;
 use bunko_core::Config;
 use bunko_server::app::{self, ServeOptions, Services};
 use std::path::PathBuf;
-use std::time::Duration;
 use tracing::{info, warn};
 
 pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Result<()> {
@@ -40,20 +39,22 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
     };
     // Before the runtimes start their threads (crate::memory).
     crate::memory::configure_server();
-    let runtime = StopsInTime::new(crate::memory::request_runtime(threads)?);
+    let runtime = crate::memory::request_runtime(threads)?;
     // Background work (metadata passes, cache refreshes, thumbnails, OCR control, update
     // checks) runs on a runtime of its own, so no burst of it can make a request wait
     // (bunko_server::rt).
-    let background = StopsInTime::new(
+    let background = Background(Some(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(32)
             .thread_name("bunko-bg")
             .enable_all()
             .build()?,
-    );
-    bunko_server::rt::set_background(background.handle().clone());
-    background.spawn(crate::memory::purge_periodically());
+    ));
+    if let Some(rt) = &background.0 {
+        bunko_server::rt::set_background(rt.handle().clone());
+        rt.spawn(crate::memory::purge_periodically());
+    }
     // Before anything loads an OCR backend pack (the update probe below, OCR): delete
     // what a removal left, and honour an older 0.8's removal put off to this start
     // (crate::pack_removal).
@@ -263,38 +264,14 @@ fn config_path_shown(services: &Services) -> String {
         .unwrap_or_else(|| "config.yaml".into())
 }
 
-/// A runtime shut down when `run` returns, within [`STOP_WAIT`]: a job stuck in a
-/// blocking call (a library on a network mount that hangs) must not hold up the exit
-/// (dropping a runtime waits for them all).
-struct StopsInTime {
-    rt: Option<tokio::runtime::Runtime>,
-    wait: Duration,
-}
+/// The background runtime, shut down when `run` returns: a background job stuck in a
+/// blocking call must not hold up the exit (dropping a runtime waits for them all).
+struct Background(Option<tokio::runtime::Runtime>);
 
-/// How long the exit waits for the blocking work of each runtime.
-const STOP_WAIT: Duration = Duration::from_secs(5);
-
-impl StopsInTime {
-    fn new(rt: tokio::runtime::Runtime) -> Self {
-        Self {
-            rt: Some(rt),
-            wait: STOP_WAIT,
-        }
-    }
-}
-
-impl std::ops::Deref for StopsInTime {
-    type Target = tokio::runtime::Runtime;
-
-    fn deref(&self) -> &Self::Target {
-        self.rt.as_ref().expect("taken only by the drop")
-    }
-}
-
-impl Drop for StopsInTime {
+impl Drop for Background {
     fn drop(&mut self) {
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_timeout(self.wait);
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_timeout(std::time::Duration::from_secs(5));
         }
     }
 }
@@ -396,36 +373,5 @@ impl ControlSetup {
             Some(app_pages),
         )
         .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A job that never comes back (a library on a mount that hangs) does not hold up
-    /// the exit of either runtime.
-    #[test]
-    fn a_stuck_job_does_not_hold_up_the_exit() {
-        let (done, left) = std::sync::mpsc::channel();
-        let (_open, door) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let mut rt = StopsInTime::new(crate::memory::request_runtime(1).unwrap());
-            rt.wait = Duration::from_millis(100);
-            let (started, running) = std::sync::mpsc::channel();
-            rt.block_on(async {
-                drop(bunko_core::mem::spawn_blocking(move || {
-                    started.send(()).unwrap();
-                    let _ = door.recv();
-                }));
-            });
-            running.recv().unwrap();
-            drop(rt);
-            done.send(()).unwrap();
-        });
-        assert!(
-            left.recv_timeout(Duration::from_secs(20)).is_ok(),
-            "the exit waits for the stuck job"
-        );
     }
 }

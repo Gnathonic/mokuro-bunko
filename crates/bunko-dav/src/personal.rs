@@ -27,10 +27,6 @@ pub const EDITS_DIR: &str = "edits";
 /// A correction (or curated) layer PUT is at most this big.
 pub const MAX_LAYER_BYTES: u64 = 32 << 20;
 
-/// All of one account's overlays together: a correction is a volume's text, so this is
-/// room for several hundred corrected volumes.
-pub const MAX_EDITS_BYTES: u64 = 1 << 30;
-
 /// `(stem, id, gz)` when `name` reads as a personal layer, listing-free.
 pub(crate) fn personal_name(name: &str) -> Option<(&str, &str, bool)> {
     sidecar_names::split_layer(name)
@@ -320,21 +316,14 @@ pub struct PersonalOverlays {
     library: PathBuf,
     users: PathBuf,
     locks: PathWriteLocks,
-    inventory: crate::leftovers::Inventory,
 }
 
 impl PersonalOverlays {
-    pub(crate) fn new(
-        library: PathBuf,
-        users: PathBuf,
-        locks: PathWriteLocks,
-        inventory: crate::leftovers::Inventory,
-    ) -> Self {
+    pub(crate) fn new(library: PathBuf, users: PathBuf, locks: PathWriteLocks) -> Self {
         Self {
             library,
             users,
             locks,
-            inventory,
         }
     }
 
@@ -458,55 +447,51 @@ impl PersonalOverlays {
     /// inside a member folder): adopting one would move it out of the group. Blocking
     /// (an index walk on a cloud library).
     pub fn physical_corrections(&self) -> Vec<String> {
-        self.start_walk(false)
-    }
-
-    /// [`Self::physical_corrections`]; with `sweep`, the start of a library on this
-    /// disk, its walk also removes what cut-short writes left ([`crate::leftovers`]).
-    /// Nothing is ever swept in a cloud library: nothing but a finished file reaches it.
-    pub fn start_walk(&self, sweep: bool) -> Vec<String> {
-        let sweep = sweep && !bunko_store::mount::is_remote(&self.library);
         let mut out = Vec::new();
-        let mut left = Vec::new();
-        walk_library(&self.library, &mut |dir, top, entries, groups| {
-            if sweep {
-                left.extend(crate::leftovers::in_library_folder(
-                    dir, top, entries, groups,
-                ));
-            }
+        let mut todo = vec![String::new()];
+        while let Some(rel) = todo.pop() {
+            let dir = self.library.join(&rel);
+            let Some((entries, groups)) = crate::path_case::listed_groups(&dir, rel.is_empty())
+            else {
+                continue;
+            };
             let names: Vec<String> = entries
                 .iter()
                 .filter(|(n, is_dir)| !is_dir && !paths::is_staging_name(n))
                 .map(|(n, _)| n.clone())
                 .collect();
             let stems = stems_of(&names);
-            for (name, is_dir) in entries {
-                if !is_dir
-                    && !groups.is_frozen(name)
-                    && personal_name(name).is_some()
+            let child_of = |name: &str| {
+                if rel.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{rel}/{name}")
+                }
+            };
+            for (name, is_dir) in &entries {
+                if groups.is_frozen(name) {
+                    continue;
+                }
+                let child = child_of(name);
+                if *is_dir {
+                    // A symlinked folder is not walked (the index's scan does not
+                    // either; a link up the tree would loop).
+                    let path = self.library.join(&child);
+                    if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        todo.push(child);
+                    }
+                } else if personal_name(name).is_some()
                     && !matches!(
                         sidecar_names::classify(name, &stems),
                         SidecarClass::Primary { .. }
                     )
-                    && let Some(rel) = paths::relative_posix(&dir.join(name), &self.library)
                 {
-                    out.push(rel);
+                    out.push(child);
                 }
             }
-        });
-        self.inventory
-            .clear(&self.locks, &left, std::time::SystemTime::now());
+        }
         out.sort();
         out
-    }
-
-    /// Remove what cut-short writes left in the accounts' own folders, which are on this
-    /// disk whatever the library is ([`crate::leftovers`]). Blocking.
-    pub fn sweep_users(&self) {
-        let left = crate::leftovers::in_users(&self.users);
-        self.inventory
-            .clear(&self.locks, &left, std::time::SystemTime::now());
-        self.inventory.forget_gone();
     }
 
     /// Give the physical correction `rel` to `username`: it moves to the same place in
@@ -567,8 +552,8 @@ impl PersonalOverlays {
             for (name, id) in &owned {
                 self.move_one(&dir.join(name), &to_dir, new_stem, id);
             }
-            if dir != to_dir {
-                self.drop_if_empty(&base, &dir);
+            if !old_folder.is_empty() && dir != to_dir {
+                self.drop_if_empty(&dir);
             }
             // The receiving folder takes the library's spelling (a case merge or a case
             // fix of the folder): the overlay tree stays aligned with the library.
@@ -638,25 +623,11 @@ impl PersonalOverlays {
         }
     }
 
-    /// Remove an overlay folder left empty, and each one above it that this empties, up
-    /// to `base` (kept). Under its lock: a PUT into it holds its file's lock before it
-    /// creates the folder.
-    fn drop_if_empty(&self, base: &Path, dir: &Path) {
-        let above = dir.ancestors().take_while(|d| *d != base);
-        for dir in above.filter(|d| d.starts_with(base)) {
-            let Some(_guard) = self.locks.try_lock(dir) else {
-                return;
-            };
-            if fs::remove_dir(dir).is_err() {
-                return;
-            }
-        }
-    }
-
-    /// The caller's correction `phys` was deleted: its folder goes when that emptied it.
-    pub(crate) fn deleted(&self, username: &str, phys: &Path) {
-        if let (Some(base), Some(dir)) = (edits_base(&self.users, username), phys.parent()) {
-            self.drop_if_empty(&base, dir);
+    /// Remove an overlay folder left empty (under its lock: a PUT into it holds its
+    /// file's lock before it creates the folder).
+    fn drop_if_empty(&self, dir: &Path) {
+        if let Some(_guard) = self.locks.try_lock(dir) {
+            let _ = fs::remove_dir(dir);
         }
     }
 
@@ -684,8 +655,8 @@ impl PersonalOverlays {
                     ),
                 }
             }
-            if !owned.is_empty() {
-                self.drop_if_empty(&base, &dir);
+            if !owned.is_empty() && !folder.is_empty() {
+                self.drop_if_empty(&dir);
             }
         }
     }
@@ -746,12 +717,9 @@ impl PersonalOverlays {
                 if let Err(e) = fs::rename(&from, &to) {
                     tracing::warn!("[DAV] moving the corrections of {}: {e}", from.display());
                 }
-            } else {
-                self.merge_dir(&from, &to);
+                continue;
             }
-            if let Some(above) = from.parent() {
-                self.drop_if_empty(&base, above);
-            }
+            self.merge_dir(&from, &to);
         }
     }
 
@@ -799,102 +767,13 @@ impl PersonalOverlays {
                     dir.display()
                 ),
             }
-            if let Some(above) = dir.parent() {
-                self.drop_if_empty(&base, above);
-            }
         }
     }
-}
-
-type SeeFolder<'a> =
-    dyn FnMut(&Path, bool, &[(String, bool)], &bunko_core::fold_groups::FoldGroups) + 'a;
-
-/// Show `see` each folder of `library` (whether it is the root, its listing and its fold
-/// groups). Frozen folders are not entered, nor linked ones (the index's scan does not
-/// either; a link up the tree would loop). Blocking.
-pub(crate) fn walk_library(library: &Path, see: &mut SeeFolder<'_>) {
-    let mut todo = vec![library.to_path_buf()];
-    while let Some(dir) = todo.pop() {
-        let top = dir == library;
-        let Some((entries, groups)) = crate::path_case::listed_groups(&dir, top) else {
-            continue;
-        };
-        see(&dir, top, &entries, &groups);
-        for (name, is_dir) in &entries {
-            let path = dir.join(name);
-            if *is_dir
-                && !groups.is_frozen(name)
-                && !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-            {
-                todo.push(path);
-            }
-        }
-    }
-}
-
-/// The corrections in `users` whose volume the library on this disk no longer lists
-/// (deleted or renamed outside Bunko), as `(account, path)`. They come back into use
-/// with a volume of that name, so they are only ever reported. None while the library
-/// lists nothing at all: a disk that is not mounted. Blocking.
-pub fn corrections_without_volume(library: &Path, users: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if !fs::read_dir(library).is_ok_and(|mut entries| entries.next().is_some()) {
-        return out;
-    }
-    let Ok(accounts) = fs::read_dir(users) else {
-        return out;
-    };
-    for user in accounts
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-    {
-        // Each overlay folder, with the library folder it stands for.
-        let mut todo = vec![(
-            users.join(&user).join(EDITS_DIR),
-            String::new(),
-            Some(library.to_path_buf()),
-        )];
-        while let Some((dir, rel, stands_for)) = todo.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let names = stands_for.as_deref().map(names_in).unwrap_or_default();
-            for entry in entries.flatten() {
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                let child = if rel.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{rel}/{name}")
-                };
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    let there = stands_for.as_deref().and_then(|d| {
-                        let listed = crate::path_case::on_disk_name(d, &name, d == library)?;
-                        Some(d.join(listed)).filter(|d| fs::is_dir(d))
-                    });
-                    todo.push((dir.join(&name), child, there));
-                } else if personal_name(&name).is_some()
-                    && layer_put_rule(&name, &names) == Some(Err(LayerRefusal::NoVolume))
-                {
-                    out.push((user.clone(), child));
-                }
-            }
-        }
-    }
-    out.sort();
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn overlays_of(library: PathBuf, users: PathBuf) -> PersonalOverlays {
-        let dir = users.with_file_name("unfinished");
-        let inventory = crate::leftovers::Inventory::new(dir, library.clone(), users.clone());
-        PersonalOverlays::new(library, users, PathWriteLocks::new(), inventory)
-    }
 
     #[test]
     fn layer_bodies() {
@@ -927,7 +806,7 @@ mod tests {
         std::fs::write(library.join("S/V.cbz"), b"x").unwrap();
         std::fs::write(library.join("S/V.edit.mokuro"), b"{}").unwrap();
         std::os::unix::fs::symlink("..", library.join("S/all")).unwrap();
-        let overlays = overlays_of(library, users);
+        let overlays = PersonalOverlays::new(library, users, PathWriteLocks::new());
         assert_eq!(overlays.physical_corrections(), ["S/V.edit.mokuro"]);
     }
 
@@ -951,7 +830,7 @@ mod tests {
             .create_new(true)
             .open(library.join("S/v.cbz"))
             .is_ok();
-        let overlays = overlays_of(library.clone(), users);
+        let overlays = PersonalOverlays::new(library.clone(), users, PathWriteLocks::new());
         if two {
             assert_eq!(overlays.physical_corrections(), ["T/W.edit.mokuro"]);
             assert!(!overlays.adopt("S/V.edit.mokuro", "alice"));
