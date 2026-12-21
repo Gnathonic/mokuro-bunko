@@ -274,6 +274,9 @@ automatic installs off.)
   bench with a fatal "paused by its owner" (the server also refuses to queue a bench on a
   paused machine: 409). A session that ends because of the pause is not blamed (no strike,
   no start-failure backoff).
+  `reason` is also `installing`, `update` or, since 0.8, `no-ocr` (the processor's OCR
+  does not start: PROTOCOL.md "Lifecycle" 9); the last is a `fail` problem of the processor's
+  own `GET /control/status` too.
 - Library server with local OCR: the same pause applies to its OCR worker (told at
   each start and at every change; while no worker runs, the server announces it for
   the worker).

@@ -17,6 +17,11 @@
 //! registers with; a worker that dies with work in hand ends the connection, as this
 //! process dying would.
 //!
+//! A worker that does not start is no fault of the library's: the processor registers
+//! all the same, with nothing to run and not available (`no-ocr`, and why), and goes on
+//! trying in longer and longer waits over that connection; once one starts, it registers
+//! again with what it runs.
+//!
 //! Automatic update (`processor.auto_update`, on unless the config says off; PROTOCOL.md
 //! "Version mismatch"):
 //! when the registration reply's `version_mismatch` says the library is newer, the hub
@@ -39,6 +44,7 @@ use bunko_proto::{
 };
 use bunko_update::auto::{InstallFailure, ProcessorAction, ReleaseInstaller, Retry};
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
@@ -49,7 +55,7 @@ use crate::config::ProcessorConfig;
 use crate::fetch::FetchTiming;
 use crate::lock::lock_storage;
 use crate::pipeline::PagePipeline;
-use crate::session::{Announced, INSTALLING, availability_for};
+use crate::session::{Announced, INSTALLING, NO_OCR, availability_for};
 use crate::spool::ArchiveSpool;
 use crate::status::{State, write_status};
 use crate::worker::wire::LibraryLink;
@@ -268,10 +274,14 @@ enum Next {
     AtOnce,
 }
 
-/// The automatic update across connections: its retry clock and what it last said.
+/// The automatic update across connections: its retry clock, what it last said, and its
+/// install under way.
 struct UpdateTrack {
     retry: Retry,
     report: Option<UpdateReport>,
+    /// The version being installed, and by what. Not the connection's: once it switches
+    /// the program nothing calls it off, so what became of it is always heard.
+    installing: Option<(String, AbortOnDrop)>,
 }
 
 impl UpdateTrack {
@@ -299,6 +309,80 @@ impl UpdateTrack {
             c.set_update_problems(problems);
         }
         self.report = Some(report);
+    }
+
+    /// The install under way ends (never, if there is none).
+    async fn install_over(&mut self) -> Result<String, InstallFailure> {
+        match &mut self.installing {
+            Some((_, task)) => (&mut task.0).await.unwrap_or_else(|e| {
+                Err(InstallFailure::retry(format!("the installer stopped: {e}")))
+            }),
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Take in how the install ended: the version to restart into, or a failure to try
+    /// again later; and the report to make of it.
+    fn install_ended(
+        &mut self,
+        options: &ServeOptions,
+        result: Result<String, InstallFailure>,
+    ) -> (Option<String>, UpdateReport) {
+        let v = self.installing.take().map(|(v, _)| v).unwrap_or_default();
+        let f = match result {
+            Ok(installed) => {
+                self.retry.succeeded();
+                let r = report(
+                    "restarting",
+                    Some(&installed),
+                    Some(format!("restarting into {installed}")),
+                    None,
+                );
+                self.set(options, r.clone(), Vec::new());
+                return (Some(installed), r);
+            }
+            Err(f) => f,
+        };
+        let wait = self.retry.failed(&v, &f.message, Instant::now());
+        tracing::error!(
+            "Automatic update to {v} failed: {}; still running {}, taking work again; next try in {} min",
+            f.message,
+            env!("CARGO_PKG_VERSION"),
+            wait.as_secs().div_ceil(60)
+        );
+        let (state, problems) = if f.needs_owner {
+            (
+                "blocked",
+                vec![bunko_control::Problem::update_needs_you(
+                    format!("The automatic update to {v} needs you: {}", f.message),
+                    f.action
+                        .clone()
+                        .unwrap_or_else(|| "See the processor log.".into()),
+                )],
+            )
+        } else if self.retry.keeps_failing() {
+            (
+                "failed",
+                vec![bunko_control::Problem::update_needs_you(
+                    format!("The automatic update to {v} keeps failing: {}", f.message),
+                    "See the processor log.".to_string(),
+                )],
+            )
+        } else {
+            (
+                "failed",
+                vec![bunko_control::Problem::update_warning(
+                    format!(
+                        "The automatic update to {v} failed (trying again later): {}",
+                        f.message
+                    ),
+                    None,
+                )],
+            )
+        };
+        let r = report(state, Some(&v), Some(f.message.clone()), f.action.clone());
+        self.set(options, r.clone(), problems);
+        (None, r)
     }
 }
 
@@ -465,8 +549,29 @@ fn on_registered(
     }
 }
 
+/// A worker that started while the processor was connected without one, for its next
+/// registration.
+type Prepared = Arc<Mutex<Option<Worker>>>;
+
+async fn retire_prepared(prepared: &Prepared) {
+    let worker = prepared.lock().take();
+    if let Some(worker) = worker {
+        worker.retire().await;
+    }
+}
+
 async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
-    let spawner = options.engines.spawner(options);
+    let prepared = Prepared::default();
+    let result = connect_and_serve(options, &prepared).await;
+    retire_prepared(&prepared).await;
+    result
+}
+
+async fn connect_and_serve(
+    options: &ServeOptions,
+    prepared: &Prepared,
+) -> Result<ServeExit, ServeError> {
+    let starter = Starter::of(options);
     let config = &options.config;
     let storage = &config.processor.storage;
     let url = &config.library.url;
@@ -475,12 +580,13 @@ async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
     let mut track = UpdateTrack {
         retry: Retry::with_first(options.retry_first),
         report: None,
+        installing: None,
     };
     loop {
         if options.shutdown.is_cancelled() {
             return Ok(ServeExit::Stopped);
         }
-        let connected = match connect(options, &spawner).await {
+        let connected = match connect(options, &starter, prepared).await {
             Err(NotConnected::Replaced(version)) => return Ok(restart_into(version)),
             Err(NotConnected::Refused(e)) => Err(e),
             Ok(connected) => Ok(connected),
@@ -508,14 +614,24 @@ async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
             }
             Ok(connected) => {
                 backoff = start;
+                let no_ocr = connected.no_ocr.as_ref();
+                let broken = no_ocr.and_then(Availability::no_ocr_reason);
                 write_status(
                     storage,
-                    State::Connected,
+                    broken.map_or(State::Connected, |_| State::NoOcr),
                     url,
                     Some(&config.processor.name),
-                    None,
+                    broken,
                 );
                 link_state(options, bunko_control::LinkPhase::Connected, None);
+                if let Some(c) = &options.control {
+                    c.set_no_ocr(broken.map(|why| bunko_control::Problem {
+                        severity: bunko_control::Severity::Fail,
+                        text: format!("This processor's OCR does not start: {why}"),
+                        hint: Some("It takes no work until it does, and goes on trying. See the processor log.".into()),
+                        kind: None,
+                    }));
+                }
                 tracing::info!(
                     "Connected to {url} as {} ({} engine(s), {} session slot(s)); library {}",
                     config.processor.name,
@@ -526,10 +642,35 @@ async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
                 let update = on_registered(options, &mut track, &connected.reply);
                 let ended = run_connection(options, connected, &mut track, update).await;
                 write_status(storage, State::Disconnected, url, None, None);
-                let why = match &ended {
-                    Ended::Shutdown | Ended::Updated(_) | Ended::Replaced(_) | Ended::Installed => {
-                        None
+                // An install that was under way goes on without the connection: nothing
+                // is started before it is over.
+                let ended = match ended {
+                    Ended::Shutdown | Ended::Updated(_) => ended,
+                    ended => {
+                        if let Some((v, _)) = &track.installing {
+                            tracing::info!(
+                                "The connection ended while mokuro-bunko {v} was being installed: waiting for that first"
+                            );
+                            retire_prepared(prepared).await;
+                            let result = tokio::select! {
+                                _ = options.shutdown.cancelled() => return Ok(ServeExit::Stopped),
+                                result = track.install_over() => result,
+                            };
+                            track
+                                .install_ended(options, result)
+                                .0
+                                .map_or(ended, Ended::Updated)
+                        } else {
+                            ended
+                        }
                     }
+                };
+                let why = match &ended {
+                    Ended::Shutdown
+                    | Ended::Updated(_)
+                    | Ended::Replaced(_)
+                    | Ended::Installed
+                    | Ended::Started => None,
                     Ended::Lost(r) | Ended::Closed(r) => Some(r.as_str()),
                 };
                 link_state(options, bunko_control::LinkPhase::Disconnected, why);
@@ -543,6 +684,12 @@ async fn serve_loop(options: &ServeOptions) -> Result<ServeExit, ServeError> {
                     Ended::Installed => {
                         tracing::info!(
                             "OCR backend changed: registering again with what this processor can run now"
+                        );
+                        Next::AtOnce
+                    }
+                    Ended::Started => {
+                        tracing::info!(
+                            "This processor's OCR started: registering again with what it can run"
                         );
                         Next::AtOnce
                     }
@@ -580,6 +727,8 @@ struct Connected {
     install: Option<OcrInstall>,
     /// The availability it went with.
     availability: Option<Availability>,
+    /// No worker starts: it is not available while this connection lasts, and why.
+    no_ocr: Option<Availability>,
 }
 
 /// The host of one connection's workers.
@@ -590,6 +739,25 @@ struct Worker {
     library: watch::Sender<Option<LibraryLink>>,
     /// Why the connection must end ([`Library::lost`]).
     lost: mpsc::UnboundedReceiver<Gone>,
+}
+
+/// What starts a connection's workers.
+#[derive(Clone)]
+struct Starter {
+    spawner: Arc<dyn Spawn>,
+    host: HostOptions,
+    control: Option<bunko_control::Control>,
+    shutdown: CancellationToken,
+    /// The wait after a first start that failed; doubled up to [`BACKOFF_MAX`].
+    retry: Duration,
+}
+
+/// Why no worker started.
+enum NotStarted {
+    /// The program on disk is this version now ([`Gone::Replaced`]).
+    Replaced(String),
+    /// `permanent`: trying again changes nothing ([`Gone::Unstartable`]).
+    Failed { error: String, permanent: bool },
 }
 
 /// Why there is no connection.
@@ -612,40 +780,150 @@ fn restart_into(version: String) -> ServeExit {
     ServeExit::Updated(version)
 }
 
-impl Worker {
+impl Starter {
+    fn of(options: &ServeOptions) -> Starter {
+        Starter {
+            spawner: options.engines.spawner(options),
+            host: options.worker.clone(),
+            control: options.control.clone(),
+            shutdown: options.shutdown.clone(),
+            retry: options.backoff_start,
+        }
+    }
+
     /// Start the host and its first worker, which says what this machine can run.
-    async fn start(
-        options: &ServeOptions,
-        spawner: &Arc<dyn Spawn>,
-    ) -> Result<Worker, NotConnected> {
-        let (pause, pause_rx) = watch::channel(owner_pause(options));
+    async fn start(&self, cancel: CancellationToken) -> Result<Worker, NotStarted> {
+        let (pause, pause_rx) = watch::channel(owner_pause(self.control.as_ref()));
         let (library, link) = watch::channel(None);
         let (lost_tx, mut lost) = mpsc::unbounded_channel();
-        let mut host = options.worker.clone();
+        let mut host = self.host.clone();
         host.pause = Some(pause_rx);
-        host.activity = options.control.as_ref().and_then(|c| c.activity().cloned());
+        host.activity = self.control.as_ref().and_then(|c| c.activity().cloned());
         host.library = Some(Library {
             link,
             lost: lost_tx,
         });
-        let link = match worker::start(spawner.clone(), host, options.shutdown.clone()).await {
-            Ok(link) => link,
-            Err(e) => {
-                return Err(match lost.try_recv() {
-                    Ok(Gone::Replaced(version)) => NotConnected::Replaced(version),
-                    _ => ClientError::Library(format!("this processor's OCR did not start: {e}"))
-                        .into(),
-                });
+        match worker::start(self.spawner.clone(), host, cancel).await {
+            Ok(link) => Ok(Worker {
+                link,
+                pause,
+                library,
+                lost,
+            }),
+            Err(error) => Err(match lost.try_recv() {
+                Ok(Gone::Replaced(version)) => NotStarted::Replaced(version),
+                gone => NotStarted::Failed {
+                    error,
+                    permanent: matches!(gone, Ok(Gone::Unstartable(_))),
+                },
+            }),
+        }
+    }
+
+    /// Stand in for a worker that did not start: it has nothing to run and refuses what
+    /// it is given, and goes on trying to start one. That one is `prepared` for the next
+    /// registration, which [`Gone::Started`] asks for.
+    fn keep_trying(&self, permanent: bool, prepared: &Prepared) -> Worker {
+        let (pause, _) = watch::channel(None);
+        let (library, _) = watch::channel(None);
+        let (lost_tx, lost) = mpsc::unbounded_channel();
+        let (ops, ops_rx) = mpsc::channel(OPS_WAITING);
+        let (events_tx, events) = mpsc::channel(OPS_WAITING);
+        let (changed_tx, changed) = watch::channel(0);
+        let (starter, prepared) = (self.clone(), prepared.clone());
+        let finished = tokio::spawn(async move {
+            let _changed = changed_tx;
+            let gone = starter.tries(permanent, ops_rx, events_tx, prepared).await;
+            if let Some(gone) = gone {
+                let _ = lost_tx.send(gone);
             }
-        };
-        Ok(Worker {
-            link,
+        });
+        Worker {
+            link: HostLink {
+                ops,
+                events,
+                hello: worker::wire::Hello {
+                    protocol: worker::wire::WORKER_PROTOCOL,
+                    version: worker::VERSION.into(),
+                    pid: 0,
+                    catalog: Default::default(),
+                    host: Default::default(),
+                    report: serde_json::Value::Null,
+                },
+                finished,
+                changed,
+            },
             pause,
             library,
             lost,
-        })
+        }
     }
 
+    /// Try until a worker starts, or the connection ends (None).
+    async fn tries(
+        self,
+        mut permanent: bool,
+        mut ops: mpsc::Receiver<Op>,
+        events: mpsc::Sender<Event>,
+        prepared: Prepared,
+    ) -> Option<Gone> {
+        let mut wait = self.retry;
+        let cancel = self.shutdown.child_token();
+        loop {
+            if permanent {
+                wait = BACKOFF_MAX;
+                tracing::error!(
+                    "This processor's OCR cannot start, and will not by itself: install mokuro-bunko again on this machine, or update it. Trying again in {} min",
+                    wait.as_secs().div_ceil(60)
+                );
+            } else {
+                tracing::warn!(
+                    "This processor's OCR does not start; trying again in {}s",
+                    wait.as_secs()
+                );
+            }
+            let after = wait;
+            let attempt = async {
+                if !pause(&cancel, after).await {
+                    return None;
+                }
+                Some(self.start(cancel.clone()).await)
+            };
+            tokio::pin!(attempt);
+            let tried = loop {
+                tokio::select! {
+                    tried = &mut attempt => break tried,
+                    op = ops.recv() => match op {
+                        Some(op) => {
+                            for event in refused(&op, NO_OCR).into_iter().flatten() {
+                                let _ = events.send(event).await;
+                            }
+                        }
+                        // The connection is over: one starting now is not left behind.
+                        None => {
+                            cancel.cancel();
+                            if let Some(Ok(worker)) = attempt.await {
+                                worker.retire().await;
+                            }
+                            return None;
+                        }
+                    },
+                }
+            };
+            match tried? {
+                Ok(worker) => {
+                    *prepared.lock() = Some(worker);
+                    return Some(Gone::Started);
+                }
+                Err(NotStarted::Replaced(version)) => return Some(Gone::Replaced(version)),
+                Err(NotStarted::Failed { permanent: now, .. }) => permanent = now,
+            }
+            wait = (wait * 2).min(BACKOFF_MAX);
+        }
+    }
+}
+
+impl Worker {
     /// Everything it does stops without a word, and its worker is gone (killed, if it
     /// must be) when this returns: the next connection's never starts beside it.
     async fn retire(self) {
@@ -663,18 +941,18 @@ impl Worker {
 }
 
 /// The owner's pause as it is now.
-fn owner_pause(options: &ServeOptions) -> Option<PauseState> {
-    options
-        .control
-        .as_ref()
+fn owner_pause(control: Option<&bunko_control::Control>) -> Option<PauseState> {
+    control
         .and_then(|c| c.pause_ctl())
         .and_then(|p| p.current())
 }
 
-/// Start a worker, register with what it can run, open the socket.
+/// Start a worker (or take the one `prepared`), register with what it can run, open the
+/// socket. Where none starts, the registration says so.
 async fn connect(
     options: &ServeOptions,
-    spawner: &Arc<dyn Spawn>,
+    starter: &Starter,
+    prepared: &Prepared,
 ) -> Result<Connected, NotConnected> {
     let config = &options.config;
     let client = LibraryClient::new(&config.library, &config.processor.name)?;
@@ -687,8 +965,23 @@ async fn connect(
     };
     // Its own at every registration: models that finished downloading, or another
     // backend, show up.
-    let worker = Worker::start(options, spawner).await?;
-    match register(options, &client, &worker.link.hello).await {
+    let ready = prepared.lock().take();
+    let started = match ready {
+        Some(worker) => Ok(worker),
+        None => starter.start(options.shutdown.clone()).await,
+    };
+    let (worker, no_ocr) = match started {
+        Ok(worker) => (worker, None),
+        Err(NotStarted::Replaced(version)) => return Err(NotConnected::Replaced(version)),
+        Err(NotStarted::Failed { .. }) if options.shutdown.is_cancelled() => {
+            return Err(stopping().into());
+        }
+        Err(NotStarted::Failed { error, permanent }) => (
+            starter.keep_trying(permanent, prepared),
+            Some(Availability::no_ocr(error, permanent)),
+        ),
+    };
+    match register(options, &client, &worker.link.hello, no_ocr.as_ref()).await {
         Ok((reply, ws, install, availability)) => {
             worker.library.send_replace(Some(LibraryLink {
                 library: config.library.clone(),
@@ -702,6 +995,7 @@ async fn connect(
                 worker,
                 install,
                 availability,
+                no_ocr,
             })
         }
         Err(e) => {
@@ -722,6 +1016,7 @@ async fn register(
     options: &ServeOptions,
     client: &LibraryClient,
     machine: &worker::wire::Hello,
+    no_ocr: Option<&Availability>,
 ) -> Result<Registered, ClientError> {
     let config = &options.config;
     let mut host = machine.host.clone();
@@ -735,9 +1030,10 @@ async fn register(
     // registration: it is offered nothing at all.
     let install = options.install.as_ref().and_then(|rx| rx.borrow().clone());
     let availability = availability_for(
-        owner_pause(options).map(|s| s.availability()),
+        owner_pause(options.control.as_ref()).map(|s| s.availability()),
         install.as_ref(),
-    );
+    )
+    .or_else(|| no_ocr.cloned());
     let request = RegisterRequest {
         protocol: PROTOCOL_VERSION,
         name: Some(config.processor.name.clone()),
@@ -761,6 +1057,8 @@ enum Ended {
     Closed(String),
     /// The OCR backend install finished: register again (a fresh catalog).
     Installed,
+    /// A worker started at last ([`Gone::Started`]).
+    Started,
     /// The automatic update installed this version.
     Updated(String),
     /// The program on disk is this version now ([`Gone::Replaced`]).
@@ -772,6 +1070,10 @@ impl From<Gone> for Ended {
         match gone {
             Gone::Lost(reason) => Ended::Lost(reason),
             Gone::Replaced(version) => Ended::Replaced(version),
+            Gone::Unstartable(error) => {
+                Ended::Lost(format!("this processor's OCR worker cannot start: {error}"))
+            }
+            Gone::Started => Ended::Started,
         }
     }
 }
@@ -842,29 +1144,30 @@ impl Running {
     }
 }
 
-/// What `op` is answered while the OCR backend installs: the worker is given nothing
-/// (what it loads is being replaced). None: it is passed on.
-fn refused_installing(op: &Op) -> Option<Vec<Event>> {
+/// What `op` is answered while no worker may have it, for `why` (the OCR backend
+/// installs, and what a worker loads is being replaced; no worker starts). None: nothing
+/// is said to it.
+fn refused(op: &Op, why: &str) -> Option<Vec<Event>> {
     match op {
         Op::Volume(v) => {
-            tracing::info!("volume {}: installing, giving it back", v.claim);
+            tracing::info!("volume {}: {why}, giving it back", v.claim);
             Some(vec![Event::Released {
                 claims: vec![v.claim.clone()],
             }])
         }
         Op::OpenSession { sid, .. } => {
-            tracing::info!("session {sid}: installing, not opening it");
+            tracing::info!("session {sid}: {why}, not opening it");
             Some(vec![Event::Exit {
                 sid: sid.clone(),
                 returncode: None,
             }])
         }
         Op::Bench(b) => {
-            tracing::info!("benchmark {}: installing, not running it", b.bid);
+            tracing::info!("benchmark {}: {why}, not running it", b.bid);
             Some(vec![
                 Event::Fatal {
                     sid: b.bid.clone(),
-                    error: INSTALLING.to_string(),
+                    error: why.to_string(),
                 },
                 Event::Exit {
                     sid: b.bid.clone(),
@@ -881,7 +1184,8 @@ enum Phase {
     Idle,
     /// Drained; waiting for the running volumes to finish.
     Draining(String),
-    Installing(String, AbortOnDrop),
+    /// [`UpdateTrack::installing`].
+    Installing,
 }
 
 /// One event to the library, over the socket.
@@ -922,6 +1226,7 @@ async fn run_connection(
         mut worker,
         install,
         availability,
+        no_ocr,
     } = connected;
     let mut running = Running::default();
     let ended = pump(
@@ -934,6 +1239,7 @@ async fn run_connection(
         update,
         install,
         availability,
+        no_ocr,
     )
     .await
     .unwrap_or_else(|ended| ended);
@@ -963,6 +1269,7 @@ async fn pump(
     update: Option<String>,
     registered_install: Option<OcrInstall>,
     registered_availability: Option<Availability>,
+    no_ocr: Option<Availability>,
 ) -> Result<Ended, Ended> {
     let mut last_heard = Instant::now();
     let mut last_sent = Instant::now();
@@ -984,13 +1291,14 @@ async fn pump(
     let mut drain: Option<PauseState> = None;
     let available = |drain: Option<&PauseState>| {
         availability_for(
-            in_force(owner_pause(options), drain).map(|s| s.availability()),
+            in_force(owner_pause(options.control.as_ref()), drain).map(|s| s.availability()),
             options
                 .install
                 .as_ref()
                 .and_then(|rx| rx.borrow().clone())
                 .as_ref(),
         )
+        .or_else(|| no_ocr.clone())
     };
     let now = available(None);
     // What the registration said is over is taken back; what holds is said once more.
@@ -998,7 +1306,9 @@ async fn pump(
     if let Some(event) = announced.tell(now, true) {
         tell(ws, &event, &mut last_sent).await?;
     }
-    worker.pause.send_replace(owner_pause(options));
+    worker
+        .pause
+        .send_replace(owner_pause(options.control.as_ref()));
 
     // The library hears where the update stands (and an older processor's state).
     // Only a library that reported the mismatch hears about the update (an older one
@@ -1017,9 +1327,10 @@ async fn pump(
             if let Some(event) = announced.tell(available(drain.as_ref()), true) {
                 tell(ws, &event, &mut last_sent).await?;
             }
-            worker
-                .pause
-                .send_replace(in_force(owner_pause(options), drain.as_ref()));
+            worker.pause.send_replace(in_force(
+                owner_pause(options.control.as_ref()),
+                drain.as_ref(),
+            ));
         };
     }
     if let Some(r) = &track.report {
@@ -1111,68 +1422,32 @@ async fn pump(
                     None => Err(InstallFailure::retry("no installer")),
                 }
             });
-            phase = Phase::Installing(v, AbortOnDrop(task));
+            track.installing = Some((v, AbortOnDrop(task)));
+            phase = Phase::Installing;
         }
-        let installing = matches!(phase, Phase::Installing(..));
+        let installing = matches!(phase, Phase::Installing);
         tokio::select! {
-            done = async {
-                match &mut phase {
-                    Phase::Installing(_, task) => (&mut task.0).await,
-                    _ => std::future::pending().await,
-                }
-            }, if installing => {
-                let Phase::Installing(v, _) = std::mem::replace(&mut phase, Phase::Idle) else { unreachable!() };
-                let result = done.unwrap_or_else(|e| Err(InstallFailure::retry(format!("the installer stopped: {e}"))));
-                match result {
-                    Ok(installed) => {
-                        track.retry.succeeded();
-                        let r = report("restarting", Some(&installed), Some(format!("restarting into {installed}")), None);
-                        track.set(options, r.clone(), Vec::new());
-                        // Installed: this version goes whatever becomes of the socket.
-                        let updated = Ended::Updated(installed);
-                        if tells && tell(ws, &Event::UpdateStatus(r), &mut last_sent).await.is_err() {
-                            return Ok(updated);
-                        }
-                        // Let the report reach the library before the socket closes.
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        while let Ok(event) = worker.link.events.try_recv() {
-                            if !matches!(event, Event::Availability(_)) {
-                                let _ = tell(ws, &event, &mut last_sent).await;
-                            }
-                        }
+            result = track.install_over(), if installing => {
+                phase = Phase::Idle;
+                let (installed, r) = track.install_ended(options, result);
+                if let Some(installed) = installed {
+                    // Installed: this version goes whatever becomes of the socket.
+                    let updated = Ended::Updated(installed);
+                    if tells && tell(ws, &Event::UpdateStatus(r), &mut last_sent).await.is_err() {
                         return Ok(updated);
                     }
-                    Err(f) => {
-                        let wait = track.retry.failed(&v, &f.message, Instant::now());
-                        tracing::error!(
-                            "Automatic update to {v} failed: {}; still running {}, taking work again; next try in {} min",
-                            f.message,
-                            env!("CARGO_PKG_VERSION"),
-                            wait.as_secs().div_ceil(60)
-                        );
-                        drain = None;
-                        apply_pause!();
-                        let (state, problems) = if f.needs_owner {
-                            ("blocked", vec![bunko_control::Problem::update_needs_you(
-                                format!("The automatic update to {v} needs you: {}", f.message),
-                                f.action.clone().unwrap_or_else(|| "See the processor log.".into()),
-                            )])
-                        } else if track.retry.keeps_failing() {
-                            ("failed", vec![bunko_control::Problem::update_needs_you(
-                                format!("The automatic update to {v} keeps failing: {}", f.message),
-                                "See the processor log.".to_string(),
-                            )])
-                        } else {
-                            ("failed", vec![bunko_control::Problem::update_warning(
-                                format!("The automatic update to {v} failed (trying again later): {}", f.message),
-                                None,
-                            )])
-                        };
-                        let r = report(state, Some(&v), Some(f.message.clone()), f.action.clone());
-                        track.set(options, r.clone(), problems);
-                        say_update!(r);
+                    // Let the report reach the library before the socket closes.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    while let Ok(event) = worker.link.events.try_recv() {
+                        if !matches!(event, Event::Availability(_)) {
+                            let _ = tell(ws, &event, &mut last_sent).await;
+                        }
                     }
+                    return Ok(updated);
                 }
+                drain = None;
+                apply_pause!();
+                say_update!(r);
             }
             alive = changed_opt(owner.as_mut()) => {
                 if !alive {
@@ -1248,10 +1523,10 @@ async fn pump(
                             if options.verbose {
                                 tracing::debug!("op {}", text.as_str().chars().take(200).collect::<String>());
                             }
-                            let paused = in_force(owner_pause(options), drain.as_ref()).is_some();
+                            let paused = in_force(owner_pause(options.control.as_ref()), drain.as_ref()).is_some();
                             let installing = options.install.as_ref().is_some_and(|rx| is_running(rx.borrow().as_ref()));
                             let refused = (installing && !paused && worker::host::valid_ids(&op))
-                                .then(|| refused_installing(&op))
+                                .then(|| refused(&op, INSTALLING))
                                 .flatten();
                             match refused {
                                 Some(answers) => {
@@ -1289,7 +1564,7 @@ async fn pump(
     }
 }
 
-/// The install of an update, given up with the connection.
+/// The install of an update, given up when the processor stops.
 struct AbortOnDrop(tokio::task::JoinHandle<Result<String, InstallFailure>>);
 
 impl Drop for AbortOnDrop {

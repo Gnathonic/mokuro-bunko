@@ -998,6 +998,12 @@ function processorPause(pause) {
             escapeHtml('it is installing its OCR backend and takes no work until that is done') + '">' +
             escapeHtml(installSummary(pause.install || { state: 'running' })) + '</div>';
     }
+    if (pause.reason === 'no-ocr') {
+        const why = pause.install && pause.install.message;
+        return '<div class="processor-transfer processor-transfer--paused" title="' +
+            escapeHtml('it goes on trying, and takes no work until its OCR starts') + '">' +
+            escapeHtml('OCR does not start' + (why ? ': ' + why : '')) + '</div>';
+    }
     const until = typeof pause.until === 'string' ? Date.parse(pause.until) : NaN;
     const when = isFinite(until)
         ? ' until ' + processorClock(until / 1000, until - Date.now() > 20 * 3600 * 1000)

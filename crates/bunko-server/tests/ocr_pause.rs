@@ -185,6 +185,53 @@ fn a_session_ending_while_paused_is_nobodys_failure() {
 }
 
 #[test]
+fn a_session_whose_runner_failed_is_not_handed_its_volumes_again() {
+    // With a backlog, a session that gives volumes back is normally filled up again at
+    // once. One whose runner said it cannot go on is not: nothing comes to it between
+    // that and its `exit`. The first is a worker's replacement that did not start (a
+    // failed start, though the session was ready once), the second a runner that died.
+    for restart in [true, false] {
+        let mut h = harness(vec![primary()]);
+        for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"] {
+            h.add(rel, 2);
+        }
+        h.at(0.0);
+        let mut p = h.connect("box", 1);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        assert_eq!(v.len(), 2, "the 2-deep lookahead: {ops:?}");
+        h.event(&p, ready(&sid));
+        let error = "no room on the card".to_string();
+        h.event(
+            &p,
+            if restart {
+                Event::SpawnFailed {
+                    sid: sid.clone(),
+                    error,
+                    reopening: true,
+                }
+            } else {
+                Event::Fatal {
+                    sid: sid.clone(),
+                    error,
+                }
+            },
+        );
+        h.event(&p, released(&[&v[0].1, &v[1].1]));
+        let again = volumes(&p.drain());
+        assert!(
+            again.is_empty(),
+            "handed to the ending session, restart {restart}: {again:?}"
+        );
+        assert!(h.s.claims.is_empty(), "{:?}", h.s.claims.keys());
+        h.event(&p, exit(&sid, Some(1)));
+        assert!(h.s.failures.is_empty(), "{:?}", h.s.failures);
+        assert_eq!(h.s.start_backoff.is_empty(), !restart);
+    }
+}
+
+#[test]
 fn a_processor_registering_paused_gets_no_work() {
     let mut h = harness(vec![primary()]);
     h.add("A/V1.cbz", 2);

@@ -70,6 +70,11 @@ impl Scheduler {
                         "{label} is installing its OCR backend; it takes no work until that is done"
                     ));
                 }
+            } else if let Some(why) = m.pause.as_ref().and_then(|a| a.no_ocr_reason()) {
+                let why = why.to_string();
+                self.log(format!(
+                    "{label} cannot start its OCR ({why}); it takes no work until it can"
+                ));
             } else if !was || before_installing {
                 self.log(format!(
                     "{label} paused itself{until}; it takes no new work (what it runs finishes)"
@@ -94,8 +99,9 @@ impl Scheduler {
         }
     }
 
-    /// A `released` event: claims a pausing processor gives back. Each goes back to
-    /// the queue now, nothing recorded; a session left with nothing drains and closes.
+    /// A `released` event: claims a pausing processor gives back, or those of a session
+    /// whose runner failed that nobody read. Each goes back to the queue now, nothing
+    /// recorded; a session left with nothing drains and closes.
     pub fn released(&mut self, pid: &str, claims: &[String]) {
         let label = self
             .machines
@@ -114,7 +120,9 @@ impl Scheduler {
                 continue;
             };
             self.drop_result(&sid, claim);
-            self.release_job(&entry.job, &format!("{label} paused"));
+            let failed = self.sessions.get(&sid).and_then(|s| s.fatal_error.clone());
+            let why = failed.unwrap_or_else(|| format!("{label} paused"));
+            self.release_job(&entry.job, &why);
             back += 1;
         }
         if back > 0 {

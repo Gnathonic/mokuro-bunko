@@ -199,8 +199,10 @@ pub struct Availability {
     /// When the pause lifts by itself (RFC 3339), if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
-    /// `user`, `schedule`, or `installing` (its OCR backend is still installing: it
-    /// takes no work until that is done; [`Availability::INSTALLING`]).
+    /// `user`, `schedule`, `update` (its automatic update waits for the running
+    /// volume), `installing` (its OCR backend is still installing: it takes no work
+    /// until that is done; [`Availability::INSTALLING`]) or `no-ocr` (its OCR does not
+    /// start: `install.message` says why; 0.8, [`Availability::NO_OCR`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// How far the processor's OCR backend install is (0.7 addition, optional): set
@@ -212,6 +214,36 @@ pub struct Availability {
 impl Availability {
     /// `reason` of a processor that is installing its OCR backend.
     pub const INSTALLING: &'static str = "installing";
+
+    /// `reason` of a processor whose OCR does not start.
+    pub const NO_OCR: &'static str = "no-ocr";
+
+    /// Not available because its OCR does not start, for `error`; `needs_owner`: it will
+    /// not by itself.
+    pub fn no_ocr(error: impl Into<String>, needs_owner: bool) -> Availability {
+        Availability {
+            paused: true,
+            until: None,
+            reason: Some(Self::NO_OCR.into()),
+            install: Some(OcrInstall {
+                state: OcrInstall::FAILED.into(),
+                stage: OcrInstall::FAILED.into(),
+                message: Some(error.into()),
+                needs_owner,
+                ..OcrInstall::default()
+            }),
+        }
+    }
+
+    /// Not available because its OCR does not start, and why.
+    pub fn no_ocr_reason(&self) -> Option<&str> {
+        (self.paused && self.reason.as_deref() == Some(Self::NO_OCR)).then(|| {
+            self.install
+                .as_ref()
+                .and_then(|i| i.message.as_deref())
+                .unwrap_or("it does not say why")
+        })
+    }
 
     /// Not available while its OCR backend installs.
     pub fn installing(install: OcrInstall) -> Availability {
@@ -640,9 +672,16 @@ pub enum Event {
         sid: String,
         error: String,
     },
+    /// Its runner was never started, so nothing the session holds was read: no more is
+    /// handed to it, and no volume is blamed.
     SpawnFailed {
         sid: String,
         error: String,
+        /// It was `ready` in an OCR worker that was replaced (0.8), and it is the start in
+        /// the next one that failed: what it holds now was not read either. Older
+        /// libraries ignore it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reopening: bool,
     },
     /// Always the session's last event, exactly once.
     Exit {

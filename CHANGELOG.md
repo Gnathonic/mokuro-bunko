@@ -6,7 +6,8 @@
 - `ocr.worker_memory_mb` (`MOKURO_OCR_WORKER_MEMORY_MB`) and, in `processor.yaml`,
   `processor.worker_memory_mb`: how much memory the OCR worker may hold before a fresh one
   takes over. Unset, it is half of the machine's memory, but at least 3 GB and at most
-  12 GB. `0` turns the limit off.
+  12 GB (on Windows, where a card's memory counts too, at least 10 GB and at most 16 GB).
+  `0` turns the limit off.
 
 ### Fixed
 - **OCR no longer uses more and more memory while it works through a long queue.** The
@@ -24,8 +25,20 @@
   - If that process crashes, the processor stays up, connects again and goes on. The
     library gets the volumes back and counts nothing against them, as before.
   - After a quiet minute the next volume waits for the models to load again.
+  - The copy of an archive that a processor keeps for a volume's next job (the order "by
+    volume") goes with that process: after it was replaced, or left after a quiet minute,
+    the archive is downloaded again.
+  - If the process cannot start at all, the processor stays connected and says so: in its
+    log, in `processor status` and in the library's list of processors. It takes no work
+    and tries again after longer and longer waits.
+  - The process is not given the processor's password in its environment.
   - An automatic update of a processor now waits for that process to exit before it
     switches, as on a library server.
+- **An automatic update of a processor is no longer lost when the connection to the
+  library drops while it installs.** The processor waits for the install to end and then
+  restarts once into the new version.
+- **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
+  when Bunko works out how much memory a machine has.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

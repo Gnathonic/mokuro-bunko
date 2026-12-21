@@ -78,8 +78,10 @@ impl RemoteOptions {
         let spool = Arc::new(
             ArchiveSpool::new(&self.storage, self.archive_memory_mb).keeping(self.kept_archives),
         );
-        // What a worker that was killed left there: no other runs beside this one.
+        // What a worker that was killed left there: the one before is gone (none is started
+        // while it runs), and this one has taken no work yet.
         spool.sweep();
+        let _ = std::fs::remove_dir_all(&work);
         let lost = CancellationToken::new();
         Ok(Remote {
             link: Box::new(RemoteLink {

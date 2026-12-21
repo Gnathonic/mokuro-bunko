@@ -30,8 +30,10 @@ use crate::config::LibrarySettings;
 /// The longest frame either side reads (the remote link's `MAX_EVENT_BYTES` too).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Bumped whenever a frame changes shape; a worker of another protocol is refused.
-pub const WORKER_PROTOCOL: u32 = 1;
+/// Bumped whenever a frame is added or changes shape; a worker of another protocol is
+/// refused at its `hello`, before it is told anything. 2: `library`, which holds the
+/// account (a worker of 1 would log it as a line it cannot read).
+pub const WORKER_PROTOCOL: u32 = 2;
 
 /// A worker's first frame: it is up, and this is what it can run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

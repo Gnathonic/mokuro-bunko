@@ -59,6 +59,8 @@ const QUIET_WAIT: Duration = Duration::from_secs(60);
 pub const SIDECAR_NOT_SENT: &str = "the finished sidecar could not be sent from the processor";
 /// What an install in progress says in a `fatal` to a benchmark it refuses.
 pub(crate) const INSTALLING: &str = "this processor is still installing its OCR backend";
+/// What a processor whose OCR does not start says to a benchmark it refuses.
+pub(crate) const NO_OCR: &str = "this processor's OCR does not start";
 
 /// The background OCR install a hub watches (None: none, or not this kind of hub).
 pub type InstallWatch = tokio::sync::watch::Receiver<Option<OcrInstall>>;
@@ -1757,6 +1759,7 @@ async fn report(
             Msg::SpawnFailed(error) => session.say(Event::SpawnFailed {
                 sid: sid.clone(),
                 error,
+                reopening: false,
             }),
             Msg::Exit(returncode) => {
                 exited = true;

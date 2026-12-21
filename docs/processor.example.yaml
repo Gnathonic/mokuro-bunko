@@ -75,7 +75,8 @@ processor:
   archive_memory_mb: 2048
   # How much memory (MB) the process that reads the volumes may hold before a
   # fresh one takes over, always between two volumes. Unset: half of this
-  # machine's memory, from 3072 to 12288. 0 = no limit.
+  # machine's memory, from 3072 to 12288 (on Windows, where the memory used on the
+  # card counts too, from 10240 to 16384). 0 = no limit.
   # worker_memory_mb: 6144
   # Follow the library's version (off by default). When the library reports a
   # newer mokuro-bunko than this one (it compares the two at registration),

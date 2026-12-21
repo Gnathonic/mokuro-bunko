@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bunko_control::PauseState;
 use bunko_core::Config;
 use bunko_db::{Database, DbOptions};
-use bunko_processor::worker::host::{ExitInfo, HostOptions, Spawn, WorkerEnd};
+use bunko_processor::worker::host::{ExitInfo, HostOptions, Recycle, Spawn, WorkerEnd};
 use bunko_processor::worker::in_process::{self, ChildIo, ChildMain, InProcessSpawner};
 use bunko_processor::worker::wire::{
     FromWorker, Hello, MAX_FRAME_BYTES, WORKER_PROTOCOL, read_frame, write_frame,
@@ -343,6 +343,7 @@ struct WorkerLocal {
     pause: watch::Receiver<Option<PauseState>>,
     idle_exit: Duration,
     hello_wait: Duration,
+    recycle_sessions: Option<u32>,
     starts: AtomicUsize,
     /// Every worker's end, as the host reports it.
     exits: Arc<Mutex<Vec<ExitInfo>>>,
@@ -357,6 +358,12 @@ impl LocalProcessorFactory for WorkerLocal {
         options.idle_exit = self.idle_exit;
         options.hello_wait = self.hello_wait;
         options.respawn_gap = Duration::from_millis(100);
+        options.recycle = self.recycle_sessions.map(|n| Recycle {
+            max_sessions: n,
+            sessions_age: Duration::ZERO,
+            held: Arc::new(|_| None),
+            ..Recycle::new(Arc::default(), "ocr.worker_memory_mb")
+        });
         let exits = self.exits.clone();
         options.on_exit = Some(Arc::new(move |e: &WorkerEnd| exits.lock().push(e.status)));
         let spawner: Arc<dyn Spawn> = self.spawner.clone();
@@ -412,6 +419,8 @@ struct Setup {
     fail_open: Option<&'static str>,
     /// Sessions' models load forever from the start (until `load_held` is cleared).
     load_held: bool,
+    /// A worker is replaced once it has opened this many sessions.
+    recycle_sessions: Option<u32>,
 }
 
 impl Default for Setup {
@@ -427,6 +436,7 @@ impl Default for Setup {
             poll_interval: Config::default().ocr.poll_interval,
             fail_open: None,
             load_held: false,
+            recycle_sessions: None,
         }
     }
 }
@@ -514,6 +524,7 @@ impl Env {
             pause: watched,
             idle_exit: setup.idle_exit,
             hello_wait: setup.hello_wait,
+            recycle_sessions: setup.recycle_sessions,
             starts: AtomicUsize::new(0),
             exits: Arc::default(),
         });
@@ -1019,6 +1030,61 @@ async fn a_session_that_fails_to_open_in_a_running_worker_blames_its_volume() {
     assert_eq!(env.spawner.spawned(), 1);
     assert_eq!(env.running(), 1, "the worker stays up");
     env.stop().await;
+}
+
+/// A worker is replaced between two volumes of a session with a backlog, and the next one
+/// does not start, or cannot load the models (a game took the card's memory meanwhile).
+/// The volumes the session held were read by nobody: they go back unrecorded, are not
+/// handed to the ending session again, and it is a start that failed, which backs the
+/// row off. After that the backlog is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_that_does_not_load_blames_no_volume_of_the_backlog() {
+    for starts in [false, true] {
+        let env = Env::start(Setup {
+            volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
+            held: &["V1"],
+            kinds: if starts {
+                Vec::new()
+            } else {
+                vec![(1, Kind::ExitEarly(3))]
+            },
+            poll_interval: 1,
+            recycle_sessions: Some(1),
+            ..Default::default()
+        });
+        env.until_held("V1").await;
+        if starts {
+            *env.workers.engine.fail_open.lock() = Some("no room on the card".into());
+        }
+        env.release("V1");
+        let after = env
+            .until_local("the failed start settled", 20, |l| !l.backoffs.is_empty())
+            .await;
+        *env.workers.engine.fail_open.lock() = None;
+        let says = if starts {
+            "no room on the card"
+        } else {
+            "this server's OCR worker did not start"
+        };
+        let error = after.backoffs[0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains(says), "{error}");
+        assert!(after.failures.is_empty(), "no failure record: {after:#?}");
+        assert_eq!(after.strikes, 0, "no strike: {after:#?}");
+        assert!(after.claims.is_empty(), "all of it went back: {after:#?}");
+        env.until_installed(&[
+            "A/V1.mokuro",
+            "A/V2.mokuro",
+            "A/V3.mokuro",
+            "A/V4.mokuro",
+            "A/V5.mokuro",
+        ])
+        .await;
+        let end = env
+            .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+            .await;
+        assert!(end.failures.is_empty() && !end.stopped, "{end:#?}");
+        env.stop().await;
+    }
 }
 
 /// The worker dies (an OOM kill, a driver's segfault) while its session's models load:

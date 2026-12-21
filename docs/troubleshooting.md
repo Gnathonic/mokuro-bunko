@@ -353,12 +353,33 @@ the new process loads the models again, which takes a moment. On a processor the
 lines say `This processor's OCR worker` and name `processor.worker_memory_mb`.
 
 - **It happens every ten minutes or so.** The limit is too low for the models in
-  use. Raise `ocr.worker_memory_mb` (or `processor.worker_memory_mb`): see
+  use (on Windows the memory they use on the card counts too). Raise `ocr.worker_memory_mb` (or `processor.worker_memory_mb`): see
   [configuration](configuration.md#ocr).
 - **The machine still runs out of memory.** Lower the limit, or run fewer models or
   OCR jobs at once (`ocr.concurrency`, `processor.max_sessions`).
 - **`did not leave in time: killing it`** after such a line: the process was stuck
-  and was ended; the next one starts as usual.
+  and was ended; the next one starts as usual. `it was to be replaced and had read all
+  its volumes, but did not close ... in time` is the same, one step earlier.
+
+## "OCR does not start" at a processor
+
+```text
+This processor's OCR does not start; trying again in 5s
+This processor's OCR cannot start, and will not by itself: install mokuro-bunko again on this machine, or update it. Trying again in 5 min
+```
+
+The processor is connected, but the process that reads the volumes
+(`mokuro-bunko ocr-worker`) does not start. The library's list of processors shows
+"OCR does not start" with the reason, and so does `mokuro-bunko processor status` on the
+machine itself. The library sends it no work meanwhile, and no volume fails for it.
+
+- The lines before it in the processor's log say why. `mokuro-bunko doctor` on that
+  machine checks the OCR backend and the libraries it needs.
+- **`cannot start, and will not by itself`**: the program file is missing, may not be
+  run, or does not know the command (an incomplete or mixed install). Install
+  mokuro-bunko again.
+- Once it starts, the processor registers again and takes work. Nothing needs to be
+  restarted.
 
 ## "This server's OCR worker stopped unexpectedly"
 

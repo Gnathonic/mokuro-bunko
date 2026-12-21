@@ -19,6 +19,10 @@ use super::{
 use crate::ocr::profiles::{LOCAL_PROFILE, profile_key};
 use crate::ocr::types::{Job, LOCAL, token_hex};
 
+/// Why a session whose runner said it cannot go on drains (until its `exit`): what it
+/// gives back must not come straight back to it.
+const RUNNER_FAILED: &str = "its runner failed";
+
 /// One open session: one machine running one row snapshot.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -46,7 +50,9 @@ pub struct Session {
     /// The processor said `spawn_failed`: its runner was never started, so nothing the
     /// session held was ever read. This server's OCR worker host also says it for a
     /// session its worker took down that is not to blame: one whose models were still
-    /// loading, or one beside the session the host killed the worker for.
+    /// loading, or one beside the session the host killed the worker for. A session that
+    /// was to go on in a new worker and did not get ready there is `reopening` too, and
+    /// is not `ready_at` any more.
     pub spawn_failed: bool,
     pub next_claim_at: f64,
 }
@@ -730,12 +736,20 @@ impl Scheduler {
             Event::Fatal { error, .. } => {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.fatal_error = Some(error);
+                    s.draining.get_or_insert_with(|| RUNNER_FAILED.into());
                 }
             }
-            Event::SpawnFailed { error, .. } => {
+            Event::SpawnFailed {
+                error, reopening, ..
+            } => {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.fatal_error = Some(error);
                     s.spawn_failed = true;
+                    s.draining.get_or_insert_with(|| RUNNER_FAILED.into());
+                    // Its runner did not start again: judged as one that never did.
+                    if reopening {
+                        s.ready_at = None;
+                    }
                 }
             }
             Event::Ready {

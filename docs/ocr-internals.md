@@ -712,7 +712,8 @@ archives the library still runs on that processor (`kept_archives`, empty by
 generation), and a copy of any other archive is dropped then. A copy kept 6
 hours with no job of its volume goes on its own
 (a processor that got no further op). It also goes with the process that holds
-it: a minute after the last volume, or when that process is replaced. A kept copy also gives way to a new
+it: a minute after the last volume, or when that process is replaced; the volume's next
+job then downloads the archive again. A kept copy also gives way to a new
 download that needs its room: a RAM copy when the machine is short of memory
 (not when only the RAM budget is full: the new archive then goes to disk, a
 local write being cheaper than the volume's next download); when the disk is

@@ -2,29 +2,32 @@
 //! replaces it (`Recycle` in [`super::host`]).
 //!
 //! What counts is what the system cannot take back from the process: a model file mapped
-//! into it is a gigabyte the kernel drops when it needs the room.
+//! into it is a gigabyte the kernel drops when it needs the room. And it counts wherever
+//! it is: memory that never came back is paged out first, so what is resident hides it.
 //!
 //! * Linux: `RssAnon + RssShmem + VmSwap` of `/proc/<pid>/status` (`VmRSS` on a kernel
 //!   that does not split it);
 //! * macOS: the physical footprint (`proc_pid_rusage`; compressed memory counts);
-//! * Windows: the working set. Not the private bytes: a CUDA process has the card's
-//!   memory in those;
+//! * Windows: the private bytes (its commit charge, Task Manager's "commit size"). Those
+//!   hold what a CUDA process has on the card as well, so the default limit is higher
+//!   there ([`LIMIT_FLOOR_MB`], [`LIMIT_CEILING_MB`]);
 //! * elsewhere: not read, and only the number of sessions replaces a worker.
 
 /// The least a worker may hold by default, in MB: a full set of GPU engines peaks at 4
-/// to 5 GB, a processor of a small machine runs with less.
-pub const LIMIT_FLOOR_MB: u64 = 3 * 1024;
+/// to 5 GB, a processor of a small machine runs with less. On Windows the card's memory
+/// counts too, some 7 GB with those engines however little memory the machine has.
+pub const LIMIT_FLOOR_MB: u64 = if cfg!(windows) { 10 * 1024 } else { 3 * 1024 };
 /// The most a worker may hold by default, in MB, however large the machine: past twice
 /// the usual peak, more is only what was never freed.
-pub const LIMIT_CEILING_MB: u64 = 12 * 1024;
+pub const LIMIT_CEILING_MB: u64 = if cfg!(windows) { 16 * 1024 } else { 12 * 1024 };
 
 /// The least a setting may say but for 0: no OCR runs in less, and a number this small
 /// was meant as gigabytes.
 pub const LIMIT_MIN_MB: u64 = 1024;
 
 /// The default limit on a machine with `total` bytes of memory: half of it, between
-/// [`LIMIT_FLOOR_MB`] and [`LIMIT_CEILING_MB`] (8 GB on a 16 GB machine; the same where
-/// the total is not known).
+/// [`LIMIT_FLOOR_MB`] and [`LIMIT_CEILING_MB`] (8 GB on a 16 GB machine, 10 on Windows;
+/// the same where the total is not known).
 pub fn default_limit_mb(total: Option<u64>) -> u64 {
     let total = total.map_or(16 * 1024, |b| b >> 20);
     (total / 2).clamp(LIMIT_FLOOR_MB, LIMIT_CEILING_MB)
@@ -86,7 +89,7 @@ mod platform {
 mod platform {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
@@ -101,11 +104,12 @@ mod platform {
             if process.is_null() {
                 return None;
             }
-            let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            let read = K32GetProcessMemoryInfo(process, &mut pmc, pmc.cb) != 0;
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            // (The call takes either struct, told apart by the size.)
+            let read = K32GetProcessMemoryInfo(process, (&raw mut pmc).cast(), pmc.cb) != 0;
             CloseHandle(process);
-            read.then_some(pmc.WorkingSetSize as u64)
+            read.then_some(pmc.PrivateUsage as u64)
         }
     }
 
@@ -177,14 +181,19 @@ mod tests {
 
     #[test]
     fn the_default_limit_is_half_the_memory_between_its_bounds() {
-        for (total_gb, limit_gb) in [(2, 3), (4, 3), (8, 4), (16, 8), (24, 12), (128, 12)] {
+        let limits = if cfg!(windows) {
+            [(2, 10), (4, 10), (8, 10), (16, 10), (24, 12), (128, 16)]
+        } else {
+            [(2, 3), (4, 3), (8, 4), (16, 8), (24, 12), (128, 12)]
+        };
+        for (total_gb, limit_gb) in limits {
             assert_eq!(
                 default_limit_mb(Some(total_gb * GB)),
                 limit_gb * 1024,
                 "{total_gb} GB"
             );
         }
-        assert_eq!(default_limit_mb(None), 8 * 1024);
+        assert_eq!(default_limit_mb(None), default_limit_mb(Some(16 * GB)));
         assert_eq!(limit_bytes(Some(5000)), 5000 << 20);
         assert_eq!(limit_bytes(Some(0)), 0, "0 is no limit");
     }
@@ -211,12 +220,27 @@ mod tests {
     ))]
     #[test]
     fn this_process_and_this_machine_can_be_read() {
-        // Written to, so it is resident.
+        // Written to: allocated for good.
         let block = std::hint::black_box(vec![1u8; 64 << 20]);
         let held = held(std::process::id()).expect("this process's memory");
         assert!(held >= 64 << 20, "{held}");
         let total = total().expect("this machine's memory");
         assert!(total > held, "{total} against {held}");
+        drop(block);
+    }
+
+    /// Paging hides no growth: what the system took out of this process's working set
+    /// still counts.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_paged_out_still_counts() {
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let block = std::hint::black_box(vec![1u8; 256 << 20]);
+        // SAFETY: this process's own pseudo handle; it only trims the working set.
+        let emptied = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+        let held = held(std::process::id()).expect("this process's memory");
+        assert!(emptied && held >= 256 << 20, "{emptied} {held}");
         drop(block);
     }
 }

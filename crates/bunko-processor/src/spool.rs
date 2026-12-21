@@ -569,7 +569,7 @@ pub fn mem_available() -> Option<u64> {
 }
 
 /// What this process's memory cgroup still allows (the smallest `max - current` over
-/// its cgroup v2 ancestors, or the v1 controller's `limit - usage`); None for no limit.
+/// it and its ancestors); None for no limit.
 pub fn cgroup_headroom() -> Option<u64> {
     let (proc_cgroup, root) = own_cgroup();
     cgroup_headroom_at(proc_cgroup, root)
@@ -605,8 +605,8 @@ fn smallest_of_cgroups(
     const UNLIMITED: u64 = 1 << 60;
     let text = std::fs::read_to_string(proc_cgroup).ok()?;
     let mut best: Option<u64> = None;
-    let mut consider = |node: &Path, limit: &str, usage: &str| {
-        let found = read_int(&node.join(limit))
+    let mut consider = |node: &Path, limit: Option<u64>, usage: &str| {
+        let found = limit
             .filter(|&limit| limit < UNLIMITED)
             .and_then(|limit| value(limit, read_int(&node.join(usage))));
         if let Some(v) = found {
@@ -621,28 +621,41 @@ fn smallest_of_cgroups(
             continue;
         };
         let relative = path.trim().trim_start_matches('/');
-        if hierarchy == "0" && controllers.is_empty() {
-            let mut node = if relative.is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(relative)
-            };
-            loop {
-                consider(&node, "memory.max", "memory.current");
-                if node == root || !node.starts_with(root) {
-                    break;
-                }
-                match node.parent() {
-                    Some(parent) => node = parent.to_path_buf(),
-                    None => break,
-                }
+        let v2 = hierarchy == "0" && controllers.is_empty();
+        if !v2 && !controllers.split(',').any(|c| c == "memory") {
+            continue;
+        }
+        let top = if v2 {
+            root.to_path_buf()
+        } else {
+            root.join("memory")
+        };
+        // A limit holds for everything below it, so every ancestor counts. (A container
+        // sees its own group as the top, whatever path it is said to be at.)
+        let own = top.join(relative);
+        for node in own.ancestors().take_while(|node| node.starts_with(&top)) {
+            if v2 {
+                consider(node, read_int(&node.join("memory.max")), "memory.current");
+                continue;
             }
-        } else if controllers.split(',').any(|c| c == "memory") {
-            let node = root.join("memory").join(relative);
-            consider(&node, "memory.limit_in_bytes", "memory.usage_in_bytes");
+            let limit = read_int(&node.join("memory.limit_in_bytes"));
+            consider(node, limit, "memory.usage_in_bytes");
+            // The limits above the top it sees, which it cannot read there.
+            consider(node, hierarchical_limit(node), "memory.usage_in_bytes");
         }
     }
     best
+}
+
+/// The smallest limit of a cgroup v1 memory group and of those above it, as its
+/// `memory.stat` says it.
+fn hierarchical_limit(node: &Path) -> Option<u64> {
+    let stat = std::fs::read_to_string(node.join("memory.stat")).ok()?;
+    stat.lines()
+        .find_map(|l| l.strip_prefix("hierarchical_memory_limit "))?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// `min(MemAvailable, cgroup headroom)` over whichever can be read.
@@ -941,5 +954,38 @@ mod tests {
         std::fs::write(root.join("a/memory.max"), "max\n").unwrap();
         assert_eq!(cgroup_limit_at(&proc, &root), None, "no limit anywhere");
         let _ = memory_headroom();
+    }
+
+    /// Under cgroup v1 too the group a process is in may have no limit of its own while
+    /// one above it has (a container started inside a limited one).
+    #[test]
+    fn cgroup_v1_walks_ancestors() {
+        const NO_LIMIT: &str = "9223372036854771712\n";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cg");
+        let group = |path: &str, limit: &str, usage: &str| {
+            let node = root.join("memory").join(path);
+            std::fs::create_dir_all(&node).unwrap();
+            std::fs::write(node.join("memory.limit_in_bytes"), limit).unwrap();
+            std::fs::write(node.join("memory.usage_in_bytes"), usage).unwrap();
+            node
+        };
+        let leaf = group("a/b", NO_LIMIT, "10\n");
+        group("a", "1000\n", "400\n");
+        group("", NO_LIMIT, "5000\n");
+        let proc = dir.path().join("cgroup");
+        std::fs::write(&proc, "5:cpu,cpuacct:/x\n4:memory:/a/b\n").unwrap();
+        assert_eq!(cgroup_limit_at(&proc, &root), Some(1000));
+        assert_eq!(cgroup_headroom_at(&proc, &root), Some(600));
+        // One above what the container sees: only its own `memory.stat` knows it.
+        group("a", NO_LIMIT, "400\n");
+        assert_eq!(cgroup_limit_at(&proc, &root), None);
+        let stat = "cache 0\nhierarchical_memory_limit 700\nhierarchical_memsw_limit 900\n";
+        std::fs::write(leaf.join("memory.stat"), stat).unwrap();
+        assert_eq!(cgroup_limit_at(&proc, &root), Some(700));
+        // A container's group is the top it sees, not the path it is said to be at.
+        std::fs::write(&proc, "4:memory:/docker/0123abcd\n").unwrap();
+        group("", "800\n", "300\n");
+        assert_eq!(cgroup_limit_at(&proc, &root), Some(800));
     }
 }

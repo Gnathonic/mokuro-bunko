@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -21,11 +22,11 @@ use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, ProcessorConfig, ServeError, ServeExit, ServeOptions,
     remote, serve,
 };
-use bunko_proto::{Event, Op, RegisterRequest, VolumeOp};
+use bunko_proto::{Availability, Event, Op, RegisterRequest, VolumeOp};
 use parking_lot::Mutex;
 use serde_json::json;
 use sha2::Digest;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -63,8 +64,8 @@ struct Lib {
     gets: u32,
     /// Archive GETs are refused (401) while its first socket is open.
     refuse_first: bool,
-    /// How long the library waits before it opens the second session.
-    gap: Duration,
+    /// The library opens the second session only once this has a permit.
+    second: Option<Arc<Semaphore>>,
 }
 
 type Shared = Arc<(Mutex<Lib>, Notify)>;
@@ -294,8 +295,10 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
                         .unwrap();
                 }
                 Event::Exit { sid, .. } if sid == "s1" => {
-                    let gap = lib.0.lock().gap;
-                    tokio::time::sleep(gap).await;
+                    let second = lib.0.lock().second.clone();
+                    if let Some(second) = second {
+                        second.acquire().await.unwrap().forget();
+                    }
                     ws.send(op(&Op::OpenSession {
                         sid: "s2".into(),
                         generation: common::row("fake"),
@@ -348,7 +351,7 @@ async fn library(mode: Mode, token_ok: bool, upload_status: u16) -> (String, Sha
             sockets: 0,
             gets: 0,
             refuse_first: false,
-            gap: Duration::ZERO,
+            second: None,
         }),
         Notify::new(),
     ));
@@ -898,10 +901,11 @@ async fn a_worker_is_replaced_between_two_volumes_and_the_library_sees_nothing()
 async fn a_worker_that_dies_reading_is_a_processor_that_went_away() {
     let dir = tempfile::tempdir().unwrap();
     let (url, lib) = library(Mode::OneVolume, true, 200).await;
+    // The volume waits before its last page: the worker is certainly reading it still.
     let (options, workers) = with_workers(
         config(&url, dir.path()),
         FakeConfig {
-            page_delay: Duration::from_millis(100),
+            hold: Some(Arc::new(AtomicBool::new(true))),
             ..Default::default()
         },
     );
@@ -909,11 +913,13 @@ async fn a_worker_that_dies_reading_is_a_processor_that_went_away() {
     let task = tokio::spawn(serve(options));
     wait_for(&lib, 15, |l| l.log.iter().any(|e| e.starts_with("1:page"))).await;
     assert_eq!(workers.spawned(), 1);
+    assert!(lib.0.lock().uploads.is_empty());
     workers.child(0).unwrap().crash();
     wait_for(&lib, 15, |l| l.sockets >= 2).await;
     assert_eq!(workers.spawned(), 2);
     {
         let l = lib.0.lock();
+        assert!(l.uploads.is_empty(), "it died reading: {:?}", l.log);
         assert_eq!(l.registers.len(), 2, "{:?}", l.log);
         let blamed = l.events.iter().any(|(_, e)| {
             matches!(
@@ -1020,8 +1026,9 @@ async fn a_worker_whose_downloads_are_refused_makes_the_processor_register_again
         .unwrap();
 }
 
-/// A worker that dies with nothing to do is no reason to leave the library: the next
-/// session starts another.
+/// A worker that leaves for having nothing to do is no reason to leave the library: the
+/// next session starts another. That one clears what was left in the work folder (a
+/// worker that had to be killed leaves there what it was reading) before it takes work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_that_leaves_when_idle_keeps_the_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -1032,17 +1039,32 @@ async fn a_worker_that_leaves_when_idle_keeps_the_connection() {
     };
     let (url, lib) = library(mode, true, 200).await;
     let (mut options, workers) = with_workers(config(&url, dir.path()), FakeConfig::default());
-    options.worker.idle_exit = Duration::ZERO;
-    lib.0.lock().gap = Duration::from_millis(300);
+    options.worker.idle_exit = Duration::from_millis(300);
+    let work = options.worker.results_dir.clone();
+    let second = Arc::new(Semaphore::new(0));
+    lib.0.lock().second = Some(second.clone());
     let shutdown = options.shutdown.clone();
     let task = tokio::spawn(serve(options));
+    wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "1:exit")).await;
+    // The worker that read the first session's volume leaves, and only then is there a
+    // second session.
+    let (served, spawned) = (workers.last().unwrap(), workers.spawned());
+    tokio::time::timeout(Duration::from_secs(15), served.exited())
+        .await
+        .expect("it leaves");
+    assert!(!served.killed_by_host());
+    let left = work.join("s0/v0/result.mokuro");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, b"{}").unwrap();
+    second.add_permits(1);
     wait_for(&lib, 15, |l| {
         l.events
             .iter()
             .any(|(_, e)| matches!(e, Event::Exit { sid, .. } if sid == "s2"))
     })
     .await;
-    assert!(workers.spawned() >= 2, "{} worker(s)", workers.spawned());
+    assert_eq!(workers.spawned(), spawned + 1);
+    assert!(!work.join("s0").exists(), "nobody's any more");
     {
         let l = lib.0.lock();
         assert_eq!((l.registers.len(), l.sockets), (1, 1), "{:?}", l.log);
@@ -1054,4 +1076,98 @@ async fn a_worker_that_leaves_when_idle_keeps_the_connection() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// The OCR worker does not start, whatever the library does. The library is told: the
+/// processor registers with nothing to run and as not available, with the reason, and
+/// gives back what it is handed. It tries again in longer and longer waits, without a
+/// login or a registration for each; a program that can never start is not tried again
+/// soon. Once a worker starts, the processor registers again with what it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_processor_whose_worker_does_not_start_says_so_to_its_library() {
+    for permanent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, lib) = library(Mode::OneVolume, true, 200).await;
+        let config = config(&url, dir.path());
+        let (tries, works) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (tried, starts) = (tries.clone(), works.clone());
+        let pipeline = Arc::new(FakePipeline::new(FakeConfig::default()));
+        let (work, storage) = (remote::work_dir(&config), config.processor.storage.clone());
+        let spawner = InProcessSpawner::new(move |_| {
+            tried.fetch_add(1, Ordering::SeqCst);
+            if starts.load(Ordering::SeqCst) {
+                return Ok(serving_link(
+                    pipeline.clone(),
+                    work.clone(),
+                    BenchConfig::default(),
+                    Some(remote::remote_options(storage.clone(), 0, 2)),
+                ));
+            }
+            Err(if permanent {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no such program")
+            } else {
+                std::io::Error::other("no such driver")
+            })
+        });
+        let mut options = ServeOptions::with_workers(config, spawner);
+        options.backoff_start = Duration::from_millis(100);
+        let shutdown = options.shutdown.clone();
+        let task = tokio::spawn(serve(options));
+        // What the library hands out as it opens the socket comes back unblamed.
+        wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "1:exit")).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let why = if permanent {
+            "no such program"
+        } else {
+            "no such driver"
+        };
+        {
+            let l = lib.0.lock();
+            // 0.1, 0.2, 0.4 and 0.8 s apart.
+            let tried = tries.load(Ordering::SeqCst);
+            if permanent {
+                assert_eq!(tried, 1);
+            } else {
+                assert!((3..=5).contains(&tried), "{tried} tries");
+            }
+            let logins = l.log.iter().filter(|e| *e == "token").count();
+            assert_eq!((logins, l.registers.len()), (1, 1), "{:?}", l.log);
+            let told = l.registers[0].availability.clone().unwrap();
+            assert_eq!(told.reason.as_deref(), Some(Availability::NO_OCR));
+            assert!(
+                told.no_ocr_reason().is_some_and(|r| r.contains(why)),
+                "{told:?}"
+            );
+            assert_eq!(told.install.unwrap().needs_owner, permanent);
+            assert!(l.registers[0].catalog.engines.is_empty());
+            assert!(l.events.iter().any(|(_, e)| matches!(
+                e,
+                Event::Exit {
+                    returncode: None,
+                    ..
+                }
+            )));
+        }
+        let said = bunko_processor::status::status_line(dir.path());
+        assert!(
+            said.contains("its OCR does not start") && said.contains(why),
+            "{said}"
+        );
+        if !permanent {
+            works.store(true, Ordering::SeqCst);
+            wait_for(&lib, 15, |l| l.registers.len() == 2).await;
+            let l = lib.0.lock();
+            assert_eq!(l.registers[1].availability, None);
+            assert!(!l.registers[1].catalog.engines.is_empty());
+        }
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }

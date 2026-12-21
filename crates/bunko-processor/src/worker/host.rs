@@ -1,6 +1,6 @@
-//! The server's end of its OCR worker: a bridge that looks to the scheduler like a
-//! local processor that is always there, and runs the OCR in a child process that
-//! starts when work arrives and exits when it has had none for a while.
+//! The end of the OCR worker that a server, or `processor serve`, holds: a bridge that
+//! looks to the scheduler like a processor that is always there, and runs the OCR in a
+//! child process that starts when work arrives and exits when it has had none for a while.
 //!
 //! ```text
 //!                ops closed (retire / stop) from any state ───────────────► ends
@@ -23,6 +23,8 @@
 //!   within [`HELLO_WAIT`] is a start failure: each waiting `open_session` and `bench`
 //!   gets `spawn_failed` + `exit{1}`, and the host is Down. No child saw the volumes, so
 //!   the scheduler only backs the start off: it blames no volume and counts no strike.
+//!   A child of another protocol or version is let go of before it is told anything.
+//!   For a processor, one that can never start is said apart ([`Gone::Unstartable`]).
 //! * **Up**: ops and events pass through (the activity is fed both, as the in-process
 //!   hub feeds it). The host never waits on the child's input: what it has no room for
 //!   waits here (up to [`PENDING_MAX_BYTES`]); a child that falls further behind, or
@@ -49,7 +51,15 @@
 //!   there under its own id: its `exit` is not passed on, it is opened again with the
 //!   volumes that were not read, so the scheduler sees one session that paused between
 //!   two volumes (told [`ALIVE_EVERY`] that it is alive). While a benchmark is open
-//!   nothing is moved: the check comes again when it ends.
+//!   nothing is moved: the check comes again when it ends. A child that has read all it
+//!   had and does not close its sessions within `cancel_wait` (`load_cancel_wait` while
+//!   one still loads) is wedged and killed; they go on in the next all the same.
+//!   A session the next child does not start or load for is a failed start: it says
+//!   `spawn_failed`, then gives its volumes back (`released`), then its `exit`. In that
+//!   order: the scheduler hands a session that gave volumes back new ones, unless it
+//!   knows that the session is ending.
+//! * **A pause** is told before the volumes it gives back, and its end before the work
+//!   that comes with it.
 //! * **Crash** (the child ends, is killed, or breaks the protocol while Up): the events
 //!   it said before are passed on first, then, after the scratch the open sessions and
 //!   benchmarks leave is removed (every claim directory but those whose `volume_done`
@@ -144,6 +154,9 @@ const OPS_CAPACITY: usize = 64;
 const REAP_WAIT: Duration = Duration::from_secs(2);
 /// Why a child told to leave was killed when its time was up.
 const LEFT_LATE: &str = "it did not leave in time";
+/// What a program that does not know its command line exits with (a build without the
+/// worker's subcommand).
+const USAGE_ERROR: i32 = 2;
 /// Frames read ahead of the host.
 const READ_AHEAD: usize = 16;
 /// Frames queued for the task that writes a child's input.
@@ -309,7 +322,14 @@ pub enum Gone {
     Lost(String),
     /// The program on disk is this version now (updated by hand under this process):
     /// where a child is started from the file, none of this version starts any more.
+    /// This version too, when it is another build of it (it speaks another worker
+    /// protocol).
     Replaced(String),
+    /// No child can be started, and trying again changes nothing: the program is not
+    /// there, or does not know the worker's command line.
+    Unstartable(String),
+    /// Said by whoever stood in for a child that would not start: one has.
+    Started,
 }
 
 /// How the host runs.
@@ -387,38 +407,8 @@ pub async fn start(
     let (ops, ops_rx) = mpsc::channel(OPS_CAPACITY);
     let (changed_tx, changed) = watch::channel(0u64);
     let (first_tx, first_rx) = oneshot::channel();
-    let host = Host {
-        spawn,
-        options,
-        events: events_tx,
-        ops: ops_rx,
-        changed: changed_tx,
-        first: Some(first_tx),
-        registered: None,
-        child_bench_modes: Vec::new(),
-        told_pause: None,
-        told_library: false,
-        said: None,
-        open_sids: HashSet::new(),
-        open_bids: HashSet::new(),
-        ready: HashSet::new(),
-        done: HashSet::new(),
-        wedged_by: HashMap::new(),
-        given: HashMap::new(),
-        carried: HashSet::new(),
-        opened: 0,
-        something_ended: false,
-        moving: None,
-        last_exit: None,
-        lingering: None,
-        phase: Phase::Starting {
-            child: None,
-            buffer: Vec::new(),
-            spawn_at: Instant::now(),
-            hello_by: None,
-        },
-        ended: false,
-    };
+    let mut host = Host::new(spawn, options, events_tx, ops_rx, changed_tx);
+    host.first = Some(first_tx);
     let finished = tokio::spawn(host.run());
     let outcome = tokio::select! {
         outcome = first_rx => outcome.unwrap_or_else(|_| Err("the OCR worker's host stopped".to_string())),
@@ -777,6 +767,9 @@ struct Given {
     volumes: Vec<VolumeOp>,
     /// The scheduler ended it (a close or a cancel was passed on): its `exit` is its own.
     ending: bool,
+    /// Its runner said why it cannot go on (`fatal`, `spawn_failed`): only its `exit` is
+    /// to come, and no child goes on with it.
+    failed: bool,
 }
 
 /// The child in Up is being replaced: its sessions finish what they have.
@@ -786,6 +779,9 @@ struct Moving {
     held: Vec<Op>,
     /// When the sessions that wait are next said to be alive.
     alive_at: Instant,
+    /// Nothing is left to read in it: when it is killed if its sessions have not ended
+    /// by then (None: it still has a volume or a benchmark).
+    close_by: Option<Instant>,
 }
 
 enum Wake {
@@ -847,16 +843,15 @@ struct Host {
     open_bids: HashSet<String>,
     /// Open sessions that said `ready` and benchmarks that said `bench_ready`.
     ready: HashSet<String>,
-    /// Claims whose `volume_done` was passed on: the server owns their directories.
-    done: HashSet<(String, String)>,
     /// Cancelled sessions and benchmarks not yet ended, and when their runner counts
     /// as wedged.
     wedged_by: HashMap<String, Instant>,
     /// Per open session, what the child in Up was given of it.
     given: HashMap<String, Given>,
     /// Sessions carried over from a child that was replaced, until they are `ready` in
-    /// the next one. The scheduler knows them as ready: one that ends before that gives
-    /// its volumes back first ([`Self::give_back`]), or one that nobody read is blamed.
+    /// the next one. The scheduler knows them as ready: one that ends before that is said
+    /// to have failed to start again ([`Self::not_started`]), and its volumes go back
+    /// ([`Self::give_back`]), or one that nobody read is blamed.
     carried: HashSet<String>,
     /// Sessions the child in Up opened.
     opened: u32,
@@ -900,6 +895,47 @@ async fn sleep_opt(deadline: Option<Instant>) {
 }
 
 impl Host {
+    /// About to start its first child.
+    fn new(
+        spawn: Arc<dyn Spawn>,
+        options: HostOptions,
+        events: mpsc::Sender<Event>,
+        ops: mpsc::Receiver<Op>,
+        changed: watch::Sender<u64>,
+    ) -> Host {
+        Host {
+            spawn,
+            options,
+            events,
+            ops,
+            changed,
+            first: None,
+            registered: None,
+            child_bench_modes: Vec::new(),
+            told_pause: None,
+            told_library: false,
+            said: None,
+            open_sids: HashSet::new(),
+            open_bids: HashSet::new(),
+            ready: HashSet::new(),
+            wedged_by: HashMap::new(),
+            given: HashMap::new(),
+            carried: HashSet::new(),
+            opened: 0,
+            something_ended: false,
+            moving: None,
+            last_exit: None,
+            lingering: None,
+            phase: Phase::Starting {
+                child: None,
+                buffer: Vec::new(),
+                spawn_at: Instant::now(),
+                hello_by: None,
+            },
+            ended: false,
+        }
+    }
+
     async fn run(mut self) {
         while !self.ended {
             let wake = self.next().await;
@@ -1004,10 +1040,12 @@ impl Host {
                     .as_ref()
                     .filter(|m| m.held.iter().any(|op| matches!(op, Op::OpenSession { .. })))
                     .map(|m| m.alive_at);
+                let close = self.moving.as_ref().and_then(|m| m.close_by);
                 idle.into_iter()
                     .chain(wedged)
                     .chain(stuck)
                     .chain(alive)
+                    .chain(close)
                     .min()
             }
             Phase::Leaving { kill_at, .. } => Some(*kill_at),
@@ -1017,7 +1055,14 @@ impl Host {
     async fn on_wake(&mut self, wake: Wake) {
         let whose = self.options.whose;
         match wake {
-            Wake::Op(op) => self.on_op(op).await,
+            Wake::Op(op) => {
+                // A pause lifted before the op was sent is lifted for it: the scheduler
+                // heard of it first, and sends work a paused child would refuse.
+                if self.pause_changed() {
+                    self.on_pause().await;
+                }
+                self.on_op(op).await
+            }
             Wake::OpsClosed => self.retire().await,
             Wake::Pause => self.on_pause().await,
             Wake::PauseGone => self.options.pause = None,
@@ -1109,10 +1154,28 @@ impl Host {
             .and_then(|rx| rx.borrow().clone())
     }
 
+    /// The pause changed and [`Self::on_pause`] has not seen it.
+    fn pause_changed(&self) -> bool {
+        self.options
+            .pause
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false))
+    }
+
     // --- ops ---------------------------------------------------------------------------
 
     async fn on_op(&mut self, op: Op) {
         let whose = self.options.whose;
+        // Sent before the scheduler heard that its session failed: nobody reads it.
+        if let Op::Volume(v) = &op
+            && self.given.get(&v.sid).is_some_and(|given| given.failed)
+        {
+            self.say(Event::Released {
+                claims: vec![v.claim.clone()],
+            })
+            .await;
+            return;
+        }
         match &mut self.phase {
             Phase::Down => {
                 if !matches!(op, Op::OpenSession { .. } | Op::Bench(_)) {
@@ -1261,6 +1324,7 @@ impl Host {
                             generation: generation.clone(),
                             volumes: Vec::new(),
                             ending: false,
+                            failed: false,
                         },
                     );
                 }
@@ -1360,11 +1424,7 @@ impl Host {
             }
             // Its runner never started: the row backs off.
             Op::OpenSession { sid, .. } => {
-                self.say(Event::SpawnFailed {
-                    sid: sid.clone(),
-                    error,
-                })
-                .await;
+                self.not_started(&sid, error).await;
                 self.say(Event::Exit {
                     sid,
                     returncode: Some(1),
@@ -1469,7 +1529,7 @@ impl Host {
             ("up" | "leaving", FromWorker::Event(event)) => {
                 self.pass_on(event).await;
             }
-            ("up" | "leaving", FromWorker::Lost { reason }) => self.lost(reason),
+            ("up" | "leaving", FromWorker::Lost { reason }) => self.lost(Gone::Lost(reason)),
             ("up", FromWorker::Hello(_)) => {
                 let why = Some("it said hello twice".into());
                 self.on_child_end(why, Ending::Killed(None)).await;
@@ -1496,7 +1556,7 @@ impl Host {
         };
         let refused = if hello.protocol != WORKER_PROTOCOL {
             Some(format!(
-                "it speaks worker protocol {} and this {whose} {WORKER_PROTOCOL}",
+                "it speaks worker protocol {} and this {whose} {WORKER_PROTOCOL} (restart the {whose})",
                 hello.protocol
             ))
         } else if hello.version != super::VERSION {
@@ -1509,11 +1569,7 @@ impl Host {
             None
         };
         if let Some(error) = refused {
-            if hello.version != super::VERSION
-                && let Some(library) = &self.options.library
-            {
-                let _ = library.lost.send(Gone::Replaced(hello.version.clone()));
-            }
+            self.lost(Gone::Replaced(hello.version.clone()));
             let mut child = child;
             child.kill_for(&error);
             self.start_failed(Some(child), buffer, error).await;
@@ -1569,34 +1625,67 @@ impl Host {
     /// An event of the child: said, unless it is the end of a session that goes on in the
     /// next one.
     async fn pass_on(&mut self, event: Event) {
-        match &event {
+        match event {
             Event::Exit {
                 sid,
                 returncode: Some(0),
             } if self.moving.is_some()
-                && self.given.get(sid).is_some_and(|given| !given.ending) =>
+                && self
+                    .given
+                    .get(&sid)
+                    .is_some_and(|given| !given.ending && !given.failed) =>
             {
-                self.carry_over(sid.clone());
+                self.carry_over(sid);
             }
-            Event::Fatal { sid, .. } | Event::SpawnFailed { sid, .. } => {
+            Event::Exit { ref sid, .. } => {
                 let sid = sid.clone();
-                self.give_back(&sid, Vec::new()).await;
+                if self.given.get(&sid).is_some_and(|given| !given.ending) {
+                    self.give_back(&sid, Vec::new()).await;
+                }
                 self.say(event).await;
+            }
+            Event::Fatal { sid, error } | Event::SpawnFailed { sid, error, .. }
+                if self.carried.contains(&sid) =>
+            {
+                self.not_started(&sid, error).await;
             }
             _ => self.say(event).await,
         }
     }
 
-    /// Before a session ends for what is no volume's doing: if it was carried over and
-    /// did not get ready again, its volumes (`waiting`: those no child was given) go back
-    /// to the scheduler unread.
+    /// Say that a session's runner did not start: no volume of it was read. The scheduler
+    /// hands it no more, and counts one carried over (which it knows as ready) as a
+    /// start that failed too.
+    async fn not_started(&mut self, sid: &str, error: String) {
+        self.say(Event::SpawnFailed {
+            sid: sid.to_string(),
+            error,
+            reopening: self.carried.contains(sid),
+        })
+        .await;
+    }
+
+    /// Before the `exit` of a session the scheduler did not end, and after the scheduler
+    /// heard why (or it would hand the same volumes out to it again): the volumes nobody
+    /// read go back. Those are the ones that wait for the next child, and of a session
+    /// carried over that did not get ready again all it has (`waiting`: those no child
+    /// was given).
     async fn give_back(&mut self, sid: &str, waiting: Vec<String>) {
-        if !self.carried.remove(sid) {
-            return;
+        let mut claims = Vec::new();
+        if self.carried.remove(sid) {
+            claims = waiting;
+            if let Some(given) = self.given.get(sid) {
+                claims.extend(given.volumes.iter().map(|v| v.claim.clone()));
+            }
         }
-        let mut claims = waiting;
-        if let Some(given) = self.given.get(sid) {
-            claims.extend(given.volumes.iter().map(|v| v.claim.clone()));
+        if let Some(moving) = &mut self.moving {
+            moving.held.retain(|op| match op {
+                Op::Volume(v) if v.sid == sid => {
+                    claims.push(v.claim.clone());
+                    false
+                }
+                _ => true,
+            });
         }
         if !claims.is_empty() {
             self.say(Event::Released { claims }).await;
@@ -1611,7 +1700,6 @@ impl Host {
                 self.open_bids.remove(sid);
                 self.ready.remove(sid);
                 self.wedged_by.remove(sid);
-                self.done.retain(|(s, _)| s != sid);
                 self.given.remove(sid);
                 self.carried.remove(sid);
                 if let Some(moving) = &mut self.moving {
@@ -1621,6 +1709,8 @@ impl Host {
             }
             Event::Ready { sid: id, .. } | Event::BenchReady { bid: id, .. } => {
                 self.carried.remove(id);
+                // One told to close while its models loaded can close now (`bound_close`).
+                self.something_ended |= self.moving.is_some();
                 if self.open_sids.contains(id) || self.open_bids.contains(id) {
                     self.ready.insert(id.clone());
                 }
@@ -1629,12 +1719,13 @@ impl Host {
                     *by = (*by).min(Instant::now() + self.options.cancel_wait);
                 }
             }
-            Event::VolumeDone { sid, id, .. } => {
-                self.done.insert((sid.clone(), id.clone()));
-                self.volume_ended(sid, id);
-            }
-            Event::VolumeFailed { sid, id, .. } | Event::VolumeReturned { sid, id, .. } => {
-                self.volume_ended(sid, id);
+            Event::VolumeDone { sid, id, .. }
+            | Event::VolumeFailed { sid, id, .. }
+            | Event::VolumeReturned { sid, id, .. } => self.volume_ended(sid, id),
+            Event::Fatal { sid, .. } | Event::SpawnFailed { sid, .. } => {
+                if let Some(given) = self.given.get_mut(sid) {
+                    given.failed = true;
+                }
             }
             Event::Released { claims } => {
                 for given in self.given.values_mut() {
@@ -1656,7 +1747,8 @@ impl Host {
         // scheduler (the input's clock, kept by its writer, needs no such care).
         let waited = waiting.elapsed();
         if !waited.is_zero() {
-            for by in self.wedged_by.values_mut() {
+            let closing = self.moving.as_mut().and_then(|m| m.close_by.as_mut());
+            for by in self.wedged_by.values_mut().chain(closing) {
                 *by += waited;
             }
         }
@@ -1671,9 +1763,9 @@ impl Host {
     }
 
     /// A processor's connection has to end: whoever holds it is told.
-    fn lost(&self, reason: String) {
+    fn lost(&self, gone: Gone) {
         if let Some(library) = &self.options.library {
-            let _ = library.lost.send(Gone::Lost(reason));
+            let _ = library.lost.send(gone);
         }
     }
 
@@ -1705,6 +1797,7 @@ impl Host {
             self.moving = Some(Moving {
                 held: Vec::new(),
                 alive_at: Instant::now() + ALIVE_EVERY,
+                close_by: None,
             });
             let mut going_on: Vec<String> = self
                 .given
@@ -1727,6 +1820,24 @@ impl Host {
         if self.open_sids.is_empty() && self.open_bids.is_empty() {
             let held = self.moving.take().map(|m| m.held).unwrap_or_default();
             self.tell_to_leave(held, true);
+        } else {
+            self.bound_close();
+        }
+    }
+
+    /// The child being replaced has nothing left to read: its sessions, told to close,
+    /// only let their models go. That is bounded as a cancelled session's end is (one
+    /// stuck in a driver would hold the next child back for ever).
+    fn bound_close(&mut self) {
+        let read = self.open_bids.is_empty() && self.given.values().all(|g| g.volumes.is_empty());
+        let wait = if self.open_sids.iter().all(|sid| self.ready.contains(sid)) {
+            self.options.cancel_wait
+        } else {
+            self.options.load_cancel_wait
+        };
+        if let Some(moving) = &mut self.moving {
+            let by = Instant::now() + wait;
+            moving.close_by = read.then(|| moving.close_by.map_or(by, |had| had.min(by)));
         }
     }
 
@@ -1978,6 +2089,21 @@ impl Host {
                     self.on_child_end(Some(why), Ending::Killed(None)).await;
                     return;
                 }
+                if self
+                    .moving
+                    .as_ref()
+                    .is_some_and(|m| m.close_by.is_some_and(|by| by <= now))
+                {
+                    let mut open: Vec<&str> = self.open_sids.iter().map(String::as_str).collect();
+                    open.sort_unstable();
+                    let why = format!(
+                        "it was to be replaced and had read all its volumes, but did not close {} in time",
+                        open.join(", ")
+                    );
+                    tracing::error!("{why}: killing this {whose}'s OCR worker");
+                    self.on_child_end(Some(why), Ending::Killed(None)).await;
+                    return;
+                }
                 if idle_since.is_some_and(|t| t + self.options.idle_exit <= now) {
                     self.tell_to_leave(Vec::new(), false);
                 } else if self.moving.as_ref().is_some_and(|m| m.alive_at <= now) {
@@ -2010,11 +2136,15 @@ impl Host {
                 }
             }
             Err(e) => {
+                let error = format!("it could not be started: {e}");
+                use std::io::ErrorKind::{NotFound, PermissionDenied};
+                if matches!(e.kind(), NotFound | PermissionDenied) {
+                    self.lost(Gone::Unstartable(error.clone()));
+                }
                 if let Phase::Starting { buffer, .. } =
                     std::mem::replace(&mut self.phase, Phase::Down)
                 {
-                    self.start_failed(None, buffer, format!("it could not be started: {e}"))
-                        .await;
+                    self.start_failed(None, buffer, error).await;
                 }
             }
         }
@@ -2040,6 +2170,11 @@ impl Host {
                     .await;
                 // How it ended is always said: a crash's signal is often the reason.
                 let status = child.status();
+                if !kill && said.is_none() && status.code == Some(USAGE_ERROR) {
+                    self.lost(Gone::Unstartable(format!(
+                        "the program on disk does not know the OCR worker's command line ({status}): it is another version"
+                    )));
+                }
                 let error = match why.or(said).or_else(|| (child.last_words)()) {
                     Some(reason) => format!("{reason} ({status})"),
                     None => format!("it ended ({status}) before it was ready"),
@@ -2225,12 +2360,9 @@ impl Host {
                 Op::Volume(v) if v.sid == id => Some(v.claim.clone()),
                 _ => None,
             });
-            self.give_back(&id, waiting.collect()).await;
-            self.say(Event::SpawnFailed {
-                sid: id.clone(),
-                error: error.clone(),
-            })
-            .await;
+            let waiting = waiting.collect();
+            self.not_started(&id, error.clone()).await;
+            self.give_back(&id, waiting).await;
             self.say(Event::Exit {
                 sid: id,
                 returncode: Some(1),
@@ -2251,7 +2383,7 @@ impl Host {
             let finished: Vec<String> = self
                 .given
                 .iter()
-                .filter(|(_, given)| !given.ending && given.volumes.is_empty())
+                .filter(|(_, given)| !given.ending && !given.failed && given.volumes.is_empty())
                 .map(|(sid, _)| sid.clone())
                 .collect();
             for sid in finished {
@@ -2300,26 +2432,33 @@ impl Host {
                 what_ends(crashes, sids.len() - crashes, bids.len())
             );
         }
-        // A session that already waits for the next child keeps its own.
-        let done = {
-            let (done, others) = std::mem::take(&mut self.done)
-                .into_iter()
-                .partition(|(sid, _)| sids.contains(sid));
-            self.done = others;
-            done
-        };
         let cancelled = std::mem::take(&mut self.wedged_by);
         let results = self.options.results_dir.clone();
-        let scratch = (sids.clone(), bids.clone());
-        let _ = tokio::task::spawn_blocking(move || {
-            clean_scratch(&results, &scratch.0, &scratch.1, &done)
-        })
-        .await;
+        let unfinished = |sid: &String| {
+            let given = self.given.get(sid).into_iter();
+            (
+                sid.clone(),
+                given
+                    .flat_map(|g| g.volumes.iter().map(|v| v.claim.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let scratch: Vec<_> = sids.iter().map(unfinished).collect();
+        let benches = bids.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || clean_scratch(&results, &scratch, &benches)).await;
         let error = format!("this {whose}'s OCR worker {how}");
         if self.options.library.is_some() {
             // As when the processor itself died: the library takes back what it had, and
-            // blames nothing. Not for work it had cancelled, which only ends.
-            let in_hand = |id: &String| !cancelled.contains_key(id);
+            // blames nothing. Not for work it had cancelled, or a session it had closed
+            // whose volumes are all sent, which only end.
+            let in_hand = |id: &String| {
+                !cancelled.contains_key(id)
+                    && !self
+                        .given
+                        .get(id)
+                        .is_some_and(|given| given.ending && given.volumes.is_empty())
+            };
             if sids.iter().any(in_hand) || bids.iter().any(in_hand) {
                 self.phase = Phase::Down;
                 self.moving = None;
@@ -2327,7 +2466,7 @@ impl Host {
                 if let Some(a) = &self.options.activity {
                     a.clear();
                 }
-                self.lost(error);
+                self.lost(Gone::Lost(error));
                 return;
             }
             self.down().await;
@@ -2342,13 +2481,13 @@ impl Host {
         }
         self.down().await;
         for sid in sids {
-            self.give_back(&sid, Vec::new()).await;
             if blamed(&sid) {
                 self.say(Event::Fatal {
                     sid: sid.clone(),
                     error: error.clone(),
                 })
                 .await;
+                self.give_back(&sid, Vec::new()).await;
                 self.say(Event::Exit {
                     sid,
                     returncode: Some(status.returncode()),
@@ -2361,11 +2500,8 @@ impl Host {
             } else {
                 format!("{error} before this session was ready")
             };
-            self.say(Event::SpawnFailed {
-                sid: sid.clone(),
-                error,
-            })
-            .await;
+            self.not_started(&sid, error).await;
+            self.give_back(&sid, Vec::new()).await;
             self.say(Event::Exit {
                 sid,
                 returncode: Some(1),
@@ -2526,32 +2662,16 @@ fn hub_takes(op: &Op, paused: bool) -> bool {
         && !(paused && matches!(op, Op::Volume(_) | Op::OpenSession { .. } | Op::Bench(_)))
 }
 
-/// The scratch a crashed child leaves: every claim directory of its open sessions but
-/// those whose `volume_done` was passed on (the server collects them), a session's
+/// The scratch a crashed child leaves: the claim directories of the volumes its open
+/// sessions had not finished (the server collects the finished ones), a session's
 /// directory once empty, and each open benchmark's directory.
-fn clean_scratch(
-    results: &std::path::Path,
-    sids: &[String],
-    bids: &[String],
-    done: &HashSet<(String, String)>,
-) {
+fn clean_scratch(results: &std::path::Path, unfinished: &[(String, Vec<String>)], bids: &[String]) {
     // Ids come from the scheduler; one that is not an id (empty, `.`, `..`, a path)
     // must never name a directory to remove.
-    for sid in sids.iter().filter(|id| valid_id(id)) {
+    for (sid, claims) in unfinished.iter().filter(|(sid, _)| valid_id(sid)) {
         let dir = results.join(sid);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let claim = entry.file_name().to_string_lossy().into_owned();
-                if done.contains(&(sid.clone(), claim)) {
-                    continue;
-                }
-                let path = entry.path();
-                let _ = if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-            }
+        for claim in claims.iter().filter(|id| valid_id(id)) {
+            let _ = std::fs::remove_dir_all(dir.join(claim));
         }
         let _ = std::fs::remove_dir(&dir);
     }
@@ -2624,35 +2744,19 @@ mod tests {
         let seen = ends.clone();
         options.on_exit = Some(Arc::new(move |e: &WorkerEnd| seen.lock().push(e.clone())));
         let sessions: HashSet<String> = ["s1".to_string(), "s2".to_string()].into();
-        let host = Host {
-            spawn: Arc::new(Once(parking_lot::Mutex::new(None))),
+        let mut host = Host::new(
+            Arc::new(Once(parking_lot::Mutex::new(None))),
             options,
-            events: events_tx,
+            events_tx,
             ops,
-            changed: watch::channel(0).0,
-            first: None,
-            registered: None,
-            child_bench_modes: Vec::new(),
-            told_pause: None,
-            told_library: false,
-            said: None,
-            open_sids: sessions.clone(),
-            open_bids: HashSet::new(),
-            ready: sessions,
-            done: HashSet::new(),
-            wedged_by: [("s1".to_string(), Instant::now())].into(),
-            given: HashMap::new(),
-            carried: HashSet::new(),
-            opened: 0,
-            something_ended: false,
-            moving: None,
-            last_exit: None,
-            lingering: None,
-            phase: Phase::Up {
-                child,
-                idle_since: None,
-            },
-            ended: false,
+            watch::channel(0).0,
+        );
+        host.open_sids = sessions.clone();
+        host.ready = sessions;
+        host.wedged_by = [("s1".to_string(), Instant::now())].into();
+        host.phase = Phase::Up {
+            child,
+            idle_since: None,
         };
         (host, events, ends)
     }
@@ -2755,6 +2859,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let results = dir.path().join("results");
         std::fs::create_dir_all(results.join("s1/v1")).unwrap();
+        std::fs::create_dir_all(results.join("s2/read")).unwrap();
+        std::fs::create_dir_all(results.join("s2/v2")).unwrap();
         std::fs::create_dir_all(results.join("kept/v1")).unwrap();
         std::fs::write(results.join("top-level"), b"x").unwrap();
         // Never an absolute path here: with a broken guard, what an id names is removed.
@@ -2765,12 +2871,146 @@ mod tests {
         for id in &odd {
             assert!(!valid_id(id), "{id:?} passes as an id");
         }
-        clean_scratch(&results, &odd, &odd, &HashSet::new());
+        let mut unfinished: Vec<_> = odd.iter().map(|id| (id.clone(), Vec::new())).collect();
+        unfinished.push(("s2".to_string(), odd.clone()));
+        clean_scratch(&results, &unfinished, &odd);
         assert!(results.join("top-level").exists());
         assert!(results.join("kept/v1").is_dir());
         assert!(dir.path().exists());
-        clean_scratch(&results, &["s1".to_string()], &[], &HashSet::new());
+        assert!(results.join("s2/v2").is_dir());
+        let of = |sid: &str, claim: &str| (sid.to_string(), vec![claim.to_string()]);
+        clean_scratch(&results, &[of("s1", "v1"), of("s2", "v2")], &[]);
         assert!(!results.join("s1").exists());
         assert!(results.join("kept/v1").is_dir());
+        // A finished one waits for the server to collect it.
+        assert!(!results.join("s2/v2").exists());
+        assert!(results.join("s2/read").is_dir());
+    }
+
+    /// Starts children that read every volume they are given at once.
+    #[derive(Default)]
+    struct Reading(AtomicU64);
+
+    impl Spawn for Reading {
+        fn spawn(&self) -> BoxFuture<'static, std::io::Result<Spawned>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let (stdin, input) = tokio::io::duplex(64 * 1024);
+            let (mut output, stdout) = tokio::io::duplex(64 * 1024);
+            let (exited, exit) = oneshot::channel();
+            tokio::spawn(async move {
+                let hello = FromWorker::Hello(Box::new(Hello {
+                    protocol: WORKER_PROTOCOL,
+                    version: super::super::VERSION.into(),
+                    pid: 7,
+                    catalog: Catalog::default(),
+                    host: HostInfo::default(),
+                    report: serde_json::Value::Null,
+                }));
+                super::super::wire::write_frame(&mut output, &hello)
+                    .await
+                    .unwrap();
+                let mut input = BufReader::new(input);
+                while let Ok(Some(frame)) =
+                    read_frame::<_, ToWorker>(&mut input, MAX_FRAME_BYTES).await
+                {
+                    let said = match frame {
+                        ToWorker::Op(Op::OpenSession { sid, .. }) => {
+                            serde_json::json!({"event": "ready", "sid": sid, "startup_seconds": 1.0})
+                        }
+                        ToWorker::Op(Op::Volume(v)) => serde_json::json!({
+                            "event": "volume_done", "sid": v.sid, "id": v.claim,
+                            "pages": 1, "seconds": 1.0,
+                        }),
+                        ToWorker::Op(Op::CloseSession { sid }) => {
+                            serde_json::json!({"event": "exit", "sid": sid, "returncode": 0})
+                        }
+                        ToWorker::Leave { .. } => break,
+                        _ => continue,
+                    };
+                    let event = FromWorker::Event(serde_json::from_value(said).unwrap());
+                    super::super::wire::write_frame(&mut output, &event)
+                        .await
+                        .unwrap();
+                }
+                let _ = exited.send(ExitInfo::code(0));
+            });
+            Box::pin(async move {
+                Ok(Spawned {
+                    stdin: Box::new(stdin),
+                    stdout: Box::new(stdout),
+                    pid: Some(7),
+                    exit: Box::pin(async move { exit.await.unwrap_or_default() }),
+                    kill: Box::new(|| {}),
+                    last_words: Box::new(|| None),
+                })
+            })
+        }
+    }
+
+    /// Everything a host keeps, counted.
+    fn kept(host: &Host) -> [usize; 8] {
+        [
+            host.open_sids.len(),
+            host.open_bids.len(),
+            host.ready.len(),
+            host.wedged_by.len(),
+            host.given.len(),
+            host.given.values().map(|g| g.volumes.len()).sum(),
+            host.carried.len(),
+            host.moving.as_ref().map_or(0, |m| m.held.len()),
+        ]
+    }
+
+    /// One session that goes on through 1,000 workers leaves nothing behind in the host:
+    /// what it keeps after them is what it kept after one. (It kept the claim of every
+    /// volume ever finished: the session's `exit`, which dropped them, never came.)
+    #[tokio::test(start_paused = true)]
+    async fn a_thousand_workers_leave_nothing_behind_in_the_host() {
+        let spawner = Arc::new(Reading::default());
+        let mut options = HostOptions::new(PathBuf::from("no-such-results-dir"));
+        options.recycle = Some(Recycle {
+            max_sessions: 1,
+            sessions_age: Duration::ZERO,
+            held: Arc::new(|_| None),
+            ..Recycle::new(Arc::new(AtomicU64::new(0)), "ocr.worker_memory_mb")
+        });
+        let (events_tx, mut events) = mpsc::channel(64);
+        let (ops, ops_rx) = mpsc::channel(8);
+        let mut host = Host::new(
+            spawner.clone(),
+            options,
+            events_tx,
+            ops_rx,
+            watch::channel(0).0,
+        );
+        let op = |value| serde_json::from_value::<Op>(value).unwrap();
+        ops.send(op(serde_json::json!({
+            "op": "open_session", "sid": "s1", "generation": {"id": "g", "name": "g", "engine": "fake"},
+        })))
+        .await
+        .unwrap();
+        let mut after_one = None;
+        for n in 1..=1000u64 {
+            let claim = format!("v{n}");
+            ops.send(op(serde_json::json!({
+                "op": "volume", "sid": "s1", "claim": claim, "archive": "/library/a.cbz",
+                "sidecar_name": "a.mokuro", "title": "A", "volume_title": "a",
+            })))
+            .await
+            .unwrap();
+            // Until it is read and its worker is gone.
+            let mut done = false;
+            while !(done && matches!(host.phase, Phase::Starting { .. })) {
+                let wake = host.next().await;
+                host.on_wake(wake).await;
+                host.check_size().await;
+                done |= all_said(&mut events)
+                    .iter()
+                    .any(|e| matches!(e, Event::VolumeDone { id, .. } if *id == claim));
+            }
+            after_one.get_or_insert_with(|| kept(&host));
+        }
+        assert_eq!(spawner.0.load(Ordering::SeqCst), 1000);
+        assert_eq!(Some(kept(&host)), after_one);
     }
 }

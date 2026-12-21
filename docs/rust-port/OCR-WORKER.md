@@ -96,7 +96,10 @@ in §9.8 and §11.3 lives in one place.
 - A worker that crashes ends its ready sessions as a local runner crash (`fatal` +
   `exit`): the oldest delivered claim is blamed and a session that finished nothing is
   a strike. A worker that never said `hello` ends what waited for it with `spawn_failed`
-  + `exit`: the row's start backs off, no volume is blamed and no strike counted. So
+  + `exit`: the row's start backs off, no volume is blamed and no strike counted. The
+  session drains from its `fatal` or `spawn_failed` on, so the claims `released` before
+  its `exit` go back to the queue and not into it again. So does a session carried over
+  to a new worker that does not start or load there (`spawn_failed{reopening}`). So
   does a session whose models were still loading when its worker died, and a session
   beside the one the server killed its worker for (`session.rs` `end_session`: a local
   session that said `spawn_failed` is never blamed; only one that was not ready backs

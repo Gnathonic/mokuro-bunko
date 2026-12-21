@@ -46,6 +46,11 @@ struct Rig {
 impl Rig {
     /// `volumes` in the library from the start; `set` on the processor's environment.
     fn start(volumes: &[&str], set: &[(&str, &str)]) -> Rig {
+        Rig::start_with(volumes, set, PASSWORD)
+    }
+
+    /// [`Self::start`], with `password` in the processor's configuration file.
+    fn start_with(volumes: &[&str], set: &[(&str, &str)], password: &str) -> Rig {
         let env = Env::new();
         env.write_config(
             "server:\n  host: \"127.0.0.1\"\n  port: 0\n\
@@ -73,7 +78,7 @@ impl Rig {
         std::fs::write(
             &config,
             format!(
-                "library:\n  url: http://127.0.0.1:{port}\n  username: tower\n  password: {PASSWORD}\n\
+                "library:\n  url: http://127.0.0.1:{port}\n  username: tower\n  password: {password}\n\
                  processor:\n  name: tower\n  storage: {}\n  auto_update: false\n",
                 storage.display()
             ),
@@ -198,6 +203,44 @@ fn a_processor_reads_in_workers_replaced_between_volumes() {
         assert_eq!(v["pages"].as_array().unwrap().len(), 2);
     }
     assert!(!rig.processor.log().contains(PASSWORD));
+}
+
+/// The password may come in the processor's environment. The worker gets it over its
+/// input: not in an environment of its own, which others may read and which whatever it
+/// starts inherits. Nor any other secret this program takes there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_inherits_no_secret_of_the_processors_environment() {
+    let secrets = [
+        ("MOKURO_PROCESSOR_PASSWORD", PASSWORD),
+        ("MOKURO_ADMIN_PASSWORD", "a-secret-1"),
+        ("MOKURO_SECRETS_KEY", "a-secret-2"),
+        ("MOKURO_DYNDNS_TOKEN", "a-secret-3"),
+    ];
+    // (The password in the file is wrong: it is the environment's that logs in.)
+    let mut rig = Rig::start_with(&["Vol 1"], &secrets, "not-the-password");
+    let worker = rig.wait("volume held in a worker", |r| {
+        r.processor
+            .log()
+            .contains(": opening ")
+            .then(|| r.workers().last().copied())
+            .flatten()
+    });
+    let environment = |pid: u32| {
+        String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/environ")).unwrap())
+            .into_owned()
+    };
+    let (processor, worker) = (environment(rig.processor.child.id()), environment(worker));
+    assert!(processor.contains(PASSWORD));
+    assert!(
+        worker.contains("MOKURO_CONTROL=off"),
+        "the rest is inherited"
+    );
+    for (name, value) in secrets {
+        assert!(!worker.contains(name) && !worker.contains(value), "{name}");
+    }
+    rig.release();
+    rig.wait("sidecar", |r| (r.sidecars() == 1).then_some(()));
 }
 
 #[test]

@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bunko_control::{Activity, Changes, PauseMode, PauseState};
+use bunko_processor::config::{LibrarySettings, TlsVerify};
 use bunko_processor::worker::host::{
-    self, EndedBy, ExitInfo, HostLink, HostOptions, Recycle, WorkerEnd,
+    self, EndedBy, ExitInfo, Gone, HostLink, HostOptions, Library, Recycle, WorkerEnd,
 };
 use bunko_processor::worker::in_process::{ChildIo, ChildMain, InProcessSpawner};
 use bunko_processor::worker::wire::{
-    FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame, write_frame,
+    FromWorker, Hello, LibraryLink, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame,
+    write_frame,
 };
 use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, HubControl, LocalConfig, LocalProcessor, PagePipeline,
@@ -23,7 +25,7 @@ use bunko_processor::{
 use bunko_proto::{Availability, BenchOp, Event, Op, VolumeOp};
 use common::*;
 use parking_lot::Mutex;
-use tokio::io::{BufReader, DuplexStream};
+use tokio::io::{AsyncReadExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -271,7 +273,7 @@ fn is_fatal(e: &Event, sid: &str, says: &str) -> bool {
 
 /// A start failure: the runner was never started (the scheduler blames no volume).
 fn is_spawn_failed(e: &Event, sid: &str, says: &str) -> bool {
-    matches!(e, Event::SpawnFailed { sid: s, error } if s == sid && error.contains(says))
+    matches!(e, Event::SpawnFailed { sid: s, error, .. } if s == sid && error.contains(says))
 }
 
 /// Let the idle child leave (it is told to after `IDLE_EXIT`) and exit.
@@ -977,6 +979,9 @@ async fn a_crash_passes_on_what_was_said_then_ends_what_was_open() {
     for sid in ["s1", "s2"] {
         child.say(ready(sid)).await;
         assert_eq!(event(&mut link).await, ready(sid));
+    }
+    for (sid, claim) in [("s1", "v1"), ("s1", "v2"), ("s2", "v3")] {
+        hand(&mut link, &mut child, volume(sid, claim)).await;
     }
     // What the child left on disk: v1 is done (the server's now), the rest is scratch.
     for (path, file) in [
@@ -2071,9 +2076,10 @@ async fn a_volume_cut_by_the_replacement_is_given_again() {
 
 /// The scheduler knows a session that was carried over as ready, and blames a volume when
 /// a ready one ends. So when the next worker does not start, or cannot load the models,
-/// the volumes nobody read go back before the session ends.
+/// it hears first that the start failed (or it would hand the same volumes out to that
+/// session again), then the volumes nobody read go back, then the session ends.
 #[tokio::test(start_paused = true)]
-async fn a_session_that_cannot_go_on_gives_its_volumes_back_first() {
+async fn a_session_that_cannot_go_on_is_a_failed_start_and_gives_its_volumes_back() {
     let released = Event::Released {
         claims: vec!["v2".into()],
     };
@@ -2092,24 +2098,282 @@ async fn a_session_that_cannot_go_on_gives_its_volumes_back_first() {
         child.say(exit("s1", Some(0))).await;
         child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
         child.exit(0);
+        let mut next = None;
         if starts {
             let mut child = next_up(&mut children).await;
             child.expect(ToWorker::Op(open("s1"))).await;
             child.expect(ToWorker::Op(volume("s1", "v2"))).await;
-            let fatal = Event::Fatal {
-                sid: "s1".into(),
-                error: "no room on the card".into(),
-            };
-            child.say(fatal.clone()).await;
-            assert_eq!(event(&mut link).await, released);
-            assert_eq!(event(&mut link).await, fatal);
-            told(&mut link, &mut child, exit("s1", Some(1))).await;
+            child
+                .say(Event::Fatal {
+                    sid: "s1".into(),
+                    error: "no room on the card".into(),
+                })
+                .await;
+            next = Some(child);
         } else {
             drop(children.recv().await.unwrap());
-            assert_eq!(event(&mut link).await, released);
-            assert!(matches!(event(&mut link).await, Event::SpawnFailed { .. }));
-            assert_eq!(event(&mut link).await, exit("s1", Some(1)));
         }
+        let said = event(&mut link).await;
+        assert!(
+            matches!(&said, Event::SpawnFailed { sid, error, reopening: true }
+                if sid == "s1" && (!starts || error == "no room on the card")),
+            "{said:?}"
+        );
+        if let Some(child) = &mut next {
+            child.say(exit("s1", Some(1))).await;
+        }
+        assert_eq!(event(&mut link).await, released);
+        assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    }
+}
+
+/// A session that ends for a failure of its own while its worker is being replaced: the
+/// volume that waited for the next worker was read by nobody and goes back, before the
+/// session's end; so does one sent before the scheduler heard of the failure, and no
+/// worker goes on with the session.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_fails_while_its_worker_is_replaced_gives_back_what_waited() {
+    let released = |claim: &str| Event::Released {
+        claims: vec![claim.into()],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for crashes in [false, true] {
+        let (spawner, mut children, _) = scripted();
+        let (mut options, _) = options(dir.path());
+        let holds = recycling(&mut options);
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        hand(&mut link, &mut child, volume("s1", "v2")).await;
+        grow_old().await;
+        holds.store(20 * GB, Ordering::SeqCst);
+        told(&mut link, &mut child, volume_done("s1", "v1")).await;
+        child.expect(ToWorker::Op(close("s1"))).await;
+        link.ops.send(volume("s1", "v3")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let failed = Event::VolumeFailed {
+            sid: "s1".into(),
+            id: "v2".into(),
+            error: "the device was lost".into(),
+        };
+        told(&mut link, &mut child, failed).await;
+        let fatal = Event::Fatal {
+            sid: "s1".into(),
+            error: "the device was lost".into(),
+        };
+        told(&mut link, &mut child, fatal).await;
+        link.ops.send(volume("s1", "v4")).await.unwrap();
+        assert_eq!(event(&mut link).await, released("v4"));
+        if crashes {
+            child.exit(3);
+            assert!(is_fatal(&event(&mut link).await, "s1", "exit status 3"));
+            assert_eq!(event(&mut link).await, released("v3"));
+            assert_eq!(event(&mut link).await, exit("s1", Some(3)));
+        } else {
+            child.say(exit("s1", Some(1))).await;
+            assert_eq!(event(&mut link).await, released("v3"));
+            assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+            child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+            child.exit(0);
+        }
+        no_event(&mut link, Duration::from_secs(100)).await;
+        assert_eq!(spawner.spawned(), 1, "no worker goes on with it");
+    }
+}
+
+/// A worker that has read all its volumes and does not close its sessions (a driver
+/// stuck in letting a model go) is killed after a while, and the next one goes on: its
+/// sessions, and the work that waited. As long as it still reads, nothing hurries it.
+#[tokio::test(start_paused = true)]
+async fn a_worker_stuck_closing_a_session_is_replaced_all_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, ends) = options_ends(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    child.expect(ToWorker::Op(close("s1"))).await;
+    link.ops.send(volume("s1", "v3")).await.unwrap();
+    link.ops.send(open("s2")).await.unwrap();
+    left_alone(&mut child, Duration::from_secs(1)).await;
+    // v2 takes its time.
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        while let Ok(said) = link.events.try_recv() {
+            assert!(matches!(said, Event::Stats { .. }), "{said:?}");
+        }
+    }
+    assert!(ends.lock().is_empty());
+    child.say(volume_done("s1", "v2")).await;
+    let read = Instant::now();
+    // Its exit never comes. (s2 waits, and is said to be alive.)
+    let events = async {
+        loop {
+            let said = event(&mut link).await;
+            assert!(
+                said == volume_done("s1", "v2") || matches!(said, Event::Stats { .. }),
+                "{said:?}"
+            );
+        }
+    };
+    let mut child = tokio::select! {
+        child = next_up(&mut children) => child,
+        _ = events => unreachable!(),
+    };
+    let waited = read.elapsed();
+    assert!(
+        waited >= host::CANCEL_WAIT && waited < host::CANCEL_WAIT + Duration::from_secs(10),
+        "{waited:?}"
+    );
+    assert!(
+        matches!(&ends.lock()[0].by, EndedBy::Host(why) if why.contains("did not close s1 in time")),
+        "{:?}",
+        ends.lock()
+    );
+    for op in [open("s1"), volume("s1", "v3"), open("s2")] {
+        child.expect(ToWorker::Op(op)).await;
+    }
+}
+
+/// The owner resumes and the scheduler, which heard of it first, sends work at once: the
+/// worker is told of the resume before the work, or it would refuse it as paused and the
+/// session would end as one that never started.
+#[tokio::test(start_paused = true)]
+async fn work_sent_after_a_resume_finds_the_worker_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+    let (mut options, _) = options(dir.path());
+    options.pause = Some(watched);
+    let (link, mut child) = start_up(&spawner, &mut children, options).await;
+    // The two reach the host by ways of their own: often enough to see any order.
+    for n in 0..32 {
+        let state = Some(paused(PauseMode::AfterVolume));
+        pause.send_replace(state.clone());
+        child.expect(ToWorker::Pause(state)).await;
+        pause.send_replace(None);
+        let op = open(&format!("s{n}"));
+        link.ops.try_send(op.clone()).unwrap();
+        child.expect(ToWorker::Pause(None)).await;
+        child.expect(ToWorker::Op(op)).await;
+    }
+}
+
+/// The options of a processor's host, registered with the account below.
+fn at_a_library(options: &mut HostOptions) -> mpsc::UnboundedReceiver<Gone> {
+    let link = LibraryLink {
+        library: LibrarySettings {
+            url: "http://library.test".into(),
+            username: "gpu".into(),
+            password: "the-password".into(),
+            tls_verify: TlsVerify::Yes,
+        },
+        name: "tower".into(),
+        token: Some("the-token".into()),
+        results: "/r/{sid}/{claim}".into(),
+    };
+    let (lost_tx, lost) = mpsc::unbounded_channel();
+    options.library = Some(Library {
+        link: watch::channel(Some(link)).1,
+        lost: lost_tx,
+    });
+    lost
+}
+
+/// The account goes only to a worker that knows the frame it comes in. One of the same
+/// version that speaks the older protocol (an earlier build put in the program's place)
+/// would log the line as one it cannot read, the password in it: it is let go at its
+/// hello, told nothing, and the processor is told to restart into that program.
+#[tokio::test(start_paused = true)]
+async fn an_older_worker_is_never_told_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let mut lost = at_a_library(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    idle_out(&mut child).await;
+    // (This build's is told before its first op.)
+    link.ops.send(open("s1")).await.unwrap();
+    let mut child = next_up(&mut children).await;
+    assert!(matches!(child.recv().await, Some(ToWorker::Library(_))));
+    child.expect(ToWorker::Op(open("s1"))).await;
+    told(&mut link, &mut child, exit("s1", Some(0))).await;
+    idle_out(&mut child).await;
+
+    link.ops.send(open("s2")).await.unwrap();
+    let mut old = next_child(&mut children).await;
+    let hello = Hello {
+        protocol: 1,
+        ..hello(bunko_processor::worker::VERSION)
+    };
+    old.send(FromWorker::Hello(Box::new(hello))).await;
+    let mut heard = String::new();
+    let _ = tokio::time::timeout(NEVER, old.from_host.read_to_string(&mut heard)).await;
+    assert_eq!(heard, "", "nothing at all is said to it");
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s2",
+        "it speaks worker protocol 1"
+    ));
+    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert_eq!(
+        lost.try_recv(),
+        Ok(Gone::Replaced(bunko_processor::worker::VERSION.into()))
+    );
+}
+
+/// A worker replaced while the library had closed its session already, and stuck in that:
+/// the session only ends, and the processor stays connected.
+#[tokio::test(start_paused = true)]
+async fn a_processors_worker_stuck_in_a_closed_session_costs_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let mut lost = at_a_library(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    link.ops.send(open("s1")).await.unwrap();
+    assert!(matches!(child.recv().await, Some(ToWorker::Library(_))));
+    child.expect(ToWorker::Op(open("s1"))).await;
+    told(&mut link, &mut child, ready("s1")).await;
+    hand(&mut link, &mut child, volume("s1", "v1")).await;
+    hand(&mut link, &mut child, close("s1")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    assert_eq!(event(&mut link).await, exit("s1", None));
+    assert!(lost.try_recv().is_err());
+    link.ops.send(open("s2")).await.unwrap();
+    let mut child = next_up(&mut children).await;
+    assert!(matches!(child.recv().await, Some(ToWorker::Library(_))));
+    child.expect(ToWorker::Op(open("s2"))).await;
+}
+
+/// A program that is not there, or that does not know the worker's command line, will
+/// not start by trying again: the processor is told so. One that merely ended is another
+/// matter.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_can_never_start_is_told_from_one_that_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    for (code, permanent) in [(None, true), (Some(2), true), (Some(1), false)] {
+        let (spawner, mut children, fail) = scripted();
+        fail.store(code.is_none(), Ordering::SeqCst);
+        let (mut options, _) = options(dir.path());
+        let mut lost = at_a_library(&mut options);
+        let starting = tokio::spawn(host::start(
+            spawner.clone(),
+            options,
+            CancellationToken::new(),
+        ));
+        if let Some(code) = code {
+            next_child(&mut children).await.exit(code);
+        }
+        assert!(starting.await.unwrap().is_err());
+        let told = matches!(lost.try_recv(), Ok(Gone::Unstartable(_)));
+        assert_eq!(told, permanent, "{code:?}");
     }
 }
 
@@ -2199,6 +2463,12 @@ async fn a_crash_during_the_replacement_blames_only_what_was_being_read() {
         "s1",
         "stopped unexpectedly (exit status 3)"
     ));
+    assert_eq!(
+        event(&mut link).await,
+        Event::Released {
+            claims: vec!["v2".into()]
+        }
+    );
     assert_eq!(event(&mut link).await, exit("s1", Some(3)));
     let mut child = next_up(&mut children).await;
     for op in [open("s2"), volume("s2", "w2"), open("s3")] {

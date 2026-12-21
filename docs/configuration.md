@@ -1212,7 +1212,7 @@ run on this machine.
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
-| `worker_memory_mb` | integer | unset | How many megabytes this server's OCR worker may hold before a fresh one takes over between two volumes (see [Backends](#ocr-backends)). Unset (or `auto`): half of the machine's memory (of the container's limit, in one), but at least 3072 and at most 12288. At least 1024; `0`: no limit. `MOKURO_OCR_WORKER_MEMORY_MB` sets it. At startup. | Lower it on a machine that also does other work; raise it if the log shows the worker being replaced over and over. |
+| `worker_memory_mb` | integer | unset | How many megabytes this server's OCR worker may hold before a fresh one takes over between two volumes (see [Backends](#ocr-backends)). Unset (or `auto`): half of the machine's memory (of the container's limit, in one), but at least 3072 and at most 12288; on Windows at least 10240 and at most 16384, because the memory used on the card counts there. At least 1024; `0`: no limit. `MOKURO_OCR_WORKER_MEMORY_MB` sets it. At startup. | Lower it on a machine that also does other work; raise it if the log shows the worker being replaced over and over. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
 | `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in their configured order (the queue's order unless a measured preset runs them fastest first). | To add OCR layers, change engines, or reorder. See below. |
@@ -1301,10 +1301,15 @@ or that has run 250 OCR sessions and for an hour, is replaced: it finishes the v
 benchmark included, exits, and a fresh one goes on with the queue. That costs
 one load of the models. The log says so each time (see
 [troubleshooting](troubleshooting.md#this-servers-ocr-worker-holds-x-gb-of-memory)).
-The limit counts the process's own memory: not the card's, and not the files
-the system keeps cached for it. It is read from `/proc` on Linux, as the
-physical footprint on macOS and as the working set on Windows; on any other
-system only the number of sessions counts.
+The limit counts the process's own memory, also what the system has moved to swap or
+to the page file, and not the files the system keeps cached for it. What is read:
+
+| System | What counts | Memory on the card |
+|---|---|---|
+| Linux | The process's own and shared memory, swapped memory included (`RssAnon`, `RssShmem` and `VmSwap` in `/proc/<pid>/status`) | Not counted |
+| macOS | The physical footprint ("Memory" in Activity Monitor) | The graphics chip shares the machine's memory, so what the process uses there counts |
+| Windows | The private bytes ("Commit size" in Task Manager's Details) | Counted on an NVIDIA card, so the default limit is higher |
+| Others | Nothing: only the number of sessions counts | |
 
 #### Presets: ready-made sets of layers
 
@@ -1588,7 +1593,7 @@ are offered to no other machine meanwhile, however long the hold lasts. A
 machine that keeps a volume but takes none of its jobs for 10 minutes, while
 not held or benchmarking, gives the volume up.
 
-The archive is downloaded once per volume per machine:
+The archive is normally downloaded once per volume per machine:
 
 - This server's own OCR on a cloud library keeps the volume's spooled archive
   pinned from its first job until its last job ends (or the volume is given
@@ -1598,8 +1603,10 @@ The archive is downloaded once per volume per machine:
   the library asks it to (`processor.archive_memory_mb` holds it, or the
   processor's storage), until the library no longer runs the volume there
   (it says so with each job it sends), the connection ends, or 6 hours pass
-  with no job of the volume. A copy makes way for a new download that has
-  no room without it. Only a job that finished keeps its copy. Older
+  with no job of the volume. The copy belongs to the process that runs the OCR:
+  when that process is [replaced](#ocr-backends), or leaves after a minute without work,
+  the archive is downloaded again for the volume's next job. A copy also makes way for
+  a new download that has no room without it. Only a job that finished keeps its copy. Older
   processors download the archive for each job.
 
 The queue page, the reader's queue file and the ETAs follow the order: by
@@ -2186,8 +2193,8 @@ while that runs.
 | `processor.public_name` | unset | What queue-page visitors see; unset, they see "machine 1", "machine 2"…. At most 64 characters. |
 | `processor.max_sessions` | `1` | How many OCR pipelines this machine runs at once: one per card is the rule, like `ocr.concurrency`. |
 | `processor.storage` | `$XDG_DATA_HOME/mokuro-bunko-processor` (`~/.local/share/...`) on Linux and macOS, `%LOCALAPPDATA%\mokuro-bunko-processor` on Windows | Logs, working directories, archives too big for memory, the status file, the downloaded OCR models (`<storage>/models`, several GB), the backend pack (`<storage>/backends`) and update state. One per processor; a second processor on the same storage refuses to start. |
-| `processor.archive_memory_mb` | `2048` | RAM for the archives being read and the one on deck, shared by every session (in-memory files on Linux), and, when the library takes work [by volume](#queue-order-by-generation-or-by-volume), the copy of a volume's archive kept for its next job; an archive that does not fit goes to `storage`. `0` keeps every archive on disk. Other platforms always use `storage`. |
-| `processor.worker_memory_mb` | unset | How many megabytes this machine's OCR worker may hold before a fresh one takes over between two volumes. As `ocr.worker_memory_mb` on a library server (see [OCR](#ocr)): unset or `auto` is half of the machine's memory, from 3072 to 12288; `0` is no limit. |
+| `processor.archive_memory_mb` | `2048` | RAM for the archives being read and the one on deck, shared by every session (in-memory files on Linux), and, when the library takes work [by volume](#queue-order-by-generation-or-by-volume), the copy of a volume's archive kept for its next job (until the OCR worker is replaced or leaves after a quiet minute); an archive that does not fit goes to `storage`. `0` keeps every archive on disk. Other platforms always use `storage`. |
+| `processor.worker_memory_mb` | unset | How many megabytes this machine's OCR worker may hold before a fresh one takes over between two volumes. As `ocr.worker_memory_mb` on a library server (see [OCR](#ocr)): unset or `auto` is half of the machine's memory, from 3072 to 12288 (on Windows from 10240 to 16384); `0` is no limit. |
 | `processor.auto_update` | `true` | On by default. Follow the library: when it reports a newer version, finish the running volume, install exactly the library's release and restart (never a downgrade). Set `false` to update the machine yourself. Docker and package-managed installs never update themselves. See [Automatic updates](#automatic-updates). |
 | `update.manifest_url`, `update.public_key` | GitHub latest, empty | A mirror or fork's latest `release.json`, and its signing key (from this file only; logged loudly). Used by `auto_update` and by the processor's OCR backend pack downloads. |
 
