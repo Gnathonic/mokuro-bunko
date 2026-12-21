@@ -768,8 +768,8 @@ A container made from an older copy of that file, without `processor.storage` in
 with an empty one. To move it to the volume, put
 `storage: /data/mokuro-bunko-processor` under `processor:` in `processor.yaml` and
 recreate the container; it downloads the backend and the models once more. Give it
-a folder nothing else uses: a processor empties `work` and `archives` in its
-storage at every start. With `storage: /data` there is nothing to do: it wins over
+a folder nothing else uses: at every start a processor empties `work` and
+`archives` in the storage's `.processing` folder. With `storage: /data` there is nothing to do: it wins over
 `XDG_DATA_HOME`. If you mounted a volume at the old place inside the container,
 leave the `XDG_DATA_HOME` line out of your compose file.
 `MOKURO_OCR_BACKEND` (`cpu`, `cuda`, `rocm`) overrides the choice. The password
