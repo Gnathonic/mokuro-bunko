@@ -283,8 +283,14 @@ pub struct Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = fs::remove_file(&self.temp);
+        if !self.finished
+            && let Err(e) = fs::remove_file(&self.temp)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                "[DAV] a cut-off upload stays at {} until a start removes it: {e}",
+                self.temp.display()
+            );
         }
     }
 }
@@ -334,8 +340,7 @@ impl Staging {
         for _ in 0..16 {
             let mut raw = [0u8; 6];
             rand::rng().fill_bytes(&mut raw);
-            let suffix: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-            let temp = dir.join(format!(".{name}.upload-{suffix}.tmp"));
+            let temp = dir.join(crate::leftovers::upload_name(&name, raw));
             // Mode 0o666 & ~umask, the mode the published file must end with (0.5.2 staged
             // at 0600 and chmod'ed after the rename).
             match afs::OpenOptions::new()

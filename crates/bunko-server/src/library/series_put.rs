@@ -90,11 +90,20 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
     // the root, or a `series.json` listed in two spellings), however the path spells it.
     if let Some(rel) = bunko_library::paths::library_relative(&path) {
         let library = deps.runtime.library_path().to_path_buf();
-        let frozen =
-            bunko_core::mem::spawn_blocking(move || bunko_library::fsutil::frozen(&library, &rel))
-                .await
-                .ok()
-                .flatten();
+        let job = move || bunko_library::fsutil::frozen(&library, &rel);
+        let frozen = match bunko_store::jobs::library_job(job).await {
+            Ok(frozen) => frozen,
+            // Not known, so not written.
+            Err(e) if bunko_store::is_unavailable(&e) => {
+                return text_with(
+                    503,
+                    "The library is not answering; try again shortly",
+                    TEXT,
+                    &[("retry-after", retry_after())],
+                );
+            }
+            Err(_) => None,
+        };
         if let Some(frozen) = frozen {
             return text(409, &frozen.describe());
         }

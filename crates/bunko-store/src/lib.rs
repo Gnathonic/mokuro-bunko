@@ -9,6 +9,8 @@
 pub mod afs;
 pub mod file;
 pub mod fs;
+#[cfg(feature = "tokio")]
+pub mod jobs;
 pub mod latency;
 pub mod local;
 pub mod meta;

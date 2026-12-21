@@ -153,6 +153,12 @@ pub(crate) async fn lock(inner: &Arc<Inner>, req: &Req, body: Body) -> DavResult
                 c.to_xml(&mut s);
             }
             s.push_str("</D:owner>");
+            if s.len() > locks::MAX_OWNER_BYTES {
+                return Err(DavError::new(
+                    StatusCode::BAD_REQUEST,
+                    "The lock owner is too long.",
+                ));
+            }
             owner = s;
         } else {
             return Err(DavError::new(
@@ -354,7 +360,7 @@ pub(crate) async fn proppatch(inner: &Arc<Inner>, req: &Req, body: Body) -> DavR
         .map(|(p, set)| {
             if p.ns.as_deref() == Some(DAV_NS) {
                 Some(StatusCode::FORBIDDEN)
-            } else if *set && !inner.dead.can_hold(&key) {
+            } else if *set && !inner.dead.can_hold(&key, p) {
                 Some(StatusCode::INSUFFICIENT_STORAGE)
             } else {
                 None

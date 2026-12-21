@@ -12,7 +12,8 @@
 //!   q85 m6 (`bunko-thumb`). No image, an unreadable archive or a missing member writes
 //!   the `<stem>.nocover` marker. One cover at a time, on a blocking thread; the decode
 //!   is capped ([`MAX_DECODE_BYTES`]) so a hostile "cover" cannot take a small host's
-//!   memory. The file is written to `<stem>.webp.tmp` and renamed (0.5.2 wrote it in
+//!   memory. The file is written to a temporary
+//!   name ([`bunko_dav::leftovers::cover_name`]) and renamed (0.5.2 wrote it in
 //!   place).
 //!   A cover that does not decode is logged and, as in 0.5.2, gets no marker; unlike
 //!   0.5.2 it is not retried every poll: it is remembered (by size and mtime) until
@@ -871,9 +872,15 @@ fn publish_cover_with(
         return Ok(false);
     }
     let mode = Mode::CreateNew;
-    let mut tmp = out.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let cover = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = out.with_file_name(bunko_dav::leftovers::cover_name(&cover));
+    // Its own name too: the start-up sweep of what a hard stop left takes this lock.
+    let Ok(_tmp_guard) = covers.write_lock(&tmp) else {
+        return Ok(false);
+    };
     let intent = WriteIntent::new(mode, Origin::Thumbs, Durability::Deferred);
     // A staging file (on a remote store: local until published; `fs::write` would
     // publish the temporary name itself), then one publish onto the cover's name.
@@ -2462,7 +2469,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         cbz(&series.join("Vol 4.cbz"), &[("p.png", &png(300, 200))]);
         assert_eq!(thumbs.scan_once(&lib, &CancellationToken::new()), 1);
-        assert!(!series.join("Vol 4.webp.tmp").exists());
+        let dots = std::fs::read_dir(&series)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with('.')
+            })
+            .count();
+        assert_eq!(dots, 0, "no temporary file stays");
     }
 
     /// The per-user tree at the root (a cloud progress user's `history/`) is no volume:

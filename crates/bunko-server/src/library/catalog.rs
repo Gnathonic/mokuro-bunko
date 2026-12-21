@@ -78,12 +78,21 @@ pub async fn catalog_middleware(
     next.run(req).await
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    bunko_core::mem::spawn_blocking(f).await.ok()
-}
-
-fn internal_error() -> Response {
-    util::text(500, "Error")
+/// Library work off the async workers, in one of the library's slots
+/// ([`bunko_store::jobs`]). `Err`: the answer when it could not run.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Response> {
+    bunko_store::jobs::library_job(f).await.map_err(|e| {
+        if !bunko_store::is_unavailable(&e) {
+            return util::text(500, "Error");
+        }
+        let mut resp = util::text(503, "The library is not answering; try again shortly");
+        let secs = bunko_store::retry_after(&e).map_or(30, |d| d.as_secs().max(1));
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        resp
+    })
 }
 
 async fn handle_api(
@@ -105,7 +114,7 @@ async fn handle_api(
                 util::json_bytes_cached_gzip(200, body.into_bytes(), Some(&headers), &[], cache)
             })
             .await
-            .unwrap_or_else(internal_error)
+            .unwrap_or_else(|refused| refused)
         }
         "/catalog/api/config" => {
             let reader_url = deps.core.config.read().catalog.reader_url.clone();
@@ -116,7 +125,7 @@ async fn handle_api(
             None => json(200, &json!({ "active": false })),
         })
         .await
-        .unwrap_or_else(internal_error),
+        .unwrap_or_else(|refused| refused),
         "/catalog/api/series" => {
             let name = query_param(query, "name");
             if name.is_empty() {
@@ -124,7 +133,7 @@ async fn handle_api(
             }
             blocking(move || get_series(&deps, &name))
                 .await
-                .unwrap_or_else(internal_error)
+                .unwrap_or_else(|refused| refused)
         }
         "/catalog/api/cover" => {
             let cover = query_param(query, "path");
@@ -139,7 +148,7 @@ async fn handle_api(
                 let name = unquote(name);
                 return blocking(move || get_series(&deps, &name))
                     .await
-                    .unwrap_or_else(internal_error);
+                    .unwrap_or_else(|refused| refused);
             }
             if let Some(cover) = path.strip_prefix("/catalog/api/cover/") {
                 return serve_cover(&deps, &unquote(cover), headers).await;
@@ -654,9 +663,8 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
     })
     .await;
     let found = match checked {
-        Some(Ok(found)) => found,
-        Some(Err(resp)) => return resp,
-        None => return internal_error(),
+        Ok(Ok(found)) => found,
+        Ok(Err(resp)) | Err(resp) => return resp,
     };
     if none_match(headers, &found.etag) {
         let mut resp = Response::new(Body::empty());
@@ -676,9 +684,11 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
     };
     // A remote cover streams from the store; its length is the opened version's.
     let body = match handle {
-        bunko_store::afs::File::Tokio(f) => {
-            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f, 64 * 1024))
-        }
+        bunko_store::afs::File::Tokio(f) => Body::from_stream(bunko_store::afs::local_stream(
+            f.into_std().await,
+            size,
+            64 * 1024,
+        )),
         remote => {
             let Ok(meta) = remote.metadata().await else {
                 return util::text(500, "Error");
@@ -757,9 +767,11 @@ async fn manifest(State(deps): State<LibraryDeps>, req: Request) -> Response {
         Some(ctx) => ctx.clone(),
         None => {
             let core = deps.core.clone();
-            match blocking(move || RequestCtx::resolve(&core, &parts)).await {
-                Some(ctx) => ctx,
-                None => return internal_error(),
+            // A password or a token, not the library: never in a library slot.
+            match bunko_core::mem::spawn_blocking(move || RequestCtx::resolve(&core, &parts)).await
+            {
+                Ok(ctx) => ctx,
+                Err(_) => return util::text(500, "Error"),
             }
         }
     };
@@ -779,7 +791,7 @@ async fn manifest(State(deps): State<LibraryDeps>, req: Request) -> Response {
     }
     blocking(move || build_manifest(&deps, &series, &volume, &headers))
         .await
-        .unwrap_or_else(internal_error)
+        .unwrap_or_else(|refused| refused)
 }
 
 fn build_manifest(deps: &LibraryDeps, series: &str, volume: &str, headers: &HeaderMap) -> Response {

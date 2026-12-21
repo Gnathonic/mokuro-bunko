@@ -211,6 +211,42 @@ async fn local_files_stream_too() {
     assert_eq!(collect(f.into_stream(3, 4)).await.unwrap(), b"3456");
 }
 
+/// A local GET's body: the bytes asked for in bounded chunks, nothing read before the
+/// first poll, and a file that ends early ends the stream.
+#[tokio::test]
+async fn a_local_stream_reads_what_was_asked_for() {
+    use futures_util::StreamExt;
+    use std::io::{Seek, SeekFrom};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("f");
+    for len in [1usize, 65_536, 65_537, 300_000] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let open = || std::fs::File::open(&p).unwrap();
+        for chunk in [len.min(65_536), 1000] {
+            let mut s = afs::local_stream(open(), len as u64, chunk);
+            let mut got = Vec::new();
+            while let Some(c) = s.next().await {
+                let c = c.unwrap();
+                assert!(c.len() <= chunk);
+                got.extend_from_slice(&c);
+            }
+            assert_eq!(got, data);
+        }
+        // From where the file stands, and no further than asked.
+        let mut f = open();
+        f.seek(SeekFrom::Start(len as u64 / 2)).unwrap();
+        let part = collect(afs::local_stream(f, 1, 65_536)).await.unwrap();
+        assert_eq!(part, data[len / 2..len / 2 + 1]);
+        // Lazy: the file is cut before the first poll.
+        let s = afs::local_stream(open(), len as u64, 65_536);
+        std::fs::write(&p, &data[..len / 2]).unwrap();
+        assert_eq!(collect(s).await.unwrap(), &data[..len / 2]);
+    }
+    let none = collect(afs::local_stream(std::fs::File::open(&p).unwrap(), 0, 9)).await;
+    assert!(none.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn afs_writable_matches_fs_writable_without_remote() {
     let d = tempfile::tempdir().unwrap();

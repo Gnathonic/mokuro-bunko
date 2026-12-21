@@ -310,7 +310,7 @@ fn sweep_one(
         let bytes = sidecar::read_capped(&path, sidecar::MAX_SIDECAR_BYTES)
             .map_err(|e| format!("could not read it: {e}"))?;
         let intent = WriteIntent::new(Mode::CreateNew, Origin::Upgrade, Durability::Sync);
-        let tmp = target.with_file_name(format!(".{canonical}.orphan.tmp"));
+        let tmp = target.with_file_name(bunko_dav::leftovers::ocr_rename_name(&canonical));
         super::upgrade::stage_and_publish(&tmp, &target, &bytes, &intent)
             .map_err(|e| format!("could not publish it as {canonical}: {e}"))?;
         if let (Some(db), Some(row), Some(target_rel)) = (db, &row, rel_of(library, &target)) {

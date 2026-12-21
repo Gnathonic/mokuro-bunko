@@ -14,10 +14,13 @@ use parking_lot::Mutex;
 use rand::Rng;
 
 pub const DEFAULT_TIMEOUT_SECS: i64 = 604_800;
-/// Above ~10 years a timeout counts as infinite (WsgiDAV `MAX_FINITE_TIMEOUT_LIMIT`).
-const MAX_FINITE_TIMEOUT: i64 = 10 * 365 * 24 * 3600;
 /// Bound on live locks (memory); a LOCK beyond it answers 507.
 pub const MAX_LOCKS: usize = 10_000;
+/// Bound on one account's live locks, so that none can take every place; a LOCK beyond
+/// it answers 507. A client locks the files it has open.
+pub const MAX_LOCKS_PER_ACCOUNT: usize = 100;
+/// The longest `<owner>` kept with a lock (a name, an address): 400 beyond.
+pub const MAX_OWNER_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -68,7 +71,9 @@ impl Lock {
     }
 }
 
-/// `Timeout:` header -> seconds (negative = infinite); default one week.
+/// `Timeout:` header -> seconds. One week when it names none, and at most: a lock its
+/// client forgot goes by itself, one asked for `Infinite` included (RFC 4918 §10.7
+/// leaves the time to the server, which answers what it gave).
 pub fn parse_timeout(value: Option<&str>) -> i64 {
     let Some(value) = value else {
         return DEFAULT_TIMEOUT_SECS;
@@ -76,14 +81,18 @@ pub fn parse_timeout(value: Option<&str>) -> i64 {
     for part in value.split(',') {
         let part = part.trim();
         if part.eq_ignore_ascii_case("infinite") {
-            return -1;
+            return DEFAULT_TIMEOUT_SECS;
         }
         if let Some(n) = part
             .strip_prefix("Second-")
             .or_else(|| part.strip_prefix("second-"))
             && let Ok(n) = n.trim().parse::<i64>()
         {
-            return if n > MAX_FINITE_TIMEOUT { -1 } else { n };
+            return if n < 0 {
+                DEFAULT_TIMEOUT_SECS
+            } else {
+                n.min(DEFAULT_TIMEOUT_SECS)
+            };
         }
     }
     DEFAULT_TIMEOUT_SECS
@@ -215,7 +224,9 @@ impl LockManager {
     ) -> Result<Lock, AcquireError> {
         let mut map = self.locks.lock();
         Self::purge(&mut map);
-        if map.len() >= MAX_LOCKS {
+        if map.len() >= MAX_LOCKS
+            || map.values().filter(|l| l.principal == principal).count() >= MAX_LOCKS_PER_ACCOUNT
+        {
             return Err(AcquireError::TooMany);
         }
         let mut conflicts = Vec::new();
@@ -372,7 +383,13 @@ mod tests {
         m.release(&l.token);
         assert!(m.check_write("/a/b/c", false, &[], "alice").is_ok());
         assert_eq!(parse_timeout(Some("Second-30")), 30);
-        assert_eq!(parse_timeout(Some("Infinite, Second-4100000000")), -1);
+        for long in [
+            "Infinite, Second-4100000000",
+            "Second-4100000000",
+            "Second--5",
+        ] {
+            assert_eq!(parse_timeout(Some(long)), DEFAULT_TIMEOUT_SECS, "{long}");
+        }
         assert_eq!(parse_timeout(None), DEFAULT_TIMEOUT_SECS);
     }
 

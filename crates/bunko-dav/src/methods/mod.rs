@@ -187,16 +187,22 @@ pub(crate) fn log_server_error(req: &Req, status: u16, cause: &str) {
     }
 }
 
-/// Run filesystem work off the async workers.
-/// WebDAV work on the blocking pool. It answers a client, so a remote store treats it
-/// as interactive: a provider pause fails fast with a retry-after error (503) instead
-/// of holding the request (spec §3.1).
+/// WebDAV's file work on the blocking pool, in one of the library's slots
+/// ([`bunko_store::jobs`]: 503 when the library's files do not answer). It answers a
+/// client, so a remote store treats it as interactive: a provider pause fails fast with
+/// a retry-after error (503) instead of holding the request (spec §3.1).
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> DavResult<T> {
-    bunko_core::mem::spawn_blocking(move || bunko_store::interactive(f))
+    bunko_store::jobs::library_job(move || bunko_store::interactive(f))
         .await
-        .map_err(|_| DavError::new(crate::SERVER_ERROR, "internal error"))
+        .map_err(|e| {
+            if bunko_store::is_unavailable(&e) {
+                DavError::from_io(&e)
+            } else {
+                DavError::new(crate::SERVER_ERROR, "internal error")
+            }
+        })
 }
 
 /// Read a (small) request body whole.

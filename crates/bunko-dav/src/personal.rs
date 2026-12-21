@@ -27,6 +27,10 @@ pub const EDITS_DIR: &str = "edits";
 /// A correction (or curated) layer PUT is at most this big.
 pub const MAX_LAYER_BYTES: u64 = 32 << 20;
 
+/// All of one account's overlays together: a correction is a volume's text, so this is
+/// room for several hundred corrected volumes.
+pub const MAX_EDITS_BYTES: u64 = 1 << 30;
+
 /// `(stem, id, gz)` when `name` reads as a personal layer, listing-free.
 pub(crate) fn personal_name(name: &str) -> Option<(&str, &str, bool)> {
     sidecar_names::split_layer(name)
@@ -447,6 +451,14 @@ impl PersonalOverlays {
     /// inside a member folder): adopting one would move it out of the group. Blocking
     /// (an index walk on a cloud library).
     pub fn physical_corrections(&self) -> Vec<String> {
+        self.start_walk(false)
+    }
+
+    /// [`Self::physical_corrections`]; with `sweep`, the start of a library on this
+    /// disk, its walk also removes what cut-short writes left ([`crate::leftovers`]).
+    /// Nothing is ever swept in a cloud library: nothing but a finished file reaches it.
+    pub fn start_walk(&self, sweep: bool) -> Vec<String> {
+        let sweep = sweep && !bunko_store::mount::is_remote(&self.library);
         let mut out = Vec::new();
         let mut todo = vec![String::new()];
         while let Some(rel) = todo.pop() {
@@ -460,6 +472,11 @@ impl PersonalOverlays {
                 .filter(|(n, is_dir)| !is_dir && !paths::is_staging_name(n))
                 .map(|(n, _)| n.clone())
                 .collect();
+            if sweep {
+                for (name, _) in entries.iter().filter(|(_, is_dir)| !is_dir) {
+                    crate::leftovers::remove(&self.locks, &dir.join(name));
+                }
+            }
             let stems = stems_of(&names);
             let child_of = |name: &str| {
                 if rel.is_empty() {
@@ -492,6 +509,14 @@ impl PersonalOverlays {
         }
         out.sort();
         out
+    }
+
+    /// Remove what cut-short writes left in the accounts' own folders, which are on this
+    /// disk whatever the library is ([`crate::leftovers`]). Blocking.
+    pub fn sweep_users(&self) {
+        crate::leftovers::walk(&self.users, &mut |path| {
+            crate::leftovers::remove(&self.locks, path);
+        });
     }
 
     /// Give the physical correction `rel` to `username`: it moves to the same place in
@@ -552,8 +577,8 @@ impl PersonalOverlays {
             for (name, id) in &owned {
                 self.move_one(&dir.join(name), &to_dir, new_stem, id);
             }
-            if !old_folder.is_empty() && dir != to_dir {
-                self.drop_if_empty(&dir);
+            if dir != to_dir {
+                self.drop_if_empty(&base, &dir);
             }
             // The receiving folder takes the library's spelling (a case merge or a case
             // fix of the folder): the overlay tree stays aligned with the library.
@@ -623,11 +648,25 @@ impl PersonalOverlays {
         }
     }
 
-    /// Remove an overlay folder left empty (under its lock: a PUT into it holds its
-    /// file's lock before it creates the folder).
-    fn drop_if_empty(&self, dir: &Path) {
-        if let Some(_guard) = self.locks.try_lock(dir) {
-            let _ = fs::remove_dir(dir);
+    /// Remove an overlay folder left empty, and each one above it that this empties, up
+    /// to `base` (kept). Under its lock: a PUT into it holds its file's lock before it
+    /// creates the folder.
+    fn drop_if_empty(&self, base: &Path, dir: &Path) {
+        let above = dir.ancestors().take_while(|d| *d != base);
+        for dir in above.filter(|d| d.starts_with(base)) {
+            let Some(_guard) = self.locks.try_lock(dir) else {
+                return;
+            };
+            if fs::remove_dir(dir).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The caller's correction `phys` was deleted: its folder goes when that emptied it.
+    pub(crate) fn deleted(&self, username: &str, phys: &Path) {
+        if let (Some(base), Some(dir)) = (edits_base(&self.users, username), phys.parent()) {
+            self.drop_if_empty(&base, dir);
         }
     }
 
@@ -655,8 +694,8 @@ impl PersonalOverlays {
                     ),
                 }
             }
-            if !owned.is_empty() && !folder.is_empty() {
-                self.drop_if_empty(&dir);
+            if !owned.is_empty() {
+                self.drop_if_empty(&base, &dir);
             }
         }
     }
@@ -717,9 +756,12 @@ impl PersonalOverlays {
                 if let Err(e) = fs::rename(&from, &to) {
                     tracing::warn!("[DAV] moving the corrections of {}: {e}", from.display());
                 }
-                continue;
+            } else {
+                self.merge_dir(&from, &to);
             }
-            self.merge_dir(&from, &to);
+            if let Some(above) = from.parent() {
+                self.drop_if_empty(&base, above);
+            }
         }
     }
 
@@ -767,8 +809,65 @@ impl PersonalOverlays {
                     dir.display()
                 ),
             }
+            if let Some(above) = dir.parent() {
+                self.drop_if_empty(&base, above);
+            }
         }
     }
+}
+
+/// The corrections in `users` whose volume the library on this disk no longer lists
+/// (deleted or renamed outside Bunko), as `(account, path)`. They come back into use
+/// with a volume of that name, so they are only ever reported. None while the library
+/// lists nothing at all: a disk that is not mounted. Blocking.
+pub fn corrections_without_volume(library: &Path, users: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if !fs::read_dir(library).is_ok_and(|mut entries| entries.next().is_some()) {
+        return out;
+    }
+    let Ok(accounts) = fs::read_dir(users) else {
+        return out;
+    };
+    for user in accounts
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+    {
+        // Each overlay folder, with the library folder it stands for.
+        let mut todo = vec![(
+            users.join(&user).join(EDITS_DIR),
+            String::new(),
+            Some(library.to_path_buf()),
+        )];
+        while let Some((dir, rel, stands_for)) = todo.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let names = stands_for.as_deref().map(names_in).unwrap_or_default();
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let child = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    let there = stands_for.as_deref().and_then(|d| {
+                        let listed = crate::path_case::on_disk_name(d, &name, d == library)?;
+                        Some(d.join(listed)).filter(|d| fs::is_dir(d))
+                    });
+                    todo.push((dir.join(&name), child, there));
+                } else if personal_name(&name).is_some()
+                    && layer_put_rule(&name, &names) == Some(Err(LayerRefusal::NoVolume))
+                {
+                    out.push((user.clone(), child));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

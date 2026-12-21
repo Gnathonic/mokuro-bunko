@@ -1023,6 +1023,7 @@ pub fn start_library_services(
                 crate::thumbs::remove_corrupt_sidecars(&lib, Some(&db));
                 crate::thumbs::clear_jxl_nocovers(&lib);
                 corrections.run(true);
+                corrections.overlays.sweep_users();
             });
             // A first try that could not adopt is tried again (F4).
             let (lib, db, stop) = (library_dir.clone(), services.db.clone(), stop.clone());
@@ -1049,6 +1050,8 @@ pub fn start_library_services(
         services.ocr.clone(),
     );
     let corrections = CorrectionSweeper::of(services);
+    let overlays = services.dav.overlays();
+    bunko_core::mem::spawn_blocking(move || overlays.sweep_users());
     ocr.start_waiting_for_library(stop.child_token());
     let (db, owners_root) = (services.db.clone(), library_dir.clone());
     let adoption_waiver = services.adoption_waiver.clone();

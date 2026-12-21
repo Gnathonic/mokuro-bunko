@@ -75,6 +75,7 @@ async fn mock_server(expires_in: u64) -> (Arc<Mock>, String) {
         .with_state(m.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
+    #[allow(clippy::disallowed_methods)] // a test's own client
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     (m, base)
 }

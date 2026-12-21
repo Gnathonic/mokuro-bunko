@@ -30,6 +30,8 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1"] }
+# serve: TCP keepalive on accepted connections (tokio has no call for it).
+socket2 = { version = "0.6", features = ["all"] }
 bytes.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
@@ -79,6 +81,9 @@ bunko-thumb = { path = "../bunko-thumb" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# stall: the bytes a client has not taken yet (TIOCOUTQ).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

@@ -86,6 +86,15 @@ pub struct DeadProps {
 
 pub const MAX_DEAD_RESOURCES: usize = 10_000;
 pub const MAX_DEAD_PER_RESOURCE: usize = 64;
+/// What one resource's properties come to together, as XML: a client's own notes
+/// (Windows keeps four short values on each file).
+pub const MAX_DEAD_BYTES: usize = 4096;
+
+fn xml_len(e: &Element) -> usize {
+    let mut s = String::new();
+    e.to_xml(&mut s);
+    s.len()
+}
 
 impl DeadProps {
     pub fn get(&self, key: &str, ns: Option<&str>, local: &str) -> Option<Element> {
@@ -105,16 +114,18 @@ impl DeadProps {
         }
         let list = map.entry(key.to_string()).or_default();
         list.retain(|e| !(e.ns.as_deref() == ns && e.local == local));
+        let mut kept = true;
         if let Some(v) = value {
-            if list.len() >= MAX_DEAD_PER_RESOURCE {
-                return false;
+            kept = list.len() < MAX_DEAD_PER_RESOURCE
+                && list.iter().chain([&v]).map(xml_len).sum::<usize>() <= MAX_DEAD_BYTES;
+            if kept {
+                list.push(v);
             }
-            list.push(v);
         }
         if list.is_empty() {
             map.remove(key);
         }
-        true
+        kept
     }
 
     pub fn remove_tree(&self, key: &str) {
@@ -124,9 +135,10 @@ impl DeadProps {
             .retain(|k, _| k != key && !k.starts_with(&prefix));
     }
 
-    pub fn can_hold(&self, key: &str) -> bool {
+    pub fn can_hold(&self, key: &str, value: &Element) -> bool {
         let map = self.map.lock();
-        map.contains_key(key) || map.len() < MAX_DEAD_RESOURCES
+        (map.contains_key(key) || map.len() < MAX_DEAD_RESOURCES)
+            && xml_len(value) <= MAX_DEAD_BYTES
     }
 }
 

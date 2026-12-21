@@ -168,13 +168,17 @@ fn delete_personal(
     effects: &mut Effects,
 ) -> DavResult<()> {
     let target = personal_audit_target(vpath);
-    let Some(_guard) = inner.write_locks.try_lock(phys) else {
+    let Some(guard) = inner.write_locks.try_lock(phys) else {
         return Err(write_lock_conflict(req, target, "delete", None));
     };
     match fs::remove_file(phys) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
+    }
+    drop(guard);
+    if let Some(user) = req.username() {
+        inner.overlays().deleted(user, phys);
     }
     effects.touch_personal(inner, vpath, phys);
     audit(req, "delete", target, None);
@@ -647,6 +651,15 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
     let dest_name = paths::uri_name(&dest_path).to_string();
     let (inner2, req2) = (inner.clone(), req.clone());
     let dest_exists = dest.is_some();
+    // A copied correction counts towards the account's total, as a PUT of it does: one
+    // writer at a time from the measure on.
+    let copied_into = (!is_move && src.kind() == Some(FileKind::Personal))
+        .then(|| crate::personal::edits_base(&inner.roots.users, req.username()?))
+        .flatten();
+    let _edits_writer = match copied_into {
+        Some(edits) => Some(inner.history_writers.lock(edits).await),
+        None => None,
+    };
     let status = blocking(move || -> DavResult<StatusCode> {
         let Some((dest_phys, dest_kind)) =
             inner2
@@ -707,6 +720,9 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                 kind: FileKind::Personal,
                 ..
             } => {
+                if !is_move {
+                    edits_have_room(&inner2, &req2, phys, &dest_phys)?;
+                }
                 if let Some(d) = &dest {
                     delete_resource(&inner2, &req2, d, &mut effects)?;
                 }
@@ -794,6 +810,8 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
         if is_move {
             let key = resource_key(&src, req2.username());
             inner2.locks.remove_tree(&key);
+            // Nor do its dead properties stay behind, for a later file of that name.
+            inner2.dead.remove_tree(&key);
         }
         effects.fire(&inner2, &req2);
         Ok(status)
@@ -910,6 +928,23 @@ fn archive_name_held(
     }
 }
 
+/// Refuse a copied correction beyond the account's total ([`crate::DavConfig`]).
+fn edits_have_room(inner: &Inner, req: &Req, src: &Path, dest: &Path) -> DavResult<()> {
+    let Some(edits) = inner.roots.edits_holding(req.username(), dest) else {
+        return Ok(());
+    };
+    let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+    let kept = crate::resource::tree_bytes(&edits).saturating_sub(size(dest));
+    let max = inner.roots.max_edits_bytes;
+    if kept.saturating_add(size(src)) > max {
+        return Err(DavError::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("This account's corrections are limited to {max} bytes."),
+        ));
+    }
+    Ok(())
+}
+
 /// MOVE or COPY of the caller's own correction to another of its correction names
 /// (D27): the file only, no record of any kind.
 fn move_personal(
@@ -922,7 +957,7 @@ fn move_personal(
 ) -> DavResult<()> {
     let target = personal_audit_target(src_v);
     let operation = if is_move { "move" } else { "copy" };
-    let Some(_guard) = inner.write_locks.try_lock_all(&[src, dest]) else {
+    let Some(guard) = inner.write_locks.try_lock_all(&[src, dest]) else {
         return Err(write_lock_conflict(req, target, operation, Some(dest_v)));
     };
     dest_spelling_allowed(inner, req, Some(src), dest)?;
@@ -931,6 +966,10 @@ fn move_personal(
             fs::create_dir_all(parent)?;
         }
         fs::rename(src, dest)?;
+        drop(guard);
+        if let Some(user) = req.username() {
+            inner.overlays().deleted(user, src);
+        }
         effects.touch_personal(inner, src_v, src);
     } else {
         copy_one(src, dest)?;
@@ -989,11 +1028,7 @@ fn copy_one(src: &Path, dest: &Path) -> DavResult<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("no parent"))?;
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(
-        ".{}.upload-copy{}.tmp",
-        paths::file_name(dest),
-        std::process::id()
-    ));
+    let temp = dir.join(crate::leftovers::copy_name(&paths::file_name(dest)));
     let result = (|| -> DavResult<()> {
         fs::copy(src, &temp).map_err(|e| DavError::from_read_io(&e))?;
         let meta = fs::metadata(src)?;

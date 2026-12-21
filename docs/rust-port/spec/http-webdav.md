@@ -1119,13 +1119,15 @@ If-headers + DAV-lock check. Body must be `<D:propertyupdate>` of `set`/`remove`
 (`cannot-modify-protected-property` for locks); non-`DAV:` properties are stored in WsgiDAV's **in-memory**
 `PropertyManager` keyed by the resource URL (lost on restart, **not** moved/removed with the resource, not
 returned by `allprop` because the static property list omits them; returned only when named). Response `207`.
+*Rust: a DELETE or MOVE takes them along with the resource's old name, and one resource's come to 4 KiB at most (`507`).*
 Nothing in the repo or reader uses this. **Proposal: DROP** (or answer `207` with `403` for every property); Q5.
 
 #### 8.3.9 LOCK / UNLOCK (`request_server.py:1127-1371`)
 
 Auth: progress files by `WRITE_PROGRESS` holders, otherwise `MODIFY_DELETE`; never on compiled metadata.
 WsgiDAV's in-memory `LockManager(LockStorageDict)`; nothing is persisted; **default timeout 604800 s (1 week)**,
-header `Timeout: Second-N | Infinite` (values over ~10 years => infinite).
+header `Timeout: Second-N | Infinite` (values over ~10 years => infinite). *Rust: a week is also the most given,
+`Infinite` included; one account holds at most 100 locks (`507`), and an `owner` over 4 KiB is refused (`400`).*
 
 * LOCK on an **existing** resource: `Depth` default `infinity` (only `0`/`infinity` else `400`); body
   `<D:lockinfo>` with `lockscope` (`exclusive`|`shared`), `locktype` `write`, optional `owner`

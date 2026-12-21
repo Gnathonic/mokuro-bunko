@@ -96,6 +96,14 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
             None,
         ));
         out.extend(case_variant_rows(&config.storage.layout().library()));
+        out.extend(leftover_row(&[
+            &config.storage.layout().library(),
+            &config.storage.layout().users(),
+        ]));
+        out.extend(corrections_row(
+            &config.storage.layout().library(),
+            &config.storage.layout().users(),
+        ));
         out.extend(credentials_row(&config.storage.layout().cloud_dir()));
         return out;
     }
@@ -103,6 +111,7 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     let offline = super::describe_offline(config);
     let name = provider_name(lib.backend);
     let mut out = Vec::new();
+    out.extend(leftover_row(&[&config.storage.layout().users()]));
     if lib.backend == LibraryBackend::Folder {
         out.extend(folder_rows(config, &offline));
         let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
@@ -162,6 +171,64 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
     out.extend(credentials_row(&cloud));
     out
+}
+
+/// Temporary files a write that was cut short left behind
+/// ([`bunko_dav::leftovers`]), and the cover ones an older Bunko named like a file of
+/// the owner's, which nothing removes.
+fn leftover_row(roots: &[&Path]) -> Option<Row> {
+    let (mut ours, mut bytes, mut covers) = (0u64, 0u64, 0u64);
+    for root in roots {
+        bunko_dav::leftovers::walk(root, &mut |path| {
+            if let Some(left) = bunko_dav::leftovers::left(path) {
+                ours += 1;
+                bytes += left.size;
+            } else if path.to_string_lossy().ends_with(".webp.tmp") {
+                covers += 1;
+            }
+        });
+    }
+    let mut found = Vec::new();
+    let mut hints = Vec::new();
+    if ours > 0 {
+        found.push(format!(
+            "{ours} temporary file(s) of writes that were cut short ({:.1} MB)",
+            bytes as f64 / 1e6
+        ));
+        hints.push("Bunko removes the temporary files when it next starts.");
+    }
+    if covers > 0 {
+        found.push(format!("{covers} file(s) named *.webp.tmp"));
+        hints.push(
+            "Files named *.webp.tmp are unfinished covers of an older Bunko, unless you made them: Bunko leaves them, and you can delete them.",
+        );
+    }
+    (!found.is_empty()).then(|| {
+        row(
+            Verdict::Info,
+            "Leftover files",
+            found.join("; "),
+            Some(hints.join(" ")),
+        )
+    })
+}
+
+/// Corrections kept for volumes the library no longer lists.
+fn corrections_row(library: &Path, users: &Path) -> Option<Row> {
+    let left = bunko_dav::corrections_without_volume(library, users);
+    let (user, rel) = left.first()?;
+    Some(row(
+        Verdict::Info,
+        "Corrections without a volume",
+        format!(
+            "{} file(s), for example {user}'s {rel}: the volume was deleted or renamed outside Bunko",
+            left.len()
+        ),
+        Some(format!(
+            "They are used again once a volume of that name is back. Those you do not need can be deleted from {}.",
+            users.join("<account>").join(bunko_dav::EDITS_DIR).display()
+        )),
+    ))
 }
 
 /// A folder library's rows: where it is (and its store), whether the folder can be
@@ -880,6 +947,48 @@ mod tests {
         c.storage.base_path = dir.to_path_buf();
         c.storage.library.backend = b;
         c
+    }
+
+    /// What a hard stop left is counted, with an older Bunko's cover files; a library
+    /// with neither has no such row.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn leftover_files_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = cloud_config(dir.path(), LibraryBackend::Local);
+        let series = dir.path().join("library/S");
+        bunko_store::fs::create_dir_all(&series).unwrap();
+        bunko_store::fs::create_dir_all(dir.path().join("users/ann/edits/S")).unwrap();
+        bunko_store::fs::write(series.join("V.cbz"), "x").unwrap();
+        let labels = |c: &Config| checks(c).iter().map(|r| r.label).collect::<Vec<_>>();
+        assert!(!labels(&c).contains(&"Leftover files"));
+        for path in [
+            series.join(".V.cbz.upload-0123456789ab.tmp"),
+            dir.path()
+                .join("users/ann/.goals.json.upload-0123456789ab.tmp"),
+            series.join("V.webp.tmp"),
+        ] {
+            bunko_store::fs::write(&path, vec![0u8; 1_500_000]).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            let age = 2 * bunko_dav::leftovers::LEFTOVER_AGE;
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        bunko_store::fs::write(dir.path().join("users/ann/edits/S/W.edit.mokuro"), "{}").unwrap();
+        let rows = checks(&c);
+        let left = rows.iter().find(|r| r.label == "Leftover files").unwrap();
+        assert_eq!(left.verdict, Verdict::Info);
+        assert!(left.detail.contains("2 temporary file(s)"), "{left:?}");
+        assert!(left.detail.contains("(3.0 MB)"), "{left:?}");
+        assert!(
+            left.detail.contains("1 file(s) named *.webp.tmp"),
+            "{left:?}"
+        );
+        let edits = rows
+            .iter()
+            .find(|r| r.label == "Corrections without a volume")
+            .unwrap();
+        assert!(edits.detail.contains("ann's S/W.edit.mokuro"), "{edits:?}");
     }
 
     #[test]

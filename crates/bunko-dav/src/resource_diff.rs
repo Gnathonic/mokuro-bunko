@@ -236,6 +236,7 @@ fn listings_match_the_old_code() {
         library: library.clone(),
         users: users.canonicalize().unwrap(),
         history: Default::default(),
+        max_edits_bytes: crate::personal::MAX_EDITS_BYTES,
     };
     let mut rng = Rng::new(0x115_7D1);
     let folders = diff_gen::cases(600).max(150);

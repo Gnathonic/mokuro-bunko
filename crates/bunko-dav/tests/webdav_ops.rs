@@ -357,8 +357,17 @@ async fn propfind_single_resource_and_depth_header_parity() {
         bad.text()
     );
 
-    // S4: lock a file with Infinite timeout (so sequential XML comparisons cannot cross a
-    // one-second countdown boundary) and set a custom dead property on it.
+    // S4: lock a file (its countdown is left out of the comparisons) and set a custom
+    // dead property on it.
+    let steady = |xml: &str| {
+        let tail = |s: &str| {
+            s.trim_start_matches(|c: char| c.is_ascii_digit())
+                .to_string()
+        };
+        let mut parts = xml.split("<D:timeout>Second-");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |out, part| out + "<D:timeout>" + &tail(part))
+    };
     let lock_body = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
     let locked = env
         .req(
@@ -371,7 +380,7 @@ async fn propfind_single_resource_and_depth_header_parity() {
         .await;
     assert_eq!(locked.code(), 200, "{}", locked.text());
     assert!(
-        locked.text().contains("<D:timeout>Infinite</D:timeout>"),
+        locked.text().contains("<D:timeout>Second-6047"),
         "{}",
         locked.text()
     );
@@ -435,7 +444,11 @@ async fn propfind_single_resource_and_depth_header_parity() {
                 )
                 .await;
             assert_eq!(r.code(), 207, "{label} {depth_hdr:?}");
-            assert_eq!(r.body, d0.body, "{label} {depth_hdr:?}");
+            assert_eq!(
+                steady(&r.text()),
+                steady(&d0.text()),
+                "{label} {depth_hdr:?}"
+            );
         }
         if label == "locked_and_dead" {
             let t = d0.text();

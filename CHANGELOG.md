@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A client that goes silent no longer holds on to the server.** A phone that loses its
+  connection in the middle of a request, or stops reading a download, is let go after
+  two minutes without any progress, together with its file and, on a cloud library, the
+  copy of the volume kept on disk for it. A slow transfer that still moves is never cut
+  off, however long it takes.
+- **A library folder that stops answering no longer takes the whole server down.** When
+  a network share hangs, requests for the library's files wait for a while and are then
+  asked to try again later, and signing in and the admin pages go on working. Stopping
+  Bunko no longer waits for such a folder either.
+- **Interrupted uploads no longer leave hidden files in the library.** A power cut in the
+  middle of an upload, a copy or an OCR result left a temporary file that no listing
+  showed. Bunko now removes the ones it can recognise as its own when it starts, once
+  they are a day old, and `mokuro-bunko doctor` counts them. In an account's reading
+  history they no longer use up its space.
+- **Locks, properties and corrections have limits.** A WebDAV lock ends after a week at
+  most, and one account can no longer take all of them. A moved file's old name keeps no
+  properties. One account's corrections have a total size limit, the folders of deleted
+  corrections go with them, and `mokuro-bunko doctor` lists corrections whose volume is
+  gone from the library (they are kept).
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

@@ -38,6 +38,13 @@ http {
     tcp_nodelay on;
     keepalive_timeout 65;
 
+    # A client that goes silent: how long nginx waits between two successful
+    # writes of a download (the X-Accel ones never pass through mokuro-bunko)
+    # and between two reads of an upload. Never the whole transfer: a slow one
+    # that moves goes on. (nginx's own defaults, spelled out.)
+    send_timeout 60s;
+    client_body_timeout 60s;
+
     # Preserve the EDGE proxy's X-Forwarded-Proto instead of clobbering it
     # with this internal nginx's own $scheme (which is plain http — TLS ends
     # at the front proxy). The server validates a MOVE/COPY Destination's scheme

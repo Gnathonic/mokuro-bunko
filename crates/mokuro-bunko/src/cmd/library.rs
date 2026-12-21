@@ -1952,6 +1952,7 @@ mod tests {
                 .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
                 .unwrap();
             let port = l.local_addr().unwrap().port();
+            #[allow(clippy::disallowed_methods)] // a test's own client
             rt.spawn(async move { axum::serve(l, app).await.unwrap() });
             port
         };
