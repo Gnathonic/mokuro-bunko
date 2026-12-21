@@ -170,17 +170,14 @@ pub trait CloudStore: Send + Sync {
     fn instance_id(&self) -> String;
     /// Install the server's case-merge policy (§5.9): merges may run from now on.
     fn set_case_merge_policy(&self, p: Arc<dyn bunko_remote::CaseMergePolicy>);
-    /// Up to `max` unresolved conflicts with their ids (and a blocked merge's two
-    /// sides), and how many there are.
-    fn conflict_page(&self, max: usize) -> (usize, Vec<bunko_remote::Conflict>);
+    /// Unresolved conflicts with their ids (and a blocked merge's two sides).
+    fn conflict_rows(&self) -> Vec<bunko_remote::Conflict>;
     /// The library paths the provider refused for good and that can be sent again.
     fn refused_paths(&self) -> std::collections::HashSet<String>;
     /// The admin read the conflict (`None`: every one that waits for no choice).
     fn dismiss_conflicts(&self, id: Option<i64>) -> io::Result<usize>;
     /// Send a refused write again.
     fn retry_conflict(&self, id: i64) -> io::Result<()>;
-    /// How many submissions wait for an answer, and how many there are.
-    fn submission_counts(&self) -> (usize, usize);
     /// "Keep this copy" / "Keep that copy" of a `case-merge-blocked` conflict.
     fn resolve_conflict(&self, id: i64, choice: bunko_remote::ResolveChoice) -> io::Result<String>;
     /// The latest case merges, newest first.
@@ -271,8 +268,8 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     fn set_case_merge_policy(&self, p: Arc<dyn bunko_remote::CaseMergePolicy>) {
         RemoteStore::set_case_merge_policy(self, p)
     }
-    fn conflict_page(&self, max: usize) -> (usize, Vec<bunko_remote::Conflict>) {
-        RemoteStore::conflict_page(self, max)
+    fn conflict_rows(&self) -> Vec<bunko_remote::Conflict> {
+        RemoteStore::conflict_rows(self)
     }
     fn refused_paths(&self) -> std::collections::HashSet<String> {
         RemoteStore::refused_paths(self)
@@ -282,9 +279,6 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn retry_conflict(&self, id: i64) -> io::Result<()> {
         RemoteStore::retry_conflict(self, id)
-    }
-    fn submission_counts(&self) -> (usize, usize) {
-        RemoteStore::submission_counts(self)
     }
     fn resolve_conflict(&self, id: i64, choice: bunko_remote::ResolveChoice) -> io::Result<String> {
         RemoteStore::resolve_conflict(self, id, choice)
@@ -339,9 +333,6 @@ pub struct StoreHandle {
     // Last: the store (and its runtime) goes first.
     _connect_rt: Option<ConnectRuntime>,
 }
-
-/// How many conflicts the status lists (it counts every one).
-const CONFLICTS_SHOWN: usize = 100;
 
 /// How often the admin status asks the provider for its quota.
 pub const QUOTA_EVERY: Duration = Duration::from_secs(600);
@@ -512,17 +503,16 @@ impl StoreHandle {
         let poll = self.store.as_ref().map(|s| poll_json(&s.poll_cadence()));
         let outbox = self.store.as_ref().map(|s| outbox_json(&s.outbox()));
         let series_queue = self.store.as_ref().map(|s| s.series_queue_status());
-        let (conflicts_total, page) = self
-            .store
-            .as_ref()
-            .map(|s| s.conflict_page(CONFLICTS_SHOWN))
-            .unwrap_or_default();
         let refused = self
             .store
             .as_ref()
             .map(|s| s.refused_paths())
             .unwrap_or_default();
-        let conflicts: Vec<Value> = page
+        let conflicts: Vec<Value> = self
+            .store
+            .as_ref()
+            .map(|s| s.conflict_rows())
+            .unwrap_or_default()
             .into_iter()
             .map(|c| {
                 // A blocked case merge offers "Keep this copy" / "Keep that copy".
@@ -547,8 +537,12 @@ impl StoreHandle {
             .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
             .collect();
         let submissions = self.store.as_ref().map(|s| {
-            let (waiting, total) = s.submission_counts();
-            json!({"total": total, "waiting": waiting})
+            let rows = s.submissions();
+            let waiting = rows
+                .iter()
+                .filter(|(_, _, st)| !matches!(st.as_str(), "applied" | "refused"))
+                .count();
+            json!({"total": rows.len(), "waiting": waiting})
         });
         let lease = self.store.as_ref().map(|s| {
             lease_json(
@@ -568,7 +562,7 @@ impl StoreHandle {
             (Some(mut ob), Some(s), Some(sub)) => {
                 let held = ob["held"].as_u64().unwrap_or(0) > 0;
                 ob["attention"] = json!(outbox_needs_attention(
-                    conflicts_total,
+                    conflicts.len(),
                     ob["held"].as_u64().unwrap_or(0),
                     ob["failed"].as_u64().unwrap_or(0),
                     held_while_starting(self.adopted(), s.lease_event()),
@@ -588,7 +582,7 @@ impl StoreHandle {
             }
             (ob, _, _) => ob,
         };
-        let problems = storage_problems(self, &health, conflicts_total, disk_report.as_ref());
+        let problems = storage_problems(self, &health, conflicts.len(), disk_report.as_ref());
         json!({
             "backend": self.backend.as_str(),
             "provider": connect::provider_name(self.backend),
@@ -614,7 +608,6 @@ impl StoreHandle {
             "disk": disk,
             "outbox": outbox,
             "conflicts": conflicts,
-            "conflicts_total": conflicts_total,
             "recent_merges": merges,
             "submissions": submissions,
             "lease": lease,

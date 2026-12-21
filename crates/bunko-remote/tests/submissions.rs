@@ -51,6 +51,8 @@ struct Server {
     busy: Mutex<BTreeMap<String, usize>>,
     recompile: AtomicBool,
     seq: AtomicUsize,
+    /// Runs before a submission is merged.
+    on_call: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Server {
@@ -92,6 +94,10 @@ impl CloudHooks for Server {
     fn ocr_discarded(&self, _path: &Path) {}
 
     fn series_submission(&self, dir: &Path, bytes: &[u8]) -> SubmissionResult {
+        let on_call = self.on_call.lock().clone();
+        if let Some(f) = on_call {
+            f();
+        }
         let series = Self::series_of(dir);
         let parsed: Option<Map<String, Value>> = serde_json::from_slice(bytes).ok();
         self.calls.lock().push(Call {
@@ -186,6 +192,7 @@ impl T {
             busy: Mutex::new(busy.iter().map(|(k, n)| (k.to_string(), *n)).collect()),
             recompile: AtomicBool::new(true),
             seq: AtomicUsize::new(0),
+            on_call: Mutex::default(),
         });
         let mut t = T {
             tmp,
@@ -206,7 +213,6 @@ impl T {
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
         cfg.retry_base = Duration::from_millis(20);
-        cfg.prune_every = Duration::from_millis(50);
         let store = RemoteStore::open_shared(cfg, self.fake.clone()).unwrap();
         self.mount = Some(bunko_store::mount(store.clone() as Arc<dyn LibraryStore>));
         if let Some(f) = before_hooks {
@@ -460,6 +466,14 @@ fn old_create_warnings_clear_only_after_a_merge_and_a_later_write() {
     t.server.compile("B");
     t.idle();
     assert_eq!(t.s().conflicts(), remaining[1..]);
+    // B's old row went with its report; A's stands as long as the other one does.
+    let gave_up = |t: &T| {
+        let ob = t.s().outbox().into_iter().filter(|o| o.state == "CONFLICT");
+        ob.map(|o| o.dest).collect::<Vec<_>>()
+    };
+    assert_eq!(gave_up(&t), ["A/series.json"]);
+    t.s().dismiss_conflicts(None).unwrap();
+    assert!(gave_up(&t).is_empty());
 }
 
 #[test]
@@ -730,95 +744,46 @@ fn a_compile_overwrites_a_foreign_catalog_json() {
     assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
 }
 
-fn kept_files(t: &T) -> usize {
-    std::fs::read_dir(t.tmp.path().join("cloud/s/submissions")).map_or(0, |d| d.count())
-}
-
-/// The bytes of a reader's version are kept until the server has merged them, or the
-/// admin has read that it refused them: Bunko writes its own file over that version.
+/// A compile is saved, and not yet in the index, when the worker comes round. Sent then, it
+/// met the reader's version and was merged, but its late marker made the merge's own
+/// compile look older than that version: it was dropped, and Bunko's facts never landed.
 #[test]
-fn the_kept_bytes_of_an_answered_submission_go() {
-    let a = series("2026-01-01T00:00:00.000Z", json!({"unit": "volumes"}));
-    let mut t = T::new(
-        FakeBackend::drive_like(),
-        &[("A/series.json", &a), ("B/series.json", &a)],
-    );
+fn a_compile_is_not_sent_before_the_index_shows_it() {
+    let t = T::new(FakeBackend::onedrive_like(), &[("S/v.cbz", b"zip")]);
     t.adopted();
-    for n in 2..5 {
-        let v = series(&format!("2026-0{n}-01T00:00:00.000Z"), json!({"n": n}));
-        t.fake.reader_put(&format!("{FOLDER}/A/series.json"), &v);
-        t.sync_feed();
-        wait_until("the merge", || t.server.calls().len() == n + 1);
-    }
-    t.idle();
-    t.server.refuse.lock().insert("B".into());
-    let v = series("2026-06-01T00:00:00.000Z", json!({"n": 6}));
-    t.fake.reader_put(&format!("{FOLDER}/B/series.json"), &v);
-    t.sync_feed();
-    let refused = || t.s().submissions().iter().any(|r| r.2 == "refused");
-    wait_until("the refusal", refused);
-    let dir = t.tmp.path().join("cloud/s/submissions");
-    let kept = |t: &T| -> Vec<Vec<u8>> {
-        let d = t.tmp.path().join("cloud/s/submissions");
-        let files = std::fs::read_dir(d).unwrap().flatten();
-        files.map(|f| std::fs::read(f.path()).unwrap()).collect()
-    };
-    wait_until("the merged bytes to go", || kept_files(&t) == 1);
-    assert_eq!(kept(&t), std::slice::from_ref(&v), "the refused version");
-    let told = t.s().conflicts();
-    assert!(told[0].2.contains("kept on this server"), "{told:?}");
-    let sql = |t: &T, sql: &str| {
-        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
-        db.busy_timeout(Duration::from_secs(20)).unwrap();
-        db.execute_batch(sql).unwrap();
-    };
-    let rows = |t: &T, sql: &str| {
-        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
-        db.busy_timeout(Duration::from_secs(20)).unwrap();
-        db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
-    };
-    let looks = |t: &T| {
-        let n = t.s().housekeeping().1;
-        wait_until("looks at the rows", || t.s().housekeeping().1 > n + 2);
-    };
-    let all = rows(&t, "SELECT COUNT(*) FROM submission");
-    assert!(all >= 6, "{all}");
-    // What an older build left of a merged one goes too. Bytes nothing is known of stay.
-    let applied = rows(&t, "SELECT MIN(id) FROM submission WHERE state = 'applied'");
-    t.stop();
-    std::fs::write(dir.join(format!("{applied}.json")), &v).unwrap();
-    std::fs::write(dir.join("9999.json"), b"whose?").unwrap();
-    t.start(None);
-    wait_until("the leftover to go", || kept_files(&t) == 2);
-    // However old a row is: it goes when its version has been missing for long.
-    sql(&t, "UPDATE submission SET seen_at = 1");
-    looks(&t);
-    assert_eq!(rows(&t, "SELECT COUNT(*) FROM submission"), all);
-    sql(&t, "UPDATE absent SET since = 1");
-    wait_until("the old answers to go", || {
-        rows(&t, "SELECT COUNT(*) FROM submission") < all
-    });
-    // Another version, refused too, then the first is overtaken by it.
-    let w = series("2026-07-01T00:00:00.000Z", json!({"n": 7}));
-    t.fake.reader_put(&format!("{FOLDER}/B/series.json"), &w);
-    t.sync_feed();
-    wait_until("the second refusal", || kept(&t).contains(&w));
-    looks(&t);
-    sql(&t, "UPDATE absent SET since = 1");
-    looks(&t);
-    let refused = "SELECT COUNT(*) FROM submission WHERE state = 'refused'";
-    assert_eq!(rows(&t, refused), 2, "the admin has not read of them");
-    assert!(kept(&t).contains(&v) && kept(&t).contains(&w));
-    t.s().dismiss_conflicts(None).unwrap();
-    wait_until("the refused bytes to go", || kept_files(&t) == 1);
-    looks(&t);
-    sql(&t, "UPDATE absent SET since = 1");
-    wait_until("only what the library holds", || rows(&t, refused) == 1);
-    looks(&t);
-    assert_eq!(
-        rows(&t, refused),
-        1,
-        "what the library holds is still known to be refused"
+    let mine = json!({"tag": "Bunko"}).as_object().unwrap().clone();
+    t.server.facts.lock().insert("S".into(), mine);
+    let reader = series("2026-03-01T00:00:00.000Z", json!({"unit": "chapters"}));
+    t.fake
+        .reader_put(&format!("{FOLDER}/S/series.json"), &reader);
+    let src = t.tmp.path().join("compiled");
+    std::fs::write(&src, b"{\"tag\":\"Bunko\"}").unwrap();
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Compiler,
+        Durability::Deferred,
     );
-    assert_eq!(kept(&t), [b"whose?".to_vec()]);
+    let half = t.s().stage_half(&src, &t.abs("S/series.json"), &w).unwrap();
+    // The second step, now or in the middle of the merge.
+    let rest: Arc<dyn Fn() + Send + Sync> = {
+        let (store, half) = (Arc::downgrade(t.s()), Mutex::new(Some(half)));
+        Arc::new(move || {
+            if let (Some(h), Some(s)) = (half.lock().take(), store.upgrade()) {
+                s.stage_rest(h).unwrap();
+            }
+        })
+    };
+    *t.server.on_call.lock() = Some(rest.clone());
+    let n = t.s().worker_rounds();
+    wait_until("the worker", || {
+        t.s().wake_worker();
+        t.s().worker_rounds() > n + 5
+    });
+    rest();
+    t.idle();
+    let remote = t.remote_json("S/series.json");
+    assert_eq!(remote["unit"], "chapters");
+    assert_eq!(remote["tag"], "Bunko");
+    assert_eq!(t.server.calls().len(), 1);
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
 }

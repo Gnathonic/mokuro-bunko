@@ -337,7 +337,6 @@ async fn status_and_absent_services() {
             "volume_count",
             "stats",
             "version",
-            "memory",
             "library",
             "panel"
         ]
@@ -355,10 +354,6 @@ async fn status_and_absent_services() {
     assert_eq!(s["library"]["storage"]["backend"], "local");
     assert!(s["disk_total"].as_u64().unwrap() > 0);
     assert!(s["uptime"].as_f64().unwrap() >= 0.0);
-    // This test's allocator does not count what is live (the server's does).
-    assert!(s["memory"]["heap_live_bytes"].is_null(), "{}", s["memory"]);
-    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    assert!(s["memory"]["rss_bytes"].as_u64().unwrap() > 0);
 
     let r = h
         .call("GET", "/_admin/api/tunnel/status", Some(&admin), None)

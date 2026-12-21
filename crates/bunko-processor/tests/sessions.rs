@@ -840,29 +840,3 @@ async fn the_fake_names_this_builds_revision_unless_given_one() {
     );
     link.shutdown().await;
 }
-
-/// A session whose models would not load leaves no folder: the one made for the volume
-/// that waited for them kept the session's from going, for good.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_session_that_never_started_leaves_no_folder() {
-    let dir = tempfile::tempdir().unwrap();
-    let results = dir.path().join("results");
-    let a = write_volume(dir.path(), "Vol 1.cbz", 2);
-    let (mut link, _fake) = start(
-        FakeConfig {
-            load_delay: Duration::from_millis(300),
-            fail_open: Some("no models".into()),
-            ..Default::default()
-        },
-        &results,
-    );
-    send(&link, open("s1")).await;
-    send(&link, volume_op("s1", "v1", &a)).await;
-    let made = std::time::Instant::now() + Duration::from_secs(5);
-    while !results.join("s1/v1").exists() {
-        assert!(std::time::Instant::now() < made, "the volume's folder");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    until_exit(&mut link.events, "s1", 10).await;
-    assert!(!results.join("s1").exists());
-}

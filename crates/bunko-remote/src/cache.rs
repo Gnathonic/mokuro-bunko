@@ -310,54 +310,6 @@ impl BlobCache {
         Ok(())
     }
 
-    /// Look through the `n`th of the cache's 256 folders for the files no row names: what a
-    /// stop left between a blob and its row, or between a temporary name
-    /// ([`write_atomic`]) and the blob's. Not the young ones, which may be on their way
-    /// in, and nothing that is not a blob by its name and its bytes.
-    pub(crate) fn sweep_strays(&self, n: u8) {
-        let shard = format!("{n:02x}");
-        let dir = self.dir.join(&shard);
-        // Not through a link.
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            return;
-        }
-        let Ok(files) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for f in files.flatten() {
-            let (name, path) = (f.file_name(), f.path());
-            let Some(name) = name.to_str() else { continue };
-            let (sha, temp) = match name.split_once(".tmp") {
-                Some((sha, pid)) if crate::prune::number(pid).is_some() => (sha, true),
-                Some(_) => continue,
-                None => (name, false),
-            };
-            let is_sha = sha.len() == 64
-                && sha.starts_with(&shard)
-                && sha
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            if !is_sha || !crate::prune::old_file(&path) {
-                continue;
-            }
-            let ours = temp
-                || std::fs::read(&path)
-                    .is_ok_and(|d| d.is_empty() || hex::encode(Sha256::digest(&d)) == sha);
-            let row = || {
-                self.db.with("blob row", |c| {
-                    c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM blob WHERE sha256 = ?1)",
-                        [sha],
-                        |r| r.get::<_, bool>(0),
-                    )
-                })
-            };
-            if ours && (temp || row() == Some(false)) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-
     /// Drop the least recently used blob (free-space floor). `false`: there is none,
     /// or its row could not be deleted (the next call would pick it again: the caller
     /// stops instead of looping).
@@ -1401,43 +1353,6 @@ impl Spool {
             });
         }
         true
-    }
-
-    /// Remove every complete entry whose version `gone` says is not in the library any
-    /// more, unless something has it open. `true`: one such is left (open, or its file
-    /// could not be deleted), to be looked at again.
-    pub(crate) fn evict_gone(&self, gone: impl Fn(&str, &str) -> bool) -> bool {
-        // Looked at outside the lock: `gone` reads the index.
-        let keys: Vec<Key> = self.entries.lock().keys().cloned().collect();
-        let dead: Vec<Key> = keys.into_iter().filter(|k| gone(&k.0, &k.1)).collect();
-        let mut left = false;
-        for k in dead {
-            let mut m = self.entries.lock();
-            let Some(e) = m.get(&k) else { continue };
-            // Pins are taken under this lock: an unpinned entry stays unpinned here. One
-            // still filling is pinned by its download.
-            if e.pins.load(Ordering::Acquire) > 0 || !e.done_ok() {
-                left = true;
-                continue;
-            }
-            if let Err(err) = std::fs::remove_file(&e.path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                tracing::debug!(path = %e.path.display(), "spool: not removed yet: {err}");
-                left = true;
-                continue;
-            }
-            m.remove(&k);
-            drop(m);
-            self.db.with("spool gone", |c| {
-                c.execute(
-                    "DELETE FROM spool WHERE pid = ?1 AND cver = ?2",
-                    params![k.0, k.1],
-                )
-            });
-            self.freed.notify_waiters();
-        }
-        left
     }
 
     /// Bytes of the unpinned complete entries (what eviction could free).

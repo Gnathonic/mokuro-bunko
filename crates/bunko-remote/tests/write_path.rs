@@ -186,14 +186,8 @@ impl T {
 
     /// The store's worker came round twice more: once at least with all that is there now.
     fn rounds(&self) {
-        let n = self.s().housekeeping().0;
-        wait_until("the worker's rounds", || self.s().housekeeping().0 > n + 2);
-    }
-
-    /// The store looked at its rows twice more, start to end ([`prune_often`]).
-    fn row_looks(&self) {
-        let n = self.s().housekeeping().1;
-        wait_until("looks at the rows", || self.s().housekeeping().1 > n + 2);
+        let n = self.s().worker_rounds();
+        wait_until("the worker's rounds", || self.s().worker_rounds() > n + 2);
     }
 
     fn idle(&self) {
@@ -2882,57 +2876,7 @@ fn an_uploaded_write_takes_no_room_in_the_outbox() {
     }
 }
 
-// ---- what the store lets go of while it runs (prune.rs) -------------------------------
-
-fn spool_files(t: &T) -> usize {
-    std::fs::read_dir(t.tmp.path().join("cloud/s/spool")).map_or(0, |d| d.count())
-}
-
-#[test]
-fn a_spooled_archive_goes_with_its_file() {
-    for how in ["delete", "replace", "reader deletes", "delete the folder"] {
-        on_every_provider(|what, t| {
-            let what = format!("{what}, {how}");
-            let v = t.abs("S/v.cbz");
-            t.fake.reader_mkdir(&format!("{FOLDER}/R"));
-            t.fake
-                .reader_put(&format!("{FOLDER}/S/v.cbz"), &[5u8; 4000]);
-            t.fake
-                .reader_put(&format!("{FOLDER}/R/other.cbz"), &[6u8; 4000]);
-            t.sync_feed();
-            let open = t.s().local_path(&v, None).unwrap();
-            drop(t.s().local_path(&t.abs("R/other.cbz"), None).unwrap());
-            if t.s().cache_stats().spools == 0 {
-                // A local folder is read in place.
-                return;
-            }
-            assert_eq!(spool_files(&t), 2, "{what}");
-            match how {
-                "delete" => fs::remove_file(&v).unwrap(),
-                "replace" => fs::write(&v, b"another").unwrap(),
-                "delete the folder" => fs::remove_dir_all(t.abs("S")).unwrap(),
-                _ => t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz")),
-            }
-            t.sync_feed();
-            // Something still reads it: it stays, whole.
-            t.rounds();
-            assert_eq!(std::fs::read(open.path()).unwrap(), [5u8; 4000], "{what}");
-            drop(open);
-            wait_until(&format!("{what}: the archive to go"), || {
-                spool_files(&t) == 1
-            });
-            // The other one's file is still in the library.
-            t.rounds();
-            assert_eq!(t.s().cache_stats().spools, 1, "{what}");
-            assert_eq!(spool_files(&t), 1, "{what}");
-        });
-    }
-}
-
-/// The store looks for rows to prune all the time (a version still must be gone for a day).
-fn prune_often(c: &mut RemoteStoreConfig) {
-    c.prune_every = Duration::from_millis(20);
-}
+// ---- how a landed write leaves the outbox ---------------------------------------------
 
 impl T {
     fn state_db(&self) -> rusqlite::Connection {
@@ -2944,242 +2888,6 @@ impl T {
     fn rows(&self, sql: &str) -> i64 {
         self.state_db().query_row(sql, [], |r| r.get(0)).unwrap()
     }
-
-    /// Every row was written long ago.
-    fn age_rows(&self) {
-        self.state_db()
-            .execute_batch("UPDATE ledger SET at = 1; UPDATE outbox SET created_at = 1;")
-            .unwrap();
-    }
-
-    /// Every version that is missing now has been missing for long.
-    fn age_absences(&self) {
-        self.row_looks();
-        self.state_db()
-            .execute_batch("UPDATE absent SET since = 1")
-            .unwrap();
-    }
-
-    /// The file's version as the provider has it now.
-    fn remote_version(&self, rel: &str) -> (String, String) {
-        let n = self.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap();
-        (n.pid, n.cver)
-    }
-
-    fn in_ledger(&self, v: &(String, String)) -> bool {
-        self.state_db()
-            .query_row(
-                "SELECT COUNT(*) FROM ledger WHERE pid = ?1 AND cver = ?2",
-                [&v.0, &v.1],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-            > 0
-    }
-}
-
-#[test]
-fn ledger_rows_of_versions_that_are_gone_are_pruned_and_the_others_kept() {
-    for (what, fake) in every_provider() {
-        let mut t = T::with(fake, &[("S/", b"")], prune_often);
-        t.wait_steady();
-        for (name, body) in [("gone", "1"), ("again", "1"), ("again", "2"), ("kept", "1")] {
-            let at = t.abs(&format!("S/{name}.mokuro"));
-            fs::write(at, format!("{name} {body}")).unwrap();
-        }
-        let (again, kept) = (
-            t.remote_version("S/again.mokuro"),
-            t.remote_version("S/kept.mokuro"),
-        );
-        fs::remove_file(t.abs("S/gone.mokuro")).unwrap();
-        // A result waits to replace `kept`: its base is a version the row answers for.
-        t.gate(false);
-        let base = fs::metadata(t.abs("S/kept.mokuro"))
-            .unwrap()
-            .version()
-            .cloned();
-        t.publish(
-            "S/kept.mokuro",
-            b"kept 2",
-            deferred(ocr(), Mode::Replace { base }),
-        );
-        t.sync_feed();
-        // How old a row is says nothing: its version is missing only since now.
-        t.age_rows();
-        t.row_looks();
-        let young = t.rows("SELECT COUNT(*) FROM ledger");
-        assert!(young >= 4, "{what}: {young}");
-        t.age_absences();
-        wait_until("old rows to go", || {
-            t.rows("SELECT COUNT(*) FROM ledger") < young
-        });
-        t.row_looks();
-        assert_eq!(t.rows("SELECT COUNT(*) FROM absent"), 0, "{what}");
-        assert_eq!(t.rows("SELECT COUNT(*) FROM ledger"), 2, "{what}");
-        assert!(t.in_ledger(&again) && t.in_ledger(&kept), "{what}");
-        assert!(fs::metadata(t.abs("S/again.mokuro")).unwrap().own());
-        // What the rows answer for still works: the result replaces the version it was
-        // made from, and a restart knows its own files.
-        t.gate(true);
-        t.idle();
-        assert_eq!(t.remote_bytes("S/kept.mokuro").unwrap(), b"kept 2");
-        assert!(t.hooks.discarded.lock().is_empty(), "{what}");
-        t.stop();
-        t.start();
-        t.wait_steady();
-        for f in ["S/again.mokuro", "S/kept.mokuro"] {
-            assert!(fs::metadata(t.abs(f)).unwrap().own(), "{what}: {f}");
-        }
-        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
-    }
-}
-
-/// A file that goes and comes back: the day starts over, and Bunko still knows its own.
-#[test]
-fn a_version_that_comes_back_is_not_forgotten() {
-    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
-    t.wait_steady();
-    fs::write(t.abs("S/v.mokuro"), b"1").unwrap();
-    let v = t.remote_version("S/v.mokuro");
-    t.sync_feed();
-    let missing = || t.rows("SELECT COUNT(*) FROM absent");
-    let at = format!("{FOLDER}/S/v.mokuro");
-    for _ in 0..2 {
-        t.age_rows();
-        let pid = t.fake.reader_detach(&at);
-        t.sync_feed();
-        wait_until("it to be missed", || missing() == 1);
-        t.row_looks();
-        assert!(t.in_ledger(&v), "missing only since now");
-        t.fake.reader_attach(&pid, &at);
-        t.sync_feed();
-        wait_until("it to be seen again", || missing() == 0);
-    }
-    assert_eq!(t.remote_version("S/v.mokuro"), v);
-    assert!(fs::metadata(t.abs("S/v.mokuro")).unwrap().own());
-}
-
-/// While the provider cannot be heard the index may be behind: nothing is pruned on what
-/// it says.
-#[test]
-fn nothing_is_pruned_before_the_feed_has_caught_up() {
-    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
-    t.wait_steady();
-    fs::write(t.abs("S/v.mokuro"), b"1").unwrap();
-    fs::write(t.abs("S/v.mokuro"), b"2").unwrap();
-    t.sync_feed();
-    t.age_rows();
-    t.age_absences();
-    t.stop();
-    // Known to be missing for long, and one more that was not looked for yet.
-    t.state_db()
-        .execute_batch(
-            "INSERT INTO ledger(pid, cver, at) VALUES('p', 'c', 1), ('q', 'c', 1); \
-             INSERT INTO absent(pid, cver, since) VALUES('p', 'c', 1);",
-        )
-        .unwrap();
-    let missing = t.rows("SELECT COUNT(*) FROM absent");
-    let before = t.rows("SELECT COUNT(*) FROM ledger");
-    // The change feed answers only later.
-    let open = Arc::new(AtomicBool::new(false));
-    let gate = open.clone();
-    t.fake.set_call_hook(Some(Arc::new(move |op: FakeOp| {
-        let t0 = Instant::now();
-        while op == FakeOp::Changes && !gate.load(Ordering::Acquire) && t0.elapsed() < WAIT {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    })));
-    t.start();
-    t.rounds();
-    assert_eq!(t.s().housekeeping().1, 0);
-    assert_eq!(t.rows("SELECT COUNT(*) FROM ledger"), before);
-    assert_eq!(t.rows("SELECT COUNT(*) FROM absent"), missing);
-    open.store(true, Ordering::Release);
-    wait_until("the prune", || {
-        t.rows("SELECT COUNT(*) FROM ledger") < before
-    });
-}
-
-/// What was in a deleted folder is forgotten with it, below it too; what is still there,
-/// and a folder that comes back, is not.
-#[test]
-fn the_index_forgets_what_was_in_a_deleted_folder() {
-    on_every_provider_tuned(prune_often, |what, t| {
-        for d in ["Gone", "Gone/In", "Kept", "Back"] {
-            fs::create_dir(t.abs(d)).unwrap();
-        }
-        for f in ["Gone/a.cbz", "Gone/In/b.cbz", "Kept/c.cbz", "Back/d.cbz"] {
-            fs::write(t.abs(f), f.as_bytes()).unwrap();
-        }
-        t.sync_feed();
-        fs::remove_dir_all(t.abs("Gone")).unwrap();
-        fs::remove_dir_all(t.abs("Back")).unwrap();
-        let count = || {
-            let db = t.tmp.path().join("cloud/s/index.sqlite");
-            let c = rusqlite::Connection::open(db).unwrap();
-            c.busy_timeout(WAIT).unwrap();
-            c.query_row("SELECT COUNT(*) FROM node WHERE eid IS NULL", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap()
-        };
-        t.sync_feed();
-        wait_until(&format!("{what}: no row without a place"), || {
-            t.s().feed().poll_now();
-            count() == 0
-        });
-        assert_eq!(fs::read(t.abs("Kept/c.cbz")).unwrap(), b"Kept/c.cbz");
-        // The folder comes back, by another hand, with a file in it.
-        t.fake.reader_mkdir(&format!("{FOLDER}/Back"));
-        t.fake.reader_put(&format!("{FOLDER}/Back/d.cbz"), b"again");
-        t.sync_feed();
-        assert_eq!(fs::read(t.abs("Back/d.cbz")).unwrap(), b"again", "{what}");
-        assert!(!fs::exists(t.abs("Gone")), "{what}");
-    });
-}
-
-#[test]
-fn what_bunko_makes_again_or_of_a_deleted_volume_is_no_lost_write() {
-    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
-    t.wait_steady();
-    t.gate(false);
-    let new = |o| deferred(o, Mode::CreateNew);
-    t.publish("S/v.webp", b"cover", new(Origin::Thumbs));
-    t.publish("S/series.json", b"{}", new(Origin::Compiler));
-    t.publish("S/v.mokuro", b"ocr", new(ocr()));
-    // What an older build left for such files, and one it settled.
-    {
-        let db = t.state_db();
-        for (path, resolved) in [
-            ("Old/v.webp", 0),
-            ("Old/series.json", 0),
-            ("Old/v.mokuro", 0),
-            ("Old/x.mokuro", 1),
-        ] {
-            db.execute(
-                "INSERT INTO conflict(kind, path, detail, first_seen, resolved) VALUES('lost-write', ?1, \
-                 'its destination was deleted before it was uploaded', 1, ?2)",
-                rusqlite::params![path, resolved],
-            )
-            .unwrap();
-        }
-        db.execute(
-            "INSERT INTO conflict(kind, path, detail, first_seen) \
-             VALUES('lost-write', 'Real/v.json', 'the file is gone', 1)",
-            [],
-        )
-        .unwrap();
-    }
-    fs::remove_dir_all(t.abs("S")).unwrap();
-    wait_until("the settled rows to go", || {
-        t.rows("SELECT COUNT(*) FROM conflict") == 1
-    });
-    // Another kind of loss stays.
-    let told = t.s().conflicts();
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told[0].1, "Real/v.json");
-    assert!(t.s().outbox().is_empty());
-    assert!(t.hooks.failed.lock().is_empty());
 }
 
 /// The same when the folder is found gone only as the file is sent.
@@ -3203,7 +2911,7 @@ fn a_derived_file_whose_folder_is_gone_when_it_is_sent_is_no_lost_write() {
 /// stands as long as its report does, one per file, across a restart.
 #[test]
 fn the_row_of_a_compile_that_gave_up_goes_with_its_report() {
-    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
     t.wait_steady();
     for _ in 0..3 {
         t.gate(false);
@@ -3224,11 +2932,12 @@ fn the_row_of_a_compile_that_gave_up_goes_with_its_report() {
     }
     t.stop();
     t.start();
-    t.row_looks();
+    t.wait_steady();
+    t.rounds();
     assert_eq!(t.s().outbox().len(), 1);
     assert_eq!(t.s().conflicts().len(), 1, "{:?}", t.s().conflicts());
     assert_eq!(t.s().dismiss_conflicts(None).unwrap(), 1);
-    wait_until("the row to go", || t.s().outbox().is_empty());
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
 }
 
 // ---- every write leaves the outbox (`outbox::exit`) -----------------------------------
@@ -3314,45 +3023,38 @@ fn churn(t: &T, round: usize) {
 /// that ends one leaves as much after three times the rounds.
 #[test]
 fn three_times_the_writes_leave_no_more_behind() {
-    on_every_provider_tuned(
-        |c| {
-            prune_often(c);
-            no_grace(c);
-        },
-        |what, t| {
-            t.fake.reader_mkdir(&format!("{FOLDER}/Q"));
+    on_every_provider_tuned(no_grace, |what, t| {
+        t.fake.reader_mkdir(&format!("{FOLDER}/Q"));
+        t.sync_feed();
+        let settled = |t: &T| {
             t.sync_feed();
-            let settled = |t: &T| {
-                t.sync_feed();
-                wait_until(&format!("{what}: the landed writes to settle"), || {
-                    t.s().outbox().iter().all(|o| o.state != "COMMITTED")
-                        && t.s().echoes_waiting() == 0
-                });
-                counts(t)
-            };
-            (0..3).for_each(|i| churn(&t, i));
-            let first = settled(&t);
-            (3..9).for_each(|i| churn(&t, i));
-            let then = settled(&t);
-            assert_eq!(first, then, "{what}: {:?}", t.s().outbox());
-            // What stays: the refused cover and compiled file, one each, and the compile
-            // that gave up on the folder.
-            let mut left: Vec<_> = t
-                .s()
-                .outbox()
-                .into_iter()
-                .map(|o| (o.dest, o.state))
-                .collect();
-            left.sort_unstable();
-            let want = [
-                ("Q/series.json", "CONFLICT"),
-                ("S/r.webp", "FAILED"),
-                ("S/series.json", "FAILED"),
-            ];
-            let left: Vec<_> = left.iter().map(|(d, s)| (d.as_str(), *s)).collect();
-            assert_eq!(left, want, "{what}");
-        },
-    );
+            wait_until(&format!("{what}: the landed writes to settle"), || {
+                t.s().outbox().iter().all(|o| o.state != "COMMITTED") && t.s().echoes_waiting() == 0
+            });
+            counts(t)
+        };
+        (0..3).for_each(|i| churn(&t, i));
+        let first = settled(&t);
+        (3..9).for_each(|i| churn(&t, i));
+        let then = settled(&t);
+        assert_eq!(first, then, "{what}: {:?}", t.s().outbox());
+        // What stays: the refused cover and compiled file, one each, and the compile
+        // that gave up on the folder.
+        let mut left: Vec<_> = t
+            .s()
+            .outbox()
+            .into_iter()
+            .map(|o| (o.dest, o.state))
+            .collect();
+        left.sort_unstable();
+        let want = [
+            ("Q/series.json", "CONFLICT"),
+            ("S/r.webp", "FAILED"),
+            ("S/series.json", "FAILED"),
+        ];
+        let left: Vec<_> = left.iter().map(|(d, s)| (d.as_str(), *s)).collect();
+        assert_eq!(left, want, "{what}");
+    });
 }
 
 #[test]
@@ -3488,7 +3190,7 @@ fn a_start_drops_the_dead_writes_of_older_builds() {
         }
     }
     let told = |t: &T, path: &str| {
-        let c = t.s().conflict_page(9).1.into_iter();
+        let c = t.s().conflict_rows().into_iter();
         c.filter(|c| c.path == path)
             .map(|c| c.id)
             .collect::<Vec<_>>()
@@ -3535,11 +3237,7 @@ fn a_start_drops_the_dead_writes_of_older_builds() {
 /// again or be done with it.
 #[test]
 fn a_refused_file_is_sent_again_only_when_it_changes_or_is_asked_for() {
-    let mut t = T::with(
-        FakeBackend::drive_like(),
-        &[("S/v.cbz", b"zip")],
-        prune_often,
-    );
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
     t.wait_steady();
     let w = deferred(Origin::Compiler, Mode::Replace { base: None });
     let uploads = |t: &T| t.fake.calls(FakeOp::Upload);
@@ -3561,7 +3259,7 @@ fn a_refused_file_is_sent_again_only_when_it_changes_or_is_asked_for() {
     assert_eq!(uploads(&t), 2);
     one(&t);
     // The admin asks: refused once more, then taken.
-    let id = |t: &T| t.s().conflict_page(9).1[0].id;
+    let id = |t: &T| t.s().conflict_rows()[0].id;
     assert!(t.s().refused_paths().contains("S/series.json"));
     t.s().retry_conflict(id(&t)).unwrap();
     t.idle();
@@ -3580,7 +3278,7 @@ fn a_refused_file_is_sent_again_only_when_it_changes_or_is_asked_for() {
     assert_eq!(t.s().dismiss_conflicts(Some(id(&t))).unwrap(), 1);
     assert_eq!((t.outbox_files(), t.s().outbox().len()), (0, 0));
     assert!(t.s().conflicts().is_empty());
-    // A restart gives the file another chance; with its folder gone it goes too.
+    // A restart gives the file another chance.
     let any = deferred(Origin::Thumbs, Mode::Replace { base: None });
     t.fake.fail_next(FakeOp::Upload, refusal());
     t.publish("S/v.webp", b"cover", any.clone());
@@ -3595,12 +3293,6 @@ fn a_refused_file_is_sent_again_only_when_it_changes_or_is_asked_for() {
     t.idle();
     assert_eq!(uploads(&t), n + 1);
     one(&t);
-    fs::remove_dir_all(t.abs("S")).unwrap();
-    t.sync_feed();
-    wait_until("the cover to go with its folder", || {
-        t.s().outbox().is_empty() && t.s().conflicts().is_empty()
-    });
-    assert_eq!(t.outbox_files(), 0);
 }
 
 // ---- an OCR result and its archive ----------------------------------------------------
@@ -3689,40 +3381,99 @@ fn a_result_waits_for_an_archive_that_comes_back() {
     assert_eq!(t.remote_bytes("S/v.mokuro").unwrap(), b"ocr");
 }
 
-// ---- records and strays ---------------------------------------------------------------
-
-/// Where a replace makes a new node, the version before is deleted for good only if the
-/// ledger still says Bunko wrote it: pruning keeps that row however old it is.
+/// The worker looks for a result's archive in the index without holding the outbox: a full
+/// sync's sweep asks for the outbox under the index lock, and each would wait for the other.
 #[test]
-fn a_pruned_ledger_still_knows_the_version_a_replace_removes() {
-    let t = T::with(
-        FakeBackend::mega_like().replace_keeps_old().without_push(),
-        &[("S/", b"")],
-        prune_often,
-    );
+fn the_look_for_an_archive_does_not_hold_the_outbox() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
     t.wait_steady();
-    let status = format!("S/{QUEUE_FILE}");
-    let mut old = Vec::new();
-    for i in 0..3 {
-        let w = deferred(Origin::Status, Mode::Replace { base: None });
-        t.publish(&status, format!("{{\"v\":{i}}}").as_bytes(), w);
-        t.idle();
-        wait_until("the version before to go", || {
-            t.fake.deleted_log().len() + t.fake.trashed_log().len() == i
-        });
-        old.push(t.remote_version(&status).0);
-        t.sync_feed();
-        t.age_rows();
-        t.age_absences();
-        // Looks at rows that are old enough now.
-        t.row_looks();
+    t.gate(false);
+    t.publish("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
+    fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+    t.gate(true);
+    // Each round of the worker looks for the archive once.
+    let end = t.s().worker_rounds() + 500;
+    while t.s().worker_rounds() < end {
+        t.s().wake_worker();
+        assert!(t.s().ops_free_under_index());
     }
-    old.pop();
-    assert_eq!(t.fake.deleted_log(), old);
-    assert!(t.fake.trashed_log().is_empty());
-    wait_until("the others' rows to go", || {
-        t.rows("SELECT COUNT(*) FROM ledger") == 1
-    });
+    assert_eq!(t.s().outbox().len(), 1);
+}
+
+// ---- strays ---------------------------------------------------------------------------
+
+/// Deleted with its folder while it waits: a cover, a compiled file and the text of a
+/// deleted volume are no lost writes. An upload is one.
+#[test]
+fn what_bunko_makes_again_or_of_a_deleted_volume_is_no_lost_write() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    t.gate(false);
+    for (rel, origin) in [
+        ("S/v.webp", Origin::Thumbs),
+        ("S/series.json", Origin::Compiler),
+        ("S/v.mokuro", ocr()),
+        ("S/v.cbz", Origin::Admin),
+    ] {
+        t.publish(rel, b"bytes", deferred(origin, Mode::CreateNew));
+    }
+    fs::remove_dir_all(t.abs("S")).unwrap();
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+    assert_eq!(t.outbox_files(), 0);
+    let told = t.s().conflicts();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].1, "S/v.cbz");
+    assert!(t.hooks.failed.lock().is_empty());
+}
+
+/// A start removes from `outbox/` the bytes of writes that are over, by the numbers this
+/// store gave out, and nothing else: not what a row names that this build cannot read, and
+/// nothing that only looks like such a file.
+#[test]
+fn a_start_removes_only_the_bytes_no_write_names() {
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    for i in 0..4 {
+        fs::write(t.abs("S/v.mokuro"), format!("cached {i}")).unwrap();
+    }
+    t.assert_outbox_empties("the feed told of them");
+    t.stop();
+    let dir = t.tmp.path().join("cloud/s");
+    let out = dir.join("outbox");
+    let seq = t.rows("SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'outbox_seq'");
+    assert!(seq >= 4, "{seq}");
+    std::fs::write(out.join("1"), b"stray").unwrap();
+    for name in ["01", "1.part", "+2", "notes.txt"] {
+        std::fs::write(out.join(name), name).unwrap();
+    }
+    // A number this store never gave out.
+    std::fs::write(out.join((seq + 1000).to_string()), b"not mine").unwrap();
+    std::fs::create_dir(out.join("2")).unwrap();
+    std::fs::write(out.join("2/keep"), b"keep").unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.join("theirs"), b"theirs").unwrap();
+        std::os::unix::fs::symlink(dir.join("theirs"), out.join("3")).unwrap();
+    }
+    // A write this build cannot read (a newer one's) is still owed.
+    t.state_db()
+        .execute(
+            "INSERT INTO outbox(op_id, seq, kind, dest, mode, origin, durability, staged, size, state, \
+             created_at) VALUES(?1, ?1, 'graft', 'S/v.cbz', 'create', 'dav', 'sync', ?1, 4, 'STAGED', 1)",
+            [seq + 1],
+        )
+        .unwrap();
+    std::fs::write(out.join((seq + 1).to_string()), b"owed").unwrap();
+    let mut want = everything(&out);
+    assert!(want.remove(&out.join("1")).is_some());
+    t.start();
+    t.wait_steady();
+    t.rounds();
+    assert_eq!(everything(&out), want);
+    // While the store runs, a file without a row may be a write on its way in.
+    std::fs::write(out.join("1"), b"coming").unwrap();
+    t.rounds();
+    assert_eq!(std::fs::read(out.join("1")).unwrap(), b"coming");
 }
 
 /// Every file under `dir` with what it holds; a link as what it points at.
@@ -3741,132 +3492,4 @@ fn everything(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     all
-}
-
-/// Files no row names, which a stop left between a file and its row, are swept: by their
-/// exact names, where the store makes them. Everything that only looks like one stays as
-/// it is, byte for byte.
-#[test]
-fn strays_of_a_stop_are_swept_and_nothing_else() {
-    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], prune_often);
-    t.wait_steady();
-    for i in 0..4 {
-        fs::write(t.abs("S/v.mokuro"), format!("cached {i}")).unwrap();
-    }
-    t.assert_outbox_empties("the feed told of them");
-    t.stop();
-    let dir = t.tmp.path().join("cloud/s");
-    let seq = t.rows("SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'outbox_seq'");
-    assert!(seq >= 4, "{seq}");
-    let old = std::time::SystemTime::now() - Duration::from_secs(7200);
-    let put = |rel: &str, bytes: &[u8], old: Option<std::time::SystemTime>| {
-        let p = dir.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, bytes).unwrap();
-        if let Some(at) = old {
-            let f = std::fs::File::options().write(true).open(&p).unwrap();
-            f.set_modified(at).unwrap();
-        }
-        p
-    };
-    let sha = |b: &[u8]| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b));
-    let blob = |b: &[u8]| format!("blobs/{}/{}", &sha(b)[..2], sha(b));
-    let marker = |boot: &str| format!("lease/marker-{boot}-3.json.tmp");
-    let boot = "0123456789abcdef";
-    let gone = [
-        put(&blob(b"a stray"), b"a stray", Some(old)),
-        put(&format!("{}.tmp123", blob(b"half")), b"ha", Some(old)),
-        put(&blob(b"never written"), b"", Some(old)),
-        put(&marker(boot), b"{", Some(old)),
-        put("submissions/7.part", b"{", Some(old)),
-        put("outbox/1", b"stray", None),
-    ];
-    let other = &sha(b"a stray")[2..];
-    for (rel, at) in [
-        // On their way in, for all the store knows.
-        (blob(b"young"), None),
-        (marker("fedcba9876543210"), None),
-        ("submissions/8.part".into(), None),
-        // Other bytes than the name says, another folder, other names.
-        (blob(b"other bytes"), Some(old)),
-        (format!("blobs/zz/{}", sha(b"a stray")), Some(old)),
-        (format!("blobs/00/ff{other}"), Some(old)),
-        ("blobs/ab/x.tmp".into(), Some(old)),
-        ("blobs/notes.txt".into(), Some(old)),
-        (format!("{}.tmpx", blob(b"half")), Some(old)),
-        (marker("mine"), Some(old)),
-        ("lease/marker.json".into(), Some(old)),
-        (format!("submissions/{}", &marker(boot)[6..]), Some(old)),
-        ("submissions/notes.part".into(), Some(old)),
-        ("submissions/07.part".into(), Some(old)),
-        ("submissions/9999.json".into(), Some(old)),
-        ("outbox/01".into(), Some(old)),
-        ("outbox/1.part".into(), Some(old)),
-        ("outbox/2/keep".into(), Some(old)),
-        // A number this store never gave out.
-        (format!("outbox/{}", seq + 1000), Some(old)),
-        ("7.part".into(), Some(old)),
-    ] {
-        put(&rel, rel.as_bytes(), at);
-    }
-    #[cfg(unix)]
-    {
-        let link = |to: &str, at: String| {
-            std::fs::create_dir_all(dir.join(&at).parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(dir.join(to), dir.join(at)).unwrap();
-        };
-        put("theirs/f", b"theirs", Some(old));
-        link("theirs/f", "outbox/3".into());
-        link("theirs/f", marker("ffffffffffffffff"));
-        link("theirs/f", "submissions/9.part".into());
-        link("theirs/f", blob(b"linked"));
-        // A whole folder of the cache that is somewhere else.
-        let far = sha(b"far");
-        if !dir.join("blobs").join(&far[..2]).exists() {
-            put(&format!("theirs/far/{far}"), b"far", Some(old));
-            link("theirs/far", format!("blobs/{}", &far[..2]));
-        }
-    }
-    // A write this build cannot read (a newer one's) is still owed.
-    t.state_db()
-        .execute(
-            "INSERT INTO outbox(op_id, seq, kind, dest, mode, origin, durability, staged, size, state, \
-             created_at) VALUES(?1, ?1, 'graft', 'S/v.cbz', 'create', 'dav', 'sync', ?1, 4, 'STAGED', 1)",
-            [seq + 1],
-        )
-        .unwrap();
-    put(&format!("outbox/{}", seq + 1), b"owed", Some(old));
-    let mine = |dir: &Path| -> std::collections::BTreeMap<_, _> {
-        let mut all = std::collections::BTreeMap::new();
-        for d in ["blobs", "lease", "submissions", "outbox"] {
-            all.extend(everything(&dir.join(d)));
-        }
-        #[cfg(unix)]
-        all.extend(everything(&dir.join("theirs")));
-        all
-    };
-    let mut want = mine(&dir);
-    for g in &gone {
-        assert!(want.remove(g).is_some(), "{}", g.display());
-    }
-    let same = |now: std::collections::BTreeMap<PathBuf, Vec<u8>>| {
-        for p in want.keys().chain(now.keys()) {
-            assert_eq!(now.get(p), want.get(p), "{}", p.display());
-        }
-    };
-    t.start();
-    t.wait_steady();
-    // One of the blob cache's 256 folders is looked at in a round of the worker.
-    wait_until("the look at every folder", || {
-        t.s().outbox();
-        t.s().wake_worker();
-        t.s().housekeeping().0 > 257
-    });
-    same(mine(&dir));
-    // A file that could not be deleted with its op goes while the store runs too.
-    let stray = put("outbox/1", b"stray", None);
-    wait_until("the stray upload to go", || !stray.exists());
-    t.row_looks();
-    same(mine(&dir));
-    assert_eq!(std::fs::read(dir.join("7.part")).unwrap(), b"7.part");
 }

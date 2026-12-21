@@ -53,8 +53,8 @@
 //! goes at once where somebody has heard of it: the caller of a Sync write has the error,
 //! the server records an OCR result as a failed job ([`CloudHooks::ocr_failed`]
 //! (crate::CloudHooks::ocr_failed)), and a status file is written again when due. A cover
-//! or a compiled file stays FAILED, one per file, until it is written after all, its
-//! folder goes, or the admin dismisses it or tries it again. That row is what keeps the
+//! or a compiled file stays FAILED, one per file, until it is written after all, or the
+//! admin dismisses it or tries it again. That row is what keeps the
 //! same bytes from being staged over and over ([`Core::refused_already`]).
 //!
 //! **OCR results and their archive.** A result staged beside its archive is sent only
@@ -219,8 +219,8 @@ pub(crate) enum Exit {
     /// ([`Core::settle_committed`]) or at the next start.
     Settles,
     /// A cover or compiled file the provider refuses for good. One per file, with its
-    /// bytes, until a later write of the file lands, its folder is gone, or the admin
-    /// dismisses it or tries again.
+    /// bytes, until a later write of the file lands or the admin dismisses it or tries
+    /// again.
     Refused,
     /// A `series.json` that gave up on a name taken meanwhile, which may turn out a
     /// harmless race: no bytes, one per file, until its report is settled
@@ -358,6 +358,10 @@ pub(crate) struct Op {
     pub created_at: i64,
     /// Not persisted: a Sync op found UPLOADING at startup is only looked up.
     pub reconcile_only: bool,
+    /// Not persisted: saved, and not in the index yet ([`Core::stage_deferred`]). The
+    /// worker leaves it: a marker set after it took the op would stand for a version the
+    /// run has replaced already.
+    pub staging: bool,
     /// Not persisted: overwrites of foreign versions so far.
     pub overwrites: u32,
     /// Not persisted: COMMITTED put the version into the index, so the index no longer
@@ -401,6 +405,7 @@ impl Op {
             superseded_pid: None,
             created_at: now_ms(),
             reconcile_only: false,
+            staging: false,
             overwrites: 0,
             indexed: false,
             group: None,
@@ -777,10 +782,16 @@ impl<B: Backend> Core<B> {
         }
     }
 
+    /// Delete the bytes of a write that is over or was not taken. A file that cannot be
+    /// deleted now (something holds it) goes at the next start ([`Self::strays`]).
+    fn delete_staged(&self, name: &str) {
+        let _ = std::fs::remove_file(self.outbox_dir().join(name));
+    }
+
     /// Forget a finished op: its row, its bytes (unless `keep_bytes`).
     pub(crate) fn drop_op(&self, op: &Op, keep_bytes: bool) {
-        if !keep_bytes && let Some(p) = self.staged_path(op) {
-            let _ = std::fs::remove_file(p);
+        if !keep_bytes && let Some(name) = &op.staged {
+            self.delete_staged(name);
         }
         let _ = self.state.with("drop_op", |c| {
             c.execute("DELETE FROM outbox WHERE op_id = ?1", [op.op_id()])
@@ -874,6 +885,7 @@ impl<B: Backend> Core<B> {
                         superseded_pid: sp,
                         created_at: created,
                         reconcile_only: false,
+                        staging: false,
                         overwrites: 0,
                         indexed: false,
                         group,
@@ -1121,7 +1133,10 @@ impl<B: Backend> Core<B> {
     /// the earlier OCR and Compiler ops in its folder (queue file v2 §6.6). The
     /// `series.json` rule leaves Status ops out: the queue file waits for it, so the
     /// two would otherwise wait for each other.
-    fn deps_done(&self, op: &Op, ops: &BTreeMap<u64, Op>) -> bool {
+    ///
+    /// `astray`: the ops without their archive. Looked up by the caller before it locks
+    /// the ops, because a full sync's sweep asks for the ops under the index lock.
+    fn deps_done(&self, op: &Op, ops: &BTreeMap<u64, Op>, astray: &HashSet<u64>) -> bool {
         let others = || {
             ops.values().filter(move |o| {
                 o.id != op.id && o.durability == Durability::Deferred && o.state.live()
@@ -1132,7 +1147,7 @@ impl<B: Backend> Core<B> {
             // Not before the feed has caught up: what it brings may be the archive's
             // removal. One that may have landed is looked up either way.
             (Origin::Ocr { .. }, _) if op.state != OpState::Uploading => {
-                self.feed_known() && self.has_archive(op)
+                self.feed_known() && !astray.contains(&op.id)
             }
             // INGEST_FACTS first (§9.4): no compile write before the adoption.
             (Origin::Compiler, _) if !self.adopted() => false,
@@ -1195,6 +1210,15 @@ impl<B: Backend> Core<B> {
             || self.archive_beside(&self.current_dest(op))
     }
 
+    /// Which of `ops` are OCR results without their archive. Takes the index lock: never
+    /// call it with the ops locked.
+    fn astray(&self, ops: &[Op]) -> HashSet<u64> {
+        ops.iter()
+            .filter(|o| !self.has_archive(o))
+            .map(|o| o.id)
+            .collect()
+    }
+
     /// Drop the waiting OCR results whose archive has been gone for
     /// [`ORPHANED_AFTER`]: sent, each would be a sidecar of nothing. No loss to report,
     /// and none the worker is sending.
@@ -1219,11 +1243,7 @@ impl<B: Backend> Core<B> {
                 .cloned()
                 .collect()
         };
-        let gone: HashSet<u64> = waiting
-            .iter()
-            .filter(|o| !self.has_archive(o))
-            .map(|o| o.id)
-            .collect();
+        let gone = self.astray(&waiting);
         since.retain(|id, _| gone.contains(id));
         for id in gone {
             if since
@@ -1327,6 +1347,7 @@ impl<B: Backend> Core<B> {
         op.attempts = 0;
         op.next_at = 0;
         op.overwrites = 0;
+        op.staging = true;
         self.save_op(&op)?;
         self.state
             .conflicts_resolve_at(&[ConflictRow::FailedOp], dest);
@@ -1355,7 +1376,18 @@ impl<B: Backend> Core<B> {
     /// under the same lock: it is then left superseded, never saved again. Saved again,
     /// it came back without its bytes, and failed at UPLOADING for good ("the staged
     /// bytes cannot be read", attempts 0).
-    pub(crate) fn stage_deferred(&self, mut op: Op) -> io::Result<Op> {
+    pub(crate) fn stage_deferred(&self, op: Op) -> io::Result<Op> {
+        let id = op.id;
+        let staged = self.mark_staged(op);
+        // Also after an error: a write its caller does not take back is sent.
+        if let Some(o) = self.ops.lock().get_mut(&id) {
+            o.staging = false;
+        }
+        self.wake.notify_one();
+        staged
+    }
+
+    fn mark_staged(&self, mut op: Op) -> io::Result<Op> {
         if op.coalesces() {
             // Taken out of the map under the lock the worker takes an op under: an
             // op is either superseded here or sent, never both (its bytes go with
@@ -1413,7 +1445,6 @@ impl<B: Backend> Core<B> {
         if let Some(c) = change {
             self.emit_changes(&[c]);
         }
-        self.wake.notify_one();
         Ok(op)
     }
 
@@ -1809,7 +1840,8 @@ impl<B: Backend> Core<B> {
     async fn drive_put(self: &Arc<Self>, op: &mut Op) -> Result<Option<Step>, Crash> {
         let deferred = op.durability == Durability::Deferred;
         if deferred && !op.reconcile_only {
-            let ready = self.gate_open() && self.deps_done(op, &self.ops.lock());
+            let astray = self.astray(std::slice::from_ref(op));
+            let ready = self.gate_open() && self.deps_done(op, &self.ops.lock(), &astray);
             if !ready {
                 return Ok(Some(Step::Blocked));
             }
@@ -2290,6 +2322,7 @@ impl<B: Backend> Core<B> {
         }
         if op.series_compile() {
             self.state.resolve_series_create_races(&rel.to_string());
+            self.drop_settled_races();
         }
         if op.group.is_none() && remade(&op.origin) {
             // The file is there after all: an older refusal of it is history.
@@ -2802,6 +2835,15 @@ impl<B: Backend> Core<B> {
         let now = now_ms();
         let gate = self.gate_open();
         let mut hold = Vec::new();
+        let results: Vec<Op> = {
+            let ops = self.ops.lock();
+            ops.values()
+                .filter(|o| o.ocr_result() && o.state.live())
+                .cloned()
+                .collect()
+        };
+        // One staged since is looked at by its run (`drive_put`).
+        let astray = self.astray(&results);
         let mut ops = self.ops.lock();
         let pick = {
             let mut pick = None;
@@ -2822,10 +2864,10 @@ impl<B: Backend> Core<B> {
                     }
                     continue;
                 }
-                if o.durability != Durability::Deferred || !o.state.live() {
+                if o.durability != Durability::Deferred || !o.state.live() || o.staging {
                     continue;
                 }
-                if gate && self.deps_done(o, &ops) {
+                if gate && self.deps_done(o, &ops, &astray) {
                     if o.next_at <= now {
                         pick = pick.or(Some(o.id));
                     }
@@ -2855,15 +2897,14 @@ impl<B: Backend> Core<B> {
     /// Drain Deferred ops (and reconcile interrupted Sync ones) until the store stops.
     pub(crate) async fn worker(self: Arc<Self>) {
         let mut settled_at = None;
-        let mut pruned = crate::prune::Pruned::default();
         let mut orphaned = HashMap::new();
         loop {
             if self.crashed.load(Ordering::Acquire) {
                 return;
             }
             self.settle_committed(&mut settled_at).await;
-            self.prune(&mut pruned);
             self.drop_orphaned_results(&mut orphaned);
+            self.rounds.fetch_add(1, Ordering::AcqRel);
             let Ok(next) = self.next_ready() else {
                 return;
             };
@@ -3059,7 +3100,8 @@ impl<B: Backend> Core<B> {
     /// The files in `outbox/` that belong to no write: plain files (no links) with a number
     /// this store gave out for a name, which neither an op nor a row names. A row this
     /// build cannot read keeps its file, and rows that cannot be read at all keep them all.
-    pub(crate) fn strays(&self) -> Vec<std::ffi::OsString> {
+    /// Only before the store takes any write: one on its way in has no row for a moment.
+    fn strays(&self) -> Vec<std::ffi::OsString> {
         let Ok(dir) = std::fs::read_dir(self.outbox_dir()) else {
             return Vec::new();
         };
@@ -3070,14 +3112,13 @@ impl<B: Backend> Core<B> {
             .map(|f| f.file_name())
             .filter(|n| {
                 n.to_str()
-                    .and_then(crate::prune::number)
-                    .is_some_and(|n| n <= last)
+                    .and_then(|n| Some((n, n.parse::<u64>().ok()?)))
+                    .is_some_and(|(s, n)| n <= last && n.to_string() == s)
             })
             .collect();
         if found.is_empty() {
             return found;
         }
-        // Read after the folder: a file whose op ended in between is no stray yet.
         let named = self.state.with("staged files", |c| {
             c.prepare("SELECT staged FROM outbox WHERE staged IS NOT NULL")?
                 .query_map([], |r| r.get::<_, String>(0))?
@@ -3091,8 +3132,22 @@ impl<B: Backend> Core<B> {
         found
     }
 
+    /// Drop the [`Exit::Race`] ops whose report is settled.
+    pub(crate) fn drop_settled_races(&self) {
+        let raced: Vec<Op> = {
+            let ops = self.ops.lock();
+            ops.values()
+                .filter(|o| exit(o) == Exit::Race)
+                .cloned()
+                .collect()
+        };
+        for op in raced.iter().filter(|o| !self.race_open(o)) {
+            self.drop_op(op, false);
+        }
+    }
+
     /// The report of this [`Exit::Race`] op is not settled yet.
-    pub(crate) fn race_open(&self, op: &Op) -> bool {
+    fn race_open(&self, op: &Op) -> bool {
         self.state
             .conflict_open(ConflictRow::LostWrite, &op.dest.to_string())
     }
@@ -3117,13 +3172,13 @@ impl<B: Backend> Core<B> {
                 )));
             }
             if let Err(e) = std::fs::copy(src, &dst) {
-                let _ = std::fs::remove_file(&dst);
+                self.delete_staged(&name);
                 return Err(e);
             }
             // The copy is complete before the original goes.
             let read = read_back(&dst).and_then(|d| std::fs::remove_file(src).map(|()| d));
             if read.is_err() {
-                let _ = std::fs::remove_file(&dst);
+                self.delete_staged(&name);
             }
             return read.map(|(size, sha)| (name, size, sha));
         }
@@ -3145,7 +3200,7 @@ impl<B: Backend> Core<B> {
             if std::fs::copy(&staged, src).is_err() {
                 let _ = std::fs::remove_file(src);
             }
-            let _ = std::fs::remove_file(&staged);
+            self.delete_staged(name);
         }
     }
 }

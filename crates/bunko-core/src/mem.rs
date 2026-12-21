@@ -20,7 +20,6 @@ use std::sync::OnceLock;
 
 static RELEASE: OnceLock<fn()> = OnceLock::new();
 static START: OnceLock<fn()> = OnceLock::new();
-static HEAP_LIVE: OnceLock<fn() -> u64> = OnceLock::new();
 
 /// Register what [`release_thread_cache`] does (once, by the binary that owns the global
 /// allocator). Later calls are ignored.
@@ -32,17 +31,6 @@ pub fn set_thread_release(release: fn()) {
 /// that registers the release: it measures the work from there). Later calls are ignored.
 pub fn set_work_start(start: fn()) {
     let _ = START.set(start);
-}
-
-/// Register what counts the bytes allocated and not yet freed (once, by the binary that
-/// owns the global allocator). Later calls are ignored.
-pub fn set_heap_live(live: fn() -> u64) {
-    let _ = HEAP_LIVE.set(live);
-}
-
-/// The bytes the process has allocated and not yet freed (`None`: nothing counts them).
-pub fn heap_live() -> Option<u64> {
-    HEAP_LIVE.get().map(|live| live())
 }
 
 /// Give back what this thread's allocator cache holds and no longer uses (nothing

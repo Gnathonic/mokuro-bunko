@@ -3,15 +3,11 @@
 ## [Unreleased]
 
 ### Added
-- The admin status (`GET /_admin/api/status`) has a `memory` block: the server
-  process's memory as the system counts it, and the memory the server has allocated and
-  not freed. Only growth of the second means the server holds on to more.
 - The Storage status names the part of the outbox that is still waiting to upload
-  (`outbox_owed_bytes`), and the disk part of the store's own records (`records`).
+  (`outbox_owed_bytes`), and the disk space of the store's own records (`records`).
 - **Storage conflicts can be dismissed**, one or all of them, once they have been read. A
   file the library refused can be sent again from there. Only a conflict that waits for a
-  choice between two copies stays until it is made. The page lists the newest 100 and says
-  how many there are.
+  choice between two copies stays until it is made.
 
 ### Fixed
 - **A library's outbox empties while Bunko runs.** A file that was replaced, deleted or
@@ -34,22 +30,13 @@
   as a text file without a volume.
 - `outbox_max_gb` and the Storage page now count every file in the outbox folder, also one
   no upload is waiting for.
-- The local copy of a whole cloud archive is removed when the archive is deleted, moved or
-  replaced in the library, once nothing reads it, instead of only when room runs short.
-- Records of old writes no longer pile up in the store's database: what Bunko wrote and
-  has since been replaced or deleted is forgotten after a day, and so are the files of
-  deleted folders.
 - A folder deleted while its covers or its `series.json` were waiting to upload is no
   longer reported as lost writes: Bunko makes those files again by itself. The same loss
   is reported once.
-- After a crash or a kill, the next start removes the unfinished results and half-written
-  status files the old process left behind, once they are an hour old.
-- The local copy of a reader's `series.json` is removed once its details are merged. A
-  version Bunko refused is kept until you dismiss its conflict.
+- A `series.json` that a reader and Bunko wrote at almost the same moment could keep only
+  the reader's details until Bunko next had something to write there.
 - A write that could not be recorded (a full disk) gives its bytes back to whoever wrote
   it. They stayed in the outbox folder with nothing to upload them.
-- An OCR session that ends early no longer leaves an empty folder in `.processing`, and a
-  start removes the folder of a benchmark that was cut short.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

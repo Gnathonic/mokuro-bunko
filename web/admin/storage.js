@@ -222,10 +222,7 @@ async function loadStorage() {
         const sub = st.submissions || {};
         stText('so-submissions', sub.waiting || 0);
         const conflicts = st.conflicts || [];
-        const conflictsTotal = st.conflicts_total ?? conflicts.length;
         stEl('so-conflicts-none').hidden = conflicts.length > 0;
-        stEl('so-conflicts-more').hidden = conflictsTotal <= conflicts.length;
-        stText('so-conflicts-more', 'The newest ' + conflicts.length + ' of ' + conflictsTotal + ' are listed.');
         stEl('so-conflicts-dismiss').hidden = conflicts.filter((k) => k.dismissable).length < 2;
         stEl('so-conflicts-hint').hidden = !conflicts.some(({ kind }) =>
             ['dup-file', 'dup-recreated', 'case-merge-blocked'].includes(kind));
@@ -634,7 +631,7 @@ async function storageConflict(id, what) {
 }
 
 async function storageDismissAll() {
-    if (!confirm('Dismiss every conflict that needs no choice? A file the library refused is tried again the next time Bunko writes it. What this server still keeps of a failed upload or a refused series.json is deleted.')) return;
+    if (!confirm('Dismiss every conflict that needs no choice? A file the library refused is tried again the next time Bunko writes it. What this server still keeps of a failed upload is deleted.')) return;
     await storageConflict('all', 'dismiss');
 }
 

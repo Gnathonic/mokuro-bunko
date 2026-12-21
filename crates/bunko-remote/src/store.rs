@@ -151,10 +151,6 @@ pub struct RemoteStoreConfig {
     pub also_ours: Vec<crate::status::OtherStore>,
     /// The first retry delay of an outbox op (doubles per attempt, capped at 5 min).
     pub retry_base: Duration,
-    /// How often rows of `state.sqlite` nothing needs are looked for, and how old one
-    /// must be (`prune.rs`; tests shorten them).
-    pub prune_every: Duration,
-    pub prune_after: Duration,
     /// How long the archive of an OCR result that waits to be sent must be gone before
     /// the result is dropped (tests shorten it).
     pub orphaned_after: Duration,
@@ -253,8 +249,6 @@ impl RemoteStoreConfig {
             lease_ttl: None,
             also_ours: Vec::new(),
             retry_base: Duration::from_secs(1),
-            prune_every: crate::prune::PRUNE_EVERY,
-            prune_after: crate::prune::PRUNE_AFTER,
             orphaned_after: crate::outbox::ORPHANED_AFTER,
             queue_floor: None,
             status_files: true,
@@ -567,7 +561,8 @@ pub(crate) struct Core<B: Backend> {
     pub root: PathBuf,
     pub ops: Arc<Mutex<BTreeMap<u64, Op>>>,
     pub seq: AtomicU64,
-    pub looks: crate::prune::Looks,
+    /// How often the outbox worker came round (tests wait for it).
+    pub rounds: AtomicU64,
     /// The id of the op the worker took (0: none); set and read under `ops`, so a
     /// newer write never supersedes the op being sent (outbox.rs `stage_deferred`).
     pub running: AtomicU64,
@@ -577,7 +572,7 @@ pub(crate) struct Core<B: Backend> {
     /// holds it shared from just before the provider call that changes a node until
     /// its COMMITTED ledger and index rewrite (`commit_window`), so no feed page that
     /// shows the change applies before the ledger knows it. Lock order: `exec`, then
-    /// this, then the index.
+    /// this, then the index, then `ops`.
     pub commit_gate: Arc<tokio::sync::RwLock<()>>,
     pub wake: tokio::sync::Notify,
     /// The versions COMMITTED writes wait to hear of from the feed (→ CONFIRMED).
@@ -590,8 +585,6 @@ pub(crate) struct Core<B: Backend> {
     pub hooks: Arc<dyn CloudHooks>,
     pub emit: Arc<dyn Fn(WatchEvent) + Send + Sync>,
     pub retry_base: Duration,
-    pub prune_every: Duration,
-    pub prune_after: Duration,
     pub orphaned_after: Duration,
     pub instance_id: String,
     /// The series queue files' window W.
@@ -1170,7 +1163,7 @@ impl<B: Backend> RemoteStore<B> {
             root: cfg.root.clone(),
             ops,
             seq: AtomicU64::new(0),
-            looks: crate::prune::Looks::default(),
+            rounds: AtomicU64::new(0),
             running: AtomicU64::new(0),
             exec: tokio::sync::Mutex::new(()),
             commit_gate,
@@ -1184,8 +1177,6 @@ impl<B: Backend> RemoteStore<B> {
             hooks: hooks.clone() as Arc<dyn CloudHooks>,
             emit,
             retry_base: cfg.retry_base,
-            prune_every: cfg.prune_every,
-            prune_after: cfg.prune_after,
             orphaned_after: cfg.orphaned_after,
             instance_id,
             queue_floor,
@@ -1219,7 +1210,6 @@ impl<B: Backend> RemoteStore<B> {
             });
         }
         core.replay();
-        crate::prune::sweep_unfinished(&cfg.dir);
         crate::write::load_staging(&core);
         {
             let weak = Arc::downgrade(&core);
@@ -1350,12 +1340,6 @@ impl<B: Backend> RemoteStore<B> {
         self.core.state.conflicts()
     }
 
-    /// Up to `max` unresolved conflicts (those that wait for a choice first, then the
-    /// newest), and how many there are in all.
-    pub fn conflict_page(&self, max: usize) -> (usize, Vec<crate::state::Conflict>) {
-        self.core.state.conflict_page(max)
-    }
-
     /// The library paths of the files the provider refused for good, which
     /// [`RemoteStore::retry_conflict`] can send again.
     pub fn refused_paths(&self) -> std::collections::HashSet<String> {
@@ -1399,6 +1383,7 @@ impl<B: Backend> RemoteStore<B> {
             self.core.state.conflict_resolve(row.id);
             gone += 1;
         }
+        self.core.drop_settled_races();
         Ok(gone)
     }
 
@@ -1420,11 +1405,6 @@ impl<B: Backend> RemoteStore<B> {
             io::ErrorKind::InvalidInput,
             "there is nothing kept to send again",
         ))
-    }
-
-    /// How many submissions wait for an answer, and how many there are.
-    pub fn submission_counts(&self) -> (usize, usize) {
-        self.core.state.submission_counts()
     }
 
     /// Submission rows `(path, cver, state)`.
@@ -1742,14 +1722,18 @@ impl<B: Backend> RemoteStore<B> {
         self.core.room.set_fault(f);
     }
 
-    /// How often the store's housekeeping came round, and how often it looked at the rows.
+    /// How often the outbox worker came round.
     #[doc(hidden)]
-    pub fn housekeeping(&self) -> (u64, u64) {
-        let l = &self.core.looks;
-        (
-            l.rounds.load(Ordering::Acquire),
-            l.rows.load(Ordering::Acquire),
-        )
+    pub fn worker_rounds(&self) -> u64 {
+        self.core.rounds.load(Ordering::Acquire)
+    }
+
+    /// Whether nobody holds the outbox while it waits for the index.
+    #[doc(hidden)]
+    pub fn ops_free_under_index(&self) -> bool {
+        // As the sweep of a full sync takes them.
+        let _idx = self.core.index.lock();
+        self.core.ops.try_lock_for(Duration::from_secs(2)).is_some()
     }
 
     /// Have the worker come round now.

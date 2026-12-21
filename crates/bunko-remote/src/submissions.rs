@@ -10,8 +10,7 @@
 //! reads exactly that version (a pinned read: the provider's pin, or a re-stat that
 //! must still show the cver), keeps its bytes under `<dir>/submissions/<id>.json`
 //! (`queued`), and hands them to [`CloudHooks::series_submission`](crate::feed::CloudHooks::series_submission) on the events
-//! thread: `applied` (the kept bytes go), or `refused` with a `lost-write` conflict row
-//! (they stay until the admin dismisses it). A version
+//! thread: `applied`, or `refused` with a `lost-write` conflict row. A version
 //! superseded before it could be read is dropped (the newer one has its own row). A
 //! merge's losing copy, submitted before its trash (a duplicate merge's, which readers
 //! do not see at its path, or a case merge's losing spelling's), is applied as its
@@ -129,7 +128,7 @@ enum Outcome {
 }
 
 impl<B: Backend> Core<B> {
-    pub(crate) fn submission_file(&self, id: i64) -> PathBuf {
+    fn submission_file(&self, id: i64) -> PathBuf {
         self.dir.join("submissions").join(format!("{id}.json"))
     }
 
@@ -327,31 +326,21 @@ impl<B: Backend> Core<B> {
         let path = self.submission_file(id);
         std::fs::create_dir_all(self.dir.join("submissions"))?;
         let tmp = path.with_extension("part");
-        std::fs::File::create(&tmp)
-            .and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()))
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
-            })?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
         self.state
             .submission_fetched(id, &hex::encode(Sha256::digest(data)));
         Ok(())
     }
 
     fn refuse(&self, row: &SubmissionRow, why: &str) {
-        // The report first: the kept bytes stay as long as it does (`prune.rs`).
-        let kept = if self.submission_file(row.id).is_file() {
-            "; that version is kept on this server until this is dismissed"
-        } else {
-            ""
-        };
-        self.state.conflict_add(
-            ConflictRow::LostWrite,
-            &row.path,
-            Some(&row.pid),
-            &format!("{why}{kept}"),
-        );
         self.state.submission_set(row.id, "refused");
+        self.state
+            .conflict_add(ConflictRow::LostWrite, &row.path, Some(&row.pid), why);
         self.wake.notify_one();
     }
 
@@ -378,8 +367,6 @@ impl<B: Backend> Core<B> {
         match self.hooks.series_submission(&series, bytes) {
             SubmissionResult::Applied => {
                 self.state.submission_set(row.id, "applied");
-                // Merged: the kept bytes have served.
-                let _ = std::fs::remove_file(self.submission_file(row.id));
                 self.wake.notify_one();
             }
             SubmissionResult::Refused(why) => self.refuse(row, &why),

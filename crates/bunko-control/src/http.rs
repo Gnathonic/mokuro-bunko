@@ -559,7 +559,6 @@ impl ControlListener {
                 ),
             ));
         }
-        crate::file::sweep_temp_files(&storage);
         let url = self.url();
         let role = control.role();
         let stop = CancellationToken::new();

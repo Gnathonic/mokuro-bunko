@@ -436,7 +436,6 @@ impl Scheduler {
                 // unmounted: the result's `.processing` spool directory.
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_dir_all(&dir);
-                self.drop_empty_session_dir(sid);
                 let reason = format!(
                     "its sidecar arrived as {}, not {}",
                     bunko_sched::py::py_repr(&Value::String(name.chars().take(80).collect())),
@@ -458,7 +457,6 @@ impl Scheduler {
                 // unmounted: the result's `.processing` spool directory.
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_dir_all(&dir);
-                self.drop_empty_session_dir(sid);
             }
         }
     }

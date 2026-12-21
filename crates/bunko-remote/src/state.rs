@@ -51,8 +51,6 @@ CREATE TABLE IF NOT EXISTS merge_block(conflict_id INTEGER PRIMARY KEY, this TEX
 CREATE TABLE IF NOT EXISTS series_queue(series_fold TEXT PRIMARY KEY, folder TEXT NOT NULL,
   rev INTEGER NOT NULL, content_sha TEXT NOT NULL, jobs TEXT NOT NULL, done TEXT NOT NULL,
   last_write_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS absent(pid TEXT NOT NULL, cver TEXT NOT NULL, since INTEGER NOT NULL,
-  PRIMARY KEY(pid, cver)) WITHOUT ROWID;
 ";
 
 /// The `lost-write` detail of a queued write whose folder was deleted before it was sent.
@@ -459,108 +457,11 @@ impl StateDb {
     /// `pid` (every version) went to the trash or was deleted by Bunko.
     pub fn ledger_trash(&self, pid: &str) -> std::io::Result<()> {
         self.with("ledger_trash", |c| {
-            // `at` anew: a row's age counts from the last thing Bunko did with it.
-            c.execute(
-                "UPDATE ledger SET trashed = 1, at = ?2 WHERE pid = ?1",
-                params![pid, now_ms()],
-            )
-            .map(|_| ())
+            c.execute("UPDATE ledger SET trashed = 1 WHERE pid = ?1", [pid])
+                .map(|_| ())
         })?;
         self.own.lock().retain(|(p, _)| p != pid);
         Ok(())
-    }
-
-    /// `(rowid, (pid, cver))` of up to `limit` rows after rowid `after` (`prune.rs`).
-    pub(crate) fn ledger_page(&self, after: i64, limit: usize) -> Vec<(i64, (String, String))> {
-        self.with("ledger_page", |c| {
-            c.prepare(
-                "SELECT rowid, pid, cver FROM ledger WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-            )?
-            .query_map(params![after, limit as i64], |r| {
-                Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
-            })?
-            .collect()
-        })
-        .unwrap_or_default()
-    }
-
-    /// One look at the library: the versions `gone` are not in it, the versions `here`
-    /// are. Returns those of `gone` that every look since `before` (unix ms) found gone.
-    /// The time counts from the first of those looks and starts over when the version is
-    /// back.
-    pub(crate) fn absent(
-        &self,
-        gone: &[(String, String)],
-        here: &[(String, String)],
-        before: i64,
-    ) -> Vec<(String, String)> {
-        self.with("absent", |c| {
-            let tx = c.transaction()?;
-            let mut long = Vec::new();
-            {
-                let mut back = tx.prepare("DELETE FROM absent WHERE pid = ?1 AND cver = ?2")?;
-                for k in here {
-                    back.execute([&k.0, &k.1])?;
-                }
-                let mut first = tx
-                    .prepare("INSERT OR IGNORE INTO absent(pid, cver, since) VALUES(?1, ?2, ?3)")?;
-                let mut since =
-                    tx.prepare("SELECT since FROM absent WHERE pid = ?1 AND cver = ?2")?;
-                for k in gone {
-                    first.execute(params![k.0, k.1, now_ms()])?;
-                    if since.query_row([&k.0, &k.1], |r| r.get::<_, i64>(0))? < before {
-                        long.push(k.clone());
-                    }
-                }
-            }
-            tx.commit()?;
-            Ok(long)
-        })
-        .unwrap_or_default()
-    }
-
-    /// Forget the absences of versions no `ledger` or `submission` row names any more.
-    pub(crate) fn absent_prune(&self) {
-        let _ = self.with("absent_prune", |c| {
-            c.execute(
-                "DELETE FROM absent WHERE (pid, cver) NOT IN (SELECT pid, cver FROM ledger) \
-                 AND (pid, cver) NOT IN (SELECT pid, cver FROM submission \
-                                         WHERE pid IS NOT NULL AND cver IS NOT NULL)",
-                [],
-            )
-        });
-    }
-
-    /// Delete the rows `dead` that are still older than `before` (one written again since
-    /// is a new fact). Returns how many went.
-    pub(crate) fn ledger_forget(&self, dead: &[(String, String)], before: i64) -> usize {
-        if dead.is_empty() {
-            return 0;
-        }
-        // Held over the delete: a version written again meanwhile is not taken out of the
-        // set after its new row is in.
-        let mut own = self.own.lock();
-        let gone = self
-            .with("ledger_forget", |c| {
-                let tx = c.transaction()?;
-                let mut gone = Vec::new();
-                for k in dead {
-                    if tx.execute(
-                        "DELETE FROM ledger WHERE pid = ?1 AND cver = ?2 AND at < ?3",
-                        params![k.0, k.1, before],
-                    )? > 0
-                    {
-                        gone.push(k);
-                    }
-                }
-                tx.commit()?;
-                Ok(gone)
-            })
-            .unwrap_or_default();
-        for k in &gone {
-            own.remove(*k);
-        }
-        gone.len()
     }
 
     /// `(pid, cver)` is a version Bunko wrote (not an `echo_only` row).
@@ -719,36 +620,13 @@ impl StateDb {
 
     /// Every unresolved conflict with its id.
     pub fn conflict_rows(&self) -> Vec<Conflict> {
-        self.conflict_list("ORDER BY c.id", -1)
-    }
-
-    /// Up to `max` unresolved conflicts, those that wait for a choice first, then the
-    /// newest; and how many there are in all.
-    pub fn conflict_page(&self, max: usize) -> (usize, Vec<Conflict>) {
-        let all = self
-            .with("conflict_page", |c| {
-                c.query_row(
-                    "SELECT COUNT(*) FROM conflict WHERE resolved = 0",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-            })
-            .map_or(0, |n| usize::try_from(n).unwrap_or(0));
-        let page = self.conflict_list(
-            "ORDER BY c.kind = 'case-merge-blocked' DESC, c.id DESC",
-            i64::try_from(max).unwrap_or(i64::MAX),
-        );
-        (all, page)
-    }
-
-    fn conflict_list(&self, order: &str, max: i64) -> Vec<Conflict> {
         self.with("conflict_rows", |c| {
-            c.prepare(&format!(
+            c.prepare(
                 "SELECT c.id, c.kind, c.path, c.pid, c.detail, c.first_seen, b.this, b.that \
                  FROM conflict c LEFT JOIN merge_block b ON b.conflict_id = c.id \
-                 WHERE c.resolved = 0 {order} LIMIT ?1",
-            ))?
-            .query_map([max], |r| {
+                 WHERE c.resolved = 0 ORDER BY c.id",
+            )?
+            .query_map([], |r| {
                 let list = |s: Option<String>| -> Vec<String> {
                     s.and_then(|j| serde_json::from_str(&j).ok())
                         .unwrap_or_default()
@@ -811,32 +689,6 @@ impl StateDb {
                 [path],
             )
         });
-    }
-
-    /// Delete the resolved rows, which nothing reads, but the newest row of all (its id
-    /// must not be given to another conflict). Reports an older build made of lost files
-    /// that Bunko makes again by itself, or that went with their volume, are resolved first:
-    /// this one no longer makes them. Returns how many went.
-    pub(crate) fn conflicts_prune(&self) -> usize {
-        self.with("conflicts_prune", |c| {
-            let tx = c.transaction()?;
-            tx.execute(
-                "UPDATE conflict SET resolved = 1 WHERE resolved = 0 AND kind = 'lost-write' \
-                 AND detail IN (?1, ?2)",
-                [LOST_WITH_FOLDER, PARENT_GONE],
-            )?;
-            let old = "resolved = 1 AND id < (SELECT MAX(id) FROM conflict)";
-            tx.execute(
-                &format!(
-                    "DELETE FROM merge_block WHERE conflict_id IN (SELECT id FROM conflict WHERE {old})"
-                ),
-                [],
-            )?;
-            let n = tx.execute(&format!("DELETE FROM conflict WHERE {old}"), [])?;
-            tx.commit()?;
-            Ok(n)
-        })
-        .unwrap_or(0)
     }
 
     /// Mark a conflict resolved.
@@ -986,60 +838,7 @@ impl StateDb {
         });
     }
 
-    /// The kept bytes of submission `id` have served: it was merged, or refused and the
-    /// admin has dismissed the report. Until then a refused version may be nowhere else
-    /// (Bunko's own file is written over it, and not every provider keeps old versions).
-    /// Bytes no row names are not known to have served.
-    pub(crate) fn submission_bytes_done(&self, id: i64) -> bool {
-        self.with("submission_bytes_done", |c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM submission s WHERE id = ?1 AND (state = 'applied' \
-                 OR state = 'refused' AND NOT EXISTS (SELECT 1 FROM conflict c \
-                 WHERE c.kind = 'lost-write' AND c.path = s.path AND c.resolved = 0)))",
-                [id],
-                |r| r.get(0),
-            )
-        })
-        .unwrap_or(false)
-    }
-
-    /// `(id, (pid, cver))` of the answered rows whose bytes have served
-    /// ([`StateDb::submission_bytes_done`]), but the newest row of all (its id, which names
-    /// the kept bytes, must not be given out again).
-    pub(crate) fn submissions_answered(&self) -> Vec<(i64, (String, String))> {
-        self.with("submissions_answered", |c| {
-            c.prepare(
-                "SELECT id, coalesce(pid, ''), coalesce(cver, '') FROM submission \
-                 WHERE state IN ('applied', 'refused') AND id < (SELECT MAX(id) FROM submission)",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<rusqlite::Result<Vec<(i64, _)>>>()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(id, _)| self.submission_bytes_done(*id))
-        .collect()
-    }
-
-    /// How many submissions wait for an answer, and how many there are.
-    pub fn submission_counts(&self) -> (usize, usize) {
-        self.with("submission_counts", |c| {
-            c.query_row(
-                "SELECT COALESCE(SUM(state NOT IN ('applied', 'refused')), 0), COUNT(*) \
-                 FROM submission",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-        })
-        .map_or((0, 0), |(w, n)| {
-            (
-                usize::try_from(w).unwrap_or(0),
-                usize::try_from(n).unwrap_or(0),
-            )
-        })
-    }
-
-    /// Forget a submission.
+    /// Forget a row whose version was superseded before its bytes were read.
     pub fn submission_delete(&self, id: i64) {
         let _ = self.with("submission_delete", |c| {
             c.execute("DELETE FROM submission WHERE id = ?1", [id])

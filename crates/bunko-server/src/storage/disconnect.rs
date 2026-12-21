@@ -180,7 +180,11 @@ impl StoreHandle {
                 _ => {}
             }
         }
-        o.submissions = s.submission_counts().0;
+        o.submissions = s
+            .submissions()
+            .iter()
+            .filter(|(_, _, st)| !matches!(st.as_str(), "applied" | "refused"))
+            .count();
         o
     }
 

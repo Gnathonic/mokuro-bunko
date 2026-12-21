@@ -2565,7 +2565,6 @@ async fn a_socket_opens_when_the_scheduler_answers_after_the_ask_deadline() {
     e.ocr.set_waits(Waits {
         ask: Duration::from_millis(300),
         socket_precheck: Duration::from_millis(2500),
-        ..Waits::default()
     });
     e.db.create_user(
         "tower-acct",
@@ -2709,11 +2708,6 @@ struct LocalRun {
 
 impl LocalRun {
     async fn start() -> LocalRun {
-        LocalRun::start_on(|_| {}, Waits::default()).await
-    }
-
-    /// `before(storage)` runs before the server starts.
-    async fn start_on(before: impl FnOnce(&std::path::Path), waits: Waits) -> LocalRun {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.storage.base_path = dir.path().join("storage");
@@ -2761,8 +2755,6 @@ impl LocalRun {
             local: Some(factory.clone()),
             clock: None,
         });
-        before(&dir.path().join("storage"));
-        ocr.set_waits(waits);
         let stop = CancellationToken::new();
         ocr.start(stop.clone());
         let run = LocalRun {
@@ -2991,70 +2983,6 @@ async fn a_backend_change_restarts_this_servers_ocr_cleanly() {
         async move { left.is_empty() }
     })
     .await;
-    run.stop.cancel();
-    run.ocr.stop().await;
-}
-
-/// What a killed server left in `.processing` goes a while after the next start: the
-/// folders of its sessions and a benchmark's sample. A folder something still writes to
-/// (its worker, not gone yet), a session of this server and a processor's own files stay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_start_sweeps_what_a_killed_server_left_and_no_live_session() {
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut writer = None;
-    let run = LocalRun::start_on(
-        |storage| {
-            let p = storage.join(".processing");
-            for f in [
-                "0123456789ab/v1/result.mokuro",
-                "abcdefabcdef/v1/result.mokuro.part",
-                "archives/a.cbz",
-                "work/0123456789ab/a.cbz",
-                "bench-0123456789ab.cbz",
-            ] {
-                std::fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
-                std::fs::write(p.join(f), b"left").unwrap();
-            }
-            let part = p.join("abcdefabcdef/v1/result.mokuro.part");
-            let done = done.clone();
-            writer = Some(std::thread::spawn(move || {
-                let mut text = Vec::new();
-                while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                    text.push(b'x');
-                    std::fs::write(&part, &text).unwrap();
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }));
-        },
-        Waits {
-            leftovers: Duration::from_millis(300),
-            leftovers_age: Duration::ZERO,
-            ..Waits::default()
-        },
-    )
-    .await;
-    let p = run.dir.path().join("storage/.processing");
-    let live = run
-        .ocr
-        .ask(|s| s.sessions.keys().cloned().collect::<Vec<_>>())
-        .await
-        .unwrap();
-    assert_eq!(live.len(), 1);
-    let mine = p.join(&live[0]).join("v1/result.mokuro.part");
-    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
-    std::fs::write(&mine, b"mine").unwrap();
-    eventually("the killed server's leftovers go", 10, || {
-        let gone = !p.join("0123456789ab").exists() && !p.join("bench-0123456789ab.cbz").exists();
-        async move { gone }
-    })
-    .await;
-    // The sweep goes by name: it is past the folder that is written to.
-    assert!(mine.exists(), "a live session's folder");
-    assert!(p.join("abcdefabcdef/v1/result.mokuro.part").exists());
-    assert!(p.join("archives/a.cbz").exists() && p.join("work/0123456789ab/a.cbz").exists());
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
-    writer.unwrap().join().unwrap();
-    run.hold.store(false, std::sync::atomic::Ordering::SeqCst);
     run.stop.cancel();
     run.ocr.stop().await;
 }
