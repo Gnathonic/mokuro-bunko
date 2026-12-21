@@ -22,10 +22,10 @@ load_errors = 0
 # The series view at 2,000 series against 200: max(t, 1 ms) / max(t, 1 ms).
 series_scale_ratio = 1.2
 # Chromium (`--browser`), from navigation start. The requests are the page, 2 stylesheets,
-# 2 scripts, then 5 API calls in parallel (nav config, login token, catalog config,
+# 3 scripts, then 5 API calls in parallel (nav config, login token, catalog config,
 # library, OCR status): an exact count, so a new waterfall step shows.
 catalog_first_cards_ms = 400
-catalog_requests_before_cards = 10
+catalog_requests_before_cards = 11
 # Clicking the small series' card in the loaded catalog until its volumes show.
 series_open_ms = 150
 # A pasted link to the small series, from navigation until its volumes show.
