@@ -128,13 +128,31 @@ pub struct SignupLimiter {
 struct Signups {
     all: Option<Bucket>,
     per_address: HashMap<String, Bucket>,
+    /// Tests: the time, instead of the clock's.
+    now: Option<Instant>,
 }
 
 impl SignupLimiter {
     /// Take one sign-up for `address` (an IPv6 client's by its /64); Err(seconds until
     /// the next one) when there is none.
     pub fn take(&self, address: &str) -> Result<(), u64> {
-        self.take_at(address, Instant::now())
+        let now = self.inner.lock().now.unwrap_or_else(Instant::now);
+        self.take_at(address, now)
+    }
+
+    /// Return a sign-up [`take`](Self::take)n for `address` that made no account.
+    pub fn give_back(&self, address: &str) {
+        let mut s = self.inner.lock();
+        let s = &mut *s;
+        for b in s.all.iter_mut().chain(s.per_address.get_mut(address)) {
+            b.tokens = (b.tokens + 1.0).min(f64::from(b.size));
+        }
+    }
+
+    /// Stop this limiter's clock at `now` (tests).
+    #[doc(hidden)]
+    pub fn set_now(&self, now: Instant) {
+        self.inner.lock().now = Some(now);
     }
 
     fn take_at(&self, address: &str, now: Instant) -> Result<(), u64> {
@@ -400,6 +418,11 @@ mod tests {
         // Half an hour later: one a minute for the server.
         let later = t0 + Duration::from_secs(1800);
         assert_eq!(granted(&|i| format!("198.51.100.{i}"), later), 30);
+        // A sign-up that made no account is given back, once.
+        assert_eq!(l.take_at("198.51.100.99", later), Err(60));
+        l.give_back("198.51.100.1");
+        assert!(l.take_at("198.51.100.99", later).is_ok());
+        assert_eq!(l.take_at("198.51.100.99", later), Err(60));
         let much_later = t0 + Duration::from_secs(86_400);
         assert!(l.take_at("192.0.2.1", much_later).is_ok());
         assert_eq!(l.inner.lock().per_address.len(), 1);

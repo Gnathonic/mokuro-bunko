@@ -6,6 +6,7 @@ use accounts_support::*;
 use bunko_core::Role;
 use bunko_db::{InviteStatus, UserStatus};
 use serde_json::json;
+use std::time::{Duration, Instant};
 
 fn env(mode: &str, default_role: &str) -> Env {
     Env::with_config(|c| {
@@ -413,7 +414,14 @@ async fn parallel_registrations_with_one_invite_make_one_account() {
 /// many addresses; the ones past it are told when to come back.
 #[tokio::test]
 async fn open_registration_makes_a_bounded_number_of_accounts() {
+    let start = Instant::now();
     let env = env("self", "registered");
+    // The limiter's own clock: how long the test takes plays no part.
+    let clock = |after: u64| {
+        let limiter = &env.deps.core.signup_limiter;
+        limiter.set_now(start + Duration::from_secs(after));
+    };
+    clock(0);
     let sign_up = async |i: usize, peer: &str| {
         let r = env
             .send(json_body(
@@ -441,6 +449,13 @@ async fn open_registration_makes_a_bounded_number_of_accounts() {
     }
     assert_eq!(env.db.list_users(None).unwrap().len(), 60);
     assert_eq!(env.db.count_users(None).unwrap(), 60);
+    // A name that is taken costs no sign-up, and then there is one more a minute.
+    assert_eq!(sign_up(0, "192.0.2.1").await, 409);
+    clock(59);
+    assert_eq!(sign_up(200, "192.0.2.1").await, 429);
+    clock(60);
+    assert_eq!(sign_up(200, "192.0.2.1").await, 201);
+    assert_eq!(sign_up(201, "192.0.2.2").await, 429);
 
     // A wrong form costs nothing, and an invite is let through.
     env.config().registration.mode = "invite".into();

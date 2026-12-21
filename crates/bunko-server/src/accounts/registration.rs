@@ -108,6 +108,14 @@ fn too_many(retry: u64) -> Response {
     resp
 }
 
+/// 429: [`PENDING_MAX`] accounts wait already.
+fn queue_full() -> Response {
+    json_error(
+        429,
+        "Too many accounts are waiting for approval. Try again later.",
+    )
+}
+
 /// `POST /api/register` (§16.2).
 async fn register(
     State(d): State<AccountsDeps>,
@@ -180,33 +188,34 @@ async fn register(
         }
         // An invite is a bound of its own: one code, one account.
         if invite_code.is_none() {
+            // Asked here so that a full queue costs no password hash; what holds is the
+            // count in the transaction that creates the account.
             if approval && db.count_users(Some(UserStatus::Pending))? >= PENDING_MAX {
-                return Ok(Err(json_error(
-                    429,
-                    "Too many accounts are waiting for approval. Try again later.",
-                )));
+                return Ok(Err(queue_full()));
             }
             if let Err(retry) = core.signup_limiter.take(&address) {
                 return Ok(Err(too_many(retry)));
             }
         }
-        let status = if approval {
-            UserStatus::Pending
-        } else {
-            UserStatus::Active
-        };
         // With an invite: the account and the invite's consumption are one transaction,
         // so of N parallel registrations with one code exactly one gets an account.
         let created = match &invite_code {
             Some(code) => db
-                .create_user_with_invite(&username, &password, code, status, "")
-                .map(|_| ()),
+                .create_user_with_invite(&username, &password, code, UserStatus::Active, "")
+                .map(|(id, _)| Some(id)),
+            None if approval => {
+                db.create_waiting_user(&username, &password, default_role, PENDING_MAX)
+            }
             None => db
-                .create_user(&username, &password, default_role, status, "")
-                .map(|_| ()),
+                .create_user(&username, &password, default_role, UserStatus::Active, "")
+                .map(Some),
         };
+        if invite_code.is_none() && !matches!(created, Ok(Some(_))) {
+            core.signup_limiter.give_back(&address);
+        }
         match created {
-            Ok(()) => Ok(Ok(())),
+            Ok(Some(_)) => Ok(Ok(())),
+            Ok(None) => Ok(Err(queue_full())),
             Err(DbError::Invalid(msg) | DbError::Conflict(msg)) => Ok(Err(json_error(400, &msg))),
             Err(e) => Err(e),
         }
