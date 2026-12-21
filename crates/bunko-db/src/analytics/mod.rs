@@ -619,10 +619,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
         drop(AnalyticsDb::open(&path).unwrap());
-        let gone = crate::database::tests::shm_in_the_way(&path);
+        crate::database::tests::shm_in_the_way(&path);
         let db = AnalyticsDb::open(&path).unwrap();
+        assert_eq!(crate::database::tests::waits(), 3);
         db.meta_set("after", "1").unwrap();
-        gone.join().unwrap();
     }
 
     #[test]

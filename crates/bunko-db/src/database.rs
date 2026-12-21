@@ -160,6 +160,8 @@ pub(crate) fn retry_open<T>(path: &Path, mut open: impl FnMut() -> Result<T>) ->
                         path.display()
                     );
                 }
+                #[cfg(test)]
+                tests::while_waiting();
                 std::thread::sleep(OPEN_RETRY_EVERY);
             }
             other => return other,
@@ -464,20 +466,39 @@ pub(crate) mod tests {
         assert_eq!(JOURNAL_SIZE_LIMIT, 8 * 1024 * 1024);
     }
 
-    /// A file at `<db>-shm` that SQLite cannot use as its shared memory (a FIFO cannot
-    /// be cut to a size), gone after a moment: what a server that starts while its
-    /// predecessor is still ending meets on Windows, where cutting the predecessor's
-    /// `-shm` fails until that process is gone.
+    thread_local! {
+        /// What is in the way of this thread's opens, and how often one waited for it.
+        static IN_THE_WAY: std::cell::RefCell<(Option<PathBuf>, u32)> =
+            const { std::cell::RefCell::new((None, 0)) };
+    }
+
+    /// [`retry_open`] waits: the third time, what was in the way goes.
+    pub(crate) fn while_waiting() {
+        IN_THE_WAY.with_borrow_mut(|(file, waits)| {
+            *waits += 1;
+            if *waits == 3 {
+                std::fs::remove_file(file.take().unwrap()).unwrap();
+            }
+        });
+    }
+
+    /// How often an open of this thread waited.
     #[cfg(unix)]
-    pub(crate) fn shm_in_the_way(db: &Path) -> std::thread::JoinHandle<()> {
+    pub(crate) fn waits() -> u32 {
+        IN_THE_WAY.with_borrow(|w| w.1)
+    }
+
+    /// A file at `<db>-shm` that SQLite cannot use as its shared memory (a FIFO cannot
+    /// be cut to a size), until an open waited for it three times: what a server that
+    /// starts while its predecessor is still ending meets on Windows, where cutting the
+    /// predecessor's `-shm` fails until that process is gone.
+    #[cfg(unix)]
+    pub(crate) fn shm_in_the_way(db: &Path) {
         let mut shm = db.as_os_str().to_owned();
         shm.push("-shm");
         let made = std::process::Command::new("mkfifo").arg(&shm).status();
         assert!(made.unwrap().success());
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            std::fs::remove_file(&shm).unwrap();
-        })
+        IN_THE_WAY.set((Some(shm.into()), 0));
     }
 
     #[cfg(unix)]
@@ -486,11 +507,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.db");
         drop(Database::open_with(&path, &quick()).unwrap());
-        let gone = shm_in_the_way(&path);
+        shm_in_the_way(&path);
         let db = Database::open_with(&path, &quick()).unwrap();
+        assert_eq!(waits(), 3);
         db.log_audit_event(&crate::NewAuditEvent::new("probe"))
             .unwrap();
-        gone.join().unwrap();
     }
 
     #[test]
