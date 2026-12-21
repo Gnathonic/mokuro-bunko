@@ -1030,6 +1030,7 @@ pub(crate) mod tests {
             .open(root.join(".download").join(part))
             .unwrap();
         file.set_modified(days(2)).unwrap();
+        drop(file); // (Windows moves no folder with an open file in it.)
         let off = When::Start { ocr_on: false };
         sweep(&root, off, &storages, days(2));
         assert!(root.join(".download").join(part).is_file());

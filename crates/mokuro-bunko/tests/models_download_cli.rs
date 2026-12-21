@@ -122,7 +122,7 @@ fn prune_deletes_a_release_s_file_and_lists_the_owner_s() {
         "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: false\n",
     );
     let models = env.storage().join("models");
-    let dir = models.join("vulkan/paddle-manga/webgpu");
+    let dir = models.join("vulkan").join("paddle-manga").join("webgpu");
     std::fs::create_dir_all(&dir).unwrap();
     // The smallest model file a release dropped, as it was.
     let old = dir.join("paddle-manga_webgpu_vision.json");
@@ -132,7 +132,7 @@ fn prune_deletes_a_release_s_file_and_lists_the_owner_s() {
         std::fs::write(&old, text).unwrap();
     };
     put();
-    let mine = models.join("vulkan/notes.txt");
+    let mine = models.join("vulkan").join("notes.txt");
     std::fs::write(&mine, "mine").unwrap();
     let run = |args: &[&str]| {
         let out = env
