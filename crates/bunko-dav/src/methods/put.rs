@@ -653,7 +653,11 @@ async fn edits_caps(
     let caps = TreeCaps {
         what: "corrections are",
         max_file: u64::MAX,
-        room: max_total.saturating_sub(stored.saturating_sub(replaced)),
+        // Over the limit already (kept from before there was one), a correction can
+        // still be replaced by one no larger.
+        room: max_total
+            .saturating_sub(stored.saturating_sub(replaced))
+            .max(replaced),
         max_total,
     };
     caps.check(expected.unwrap_or(0))?;

@@ -112,13 +112,9 @@ mod tests {
             }
             // Clients that leave while they wait.
             for round in [50, 150] {
-                let gone: Vec<_> = (0..round).map(|_| tokio::spawn(look_up())).collect();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                for g in &gone {
-                    g.abort();
-                }
-                for g in gone {
-                    assert!(g.await.unwrap_err().is_cancelled());
+                for _ in 0..round {
+                    let waiting = futures_util::FutureExt::now_or_never(look_up());
+                    assert!(waiting.is_none(), "it waits for a slot");
                 }
                 // Their work is gone too, not queued: only the stuck ones' is left.
                 assert_eq!(Arc::strong_count(&work), 2 + 4);

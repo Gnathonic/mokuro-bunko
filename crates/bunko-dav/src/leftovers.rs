@@ -3,14 +3,21 @@
 //! writers remove them on every other way out, and no listing shows an upload's.
 //!
 //! Every writer takes its name from here, so a name with no row cannot be made. The
-//! sweep deletes only what a row recognises exactly, once it is a day old, under the
-//! write lock of the file it was to become. [`crate::paths::is_staging_name`] is looser
-//! (it hides names) and must never decide a delete: it also covers `.bunko-case-*`, the
+//! sweep deletes only what a row recognises exactly, in the folders where that writer
+//! works ([`in_library_folder`], [`in_users`]), once it is a day old, under the write
+//! lock of the file it was to become. [`crate::paths::is_staging_name`] is looser (it
+//! hides names) and must never decide a delete: it also covers `.bunko-case-*`, the
 //! user's own file in the middle of a case-only rename.
+//!
+//! Another Bunko may share the folder, and the locks are one process's: the age is what
+//! keeps its files in progress. One deleted under it all the same fails that one write,
+//! whose source is still there.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use bunko_core::fold_groups::FoldGroups;
+use bunko_core::reader_tree::{self, HistoryShape, PerUser};
 use bunko_store::fs;
 
 use crate::write_locks::PathWriteLocks;
@@ -61,11 +68,9 @@ pub fn ocr_upgrade_name(name: &str) -> String {
     format!(".{name}.upgrade.tmp")
 }
 
-/// The temporary name of the cover `name`.
-pub fn cover_name(name: &str) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(name.as_bytes());
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+/// A cover's: new for each, so that none is ever written over a file already there.
+pub fn cover_name(random: [u8; 8]) -> String {
+    let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
     format!("{COVER_PREFIX}{hex}.tmp")
 }
 
@@ -83,6 +88,10 @@ pub fn recognise(name: &str) -> Option<(Temp, Option<&str>)> {
             .iter()
             .any(|gz| n.strip_suffix(gz).is_some_and(|n| n.ends_with(".mokuro")))
     };
+    // The user's own file, whatever its name says behind the prefix.
+    if name.starts_with(fs::CASE_RENAME_PREFIX) {
+        return None;
+    }
     let rest = name.strip_prefix('.')?;
     if let Some(hex) = name.strip_prefix(COVER_PREFIX) {
         return is_hex(hex.strip_suffix(".tmp")?, 16).then_some((Temp::Cover, None));
@@ -121,33 +130,120 @@ pub fn recognise(name: &str) -> Option<(Temp, Option<&str>)> {
     is_ocr(dest).then_some((kind, Some(dest)))
 }
 
-/// One temporary file found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One leftover found.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leftover {
-    pub kind: Temp,
+    pub path: PathBuf,
     pub size: u64,
 }
 
-/// `path`, when it is one of Bunko's temporaries and has been left alone for
-/// [`LEFTOVER_AGE`]. A folder, a link, a file whose time is unknown or in the future is
-/// not. Blocking.
-pub fn left(path: &Path) -> Option<Leftover> {
+/// `path`, when it is one of Bunko's temporaries and nothing has touched it for
+/// [`LEFTOVER_AGE`] at `now`. A folder, a link, a file whose time is unknown or in the
+/// future is not. Blocking.
+fn left(path: &Path, now: SystemTime) -> Option<Leftover> {
     let (kind, _) = recognise(path.file_name()?.to_str()?)?;
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.file_type().is_symlink() {
         return None;
     }
-    let age = SystemTime::now()
-        .duration_since(meta.modified().ok()?)
-        .ok()?;
-    (age >= LEFTOVER_AGE).then(|| Leftover {
-        kind,
+    let mut touched = meta.modified().ok()?;
+    // A copy can carry the time of the file it was made from while it is being made.
+    if matches!(kind, Temp::Copy | Temp::OcrResult) {
+        touched = touched.max(changed(meta.as_std()?)?);
+    }
+    (now.duration_since(touched).ok()? >= LEFTOVER_AGE).then(|| Leftover {
+        path: path.to_path_buf(),
         size: meta.len(),
     })
 }
 
+/// When this file itself was last changed or made, whatever modification time it carries.
+fn changed(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u64::try_from(meta.ctime()).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+    }
+    #[cfg(not(unix))]
+    meta.created().ok()
+}
+
+/// The leftovers among `entries`, the listing of the library folder `dir` (`top`: the
+/// root) with its fold `groups`. Bunko writes any of its temporaries beside a volume,
+/// `catalog.json` at the root only and `series.json` below it only; never one for a name
+/// the root reserves for the accounts' own files, nor for a frozen name. Blocking.
+pub(crate) fn in_library_folder(
+    dir: &Path,
+    top: bool,
+    entries: &[(String, bool)],
+    groups: &FoldGroups,
+) -> Vec<Leftover> {
+    let now = SystemTime::now();
+    let ours = |name: &str| {
+        let Some((kind, dest)) = recognise(name) else {
+            return false;
+        };
+        let Some(dest) = dest else {
+            return !groups.is_frozen(name);
+        };
+        let here = match kind {
+            Temp::Compiled => top == bunko_core::names::is_fixed_name(dest, "catalog.json"),
+            _ => !(top && reader_tree::is_per_user_root_name(dest)),
+        };
+        here && !groups.is_frozen(name) && !groups.is_frozen(dest)
+    };
+    entries
+        .iter()
+        .filter(|(name, is_dir)| !is_dir && ours(name))
+        .filter_map(|(name, _)| left(&dir.join(name), now))
+        .collect()
+}
+
+/// The leftovers in the accounts' folders: an upload or a copy of one of an account's
+/// own files, a history file or a correction, each where it is kept. Linked folders are
+/// not followed. Blocking.
+pub fn in_users(users: &Path) -> Vec<Leftover> {
+    let now = SystemTime::now();
+    let mut out = Vec::new();
+    walk(users, &mut |path| {
+        let Some((Temp::Upload | Temp::Copy, Some(dest))) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(recognise)
+        else {
+            return;
+        };
+        let Some(rel) = crate::paths::relative_posix(&path.with_file_name(dest), users) else {
+            return;
+        };
+        let Some((user, rel)) = rel.split_once('/') else {
+            return;
+        };
+        let edits = rel
+            .split_once('/')
+            .is_some_and(|(first, _)| first == crate::EDITS_DIR);
+        let kept_there = matches!(reader_tree::per_user(rel), Some(PerUser::File(_)))
+            || reader_tree::history_shape_of_rel(rel) == Some(HistoryShape::File)
+            || (edits && crate::personal::personal_name(dest).is_some());
+        if kept_there && reader_tree::safe_username(user) {
+            out.extend(left(path, now));
+        }
+    });
+    out
+}
+
+/// The leftovers in a library on this disk, as its start-up walk finds them. Blocking.
+pub fn in_library(library: &Path) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    crate::personal::walk_library(library, &mut |dir, top, entries, groups| {
+        out.extend(in_library_folder(dir, top, entries, groups));
+    });
+    out
+}
+
 /// Show `see` every file below `root`, linked files and folders left out. Blocking.
-pub fn walk(root: &Path, see: &mut dyn FnMut(&Path)) {
+fn walk(root: &Path, see: &mut dyn FnMut(&Path)) {
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -164,26 +260,33 @@ pub fn walk(root: &Path, see: &mut dyn FnMut(&Path)) {
     }
 }
 
-/// Remove `path` if it is still a leftover, under the write lock of what it was to
-/// become: a writer that has it holds that lock. The bytes freed. Blocking.
-pub(crate) fn remove(locks: &PathWriteLocks, path: &Path) -> Option<u64> {
-    let (_, dest) = recognise(path.file_name()?.to_str()?)?;
-    let dest = dest.map_or_else(|| path.to_path_buf(), |dest| path.with_file_name(dest));
-    let _guard = locks.try_lock(&dest)?;
-    let found = left(path)?;
+/// Remove a leftover found, if it still is one, under the write lock of what it was to
+/// become: a writer of this process that has it holds that lock. Blocking.
+pub(crate) fn remove(locks: &PathWriteLocks, found: &Leftover) {
+    let path = &found.path;
+    let Some((_, dest)) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(recognise)
+    else {
+        return;
+    };
+    let dest = dest.map_or_else(|| path.clone(), |dest| path.with_file_name(dest));
+    let Some(_guard) = locks.try_lock(&dest) else {
+        return;
+    };
+    if left(path, SystemTime::now()).is_none() {
+        return;
+    }
     match fs::remove_file(path) {
-        Ok(()) => {
-            tracing::info!(
-                "[DAV] removed {} ({} bytes): a write that was cut short left it",
-                path.display(),
-                found.size
-            );
-            Some(found.size)
-        }
-        Err(e) => {
-            tracing::warn!("[DAV] could not remove {}: {e}", path.display());
-            None
-        }
+        Ok(()) => tracing::info!(
+            "[DAV] removed {} ({} bytes): a write that was cut short left it",
+            path.display(),
+            found.size
+        ),
+        // Another Bunko's start took it first.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("[DAV] could not remove {}: {e}", path.display()),
     }
 }
 
@@ -216,7 +319,7 @@ mod tests {
                 Temp::OcrUpgrade,
                 Some("V.mokuro.gz"),
             ),
-            (cover_name("V.webp"), Temp::Cover, None),
+            (cover_name([0xab; 8]), Temp::Cover, None),
             // `bunko_library::fsutil`'s, eight characters of its alphabet.
             (
                 ".series.json.compile-a_9z0b1c.tmp".into(),
@@ -233,6 +336,7 @@ mod tests {
     fn the_table_recognises_nothing_else() {
         for name in [
             ".bunko-case-0123456789ab-V.cbz",
+            ".bunko-case-0123456789ab-V.upload-0123456789ab.tmp",
             ".bunko-case-0123456789ab-V.upload-0123456789ab.tmp.cbz",
             "V.cbz.upload-0123456789ab.tmp",
             ".V.cbz.upload-0123456789AB.tmp",
@@ -259,5 +363,29 @@ mod tests {
         ] {
             assert_eq!(recognise(name), None, "{name}");
         }
+    }
+
+    /// A copy being made can carry its source's old time (a COPY sets it just before the
+    /// rename): it is as old as the file itself, which nobody can set back.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_copy_is_as_old_as_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let made = |name: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(now - 9 * LEFTOVER_AGE).unwrap();
+            path
+        };
+        let copies = [made(copy_name("v.cbz")), made(ocr_result_name("v.mokuro"))];
+        for path in &copies {
+            assert_eq!(left(path, now), None, "{}", path.display());
+            assert!(left(path, now + 2 * LEFTOVER_AGE).is_some());
+        }
+        let upload = made(upload_name("v.cbz", [0; 6]));
+        assert!(left(&upload, now).is_some());
+        assert_eq!(left(&upload, now - 9 * LEFTOVER_AGE), None);
     }
 }

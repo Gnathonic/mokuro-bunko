@@ -656,11 +656,13 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
     let copied_into = (!is_move && src.kind() == Some(FileKind::Personal))
         .then(|| crate::personal::edits_base(&inner.roots.users, req.username()?))
         .flatten();
-    let _edits_writer = match copied_into {
+    let edits_writer = match copied_into {
         Some(edits) => Some(inner.history_writers.lock(edits).await),
         None => None,
     };
     let status = blocking(move || -> DavResult<StatusCode> {
+        // Held until the copy is there, also when its request is given up.
+        let _edits_writer = edits_writer;
         let Some((dest_phys, dest_kind)) =
             inner2
                 .roots
@@ -934,9 +936,10 @@ fn edits_have_room(inner: &Inner, req: &Req, src: &Path, dest: &Path) -> DavResu
         return Ok(());
     };
     let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
-    let kept = crate::resource::tree_bytes(&edits).saturating_sub(size(dest));
+    let (new, replaced) = (size(src), size(dest));
+    let kept = crate::resource::tree_bytes(&edits).saturating_sub(replaced);
     let max = inner.roots.max_edits_bytes;
-    if kept.saturating_add(size(src)) > max {
+    if new > replaced && kept.saturating_add(new) > max {
         return Err(DavError::new(
             StatusCode::INSUFFICIENT_STORAGE,
             format!("This account's corrections are limited to {max} bytes."),

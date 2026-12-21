@@ -872,15 +872,7 @@ fn publish_cover_with(
         return Ok(false);
     }
     let mode = Mode::CreateNew;
-    let cover = out
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = out.with_file_name(bunko_dav::leftovers::cover_name(&cover));
-    // Its own name too: the start-up sweep of what a hard stop left takes this lock.
-    let Ok(_tmp_guard) = covers.write_lock(&tmp) else {
-        return Ok(false);
-    };
+    let tmp = out.with_file_name(bunko_dav::leftovers::cover_name(rand::random()));
     let intent = WriteIntent::new(mode, Origin::Thumbs, Durability::Deferred);
     // A staging file (on a remote store: local until published; `fs::write` would
     // publish the temporary name itself), then one publish onto the cover's name.
@@ -888,8 +880,7 @@ fn publish_cover_with(
         use std::io::Write as _;
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp)?;
         f.write_all(webp)?;
         f.flush()?;

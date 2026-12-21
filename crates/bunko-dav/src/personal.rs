@@ -460,53 +460,32 @@ impl PersonalOverlays {
     pub fn start_walk(&self, sweep: bool) -> Vec<String> {
         let sweep = sweep && !bunko_store::mount::is_remote(&self.library);
         let mut out = Vec::new();
-        let mut todo = vec![String::new()];
-        while let Some(rel) = todo.pop() {
-            let dir = self.library.join(&rel);
-            let Some((entries, groups)) = crate::path_case::listed_groups(&dir, rel.is_empty())
-            else {
-                continue;
-            };
+        walk_library(&self.library, &mut |dir, top, entries, groups| {
+            if sweep {
+                for found in crate::leftovers::in_library_folder(dir, top, entries, groups) {
+                    crate::leftovers::remove(&self.locks, &found);
+                }
+            }
             let names: Vec<String> = entries
                 .iter()
                 .filter(|(n, is_dir)| !is_dir && !paths::is_staging_name(n))
                 .map(|(n, _)| n.clone())
                 .collect();
-            if sweep {
-                for (name, _) in entries.iter().filter(|(_, is_dir)| !is_dir) {
-                    crate::leftovers::remove(&self.locks, &dir.join(name));
-                }
-            }
             let stems = stems_of(&names);
-            let child_of = |name: &str| {
-                if rel.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{rel}/{name}")
-                }
-            };
-            for (name, is_dir) in &entries {
-                if groups.is_frozen(name) {
-                    continue;
-                }
-                let child = child_of(name);
-                if *is_dir {
-                    // A symlinked folder is not walked (the index's scan does not
-                    // either; a link up the tree would loop).
-                    let path = self.library.join(&child);
-                    if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                        todo.push(child);
-                    }
-                } else if personal_name(name).is_some()
+            for (name, is_dir) in entries {
+                if !is_dir
+                    && !groups.is_frozen(name)
+                    && personal_name(name).is_some()
                     && !matches!(
                         sidecar_names::classify(name, &stems),
                         SidecarClass::Primary { .. }
                     )
+                    && let Some(rel) = paths::relative_posix(&dir.join(name), &self.library)
                 {
-                    out.push(child);
+                    out.push(rel);
                 }
             }
-        }
+        });
         out.sort();
         out
     }
@@ -514,9 +493,9 @@ impl PersonalOverlays {
     /// Remove what cut-short writes left in the accounts' own folders, which are on this
     /// disk whatever the library is ([`crate::leftovers`]). Blocking.
     pub fn sweep_users(&self) {
-        crate::leftovers::walk(&self.users, &mut |path| {
-            crate::leftovers::remove(&self.locks, path);
-        });
+        for found in crate::leftovers::in_users(&self.users) {
+            crate::leftovers::remove(&self.locks, &found);
+        }
     }
 
     /// Give the physical correction `rel` to `username`: it moves to the same place in
@@ -811,6 +790,32 @@ impl PersonalOverlays {
             }
             if let Some(above) = dir.parent() {
                 self.drop_if_empty(&base, above);
+            }
+        }
+    }
+}
+
+type SeeFolder<'a> =
+    dyn FnMut(&Path, bool, &[(String, bool)], &bunko_core::fold_groups::FoldGroups) + 'a;
+
+/// Show `see` each folder of `library` (whether it is the root, its listing and its fold
+/// groups). Frozen folders are not entered, nor linked ones (the index's scan does not
+/// either; a link up the tree would loop). Blocking.
+pub(crate) fn walk_library(library: &Path, see: &mut SeeFolder<'_>) {
+    let mut todo = vec![library.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let top = dir == library;
+        let Some((entries, groups)) = crate::path_case::listed_groups(&dir, top) else {
+            continue;
+        };
+        see(&dir, top, &entries, &groups);
+        for (name, is_dir) in &entries {
+            let path = dir.join(name);
+            if *is_dir
+                && !groups.is_frozen(name)
+                && !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                todo.push(path);
             }
         }
     }

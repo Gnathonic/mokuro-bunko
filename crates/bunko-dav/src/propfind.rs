@@ -113,19 +113,24 @@ impl DeadProps {
             return false;
         }
         let list = map.entry(key.to_string()).or_default();
-        list.retain(|e| !(e.ns.as_deref() == ns && e.local == local));
-        let mut kept = true;
-        if let Some(v) = value {
-            kept = list.len() < MAX_DEAD_PER_RESOURCE
-                && list.iter().chain([&v]).map(xml_len).sum::<usize>() <= MAX_DEAD_BYTES;
-            if kept {
-                list.push(v);
+        let same = |e: &Element| e.ns.as_deref() == ns && e.local == local;
+        // Refused, a new value leaves the one there.
+        if let Some(v) = &value {
+            let others = list.iter().filter(|e| !same(e));
+            let bytes: usize = others.clone().chain([v]).map(xml_len).sum();
+            if others.count() >= MAX_DEAD_PER_RESOURCE || bytes > MAX_DEAD_BYTES {
+                if list.is_empty() {
+                    map.remove(key);
+                }
+                return false;
             }
         }
+        list.retain(|e| !same(e));
+        list.extend(value);
         if list.is_empty() {
             map.remove(key);
         }
-        kept
+        true
     }
 
     pub fn remove_tree(&self, key: &str) {

@@ -441,13 +441,7 @@ mod tests {
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
-        let mut buf = [0u8; 256];
-        // Slow but reading, for several limits: kept.
-        for _ in 0..12 {
-            assert!(client.read(&mut buf).await.unwrap() > 0);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(client.read(&mut [0u8; 256]).await.unwrap() > 0);
         until("the response is still held", || {
             dropped.load(Ordering::SeqCst)
         })

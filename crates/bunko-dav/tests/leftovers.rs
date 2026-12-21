@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -30,90 +31,147 @@ fn start(env: &Env) {
     env.dav.overlays().sweep_users();
 }
 
-fn left_in(root: &Path) -> usize {
-    let mut n = 0;
-    leftovers::walk(root, &mut |p| {
-        n += usize::from(leftovers::left(p).is_some())
-    });
-    n
+/// Every file below `root` (a link as such), with its bytes.
+fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = path.symlink_metadata().unwrap();
+        if meta.is_symlink() {
+            out.insert(path.clone(), b"a link".to_vec());
+        } else if meta.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    out
 }
 
+/// What each writer left, where it writes, goes; every other file stays as it is.
 #[tokio::test]
 async fn a_start_removes_what_cut_short_writes_left_and_nothing_else() {
     let env = Env::new();
     let users = env.base.join("users/reader");
+    let series = env.lib("series");
+    let upload = |name: &str, round: u8| leftovers::upload_name(name, [round, 1, 2, 3, 4, 5]);
     let ours = |round: u8| {
-        let upload = |name: &str| leftovers::upload_name(name, [round, 1, 2, 3, 4, 5]);
         [
-            env.lib(&upload("top.cbz")),
-            env.lib("series").join(upload("vol2.cbz")),
-            env.lib("series").join(leftovers::copy_name("vol3.cbz")),
-            env.lib("series")
-                .join(leftovers::ocr_result_name("vol1.mokuro")),
-            env.lib("series")
-                .join(leftovers::ocr_rename_name("vol1.mokuro")),
-            env.lib("series")
-                .join(leftovers::ocr_upgrade_name("vol1.mokuro")),
-            env.lib("series").join(leftovers::cover_name("vol1.webp")),
-            env.lib("series/.series.json.compile-abcd1234.tmp"),
-            users.join(upload("volume-data.json")),
-            users.join("history/dev").join(upload("a.events")),
-            users.join("edits/series").join(upload("vol1.edit.mokuro")),
+            env.lib(&upload("top.cbz", round)),
+            env.lib(".catalog.json.compile-abcd1234.tmp"),
+            series.join(upload("vol2.cbz", round)),
+            series.join(leftovers::ocr_rename_name("vol1.mokuro")),
+            series.join(leftovers::ocr_upgrade_name("vol1.mokuro")),
+            series.join(leftovers::cover_name([round; 8])),
+            series.join(".series.json.compile-abcd1234.tmp"),
+            users.join(upload("volume-data.json", round)),
+            users.join("history/dev").join(upload("a.events", round)),
+            users
+                .join("edits/series")
+                .join(upload("vol1.edit.mokuro", round)),
         ]
     };
-    let kept = [
-        // In progress, or of a clock that was wrong.
-        old(
-            env.lib("series/.vol4.cbz.upload-0123456789ab.tmp"),
-            Duration::from_secs(60),
-        ),
-        // The file of an interrupted case-only rename: the user's own.
-        old(env.lib(".bunko-case-0123456789ab-vol.cbz"), 2 * DAY),
-        old(
-            env.lib("series/.bunko-case-0123456789ab-v.upload-1.tmp"),
-            2 * DAY,
-        ),
-        // The owner's own.
-        old(env.lib("series/notes.tmp"), 9 * DAY),
-        old(env.lib("series/.vol1.cbz.upload-notes.tmp"), 9 * DAY),
-        old(env.lib("series/vol1.webp.tmp"), 9 * DAY),
-        old(env.lib("series/.vol1.part"), 9 * DAY),
-    ];
-    let future = old(
-        env.lib("series/.vol5.cbz.upload-0123456789ab.tmp"),
-        Duration::ZERO,
+    // In progress: a minute old, or a copy that carries the time of its source.
+    old(series.join(upload("vol4.cbz", 0)), Duration::from_secs(60));
+    old(series.join(leftovers::copy_name("vol3.cbz")), 9 * DAY);
+    old(
+        series.join(leftovers::ocr_result_name("vol1.mokuro")),
+        9 * DAY,
     );
+    // From a clock that was wrong.
+    let future = old(series.join(upload("vol5.cbz", 0)), Duration::ZERO);
     let file = std::fs::File::options().write(true).open(&future).unwrap();
     file.set_modified(SystemTime::now() + 9 * DAY).unwrap();
-    // A folder with such a name.
-    let inside = old(env.lib("series/.d.upload-0123456789ab.tmp/v.cbz"), 9 * DAY);
+    // The files of interrupted case-only renames, and the owner's own.
+    for name in [
+        ".bunko-case-0123456789ab-vol.cbz",
+        ".bunko-case-0123456789ab-v.upload-0123456789ab.tmp",
+        "notes.tmp",
+        ".vol1.cbz.upload-notes.tmp",
+        "vol1.webp.tmp",
+        ".vol1.part",
+        ".d.upload-0123456789ab.tmp/v.cbz",
+    ] {
+        old(series.join(name), 9 * DAY);
+    }
+    // Bunko's names in folders where it makes no such file: the root's reserved names,
+    // a compiled file one level off, an account's folder beside its own files.
+    let elsewhere = [
+        env.lib("history/dev").join(upload("a.events", 0)),
+        env.lib(&upload("goals.json", 0)),
+        env.lib(".series.json.compile-abcd1234.tmp"),
+        series.join(".catalog.json.compile-abcd1234.tmp"),
+        env.base.join("users").join(upload("goals.json", 0)),
+        users.join(upload("vol1.cbz", 0)),
+        users.join("photos").join(upload("goals.json", 0)),
+        users.join("history").join(upload("a.events", 0)),
+        users.join("history/dev/more").join(upload("a.events", 0)),
+        users.join("edits/series").join(upload("vol1.cbz", 0)),
+        users
+            .join("edits/series")
+            .join(leftovers::cover_name([0; 8])),
+        users
+            .join("edits/series")
+            .join(leftovers::ocr_upgrade_name("vol1.edit.mokuro")),
+    ];
+    for path in elsewhere {
+        old(path, 9 * DAY);
+    }
     #[cfg(unix)]
-    let link = {
-        let link = env.lib("series/.l.cbz.upload-0123456789ab.tmp");
-        std::os::unix::fs::symlink(env.lib("series/vol1.cbz"), &link).unwrap();
-        link
-    };
+    {
+        use std::os::unix::fs::symlink;
+        let outside = env.dir.path().join("outside");
+        old(outside.join(upload("vol1.cbz", 0)), 9 * DAY);
+        symlink(&outside, env.lib("linked")).unwrap();
+        symlink(&outside, users.join("edits/linked")).unwrap();
+        let target = outside.join(upload("vol1.cbz", 0));
+        symlink(&target, series.join(upload("linked.cbz", 0))).unwrap();
+        symlink(&target, users.join(upload("goals.json", 0))).unwrap();
+    }
+    let kept = files(env.dir.path());
 
     for rounds in [1, 3] {
-        for round in 0..rounds {
+        let mut made = 0;
+        for round in 1..=rounds {
             for path in ours(round) {
+                made += usize::from(!path.exists());
                 old(path, LEFTOVER_AGE + Duration::from_secs(60));
             }
         }
-        // Counting only (a cloud library, doctor) removes nothing.
+        // A walk that only counts (a cloud library, doctor) removes nothing.
         env.dav.overlays().start_walk(false);
-        assert!(left_in(&env.lib("")) >= 8);
+        let found = leftovers::in_library(&env.lib("")).len()
+            + leftovers::in_users(&env.base.join("users")).len();
+        assert_eq!(found, made);
+        assert_eq!(files(env.dir.path()).len(), kept.len() + made);
         start(&env);
-        assert_eq!(left_in(&env.lib("")), 0);
-        assert_eq!(left_in(&env.base.join("users")), 0);
+        assert_eq!(files(env.dir.path()), kept);
     }
-    for path in kept.iter().chain([&future, &inside]) {
-        assert!(path.exists(), "{}", path.display());
-    }
-    #[cfg(unix)]
-    assert!(link.symlink_metadata().is_ok());
-    assert!(env.lib("series/vol1.cbz").exists());
     assert_eq!(env.dav.write_locks().held_count(), 0);
+}
+
+/// Nothing is removed from a case-variant group, which is frozen until the owner has
+/// settled it: neither inside a folder of one, nor beside an archive of one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_start_leaves_a_frozen_group_alone() {
+    let env = Env::new();
+    for name in ["Two/v.cbz", "two/v.cbz", "series/W.cbz", "series/w.cbz"] {
+        old(env.lib(name), Duration::ZERO);
+    }
+    let temp = |dir: &str, name: &str| {
+        old(
+            env.lib(dir).join(leftovers::upload_name(name, [7; 6])),
+            9 * DAY,
+        )
+    };
+    temp("Two", "x.cbz");
+    temp("two", "x.cbz");
+    temp("series", "W.cbz");
+    let kept = files(&env.lib(""));
+    temp("series", "x.cbz");
+    start(&env);
+    assert_eq!(files(&env.lib("")), kept);
 }
 
 /// A writer that is there holds the write lock of the file it makes.
@@ -217,6 +275,13 @@ async fn a_property_is_short_and_leaves_with_its_file() {
     assert!(long.contains("507"), "{long}");
     let short = set("mine".into()).await;
     assert!(short.contains("200 OK"), "{short}");
+    let ask =
+        br#"<D:propfind xmlns:D="DAV:" xmlns:x="urn:x"><D:prop><x:note/></D:prop></D:propfind>"#;
+    let depth = [("depth", "0")];
+    // One refused leaves the one that is there.
+    assert!(set("x".repeat(5000)).await.contains("507"));
+    let still = env.req(Some("admin"), "PROPFIND", VOL, &depth, ask).await;
+    assert!(still.text().contains("mine"), "{}", still.text());
 
     let to = [("destination", "/mokuro-reader/series/vol9.cbz")];
     let moved = env.req(Some("admin"), "MOVE", VOL, &to, b"").await;
@@ -299,6 +364,16 @@ async fn one_accounts_corrections_have_a_limit_together() {
     assert_eq!(put("reader", 3, &[], 60).await.0, 204);
     let copied = copy("/mokuro-reader/series/vol1.edit-9.mokuro").await;
     assert_eq!(copied.code(), 201, "{}", copied.text());
+
+    // An account over the limit from before there was one keeps all it has, and can
+    // still correct it: only more is refused.
+    let big = edits.join("vol1.edit-5.mokuro");
+    std::fs::write(&big, layer(900)).unwrap();
+    assert_eq!(put("reader", 6, &[], 60).await.0, 507);
+    assert_eq!(put("reader", 5, &[], 901).await.0, 507);
+    assert_eq!(std::fs::read(&big).unwrap(), layer(900));
+    assert_eq!(put("reader", 5, &[], 890).await.0, 204);
+    assert_eq!(std::fs::read(&big).unwrap(), layer(890));
 }
 
 /// The folders corrections were in go with the last of them, up to `edits` itself.
