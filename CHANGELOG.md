@@ -66,6 +66,13 @@
   restart.**
 - An automatic update that failed and could not be undone is no longer reported as
   successful, and the clean-up that follows a successful update no longer runs then.
+- The outbox figure of the storage API and of `mokuro-bunko library status` counts every
+  file in the outbox folder. It left out the copies of uploaded and refused files. A folder
+  that cannot be read is given as unknown, not as empty. The uploads that wait to be sent,
+  which is what `outbox_max_gb` limits, are given beside it (`waiting_bytes`), and
+  `library status` prints the limit against those.
+- A start that cannot read all records of the outbox skips the sweep of files no record
+  names, instead of deleting them.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

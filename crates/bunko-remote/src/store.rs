@@ -1585,6 +1585,7 @@ impl<B: Backend> RemoteStore<B> {
         let index_path = self.cfg.dir.join("index.sqlite");
         let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
         let index_file = len(&index_path) + len(&self.cfg.dir.join("index.sqlite-wal"));
+        let outbox = crate::room::files_bytes(&self.cfg.dir.join("outbox"));
         crate::room::DiskReport {
             total: space.map(|s| s.total),
             available: space.map(|s| s.available),
@@ -1608,9 +1609,11 @@ impl<B: Backend> RemoteStore<B> {
                 budget: None,
             },
             outbox: Part {
-                bytes: self.core.outbox_bytes(),
+                bytes: outbox.0,
                 budget: Some(b.outbox_max),
             },
+            outbox_listed: outbox.1,
+            outbox_waiting: self.core.outbox_bytes(),
             outbox_hold: b.outbox_hold,
         }
     }

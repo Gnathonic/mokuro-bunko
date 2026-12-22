@@ -875,8 +875,17 @@ pub(crate) fn unknown_disk_text(sized_to: Option<u64>) -> String {
 /// `low`: under the floor, `full`: a write failed for lack of room, `unknown`) and
 /// each part's bytes against its budget (`null`: none of its own).
 pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
-    use bunko_remote::room::{DiskState, Part};
+    use bunko_remote::room::{DiskState, Listed, Part};
     let part = |p: &Part| json!({"bytes": p.bytes, "budget_bytes": p.budget});
+    // No figure when the folder cannot be listed; when some of it cannot be read, the
+    // figure is of the rest, and says so.
+    let mut outbox = part(&d.outbox);
+    if d.outbox_listed == Listed::Unreadable {
+        outbox["bytes"] = Value::Null;
+    }
+    outbox["listed"] = json!(d.outbox_listed.as_str());
+    // What the budget limits: `bytes` is of every file, uploaded and refused ones too.
+    outbox["waiting_bytes"] = json!(d.outbox_waiting);
     let detail = match d.state {
         DiskState::Ok => None,
         DiskState::Low => Some(format!(
@@ -904,7 +913,7 @@ pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
             "spool": part(&d.spool),
             "directories": part(&d.zipdir),
             "index_file": part(&d.index_file),
-            "outbox": part(&d.outbox),
+            "outbox": outbox,
         },
         "outbox_hold_bytes": d.outbox_hold,
     })
@@ -1628,6 +1637,8 @@ mod tests {
             zipdir: part,
             index_file: part,
             outbox: part,
+            outbox_listed: bunko_remote::room::Listed::Full,
+            outbox_waiting: 0,
             outbox_hold: 0,
         };
         let later = disk_json(&report(Some(10_000_000_000)));
@@ -1646,6 +1657,41 @@ mod tests {
                 .contains("former defaults"),
             "{never}"
         );
+    }
+
+    /// An outbox folder that cannot be listed has no figure, and one read in part says so:
+    /// neither is shown as empty.
+    #[test]
+    fn an_outbox_that_cannot_be_read_is_not_shown_as_empty() {
+        use bunko_remote::room::{DiskReport, DiskState, Listed, Part};
+        let part = Part {
+            bytes: 7,
+            budget: Some(10),
+        };
+        let report = |listed| DiskReport {
+            total: Some(100),
+            available: Some(50),
+            floor: Some(1),
+            sized_to: None,
+            state: DiskState::Ok,
+            blobs: part,
+            spool: part,
+            zipdir: part,
+            index_file: part,
+            outbox: part,
+            outbox_listed: listed,
+            outbox_waiting: 3,
+            outbox_hold: 0,
+        };
+        let outbox = |listed| disk_json(&report(listed))["parts"]["outbox"].clone();
+        assert_eq!(
+            outbox(Listed::Full),
+            json!({"bytes": 7, "budget_bytes": 10, "listed": "full", "waiting_bytes": 3})
+        );
+        assert_eq!(outbox(Listed::Partial)["listed"], "partial");
+        assert_eq!(outbox(Listed::Partial)["bytes"], 7);
+        assert!(outbox(Listed::Unreadable)["bytes"].is_null());
+        assert_eq!(outbox(Listed::Unreadable)["waiting_bytes"], 3);
     }
 
     /// Regression: the Storage panel's Lease showed Epoch and Last seen as "-" while
