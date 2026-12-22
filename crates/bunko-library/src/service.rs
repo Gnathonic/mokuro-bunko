@@ -63,6 +63,10 @@ impl Default for DebouncePolicy {
     }
 }
 
+/// How much of `periodic_rescan` a refusal lasts before it is logged again: a little less
+/// than all, since the passes are that far apart too and one may fire a moment early.
+const WARN_AGAIN_AFTER: f64 = 0.99;
+
 /// `Retry-After` sent with the busy 503.
 pub const BUSY_RETRY_AFTER_SECONDS: u64 = 30;
 
@@ -363,7 +367,8 @@ impl MetadataService {
         known.at = at;
         let new = known.errors.insert((operation, error.kind()));
         let now = (self.clock)();
-        let warn = new || now - known.warned >= self.policy.periodic_rescan.as_secs_f64();
+        let again = self.policy.periodic_rescan.as_secs_f64() * WARN_AGAIN_AFTER;
+        let warn = new || now - known.warned >= again;
         if warn {
             known.warned = now;
         }
