@@ -3,10 +3,8 @@
 ## [Unreleased]
 
 ### Fixed
-- An automatic update whose OCR backend does not load, and which then cannot be undone,
-  is no longer reported as a successful update. The update status says it could not be
-  undone, and nothing is deleted: both OCR packs and the kept copy of the previous
-  program stay, and the problem it raises lists where they are.
+- An automatic update that failed and could not be undone is no longer reported as
+  successful, and the clean-up that follows a successful update no longer runs then.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

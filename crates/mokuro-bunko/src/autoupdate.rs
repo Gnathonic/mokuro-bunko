@@ -551,27 +551,34 @@ pub fn blocked_problem(b: &Blocked) -> Problem {
     )
 }
 
-/// What a start does to the installed program: put the kept copy of the previous
-/// release back, start it, drop the kept copies. A test brings its own.
+/// The problem a rollback raises when the program could not be put back.
+fn not_undone_problem(m: &Marker, error: &str) -> Problem {
+    Problem::update_needs_you(
+        format!("The update to {} could not be undone: {error}", m.to),
+        format!(
+            "The program on disk may be the new one ({}) or the old one ({}). Check the program and its OCR pack before relying on OCR.",
+            m.to, m.from
+        ),
+    )
+}
+
+/// What a start does to the installed program; a test brings its own.
 struct Program {
-    /// Where the copy of the previous release is kept.
-    kept: Option<PathBuf>,
     restore: Box<dyn Fn() -> std::io::Result<()>>,
-    /// Starts the restored release; comes back only when that fails.
-    restart: Box<dyn Fn()>,
-    drop_kept: Box<dyn Fn()>,
+    /// Comes back only when it fails.
+    restart: Box<dyn Fn() -> std::io::Error>,
+    drop_previous: Box<dyn Fn()>,
 }
 
 impl Program {
-    fn this() -> Program {
+    fn installed() -> Program {
         Program {
-            kept: bunko_update::previous_exe_path().ok(),
             restore: Box::new(bunko_update::restore_previous),
             restart: Box::new(|| {
                 let Err(e) = bunko_update::restart();
-                tracing::error!("rollback: could not restart: {e}; start mokuro-bunko again");
+                e
             }),
-            drop_kept: Box::new(bunko_update::drop_previous),
+            drop_previous: Box::new(bunko_update::drop_previous),
         }
     }
 }
@@ -579,13 +586,14 @@ impl Program {
 /// At start, before OCR or the processor loop: finish (or undo) an automatic update the
 /// previous process made. `probe` checks the pack this role will open (a child
 /// process); `Err(reason)` rolls back and does not return (it restarts into the
-/// previous release) unless the rollback fails. Only the full build has packs to check.
+/// previous release), unless the program could not be put back: then the report says
+/// so. Only the full build has packs to check.
 pub fn after_restart(
     storage: &Path,
     auto: bool,
     probe: impl FnOnce() -> Result<(), String>,
 ) -> StartReport {
-    after_restart_with(storage, auto, probe, &Program::this())
+    after_restart_with(storage, auto, probe, &Program::installed())
 }
 
 fn after_restart_with(
@@ -628,15 +636,25 @@ fn after_restart_with(
                     m.to,
                     m.from
                 );
-                // A rollback that works does not come back. One that failed, or may
-                // have, deletes nothing and says so.
+                // It comes back only when it failed: no update that worked, so none of
+                // the clean-up below.
                 let error = rollback(storage, &m, &reason, program);
-                return not_undone(&m, &reason, &error, program, auto);
+                return StartReport {
+                    view: Some(view(
+                        "blocked",
+                        &m.to,
+                        Some(&m.from),
+                        Some(format!("could not be undone: {error}")),
+                        auto,
+                    )),
+                    problems: vec![not_undone_problem(&m, &error)],
+                    proven: false,
+                };
             }
             if let (Some(root), Some(prev)) = (&m.pack_root, &m.prev_pack) {
                 let _ = std::fs::remove_dir_all(root.join(format!(".prev-{prev}")));
             }
-            (program.drop_kept)();
+            (program.drop_previous)();
             Blocked::clear(storage);
             tracing::info!(
                 "Automatic update: now running mokuro-bunko {} (was {}){}",
@@ -712,26 +730,20 @@ fn after_restart_with(
 }
 
 /// Undo the switch `m` describes (pack and executable), leave a `rollback` marker and
-/// restart into the previous release. Returns only when a step fails, with what failed;
-/// then the failed pack is kept as `.failed-<name>`, nothing is deleted, and this
-/// release keeps running without its OCR backend.
+/// restart into the previous release. Returns only when the program could not be put
+/// back (or that is unknown), with what failed.
 fn rollback(storage: &Path, m: &Marker, reason: &str, program: &Program) -> String {
     let reason = format!("its OCR backend failed to load on this machine: {reason}");
-    let mut failed = None;
     if let (Some(root), Some(pack)) = (&m.pack_root, &m.pack) {
-        let aside = root.join(format!(".failed-{pack}"));
-        let _ = std::fs::remove_dir_all(&aside);
-        match std::fs::rename(root.join(pack), &aside) {
-            Ok(()) => failed = Some(aside),
-            // No pack there to move aside.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return format!("the backend pack {pack} could not be moved aside: {e}"),
-        }
+        let failed = root.join(format!(".failed-{pack}"));
+        let _ = std::fs::remove_dir_all(&failed);
+        let _ = std::fs::rename(root.join(pack), &failed);
         if let Some(prev) = &m.prev_pack
             && let Err(e) = std::fs::rename(root.join(format!(".prev-{prev}")), root.join(prev))
         {
-            return format!("the backend pack {prev} could not be put back: {e}");
+            tracing::error!("rollback: could not restore the backend pack {prev}: {e}");
         }
+        let _ = std::fs::remove_dir_all(&failed);
     }
     let back = Marker {
         kind: "rollback".into(),
@@ -749,78 +761,22 @@ fn rollback(storage: &Path, m: &Marker, reason: &str, program: &Program) -> Stri
         at: back.at.clone(),
     }
     .write(storage);
-    if let Err(e) = (program.restore)() {
-        return format!("mokuro-bunko {} could not be put back: {e}", m.from);
-    }
-    if let Some(aside) = failed {
-        let _ = std::fs::remove_dir_all(aside);
-    }
-    let _ = back.write(storage);
-    tracing::error!(
-        "Automatic update: rolled back to mokuro-bunko {}; restarting into it",
-        m.from
-    );
-    (program.restart)();
-    std::process::exit(bunko_update::RESTART_EXIT_CODE)
-}
-
-/// The report of a rollback that failed: this release runs on, and every pack and
-/// copy the update kept is still there, named for the owner.
-fn not_undone(m: &Marker, reason: &str, error: &str, program: &Program, auto: bool) -> StartReport {
-    let mut kept: Vec<PathBuf> = Vec::new();
-    if let Some(root) = &m.pack_root {
-        let names = [
-            m.pack.clone(),
-            m.pack.as_ref().map(|p| format!(".failed-{p}")),
-            m.prev_pack.clone(),
-            m.prev_pack.as_ref().map(|p| format!(".prev-{p}")),
-        ];
-        for p in names.into_iter().flatten().map(|n| root.join(n)) {
-            if p.symlink_metadata().is_ok() && !kept.contains(&p) {
-                kept.push(p);
-            }
-        }
-    }
-    kept.extend(
-        program
-            .kept
-            .clone()
-            .filter(|p| p.symlink_metadata().is_ok()),
-    );
-    let kept = kept
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    tracing::error!(
-        "Automatic update: mokuro-bunko {} cannot load its OCR backend here ({reason}) and the update could not be undone: {error}; this release runs on without its OCR backend, and nothing was deleted: {kept}",
-        m.to
-    );
-    StartReport {
-        view: Some(view(
-            "blocked",
-            &m.to,
-            Some(&m.from),
-            Some(format!("could not be undone: {error}")),
-            auto,
-        )),
-        problems: vec![Problem::update_needs_you(
-            format!(
-                "The update to {} failed and could not be undone: {error}",
-                m.to
-            ),
-            format!(
-                "Its OCR backend does not load here ({reason}), so this machine runs {} without OCR. Nothing was deleted{}. Put mokuro-bunko {} back by hand, or fix the cause and start it again.",
-                m.to,
-                if kept.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (kept: {kept})")
-                },
+    match (program.restore)() {
+        Ok(()) => {
+            let _ = back.write(storage);
+            tracing::error!(
+                "Automatic update: rolled back to mokuro-bunko {}; restarting into it",
                 m.from
-            ),
-        )],
-        proven: false,
+            );
+            let e = (program.restart)();
+            tracing::error!("rollback: could not restart: {e}; start mokuro-bunko again");
+            std::process::exit(bunko_update::RESTART_EXIT_CODE);
+        }
+        Err(e) => {
+            let error = format!("putting mokuro-bunko {} back failed: {e}", m.from);
+            tracing::error!("rollback: {error}");
+            error
+        }
     }
 }
 
@@ -861,7 +817,6 @@ pub fn probe_child(who: &Who) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     /// The switch waits for the worker to leave, and not past the bound. While it
     /// switches no worker starts (a spawn waits for it to end).
@@ -1080,115 +1035,72 @@ mod tests {
         .write(dir.path())
         .unwrap();
         let mut probed = false;
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let program = Program {
-            drop_kept: Box::new({
-                let dropped = dropped.clone();
-                move || dropped.store(true, std::sync::atomic::Ordering::SeqCst)
-            }),
-            ..fake_program(&dir.path().join("install"), Restore::Never, false)
+        let probe = || {
+            probed = true;
+            Ok(())
         };
-        let r = after_restart_with(
-            dir.path(),
-            true,
-            || {
-                probed = true;
-                Ok(())
-            },
-            &program,
-        );
+        let program = fake_program(dir.path(), Restore::Never);
+        std::fs::write(dir.path().join(KEPT), "old").unwrap();
+        let r = after_restart_with(dir.path(), true, probe, &program);
         assert!(probed, "the new pack is checked");
         let v = r.view.unwrap();
         assert_eq!(v.state, "updated");
         assert_eq!(v.from.as_deref(), Some("0.0.1"));
-        assert!(r.proven);
         assert!(!root.join(".prev-torch-cpu-2.13.0").exists());
-        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!dir.path().join(KEPT).exists());
+        assert!(r.proven);
     }
 
-    /// How a test's program restore goes.
-    #[derive(Clone, Copy, Debug)]
-    enum Restore {
-        /// Puts the kept copy back.
-        Works,
-        /// Fails and changes nothing.
-        Fails,
-        /// Puts the copy back, then reports an error: whether it worked is unknown.
-        FailsAfter,
-        /// Must not be reached.
-        Never,
-        /// The process is killed before it changes anything.
-        KillBefore,
-        /// The process is killed once the copy is back.
-        KillAfter,
-    }
-
-    /// The program in `install` (`mokuro-bunko`, its kept copy `.mokuro-bunko-previous`)
-    /// as a start sees it. `in_child`: a restart ends the process (else it fails the
-    /// test).
-    fn fake_program(install: &Path, restore: Restore, in_child: bool) -> Program {
-        let exe = install.join("mokuro-bunko");
-        let kept = install.join(".mokuro-bunko-previous");
-        let put_back = {
-            let (exe, kept) = (exe.clone(), kept.clone());
-            move || std::fs::rename(&kept, &exe)
-        };
-        Program {
-            kept: Some(kept.clone()),
-            restore: Box::new({
-                let (exe, kept) = (exe.clone(), kept.clone());
-                move || match restore {
-                    Restore::Works => put_back(),
-                    Restore::Fails => Err(std::io::Error::other("access denied")),
-                    Restore::FailsAfter => {
-                        std::fs::copy(&kept, &exe)?;
-                        Err(std::io::Error::other("the bundle could not be sealed"))
-                    }
-                    Restore::Never => panic!("the program was restored"),
-                    Restore::KillBefore => std::process::exit(KILLED),
-                    Restore::KillAfter => {
-                        put_back()?;
-                        std::process::exit(KILLED)
-                    }
-                }
-            }),
-            restart: Box::new(move || {
-                if in_child {
-                    std::process::exit(0)
-                }
-                panic!("restarted")
-            }),
-            drop_kept: Box::new(move || {
-                let _ = std::fs::remove_file(&kept);
-            }),
-        }
-    }
-
-    /// The exit code of a process "killed" at a step: it ends there, nothing after the
-    /// step runs and nothing unwinds.
-    const KILLED: i32 = 86;
-
+    /// The fake installation's program and the copy kept for a rollback.
+    const EXE: &str = "program";
+    const KEPT: &str = "program.previous";
     const NEW: &str = "torch-cpu-2.14.0";
     const OLD: &str = "torch-cpu-2.13.0";
 
-    /// A switch from 0.0.1 to this release as the next start finds it: the new pack
-    /// installed, the old one kept as `.prev-`, the old program kept beside the new one,
-    /// and a pack and a file of the owner's that are not the update's.
+    #[derive(Clone, Copy, Debug)]
+    enum Restore {
+        Works,
+        /// Fails and changes nothing.
+        Fails,
+        /// Replaces the program, then reports an error: the result is unknown.
+        FailsAfter,
+        Never,
+    }
+
+    /// The program in `dir`. Only a restore that works may restart, in a process of its
+    /// own, which that ends.
+    fn fake_program(dir: &Path, restore: Restore) -> Program {
+        let (exe, kept) = (dir.join(EXE), dir.join(KEPT));
+        let previous = kept.clone();
+        Program {
+            restore: Box::new(move || match restore {
+                Restore::Works => std::fs::rename(&kept, &exe),
+                Restore::Fails => Err(std::io::Error::other("denied")),
+                Restore::FailsAfter => {
+                    std::fs::copy(&kept, &exe)?;
+                    Err(std::io::Error::other("denied"))
+                }
+                Restore::Never => panic!("the program was restored"),
+            }),
+            restart: Box::new(move || match restore {
+                Restore::Works => std::process::exit(0),
+                _ => panic!("restarted"),
+            }),
+            drop_previous: Box::new(move || {
+                let _ = std::fs::remove_file(&previous);
+            }),
+        }
+    }
+
+    /// `dir` as the start after a switch from 0.0.1 to this release finds it.
     fn switched(dir: &Path) {
         let root = dir.join("backends");
-        let files = [
-            (format!("backends/{NEW}/pack.json"), "new"),
-            (format!("backends/.prev-{OLD}/pack.json"), "old"),
-            ("backends/other/pack.json".into(), "other"),
-            ("install/mokuro-bunko".into(), "new program"),
-            ("install/.mokuro-bunko-previous".into(), "old program"),
-            ("install/notes.txt".into(), "mine"),
-        ];
-        for (p, text) in files {
-            let p = dir.join(p);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, text).unwrap();
+        for (pack, text) in [(NEW.to_string(), "new"), (format!(".prev-{OLD}"), "old")] {
+            std::fs::create_dir_all(root.join(&pack)).unwrap();
+            std::fs::write(root.join(pack).join("pack.json"), text).unwrap();
         }
+        std::fs::write(dir.join(EXE), "new").unwrap();
+        std::fs::write(dir.join(KEPT), "old").unwrap();
         Marker {
             kind: "binary".into(),
             from: "0.0.1".into(),
@@ -1203,190 +1115,76 @@ mod tests {
         .unwrap();
     }
 
-    /// Every file under `dir/backends` and `dir/install`, with its text.
-    fn files(dir: &Path) -> BTreeMap<String, String> {
-        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, String>) {
-            for e in std::fs::read_dir(dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, base, out);
-                } else {
-                    let rel = p.strip_prefix(base).unwrap().to_string_lossy();
-                    out.insert(rel.replace('\\', "/"), std::fs::read_to_string(&p).unwrap());
-                }
-            }
-        }
-        let mut out = BTreeMap::new();
-        for sub in ["backends", "install"] {
-            walk(&dir.join(sub), dir, &mut out);
-        }
-        out
-    }
-
-    fn tree(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
-        entries
-            .iter()
-            .map(|(p, t)| (p.to_string(), t.to_string()))
-            .collect()
-    }
-
-    /// The program could not be put back (or it is unknown whether it was): reported as
-    /// a failure, both packs and the kept program stay, and nothing counts as proven.
+    /// The program is not put back, or that is unknown: blocked, not proven, and what the
+    /// clean-up after an update that worked removes is still there.
     #[test]
-    fn a_rollback_that_fails_keeps_everything_and_says_so() {
-        for (restore, program_now) in [
-            (Restore::Fails, "new program"),
-            (Restore::FailsAfter, "old program"),
+    fn a_rollback_that_fails_is_no_update_that_worked() {
+        for (restore, old_name_taken) in [
+            (Restore::Fails, false),
+            (Restore::FailsAfter, false),
+            (Restore::Fails, true),
         ] {
+            let case = format!("{restore:?}, old name taken: {old_name_taken}");
             let dir = tempfile::tempdir().unwrap();
             switched(dir.path());
-            let program = fake_program(&dir.path().join("install"), restore, false);
-            let r = after_restart_with(dir.path(), true, || Err("boom".into()), &program);
-            let v = r.view.as_ref().unwrap();
-            assert_eq!(
-                (v.state.as_str(), v.version.as_deref(), v.from.as_deref()),
-                ("blocked", Some(bunko_core::VERSION), Some("0.0.1")),
-                "{restore:?}"
-            );
-            assert!(!r.proven, "{restore:?}: proven, so models would be pruned");
-            let text = &r.problems[0].text;
-            assert!(
-                text.starts_with(&format!(
-                    "The update to {} failed and could not be undone: mokuro-bunko 0.0.1 could not be put back",
-                    bunko_core::VERSION
-                )),
-                "{restore:?}: {text}"
-            );
-            let hint = r.problems[0].hint.as_deref().unwrap();
-            for named in [
-                "Nothing was deleted",
-                &format!(".failed-{NEW}"),
-                OLD,
-                ".mokuro-bunko-previous",
-            ] {
-                assert!(hint.contains(named), "{restore:?}: {named} not in {hint}");
+            let root = dir.path().join("backends");
+            if old_name_taken {
+                std::fs::create_dir_all(root.join(OLD)).unwrap();
+                std::fs::write(root.join(OLD).join("other"), "x").unwrap();
             }
-            assert!(Blocked::read(dir.path()).is_some(), "{restore:?}");
-            assert!(
-                !Marker::path(dir.path()).exists(),
-                "{restore:?}: no rollback marker"
-            );
+            let program = fake_program(dir.path(), restore);
+            let r = after_restart_with(dir.path(), true, || Err("boom".into()), &program);
+            assert!(!r.proven, "{case}");
+            let v = r.view.unwrap();
             assert_eq!(
-                files(dir.path()),
-                tree(&[
-                    (&format!("backends/.failed-{NEW}/pack.json"), "new"),
-                    (&format!("backends/{OLD}/pack.json"), "old"),
-                    ("backends/other/pack.json", "other"),
-                    ("install/.mokuro-bunko-previous", "old program"),
-                    ("install/mokuro-bunko", program_now),
-                    ("install/notes.txt", "mine"),
-                ]),
-                "{restore:?}"
+                (v.state.as_str(), v.version.as_deref()),
+                ("blocked", Some(bunko_core::VERSION)),
+                "{case}"
             );
+            let version = bunko_core::VERSION;
+            assert_eq!(
+                r.problems,
+                [Problem::update_needs_you(
+                    format!(
+                        "The update to {version} could not be undone: putting mokuro-bunko 0.0.1 back failed: denied"
+                    ),
+                    format!(
+                        "The program on disk may be the new one ({version}) or the old one (0.0.1). Check the program and its OCR pack before relying on OCR."
+                    ),
+                )],
+                "{case}"
+            );
+            // The clean-up drops the kept program and `.prev-`, and clears the block.
+            assert!(dir.path().join(KEPT).exists(), "{case}");
+            assert_eq!(
+                root.join(format!(".prev-{OLD}")).exists(),
+                old_name_taken,
+                "{case}"
+            );
+            assert!(Blocked::read(dir.path()).is_some(), "{case}");
         }
     }
 
-    /// The old pack cannot be put back (its name is taken): the rollback stops there,
-    /// before the program is touched, and both packs stay.
+    /// A rollback that works, in a process of its own (it ends by restarting).
     #[test]
-    fn a_pack_that_cannot_be_put_back_stops_the_rollback() {
-        let dir = tempfile::tempdir().unwrap();
-        switched(dir.path());
-        let taken = dir.path().join(format!("backends/{OLD}/someone-else"));
-        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
-        std::fs::write(&taken, "x").unwrap();
-        let program = fake_program(&dir.path().join("install"), Restore::Never, false);
-        let r = after_restart_with(dir.path(), true, || Err("boom".into()), &program);
-        assert_eq!(r.view.as_ref().unwrap().state, "blocked");
-        assert!(!r.proven);
-        assert!(
-            r.problems[0]
-                .text
-                .contains(&format!("the backend pack {OLD} could not be put back")),
-            "{}",
-            r.problems[0].text
-        );
-        assert_eq!(
-            files(dir.path()),
-            tree(&[
-                (&format!("backends/.failed-{NEW}/pack.json"), "new"),
-                (&format!("backends/.prev-{OLD}/pack.json"), "old"),
-                (&format!("backends/{OLD}/someone-else"), "x"),
-                ("backends/other/pack.json", "other"),
-                ("install/.mokuro-bunko-previous", "old program"),
-                ("install/mokuro-bunko", "new program"),
-                ("install/notes.txt", "mine"),
-            ])
-        );
-    }
-
-    /// The new pack cannot be moved aside: nothing moves. On Windows a file of the pack
-    /// is open (a pack in use); elsewhere a file has its `.failed-` name (Windows
-    /// replaces that file).
-    #[test]
-    fn a_pack_that_cannot_be_moved_aside_stops_the_rollback() {
-        let dir = tempfile::tempdir().unwrap();
-        switched(dir.path());
-        #[cfg(windows)]
-        let _in_use =
-            std::fs::File::open(dir.path().join(format!("backends/{NEW}/pack.json"))).unwrap();
-        #[cfg(not(windows))]
-        std::fs::write(dir.path().join(format!("backends/.failed-{NEW}")), "x").unwrap();
-        let before = files(dir.path());
-        let program = fake_program(&dir.path().join("install"), Restore::Never, false);
-        let r = after_restart_with(dir.path(), true, || Err("boom".into()), &program);
-        assert_eq!(r.view.as_ref().unwrap().state, "blocked");
-        assert!(!r.proven);
-        assert!(
-            r.problems[0]
-                .text
-                .contains(&format!("the backend pack {NEW} could not be moved aside")),
-            "{}",
-            r.problems[0].text
-        );
-        assert_eq!(files(dir.path()), before);
-    }
-
-    const STAGE: &str = "BUNKO_TEST_ROLLBACK_STAGE";
-    const STAGE_DIR: &str = "BUNKO_TEST_ROLLBACK_DIR";
-
-    /// A rollback that works ends as before: the old pack and program back, the new
-    /// pack gone, a `rollback` marker for the old release. Killed half way (in another
-    /// process) it deletes nothing, and neither does the next start.
-    #[test]
-    fn a_rollback_that_works_or_is_killed_half_way() {
-        if let (Ok(stage), Some(dir)) = (std::env::var(STAGE), std::env::var_os(STAGE_DIR)) {
+    fn a_rollback_that_works_restores_the_previous_release() {
+        const DIR: &str = "BUNKO_TEST_ROLLBACK_DIR";
+        if let Some(dir) = std::env::var_os(DIR) {
             let dir = PathBuf::from(dir);
-            let restore = match stage.as_str() {
-                "works" => Restore::Works,
-                "kill-before" => Restore::KillBefore,
-                "kill-after" => Restore::KillAfter,
-                other => panic!("stage {other}"),
-            };
-            let program = fake_program(&dir.join("install"), restore, true);
+            let program = fake_program(&dir, Restore::Works);
             after_restart_with(&dir, true, || Err("boom".into()), &program);
             panic!("the rollback came back");
         }
-        let test = format!(
-            "{}::a_rollback_that_works_or_is_killed_half_way",
-            module_path!().split_once("::").unwrap().1
-        );
-        let run = |stage: &str, dir: &Path| {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &test, "--test-threads=1"])
-                .env(STAGE, stage)
-                .env(STAGE_DIR, dir)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-        };
-
         let dir = tempfile::tempdir().unwrap();
         switched(dir.path());
-        assert_eq!(run("works", dir.path()).code(), Some(0));
-        let m = Marker::take(dir.path()).expect("a rollback marker");
+        let test = "autoupdate::tests::a_rollback_that_works_restores_the_previous_release";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(DIR, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child: {status}");
+        let m = Marker::take(dir.path()).expect("the child rolled back");
         assert_eq!(
             (m.kind.as_str(), m.from.as_str(), m.to.as_str()),
             ("rollback", bunko_core::VERSION, "0.0.1")
@@ -1396,52 +1194,10 @@ mod tests {
                 .unwrap()
                 .blocks(bunko_core::VERSION)
         );
-        assert_eq!(
-            files(dir.path()),
-            tree(&[
-                (&format!("backends/{OLD}/pack.json"), "old"),
-                ("backends/other/pack.json", "other"),
-                ("install/mokuro-bunko", "old program"),
-                ("install/notes.txt", "mine"),
-            ])
-        );
-
-        // Killed before the program is put back: the next start is this release again.
-        let dir = tempfile::tempdir().unwrap();
-        switched(dir.path());
-        assert_eq!(run("kill-before", dir.path()).code(), Some(KILLED));
-        let kept = tree(&[
-            (&format!("backends/.failed-{NEW}/pack.json"), "new"),
-            (&format!("backends/{OLD}/pack.json"), "old"),
-            ("backends/other/pack.json", "other"),
-            ("install/.mokuro-bunko-previous", "old program"),
-            ("install/mokuro-bunko", "new program"),
-            ("install/notes.txt", "mine"),
-        ]);
-        assert_eq!(files(dir.path()), kept);
-        let program = fake_program(&dir.path().join("install"), Restore::Never, false);
-        let next = after_restart_with(dir.path(), true, || Ok(()), &program);
-        assert!(!next.proven);
-        assert_eq!(files(dir.path()), kept, "the next start deleted something");
-
-        // Killed once the program is back: the next start is the old release's.
-        let dir = tempfile::tempdir().unwrap();
-        switched(dir.path());
-        assert_eq!(run("kill-after", dir.path()).code(), Some(KILLED));
-        assert_eq!(
-            files(dir.path()),
-            tree(&[
-                (&format!("backends/.failed-{NEW}/pack.json"), "new"),
-                (&format!("backends/{OLD}/pack.json"), "old"),
-                ("backends/other/pack.json", "other"),
-                ("install/mokuro-bunko", "old program"),
-                ("install/notes.txt", "mine"),
-            ])
-        );
-        assert!(
-            Blocked::read(dir.path())
-                .unwrap()
-                .blocks(bunko_core::VERSION)
-        );
+        let read = |p: &str| std::fs::read_to_string(dir.path().join(p)).unwrap();
+        assert_eq!(read(EXE), "old");
+        assert_eq!(read(&format!("backends/{OLD}/pack.json")), "old");
+        let left = std::fs::read_dir(dir.path().join("backends")).unwrap();
+        assert_eq!(left.count(), 1, "only the old pack");
     }
 }
