@@ -676,7 +676,7 @@ fn gate_of(deps: &AccountsDeps, client: &Client, parts: &Parts) -> Gate {
 }
 
 /// Blocking `needs_setup`; a DB failure answers 500.
-async fn needs_setup(deps: &AccountsDeps) -> Result<bool, Response> {
+pub(super) async fn needs_setup(deps: &AccountsDeps) -> Result<bool, Response> {
     let (flag, db) = (deps.setup.clone(), deps.db.clone());
     match blocking(move || flag.needs_setup(&db)).await? {
         Ok(v) => Ok(v),

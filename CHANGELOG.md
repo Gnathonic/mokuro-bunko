@@ -10,6 +10,8 @@
 - **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
   folder**, however you start it. If that folder cannot be written to, the copy stays in
   your user profile, as before.
+- **Sign-up opens when setup is finished,** in the way the owner chose there. Until the
+  server has an admin account, nobody can register.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

@@ -7,11 +7,14 @@ use bunko_core::Role;
 use bunko_db::{InviteStatus, UserStatus};
 use serde_json::json;
 
+/// A server that is set up: it has an admin.
 fn env(mode: &str, default_role: &str) -> Env {
-    Env::with_config(|c| {
+    let env = Env::with_config(|c| {
         c.registration.mode = mode.into();
         c.registration.default_role = default_role.into();
-    })
+    });
+    env.user("owner", "owner-password-1", Role::Admin);
+    env
 }
 
 async fn register(env: &Env, body: serde_json::Value) -> Resp {
@@ -407,4 +410,48 @@ async fn parallel_registrations_with_one_invite_make_one_account() {
         env.db.invite_info(&code).unwrap().unwrap().status,
         InviteStatus::Used
     );
+}
+
+/// Sign-up opens when setup is finished, as the owner chose there: until the server has
+/// an admin nobody registers, in any mode.
+#[tokio::test]
+async fn sign_up_opens_when_setup_is_finished() {
+    for before in ["self", "invite", "approval", "disabled"] {
+        for chosen in ["self", "invite", "approval", "disabled"] {
+            let what = format!("{before}, then {chosen}");
+            let env = Env::with_config(|c| c.registration.mode = before.into());
+            let code = env.db.create_invite(Role::Registered, "7d", None).unwrap();
+            let body = |name: &str| json!({"username": name, "password": "password123", "invite_code": code});
+            let r = register(&env, body("early")).await;
+            let said = if before == "disabled" {
+                "Registration is disabled"
+            } else {
+                "Finish setting up this server first"
+            };
+            assert_eq!(
+                (r.status, r.json()),
+                (403, json!({"error": said})),
+                "{what}"
+            );
+            assert!(env.db.list_users(None).unwrap().is_empty(), "{what}");
+
+            let r = env
+                .send(json_body(
+                    req("POST", "/setup/api/complete"),
+                    json!({"admin": {"username": "admin", "password": "password123"},
+                           "registration": {"mode": chosen}}),
+                ))
+                .await;
+            assert_eq!(r.status, 201, "{what}: {}", r.text());
+
+            let r = register(&env, body("reader")).await;
+            let status = env.db.get_user("reader").unwrap().map(|u| u.status);
+            let expected = match chosen {
+                "disabled" => (403, None),
+                "approval" => (201, Some(UserStatus::Pending)),
+                _ => (201, Some(UserStatus::Active)),
+            };
+            assert_eq!((r.status, status), expected, "{what}: {}", r.text());
+        }
+    }
 }

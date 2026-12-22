@@ -447,7 +447,7 @@ registration:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `mode` | string | `"self"` | Registration mode (see below). |
+| `mode` | string | `"self"` | Registration mode (see below). It applies once setup is finished: until the server has an admin account, nobody can register. |
 | `default_role` | string | `"registered"` | Role given to self-registered accounts (`self` and `approval` modes): `registered`, `uploader`, `inviter` or `editor` (`writer` reads as `uploader`). An invited account gets its invite's role. |
 | `allow_anonymous_browse` | boolean | `true` | Allow listing the library (WebDAV `PROPFIND`) without logging in. |
 | `allow_anonymous_download` | boolean | `true` | Allow downloading files without logging in. |
