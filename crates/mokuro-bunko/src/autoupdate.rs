@@ -1320,12 +1320,17 @@ mod tests {
         );
     }
 
-    /// The new pack cannot be moved aside (a file has its `.failed-` name): nothing
-    /// moves.
+    /// The new pack cannot be moved aside: nothing moves. On Windows a file of the pack
+    /// is open (a pack in use); elsewhere a file has its `.failed-` name (Windows
+    /// replaces that file).
     #[test]
     fn a_pack_that_cannot_be_moved_aside_stops_the_rollback() {
         let dir = tempfile::tempdir().unwrap();
         switched(dir.path());
+        #[cfg(windows)]
+        let _in_use =
+            std::fs::File::open(dir.path().join(format!("backends/{NEW}/pack.json"))).unwrap();
+        #[cfg(not(windows))]
         std::fs::write(dir.path().join(format!("backends/.failed-{NEW}")), "x").unwrap();
         let before = files(dir.path());
         let program = fake_program(&dir.path().join("install"), Restore::Never, false);
