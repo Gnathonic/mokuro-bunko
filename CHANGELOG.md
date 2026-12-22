@@ -10,6 +10,20 @@
 - **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
   folder**, however you start it. If that folder cannot be written to, the copy stays in
   your user profile, as before.
+- **A client that goes silent no longer holds on to the server.** A request whose body
+  stops arriving is ended after two minutes, and a processor then sends its result again.
+  A response that nobody reads is let go after ten minutes in which nothing more could be
+  sent, together with its file and, on a cloud library, the copy of the volume kept on
+  disk for it. On Linux, a client that still takes what was sent before gets more time. A
+  link slower than that can still be cut off; whether the download then goes on from
+  where it stopped is up to the client. This is about whoever is connected to Bunko:
+  behind a proxy, that is the proxy. If you copied the nginx settings from the
+  documentation, add `proxy_buffering off;` to the `location` that passes requests to
+  Bunko, or a slow client can lose the download of a volume larger than 1 GiB.
+- **Bunko speaks HTTP/1.1 only.** A proxy that speaks HTTP/2 without TLS (h2c) to Bunko
+  must be set to HTTP/1.1.
+- **WebDAV locks have limits.** A lock ends after a week at most, and one account can no
+  longer take all of them. Mokuro Reader uses none.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

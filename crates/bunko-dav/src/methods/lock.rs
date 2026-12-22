@@ -153,6 +153,12 @@ pub(crate) async fn lock(inner: &Arc<Inner>, req: &Req, body: Body) -> DavResult
                 c.to_xml(&mut s);
             }
             s.push_str("</D:owner>");
+            if s.len() > locks::MAX_OWNER_BYTES {
+                return Err(DavError::new(
+                    StatusCode::BAD_REQUEST,
+                    "The lock owner is too long.",
+                ));
+            }
             owner = s;
         } else {
             return Err(DavError::new(

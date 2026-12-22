@@ -12,7 +12,7 @@
 //!   q85 m6 (`bunko-thumb`). No image, an unreadable archive or a missing member writes
 //!   the `<stem>.nocover` marker. One cover at a time, on a blocking thread; the decode
 //!   is capped ([`MAX_DECODE_BYTES`]) so a hostile "cover" cannot take a small host's
-//!   memory. The file is written to `<stem>.webp.tmp` and renamed (0.5.2 wrote it in
+//!   memory. The file is written to a staging name and renamed (0.5.2 wrote it in
 //!   place).
 //!   A cover that does not decode is logged and, as in 0.5.2, gets no marker; unlike
 //!   0.5.2 it is not retried every poll: it is remembered (by size and mtime) until
@@ -871,28 +871,34 @@ fn publish_cover_with(
         return Ok(false);
     }
     let mode = Mode::CreateNew;
-    let mut tmp = out.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    // An upload's staging name, which no listing shows. New each time, so that it is never
+    // a file already there; of a fixed length, for a volume with the longest of names.
+    let tmp = out.with_file_name(format!(
+        ".cover.webp.upload-{}.tmp",
+        hex::encode(rand::random::<[u8; 6]>())
+    ));
     let intent = WriteIntent::new(mode, Origin::Thumbs, Durability::Deferred);
     // A staging file (on a remote store: local until published; `fs::write` would
     // publish the temporary name itself), then one publish onto the cover's name.
-    let staged = || -> std::io::Result<()> {
+    let failed = |e| format!("Failed to generate thumbnail for {name}: {e}");
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(failed)?;
+    // Made by this call, so from here on this call's to remove.
+    let staged = {
         use std::io::Write as _;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(webp)?;
-        f.flush()?;
-        f.sync_all()
+        f.write_all(webp)
+            .and_then(|()| f.flush())
+            .and_then(|()| f.sync_all())
     };
-    staged()
+    drop(f);
+    staged
         .and_then(|()| fs::publish(&tmp, &out, &intent).map(|_| ()))
         .map_err(|e| {
             let _ = fs::remove_file(&tmp);
-            format!("Failed to generate thumbnail for {name}: {e}")
+            failed(e)
         })?;
     // Moved away while the cover was published: take it back.
     if !fs::exists(cbz) {
@@ -2459,10 +2465,25 @@ mod tests {
         assert_eq!(thumbs.scan_once(&lib, &CancellationToken::new()), 0);
         assert_eq!(thumbnail_candidates(&lib).len(), 1);
         // Replaced by a good archive: tried again.
-        std::thread::sleep(Duration::from_millis(20));
-        cbz(&series.join("Vol 4.cbz"), &[("p.png", &png(300, 200))]);
+        let again = series.join("Vol 4.cbz");
+        cbz(&again, &[("p.png", &png(300, 200))]);
+        let file = std::fs::File::options().write(true).open(&again).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        file.set_modified(later).unwrap();
+        drop(file);
+        // Somebody's own file, of the name an older version wrote each cover to.
+        std::fs::write(series.join("Vol 4.webp.tmp"), b"mine").unwrap();
         assert_eq!(thumbs.scan_once(&lib, &CancellationToken::new()), 1);
-        assert!(!series.join("Vol 4.webp.tmp").exists());
+        let names = std::fs::read_dir(&series).unwrap();
+        let temps: Vec<_> = names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert_eq!(temps, ["Vol 4.webp.tmp"]);
+        assert_eq!(
+            std::fs::read(series.join("Vol 4.webp.tmp")).unwrap(),
+            b"mine"
+        );
     }
 
     /// The per-user tree at the root (a cloud progress user's `history/`) is no volume:
