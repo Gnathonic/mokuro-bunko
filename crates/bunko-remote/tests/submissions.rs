@@ -469,8 +469,8 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
 /// The feed opened a submission for each `series.json` it found, and reads them one at a
 /// time from before the server's hooks are in. One read that ends after them is answered
 /// at once, ahead of the adoption's own pass over the rest: the series files come in no
-/// set order among themselves (here usually B first), and still all before the
-/// catalog's facts and any write.
+/// set order among themselves (here the one read second comes first), and still all
+/// before the catalog's facts and any write.
 #[test]
 fn first_adoption_takes_series_json_in_any_order() {
     first_adoption(true);
@@ -542,6 +542,15 @@ fn first_adoption(slow_read: bool) {
         Some(&early),
     );
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+    // Whose read is held: the feed takes the two in either order.
+    let held = slow_read.then(|| {
+        let pid = &t.fake.read_log()[1].pid;
+        let of = |s: &&str| {
+            let node = t.fake.node_at(&format!("{FOLDER}/{s}/series.json"));
+            node.is_some_and(|n| n.pid == *pid)
+        };
+        ["A", "B"].into_iter().find(of).expect("a series.json")
+    });
     let _ = hooks_in.send(());
     t.adopted();
     let calls = t.server.calls();
@@ -549,6 +558,9 @@ fn first_adoption(slow_read: bool) {
     // Each series' own file, one after the other in no set order, then the catalog's.
     assert_eq!(order.len(), 3, "{calls:?}");
     assert_eq!(order.pop(), Some("C"), "{calls:?}");
+    if let Some(held) = held {
+        assert_eq!(order[0], held, "{calls:?}");
+    }
     order.sort_unstable();
     assert_eq!(order, vec!["A", "B"], "{calls:?}");
     // Every fact went in before Bunko wrote anything.

@@ -39,8 +39,8 @@
 //!
 //! **First adoption (INGEST_FACTS, D18).** After the first full sync and before the
 //! lease is claimed or any Compiler op leaves HELD (state meta `adopted_at` unset):
-//! every `series.json` in the index is applied as a submission (in order, each
-//! answered before the next); then every `catalog.json` entry whose series folder has
+//! every `series.json` in the index is applied as a submission (one at a time, in no
+//! set order among series); then every `catalog.json` entry whose series folder has
 //! no `series.json` is applied as a facts-only submission, with this synthesized body:
 //!
 //! ```json
