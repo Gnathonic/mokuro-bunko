@@ -366,7 +366,6 @@
                                 <span class="field__label">Failed volumes</span>
                                 <div class="field__control">
                                     <p class="form-hint">If Bunko can’t open an archive or read any pages, it waits for a replacement archive or a new Bunko release. Retry here after repairing a file in place.</p>
-                                    <p class="form-hint">If the cloud library refused a volume’s OCR result, Bunko waits too, and this button leaves it waiting. Only a retry of that one volume runs its OCR again: <code>POST /api/ocr/failures/retry</code> with <code>{"volume": "&lt;series&gt;/&lt;volume&gt;.cbz"}</code>.</p>
                                     <button type="button" class="btn btn--small" id="ocr-failures-retry">Retry failed volumes</button>
                                 </div>
                             </div>

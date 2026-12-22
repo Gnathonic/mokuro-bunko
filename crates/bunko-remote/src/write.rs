@@ -117,10 +117,6 @@ impl<B: Backend> Core<B> {
         op.staged = Some(name);
         op.size = size;
         op.sha256 = Some(sha);
-        if w.ocr_result {
-            op.extra = Some(crate::outbox::OCR_RESULT.into());
-        }
-        op.staging = w.durability == Durability::Deferred;
         self.save_op(&op)?;
         op.state = OpState::Staged;
         self.save_op(&op)?;
@@ -561,9 +557,6 @@ impl<B: Backend> RemoteStore<B> {
         forget_staging(self);
         match w.durability {
             Durability::Deferred => {
-                // On disk, and not in the index yet: a test may stop here.
-                #[cfg(feature = "testing")]
-                self.core.fail_at("SAVED")?;
                 let op = self.core.stage_deferred(op).map_err(no_room)?;
                 self.core.fail_at("STAGED")?;
                 Ok(Published {
@@ -653,10 +646,8 @@ impl<B: Backend> RemoteStore<B> {
             };
             self.core.emit_changes(&ch);
             op.dest = trel;
-            op.staging = true;
             if let Err(e) = self.core.save_op(&op) {
                 // Not lost for this run: it is sent to the new name all the same.
-                op.staging = false;
                 self.core.ops.lock().insert(op.id, op);
                 return Err(e);
             }

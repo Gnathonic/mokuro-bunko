@@ -541,11 +541,11 @@ fn an_admin_retry_brings_a_parked_volume_back() {
     assert_eq!(h.s.failures.len(), 2);
     h.at(86400.0);
     assert!(volumes(&p.drain()).is_empty());
-    assert_eq!(h.s.retry_failed(Some("A/V1.cbz")).unwrap(), 1);
+    assert_eq!(h.s.retry_failed(Some("A/V1.cbz")), 1);
     assert!(h.s.failures.contains_key("B/V2.cbz"));
     h.at(86401.0);
     assert_eq!(names(&volumes(&p.drain())), vec!["A/V1.cbz"]);
-    assert_eq!(h.s.retry_failed(None).unwrap(), 1);
+    assert_eq!(h.s.retry_failed(None), 1);
     assert!(h.s.failures.is_empty());
 }
 

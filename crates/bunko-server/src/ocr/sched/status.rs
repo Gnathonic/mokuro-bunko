@@ -22,9 +22,6 @@ pub type RawStatus = Map<String, Value>;
 /// (running jobs and jobs about to start are listed on top).
 pub const QUEUE_REPORT_LIMIT: usize = 100;
 
-/// What a reader is told of a volume whose OCR the cloud library refused.
-const REFUSED_PUBLIC_TEXT: &str = "OCR ran, but its result could not be saved.";
-
 /// A row's precision hold: `"No connected machine can run <mode>"`.
 pub fn hold_reason(mode: &str) -> String {
     format!("No connected machine can run {mode}")
@@ -192,14 +189,6 @@ impl Scheduler {
                 bunko_library::pyunicode::casefold(key),
                 kind.public_text().to_string(),
             );
-        }
-        for (job, row, _) in self.blocked_jobs() {
-            if row.primary && !job.upgrade {
-                out.insert(
-                    bunko_library::pyunicode::casefold(&job.rel),
-                    REFUSED_PUBLIC_TEXT.to_string(),
-                );
-            }
         }
         out
     }
@@ -568,28 +557,7 @@ impl Scheduler {
             .collect()
     }
 
-    /// What the cloud library refused for good, as jobs with the provider's answer; without
-    /// those that have a failure record of their own.
-    fn blocked_jobs(&self) -> impl Iterator<Item = (Job, &Generation, &str)> {
-        self.owed.volumes.iter().flat_map(move |(rel, v)| {
-            v.blocked.iter().filter_map(move |b| {
-                let row = self.settings.rows.iter().find(|r| *r.id == *b.row)?;
-                let job = if b.upgrade {
-                    Job::upgrade(rel, &b.row)
-                } else {
-                    Job::new(rel, &b.row)
-                };
-                (!self.failures.contains_key(&self.failure_key_of(&job, row))).then_some((
-                    job,
-                    row,
-                    b.error.as_str(),
-                ))
-            })
-        })
-    }
-
-    /// The failure records as the queue page lists them, and what the cloud library refused
-    /// (`refused`: it waits for a retry), sorted by (series, volume).
+    /// The failure records as the queue page lists them, sorted by (series, volume).
     pub fn failed_list(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self
             .failures
@@ -605,13 +573,6 @@ impl Scheduler {
                 })
             })
             .collect();
-        out.extend(self.blocked_jobs().map(|(job, row, error)| {
-            json!({
-                "series": job.series(), "volume": job.volume(), "generation": row.name,
-                "engine": row.engine, "detector": row.effective_detector(), "error": error,
-                "attempts": 1, "last_attempt_at": null, "log_file": null, "refused": true,
-            })
-        }));
         out.sort_by(|a, b| {
             let k = |v: &Value| {
                 (
@@ -1027,15 +988,6 @@ impl Scheduler {
         > = Default::default();
         for (rel, at) in &self.recent_finished {
             if *at + day <= now || board.volumes.contains_key(rel.as_str()) {
-                continue;
-            }
-            // Refused: neither owed nor done.
-            if self
-                .owed
-                .volumes
-                .get(rel)
-                .is_some_and(|v| !v.blocked.is_empty())
-            {
                 continue;
             }
             let job = Job::new(rel, "");

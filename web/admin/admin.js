@@ -1580,11 +1580,6 @@ function initGenerations() {
             retryFailed.disabled = true;
             try {
                 const r = await apiPost('/ocr/failures/retry', {});
-                // null: OCR did not answer in time, and the retry may still happen.
-                if (r && r.cleared === null) {
-                    showToast('Retry asked; OCR has not confirmed it yet', 'info');
-                    return;
-                }
                 const n = r && typeof r.cleared === 'number' ? r.cleared : 0;
                 showToast(n === 0
                     ? 'No failed volumes to retry'

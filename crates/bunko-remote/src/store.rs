@@ -551,9 +551,6 @@ pub(crate) struct Core<B: Backend> {
     pub root: PathBuf,
     pub ops: Arc<Mutex<BTreeMap<u64, Op>>>,
     pub seq: AtomicU64,
-    /// How often the outbox worker came round (tests wait for it).
-    #[cfg(feature = "testing")]
-    pub rounds: AtomicU64,
     /// The id of the op the worker took (0: none); set and read under `ops`, so a
     /// newer write never supersedes the op being sent (outbox.rs `stage_deferred`).
     pub running: AtomicU64,
@@ -1155,8 +1152,6 @@ impl<B: Backend> RemoteStore<B> {
             root: cfg.root.clone(),
             ops,
             seq: AtomicU64::new(0),
-            #[cfg(feature = "testing")]
-            rounds: AtomicU64::new(0),
             running: AtomicU64::new(0),
             exec: tokio::sync::Mutex::new(()),
             commit_gate,
@@ -1295,18 +1290,6 @@ impl<B: Backend> RemoteStore<B> {
     /// Every op in the outbox, by `seq`.
     pub fn outbox(&self) -> Vec<OpSummary> {
         self.core.ops.lock().values().map(OpSummary::from).collect()
-    }
-
-    /// How often the outbox worker came round (tests).
-    #[cfg(feature = "testing")]
-    pub fn worker_rounds(&self) -> u64 {
-        self.core.rounds.load(Ordering::Acquire)
-    }
-
-    /// Have the outbox worker come round now (tests).
-    #[cfg(feature = "testing")]
-    pub fn wake_worker(&self) {
-        self.core.wake.notify_one();
     }
 
     /// Wait (blocking) until no op is waiting to commit; `false` on timeout.
@@ -2256,17 +2239,6 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
 
     fn merge_busy(&self, p: &Path) -> bool {
         RemoteStore::merge_busy(self, p)
-    }
-
-    fn refused(&self, p: &Path) -> Option<String> {
-        self.core.refused_ocr(&self.rel(p).ok()?)
-    }
-
-    fn release_refused(&self, p: &Path) -> io::Result<bool> {
-        match self.rel(p) {
-            Ok(rel) => self.core.release_refusal(&rel),
-            Err(_) => Ok(false),
-        }
     }
 
     /// A Sync write needs the lease fence open (§9.2): otherwise the error its

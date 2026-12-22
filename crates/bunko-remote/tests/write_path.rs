@@ -2575,353 +2575,44 @@ fn release_waits_for_the_operation_in_flight() {
     writer.join().unwrap();
 }
 
-impl T {
-    fn state_db(&self) -> rusqlite::Connection {
-        let c = rusqlite::Connection::open(self.tmp.path().join("cloud/s/state.sqlite")).unwrap();
-        c.busy_timeout(WAIT).unwrap();
-        c
-    }
+// ---- the outbox folder ------------------------------------------------------------------
 
+impl T {
     fn outbox_dir(&self) -> PathBuf {
         self.tmp.path().join("cloud/s/outbox")
     }
 
-    fn outbox_files(&self) -> usize {
-        std::fs::read_dir(self.outbox_dir()).map_or(0, |d| d.count())
-    }
-
-    /// The outbox worker has looked at all there is now, twice over.
-    fn worker_looks(&self) {
-        let n = self.s().worker_rounds();
-        wait_until("the worker's rounds", || {
-            self.s().wake_worker();
-            self.s().worker_rounds() > n + 2
-        });
-    }
-
-    fn put(&self, rel: &str, bytes: &[u8]) {
-        fs::write(self.abs(rel), bytes).unwrap();
+    fn outbox_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.outbox_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 }
 
-impl T {
-    /// A second store on this one's folder, as another process would open it by mistake,
-    /// and the switch of its lease gate (closed).
-    fn second_store(&self) -> (Arc<Store>, Arc<AtomicBool>) {
-        let b = RemoteStore::open_shared(self.cfg(), self.fake.clone()).unwrap();
-        let open = Arc::new(AtomicBool::new(false));
-        let gate = open.clone();
-        b.set_lease_gate(Arc::new(move || gate.load(Ordering::Acquire)));
-        assert!(b.wait_steady(WAIT));
-        (b, open)
-    }
-}
-
-// ---- refused writes --------------------------------------------------------------------
-
-fn refusal() -> BErr {
-    BErr::Fatal("no such thing here".into())
-}
-
-impl T {
-    fn refused(&self, rel: &str) -> Option<String> {
-        LibraryStore::refused(&**self.s(), &self.abs(rel))
-    }
-
-    /// Publish and wait for what comes of it, with the provider refusing it for good.
-    fn publish_refused(&self, rel: &str, bytes: &[u8], w: WriteIntent) {
-        self.fake.fail_next(FakeOp::Upload, refusal());
-        self.publish(rel, bytes, w);
-        self.idle();
-    }
-
-    fn release(&self, rel: &str) -> std::io::Result<bool> {
-        LibraryStore::release_refused(&**self.s(), &self.abs(rel))
-    }
-
-    fn failed(&self) -> usize {
-        let ob = self.s().outbox();
-        ob.iter().filter(|o| o.state == "FAILED").count()
-    }
-}
-
-/// A refused OCR result stands for exactly its file, also after a restart, until something
-/// else lands there or it is released; and neither of those is forgotten at a restart, when
-/// the write that overtook it has long left the outbox.
-#[test]
-fn a_refused_ocr_result_stands_until_it_is_overtaken_or_released() {
-    let mut t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
-    t.wait_steady();
-    let restart = |t: &mut T| {
-        t.stop();
-        t.start();
-        t.wait_steady();
-    };
-    let new = || deferred(ocr(), Mode::CreateNew);
-    t.publish_refused("S/v.mokuro", b"ocr", new());
-    let why = t.refused("S/v.mokuro").unwrap();
-    assert!(why.contains("no such thing here"), "{why}");
-    for other in [
-        "S/w.mokuro",
-        "S/v.fast.mokuro",
-        "S/v.mokuro.gz",
-        "S",
-        "v.mokuro",
-    ] {
-        assert_eq!(t.refused(other), None, "{other}");
-    }
-    restart(&mut t);
-    assert_eq!(t.refused("S/v.mokuro"), Some(why));
-    // Released: on record, and the row and its bytes are still there.
-    assert!(!t.release("S/w.mokuro").unwrap());
-    assert!(!t.release("S").unwrap());
-    assert!(t.release("S/v.mokuro").unwrap());
-    assert!(!t.release("S/v.mokuro").unwrap(), "once");
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    restart(&mut t);
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    assert_eq!((t.failed(), t.outbox_files()), (1, 1));
-    // Refused again, then a write lands, and its receipt goes.
-    t.publish_refused("S/v.mokuro", b"ocr", new());
-    assert!(t.refused("S/v.mokuro").is_some());
-    t.put("S/v.mokuro", b"a reader's");
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    fs::remove_file(t.abs("S/v.mokuro")).unwrap();
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    restart(&mut t);
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    assert_eq!((t.failed(), t.outbox_files()), (2, 2));
-}
-
-/// An upgrade's result is a direct write: refused, its caller hears it, and the store
-/// remembers it as an OCR result. A file Bunko only renames is no OCR result.
-#[test]
-fn a_refused_upgrade_stands_too_and_a_refused_rename_does_not() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/v.mokuro", b"old")]);
-    t.wait_steady();
-    let sync = |mode| WriteIntent::new(mode, Origin::Upgrade, Durability::Sync);
-    let refused = |rel: &str, w: WriteIntent| {
-        t.fake.fail_next(FakeOp::Upload, refusal());
-        let src = t.local("up", b"new");
-        fs::publish(&src, t.abs(rel), &w).unwrap_err();
-    };
-    refused("S/v.mokuro", sync(Mode::Replace { base: None }));
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    refused(
-        "S/v.mokuro",
-        sync(Mode::Replace { base: None }).ocr_result(),
-    );
-    assert!(t.refused("S/v.mokuro").is_some());
-    refused("S/w.mokuro", sync(Mode::CreateNew));
-    assert_eq!(t.refused("S/w.mokuro"), None);
-}
-
-/// Bytes the outbox itself lost are not the provider's word on the file, and those of a
-/// write that is no OCR result end no refusal.
-#[test]
-fn bytes_that_changed_in_the_outbox_are_no_refusal() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
-    t.wait_steady();
-    let lost = |rel: &str, origin: Origin| {
-        t.gate(false);
-        let p = t.publish(rel, b"bytes", deferred(origin, Mode::CreateNew));
-        let staged = t.outbox_dir().join(p.op.unwrap().0.to_string());
-        std::fs::write(staged, b"other bytes").unwrap();
-        t.gate(true);
-        t.idle();
-    };
-    lost("S/v.mokuro", ocr());
-    assert_eq!(t.failed(), 1);
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    t.publish_refused("S/w.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
-    lost("S/w.mokuro", Origin::Thumbs);
-    assert_eq!(t.failed(), 3);
-    assert!(t.refused("S/w.mokuro").is_some());
-}
-
-/// Only a refusal marked as an OCR result stands: a row from before the mark does not, and
-/// a reader's failed upload of the file after it hides nothing.
-#[test]
-fn only_a_marked_refusal_stands() {
-    let mut t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
-    t.wait_steady();
-    t.publish_refused("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
-    t.publish_refused("S/w.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
-    // A reader's write at the same file, refused too.
-    t.fake.fail_next(FakeOp::Upload, refusal());
-    fs::write(t.abs("S/v.mokuro"), b"a reader's").unwrap_err();
-    assert!(t.refused("S/v.mokuro").is_some());
-    t.stop();
-    let unmarked = "UPDATE outbox SET resume = NULL WHERE dest = 'S/w.mokuro'";
-    assert_eq!(t.state_db().execute(unmarked, []).unwrap(), 1);
-    t.start();
-    t.wait_steady();
-    assert!(t.refused("S/v.mokuro").is_some());
-    assert_eq!(t.refused("S/w.mokuro"), None);
-}
-
-/// A release says and does exactly what the outbox put on record. A row that is another
-/// write's by now, at another file or at this very one, an update that fails, and one that
-/// fails for an older refusal of the same file: the refusal stands on, in this run too.
-#[test]
-fn a_release_that_is_not_on_record_releases_nothing() {
-    let refused_twice = || {
-        let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
-        t.wait_steady();
-        for bytes in [&b"old"[..], b"ocr"] {
-            t.publish_refused("S/v.mokuro", bytes, deferred(ocr(), Mode::CreateNew));
-        }
-        let ids: Vec<u64> = t.s().outbox().iter().map(|o| o.id).collect();
-        (t, ids[0], ids[1])
-    };
-    for other in [
-        "dest = 'S/w.mokuro'",
-        "origin = 'upgrade'",
-        "sha256 = 'ff'",
-        "size = 99",
-        "staged = '77'",
-        "state = 'STAGED'",
-    ] {
-        let (t, _, newest) = refused_twice();
-        let sql = format!("UPDATE outbox SET {other} WHERE op_id = '{newest}'");
-        assert_eq!(t.state_db().execute(&sql, []).unwrap(), 1);
-        assert!(!t.release("S/v.mokuro").unwrap(), "{other}");
-        assert!(t.refused("S/v.mokuro").is_some(), "{other}");
-    }
-    for which in 0..2 {
-        let (t, oldest, newest) = refused_twice();
-        let full = format!(
-            "CREATE TRIGGER full BEFORE UPDATE ON outbox WHEN NEW.op_id = '{}' \
-             BEGIN SELECT RAISE(FAIL, 'full'); END",
-            [oldest, newest][which]
-        );
-        t.state_db().execute_batch(&full).unwrap();
-        t.release("S/v.mokuro").unwrap_err();
-        assert!(t.refused("S/v.mokuro").is_some());
-        t.state_db().execute_batch("DROP TRIGGER full").unwrap();
-        assert!(t.release("S/v.mokuro").unwrap());
-        assert_eq!(t.refused("S/v.mokuro"), None);
-    }
-}
-
-/// A refusal the outbox could not record is none: the write is live still, is sent again as
-/// ever, and there is nothing to release. Once it is on record, it stands.
-#[test]
-fn a_refusal_that_is_not_on_record_does_not_stand() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
-    t.wait_steady();
-    t.fake.refuse_uploads(".mokuro", Some(refusal()));
-    t.state_db()
-        .execute_batch(
-            "CREATE TRIGGER full BEFORE INSERT ON outbox WHEN NEW.state = 'FAILED' \
-             BEGIN SELECT RAISE(FAIL, 'full'); END",
-        )
-        .unwrap();
-    let uploads = t.fake.calls(FakeOp::Upload);
-    t.publish("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
-    wait_until("sent again", || t.fake.calls(FakeOp::Upload) > uploads + 2);
-    assert_eq!(t.refused("S/v.mokuro"), None);
-    assert!(!t.release("S/v.mokuro").unwrap());
-    t.state_db().execute_batch("DROP TRIGGER full").unwrap();
-    t.idle();
-    assert!(t.refused("S/v.mokuro").is_some());
-}
-
-/// Two stores on one folder number their writes alike, and the second one's write takes the
-/// first one's row. A release in the first writes nothing over it: it lands with its bytes.
-#[test]
-fn a_second_store_on_the_folder_keeps_its_write_through_a_release() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
-    t.wait_steady();
-    let (b, b_open) = t.second_store();
-    t.publish_refused("S/v.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
-    let refused = t.s().outbox()[0].id;
-    let src = t.local("c", b"second's");
-    let w = deferred(Origin::Thumbs, Mode::CreateNew);
-    let p = LibraryStore::publish(&*b, &src, &t.abs("S/c.webp"), &w).unwrap();
-    assert_eq!(p.op.unwrap().0, refused, "the same number");
-    assert!(!t.release("S/v.mokuro").unwrap());
-    assert!(t.refused("S/v.mokuro").is_some());
-    b_open.store(true, Ordering::Release);
-    assert!(b.wait_outbox_idle(WAIT), "{:?}", b.outbox());
-    assert_eq!(t.remote_bytes("S/c.webp").unwrap(), b"second's");
-}
-
-// ---- a write half staged ----------------------------------------------------------------
-
-/// A folder is renamed while a write of a file in it is half staged (its row saved, its
-/// mark in the index not yet). The rename takes the write along and leaves it as half
-/// staged as it is: the worker does not send it yet, and once staged it goes, once, to the
-/// new place, with no mark left and no restart.
-#[test]
-fn a_rename_while_a_write_is_half_staged_neither_sends_it_early_nor_strands_it() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
-    t.wait_steady();
-    let (at, go) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let once = AtomicBool::new(false);
-    t.s().set_failpoint(Some(Arc::new({
-        let (at, go) = (at.clone(), go.clone());
-        move |p: &str| {
-            if p == "SAVED" && !once.swap(true, Ordering::AcqRel) {
-                at.store(true, Ordering::Release);
-                wait_until("the rename", || go.load(Ordering::Acquire));
-            }
-            false
-        }
-    })));
-    let uploads = t.fake.calls(FakeOp::Upload);
-    std::thread::scope(|s| {
-        let publisher = s.spawn(|| {
-            let w = deferred(Origin::Thumbs, Mode::CreateNew);
-            t.publish("S/x.webp", b"cover", w);
-        });
-        wait_until("the row", || at.load(Ordering::Acquire));
-        fs::rename(t.abs("S"), t.abs("T")).unwrap();
-        t.worker_looks();
-        assert_eq!(t.fake.calls(FakeOp::Upload), uploads, "sent half staged");
-        let ob = t.s().outbox();
-        assert_eq!(ob.len(), 1, "{ob:?}");
-        assert_eq!(ob[0].dest, "T/x.webp");
-        go.store(true, Ordering::Release);
-        publisher.join().unwrap();
-    });
-    t.s().set_failpoint(None);
-    t.idle();
-    assert_eq!(t.fake.calls(FakeOp::Upload), uploads + 1);
-    assert_eq!(t.remote_bytes("T/x.webp").unwrap(), b"cover");
-    assert_eq!(fs::read(t.abs("T/x.webp")).unwrap(), b"cover");
-    let index = rusqlite::Connection::open(t.tmp.path().join("cloud/s/index.sqlite")).unwrap();
-    let marked: i64 = index
-        .query_row(
-            "SELECT COUNT(*) FROM entry WHERE pending_op IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(marked, 0, "a mark is left");
-    let ob = t.s().outbox();
-    assert!(ob.iter().all(|o| o.state == "COMMITTED"), "{ob:?}");
-}
-
-// ---- the outbox folder ------------------------------------------------------------------
-
+/// The outbox figure is of every file in the folder: an uploaded write's, whose echo has not
+/// been applied, and a refused one's.
 #[test]
 fn the_disk_report_counts_the_outbox_files_that_are_there() {
-    let t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"before")]);
     t.wait_steady();
-    t.put("S/v.cbz", &[7; 1000]);
-    t.publish_refused(
-        "S/v.webp",
-        &[7; 500],
-        deferred(Origin::Thumbs, Mode::CreateNew),
-    );
+    // No page that names the file is applied until this lets go.
+    let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+    let echo = t.fake.hold_page_with(&pid);
+    fs::write(t.abs("S/v.cbz"), [7; 1000]).unwrap();
+    t.fake
+        .fail_next(FakeOp::Upload, BErr::Fatal("no such thing here".into()));
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/v.webp", &[7; 500], w);
+    t.idle();
+    t.s().feed().poll_now();
+    assert!(echo.wait_cut(WAIT), "the page with the echo");
     assert_eq!(t.s().disk_report().outbox.bytes, 1500);
     // What waits for the provider is another figure: nothing does.
     assert_eq!(t.s().outbox_bytes(), 0);
-    t.sync_feed();
+    echo.release();
     wait_until("the echo", || t.s().disk_report().outbox.bytes == 500);
 }
 
@@ -2934,45 +2625,49 @@ fn a_start_that_cannot_read_every_row_skips_the_sweep_of_files_no_row_names() {
     for damage in ["state = 'LATER'", "size = 'many'"] {
         let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
         t.wait_steady();
-        t.put("S/c.cbz", b"uploaded");
+        // The provider takes no call from here on: no write leaves, whatever the worker
+        // does at a start before its gate is set, and no echo comes.
         t.gate(false);
-        for name in ["a", "b"] {
+        t.fake.throttle_for(Duration::from_secs(3600));
+        let stop = |t: &mut T| {
+            t.stop();
+            // Its worker may still be saving a row: the store is gone when nothing of it
+            // holds the provider any more.
+            wait_until("the store to be gone", || Arc::strong_count(&t.fake) == 1);
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|name| {
             let w = deferred(ocr(), Mode::CreateNew);
-            t.publish(&format!("S/{name}.mokuro"), name.as_bytes(), w);
-        }
-        let id = |dest: &str| {
-            let ob = t.s().outbox();
-            ob.iter().find(|o| o.dest == dest).unwrap().id.to_string()
+            let p = t.publish(&format!("S/{name}.mokuro"), name.as_bytes(), w);
+            p.op.unwrap().0.to_string()
+        });
+        stop(&mut t);
+        let sql = |sql: &str| {
+            let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+            db.busy_timeout(WAIT).unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
         };
-        let (a, b, c) = (id("S/a.mokuro"), id("S/b.mokuro"), id("S/c.cbz"));
-        t.stop();
-        let sql = format!("UPDATE outbox SET {damage} WHERE dest = 'S/a.mokuro'");
-        assert_eq!(t.state_db().execute(&sql, []).unwrap(), 1);
+        sql("UPDATE outbox SET state = 'COMMITTED' WHERE dest = 'S/c.mokuro'");
+        sql(&format!(
+            "UPDATE outbox SET {damage} WHERE dest = 'S/a.mokuro'"
+        ));
         std::fs::write(t.outbox_dir().join("9999"), b"no row").unwrap();
-        let files = |t: &T| {
-            let mut f: Vec<String> = std::fs::read_dir(t.outbox_dir())
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            f.sort();
-            f
-        };
         // A row of a later version is passed over, and the others are read: the uploaded
         // write's bytes go. A row the table cannot give stops the reading: none goes.
-        let mut want = vec![a.clone(), b.clone(), "9999".to_string()];
+        let mut want = vec![a, b.clone(), "9999".to_string()];
         if damage.starts_with("size") {
-            want.push(c.clone());
+            want.push(c);
         }
         want.sort();
-        assert!(files(&t).contains(&c), "{damage}");
         t.start();
-        assert_eq!(files(&t), want, "{damage}");
-        t.stop();
+        assert_eq!(t.outbox_names(), want, "{damage}");
+        stop(&mut t);
         // Read in full again, the start sweeps as ever.
-        t.state_db()
-            .execute("DELETE FROM outbox WHERE dest = 'S/a.mokuro'", [])
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db.execute("DELETE FROM outbox WHERE dest = 'S/a.mokuro'", [])
             .unwrap();
+        drop(db);
         t.start();
-        assert_eq!(files(&t), vec![b.clone()], "{damage}");
+        assert_eq!(t.outbox_names(), [b], "{damage}");
     }
 }

@@ -88,7 +88,6 @@ fn local_store_round_trip_through_shim() {
         mode: Mode::CreateNew,
         origin: Origin::Admin,
         durability: Durability::Sync,
-        ocr_result: false,
     };
     fs::publish(&staged, &dest, &intent).unwrap();
     assert!(!staged.exists());

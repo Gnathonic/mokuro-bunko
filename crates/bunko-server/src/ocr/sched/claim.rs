@@ -3,7 +3,6 @@
 //! (earliest-finish, warm sessions, backoffs, autobench gating), phase C takes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bunko_core::generations::Generation;
@@ -352,34 +351,12 @@ impl Scheduler {
                 vol.rows.retain(|g| *g != job.gid);
                 vol.outdated.retain(|g| *g != job.gid);
             }
-            if vol.rows.is_empty()
-                && !vol.upgrade
-                && vol.skipped.is_empty()
-                && vol.blocked.is_empty()
-            {
+            if vol.rows.is_empty() && !vol.upgrade && vol.skipped.is_empty() {
                 self.owed.volumes.remove(&*job.rel);
                 self.volumes_started.remove(&*job.rel);
                 self.note_finished(&job.rel);
             }
         }
-    }
-
-    /// The cloud library has refused this job's file for good: it waits for the admin
-    /// ([`Self::retry_failed`]), neither owed nor done.
-    fn block_candidate(&mut self, job: &Job, (dest, error): (PathBuf, String)) {
-        if let Some(vol) = self.owed.volumes.get_mut(&*job.rel) {
-            let outdated = !job.upgrade && vol.outdated.contains(&job.gid);
-            vol.blocked.push(crate::ocr::owed::Blocked {
-                row: job.gid.clone(),
-                upgrade: job.upgrade,
-                outdated,
-                dest,
-                error,
-            });
-        }
-        self.forget_candidate(job);
-        self.bump();
-        self.bump_page();
     }
 
     /// Volume `rel` owes nothing any more: kept a day for the queue file v2's `done`
@@ -1291,12 +1268,6 @@ impl Scheduler {
                 self.forget_candidate(&job);
                 continue;
             }
-            if let Some(refusal) =
-                crate::ocr::owed::blocked_by(&library, &job.rel, &row, job.upgrade, probe)
-            {
-                self.block_candidate(&job, refusal);
-                continue;
-            }
             if !self.may_retry_on(&pid, &job) {
                 continue;
             }
@@ -1357,14 +1328,10 @@ impl Scheduler {
             let probe = probe
                 .as_deref()
                 .map(|u| u as &dyn crate::ocr::owed::UpgradeProbe);
-            if !crate::ocr::owed::still_owed_with(&library, &job.rel, &row, job.upgrade, probe) {
-                self.forget_candidate(job);
-                continue;
+            if crate::ocr::owed::still_owed_with(&library, &job.rel, &row, job.upgrade, probe) {
+                return true;
             }
-            match crate::ocr::owed::blocked_by(&library, &job.rel, &row, job.upgrade, probe) {
-                Some(refusal) => self.block_candidate(job, refusal),
-                None => return true,
-            }
+            self.forget_candidate(job);
         }
         false
     }

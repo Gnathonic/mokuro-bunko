@@ -51,8 +51,6 @@ struct Server {
     busy: Mutex<BTreeMap<String, usize>>,
     recompile: AtomicBool,
     seq: AtomicUsize,
-    /// Runs before a submission is merged.
-    on_call: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Server {
@@ -94,10 +92,6 @@ impl CloudHooks for Server {
     fn ocr_discarded(&self, _path: &Path) {}
 
     fn series_submission(&self, dir: &Path, bytes: &[u8]) -> SubmissionResult {
-        let on_call = self.on_call.lock().clone();
-        if let Some(f) = on_call {
-            f();
-        }
         let series = Self::series_of(dir);
         let parsed: Option<Map<String, Value>> = serde_json::from_slice(bytes).ok();
         self.calls.lock().push(Call {
@@ -192,7 +186,6 @@ impl T {
             busy: Mutex::new(busy.iter().map(|(k, n)| (k.to_string(), *n)).collect()),
             recompile: AtomicBool::new(true),
             seq: AtomicUsize::new(0),
-            on_call: Mutex::default(),
         });
         let mut t = T {
             tmp,
@@ -733,59 +726,5 @@ fn a_compile_overwrites_a_foreign_catalog_json() {
     fs::publish(&tmp, &dest, &w).unwrap();
     t.idle();
     assert_eq!(t.remote_json("catalog.json")["from"], "bunko");
-    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
-}
-
-/// A compile is saved, and not yet in the index, when the worker comes round. Sent then, it
-/// met the reader's version and was merged, but its late marker made the merge's own
-/// compile look older than that version: it was dropped, and Bunko's facts never landed.
-#[test]
-fn a_compile_is_not_sent_before_the_index_shows_it() {
-    let t = T::new(FakeBackend::onedrive_like(), &[("S/v.cbz", b"zip")]);
-    t.adopted();
-    let mine = json!({"tag": "Bunko"}).as_object().unwrap().clone();
-    t.server.facts.lock().insert("S".into(), mine);
-    let reader = series("2026-03-01T00:00:00.000Z", json!({"unit": "chapters"}));
-    t.fake
-        .reader_put(&format!("{FOLDER}/S/series.json"), &reader);
-    let src = t.tmp.path().join("compiled");
-    std::fs::write(&src, b"{\"tag\":\"Bunko\"}").unwrap();
-    // The write stops half way until the worker has looked for work a few times; were it sent
-    // by then, it goes on while the merge of the two versions runs.
-    let (merging, written) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    *t.server.on_call.lock() = Some({
-        let (merging, written) = (merging.clone(), written.clone());
-        Arc::new(move || {
-            merging.store(true, Ordering::Release);
-            wait_until("the write", || written.load(Ordering::Acquire));
-        })
-    });
-    let (store, once) = (Arc::downgrade(t.s()), AtomicBool::new(false));
-    t.s().set_failpoint(Some(Arc::new(move |at: &str| {
-        if at == "SAVED" && !once.swap(true, Ordering::AcqRel) {
-            let s = store.upgrade().unwrap();
-            let n = s.worker_rounds();
-            wait_until("the worker", || {
-                s.wake_worker();
-                s.worker_rounds() > n + 5 || merging.load(Ordering::Acquire)
-            });
-        }
-        false
-    })));
-    let w = WriteIntent::new(
-        Mode::Replace { base: None },
-        Origin::Compiler,
-        Durability::Deferred,
-    );
-    fs::publish(&src, t.abs("S/series.json"), &w).unwrap();
-    written.store(true, Ordering::Release);
-    t.idle();
-    let remote = t.remote_json("S/series.json");
-    assert_eq!(remote["unit"], "chapters");
-    assert_eq!(remote["tag"], "Bunko");
-    assert_eq!(t.server.calls().len(), 1);
     assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
 }

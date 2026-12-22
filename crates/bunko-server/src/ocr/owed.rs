@@ -36,8 +36,6 @@ pub struct OwedVolume {
     /// lacks (never a failure, no record).
     pub skipped: Vec<Arc<str>>,
     pub missing_pages: i64,
-    /// OCR the cloud library has refused for good ([`refused_at`]): neither owed, nor done.
-    pub blocked: Vec<Blocked>,
     /// The primary row is owed a generation upgrade (generate, then swap).
     pub upgrade: bool,
     /// The metadata cache's page count, else the zip directory's own.
@@ -46,24 +44,6 @@ pub struct OwedVolume {
     /// once a processor of an older release needed them (`machine_reads`). Read on a
     /// helper thread on a remote store; a walk keeps them while the version stays.
     pub page_suffixes: Option<(Stamp, PageSuffixes)>,
-}
-
-/// A row's OCR ran, and the provider refused its file for good. It is not run again until
-/// the admin retries that volume ([`bunko_store::LibraryStore::release_refused`]), or
-/// something else was written there.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Blocked {
-    /// The row's id.
-    pub row: Arc<str>,
-    /// It is the row's upgrade.
-    pub upgrade: bool,
-    /// The row's file was Bunko's own at an older revision ([`OwedVolume::outdated`]): when
-    /// released, it is owed as that replacement again.
-    pub outdated: bool,
-    /// The file the provider refused, as the look that found the refusal named it.
-    pub dest: PathBuf,
-    /// The provider's answer.
-    pub error: String,
 }
 
 /// What a volume's zip directory says about its page formats.
@@ -197,23 +177,6 @@ pub trait UpgradeProbe: Send + Sync {
     fn layer_outdated(&self, _cbz: &Path, _row: &Generation) -> bool {
         false
     }
-    /// The file the volume's upgrade is written to: its main sidecar.
-    fn upgrade_dest(&self, cbz: &Path, _rel: &str) -> Option<PathBuf> {
-        sidecar::sibling(cbz, ".mokuro")
-    }
-}
-
-/// The provider's answer to the OCR result for exactly this file, if it refused one for
-/// good and that still stands ([`bunko_store::LibraryStore::refused`]). Always `None` for a
-/// library on this disk.
-pub fn refused_at(sidecar: &Path) -> Option<String> {
-    bunko_store::store_for(sidecar)?.refused(sidecar)
-}
-
-/// The refusal of exactly this file ([`Blocked::dest`]) no longer stands: `true` when the
-/// store has changed it on record ([`bunko_store::LibraryStore::release_refused`]).
-pub fn release_at(sidecar: &Path) -> std::io::Result<bool> {
-    bunko_store::store_for(sidecar).map_or(Ok(false), |s| s.release_refused(sidecar))
 }
 
 /// `missing_generations(cbz)` with the missing-pages rule. None when nothing is owed.
@@ -306,24 +269,6 @@ fn compute_in(
             owed.retain(|r| r.primary);
         }
     }
-    // Taken out of what is owed only now: a refused primary is not a primary that is done
-    // (`primary_done`), so nothing is built on it.
-    let mut blocked = Vec::new();
-    owed.retain(|r| {
-        let refused = listed_sidecar_paths_in(cbz, &r.sidecar_suffix(), names)
-            .and_then(|(plain, _)| Some((refused_at(&plain)?, plain)));
-        let Some((error, dest)) = refused else {
-            return true;
-        };
-        blocked.push(Blocked {
-            row: Arc::from(r.id.as_str()),
-            upgrade: false,
-            outdated: outdated.iter().any(|id| **id == *r.id),
-            dest,
-            error,
-        });
-        false
-    });
     outdated.retain(|id| owed.iter().any(|r| *r.id == **id));
     let mut wants_upgrade = false;
     if let Some(probe) = upgrade
@@ -333,22 +278,8 @@ fn compute_in(
         // While judged, a case merge leaves the volume alone.
         let _judging = super::busy::judging(cbz);
         wants_upgrade = probe.wants_upgrade(cbz, &rel);
-        if wants_upgrade
-            && let Some(primary) = enabled.iter().find(|r| r.primary)
-            && let Some(dest) = probe.upgrade_dest(cbz, &rel)
-            && let Some(error) = refused_at(&dest)
-        {
-            wants_upgrade = false;
-            blocked.push(Blocked {
-                row: Arc::from(primary.id.as_str()),
-                upgrade: true,
-                outdated: false,
-                dest,
-                error,
-            });
-        }
     }
-    if owed.is_empty() && skipped.is_empty() && blocked.is_empty() && !wants_upgrade {
+    if owed.is_empty() && skipped.is_empty() && !wants_upgrade {
         return None;
     }
     let mtime = meta
@@ -364,7 +295,6 @@ fn compute_in(
         outdated,
         skipped,
         missing_pages,
-        blocked,
         upgrade: wants_upgrade,
         pages: None,
         page_suffixes: None,
@@ -606,26 +536,6 @@ pub fn still_owed_with(
     } else {
         !row_done(&cbz, row, None) || probe.is_some_and(|p| p.layer_outdated(&cbz, row))
     }
-}
-
-/// The file this job would write and the provider's answer, when it is one it refused for
-/// good ([`refused_at`]): the claim's own look, as [`still_owed_with`] is, after a walk that
-/// may be older than the refusal.
-pub fn blocked_by(
-    library: &Path,
-    rel: &str,
-    row: &Generation,
-    upgrade: bool,
-    probe: Option<&dyn UpgradeProbe>,
-) -> Option<(PathBuf, String)> {
-    let cbz = library.join(rel);
-    let dest = match (upgrade, probe) {
-        (false, _) => listed_sidecar_paths(&cbz, &row.sidecar_suffix())?.0,
-        (true, Some(probe)) => probe.upgrade_dest(&cbz, rel)?,
-        (true, None) => sidecar::sibling(&cbz, ".mokuro")?,
-    };
-    let error = refused_at(&dest)?;
-    Some((dest, error))
 }
 
 /// A case merge journal group is open on `cbz` (or its folder) on a remote store

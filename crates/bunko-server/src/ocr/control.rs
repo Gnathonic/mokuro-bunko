@@ -1340,7 +1340,7 @@ impl OcrControl {
             .as_ref()
             .is_some_and(|h| !h.is_finished());
         let counts = self.ask_blocking(Duration::from_secs(2), |s| {
-            (s.pending_jobs().len(), s.failed_list().len())
+            (s.pending_jobs().len(), s.failures.len())
         });
         let backend = self.0.core.config.read().ocr.backend.clone();
         match counts {

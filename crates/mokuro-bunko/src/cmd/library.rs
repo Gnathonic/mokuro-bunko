@@ -1333,7 +1333,7 @@ mod tests {
     /// An index file larger than its contents says so, and when it shrinks.
     #[test]
     fn the_disk_reads_as_a_line() {
-        let d = json!({
+        let mut d = json!({
             "total_bytes": 10_737_418_240u64, "free_bytes": 268_435_456u64,
             "floor_bytes": 536_870_912u64, "state": "low",
             "detail": "Less than 512.0 MiB is free.",
@@ -1349,6 +1349,18 @@ mod tests {
             disk_line(&d).unwrap(),
             "Disk:    low (256.0 MiB free of 10.0 GiB, 512.0 MiB kept free); small files 0 B of 512.0 MiB, archives 1.0 GiB of 1.5 GiB, archive directories 1.0 MiB of 204.8 MiB, index 4.0 MiB, uploads 0 B of 1.5 GiB: Less than 512.0 MiB is free."
         );
+        // An outbox folder read in part, or not at all, says so.
+        d["parts"]["outbox"] =
+            json!({"bytes": 1024, "budget_bytes": 1_610_612_736u64, "listed": "partial"});
+        let line = disk_line(&d).unwrap();
+        assert!(
+            line.contains("uploads at least 1.0 KiB of 1.5 GiB"),
+            "{line}"
+        );
+        d["parts"]["outbox"] =
+            json!({"bytes": null, "budget_bytes": 1_610_612_736u64, "listed": "unreadable"});
+        let line = disk_line(&d).unwrap();
+        assert!(line.contains("uploads unknown of 1.5 GiB"), "{line}");
         assert_eq!(disk_line(&Value::Null), None);
     }
 

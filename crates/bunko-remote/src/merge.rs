@@ -2870,7 +2870,6 @@ impl<B: Backend> RemoteStore<B> {
             }
             o.dest = dest;
             o.parent_pid = self.core.parent_pid_of(&o.dest);
-            o.staging = true;
             if self.core.save_op(&o).is_ok()
                 && let Err(e) = self.core.stage_deferred(o)
             {

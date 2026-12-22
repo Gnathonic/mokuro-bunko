@@ -2,7 +2,6 @@
 //! hand-off, returned claims and the download breaker, WebDAV arrivals and removals.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use bunko_sched::breaker::{
     DOWNLOAD_RETURN_LIMIT, DownloadBreaker, JobReturns, return_counts_for_job,
@@ -166,16 +165,8 @@ impl Scheduler {
     /// An admin's "retry": drop the failure records of `rel` (every row's, any case) or
     /// of every volume, so they are offered again at once, parked or not. Returns how
     /// many volumes it cleared.
-    ///
-    /// What the cloud library refused for good is released only by the retry of that one
-    /// volume, on record before this returns ([`Self::release_blocked`]); a retry of every
-    /// volume leaves those as they are.
-    pub fn retry_failed(&mut self, rel: Option<&str>) -> std::io::Result<usize> {
+    pub fn retry_failed(&mut self, rel: Option<&str>) -> usize {
         let wanted = rel.map(bunko_library::pyunicode::casefold);
-        let unblocked = match rel {
-            Some(rel) => self.release_blocked(rel)?,
-            None => Default::default(),
-        };
         let keys: Vec<String> = self
             .failures
             .keys()
@@ -186,7 +177,8 @@ impl Scheduler {
             })
             .cloned()
             .collect();
-        let mut volumes: std::collections::HashSet<(String, String)> = unblocked;
+        let mut volumes: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for key in &keys {
             if let Some(record) = self.failures.shift_remove(key) {
                 let field = |k: &str| {
@@ -201,8 +193,6 @@ impl Scheduler {
         }
         if !keys.is_empty() {
             self.save_failures();
-        }
-        if !volumes.is_empty() {
             self.log(format!(
                 "Cleared the OCR failures of {} volume(s) ({}): retry asked by an admin",
                 volumes.len(),
@@ -214,80 +204,7 @@ impl Scheduler {
                 self.start_scan();
             }
         }
-        Ok(volumes.len())
-    }
-
-    /// [`Self::retry_failed`]'s part in the library's store: the refusals that block the
-    /// volume `rel`. `rel` is only compared with the names of the blocked volumes: whatever
-    /// names none of them, or two that differ in case only, changes nothing and is looked up
-    /// nowhere. What is released are the files those blocks name, each only when the store
-    /// says it did, and exactly those jobs are owed again (the replacement of an outdated
-    /// layer as that). A walk that started before this is not published. The volume, as
-    /// `(series, volume)`, if anything was released; an error if nothing was for one.
-    fn release_blocked(
-        &mut self,
-        rel: &str,
-    ) -> std::io::Result<std::collections::HashSet<(String, String)>> {
-        let fold = bunko_library::pyunicode::casefold;
-        let want = fold(rel);
-        let mut named = self
-            .owed
-            .volumes
-            .iter()
-            .filter(|(k, v)| !v.blocked.is_empty() && fold(k) == want)
-            .map(|(k, _)| k.clone());
-        let (Some(key), None) = (named.next(), named.next()) else {
-            return Ok(Default::default());
-        };
-        let order: Vec<Arc<str>> =
-            bunko_core::generations::enabled_generations(&self.settings.rows)
-                .map(|r| Arc::from(r.id.as_str()))
-                .collect();
-        let Some(vol) = self.owed.volumes.get_mut(&key) else {
-            return Ok(Default::default());
-        };
-        let (mut released, mut failed) = (false, None);
-        for b in std::mem::take(&mut vol.blocked) {
-            // A row that is off by now runs nothing.
-            let done = order.contains(&b.row)
-                && crate::ocr::owed::release_at(&b.dest).unwrap_or_else(|e| {
-                    failed = Some(e);
-                    false
-                });
-            if !done {
-                vol.blocked.push(b);
-                continue;
-            }
-            released = true;
-            if b.upgrade {
-                vol.upgrade = true;
-                continue;
-            }
-            if b.outdated && !vol.outdated.contains(&b.row) {
-                vol.outdated.push(b.row.clone());
-            }
-            if !vol.rows.contains(&b.row) {
-                vol.rows.push(b.row);
-            }
-        }
-        vol.rows
-            .sort_by_key(|id| order.iter().position(|o| o == id));
-        if !released {
-            return failed.map_or_else(|| Ok(Default::default()), Err);
-        }
-        if let Some(e) = failed {
-            self.log(format!(
-                "{key}: not every refused OCR result could be released: {e}"
-            ));
-        }
-        // A walk already on its way judged the volume before this: its result is not
-        // published, and the walk runs again (`walked`).
-        if self.walking {
-            self.walk_epoch += 1;
-            self.walk_cancel.cancel();
-        }
-        let job = Job::new(&key, "");
-        Ok([(job.series().to_string(), job.volume().to_string())].into())
+        volumes.len()
     }
 
     /// `release_ocr_job`: give the claim back, recording nothing.

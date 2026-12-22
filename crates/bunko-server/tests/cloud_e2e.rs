@@ -16,7 +16,6 @@ use bunko_core::Config;
 use bunko_core::config::LibraryBackend;
 use bunko_remote::Backend as _;
 use bunko_remote::fake::FakeBackend;
-use bunko_server::admin::ocr::OcrAdmin as _;
 use bunko_server::app::{ServeOptions, Services, start_library_services};
 use tokio_util::sync::CancellationToken;
 
@@ -649,101 +648,5 @@ async fn ocr_running_turns_the_cloud_feed_to_its_active_interval() {
         || node(&fake, "Series/Vol 2.mokuro").is_some(),
     )
     .await;
-    server.stop().await;
-}
-
-/// The provider refuses every sidecar and every `series.json` for good. The scans that
-/// follow do not run the OCR again (`series.json` is sent again on each pass, as ever). The admin's retry of all failures leaves the volume
-/// waiting; the retry of that one volume runs its OCR again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refused_ocr_is_not_run_again_until_the_admin_asks() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("storage");
-    let fake = fake_library();
-    let refuse = |e: Option<bunko_remote::BErr>| {
-        for ending in [".mokuro", "series.json"] {
-            fake.refuse_uploads(ending, e.clone());
-        }
-    };
-    refuse(Some(bunko_remote::BErr::Fatal("no access".into())));
-    let opts = ServeOptions {
-        library_policy: Some(bunko_library::DebouncePolicy {
-            debounce: Duration::from_millis(100),
-            startup_delay: Duration::from_millis(50),
-            ..Default::default()
-        }),
-        ..options()
-    };
-    let server = Server::start_with(&base, &fake, Some(quick), |_| {}, opts).await;
-    let store = server.store();
-    let refused = |dest: &str| -> Vec<u64> {
-        let ob = store.outbox().into_iter();
-        ob.filter(|o| o.state == "FAILED" && o.dest == dest)
-            .map(|o| o.id)
-            .collect()
-    };
-    let ocr = || refused("Series/Vol 2.mokuro");
-    eventually("both refused", Duration::from_secs(30), || {
-        !ocr().is_empty()
-            && !refused("Series/series.json").is_empty()
-            && node(&fake, "Series/Vol 1.webp").is_some()
-            && node(&fake, "Series/Vol 2.webp").is_some()
-    })
-    .await;
-    // Whole scans that started after now: what they made of the volume.
-    let scans = async || {
-        let sched = &server.services.ocr;
-        let from = sched.ask(|s| s.walks).await.unwrap();
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            let (walks, waits) = sched
-                .ask(|s| {
-                    s.start_walk();
-                    let vol = s.owed.volumes.get("Series/Vol 2.cbz");
-                    let waits = vol.is_some_and(|v| v.rows.is_empty() && v.blocked.len() == 1);
-                    (s.walks, waits && s.claims.is_empty())
-                })
-                .await
-                .unwrap();
-            if walks >= from + 3 {
-                return waits;
-            }
-            assert!(Instant::now() < until, "no more scans");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    assert!(scans().await, "read again");
-    let kept = ocr();
-    assert!(scans().await, "read again");
-    assert_eq!(ocr(), kept, "read again");
-
-    refuse(None);
-    let retry = |body: serde_json::Value| {
-        let ocr = server.services.ocr.clone();
-        bunko_core::mem::spawn_blocking(move || {
-            let path = ["ocr", "failures", "retry"];
-            let c = Config::default();
-            ocr.other(&c, &http::Method::POST, &path, "", &body)
-        })
-    };
-    // The retry of every failure is the base's: no failure is on record, the refusal stays.
-    let (_, answer) = retry(serde_json::json!({}))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(answer["cleared"], 0, "{answer}");
-    let one = serde_json::json!({"volume": "Series/Vol 2.cbz"});
-    let (_, answer) = retry(one).await.unwrap().unwrap().unwrap();
-    assert_eq!(answer["cleared"], 1, "{answer}");
-    eventually("the OCR in the cloud", Duration::from_secs(30), || {
-        node(&fake, "Series/Vol 2.mokuro").is_some()
-    })
-    .await;
-    eventually("series.json in the cloud", Duration::from_secs(30), || {
-        node(&fake, "Series/series.json").is_some()
-    })
-    .await;
-    assert_eq!(ocr(), kept, "the refused result is kept as it was");
     server.stop().await;
 }

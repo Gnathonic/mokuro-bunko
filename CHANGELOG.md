@@ -3,20 +3,11 @@
 ## [Unreleased]
 
 ### Fixed
-- **A volume whose OCR the library refuses for good is no longer read over and over.** When
-  a library would not take the text of a volume (a folder Bunko may not write to, a name
-  it does not allow), every scan ran the same OCR again and kept one more copy. The volume
-  is now listed with the failed ones, with the library's answer. Once the cause is fixed, a
-  retry of that one volume runs its OCR again, for now through the API
-  (`POST /api/ocr/failures/retry` with the volume); **Retry failed volumes** leaves it
-  waiting.
 - The outbox figure of the storage API and of `mokuro-bunko library status` counts every
   file in the outbox folder. It left out the copies of uploaded and refused files. A folder
   that cannot be read is given as unknown, not as empty.
 - A start that cannot read all records of the outbox skips the sweep of files no record
   names, instead of deleting them.
-- A `series.json` that a reader and Bunko wrote at almost the same moment could keep only
-  the reader's details until Bunko next had something to write there.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

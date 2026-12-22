@@ -49,12 +49,6 @@
 //! Status file's is dropped (its writer writes it again), any other is a `lost-write`
 //! conflict.
 //!
-//! **Refused OCR results.** An OCR result the provider refused for good stands for its file
-//! until a later operation of Bunko commits there or the admin retries that volume
-//! (`Op::refused`). While it stands, the OCR is not run again
-//! ([`bunko_store::LibraryStore::refused`]). The row and its bytes stay, as those of every
-//! refused write.
-//!
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
 //! root `.mokuro-queue.json` (a 0.8 pre-release's status writer; queue file v2 writes
 //! none) are dropped whatever their state, with the conflicts they left: none is ever
@@ -199,14 +193,6 @@ impl OpState {
     }
 }
 
-/// `Op::extra` of a write whose bytes an OCR job made (an OCR result, an upgrade's). A row
-/// without it (from before this mark) is never taken for a refusal that stands.
-pub(crate) const OCR_RESULT: &str = "ocr";
-/// `Op::extra` of a refused OCR result that no longer stands for its file: a later
-/// operation of this Bunko there committed, or the admin asked for another try. The row
-/// and its bytes stay as they are.
-const RELEASED: &str = "released";
-
 fn origin_str(o: &Origin) -> String {
     match o {
         Origin::Compiler => "compiler".into(),
@@ -264,16 +250,12 @@ pub(crate) struct Op {
     pub created_at: i64,
     /// Not persisted: a Sync op found UPLOADING at startup is only looked up.
     pub reconcile_only: bool,
-    /// Not persisted: saved, and not marked in the index yet ([`Core::stage_deferred`]).
-    /// The worker leaves it: a marker set after the op was sent would never be cleared.
-    pub staging: bool,
     /// Not persisted: overwrites of foreign versions so far.
     pub overwrites: u32,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
     pub group: Option<String>,
-    /// The merge step's own fields (JSON, `merge.rs`). On a write outside a merge:
-    /// [`OCR_RESULT`] or [`RELEASED`].
+    /// The merge step's own fields (JSON, `merge.rs`).
     pub extra: Option<String>,
 }
 
@@ -307,7 +289,6 @@ impl Op {
             superseded_pid: None,
             created_at: now_ms(),
             reconcile_only: false,
-            staging: false,
             overwrites: 0,
             group: None,
             extra: None,
@@ -329,15 +310,6 @@ impl Op {
         self.kind == OpKind::Put
             && self.durability == Durability::Deferred
             && matches!(self.origin, Origin::Compiler | Origin::Status)
-    }
-
-    /// An OCR result (marked so when it was staged, [`OCR_RESULT`]) the provider refused
-    /// for good; nothing has overtaken it or released it since ([`RELEASED`]).
-    fn refused(&self) -> bool {
-        self.group.is_none()
-            && self.kind == OpKind::Put
-            && self.state == OpState::Failed
-            && self.extra.as_deref() == Some(OCR_RESULT)
     }
 
     fn series_compile(&self) -> bool {
@@ -515,16 +487,6 @@ fn last_name(rel: &RelPath) -> &str {
 
 fn under(rel: &RelPath, dir: &RelPath) -> bool {
     rel.segments().starts_with(dir.segments())
-}
-
-/// The worker may take `o` now, as far as `o` itself says: an interrupted Sync op to look
-/// up, a replace that still has the old version to remove, or a Deferred op that is live
-/// and staged in full (not [`Op::staging`]). Never a merge's step.
-fn takeable(o: &Op) -> bool {
-    o.group.is_none()
-        && (o.reconcile_only
-            || o.state == OpState::SupersedeOld
-            || (o.durability == Durability::Deferred && o.state.live() && !o.staging))
 }
 
 fn rebase_rel(rel: &RelPath, from: &RelPath, to: &RelPath) -> Option<RelPath> {
@@ -719,7 +681,6 @@ impl<B: Backend> Core<B> {
                         superseded_pid: sp,
                         created_at: created,
                         reconcile_only: false,
-                        staging: false,
                         overwrites: 0,
                         group,
                         extra,
@@ -998,18 +959,7 @@ impl<B: Backend> Core<B> {
     /// under the same lock: it is then left superseded, never saved again. Saved again,
     /// it came back without its bytes, and failed at UPLOADING for good ("the staged
     /// bytes cannot be read", attempts 0).
-    pub(crate) fn stage_deferred(&self, op: Op) -> io::Result<Op> {
-        let id = op.id;
-        let staged = self.mark_staged(op);
-        // After an error too: the op is in the outbox, and is sent.
-        if let Some(o) = self.ops.lock().get_mut(&id) {
-            o.staging = false;
-        }
-        self.wake.notify_one();
-        staged
-    }
-
-    fn mark_staged(&self, mut op: Op) -> io::Result<Op> {
+    pub(crate) fn stage_deferred(&self, mut op: Op) -> io::Result<Op> {
         if op.coalesces() {
             // Taken out of the map under the lock the worker takes an op under: an
             // op is either superseded here or sent, never both (its bytes go with
@@ -1067,98 +1017,8 @@ impl<B: Backend> Core<B> {
         if let Some(c) = change {
             self.emit_changes(&[c]);
         }
+        self.wake.notify_one();
         Ok(op)
-    }
-
-    // ---- refused writes --------------------------------------------------------------------
-
-    /// The refused OCR result that stands for `dest`, if one does. The newest write the
-    /// outbox has there decides; a failed write that is no OCR result of Bunko's (a reader's
-    /// upload the provider refused) changed nothing there and is passed over. A released
-    /// refusal, a write that landed or one on its way end it.
-    fn standing_refusal(&self, dest: &RelPath) -> Option<Op> {
-        let ops = self.ops.lock();
-        let newest = ops
-            .values()
-            .rev()
-            .filter(|o| o.group.is_none() && (o.dest == *dest || o.src.as_ref() == Some(dest)))
-            .find(|o| !(o.state == OpState::Failed && o.extra.is_none()))?;
-        newest.refused().then(|| newest.clone())
-    }
-
-    /// The provider's answer to the OCR result for `dest` it refused for good, while that
-    /// refusal stands.
-    pub(crate) fn refused_ocr(&self, dest: &RelPath) -> Option<String> {
-        self.standing_refusal(dest)
-            .map(|o| o.last_error.unwrap_or_default())
-    }
-
-    /// The refusal of an OCR result that stands for `dest` no longer does. `false`: none
-    /// stands there, or its record is not what was read, and nothing changed. Older refusals
-    /// of the same file go first, so an error leaves the one that stands as it is.
-    pub(crate) fn release_refusal(&self, dest: &RelPath) -> io::Result<bool> {
-        let Some(standing) = self.standing_refusal(dest) else {
-            return Ok(false);
-        };
-        for op in self.refusals(|d| d == dest) {
-            if op.id != standing.id {
-                self.release(&op)?;
-            }
-        }
-        self.release(&standing)
-    }
-
-    /// The refused OCR results at the paths `there`.
-    fn refusals(&self, there: impl Fn(&RelPath) -> bool) -> Vec<Op> {
-        let ops = self.ops.lock();
-        ops.values()
-            .filter(|o| o.refused() && there(&o.dest))
-            .cloned()
-            .collect()
-    }
-
-    /// Mark the refused OCR result `op` as [`RELEASED`]: its row, if that still is this very
-    /// refusal (number, destination, state, mark, maker and bytes), and only then the op map.
-    /// Row and bytes stay. `false`: the row is another by now, and nothing changed.
-    fn release(&self, op: &Op) -> io::Result<bool> {
-        let changed = self.state.with("release", |c| {
-            c.execute(
-                "UPDATE outbox SET resume = ?1 WHERE op_id = ?2 AND dest = ?3 AND state = ?4 \
-                 AND resume = ?5 AND origin = ?6 AND staged IS ?7 AND sha256 IS ?8 \
-                 AND size = ?9",
-                params![
-                    RELEASED,
-                    op.op_id(),
-                    op.dest.to_string(),
-                    OpState::Failed.as_str(),
-                    OCR_RESULT,
-                    origin_str(&op.origin),
-                    op.staged,
-                    op.sha256.map(hex::encode),
-                    op.size as i64,
-                ],
-            )
-        })?;
-        if changed != 1 {
-            return Ok(false);
-        }
-        if let Some(o) = self.ops.lock().get_mut(&op.id)
-            && o.refused()
-        {
-            o.extra = Some(RELEASED.into());
-        }
-        Ok(true)
-    }
-
-    /// An operation of this Bunko commits at the paths `there`: what was refused there
-    /// before is history. One that cannot be marked so (a full disk) stands on: it matters
-    /// only if its file goes missing again, and the admin's retry is there for it.
-    fn outdate_refusals(&self, there: impl Fn(&RelPath) -> bool) {
-        for op in self.refusals(there) {
-            if let Err(e) = self.release(&op) {
-                tracing::warn!(op = op.id, dest = %op.dest, "outbox: an older refusal stands on: {e}");
-            }
-        }
     }
 
     // ---- running ops ------------------------------------------------------------------
@@ -1764,10 +1624,6 @@ impl<B: Backend> Core<B> {
             return Step::Gave(io::Error::other(why));
         }
         if !gone {
-            if op.extra.as_deref() == Some(OCR_RESULT) {
-                // Not the provider's word on the file: the OCR may run again.
-                op.extra = Some(RELEASED.into());
-            }
             return self.give_up(op, why);
         }
         tracing::warn!(op = op.id, dest = %op.dest, "outbox: a write is lost: {why}");
@@ -1975,7 +1831,6 @@ impl<B: Backend> Core<B> {
         if op.series_compile() {
             self.state.resolve_series_create_races(&rel.to_string());
         }
-        self.outdate_refusals(|d| *d == op.dest || *d == rel);
         // Last: whoever waits for the op to stop being live sees all of the above.
         op.state = OpState::Committed;
         op.result_pid = Some(node.pid.clone());
@@ -2219,29 +2074,31 @@ impl<B: Backend> Core<B> {
                 Vec::new()
             })
         };
-        // Pending ops follow the moved path (and, on path-id providers, the pids). Changed
-        // where they are, under `ops`: a copy saved back later would undo what happened to
-        // the op meanwhile (its staging finished, say).
+        // Pending ops follow the moved path (and, on path-id providers, the pids).
         let dest = op.dest.clone();
-        {
-            let mut ops = self.ops.lock();
-            for o in ops.values_mut().filter(|o| o.id != op.id && o.state.live()) {
-                let mut changed = false;
-                if let Some(d) = rebase_rel(&o.dest, src, &dest) {
-                    o.dest = d;
-                    changed = true;
-                }
-                if rebased {
-                    for p in [&mut o.target_pid, &mut o.parent_pid].into_iter().flatten() {
-                        if let Some(np) = rebase_pid(p, old_pid, &node.pid) {
-                            *p = np;
-                            changed = true;
-                        }
+        let follow: Vec<Op> = self
+            .ops
+            .lock()
+            .values()
+            .filter(|o| o.id != op.id && o.state.live())
+            .cloned()
+            .collect();
+        for mut o in follow {
+            let mut changed = false;
+            if let Some(d) = rebase_rel(&o.dest, src, &dest) {
+                o.dest = d;
+                changed = true;
+            }
+            if rebased {
+                for p in [&mut o.target_pid, &mut o.parent_pid].into_iter().flatten() {
+                    if let Some(np) = rebase_pid(p, old_pid, &node.pid) {
+                        *p = np;
+                        changed = true;
                     }
                 }
-                if changed {
-                    let _ = self.persist_op(o);
-                }
+            }
+            if changed {
+                let _ = self.save_op(&o);
             }
         }
         if *src == dest {
@@ -2258,7 +2115,6 @@ impl<B: Backend> Core<B> {
                 is_dir: node.is_dir,
             });
         }
-        self.outdate_refusals(|d| under(d, src) || under(d, &dest));
         op.state = OpState::Committed;
         self.drop_op(op, true);
         self.fail_at("COMMITTED")?;
@@ -2356,7 +2212,6 @@ impl<B: Backend> Core<B> {
                 is_dir,
             });
         }
-        self.outdate_refusals(|d| under(d, &op.dest));
         op.state = OpState::Committed;
         self.drop_op(op, true);
         self.fail_at("COMMITTED")?;
@@ -2430,7 +2285,7 @@ impl<B: Backend> Core<B> {
                     }
                     continue;
                 }
-                if !takeable(o) {
+                if o.durability != Durability::Deferred || !o.state.live() {
                     continue;
                 }
                 if gate && self.deps_done(o, &ops) {
@@ -2467,8 +2322,6 @@ impl<B: Backend> Core<B> {
                 return;
             }
             self.confirm_echoes().await;
-            #[cfg(feature = "testing")]
-            self.rounds.fetch_add(1, Ordering::AcqRel);
             let Ok(next) = self.next_ready() else {
                 return;
             };
@@ -2484,12 +2337,10 @@ impl<B: Backend> Core<B> {
             };
             self.gov.ready(class, self.gov.limits().costs.upload).await;
             let _g = self.exec.lock().await;
-            // Taken under the lock a newer write supersedes under (stage_deferred), and
-            // only if it may still be taken: while this waited, a rename may have put it
-            // back half staged, or something else ended it.
+            // Taken under the lock a newer write supersedes under (stage_deferred).
             let claimed = {
                 let ops = self.ops.lock();
-                let op = ops.get(&id).filter(|o| takeable(o)).cloned();
+                let op = ops.get(&id).cloned();
                 if op.is_some() {
                     self.running.store(id, Ordering::Release);
                 }

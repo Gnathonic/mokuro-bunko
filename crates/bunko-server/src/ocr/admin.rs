@@ -823,9 +823,7 @@ impl OcrAdmin for OcrControl {
         // `POST /api/ocr/failures/retry` (`{"volume": "<series>/<volume>.cbz"}`, or no
         // volume: every one): drop the failure records, so those volumes are tried again
         // at once, parked or not (a failure of the volume itself waits for an archive or
-        // release change otherwise). With a volume, the OCR results the cloud library
-        // refused for good there are released too: that OCR runs again. `cleared` is null
-        // when the scheduler did not answer in time (the retry may still be done).
+        // release change otherwise).
         if path == ["ocr", "failures", "retry"] {
             if *method != Method::POST {
                 return Some(Err(OcrError::not_found()));
@@ -834,16 +832,7 @@ impl OcrAdmin for OcrControl {
                 .get("volume")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let cleared = match ask(self, move |s| s.retry_failed(volume.as_deref())) {
-                Some(Ok(n)) => n,
-                Some(Err(e)) => {
-                    return Some(Err(OcrError::new(
-                        500,
-                        format!("the refused results could not be released: {e}"),
-                    )));
-                }
-                None => return Some(Ok((200, json!({"success": true, "cleared": null})))),
-            };
+            let cleared = ask(self, move |s| s.retry_failed(volume.as_deref())).unwrap_or(0);
             return Some(Ok((200, json!({"success": true, "cleared": cleared}))));
         }
         // 0.7: `GET /api/ocr/install` (where this server's background OCR backend
