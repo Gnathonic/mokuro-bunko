@@ -151,7 +151,7 @@ Why these choices:
   through `/proc/self/fd`; where the kernel refuses either, the error says which and OCR
   with ONNX models is unavailable there, with no fallback), on Windows from
   `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (a portable copy: `data\runtime\onnxruntime\`,
-  through `MOKURO_RUNTIME_CACHE`, which `main` sets) (held open against writes and deletion
+  through `MOKURO_RUNTIME_CACHE`, which `main` sets when that folder can be written) (held open against writes and deletion
   from its digest check until it is loaded, loaded first with `LoadLibraryExW` searching
   only the program's folder and System32 for its C++ runtime DLLs, which the zip bundles
   beside the program). So
