@@ -831,7 +831,7 @@ pub fn health_json(h: &Health) -> Value {
 }
 
 /// `n` bytes for a sentence (KiB, MiB, GiB).
-pub(crate) fn human_bytes(n: u64) -> String {
+pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut x = n as f64;
     let mut u = 0;

@@ -472,7 +472,7 @@ impl Limiter {
 /// The limiter's key for a client: its address as resolved (the socket peer, or what a
 /// trusted proxy says), never a raw header a stranger chose; an IPv6 address by its /64
 /// (one host's share of addresses).
-fn limit_key(client: &Client) -> String {
+pub(super) fn limit_key(client: &Client) -> String {
     let ip = client.ip.parse::<std::net::IpAddr>().unwrap_or(client.peer);
     match ip {
         std::net::IpAddr::V6(v6) => {

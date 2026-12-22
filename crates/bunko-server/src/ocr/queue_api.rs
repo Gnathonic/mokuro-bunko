@@ -217,7 +217,7 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
             };
         }
     };
-    let key = format!("{client_ip}:{}", creds.0);
+    let key = crate::http::limiter::login_key(client_ip, &creds.0);
     if core.dav_limiter.allow(&key).is_err() {
         return Viewer {
             limited: true,

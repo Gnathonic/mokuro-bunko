@@ -3,11 +3,16 @@
 //! register.js routes a 400's `error` to a form field by case-insensitive substring
 //! (`invite`, `username`, `password`), so every message keeps 0.5.2's wording. The mode
 //! and default role are read from the live config on every request.
+//!
+//! Without an invite anyone can make an account, and an account's row stays: the server
+//! makes only so many ([`crate::http::limiter::SignupLimiter`]), and with approval no
+//! more while [`PENDING_MAX`] wait for it.
 
 use super::AccountsDeps;
+use super::setup::limit_key;
 use super::util::{
-    JsonBody, blocking, body_stalled, db_failed, json_error, json_response, options_response,
-    parse_object, read_body, serve_page_json_errors,
+    Client, JsonBody, blocking, body_stalled, db_failed, json_error, json_response,
+    options_response, parse_object, read_body, serve_page_json_errors,
 };
 use axum::Router;
 use axum::body::Body;
@@ -19,8 +24,11 @@ use bunko_db::{
     DbError, INVALID_INVITE_MESSAGE, UserStatus, normalize_role, validate_password,
     validate_username,
 };
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue, header};
 use serde_json::{Value, json};
+
+/// Accounts that may wait for approval at once.
+const PENDING_MAX: u64 = 100;
 
 pub fn routes() -> Router<AccountsDeps> {
     Router::new()
@@ -84,8 +92,45 @@ fn created(message: &str, username: &str, status: &str) -> Response {
     )
 }
 
+/// 429: no more accounts for now; the next one in `retry` seconds.
+fn too_many(retry: u64) -> Response {
+    let wait = match retry.div_ceil(60) {
+        1 => "a minute".to_string(),
+        n => format!("{n} minutes"),
+    };
+    let mut resp = json_error(
+        429,
+        &format!("Too many new accounts right now. Try again in {wait}."),
+    );
+    if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
+/// 429: [`PENDING_MAX`] accounts wait already. It stays so until the owner acts, so the
+/// log says it, once until there is room again.
+fn queue_full(core: &crate::core::Core) -> Response {
+    if core.signup_limiter.queue_filled(true) {
+        tracing::warn!(
+            "Nobody can sign up: {PENDING_MAX} or more accounts wait for approval. \
+             Approve or delete waiting accounts in the admin panel (Accounts), or set \
+             registration.mode to invite meanwhile"
+        );
+    }
+    json_error(
+        429,
+        "Too many accounts are waiting for approval. Try again later.",
+    )
+}
+
 /// `POST /api/register` (§16.2).
-async fn register(State(d): State<AccountsDeps>, headers: HeaderMap, body: Body) -> Response {
+async fn register(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let (mode, default_role) = {
         let c = d.core.config.read();
         (
@@ -136,6 +181,8 @@ async fn register(State(d): State<AccountsDeps>, headers: HeaderMap, body: Body)
     };
 
     let db = d.db.clone();
+    let core = d.core.clone();
+    let address = limit_key(&client);
     let approval = mode == "approval";
     let outcome = blocking(move || -> bunko_db::Result<Result<(), Response>> {
         // 0.5.2's order of refusals: a bad invite, then a taken name. Both are checked
@@ -148,23 +195,39 @@ async fn register(State(d): State<AccountsDeps>, headers: HeaderMap, body: Body)
         if db.username_taken(&username)? {
             return Ok(Err(json_error(409, "Username already exists")));
         }
-        let status = if approval {
-            UserStatus::Pending
-        } else {
-            UserStatus::Active
-        };
+        // An invite is a bound of its own: one code, one account.
+        if invite_code.is_none() {
+            // Asked here so that a full queue costs no password hash; what holds is the
+            // count in the transaction that creates the account.
+            if approval {
+                if db.count_users(Some(UserStatus::Pending))? >= PENDING_MAX {
+                    return Ok(Err(queue_full(&core)));
+                }
+                core.signup_limiter.queue_filled(false);
+            }
+            if let Err(retry) = core.signup_limiter.take(&address) {
+                return Ok(Err(too_many(retry)));
+            }
+        }
         // With an invite: the account and the invite's consumption are one transaction,
         // so of N parallel registrations with one code exactly one gets an account.
         let created = match &invite_code {
             Some(code) => db
-                .create_user_with_invite(&username, &password, code, status, "")
-                .map(|_| ()),
+                .create_user_with_invite(&username, &password, code, UserStatus::Active, "")
+                .map(|(id, _)| Some(id)),
+            None if approval => {
+                db.create_waiting_user(&username, &password, default_role, PENDING_MAX)
+            }
             None => db
-                .create_user(&username, &password, default_role, status, "")
-                .map(|_| ()),
+                .create_user(&username, &password, default_role, UserStatus::Active, "")
+                .map(Some),
         };
+        if invite_code.is_none() && !matches!(created, Ok(Some(_))) {
+            core.signup_limiter.give_back(&address);
+        }
         match created {
-            Ok(()) => Ok(Ok(())),
+            Ok(Some(_)) => Ok(Ok(())),
+            Ok(None) => Ok(Err(queue_full(&core))),
             Err(DbError::Invalid(msg) | DbError::Conflict(msg)) => Ok(Err(json_error(400, &msg))),
             Err(e) => Err(e),
         }
