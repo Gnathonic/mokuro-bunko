@@ -186,7 +186,7 @@
 
   function live(on) {
     $('dash-live').dataset.live = on ? '1' : '0';
-    $('dash-live').textContent = on ? 'live' : 'refreshing every 2 s';
+    $('dash-live').textContent = on ? 'live' : 'refreshing';
   }
 
   // `first`: ms before the first read.

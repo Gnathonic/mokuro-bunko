@@ -155,7 +155,7 @@ async function open(url, api, before) {
             }
         },
         /** The page's time of each request for `at`, in seconds. */
-        when: (at) => page.evaluate((a) => window.net.when.filter(([u]) => u === a).map(([, t]) => t / 1000), at),
+        when: (at) => page.evaluate((a) => window.net.when.filter(([u]) => ('/' + u.split('?')[0]).endsWith(a)).map(([, t]) => t / 1000), at),
         async hide(hidden) {
             await page.evaluate((h) => { window.setHidden(h); document.dispatchEvent(new Event('visibilitychange')); }, hidden);
             await p.idle();
@@ -252,6 +252,52 @@ const tests = {
             assert.equal(await toasts(), shown, `${tab}: leaving it was shown as an error`);
             await p.close();
         }
+    },
+
+    async 'catalog: a series opened again does not show the progress of the last visit'() {
+        const at = '/catalog/api/ocr-status';
+        let answer = (call) => call.json({ active: true, series: 'A', volume: 'V 1', percent: 60 });
+        const p = await open('/catalog', catalog((call) => answer(call)));
+        const badge = () => p.page.evaluate(() => document.querySelector('.volume-card__badge--progress')?.textContent ?? '');
+        await p.page.click('.volume-card[data-series="A"]');
+        await p.page.waitForSelector('.volume-card[data-volume]');
+        await p.pass(1);
+        assert.match(await badge(), /60%/);
+        await p.page.goBack();
+        await p.page.waitForSelector('.volume-card[data-series]');
+        await p.pass(60);
+        answer = (call) => call.hold();
+        await p.page.click('.volume-card[data-series="A"]');
+        await p.page.waitForSelector('.volume-card[data-volume]');
+        assert.equal(await badge(), '');
+        await p.close();
+    },
+
+    async 'admin storage and app log: back at their pace after a long outage'() {
+        let down = false;
+        const answer = (call, value) => (down ? call.json({ error: 'down' }, 503) : call.json(value));
+        const p = await open('/_admin#overview', (call) => call.path === '/_admin/api/storage' && (answer(call, { backend: 'local' }), true));
+        const q = await open('/app/settings/logs', (call) => {
+            if (call.path === '/app/api/info') return call.json({ role: 'processor', nav: [] }), true;
+            if (call.path === '/app/api/logs') return call.json({ dirs: [], files: [{ id: 'a', role: 'r', name: 'A', size: 1 }] }), true;
+            return call.path === '/app/api/logs/tail' && (answer(call, { text: 'log' }), true);
+        });
+        await q.page.check('#log-follow');
+        await Promise.all([p.pass(5), q.pass(5)]);
+        down = true;
+        await Promise.all([p.pass(300, 5), q.pass(300, 5)]);
+        down = false;
+        await Promise.all([p.pass(10), q.pass(10)]);
+        for (const [page, at] of [[p, '/_admin/api/storage'], [q, '/app/api/logs/tail']]) {
+            const times = await page.when(at);
+            assert.ok(times.length > 20, `${at}: ${times.length} reads`);
+            const longest = Math.max(...times.slice(1).map((t, i) => t - times[i]));
+            // At most 10 s, from an answer that comes within the 5 s step its read went out in.
+            assert.ok(longest <= 15, `${at}: waited ${longest} s`);
+        }
+        assert.equal(await q.text('log-text'), 'log');
+        await p.close();
+        await q.close();
     },
 
     async 'admin: a job is followed while the tab is hidden'() {
@@ -538,11 +584,11 @@ const tests = {
             await p.passUntil(() => p.out(at) === 1, 'a read of A that is held', 10);
             const old = p.last(at);
             await pick(p, 'b');
+            await old.closed(); // given up: until the server sees that, it counts as held
             const before = p.count(at);
             await p.pass(0.01, 0.01);
             assert.equal(await text(p), 'log b');
             late(old);
-            await old.closed();
             await p.idle();
             assert.equal(await text(p), 'log b');
             await p.pass(130, 10); // past the old read's limit too
@@ -554,14 +600,15 @@ const tests = {
             await p.pass(0.01, 0.01);
             const first = p.last(at);
             await pick(p, 'b');
+            await first.closed();
             await p.pass(0.01, 0.01);
             const second = p.last(at);
             answer = (call) => call.json({ text: 'log a, new' });
             await pick(p, 'a');
+            await second.closed();
             late(first);
             late(second);
             await p.pass(0.01, 0.01);
-            await Promise.all([first.closed(), second.closed()]);
             await p.idle();
             assert.equal(await text(p), 'log a, new');
             await p.page.uncheck('#log-follow');

@@ -189,7 +189,7 @@
       const ok = await showLog(signal);
       if (!following) mine.stop(); // one read was all
       return ok;
-    }, { every: 3000, first: what ? 0 : 3000, whileHidden: true });
+    }, { every: 3000, first: what ? 0 : 3000, whileHidden: true, maxEvery: 10000 });
   }
 
   function followLogs(on) {

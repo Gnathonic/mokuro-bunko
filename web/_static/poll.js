@@ -1,13 +1,17 @@
-// The one way a page asks the server for something again and again. A page can stay open
-// for weeks, so a bare setInterval is refused in these files (the check is in
-// crates/bunko-server/tests/web_load_order.rs).
+// How the pages' status polls ask the server again and again: the catalog's OCR status,
+// the admin panel's storage, status, processors, utilisation and presets, the app's
+// dashboard and log view. A page can stay open for weeks, so a bare setInterval is
+// refused in these files unless its line says why (the check is in
+// crates/bunko-server/tests/web_load_order.rs); the queue page, the activity panel, the
+// update card and the job and install follows do not use this yet.
 //
 //   const poll = mokuroPoll((signal) => apiGet('/x', signal).then(show), { every: 2000 });
 //   poll.stop();
 //
 // - One request at a time: the next one is timed from the end of the last.
 // - None while the page is hidden; one at once when it is shown again.
-// - After a failure (`run` throws, or answers false) the wait doubles, up to a minute.
+// - After a failure (`run` throws, or answers false) the wait doubles, up to a minute
+//   or `maxEvery`.
 // - Once stopped, never again, also when a request is still out. `run` checks
 //   `poll.stopped` after an await before it touches what a newer poll may own.
 (function () {

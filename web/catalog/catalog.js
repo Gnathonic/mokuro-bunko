@@ -595,6 +595,8 @@ async function openSeries(seriesName, fromPopState) {
         renderBreadcrumb();
         updateToolbarForView();
         window.scrollTo(0, 0);
+        // The status from an earlier visit is not shown again: the poll asks at once.
+        if (Date.now() - lastOcrStatusReceivedAtMs > 2000) ocrStatus = { active: false };
         renderVolumes();
         if (ocrStatusPoll) ocrStatusPoll.now();
 

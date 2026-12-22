@@ -10,10 +10,12 @@
 - **The compose files show how to limit a container's log,** commented out.
 
 ### Fixed
-- **A page left open no longer piles up requests.** The catalog, admin panel and
-  dashboard ask for one status update at a time, pause while the tab is hidden and ask
-  less often while the server does not answer. The catalog's front page no longer waits
-  for OCR progress it does not show.
+- **A page left open piles up fewer requests.** The catalog's OCR status, the admin
+  panel's storage, status and processor cards and the app's dashboard and log view ask
+  for one update at a time, pause while the tab is hidden (the log view goes on while
+  followed) and ask less often while the server does not answer. The admin panel's update
+  check and the job and install progress still poll as before. The catalog's front page
+  no longer waits for OCR progress it does not show.
 - **A queue page in a hidden tab no longer keeps growing** in memory.
 - **The app's log view shows the log you picked.** A slow answer for the log picked before,
   or its error, could replace it.

@@ -130,7 +130,7 @@ function stPoll(p) {
 function startStoragePolling() {
     stopStoragePolling();
     const busy = () => storageState && storageState.connect && ['starting', 'browser', 'paste', 'code', 'checking'].includes(storageState.connect.state);
-    storagePoll = mokuroPoll(loadStorage, { every: () => (busy() ? 1500 : 10000), first: 0 });
+    storagePoll = mokuroPoll(loadStorage, { every: () => (busy() ? 1500 : 10000), first: 0, maxEvery: 10000 });
 }
 
 function stopStoragePolling() {

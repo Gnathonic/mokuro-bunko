@@ -5427,7 +5427,7 @@ function stopUpdatePoll() {
 
 function startStatusRefresh() {
     stopStatusRefresh();
-    statusRefreshPoll = mokuroPoll(loadStatus, { every: 30000, first: 0 });
+    statusRefreshPoll = mokuroPoll(loadStatus, { every: 30000, first: 0, maxEvery: 30000 });
     scheduleUpdatePoll();
 }
 
