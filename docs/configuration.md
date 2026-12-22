@@ -2479,6 +2479,8 @@ location /bunko/ {
     proxy_set_header X-Forwarded-Proto $scheme;
     client_max_body_size 0;
     proxy_request_buffering off;
+    # Or a slow client loses a volume over 1 GiB.
+    proxy_buffering off;
 }
 ```
 

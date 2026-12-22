@@ -27,8 +27,9 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 
 /// The longest silence in the middle of a request body: the figure uploads have always
-/// had. The client is told (408; a WebDAV one gets the answer it always had for a body that
-/// could not be read) and sends it again.
+/// had. The client is told and can send it again: 408, but never to a WebDAV request. There
+/// an upload keeps the 422 it always had for this, and the rest, which had no limit
+/// before, get the 400 of a body that could not be read.
 pub const BODY_STALL: Duration = Duration::from_secs(120);
 
 /// The longest a response may wait for a write to go through. What it is for is a response

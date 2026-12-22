@@ -434,6 +434,11 @@ For production deployments with SSL termination:
            # WebDAV methods
            proxy_http_version 1.1;
            proxy_set_header Connection "";
+
+           # Pass a download on as the client takes it. Otherwise nginx stops
+           # reading a volume over 1 GiB until a slow client has caught up,
+           # and Bunko ends the download.
+           proxy_buffering off;
        }
 
        # Remote OCR processors: see "Remote OCR processors behind a proxy".

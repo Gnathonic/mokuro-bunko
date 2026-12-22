@@ -334,9 +334,12 @@ mod tests {
 
     const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-    /// Everything a server serves, on a library below `dir` with the series `S`, and the
-    /// credentials of its administrator.
-    fn whole_server(dir: &std::path::Path) -> (crate::app::Services, Router, String) {
+    /// Everything a server serves, on a library below `dir` with the series `S`, with
+    /// these accounts (each password is the name with `-password`).
+    fn whole_server(
+        dir: &std::path::Path,
+        accounts: &[(&str, bunko_core::Role)],
+    ) -> (crate::app::Services, Router) {
         let mut config = bunko_core::Config::default();
         config.storage.base_path = dir.join("storage");
         config.registration.mode = "self".into();
@@ -349,17 +352,39 @@ mod tests {
         let series = config.storage.layout().library().join("S");
         let services = crate::app::Services::new(config, None, &opts).unwrap();
         bunko_store::fs::create_dir_all(series).unwrap();
-        let (role, active) = (bunko_core::Role::Admin, bunko_db::UserStatus::Active);
-        services
-            .db
-            .create_user("alice", "alice-password", role, active, "")
-            .unwrap();
+        for (name, role) in accounts {
+            let active = bunko_db::UserStatus::Active;
+            services
+                .db
+                .create_user(name, &format!("{name}-password"), *role, active, "")
+                .unwrap();
+        }
         let app = crate::app::assemble(&services, &opts);
-        let auth = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode("alice:alice-password")
-        };
-        (services, app, auth)
+        (services, app)
+    }
+
+    /// The credentials of an account of [`whole_server`].
+    fn basic(name: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(format!("{name}:{name}-password"))
+    }
+
+    /// The answer to `head` when its body stops coming: after two minutes, and then the
+    /// connection ends.
+    async fn answer_when_stalled(
+        services: &crate::app::Services,
+        app: &Router,
+        head: &str,
+    ) -> String {
+        let (mut client, conn) = connect(app, None);
+        let t0 = tokio::time::Instant::now();
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        ends(client.read_to_end(&mut answer)).await.unwrap();
+        assert_eq!(t0.elapsed().as_secs(), 120, "{head}");
+        conn.await.unwrap();
+        assert_eq!(services.writes.count(), 0, "{head}");
+        String::from_utf8_lossy(&answer).into_owned()
     }
 
     /// A client that sends a request's head and never its body is told so, by every kind
@@ -367,33 +392,32 @@ mod tests {
     /// (which would hold an automatic update, and new OCR work with it, for good).
     #[tokio::test(start_paused = true)]
     async fn a_request_whose_body_never_comes_is_answered_and_let_go() {
+        use bunko_core::Role;
         let dir = tempfile::tempdir().unwrap();
-        let (services, app, auth) = whole_server(dir.path());
+        let accounts = [("alice", Role::Admin), ("box", Role::Processor)];
+        let (services, app) = whole_server(dir.path(), &accounts);
         let admin = format!("{}/api/users", services.core.config.read().admin.path);
-        for (method, path, status) in [
-            ("POST", "/login/api/check", 408),
-            ("POST", "/login/api/token", 408),
-            ("POST", "/api/register", 408),
-            ("POST", admin.as_str(), 408),
-            ("LOCK", "/mokuro-reader/volume-data.json", 400),
-            ("PROPPATCH", "/mokuro-reader/S", 400),
-            ("PUT", "/mokuro-reader/S/series.json", 400),
-            // WebDAV answers as it did before this limit: an upload's answer says that it
-            // can be sent again.
-            ("PUT", "/mokuro-reader/volume-data.json", 422),
-            ("PUT", "/mokuro-reader/S/v.cbz", 422),
+        for (user, method, path, status) in [
+            ("alice", "POST", "/login/api/check", 408),
+            ("alice", "POST", "/login/api/token", 408),
+            ("alice", "POST", "/api/register", 408),
+            ("alice", "POST", admin.as_str(), 408),
+            ("box", "POST", "/_processor/register", 408),
+            // No WebDAV request answers 408. The body could not be read: 400.
+            ("alice", "LOCK", "/mokuro-reader/volume-data.json", 400),
+            ("alice", "PROPPATCH", "/mokuro-reader/S", 400),
+            ("alice", "PUT", "/mokuro-reader/S/series.json", 400),
+            // An upload's answer says that it can be sent again, as it always has.
+            ("alice", "PUT", "/mokuro-reader/volume-data.json", 422),
+            ("alice", "PUT", "/mokuro-reader/S/v.cbz", 422),
         ] {
-            let (mut client, conn) = connect(&app, None);
+            let auth = basic(user);
             let head = format!(
                 "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\n\
                  Origin: http://localhost\r\nDepth: 0\r\nContent-Type: application/json\r\n\
                  Content-Length: 20\r\n\r\nhalf"
             );
-            let t0 = tokio::time::Instant::now();
-            client.write_all(head.as_bytes()).await.unwrap();
-            let mut answer = Vec::new();
-            ends(client.read_to_end(&mut answer)).await.unwrap();
-            let answer = String::from_utf8_lossy(&answer);
+            let answer = answer_when_stalled(&services, &app, &head).await;
             let first = answer.lines().next().unwrap_or_default();
             assert!(
                 first.contains(&format!(" {status} ")),
@@ -403,36 +427,44 @@ mod tests {
                 status != 422 || answer.contains(r#""retry": true"#),
                 "{answer}"
             );
-            assert_eq!(t0.elapsed().as_secs(), 120, "{method} {path}");
-            conn.await.unwrap();
-            assert_eq!(services.writes.count(), 0, "{method} {path}");
         }
     }
 
-    /// A listing whose request body stops coming gets the answer a WebDAV client has
-    /// always had for a body that could not be read, and its connection is let go.
+    /// The same for the setup code a browser on another computer sends to a server that
+    /// has no administrator yet: the page comes back and asks for it again.
     #[tokio::test(start_paused = true)]
-    async fn a_propfind_that_stalls_is_answered_as_ever_and_let_go() {
+    async fn a_setup_code_that_stalls_is_asked_for_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (services, app, auth) = whole_server(dir.path());
-        let (mut client, conn) = connect(&app, None);
+        let (services, app) = whole_server(dir.path(), &[]);
+        let head = "POST /setup/code HTTP/1.1\r\nHost: bunko.example.com\r\n\
+                    Origin: http://bunko.example.com\r\n\
+                    Content-Type: application/x-www-form-urlencoded\r\n\
+                    Content-Length: 16\r\n\r\ncode=";
+        let answer = answer_when_stalled(&services, &app, head).await;
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        assert!(
+            answer.contains("The setup code did not arrive."),
+            "{answer}"
+        );
+    }
+
+    /// A listing whose request body stops coming is answered like one whose body could
+    /// not be read, not with a 408, and its connection is let go.
+    #[tokio::test(start_paused = true)]
+    async fn a_propfind_that_stalls_is_a_bad_request_and_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (services, app) = whole_server(dir.path(), &[("alice", bunko_core::Role::Admin)]);
+        let auth = basic("alice");
         let head = format!(
             "PROPFIND /mokuro-reader/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\n\
              Depth: 1\r\nContent-Type: application/xml\r\nContent-Length: 200\r\n\r\n<D:propfind"
         );
-        let t0 = tokio::time::Instant::now();
-        client.write_all(head.as_bytes()).await.unwrap();
-        let mut answer = Vec::new();
-        ends(client.read_to_end(&mut answer)).await.unwrap();
-        let answer = String::from_utf8_lossy(&answer);
+        let answer = answer_when_stalled(&services, &app, &head).await;
         assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
         assert!(
             answer.contains("could not read the request body"),
             "{answer}"
         );
-        assert_eq!(t0.elapsed().as_secs(), 120);
-        conn.await.unwrap();
-        assert_eq!(services.writes.count(), 0);
     }
 
     /// A response of endless zeros, and whether it was dropped.

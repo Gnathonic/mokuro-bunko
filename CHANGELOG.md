@@ -10,7 +10,11 @@
   disk for it. On Linux, a client that still takes what was sent before gets more time. A
   link slower than that can still be cut off; whether the download then goes on from
   where it stopped is up to the client. This is about whoever is connected to Bunko:
-  behind a proxy, that is the proxy.
+  behind a proxy, that is the proxy. If you copied the nginx settings from the
+  documentation, add `proxy_buffering off;` to the `location` that passes requests to
+  Bunko, or a slow client can lose the download of a volume larger than 1 GiB.
+- **Bunko speaks HTTP/1.1 only.** A proxy that speaks HTTP/2 without TLS (h2c) to Bunko
+  must be set to HTTP/1.1.
 - **WebDAV locks have limits.** A lock ends after a week at most, and one account can no
   longer take all of them. Mokuro Reader uses none.
 
