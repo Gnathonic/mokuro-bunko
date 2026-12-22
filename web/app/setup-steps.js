@@ -140,7 +140,7 @@
       if (s && s.install && s.install.state !== 'running') { clearInterval(timer); timer = null; }
     }
     tick();
-    timer = setInterval(tick, 2000);
+    timer = setInterval(tick, 2000); // interval ok: follows an install to its end
   }
 
   // Wait for `check()` to give a truthy value (every half second, up to `secs`).

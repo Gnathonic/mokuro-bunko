@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+- **The compose file for a processor keeps the backend and models on its volume.** They
+  were inside the container unless `processor.storage` was set, so each new image
+  downloaded them again. A container you already have does not change;
+  [the Docker section](docs/deployment.md#docker) says how to move its storage.
+- **The compose files show how to limit a container's log,** commented out.
+
 ### Fixed
 - **A stalled connection no longer holds up updates for ever.** An update check or a
   download of the program that gets no more data fails and is tried again later. The
@@ -43,6 +50,16 @@
 - **Analytics kept in memory** (when their file cannot be opened) hold their daily and
   hourly figures for a day or two, whatever the retention settings say. They used to
   grow for as long as the server ran. Reading progress is still kept for all of that time.
+- **A page left open piles up fewer requests.** The catalog's OCR status, the admin
+  panel's storage, status and processor cards and the app's dashboard and log view ask
+  for one update at a time and pause while the tab is hidden (the log view goes on while
+  followed). While the server does not answer, the OCR status, the processor cards, the
+  dashboard and the log view ask less often; the storage and status cards keep their
+  usual pace. The admin panel's update check and the job and install progress still poll
+  as before. The catalog's front page no longer waits for OCR progress it does not show.
+- **A queue page in a hidden tab no longer keeps growing** in memory.
+- **The app's log view shows the log you picked.** A slow answer for the log picked before,
+  or its error, could replace it.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

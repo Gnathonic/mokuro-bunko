@@ -764,10 +764,19 @@ and start it with `docker compose -f deploy/docker-compose.processor.yml up -d`.
 `processor serve` installs the backend pack for the GPU the container is given
 (`gpus: all` for NVIDIA, with the container toolkit and a driver 580 or newer;
 `devices: [/dev/kfd, /dev/dri]` for AMD; neither: the CPU), with the models, in
-the background once it runs. Set `processor.storage: /data` in
-`processor.yaml` so later starts and recreated containers reuse them: the
-processor ignores `MOKURO_STORAGE`, and its default storage is under the
-container's home directory, outside the `/data` volume.
+the background once it runs. The compose file keeps them on its volume, in
+`/data/mokuro-bunko-processor` (`XDG_DATA_HOME=/data`), so later starts and
+recreated containers reuse them. The processor ignores `MOKURO_STORAGE`.
+
+A container made from an older copy of that file, without `processor.storage` in
+`processor.yaml`, keeps its storage inside the container: every new image starts
+with an empty one. To move it to the volume, put
+`storage: /data/mokuro-bunko-processor` under `processor:` in `processor.yaml` and
+recreate the container; it downloads the backend and the models once more. Give it
+a folder nothing else uses: at every start a processor empties `work` and
+`archives` in the storage's `.processing` folder. With `storage: /data` there is nothing to do: it wins over
+`XDG_DATA_HOME`. If you mounted a volume at the old place inside the container,
+leave the `XDG_DATA_HOME` line out of your compose file.
 `MOKURO_OCR_BACKEND` (`cpu`, `cuda`, `rocm`) overrides the choice. The password
 can come from the environment instead of the file: `MOKURO_PROCESSOR_PASSWORD`.
 
@@ -1170,6 +1179,13 @@ volumes:
 - On Docker Desktop (Mac, Windows) the container hears nothing of changes made on
   the host: they show at `storage.library.poll.idle_s` (300 s by default). On Linux
   a bind mount passes changes on at once.
+
+Docker keeps a container's whole log unless told otherwise. To limit it, take the
+comment marks off `logging:` in the compose file, or add
+`--log-driver=json-file --log-opt max-size=10m --log-opt max-file=3` to
+`docker run` (on Unraid: to `Extra Parameters`), and recreate the container. This
+is for Docker's json-file driver: it replaces a driver set for the whole daemon,
+such as journald or a log collector, and lines beyond the limit are dropped.
 
 ### Docker Compose
 

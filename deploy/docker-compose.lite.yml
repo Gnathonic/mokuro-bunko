@@ -7,6 +7,14 @@ services:
     image: ghcr.io/gnathonic/mokuro-bunko:latest-lite
     container_name: mokuro-bunko
     restart: unless-stopped
+    # Optional: limit what `docker logs` keeps. Docker's json-file driver then replaces a
+    # driver set for the whole daemon (journald, a log collector), and older lines are
+    # dropped.
+    # logging:
+    #   driver: json-file
+    #   options:
+    #     max-size: "10m"
+    #     max-file: "3"
     ports:
       - "8080:8080"
     volumes:

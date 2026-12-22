@@ -439,6 +439,28 @@ mod tests {
         assert!(c.processor.storage.ends_with("mokuro-bunko-processor"));
     }
 
+    /// The compose file's processor keeps its storage on the volume it mounts, not inside
+    /// the container: the folder [`default_storage_path`] makes of its environment.
+    #[test]
+    fn the_compose_files_storage_is_on_its_volume() {
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/docker-compose.processor.yml");
+        let compose: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let service = &compose["services"]["processor"];
+        let list = |key: &str| -> Vec<String> {
+            let items = service[key].as_sequence().unwrap().iter();
+            items.map(|v| v.as_str().unwrap().to_string()).collect()
+        };
+        let data = list("environment")
+            .iter()
+            .find_map(|v| Some(v.strip_prefix("XDG_DATA_HOME=")?.to_string()))
+            .expect("the storage's folder is set");
+        let mounts = list("volumes");
+        let volume = |m: &String| m.strip_prefix("processor-data:").map(str::to_string);
+        assert_eq!(mounts.iter().find_map(volume), Some(data));
+    }
+
     #[test]
     fn unknown_keys_are_named() {
         assert_eq!(parse("extra: 1\n").unwrap_err().0, "extra: no such section");

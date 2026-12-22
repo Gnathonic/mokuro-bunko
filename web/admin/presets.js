@@ -642,15 +642,15 @@ document.addEventListener('keydown', (event) => {
 // is display-only: the speeds, the run order and its reason, and the volume counts,
 // by row id; nothing a Save, Apply or Benchmark is built from, and the editor is never
 // marked clean. A saved configuration changed elsewhere meanwhile is said, not taken.
-async function presetsRefresh() {
+async function presetsRefresh(signal) {
     if (genInFlight > 0 || genBenchApplying > 0) return;
     const epoch = genEpoch;
     const mine = ++presetState.pollSeq;
     let data;
     try {
-        data = await apiGet('/ocr/generations');
+        data = await apiGet('/ocr/generations', signal);
     } catch (err) {
-        return;
+        return false;
     }
     if (epoch !== genEpoch || mine !== presetState.pollSeq ||
         genInFlight > 0 || genBenchApplying > 0) return;
@@ -700,12 +700,12 @@ async function presetsRefresh() {
 
 // While a preset is active and the section is on screen, it is refreshed now and
 // then: the rates and the run order change as measurements arrive.
-function presetsPollTick() {
+function presetsPollTick(signal) {
     if (document.hidden || !presetState.active || presetState.active === 'custom') return;
     const mount = document.getElementById('ocr-preset-mount');
     if (!mount || mount.offsetParent === null) return;
     if (presetState.selected !== presetState.active) return;
-    presetsRefresh();
+    return presetsRefresh(signal);
 }
 
-window.setInterval(presetsPollTick, PRESET_POLL_MS);
+mokuroPoll(presetsPollTick, { every: PRESET_POLL_MS });
