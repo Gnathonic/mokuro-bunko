@@ -656,6 +656,24 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5));
     }
 
+    /// A processor's next connection starts no worker beside the last one's.
+    #[tokio::test]
+    async fn a_processors_worker_waits_for_the_last_connections() {
+        use bunko_processor::worker::Spawn;
+        let dir = tempfile::tempdir().unwrap();
+        let config = bunko_processor::config::parse_processor_config(
+            "library: {url: http://localhost:1, username: a, password: b}",
+            &dir.path().join("processor.yaml"),
+        )
+        .unwrap();
+        let state = Arc::new(state::WorkerState::new());
+        state.spawned(4242);
+        let workers = ProcessorWorkers::new(&config, false, state.clone());
+        let spawn = tokio::time::timeout(std::time::Duration::from_millis(300), workers.spawn());
+        assert!(spawn.await.is_err(), "the spawn waits");
+        assert_eq!(state.running(), Some(4242), "no worker was spawned");
+    }
+
     /// The factory's start spawns nothing while an earlier worker still runs: called
     /// off, it ends without a worker of its own ever having started.
     #[tokio::test]

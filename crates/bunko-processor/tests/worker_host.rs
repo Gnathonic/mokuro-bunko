@@ -648,6 +648,7 @@ async fn cancelling_a_start_ends_a_spawn_still_waiting() {
             Box::pin(std::future::pending())
         }
     }
+    let logged = Logged::here();
     let dir = tempfile::tempdir().unwrap();
     let (options, _) = options(dir.path());
     let cancel = CancellationToken::new();
@@ -663,6 +664,50 @@ async fn cancelling_a_start_ends_a_spawn_still_waiting() {
         .unwrap();
     assert_eq!(error, "cancelled");
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // A stop is no failure.
+    assert_eq!(logged.count("ERROR"), 0);
+}
+
+/// The same for a later worker's spawn, with a session waiting for it: the host ends
+/// without a word (`spawn_failed` would back the row off for a machine that only leaves).
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_a_later_worker_is_spawned_fails_no_session() {
+    struct ThenWaits(Arc<InProcessSpawner>, AtomicU64);
+    impl host::Spawn for ThenWaits {
+        fn spawn(
+            &self,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+            match self.1.fetch_add(1, Ordering::SeqCst) {
+                0 => self.0.spawn(),
+                _ => Box::pin(std::future::pending()),
+            }
+        }
+    }
+    let logged = Logged::here();
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut children, _) = scripted();
+    let spawner = Arc::new(ThenWaits(first, AtomicU64::new(0)));
+    let (options, exits) = options(dir.path());
+    let cancel = CancellationToken::new();
+    let starting = tokio::spawn(host::start(spawner.clone(), options, cancel.clone()));
+    let mut child = next_child(&mut children).await;
+    child.hello().await;
+    let mut link = starting.await.unwrap().unwrap();
+    child.expect(ToWorker::Pause(None)).await;
+    idle_out(&mut child).await;
+    while exits.lock().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    link.ops.send(open("s1")).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(spawner.1.load(Ordering::SeqCst), 2, "the next one starts");
+    cancel.cancel();
+    let said = tokio::time::timeout(Duration::from_secs(60), link.events.recv())
+        .await
+        .expect("the host ends");
+    assert_eq!(said, None);
+    link.finished.await.unwrap();
+    assert_eq!(logged.count("ERROR"), 0);
 }
 
 #[tokio::test(start_paused = true)]

@@ -367,8 +367,11 @@ lines say `This processor's OCR worker` and name `processor.worker_memory_mb`.
 - **`old OCR worker (pid 1234) has not left 30 s after it was killed`**: the graphics
   driver does not let go of the stopped process. The list of processors goes on saying
   "Replacing OCR worker" and nothing is read there until that process is gone, because a
-  second one beside it could fill the card. If it does not go by itself, restart the
-  machine.
+  second one beside it could fill the card. Other processors go on with the queue, except
+  for the volumes that machine holds where the queue runs
+  [by volume](ocr-internals.md#by-volume): those wait for it. If the process does not go
+  by itself, restart the machine. Those volumes are also let go when the machine
+  disconnects, is paused by its owner or has its OCR turned off.
 
 ## "OCR does not start" at a processor
 

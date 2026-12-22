@@ -204,6 +204,8 @@ above, and volumes come in the order of their first job. The lane that takes
 a volume's first job **owns** the volume: its other jobs are offered to that
 lane alone while its machine is connected, unpaused and able to run them (the
 row not refused, stopped or backed off there, the job not given back by it).
+A machine that replaces its OCR worker is not paused in this sense: it keeps its
+volumes and goes on with them in the new worker.
 A job the owner cannot run is open to every machine; the machine that takes
 it becomes the volume's next holder, and the rest of what the owner cannot
 run goes to that machine's lane alone (a third machine gets only what
@@ -216,8 +218,11 @@ volumes whose owner left (a disconnect, a pause, a restart), then the rest.
 
 An owner (or holder) lets its volume go when it has nothing of it left to
 run that no earlier holder takes, when its machine leaves, or after 10
-minutes without a claim of the volume while able to run one; time spent held (a storage hold, an update, a benchmark) or
-waiting for its own autobench does not count. The earliest-finish walk and
+minutes without a claim of the volume while able to run one; time spent held (a storage hold, an update, a benchmark),
+replacing its OCR worker or waiting for its own autobench does not count. So a
+replacement that never ends, because the old process does not exit, keeps the
+machine's volumes until it is restarted, disconnects, is paused by its owner or
+has its OCR turned off. The earliest-finish walk and
 the warm-session rule apply only to volumes nobody owns, and a lane that owns
 a volume with jobs left is not counted on for other work. The ETA plan keeps
 a volume's jobs on the lane that runs it.

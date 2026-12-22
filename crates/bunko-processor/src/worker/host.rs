@@ -2044,10 +2044,12 @@ impl Host {
 
     /// Starting, at `spawn_at`: spawn the child.
     async fn spawn_child(&mut self) {
-        // (A spawn dropped kills a child it started.)
+        // A stop is no failed start: the host ends as when its op sender goes, and says
+        // nothing. (A spawn dropped kills a child it started.)
         let spawned = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return self.retire().await,
             spawned = Child::spawn(&self.spawn) => spawned,
-            () = self.stop.cancelled() => Err(std::io::Error::other("cancelled")),
         };
         match spawned {
             Ok(child) => {

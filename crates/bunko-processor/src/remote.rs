@@ -752,6 +752,10 @@ struct Worker {
     library: watch::Sender<Option<LibraryLink>>,
     /// Why the connection must end ([`Library::lost`]).
     lost: mpsc::UnboundedReceiver<Gone>,
+    /// What the install said before it started, which its machine registers with: an
+    /// install that ended since is a change to `pump`, which registers again with what
+    /// runs then, however long this one was [`Prepared`].
+    install: Option<OcrInstall>,
 }
 
 /// What starts the workers of every connection.
@@ -760,6 +764,7 @@ struct Starter {
     spawner: Arc<dyn Spawn>,
     host: HostOptions,
     control: Option<bunko_control::Control>,
+    install: Option<watch::Receiver<Option<OcrInstall>>>,
     shutdown: CancellationToken,
     /// The wait after a first start that failed; doubled up to [`BACKOFF_MAX`].
     retry: Duration,
@@ -819,10 +824,16 @@ impl Starter {
             spawner: options.engines.spawner(options),
             host: options.worker.clone(),
             control: options.control.clone(),
+            install: options.install.clone(),
             shutdown: options.shutdown.clone(),
             retry: options.backoff_start,
             failed: watch::channel(None).0,
         }
+    }
+
+    /// What the install says now.
+    fn installed(&self) -> Option<OcrInstall> {
+        self.install.as_ref().and_then(|rx| rx.borrow().clone())
     }
 
     /// How long until the next start is due (None: now).
@@ -880,6 +891,7 @@ impl Starter {
             lost: lost_tx,
         });
         let called_off = cancel.clone();
+        let install = self.installed();
         match worker::start(self.spawner.clone(), host, cancel).await {
             Ok(link) => {
                 self.failed.send_replace(None);
@@ -888,6 +900,7 @@ impl Starter {
                     pause,
                     library,
                     lost,
+                    install,
                 })
             }
             Err(error) => Err(match lost.try_recv() {
@@ -905,8 +918,9 @@ impl Starter {
 
     /// Stand in for a worker that did not start: it has nothing to run and refuses what
     /// it is given, and goes on trying to start one. That one is `prepared` for the next
-    /// registration, which [`Gone::Started`] asks for.
-    fn keep_trying(&self, prepared: &Prepared) -> Worker {
+    /// registration, which [`Gone::Started`] asks for. `install`: what the install said
+    /// before the start that failed.
+    fn keep_trying(&self, prepared: &Prepared, install: Option<OcrInstall>) -> Worker {
         let (pause, _) = watch::channel(None);
         let (library, _) = watch::channel(None);
         let (lost_tx, lost) = mpsc::unbounded_channel();
@@ -941,6 +955,7 @@ impl Starter {
             pause,
             library,
             lost,
+            install,
         }
     }
 
@@ -1035,10 +1050,7 @@ async fn connect(
         _ = options.shutdown.cancelled() => return Err(stopping().into()),
         r = client.issue_token() => r?,
     };
-    // What the install says before the worker that registers starts (or was started):
-    // an install that ends after this is told by `pump` as a change, and registers again
-    // with what runs then.
-    let install = options.install.as_ref().and_then(|rx| rx.borrow().clone());
+    let install = starter.installed();
     // Its own at every registration: models that finished downloading, or another
     // backend, show up.
     let ready = prepared.lock().take();
@@ -1062,7 +1074,7 @@ async fn connect(
         }
         Err(NotStarted::Failed) => {
             let failed = starter.failed.subscribe();
-            (starter.keep_trying(prepared), Some(failed))
+            (starter.keep_trying(prepared, install), Some(failed))
         }
     };
     let broken = no_ocr
@@ -1072,7 +1084,7 @@ async fn connect(
         options,
         &client,
         &worker.link.hello,
-        install,
+        worker.install.clone(),
         broken.as_ref(),
     )
     .await
@@ -1624,6 +1636,8 @@ async fn pump(
                 let Some(event) = event else {
                     return Ok(match worker.lost.try_recv() {
                         Ok(gone) => gone.into(),
+                        // A stop ended it.
+                        Err(_) if options.shutdown.is_cancelled() => Ended::Shutdown,
                         Err(_) => Ended::Lost("this processor's OCR worker is gone".into()),
                     });
                 };
@@ -1802,6 +1816,7 @@ mod tests {
             pause: watch::channel(None).0,
             library: watch::channel(None).0,
             lost,
+            install: None,
         };
         let reply = RegisterReply {
             protocol: 3,
