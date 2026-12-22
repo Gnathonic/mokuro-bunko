@@ -4,7 +4,7 @@
 --extra-index-url https://pypi.org/simple
 torch==2.13.0+cu130
 torchvision==0.28.0+cu130
-transformers==5.17.0
+transformers==5.25.0
 peft==0.21.0
 accelerate==1.15.0
 numpy==2.5.2
