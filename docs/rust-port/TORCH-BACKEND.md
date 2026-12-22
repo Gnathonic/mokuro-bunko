@@ -853,7 +853,7 @@ new thread leaves behind adds up. Six things did; none is a reference our own co
 
 | What stayed | Where | What we do | Reaches |
 |---|---|---|---|
-| a tensor object per bound weight, per load (every libtorch engine, every platform) | AOTInductor's user-managed constants take a handle and never delete it | the shim lists the container's handles after the bind and deletes them after the container (`own_bound_handles`) | a new pack |
+| a tensor object per bound weight, per load (every libtorch engine, every platform) | AOTInductor's user-managed constants take a handle and never delete it (packages of torch 2.13 and 2.14; from 2.15 on the container deletes it) | the shim lists the container's handles after the bind and deletes them after the container (`own_bound_handles`), only for a package whose `bunko.torch` is 2.13 or 2.14: any other, or none, is left alone | a new pack |
 | completion signals (and the shared pool behind them, which doubles) and command objects, per blocking copy | HIP runtime of ROCm 7.1 (`HwQueueTracker::ActiveSignal`; fixed upstream in 7.2) | copies run on a HIP stream of ours, replaced every 1,024 copies (`copies.rs`) | a new pack |
 | a record per GPU kernel, per load | the ROCm profiler bundled with libtorch | `ROCPROFILER_REGISTER_ENABLED=0` at the start of the process | installed packs too |
 | the prepared cuDNN convolutions of a finished thread | libtorch's cache is per thread and never freed, on purpose | calls into a CUDA pack run on threads that outlive the sessions (`bunko-engines` `torch/lasting.rs`) | installed packs too |

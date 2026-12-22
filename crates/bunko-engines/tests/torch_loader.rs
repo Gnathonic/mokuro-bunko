@@ -323,14 +323,9 @@ fn note(call: &str) {
 }
 "##;
 
-/// Runs the test `name` of this binary again in a process of its own, where `child` is
-/// true; that process has to end within half a minute.
-fn in_child(name: &str) -> bool {
-    in_child_as(name, Some(Duration::from_secs(30)), |_| ())
-}
-
-/// [`in_child`] started as `how` sets it up. Killed after `limit`; without one it takes the
-/// time it needs (and removes its temporary folders).
+/// Runs the test `name` of this binary again in a process of its own, started as `how` sets
+/// it up: true in that process, false here once it has passed. Killed after `limit`; without
+/// one it takes the time it needs (and removes its temporary folders).
 fn in_child_as(name: &str, limit: Option<Duration>, how: impl FnOnce(&mut Command)) -> bool {
     const CHILD: &str = "BUNKO_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
@@ -396,24 +391,33 @@ fn a_measurement_has_the_programs_settings() {
 /// GPU here; Windows does it for any pack): sessions one after another, each on threads of
 /// its own, all reach the pack on one thread; a call beside a running one gets a second;
 /// and those threads do not keep the process from ending.
+///
+/// The fixture is built before the process of the test starts, so that its half minute is
+/// the test's own.
 #[test]
 fn a_packs_calls_run_on_lasting_threads() {
-    if !in_child("a_packs_calls_run_on_lasting_threads") {
+    const PACK: &str = "BUNKO_TEST_PACK";
+    let Some(dir) = std::env::var_os(PACK).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = manifest(BT_ABI_VERSION, std::env::consts::OS);
+        m["variant"] = "cu130".into();
+        let dir = pack_dir(tmp.path(), &m);
+        // The plain fixture without the two functions this one brings.
+        let plain: String = abi1_fixture("")
+            .split("#[unsafe(no_mangle)] ")
+            .filter(|f| !f.contains("fn bt_load(") && !f.contains("fn bt_read("))
+            .collect::<Vec<_>>()
+            .join("#[unsafe(no_mangle)] ");
+        if fixture_library(&dir, &(plain + THREADS_BODY)) {
+            let name = "a_packs_calls_run_on_lasting_threads";
+            // False here; in a process of the test, which has its pack, never reached.
+            let child = in_child_as(name, Some(Duration::from_secs(30)), |c| {
+                c.env(PACK, &dir);
+            });
+            assert!(!child, "a process of the test without its pack");
+        }
         return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let mut m = manifest(BT_ABI_VERSION, std::env::consts::OS);
-    m["variant"] = "cu130".into();
-    let dir = pack_dir(tmp.path(), &m);
-    // The plain fixture without the two functions this one brings.
-    let plain: String = abi1_fixture("")
-        .split("#[unsafe(no_mangle)] ")
-        .filter(|f| !f.contains("fn bt_load(") && !f.contains("fn bt_read("))
-        .collect::<Vec<_>>()
-        .join("#[unsafe(no_mangle)] ");
-    if !fixture_library(&dir, &(plain + THREADS_BODY)) {
-        return;
-    }
+    };
     let pack = Pack::open(&dir, true).unwrap();
     let noted = || -> Vec<(String, String)> {
         type Notes = unsafe extern "C" fn(*mut *mut std::ffi::c_char);
@@ -434,7 +438,7 @@ fn a_packs_calls_run_on_lasting_threads() {
     let load = || {
         pack.load(
             "nar-small",
-            tmp.path(),
+            &dir,
             "fp32",
             "gpu:0",
             &Default::default(),

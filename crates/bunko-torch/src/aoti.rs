@@ -43,6 +43,15 @@ unsafe extern "C" {
         err: *mut *mut c_char,
     ) -> c_int;
     #[cfg(test)]
+    fn bt_aoti_load_constants_as(
+        h: *mut c_void,
+        names: *const *const c_char,
+        tensors: *const *mut C_tensor,
+        n: c_int,
+        torch: *const c_char,
+        err: *mut *mut c_char,
+    ) -> c_int;
+    #[cfg(test)]
     fn bt_tensor_refs(t: *mut C_tensor) -> i64;
     fn bt_aoti_tf32_off();
     fn bt_bound_cudnn_cache(limit: *const c_char);
@@ -202,6 +211,22 @@ impl Aoti {
         // SAFETY: as in `bind`.
         self.bind_by(constants, |h, names, tensors, n, err| unsafe {
             bt_aoti_fail_constants(h, names, tensors, n, throws.into(), err)
+        })
+    }
+
+    /// [`Aoti::bind`] with the package taken as compiled by torch `torch` (`None`: a
+    /// package without that metadata), whatever its metadata says.
+    #[cfg(test)]
+    pub(crate) fn bind_as(
+        &self,
+        constants: &[(String, &Tensor)],
+        torch: Option<&str>,
+    ) -> Result<(), TorchError> {
+        let torch = torch.map(|v| CString::new(v).unwrap());
+        let torch = torch.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        // SAFETY: as in `bind`; `torch` is null or NUL-terminated and outlives the call.
+        self.bind_by(constants, |h, names, tensors, n, err| unsafe {
+            bt_aoti_load_constants_as(h, names, tensors, n, torch, err)
         })
     }
 

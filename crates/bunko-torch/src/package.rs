@@ -763,6 +763,79 @@ mod tests {
         assert_eq!(live().packages, 1);
     }
 
+    /// The handles of a bind are taken over only from a package of a torch that leaves them
+    /// behind (its `bunko.torch`: 2.13 and 2.14). From 2.15 on the container deletes them
+    /// itself, and taking them over would free them twice; a package without that metadata
+    /// (or one that cannot be read: the shim takes it as none) is left alone too, a leak and
+    /// never a double free. The 2.13 package of the tests above, bound as each: a handle
+    /// left is one more reference to its weight after the drop, and stays in the count.
+    ///
+    /// Handles left stay in the count for the process, so in one of its own: the test runs
+    /// itself again.
+    #[test]
+    #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
+    fn handles_are_taken_over_only_from_a_torch_that_leaves_them() {
+        const CHILD: &str = "BUNKO_TEST_TORCH_AS";
+        const NAME: &str =
+            "package::tests::handles_are_taken_over_only_from_a_torch_that_leaves_them";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--include-ignored", "--nocapture", NAME])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("1 passed"),
+                "{text}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let pkg = std::env::var_os("MOKURO_AOTI_CPU_PACKAGE").expect("MOKURO_AOTI_CPU_PACKAGE");
+        let load = || Aoti::load(Path::new(&pkg), -1).unwrap();
+        let live = crate::runtime::live_objects;
+        let first = load();
+        let own = first.metadata("bunko.torch").expect("the package names its torch");
+        assert!(own.starts_with("2.13."), "{own}");
+        let weights: Vec<(String, Tensor)> = first
+            .constant_fqns()
+            .unwrap()
+            .into_iter()
+            .map(|fqn| (fqn, Tensor::zeros([1], (Kind::Float, tch::Device::Cpu))))
+            .collect();
+        drop(first);
+        let bound: Vec<(String, &Tensor)> = weights.iter().map(|(n, t)| (n.clone(), t)).collect();
+        let refs = || -> i64 {
+            let refs = |(_, t): &(String, Tensor)| crate::aoti::tensor_refs(t) - 1;
+            weights.iter().map(refs).sum()
+        };
+        let n = weights.len() as i64;
+        let mut left = 0;
+        // (as what, taken over); `Some(None)`: no version; `None`: the package's own.
+        for (torch, taken) in [
+            (None, true),
+            (Some(Some("2.14.1+cu130")), true),
+            (Some(Some("2.15.0")), false),
+            (Some(Some("2.16.0+rocm7.1")), false),
+            (Some(Some("2.130.0")), false),
+            (Some(Some("")), false),
+            (Some(None), false),
+        ] {
+            let g = load();
+            match torch {
+                None => g.bind(&bound).unwrap(),
+                Some(v) => g.bind_as(&bound, v).unwrap(),
+            }
+            drop(g);
+            if !taken {
+                left += n;
+            }
+            assert_eq!(refs(), left, "as {torch:?}");
+            assert_eq!(live().weight_handles, Some(left), "as {torch:?}");
+        }
+    }
+
     /// Binds the package `g` (on gpu:0) to the weights file `w` loaded with `cast`, by
     /// its `bunko.weights` map, as [`bind_all`] does: the bind's error.
     fn bind_with(g: &Aoti, w: &std::ffi::OsStr, cast: Option<Kind>) -> String {

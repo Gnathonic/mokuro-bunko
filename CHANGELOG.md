@@ -3,7 +3,8 @@
 ## [Unreleased]
 
 ### Fixed
-- **The OCR worker and `processor serve` no longer grow with every volume they read.**
+- **The OCR worker and `processor serve` no longer grow with every volume they read, once
+  this release's OCR backend pack is installed. The program alone fixes part of it.**
   Each time an engine was loaded, and on graphics cards with every page as well, some
   memory stayed behind for as long as the process ran, until a machine that read without
   a pause ran short of it. The causes were in the libraries the OCR backend uses:
@@ -15,9 +16,10 @@
   - on Windows, with a graphics card or without, each session left threads running, and
     their number only ever rose.
 
-  The fixes for NVIDIA's convolutions, AMD's profiler and the threads on Windows work with
-  the pack you have. The others come with a new one: `mokuro-bunko install-ocr --force`.
-  An installed beta.2 or beta.3 pack keeps working until then.
+  With the program, whatever pack is installed: the fixes for NVIDIA's convolutions, AMD's
+  profiler and the threads on Windows. Only with this release's pack: the fixes for the
+  object left for each weight and for AMD's record of each copy. `mokuro-bunko install-ocr
+  --force` installs it.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

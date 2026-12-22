@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -159,18 +160,44 @@ static Native native_of(at::DynamicLibrary* lib) {
   return n;
 }
 
-// Takes over the tensor handles the container made for its `n` bound constants.
+// Whether the container of a package compiled by torch `version` (its `bunko.torch`
+// metadata; null when it has none) leaves the tensor handles of its bound constants behind.
+// Who deletes them is decided by code compiled into the package, not by this pack: torch
+// 2.13 and 2.14 keep them in a `MaybeOwningAtenTensorHandle(handle, user_managed=true)`,
+// which never deletes them; from 2.15 on a `RAIIAtenTensorHandle` deletes them with the
+// container, and taking them over would free them twice. Any other version, or none: left
+// alone, a leak and never a double free.
+static bool leaves_bound_handles(const char* version) {
+  return version && (std::strncmp(version, "2.13.", 5) == 0 ||
+                     std::strncmp(version, "2.14.", 5) == 0);
+}
+
+// The package's `bunko.torch` metadata, or "" when it has none or it cannot be read.
+static std::string torch_of(Package* p) {
+  try {
+    auto meta = p->loader->get_metadata();
+    auto it = meta.find("bunko.torch");
+    return it == meta.end() ? std::string() : it->second;
+  } catch (...) {
+    return std::string();
+  }
+}
+
+// Takes over the tensor handles the container made for its `n` bound constants, when the
+// package was compiled by a torch that leaves them behind (`leaves_bound_handles`, of
+// `torch`: the package's version, null when unknown).
 //
-// AOTInductor's user-managed constants (`MaybeOwningAtenTensorHandle(handle,
-// user_managed=true)`, torch 2.13/2.14) take a new tensor handle on each constant
-// (`aoti_torch_new_tensor_handle`) and never delete it: every load left one tensor object
-// per weight behind, each holding a reference to the weight. The container names them
-// here, and `~Package` deletes them after the container.
+// AOTInductor's user-managed constants take a new tensor handle on each constant
+// (`aoti_torch_new_tensor_handle`); in torch 2.13/2.14 nothing deletes it: every load left
+// one tensor object per weight behind, each holding a reference to the weight. The
+// container names them here, and `~Package` deletes them after the container.
 //
 // Only when it names exactly the constants bound: anything else (a constant the library
 // owns itself, a library without this entry point) is left alone, which leaks as before.
 static void own_bound_handles(Package* p, const Native& lib,
-                              AOTInductorModelContainerHandle container, size_t n) {
+                              AOTInductorModelContainerHandle container, size_t n,
+                              const char* torch) {
+  if (!leaves_bound_handles(torch)) return;
   const AOTInductorConstantMapEntry* entries = nullptr;
   size_t count = 0;
   if (!lib.entries || lib.entries(container, &entries, &count, false) != AOTI_RUNTIME_SUCCESS)
@@ -201,8 +228,12 @@ static void own_bound_handles(Package* p, const Native& lib,
 // some that its map does not name, and one it could not make is an uninitialised pointer.
 //
 // `stand_in` (tests): called in place of the model library's functions.
+//
+// `torch_as` (tests): the package's torch version as `own_bound_handles` sees it, in place
+// of its metadata (null: none).
 static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int n,
-                          const Native* stand_in, char** err) {
+                          const Native* stand_in, std::optional<const char*> torch_as,
+                          char** err) {
   try {
     auto* runner = loader_of(h)->get_runner();
     if (!runner) {
@@ -262,7 +293,9 @@ static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int 
     }
     attempt.done = true;
     live_handles += (int64_t)pairs.size();
-    own_bound_handles((Package*)h, native, container, pairs.size());
+    const std::string version = torch_as ? std::string() : torch_of((Package*)h);
+    const char* torch = torch_as ? *torch_as : version.empty() ? nullptr : version.c_str();
+    own_bound_handles((Package*)h, native, container, pairs.size(), torch);
     return 0;
   } catch (const std::exception& e) {
     *err = dup_err(e.what());
@@ -274,7 +307,14 @@ static int load_constants(void* h, const char** fqns, at::Tensor** tensors, int 
 }
 
 int bt_aoti_load_constants(void* h, const char** fqns, at::Tensor** tensors, int n, char** err) {
-  return load_constants(h, fqns, tensors, n, nullptr, err);
+  return load_constants(h, fqns, tensors, n, nullptr, std::nullopt, err);
+}
+
+// Tests: `bt_aoti_load_constants` with the package taken as compiled by torch `torch` (null:
+// a package without the metadata).
+int bt_aoti_load_constants_as(void* h, const char** fqns, at::Tensor** tensors, int n,
+                              const char* torch, char** err) {
+  return load_constants(h, fqns, tensors, n, nullptr, torch, err);
 }
 
 // Tests: a model library that makes one handle and then fails, by its status or (`throws`)
@@ -304,7 +344,7 @@ static AOTIRuntimeError no_entries(AOTInductorModelContainerHandle,
 int bt_aoti_fail_constants(void* h, const char** fqns, at::Tensor** tensors, int n, int throws,
                            char** err) {
   const Native stand_in{throws ? one_handle_throws : one_handle, stand_in_error, no_entries};
-  return load_constants(h, fqns, tensors, n, &stand_in, err);
+  return load_constants(h, fqns, tensors, n, &stand_in, std::nullopt, err);
 }
 
 // Frees the data of `t`'s storage now, whatever else still references that storage.
