@@ -722,9 +722,11 @@ dependencies = [
 name = "bunko-ncnn"
 version = "0.8.0-beta.3"
 dependencies = [
+ "base64 0.22.1",
  "bunko-vlm",
  "cc",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

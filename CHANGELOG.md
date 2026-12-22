@@ -81,6 +81,15 @@
   `processor-console.log` and `tray-*-console.log` now get warnings, failed starts and
   crashes, and everything else only while `server.log` cannot be written. `-v` and
   `MOKURO_LOG` still send more there. Docker, systemd and macOS agent logs are as before.
+- **On the Vulkan route, a model that is no longer in use gives its graphics memory back.**
+  With two OCR sessions at a time (`ocr.concurrency` or `processor.max_sessions` of 2 or
+  more), each volume read with one model while another stayed loaded left a copy of that
+  model's weights on the card, until the card was full. With one session at a time, part of
+  the memory stayed in use until the program ended. The fix is in this release's Vulkan
+  pack, which an update downloads once.
+- **A Vulkan card that is short of free memory for a moment is tried again later.** Until
+  now, a model that did not fit because another program held part of the card's memory was
+  never tried on that card again.
 
 ## [0.8.0-beta.3] - 2026-12-17
 
