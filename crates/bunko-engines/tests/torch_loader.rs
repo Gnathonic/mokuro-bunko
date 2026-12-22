@@ -436,14 +436,8 @@ fn a_packs_calls_run_on_lasting_threads() {
         text.lines().map(line).collect()
     };
     let load = || {
-        pack.load(
-            "nar-small",
-            &dir,
-            "fp32",
-            "gpu:0",
-            &Default::default(),
-        )
-        .unwrap()
+        pack.load("nar-small", &dir, "fp32", "gpu:0", &Default::default())
+            .unwrap()
     };
     let px = [0u8; 3];
     let one = [(&px[..], 1, 1)];

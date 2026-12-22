@@ -796,7 +796,9 @@ mod tests {
         let load = || Aoti::load(Path::new(&pkg), -1).unwrap();
         let live = crate::runtime::live_objects;
         let first = load();
-        let own = first.metadata("bunko.torch").expect("the package names its torch");
+        let own = first
+            .metadata("bunko.torch")
+            .expect("the package names its torch");
         assert!(own.starts_with("2.13."), "{own}");
         let weights: Vec<(String, Tensor)> = first
             .constant_fqns()
