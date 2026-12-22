@@ -60,10 +60,6 @@
 - **A queue page in a hidden tab no longer keeps growing** in memory.
 - **The app's log view shows the log you picked.** A slow answer for the log picked before,
   or its error, could replace it.
-- **Android: restarting the server inside the app releases the previous server's
-  database and cached data.**
-- **Android: the admin page shows failed sign-ins on processor requests after a
-  restart.**
 - An automatic update that failed and could not be undone is no longer reported as
   successful, and the clean-up that follows a successful update no longer runs then.
 - The outbox figure of the storage API and of `mokuro-bunko library status` counts every

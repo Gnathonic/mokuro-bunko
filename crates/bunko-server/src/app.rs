@@ -334,17 +334,11 @@ impl Services {
         dav_hooks.add_listener(thumbs.clone());
         let ocr = {
             let store: Arc<dyn bunko_library::MetadataStore> = library.store().clone();
-            // Weak, as the hooks below: the library holds the OCR control (its archive
-            // events), so a strong one here would keep a stopped server alive.
-            let lib = Arc::downgrade(&library);
+            let lib = library.clone();
             let facts = crate::ocr::types::StoreFacts {
                 store,
                 library: layout.library(),
-                installed: Some(Arc::new(move |cbz: &Path| {
-                    if let Some(lib) = lib.upgrade() {
-                        lib.on_library_write(cbz);
-                    }
-                })),
+                installed: Some(Arc::new(move |cbz: &Path| lib.on_library_write(cbz))),
                 thumbnails: Some({
                     let t = thumbs.clone();
                     Arc::new(move || t.pending())
@@ -629,7 +623,7 @@ fn ownership_recheck(core: &Core, req: &Request, ctx: &RequestCtx) -> bunko_dav:
 /// 0.5.2 put `AuthMiddleware` in front of the admin and processor APIs: anonymous or
 /// wrongly-roled requests get its 401/403 text answers before the module runs.
 async fn auth_gate(
-    State(GateState { core, refused }): State<GateState>,
+    State(core): State<Core>,
     ctx: RequestCtx,
     req: Request,
     next: axum::middleware::Next,
@@ -649,7 +643,8 @@ async fn auth_gate(
         ) {
             if auth::paths::is_processor_path(&path)
                 && matches!(denied.status.as_u16(), 401 | 429)
-                && let (Some(user), Some(cb)) = (&ctx.identity.attempted_username, &refused)
+                && let (Some(user), Some(cb)) =
+                    (&ctx.identity.attempted_username, PROCESSOR_REFUSALS.get())
             {
                 cb(user, &format!("invalid credentials from {}", ctx.client_ip));
             }
@@ -746,41 +741,26 @@ async fn readers_gate(
     }
 }
 
-/// Takes a refused processor login: the name tried, and why.
-pub type RefusalHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
-
-/// [`auth_gate`]'s state: where this server reports refused processor logins (its
-/// registry's admin-panel list), dropped with its router.
-#[derive(Clone)]
-struct GateState {
-    core: Core,
-    refused: Option<RefusalHook>,
-}
-
-impl axum::extract::FromRef<GateState> for Core {
-    fn from_ref(s: &GateState) -> Core {
-        s.core.clone()
-    }
-}
+type RefusalHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// Where refused processor logins are reported (the registry's admin-panel list).
+static PROCESSOR_REFUSALS: std::sync::OnceLock<RefusalHook> = std::sync::OnceLock::new();
 
 /// Assemble the router: module routers (each with its own state) in 0.5.2 precedence,
 /// then the authenticated WebDAV fallback, wrapped by CORS and security headers.
 pub fn build_router(core: Core, modules: Vec<Router>, dav: DavFallback) -> Router {
-    build_router_with(core, modules, dav, None, None, None, |r| r)
+    build_router_with(core, modules, dav, None, None, |r| r)
 }
 
 /// [`build_router`] with `inner` applied inside CORS and the security headers (for
 /// gates that must see every request, like the `/` home/setup redirect), and the
 /// request accounting (`analytics`) as the second-outermost layer, just inside the
-/// request log: it sees every request, including those answered early. `refused`
-/// hears of refused processor logins.
+/// request log: it sees every request, including those answered early.
 pub fn build_router_with(
     core: Core,
     modules: Vec<Router>,
     dav: DavFallback,
     library: Option<crate::library::LibraryDeps>,
     analytics: Option<crate::analytics::Analytics>,
-    refused: Option<RefusalHook>,
     inner: impl FnOnce(Router) -> Router,
 ) -> Router {
     let mut app: Router = Router::new()
@@ -809,23 +789,22 @@ pub fn build_router_with(
             }
         })
         .fallback_service(dav_router);
-    let gate = GateState {
-        core: core.clone(),
-        refused,
-    };
-    let app = inner(app.layer(axum::middleware::from_fn_with_state(gate, auth_gate)))
-        .layer(axum::middleware::from_fn_with_state(
-            core.clone(),
-            readers_gate,
-        ))
-        // Outside the `/` gate (the home page) and every module's pages.
-        .layer(axum::middleware::from_fn(base_href::inject))
-        .layer(axum::middleware::from_fn_with_state(
-            core.clone(),
-            cors::cors,
-        ))
-        .layer(axum::middleware::from_fn(headers::path_guard))
-        .layer(axum::middleware::from_fn(headers::security_headers));
+    let app = inner(app.layer(axum::middleware::from_fn_with_state(
+        core.clone(),
+        auth_gate,
+    )))
+    .layer(axum::middleware::from_fn_with_state(
+        core.clone(),
+        readers_gate,
+    ))
+    // Outside the `/` gate (the home page) and every module's pages.
+    .layer(axum::middleware::from_fn(base_href::inject))
+    .layer(axum::middleware::from_fn_with_state(
+        core.clone(),
+        cors::cors,
+    ))
+    .layer(axum::middleware::from_fn(headers::path_guard))
+    .layer(axum::middleware::from_fn(headers::security_headers));
     let app = match analytics {
         Some(a) => app.layer(axum::middleware::from_fn_with_state(
             a,
@@ -1252,6 +1231,7 @@ pub fn assemble_all(services: &Services, opts: &ServeOptions) -> Assembled {
         let ocr = ocr.clone();
         Arc::new(move |u: &str, why: &str| ocr.record_failed_login(u, why))
     };
+    let _ = PROCESSOR_REFUSALS.set(refused.clone());
     let drop: crate::admin::DropProcessors = {
         let ocr = ocr.clone();
         Arc::new(move |u: &str, why: &str| ocr.drop_account(u, why))
@@ -1261,7 +1241,7 @@ pub fn assemble_all(services: &Services, opts: &ServeOptions) -> Assembled {
     accounts.setup = services.setup.clone();
     accounts.library = Some(services.library.counts());
     accounts.health = Some(Arc::new(ocr.clone()));
-    accounts.hooks.on_processor_login_refused = Some(refused.clone());
+    accounts.hooks.on_processor_login_refused = Some(refused);
     accounts.hooks.drop_processor_account = Some(drop.clone());
     let mut library = crate::library::LibraryDeps::new(
         services.core.clone(),
@@ -1364,7 +1344,6 @@ pub fn assemble_all(services: &Services, opts: &ServeOptions) -> Assembled {
         dav,
         Some(library),
         Some(services.analytics.clone()),
-        Some(refused),
         move |r| {
             r.layer(axum::middleware::from_fn_with_state(
                 queue_file,
