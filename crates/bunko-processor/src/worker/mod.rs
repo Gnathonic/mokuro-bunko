@@ -17,10 +17,14 @@
 pub mod child;
 pub mod host;
 pub mod in_process;
+pub mod memory;
 pub mod wire;
 
-pub use child::{ChildOptions, serve_child};
-pub use host::{EndedBy, ExitInfo, HostLink, HostOptions, Spawn, Spawned, WorkerEnd, start};
+pub use child::{ChildOptions, RemoteOptions, serve_child};
+pub use host::{
+    EndedBy, ExitInfo, Gone, HostLink, HostOptions, Library, Recycle, Spawn, Spawned, Whose,
+    WorkerEnd, start,
+};
 
 /// This build's version: a worker's `hello` says it, and a server refuses a worker of
 /// another build.

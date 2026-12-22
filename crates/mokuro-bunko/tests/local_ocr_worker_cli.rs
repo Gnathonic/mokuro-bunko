@@ -11,7 +11,7 @@
 #![cfg(all(feature = "testing", feature = "ocr"))]
 
 mod common;
-use common::Env;
+use common::{Env, alive, wait_gone};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -252,41 +252,6 @@ fn base64(bytes: &[u8]) -> String {
 
 // --- processes -----------------------------------------------------------------------------
 
-/// The process is running (not gone, not a zombie).
-fn alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat_field(&stat, 0).is_some_and(|state| state != "Z" && state != "X"),
-            Err(_) => false,
-        }
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        // SAFETY: signal 0 only checks that the process exists.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        // SAFETY: a handle opened here, closed here; the exit code is written into a
-        // local.
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() {
-                return false;
-            }
-            let mut code = 0u32;
-            let ok = GetExitCodeProcess(h, &mut code);
-            CloseHandle(h);
-            ok != 0 && code == STILL_ACTIVE as u32
-        }
-    }
-}
-
 /// Kill a process outright (SIGKILL, TerminateProcess).
 fn kill(pid: u32) {
     #[cfg(unix)]
@@ -453,17 +418,6 @@ fn test_pack(storage: &std::path::Path) -> PathBuf {
     {
         plain_torch_pack(storage)
     }
-}
-
-fn wait_gone(pid: u32, within: Duration) -> bool {
-    let end = Instant::now() + within;
-    while Instant::now() < end {
-        if !alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    !alive(pid)
 }
 
 /// A session of the worker opened (its log line, passed on into the server's log).

@@ -540,6 +540,41 @@ fn a_held_owner_keeps_its_volume() {
     assert!(archives(&b.drain()).is_empty());
 }
 
+/// The same through a replacement of the owner's OCR worker: it ends a job of the
+/// volume, which is where it is replaced, and goes on with the volume's next job and its
+/// archive once the new worker is there. No other machine downloads it meanwhile.
+#[test]
+fn a_replacing_owner_keeps_its_volume() {
+    let mut h = by_volume(vec![primary(), lines()]);
+    h.add("A/V1.cbz", 3);
+    h.at(0.0);
+    let mut a = h.connect("a", 1);
+    let first = volume_ops(&a.drain()).remove(0);
+    h.event(&a, ready(&first.sid));
+    h.event(&a, started(&first.sid, &first.claim, 3));
+    h.done(&a, &first.sid, &first.claim, &first.sidecar_name, 3, 1.0);
+    h.event(&a, replacing());
+    h.event(&a, exit(&first.sid, Some(0)));
+    assert!(h.s.claims.is_empty());
+    let mut b = h.connect("b", 1);
+    h.at(OWNER_PATIENCE_SECONDS * 3.0);
+    assert!(archives(&b.drain()).is_empty(), "A/V1 waits for a");
+    assert_eq!(holders(&h, "A/V1.cbz"), [a.pid.clone()]);
+    h.event(&a, Event::Availability(Default::default()));
+    let ops = a.drain();
+    assert_eq!(archives(&ops), ["A/V1.cbz"]);
+    assert_eq!(rows_of(&h, &ops), ["g-2"]);
+    assert!(archives(&b.drain()).is_empty());
+}
+
+/// What a machine that replaces its OCR worker says, as it goes over the wire.
+fn replacing() -> Event {
+    serde_json::from_value(json!({
+        "event": "availability", "paused": true, "reason": "replacing",
+    }))
+    .unwrap()
+}
+
 #[test]
 fn a_reused_archive_is_not_counted_as_a_download() {
     let mut h = by_volume(vec![primary(), lines()]);

@@ -11,9 +11,9 @@
 //!   the tray, the dashboard), the admin panel (through `bunko_server`'s
 //!   [`BackgroundInstall`]) and, for a processor, the library (`availability` reason
 //!   `installing`); the log gets a line per stage and every 10%;
-//! * when it ends the libtorch backend may be looked for again in this process
-//!   ([`bunko_engines::torch::forget_failure`]) and [`BackgroundInstall::finished`] is
-//!   bumped: the server (re)starts its local OCR, a processor registers again;
+//! * when it ends [`BackgroundInstall::finished`] is bumped: the server (re)starts its
+//!   local OCR, a processor registers again, each with a new OCR worker, which looks for
+//!   the backend itself;
 //! * a failure is a problem ("needs you", with a retry: `POST /control/ocr-install`,
 //!   the admin panel's OCR card); one that may pass by itself is retried after 5, 15
 //!   and 60 minutes;
@@ -975,11 +975,6 @@ impl Installer {
     }
 
     fn finish(&self, outcome: Outcome, epoch: u64) {
-        // A processor runs its OCR in this process: the libtorch backend may be looked
-        // for again in it. (The server opens none; its OCR worker looks at each start.)
-        if matches!(self.0.who, Who::Processor { .. }) {
-            bunko_engines::torch::forget_failure();
-        }
         let done = matches!(outcome, Outcome::Done { .. });
         match outcome {
             Outcome::Done {

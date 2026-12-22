@@ -13,6 +13,8 @@ pub fn status_path(storage: &Path) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Connected,
+    /// Connected, but its OCR does not start: it takes no work.
+    NoOcr,
     Unreachable,
     Refused,
     Disconnected,
@@ -23,6 +25,7 @@ impl State {
     pub fn as_str(self) -> &'static str {
         match self {
             State::Connected => "connected",
+            State::NoOcr => "no-ocr",
             State::Unreachable => "unreachable",
             State::Refused => "refused",
             State::Disconnected => "disconnected",
@@ -87,13 +90,18 @@ fn truthy(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `never connected`, or `<state> to <library>[ — N session(s)]`.
+/// `never connected`, or `<state> to <library>[ — N session(s)]`, or what keeps a
+/// connected one from working.
 pub fn describe(status: &Map<String, Value>) -> String {
     if status.is_empty() {
         return "never connected".to_string();
     }
     let state = truthy(status.get("state")).unwrap_or_else(|| "unknown".into());
     let library = truthy(status.get("library")).unwrap_or_else(|| "?".into());
+    if state == State::NoOcr.as_str() {
+        let why = truthy(status.get("error")).unwrap_or_else(|| "see its log".into());
+        return format!("connected to {library}, but its OCR does not start: {why}");
+    }
     let detail = truthy(status.get("sessions"))
         .map(|n| format!(" — {n} session(s)"))
         .unwrap_or_default();
@@ -126,5 +134,16 @@ mod tests {
         let mut with = s.clone();
         with.insert("sessions".into(), json!(2));
         assert_eq!(describe(&with), "connected to https://lib — 2 session(s)");
+        write_status(
+            dir.path(),
+            State::NoOcr,
+            "https://lib",
+            Some("tower"),
+            Some("no such file"),
+        );
+        assert_eq!(
+            status_line(dir.path()),
+            "connected to https://lib, but its OCR does not start: no such file"
+        );
     }
 }

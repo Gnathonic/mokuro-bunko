@@ -1184,7 +1184,7 @@ impl Scheduler {
             return;
         }
         self.hold_logged = false;
-        if self.every_machine_held() {
+        if self.machines_held(true) {
             return;
         }
         self.start_scan();

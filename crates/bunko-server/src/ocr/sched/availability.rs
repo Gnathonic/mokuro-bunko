@@ -5,6 +5,10 @@
 //! ends on it while paused is anybody's failure. `released` claims go back to the
 //! queue at once, unrecorded, and are offered again this scan. An admin sees the pause
 //! (`/api/processors` → `pause`) but cannot lift it.
+//!
+//! A machine that replaces its OCR worker says so the same way (reason `replacing`), this
+//! server's own too, and drains the same way. But nobody asked for it, and a worker that
+//! fails meanwhile fails as at any other time ([`Scheduler::machine_excused`]).
 
 use bunko_proto::Availability;
 use serde_json::{Value, json};
@@ -13,9 +17,22 @@ use super::Scheduler;
 use crate::ocr::types::Job;
 
 impl Scheduler {
-    /// The machine `pid` paused itself.
+    /// The machine `pid` takes no work now, for whatever reason of its own.
     pub fn machine_paused(&self, pid: &str) -> bool {
         self.machines.get(pid).is_some_and(|m| m.pause.is_some())
+    }
+
+    /// The machine `pid` is replacing its OCR worker.
+    pub fn machine_replacing(&self, pid: &str) -> bool {
+        let pause = self.machines.get(pid).and_then(|m| m.pause.as_ref());
+        pause.is_some_and(|a| a.is_replacing())
+    }
+
+    /// What ends on the machine `pid` now is nobody's failure: it paused itself, which
+    /// ends its sessions on purpose. Not one replacing its OCR worker: its sessions end
+    /// by a close, and one that ends otherwise did fail.
+    pub fn machine_excused(&self, pid: &str) -> bool {
+        self.machine_paused(pid) && !self.machine_replacing(pid)
     }
 
     /// The machine named `name` (its hardware key) paused itself.
@@ -32,7 +49,8 @@ impl Scheduler {
         };
         let was = m.pause.is_some();
         let before_installing = m.pause.as_ref().is_some_and(|a| a.is_installing());
-        let label = m.label();
+        let before_replacing = m.pause.as_ref().is_some_and(|a| a.is_replacing());
+        let (name, label) = (m.name.clone(), m.label());
         let now_paused = availability.paused;
         // Only the install's progress moved: nothing to rebuild, nothing to log.
         let same = |a: &Availability, b: &Availability| {
@@ -70,13 +88,24 @@ impl Scheduler {
                         "{label} is installing its OCR backend; it takes no work until that is done"
                     ));
                 }
-            } else if !was || before_installing {
+            } else if let Some(why) = m.pause.as_ref().and_then(|a| a.no_ocr_reason()) {
+                let why = why.to_string();
+                self.log(format!(
+                    "{label} cannot start its OCR ({why}); it takes no work until it can"
+                ));
+            } else if m.pause.as_ref().is_some_and(|a| a.is_replacing()) {
+                self.log(format!(
+                    "{label} is replacing its OCR worker; it finishes what it reads and takes new work in a moment"
+                ));
+            } else if !was || before_installing || before_replacing {
                 self.log(format!(
                     "{label} paused itself{until}; it takes no new work (what it runs finishes)"
                 ));
             }
         } else if was {
-            self.log(if before_installing {
+            self.log(if before_replacing {
+                format!("{label} is available (its OCR worker was replaced)")
+            } else if before_installing {
                 format!("{label} is available (its OCR backend install ended)")
             } else {
                 format!("{label} resumed")
@@ -90,18 +119,25 @@ impl Scheduler {
         self.bump_page();
         if !now_paused {
             self.bench_machine_back(pid);
+            // One that waited for the new OCR worker.
+            self.bench_advance(&name);
             self.maybe_start_scan();
         }
     }
 
-    /// A `released` event: claims a pausing processor gives back. Each goes back to
-    /// the queue now, nothing recorded; a session left with nothing drains and closes.
+    /// A `released` event: claims a pausing processor gives back. Each goes back to the
+    /// queue now, nothing recorded; a session left with nothing drains and closes.
     pub fn released(&mut self, pid: &str, claims: &[String]) {
         let label = self
             .machines
             .get(pid)
             .map(|m| m.label())
             .unwrap_or_default();
+        let paused = if self.machine_replacing(pid) {
+            format!("{label} is replacing its OCR worker")
+        } else {
+            format!("{label} paused")
+        };
         let mut back = 0;
         for claim in claims {
             let sid = self
@@ -114,7 +150,9 @@ impl Scheduler {
                 continue;
             };
             self.drop_result(&sid, claim);
-            self.release_job(&entry.job, &format!("{label} paused"));
+            let failed = self.sessions.get(&sid).and_then(|s| s.fatal_error.clone());
+            let why = failed.unwrap_or_else(|| paused.clone());
+            self.release_job(&entry.job, &why);
             back += 1;
         }
         if back > 0 {

@@ -343,6 +343,63 @@ Other load errors:
 - **`built for a newer system: needs GLIBC_2.xx`**: the full build and the
   Linux packs need glibc 2.28 or newer (Debian 11+, Ubuntu 20.04+, RHEL 8+).
 
+## "This server's OCR worker holds X GB of memory"
+
+```text
+This server's OCR worker holds 8.1 GB of memory after 412 min and 96 session(s), more than its limit of 8.0 GB (ocr.worker_memory_mb): it takes no new work, finishes what it is reading, and a new one replaces it
+This server's OCR worker (pid 1234) stopped and gave its memory back
+```
+
+Nothing is wrong. The process that runs the OCR slowly holds more memory while it
+works and gives it back only when it exits, so on a long queue it is replaced now
+and then, always between two volumes. Until the new one can start, the list of
+processors says "Replacing OCR worker" (a library older than this processor says that
+its owner paused it), and the queue goes on by itself after that. `has run 250 sessions in ... min` is the same
+replacement by number of OCR sessions. No volume fails, is lost or is read twice;
+the new process loads the models again, which takes a moment. On a processor the
+lines say `This processor's OCR worker` and name `processor.worker_memory_mb`.
+
+- **It happens every ten minutes or so.** Then nothing leaks: the limit is below what
+  the models in use need (on Windows, and on a Mac, whose graphics chip shares the
+  machine's memory, what they use on the graphics side counts too). Set
+  `ocr.worker_memory_mb` (or `processor.worker_memory_mb`) a few GB above the "holds X GB"
+  of those lines, or `0` for no limit: see [configuration](configuration.md#ocr).
+- **The machine still runs out of memory.** Lower the limit, or run fewer models or
+  OCR jobs at once (`ocr.concurrency`, `processor.max_sessions`).
+- **`did not leave in time: killing it`** after such a line: the process was stuck
+  and was ended; the next one starts as usual. `it was to be replaced and had read all
+  its volumes, but did not close ... in time` is the same, one step earlier.
+- **`old OCR worker (pid 1234) has not left 30 s after it was killed`**: the graphics
+  driver does not let go of the stopped process. The list of processors goes on saying
+  "Replacing OCR worker" and nothing is read there until that process is gone, because a
+  second one beside it could fill the card. Other processors go on with the queue, except
+  for the volumes that machine holds where the queue runs
+  [by volume](ocr-internals.md#by-volume): those wait for it. If the process does not go
+  by itself, restart the machine. Those volumes are also let go when the machine
+  disconnects, is paused by its owner or has its OCR turned off.
+
+## "OCR does not start" at a processor
+
+```text
+This processor's OCR does not start; trying again in 5s
+This processor's OCR cannot start, and will not by itself: install mokuro-bunko again on this machine, or update it. Trying again in 5 min
+```
+
+The processor is connected, but the process that reads the volumes
+(`mokuro-bunko ocr-worker`) does not start. The library's list of processors shows
+"OCR does not start" with the reason, and so does `mokuro-bunko processor status` on the
+machine itself. The library sends it no work meanwhile, and no volume fails for it.
+
+- The lines before it in the processor's log say why. `mokuro-bunko doctor` on that
+  machine checks the OCR backend and the libraries it needs.
+- **`cannot start, and will not by itself`**: the program file is missing, may not be
+  run, or does not know the command (an incomplete or mixed install). Install
+  mokuro-bunko again.
+- The wait goes on when the connection to the library drops meanwhile. To try at once,
+  restart the processor.
+- Once it starts, the processor registers again and takes work. Nothing needs to be
+  restarted.
+
 ## "This server's OCR worker stopped unexpectedly"
 
 OCR on this machine runs in a process of its own, which the server starts with
@@ -377,6 +434,10 @@ not leave in time or a cancelled session never ends, and only that last session,
 if it was reading, is counted as a crash. The volumes the other sessions were
 reading are not retried before the next scan (the next library walk, or an
 upload).
+
+On a processor the lines say `This processor's OCR worker`, in the processor's log.
+There a worker that dies while it reads makes the processor disconnect and connect
+again: the library takes the volumes back and blames none of them.
 
 - **`This server's OCR worker stopped while idle (...)`**: it crashed with
   nothing to do; no volume is affected.
@@ -489,8 +550,9 @@ card and the queue page's detailed level show each machine's speeds; see
   waits up to 90 s more for this server's OCR worker to exit (it does a minute
   after its last volume) before it switches the backend pack; no worker starts
   during the switch. A worker still running after that keeps the pack: nothing
-  is switched and the update is tried again later ("this server's OCR worker was
-  still running after 90 s"). The admin panel's Updates card and the server log
+  is switched and the update is tried again later ("the OCR worker was
+  still running after 90 s"). A processor that updates itself waits for its own
+  OCR worker in the same way. The admin panel's Updates card and the server log
   say what it waits for. Turning `update.auto` off releases the hold. **Update
   now** holds new OCR work the same way while it downloads and switches, and
   lets it go again when it fails.

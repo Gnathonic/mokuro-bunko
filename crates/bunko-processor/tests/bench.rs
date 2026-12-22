@@ -105,7 +105,9 @@ fn sort(events: Vec<Event>, bid: &str) -> Seen {
             Event::BenchTrial { bid: b, detail } if b == bid => seen.trials.push(detail),
             Event::BenchDone { bid: b, detail } if b == bid => seen.done = Some(detail),
             Event::Fatal { sid, error } if sid == bid => seen.fatal = Some(error),
-            Event::Exit { sid, returncode } if sid == bid => seen.exit = Some(returncode),
+            Event::Exit {
+                sid, returncode, ..
+            } if sid == bid => seen.exit = Some(returncode),
             other => panic!("unexpected {other:?}"),
         }
     }

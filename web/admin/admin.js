@@ -1012,6 +1012,17 @@ function processorPause(pause) {
             escapeHtml('it is installing its OCR backend and takes no work until that is done') + '">' +
             escapeHtml(installSummary(pause.install || { state: 'running' })) + '</div>';
     }
+    if (pause.reason === 'no-ocr') {
+        const why = pause.install && pause.install.message;
+        return '<div class="processor-transfer processor-transfer--paused" title="' +
+            escapeHtml('it goes on trying, and takes no work until its OCR starts') + '">' +
+            escapeHtml('OCR does not start' + (why ? ': ' + why : '')) + '</div>';
+    }
+    if (pause.reason === 'replacing') {
+        return '<div class="processor-transfer" title="' +
+            escapeHtml('its OCR worker used a lot of memory or has run for long: it finishes what it is reading, then a new one goes on') + '">' +
+            'Replacing OCR worker</div>';
+    }
     const until = typeof pause.until === 'string' ? Date.parse(pause.until) : NaN;
     const when = isFinite(until)
         ? ' until ' + processorClock(until / 1000, until - Date.now() > 20 * 3600 * 1000)
@@ -1153,7 +1164,7 @@ function processorRowHtml(p, machine) {
         '<span class="processors-machine__name">' + escapeHtml(shown) + '</span>' +
         (online ? '' : ' <span class="processors-machine__offline">offline</span>') +
         (installing ? ' <span class="processors-machine__installing">installing</span>' : '') +
-        (p && p.pause && p.pause.paused && p.pause.reason !== 'installing' ? ' <span class="processors-machine__paused">paused</span>' : '') +
+        (p && p.pause && p.pause.paused && !['installing', 'replacing'].includes(p.pause.reason) ? ' <span class="processors-machine__paused">paused</span>' : '') +
         (p && !local
             ? '<div class="processors-machine__since" title="' +
               escapeHtml('connected ' + processorClock(p.connected_since, true)) + '">connected</div>'
