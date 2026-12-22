@@ -547,11 +547,11 @@ impl Scheduler {
                 break;
             }
         }
-        if self
-            .sessions
-            .get(&sid)
-            .is_some_and(|s| s.order.is_empty() && s.spooling.is_empty())
-        {
+        // A machine that replaces its OCR worker does not wait for an archive still being
+        // fetched: its claim goes back when the fetch ends (`spooled`).
+        if self.sessions.get(&sid).is_some_and(|s| {
+            s.order.is_empty() && (s.spooling.is_empty() || self.machine_replacing(&s.pid))
+        }) {
             self.close_session(&sid);
         }
     }

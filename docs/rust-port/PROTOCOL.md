@@ -195,7 +195,7 @@ read yet: past 1024 waiting events it drops new progress events (`page`, `stats`
 | worker → server | `lost` | `reason` | a processor's worker only: its library refuses it, so the connection has to end |
 | server → worker | `leave` | `wait_ms` | the worker leaves silently, giving its sessions up to `wait_ms`, and exits 0; the end of its input does the same |
 
-`protocol` is `WORKER_PROTOCOL` (1); `report` is what the binary shows on the admin
+`protocol` is `WORKER_PROTOCOL` (2); `report` is what the binary shows on the admin
 panel's This server (the packs open, the Vulkan runtimes, the models plan), opaque to
 `bunko-processor`. A worker whose `protocol` or `version` is not the server's own is
 refused (its executable was replaced under the server: the server says to restart it).

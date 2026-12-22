@@ -492,6 +492,43 @@ fn a_crash_during_a_replacement_is_judged_as_any_crash() {
     }
 }
 
+/// The queue files of a library with one machine say nothing of a replacement: nobody
+/// paused the queue, and what is read goes on. The owner's pause is said, as before.
+#[test]
+fn the_queue_files_do_not_call_a_replacement_a_pause() {
+    let mut h = harness(vec![primary()]);
+    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let p = h.connect("box", 1);
+    // Whether the queue is held, and each listed job's state.
+    let said = |h: &mut H| {
+        let (held, vols, _) = h.s.queue_document();
+        let states: Vec<String> = vols
+            .iter()
+            .flat_map(|v| v["jobs"].as_array().unwrap().clone())
+            .map(|j| j["state"].as_str().unwrap().to_string())
+            .collect();
+        let pending = h.s.volume_pending("A/V3.cbz", None);
+        (
+            held,
+            states,
+            pending.len(),
+            h.s.series_queue_snapshot().held,
+        )
+    };
+    let before = said(&mut h);
+    assert_eq!((before.0, before.3.as_deref()), (None, None));
+    assert!(before.1.iter().any(|s| s == "queued"), "{before:?}");
+    h.event(&p, replacing());
+    assert_eq!(said(&mut h), before, "during");
+    h.event(&p, resumed());
+    assert_eq!(said(&mut h), before, "after");
+    h.event(&p, paused(None));
+    assert_eq!(said(&mut h).0, Some("paused"), "the owner's pause");
+}
+
 /// The two pauses of one machine follow each other in any order, and each is logged and
 /// judged as what it is.
 #[test]

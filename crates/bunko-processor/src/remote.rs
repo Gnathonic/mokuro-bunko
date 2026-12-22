@@ -11,8 +11,9 @@
 //! The OCR runs in a worker process of its own ([`crate::worker`]), as a library's own
 //! does: this process keeps the registration, the socket, the owner's pause and the
 //! updates, and passes ops and events on; the worker downloads the archives, reads them
-//! and uploads the sidecars. A worker that grew is replaced between two volumes, one
-//! with nothing to do leaves after a minute, and neither is seen by the library. Each
+//! and uploads the sidecars. A worker that grew is replaced between two volumes, and
+//! the library shows the machine as replacing its OCR worker meanwhile (an older
+//! library: as paused by its owner); one with nothing to do leaves after a minute. Each
 //! connection starts with a worker of its own, whose `hello` is what the machine
 //! registers with; a worker that dies with work in hand ends the connection, as this
 //! process dying would.
@@ -666,6 +667,8 @@ async fn connect_and_serve(
                         return Ok(ServeExit::Updated(v));
                     }
                     Ended::Installed => {
+                        // One started meanwhile runs what was there before.
+                        retire_prepared(prepared).await;
                         starter.start_afresh();
                         tracing::info!(
                             "OCR backend changed: registering again with what this processor can run now"
@@ -1032,6 +1035,10 @@ async fn connect(
         _ = options.shutdown.cancelled() => return Err(stopping().into()),
         r = client.issue_token() => r?,
     };
+    // What the install says before the worker that registers starts (or was started):
+    // an install that ends after this is told by `pump` as a change, and registers again
+    // with what runs then.
+    let install = options.install.as_ref().and_then(|rx| rx.borrow().clone());
     // Its own at every registration: models that finished downloading, or another
     // backend, show up.
     let ready = prepared.lock().take();
@@ -1061,7 +1068,15 @@ async fn connect(
     let broken = no_ocr
         .as_ref()
         .and_then(|f| f.borrow().as_ref().map(FailedStart::availability));
-    match register(options, &client, &worker.link.hello, broken.as_ref()).await {
+    match register(
+        options,
+        &client,
+        &worker.link.hello,
+        install,
+        broken.as_ref(),
+    )
+    .await
+    {
         Ok((reply, ws, install, availability)) => {
             worker.library.send_replace(Some(LibraryLink {
                 library: config.library.clone(),
@@ -1096,6 +1111,7 @@ async fn register(
     options: &ServeOptions,
     client: &LibraryClient,
     machine: &worker::wire::Hello,
+    install: Option<OcrInstall>,
     no_ocr: Option<&Availability>,
 ) -> Result<Registered, ClientError> {
     let config = &options.config;
@@ -1108,7 +1124,6 @@ async fn register(
     }
     // A paused processor (or one still installing its OCR backend) says so in its
     // registration: it is offered nothing at all.
-    let install = options.install.as_ref().and_then(|rx| rx.borrow().clone());
     let availability = availability_for(
         owner_pause(options.control.as_ref()).map(|s| s.availability()),
         install.as_ref(),

@@ -9,7 +9,7 @@
 #![cfg(all(feature = "testing", feature = "ocr"))]
 
 mod common;
-use common::{Env, Running};
+use common::{Env, Running, wait_gone};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -259,6 +259,28 @@ fn a_processor_whose_worker_dies_comes_back_and_reads_the_volume() {
     });
     rig.release();
     rig.wait("sidecar", |r| (r.sidecars() == 1).then_some(()));
+}
+
+/// A processor killed outright (nothing of it runs to stop its worker) leaves no worker
+/// behind, as a server does not.
+#[test]
+fn the_worker_never_outlives_the_processor() {
+    let mut rig = Rig::start(&["Vol 1"], &[]);
+    let worker = rig.wait("volume held in a worker", |r| {
+        r.processor
+            .log()
+            .contains(": opening ")
+            .then(|| r.workers().last().copied())
+            .flatten()
+    });
+    // SIGKILL (TerminateProcess on Windows).
+    rig.processor.child.kill().unwrap();
+    rig.processor.child.wait().unwrap();
+    assert!(
+        wait_gone(worker, Duration::from_secs(5)),
+        "the worker {worker} outlived its processor\n{}",
+        rig.processor.log()
+    );
 }
 
 /// End a worker of the test's own, outright.

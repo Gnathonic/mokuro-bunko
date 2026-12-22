@@ -1589,7 +1589,8 @@ By volume costs throughput: a machine loads each generation's models again
 for every volume (a session runs one generation), it takes no volume ahead
 of the one it runs, and it runs the rest of a volume even when another
 machine would be faster. A volume waits for its machine through that
-machine's benchmark or hold (a storage hold, an update): the jobs it can run
+machine's benchmark, hold (a storage hold, an update) or the replacement of
+its OCR worker: the jobs it can run
 are offered to no other machine meanwhile, however long the hold lasts. A
 machine that keeps a volume but takes none of its jobs for 10 minutes, while
 not held or benchmarking, gives the volume up.
@@ -2203,7 +2204,8 @@ The processor reads the volumes in a process of its own, its OCR worker
 (`mokuro-bunko ocr-worker`), as a library server does (see
 [Backends](#ocr-backends)): it starts with each connection and whenever there is
 work, exits a minute after the last volume, and is replaced when it holds too much
-memory. The library sees nothing of it.
+memory. Meanwhile the library's list of processors shows "Replacing OCR worker" for
+that machine (a library older than the processor shows it as paused by its owner).
 
 A 0.5 `ocr:` section in the file (`ocr.backend` chose a torch build) is
 accepted and ignored. The processor uses every device its backend pack and

@@ -8,6 +8,8 @@
   takes over. Unset, it is half of the machine's memory, but at least 3 GB and at most
   12 GB (on Windows, where a card's memory counts too, at least 10 GB and at most 16 GB).
   `0` turns the limit off.
+  A processor that goes back to beta.3 needs `processor.worker_memory_mb` taken out of
+  `processor.yaml` again if it was set: beta.3 does not start with a setting it does not know.
 
 ### Fixed
 - **OCR no longer uses more and more memory while it works through a long queue.** The

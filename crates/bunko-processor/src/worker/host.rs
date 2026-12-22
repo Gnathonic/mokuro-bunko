@@ -419,6 +419,7 @@ pub async fn start(
     let (first_tx, first_rx) = oneshot::channel();
     let mut host = Host::new(spawn, options, events_tx, ops_rx, changed_tx);
     host.first = Some(first_tx);
+    host.stop = cancel.clone();
     let replacements = host.replacements.subscribe();
     let finished = tokio::spawn(host.run());
     let outcome = tokio::select! {
@@ -859,6 +860,9 @@ struct Host {
     changed: watch::Sender<u64>,
     /// [`start`] waits for the first child's hello (or why there is none).
     first: Option<oneshot::Sender<Result<Hello, String>>>,
+    /// What calls its start off ([`start`]'s `cancel`): a spawn still waiting (for an
+    /// earlier worker to be gone) ends on it.
+    stop: CancellationToken,
     registered: Option<(Catalog, HostInfo)>,
     /// The benchmark modes the child in Up said it runs (its hello's `bench_modes`): a
     /// child that replaced an earlier one may run fewer than the machine registered with.
@@ -938,6 +942,7 @@ impl Host {
             ops,
             changed,
             first: None,
+            stop: CancellationToken::new(),
             registered: None,
             child_bench_modes: Vec::new(),
             told_pause: None,
@@ -2039,7 +2044,12 @@ impl Host {
 
     /// Starting, at `spawn_at`: spawn the child.
     async fn spawn_child(&mut self) {
-        match Child::spawn(&self.spawn).await {
+        // (A spawn dropped kills a child it started.)
+        let spawned = tokio::select! {
+            spawned = Child::spawn(&self.spawn) => spawned,
+            () = self.stop.cancelled() => Err(std::io::Error::other("cancelled")),
+        };
+        match spawned {
             Ok(child) => {
                 if let Phase::Starting {
                     child: slot,
@@ -2830,6 +2840,7 @@ mod tests {
             ops,
             changed: _,
             first: _,
+            stop: _,
             registered: _,
             child_bench_modes,
             told_pause: _,

@@ -354,9 +354,11 @@ replacement by number of OCR sessions. No volume fails, is lost or is read twice
 the new process loads the models again, which takes a moment. On a processor the
 lines say `This processor's OCR worker` and name `processor.worker_memory_mb`.
 
-- **It happens every ten minutes or so.** The limit is too low for the models in
-  use (on Windows the memory they use on the card counts too). Raise `ocr.worker_memory_mb` (or `processor.worker_memory_mb`): see
-  [configuration](configuration.md#ocr).
+- **It happens every ten minutes or so.** Then nothing leaks: the limit is below what
+  the models in use need (on Windows, and on a Mac, whose graphics chip shares the
+  machine's memory, what they use on the graphics side counts too). Set
+  `ocr.worker_memory_mb` (or `processor.worker_memory_mb`) a few GB above the "holds X GB"
+  of those lines, or `0` for no limit: see [configuration](configuration.md#ocr).
 - **The machine still runs out of memory.** Lower the limit, or run fewer models or
   OCR jobs at once (`ocr.concurrency`, `processor.max_sessions`).
 - **`did not leave in time: killing it`** after such a line: the process was stuck

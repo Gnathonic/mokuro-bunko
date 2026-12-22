@@ -73,16 +73,27 @@ impl Scheduler {
         }
     }
 
-    /// `_every_machine_held()`: held = a hold, or (remote) an open breaker.
+    /// `_every_machine_held()`: held = a hold, a pause, or (remote) an open breaker. Not
+    /// a machine that replaces its OCR worker: what it reads goes on, and nobody paused
+    /// the queue (what the queue files say).
     pub fn every_machine_held(&self) -> bool {
+        self.machines_held(false)
+    }
+
+    /// [`Self::every_machine_held`], a replacement counted as a hold when `replacing`:
+    /// no scan starts while every machine takes no new work.
+    pub(super) fn machines_held(&self, replacing: bool) -> bool {
         let mut seen = false;
         for m in self.machines.values() {
             if !m.connected() || (m.local && !self.settings.local_processing) {
                 continue;
             }
             seen = true;
-            let held =
-                self.held(&m.name) || m.pause.is_some() || (!m.local && self.breaker_open(&m.pid));
+            let paused = m
+                .pause
+                .as_ref()
+                .is_some_and(|a| replacing || !a.is_replacing());
+            let held = self.held(&m.name) || paused || (!m.local && self.breaker_open(&m.pid));
             if !held {
                 return false;
             }

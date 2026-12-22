@@ -1629,15 +1629,16 @@ async fn a_processor_whose_worker_does_not_start_says_so_to_its_library() {
         let dir = tempfile::tempdir().unwrap();
         let (url, lib) = library(Mode::OneVolume, true, 200).await;
         let config = config(&url, dir.path());
+        // When each start was tried.
         let (tries, works) = (
-            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Vec::<std::time::Instant>::new())),
             Arc::new(AtomicBool::new(false)),
         );
         let (tried, starts) = (tries.clone(), works.clone());
         let pipeline = Arc::new(FakePipeline::new(FakeConfig::default()));
         let (work, storage) = (remote::work_dir(&config), config.processor.storage.clone());
         let spawner = InProcessSpawner::new(move |_| {
-            tried.fetch_add(1, Ordering::SeqCst);
+            tried.lock().push(std::time::Instant::now());
             if starts.load(Ordering::SeqCst) {
                 return Ok(serving_link(
                     pipeline.clone(),
@@ -1658,7 +1659,16 @@ async fn a_processor_whose_worker_does_not_start_says_so_to_its_library() {
         let task = tokio::spawn(serve(options));
         // What the library hands out as it opens the socket comes back unblamed.
         wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "1:exit")).await;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if permanent {
+            // Not tried again soon (load can only make fewer tries).
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        } else {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while tries.lock().len() < 4 {
+                assert!(tokio::time::Instant::now() < deadline, "{:?}", tries.lock());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         let why = if permanent {
             "no such program"
         } else {
@@ -1666,12 +1676,21 @@ async fn a_processor_whose_worker_does_not_start_says_so_to_its_library() {
         };
         {
             let l = lib.0.lock();
-            // 0.1, 0.2, 0.4 and 0.8 s apart.
-            let tried = tries.load(Ordering::SeqCst);
+            let tried = tries.lock().clone();
             if permanent {
-                assert_eq!(tried, 1);
+                assert_eq!(tried.len(), 1);
             } else {
-                assert!((3..=5).contains(&tried), "{tried} tries");
+                // Each wait at least the one it was due: 0.1, 0.2, 0.4 s, doubling (a
+                // busy machine only makes a gap longer).
+                for (i, pair) in tried.windows(2).enumerate() {
+                    let due = Duration::from_millis(100) * 2u32.pow(i as u32);
+                    let gap = pair[1] - pair[0];
+                    assert!(
+                        gap >= due,
+                        "try {}: {gap:?} after the last, due {due:?}",
+                        i + 2
+                    );
+                }
             }
             let logins = l.log.iter().filter(|e| *e == "token").count();
             assert_eq!((logins, l.registers.len()), (1, 1), "{:?}", l.log);

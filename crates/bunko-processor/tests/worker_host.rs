@@ -635,6 +635,36 @@ async fn cancelling_a_start_kills_the_starting_worker() {
     assert_eq!(exits.lock().len(), 1);
 }
 
+/// A spawn that waits for an earlier worker to be gone (`processor serve` after a
+/// reconnect, the old one stuck in its driver) is called off with the start: a stop is
+/// not held up by it.
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_start_ends_a_spawn_still_waiting() {
+    struct Waits;
+    impl host::Spawn for Waits {
+        fn spawn(
+            &self,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (options, _) = options(dir.path());
+    let cancel = CancellationToken::new();
+    let starting = tokio::spawn(host::start(Arc::new(Waits), options, cancel.clone()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let t = Instant::now();
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(60), starting)
+        .await
+        .expect("the start ends")
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(error, "cancelled");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
 #[tokio::test(start_paused = true)]
 async fn more_ops_than_the_buffer_holds_fail_the_start() {
     let dir = tempfile::tempdir().unwrap();
