@@ -1129,6 +1129,7 @@ struct Engine {
         if (const char* fake = std::getenv("BN_FAKE_BUDGET_MIB")) budget = (uint32_t)std::atoi(fake);  // tests
         if (budget > 0 && need > budget && !env_on("BN_IGNORE_VRAM")) {
             char buf[256];
+            // The host knows this refusal by its text (`MEMORY_REFUSAL`, bunko-engines/src/vulkan.rs).
             std::snprintf(buf, sizeof buf, "needs about %.0f MiB of GPU memory, %s has %u MiB free", need,
                           vkdev->info.device_name(), budget);
             why = buf;

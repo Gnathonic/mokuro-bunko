@@ -134,6 +134,15 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
   before the command) normally makes one, as it gives the active pack's `pack.json` a new
   time. If it does not, check whether `MOKURO_VULKAN_PACK` is set: it names
   the pack in use, and the installer writes to the backends directory.
+* **A card that is always too small** for an engine is refused again at every session, and the
+  session reads on the CPU. The refusal comes before any weights are read. Its reason is in
+  the log only: `doctor` and the admin page keep saying "not self-tested yet". `models
+  download` keeps planning ncnn's graphs for that engine, not the CPU package, which the
+  session fetches itself. With downloads off (`MOKURO_MODELS_DOWNLOAD=0`) and no CPU package
+  on disk the engine cannot start. The owner of such a card can fetch that package ahead with
+  `MOKURO_OCR_BACKEND=cpu` set for one `mokuro-bunko models download`, which changes no
+  setting; `ocr.backend: cpu` (a processor: `MOKURO_OCR_BACKEND=cpu`) stops trying the card,
+  for every engine.
 * **Covered** is one function for the installer and the engine
   (`bunko_core::gpu_packs::machine_covered`), decided from the hardware: NVIDIA's own
   driver at a version new enough for CUDA 13, or present with its version unread; an AMD

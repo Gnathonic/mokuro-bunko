@@ -167,10 +167,15 @@ fn insert_verdict(verdicts: &mut BTreeMap<String, Verdict>, key: String, v: Verd
     verdicts.insert(key, v);
 }
 
-/// A load ncnn refused because the card has too little free memory at the moment
-/// (`check_vram` in the pack): another time it may have enough, so this is no verdict.
+/// The part of the pack's refusal for too little free memory that tells it from other
+/// errors: written by `check_vram` in `crates/bunko-ncnn/shim/bunko_ncnn.cpp`, the same in
+/// every pack this build opens.
+const MEMORY_REFUSAL: &str = " MiB of GPU memory, ";
+
+/// A load ncnn refused because the card has too little free memory at the moment: another
+/// time it may have enough, so this is no verdict.
 fn is_memory_refusal(err: &str) -> bool {
-    err.contains(" MiB of GPU memory, ")
+    err.contains(MEMORY_REFUSAL)
 }
 
 /// An error that says nothing lasting about ncnn on the device: no verdict is stored.
@@ -1591,6 +1596,18 @@ mod tests {
         assert_eq!(key(), first);
         install(&used, later);
         assert_ne!(key(), first);
+    }
+
+    /// The pack still words its refusal the way this side looks for it: reworded there, it
+    /// would be stored as a lasting failure again.
+    #[test]
+    fn the_pack_words_its_memory_refusal_as_the_host_expects() {
+        let shim = include_str!("../../bunko-ncnn/shim/bunko_ncnn.cpp");
+        assert!(
+            shim.lines()
+                .any(|l| l.contains("snprintf(") && l.contains(MEMORY_REFUSAL)),
+            "no message with {MEMORY_REFUSAL:?} in the shim"
+        );
     }
 
     /// A card short of free memory for a moment (a game holds some): the load is refused,
