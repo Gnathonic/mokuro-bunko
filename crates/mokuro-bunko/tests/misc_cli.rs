@@ -528,6 +528,54 @@ fn portable_copy_keeps_its_data_next_to_it() {
         !portable.contains(&*local.display().to_string()),
         "{portable}"
     );
+    // ONNX Runtime, which `doctor` loads, is unpacked there too (the full build).
+    let doctor = |extra: &[(&str, &std::path::Path)]| {
+        let mut c = std::process::Command::new(&exe);
+        c.arg("doctor")
+            .env_clear()
+            .env("LOCALAPPDATA", &local)
+            .env("USERPROFILE", env.root())
+            .env("NO_COLOR", "1");
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            c.env("SystemRoot", root);
+        }
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        let out = common::stdout(&c.output().unwrap());
+        assert!(
+            out.lines()
+                .any(|l| l.contains("ONNX Runtime") && l.contains("providers:")),
+            "{out}"
+        );
+    };
+    if cfg!(all(feature = "ocr", target_arch = "x86_64")) {
+        let unpacked = data.join("runtime").join("onnxruntime");
+        let in_profile = local.join("mokuro-bunko").join("onnxruntime");
+        doctor(&[]);
+        assert!(unpacked.is_dir());
+        assert!(!in_profile.exists());
+        let mine = env.root().join("mine");
+        doctor(&[("MOKURO_RUNTIME_CACHE", &mine)]);
+        assert!(mine.join("onnxruntime").is_dir());
+        // The copy's folder takes no new files (unpacked by an administrator) and its
+        // state is elsewhere: the library goes to the profile, as for an installed copy.
+        std::fs::remove_dir_all(&unpacked).unwrap();
+        let denied = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/deny", "*S-1-1-0:(OI)(CI)(WD,AD)", "/T", "/Q"])
+            .output()
+            .unwrap();
+        assert!(denied.status.success(), "{}", common::stderr(&denied));
+        assert!(std::fs::write(data.join("runtime").join("x"), "x").is_err());
+        let state = env.root().join("state");
+        doctor(&[
+            ("MOKURO_STORAGE", &state),
+            ("MOKURO_CONFIG", &state.join("config.yaml")),
+        ]);
+        assert!(in_profile.is_dir());
+        assert!(!unpacked.exists());
+    }
     let elsewhere = env.root().join("elsewhere");
     let pinned = path(&[("MOKURO_STORAGE", &elsewhere)]);
     assert!(

@@ -1698,6 +1698,10 @@ sm_120) use the sm_80 package.
 hayai-nova about 0.3 GB in bf16/fp16 and 0.6 GB in fp32, ppocr-manga about
 23 MB, paddle-manga about 1.8 GB in bf16/fp16 and 3.6 GB in fp32.
 
+This version does not remove model files that an earlier release used when the program
+was updated by replacing the image or the files by hand. The sizes on the admin page and
+in `models list` show what the folder holds.
+
 | Setting | Meaning |
 |---|---|
 | `MOKURO_MODELS_DIR` | A directory of model files to use instead of the store (also `MOKURO_PPOCR_MODELS`). Files found there are used as they are. |
@@ -2382,6 +2386,7 @@ Other variables:
 | `MOKURO_UPDATE_CHECK_SECONDS` | `43200` | The background release check's period (and, up to 60 s, its first delay), for mirrors that publish often and tests. |
 | `MOKURO_UPDATE_RETRY_SECONDS` | `600` | The first wait after a failed automatic update (doubling to 12 h). |
 | `MOKURO_MODELS_DIR`, `MOKURO_MODELS_DOWNLOAD` | — | A directory of model files to use; `0` forbids model downloads (see [OCR models](#ocr-models)). The 0.5 names `MOKURO_PPOCR_MODELS` and `MOKURO_PPOCR_DOWNLOAD` still work. |
+| `MOKURO_RUNTIME_CACHE` | see right | Windows, full version: the folder ONNX Runtime is unpacked into (in `onnxruntime\` there); a full path. By default `data\runtime` beside a portable copy when that can be written to, else `%LOCALAPPDATA%\mokuro-bunko`. |
 | `MOKURO_PROCESSOR_CONFIG` | — | `processor.yaml` path for `processor serve`, `status` and `service` (the same as their `--config`); `install-ocr`, `doctor` and the tray find it there too. `processor setup` ignores it. |
 | `MOKURO_PROCESSOR_PASSWORD` | — | The processor's password; overrides `library.password` and `password_file`. |
 | `MOKURO_DEBUG` | unset | Any value but empty/`0`/`false`: one line per request on stderr (`[REQUEST] METHOD path -> status (seconds)`), as in 0.5.2. |

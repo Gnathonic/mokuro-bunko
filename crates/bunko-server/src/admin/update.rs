@@ -464,7 +464,11 @@ impl UpdateService {
                 let status = if kicked {
                     me.cached().unwrap_or_else(unchecked_status)
                 } else if me.checks_enabled() || me.auto_effective() {
-                    me.check_now().await
+                    // A stop does not wait for a slow answer.
+                    tokio::select! {
+                        _ = child.cancelled() => break,
+                        status = me.check_now() => status,
+                    }
                 } else {
                     wait = period;
                     continue;
@@ -1255,6 +1259,42 @@ mod tests {
             storage: dir.path().to_path_buf(),
         });
         (svc, log, dir)
+    }
+
+    /// A stop does not wait for a check whose answer does not come.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_for_a_check() {
+        #[derive(Default)]
+        struct Silent(std::sync::atomic::AtomicUsize);
+        impl UpdateSource for Silent {
+            fn check(&self) -> BoxFuture<'_, UpdateStatus> {
+                Box::pin(async {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending().await
+                })
+            }
+            fn apply(&self) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let mut config = Config::default();
+        config.update.check = true;
+        let source = Arc::new(Silent::default());
+        let svc = UpdateService::new(source.clone(), Arc::new(RwLock::new(config)));
+        svc.start(CancellationToken::new());
+        tokio::time::sleep(FIRST_CHECK_AFTER * 2).await;
+        assert_eq!(source.0.load(Ordering::SeqCst), 1, "asked, not answered");
+        assert!(
+            svc.inner.checking.try_lock().is_err(),
+            "one check at a time"
+        );
+        tokio::time::timeout(Duration::from_secs(10), svc.stop())
+            .await
+            .expect("the stop waited for the check");
+        assert!(
+            svc.inner.checking.try_lock().is_ok(),
+            "the check is dropped"
+        );
     }
 
     /// "Update now" whose request goes away mid-install (the client closed the tab or a

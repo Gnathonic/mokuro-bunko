@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A stalled connection no longer holds up updates for ever.** An update check or a
+  download of the program that gets no more data fails and is tried again later. The
+  server stops without waiting for an update check; it still waits for an automatic
+  update that is being installed.
+- **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
+  folder**, however you start it. If that folder cannot be written to, the copy stays in
+  your user profile, as before.
+
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron

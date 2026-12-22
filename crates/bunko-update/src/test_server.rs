@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 /// What the server does with one connection.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +17,12 @@ pub(crate) enum Reply {
     StatusAfter(u16, u64),
     /// Answers 200 with the headers of the whole file but sends only its first half.
     Half,
+    /// Answers 200 with the headers of the whole file, sends its first half, then keeps
+    /// the connection open and sends nothing more.
+    Stall,
+    /// Answers 200 with the whole file in [`PIECES`] pieces, one per
+    /// [`Server::next_piece`].
+    Pieces,
     /// Answers 200 claiming 16 bytes more than the file, sends the whole file, closes.
     Overlong,
     /// Answers the request: 206 with the rest when it asks for a `Range`, else 200.
@@ -26,9 +33,13 @@ pub(crate) enum Reply {
     WrongRange,
 }
 
+/// How many pieces [`Reply::Pieces`] sends.
+pub(crate) const PIECES: usize = 4;
+
 pub(crate) struct Server {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
+    next: Arc<Notify>,
 }
 
 impl Server {
@@ -38,6 +49,8 @@ impl Server {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
+        let next = Arc::new(Notify::new());
+        let piece = next.clone();
         tokio::spawn(async move {
             for i in 0.. {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -52,10 +65,19 @@ impl Server {
                     .unwrap_or(&files[0])
                     .1
                     .clone();
-                answer(&mut sock, script[i.min(script.len() - 1)], &head, &body).await;
+                let reply = script[i.min(script.len() - 1)];
+                answer(&mut sock, reply, &head, &body, &piece).await;
             }
         });
-        Self { base, requests }
+        Self {
+            base,
+            requests,
+            next,
+        }
+    }
+
+    pub fn next_piece(&self) {
+        self.next.notify_one();
     }
 
     /// `body` as `/pack.tar.zst.001` ([`Server::url`]).
@@ -109,7 +131,7 @@ fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
     v
 }
 
-async fn answer(sock: &mut TcpStream, reply: Reply, head: &str, body: &[u8]) {
+async fn answer(sock: &mut TcpStream, reply: Reply, head: &str, body: &[u8], piece: &Notify) {
     let len = body.len();
     let whole = |status| response(status, &format!("content-length: {len}\r\n"), body);
     let partial = |from: usize| {
@@ -131,11 +153,12 @@ async fn answer(sock: &mut TcpStream, reply: Reply, head: &str, body: &[u8]) {
             &format!("content-length: 0\r\nretry-after: {secs}\r\n"),
             b"",
         ),
-        Reply::Half => response(
+        Reply::Half | Reply::Stall => response(
             "200 OK",
             &format!("content-length: {len}\r\n"),
             &body[..len / 2],
         ),
+        Reply::Pieces => response("200 OK", &format!("content-length: {len}\r\n"), b""),
         Reply::Overlong => response("200 OK", &format!("content-length: {}\r\n", len + 16), body),
         Reply::Serve => match range_start(head) {
             Some(from) => partial(from),
@@ -146,4 +169,15 @@ async fn answer(sock: &mut TcpStream, reply: Reply, head: &str, body: &[u8]) {
     };
     let _ = sock.write_all(&out).await;
     let _ = sock.flush().await;
+    if matches!(reply, Reply::Pieces) {
+        for part in body.chunks(len / PIECES) {
+            piece.notified().await;
+            let _ = sock.write_all(part).await;
+            let _ = sock.flush().await;
+        }
+    }
+    if matches!(reply, Reply::Stall) {
+        // Until the client gives up and closes.
+        let _ = sock.read(&mut [0u8; 1]).await;
+    }
 }

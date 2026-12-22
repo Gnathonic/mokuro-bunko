@@ -72,12 +72,57 @@ pub fn update_flavor() -> &'static str {
     })
 }
 
+/// Where the libraries this program unpacks to run are kept (bunko-ocr's
+/// `runtime/library.rs`; Windows).
+const RUNTIME_CACHE_ENV: &str = "MOKURO_RUNTIME_CACHE";
+
+/// The [`RUNTIME_CACHE_ENV`] of a Windows portable copy, whose data folder is `data`,
+/// however it was started: the desktop app, a command, `run.bat`. The processes it starts
+/// inherit it. The owner's own choice (`set`) stays. None too when nothing can be written
+/// there (a copy unpacked by an administrator, a read-only share): the libraries then go
+/// where an installed copy keeps them.
+fn portable_runtime_cache(
+    data: Option<std::path::PathBuf>,
+    set: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    match set.filter(|v| !v.is_empty()) {
+        Some(_) => None,
+        None => data.map(|d| d.join("runtime")).filter(|d| can_write(d)),
+    }
+}
+
+/// Whether a new file can be written in `dir`, which is made when missing.
+fn can_write(dir: &std::path::Path) -> bool {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let probe = dir.join(format!(".write-test.{}.{nanos}", std::process::id()));
+    let written = std::fs::create_dir_all(dir).is_ok()
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok();
+    if written {
+        let _ = std::fs::remove_file(&probe);
+    }
+    written
+}
+
 fn main() {
     // MOKURO_ADMIN_PASSWORD leaves the environment before anything is started, so no
     // child (a processor, the OCR worker, a tunnel, a restart) inherits it; the setup
     // keeps its value.
     // SAFETY: the first thing `main` does: one thread, nothing reads the environment.
     unsafe { bunko_server::accounts::take_admin_password_env() };
+    if let Some(dir) = portable_runtime_cache(
+        // Only the full build has libraries to unpack.
+        bunko_core::storage::portable_data_dir().filter(|_| cfg!(feature = "ocr")),
+        std::env::var_os(RUNTIME_CACHE_ENV),
+    ) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(RUNTIME_CACHE_ENV, dir) };
+    }
     // Old macOS versions pass -psn_… to apps the Finder starts.
     let args: Vec<std::ffi::OsString> = std::env::args_os()
         .enumerate()
@@ -199,5 +244,42 @@ pub fn windows_gui_subsystem() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A portable copy keeps the unpacked libraries in its own folder however it is
+    /// started, unless the owner says where; any other copy says nothing.
+    #[test]
+    fn a_portable_copy_has_its_own_library_cache() {
+        let copy = tempfile::tempdir().unwrap();
+        let data = || Some(copy.path().join("data"));
+        assert_eq!(portable_runtime_cache(data(), Some("mine".into())), None);
+        assert!(!copy.path().join("data").exists(), "nothing is tried then");
+        let runtime = copy.path().join("data").join("runtime");
+        for set in [None, Some("".into())] {
+            assert_eq!(portable_runtime_cache(data(), set), Some(runtime.clone()));
+        }
+        assert_eq!(std::fs::read_dir(&runtime).unwrap().count(), 0);
+        assert_eq!(portable_runtime_cache(None, None), None);
+    }
+
+    /// A portable copy whose folder takes no files leaves the choice to the library, as
+    /// an installed copy does; the owner's own value is still not touched.
+    #[test]
+    fn a_portable_copy_that_cannot_be_written_has_no_library_cache() {
+        let copy = tempfile::tempdir().unwrap();
+        // No folder can be made under a file.
+        let data = || Some(copy.path().join("data"));
+        std::fs::write(copy.path().join("data"), "x").unwrap();
+        assert_eq!(portable_runtime_cache(data(), None), None);
+        assert_eq!(portable_runtime_cache(data(), Some("mine".into())), None);
+        assert_eq!(
+            std::fs::read_to_string(copy.path().join("data")).unwrap(),
+            "x"
+        );
     }
 }

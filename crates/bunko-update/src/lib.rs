@@ -68,6 +68,8 @@ pub enum UpdateError {
     Unpack(String),
     #[error("{0}")]
     NoSpace(String),
+    #[error("no HTTP client for downloads: {0}")]
+    Client(String),
 }
 
 impl UpdateError {
@@ -377,7 +379,8 @@ pub struct UpdateStatus {
 }
 
 pub struct Updater {
-    client: reqwest::Client,
+    /// Err: why there is none (it is never one without the read limit).
+    client: Result<reqwest::Client, String>,
     manifest_url: String,
     public_key: String,
     channel: String,
@@ -398,6 +401,20 @@ pub fn resolve_channel(setting: &str, version: &str) -> &'static str {
     }
 }
 
+/// How long a release download may go without a byte before it fails (and is tried
+/// again, or later). Per read, so a slow transfer of gigabytes is not cut short.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The HTTP client for manifests and executables. A peer that stays connected and stops
+/// sending ends in an error after [`READ_TIMEOUT`], never in a wait for ever.
+fn download_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(READ_TIMEOUT)
+        .build()
+}
+
 impl Updater {
     /// `flavor` is `full` or `lite`; `channel` is `stable`, `prerelease` or `auto`
     /// (see [`resolve_channel`]: this build's own channel).
@@ -406,13 +423,8 @@ impl Updater {
         channel: impl Into<String>,
         flavor: impl Into<String>,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
         Self {
-            client,
+            client: download_client().map_err(|e| e.to_string()),
             manifest_url: manifest_url.into(),
             public_key: RELEASE_PUBLIC_KEY.into(),
             channel: resolve_channel(&channel.into(), bunko_core::VERSION).into(),
@@ -432,14 +444,14 @@ impl Updater {
 
     pub async fn fetch_manifest(&self) -> Result<Manifest, UpdateError> {
         let url = self.manifest_location().await?;
-        fetch_signed(&self.client, &url, &self.public_key).await
+        fetch_signed(self.client()?, &url, &self.public_key).await
     }
 
     /// The signed manifest of exactly `version` ([`auto::release_manifest_url`]); an
     /// error when it names another version.
     pub async fn fetch_version(&self, version: &str) -> Result<Manifest, UpdateError> {
         let url = auto::release_manifest_url(&self.manifest_url, version);
-        let m = fetch_signed(&self.client, &url, &self.public_key).await?;
+        let m = fetch_signed(self.client()?, &url, &self.public_key).await?;
         if m.version.trim_start_matches('v') != version.trim_start_matches('v') {
             return Err(UpdateError::Manifest(format!(
                 "{url} is release {}, not {version}",
@@ -461,8 +473,10 @@ impl Updater {
         &self.flavor
     }
 
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
+    pub fn client(&self) -> Result<&reqwest::Client, UpdateError> {
+        self.client
+            .as_ref()
+            .map_err(|e| UpdateError::Client(e.clone()))
     }
 
     /// Download and verify the new executable of `manifest` next to the running one,
@@ -531,7 +545,7 @@ impl Updater {
             return Ok(self.manifest_url.clone());
         };
         let releases: Vec<GithubRelease> = self
-            .client
+            .client()?
             .get(format!(
                 "https://api.github.com/repos/{repo}/releases?per_page=30"
             ))
@@ -634,7 +648,7 @@ impl Updater {
             tokio::fs::copy(src, download).await?;
         } else {
             let mut resp = self
-                .client
+                .client()?
                 .get(&artifact.url)
                 .send()
                 .await?
@@ -1158,6 +1172,76 @@ mod tests {
         );
         drop_backups(&plan);
         assert_eq!(names(&dir), ["mokuro-bunko", window]);
+    }
+
+    /// The client every updater has gives up on a peer that keeps the connection and
+    /// stops sending. No clock is waited for: the time that passes is the runtime's.
+    #[tokio::test]
+    async fn a_transfer_that_stalls_ends_with_an_error() {
+        use crate::test_server::{Reply, Server};
+        let server = Server::file(vec![b'x'; 4096], vec![Reply::Stall]).await;
+        let u = Updater::new(server.url(), "stable", "lite");
+        let mut answer = u.client().unwrap().get(server.url()).send().await.unwrap();
+        let mut got = 0;
+        while got < 2048 {
+            got += answer.chunk().await.unwrap().unwrap().len();
+        }
+        tokio::time::pause();
+        let e = tokio::time::timeout(READ_TIMEOUT * 2, answer.chunk())
+            .await
+            .expect("a limit")
+            .unwrap_err();
+        assert!(e.is_timeout(), "{e:?}");
+    }
+
+    /// Without that client nothing is fetched, and the reason is said.
+    #[tokio::test]
+    async fn no_client_is_an_error_not_one_without_the_limit() {
+        let mut u = Updater::new("http://updates.test/release.json", "stable", "lite");
+        u.client = Err("no TLS".into());
+        let status = u.check().await;
+        assert_eq!(
+            status.error.as_deref(),
+            Some("no HTTP client for downloads: no TLS")
+        );
+    }
+
+    /// A slow download is not a stalled one: pieces that keep coming, each within the
+    /// limit, take as long as they take.
+    #[tokio::test]
+    async fn a_slow_download_that_keeps_coming_is_not_cut_short() {
+        use crate::test_server::{PIECES, Reply, Server};
+        let d = tempfile::tempdir().unwrap();
+        let (source, download) = (d.path().join("source"), d.path().join("download"));
+        let body = vec![b'x'; 4096];
+        std::fs::write(&source, &body).unwrap();
+        let server = Server::file(body.clone(), vec![Reply::Pieces]).await;
+        let artifact = Artifact {
+            url: server.url(),
+            sha256: backend::sha256_file(&source).unwrap().0,
+            size: body.len() as u64,
+            binary: "mokuro-bunko".into(),
+        };
+        let u = Updater::new(server.url(), "stable", "lite");
+        // Dropped with the download, also when that ends early.
+        let pieces = async {
+            for n in 1..=PIECES {
+                server.next_piece();
+                let so_far = (body.len() / PIECES * n) as u64;
+                while std::fs::metadata(&download).map_or(0, |m| m.len()) < so_far {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                tokio::time::pause();
+                tokio::time::advance(READ_TIMEOUT * 5 / 6).await;
+                tokio::time::resume();
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            done = u.download_verified(&artifact, &download) => done.unwrap(),
+            () = pieces => unreachable!(),
+        }
+        assert_eq!(std::fs::read(&download).unwrap(), body);
     }
 
     #[test]
