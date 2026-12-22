@@ -12,10 +12,11 @@
 ### Fixed
 - **A page left open piles up fewer requests.** The catalog's OCR status, the admin
   panel's storage, status and processor cards and the app's dashboard and log view ask
-  for one update at a time, pause while the tab is hidden (the log view goes on while
-  followed) and ask less often while the server does not answer. The admin panel's update
-  check and the job and install progress still poll as before. The catalog's front page
-  no longer waits for OCR progress it does not show.
+  for one update at a time and pause while the tab is hidden (the log view goes on while
+  followed). While the server does not answer, the OCR status, the processor cards, the
+  dashboard and the log view ask less often; the storage and status cards keep their
+  usual pace. The admin panel's update check and the job and install progress still poll
+  as before. The catalog's front page no longer waits for OCR progress it does not show.
 - **A queue page in a hidden tab no longer keeps growing** in memory.
 - **The app's log view shows the log you picked.** A slow answer for the log picked before,
   or its error, could replace it.

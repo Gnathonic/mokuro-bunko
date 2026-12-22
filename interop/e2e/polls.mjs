@@ -499,6 +499,29 @@ const tests = {
             assert.deepEqual(q.errors, [], name);
             await q.close();
         }
+        // The answer for log A comes while its read is still out, after B was picked.
+        for (const late of [(call) => call.json({ error: 'late' }, 500), (call) => call.json({ text: 'late' })]) {
+            const tail = '/app/api/logs/tail';
+            const id = (call) => new URL(call.req.url, 'http://localhost').searchParams.get('id');
+            const p = await open('/app/settings/logs', (call) => {
+                if (call.path === '/app/api/info') return call.json({ role: 'processor', nav: [] }), true;
+                if (call.path === '/app/api/logs') return call.json({ dirs: [], files: ['a', 'b'].map((f) => ({ id: f, role: 'r', name: f, size: 1 })) }), true;
+                if (call.path !== tail) return false;
+                return id(call) === 'a' ? call.hold() : call.json({ text: 'log b' }), true;
+            }, OLDER['no AbortController']);
+            await p.passUntil(() => p.out(tail) === 1, 'a read of A that is held', 5);
+            const old = p.last(tail);
+            await p.page.selectOption('#log-file', 'b');
+            await p.pass(1);
+            assert.equal(await p.text('log-text'), 'log b');
+            assert.ok(old.open, 'the read of A is still out');
+            late(old);
+            await old.closed();
+            await p.idle();
+            assert.equal(await p.text('log-text'), 'log b');
+            assert.deepEqual(p.errors, []);
+            await p.close();
+        }
         // The admin panel has a reader of its own.
         const storage = '/_admin/api/storage';
         for (const [name, before] of Object.entries(OLDER)) {
@@ -577,42 +600,35 @@ const tests = {
             assert.equal(p.count(at), before + 1, hold);
         }
 
-        // Another log is read at once, whatever the older read does then.
-        for (const late of [(call) => call.json({ error: 'late' }, 500), (call) => call.json({ text: 'late' }), () => {}]) {
-            answer = (call) => (id(call) === 'a' ? call.hold() : good(call));
-            await p.page.check('#log-follow');
-            await p.passUntil(() => p.out(at) === 1, 'a read of A that is held', 10);
-            const old = p.last(at);
-            await pick(p, 'b');
-            await old.closed(); // given up: until the server sees that, it counts as held
-            const before = p.count(at);
-            await p.pass(0.01, 0.01);
-            assert.equal(await text(p), 'log b');
-            late(old);
-            await p.idle();
-            assert.equal(await text(p), 'log b');
-            await p.pass(130, 10); // past the old read's limit too
-            assert.equal(await text(p), 'log b');
-            assert.ok(p.count(at) >= before + 13, 'B is followed');
-            // A, B, A: the first read of A is as old as B's.
-            answer = (call) => call.hold();
-            await pick(p, 'a');
-            await p.pass(0.01, 0.01);
-            const first = p.last(at);
-            await pick(p, 'b');
-            await first.closed();
-            await p.pass(0.01, 0.01);
-            const second = p.last(at);
-            answer = (call) => call.json({ text: 'log a, new' });
-            await pick(p, 'a');
-            await second.closed();
-            late(first);
-            late(second);
-            await p.pass(0.01, 0.01);
-            await p.idle();
-            assert.equal(await text(p), 'log a, new');
-            await p.page.uncheck('#log-follow');
-        }
+        // Another log is read at once, and the older read is ended.
+        answer = (call) => (id(call) === 'a' ? call.hold() : good(call));
+        await p.page.check('#log-follow');
+        await p.passUntil(() => p.out(at) === 1, 'a read of A that is held', 10);
+        const heldA = p.last(at);
+        await pick(p, 'b');
+        await heldA.closed(); // given up: until the server sees that, it counts as held
+        const before = p.count(at);
+        await p.pass(0.01, 0.01);
+        assert.equal(await text(p), 'log b');
+        await p.pass(130, 10); // past the old read's limit too
+        assert.equal(await text(p), 'log b');
+        assert.ok(p.count(at) >= before + 13, 'B is followed');
+        // A, B, A: the first read of A is as old as B's.
+        answer = (call) => call.hold();
+        await pick(p, 'a');
+        await p.pass(0.01, 0.01);
+        const first = p.last(at);
+        await pick(p, 'b');
+        await first.closed();
+        await p.pass(0.01, 0.01);
+        const second = p.last(at);
+        answer = (call) => call.json({ text: 'log a, new' });
+        await pick(p, 'a');
+        await second.closed();
+        await p.pass(0.01, 0.01);
+        await p.idle();
+        assert.equal(await text(p), 'log a, new');
+        await p.page.uncheck('#log-follow');
         // A refresh that is overtaken shows neither its list nor its error.
         answer = good;
         answerList = (call) => call.hold();
