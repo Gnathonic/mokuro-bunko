@@ -149,8 +149,44 @@ pub struct ServerOptions {
     pub env: Vec<(String, String)>,
 }
 
-pub fn free_port() -> Result<u16> {
+fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Does `text`, what a server said as it gave up, blame a port that is taken? Bunko's
+/// (the system's message, as Unix and Windows word it) and vite's.
+fn port_taken(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "address already in use",
+        "only one usage of each socket address",
+    ]
+    .iter()
+    .any(|t| text.contains(t))
+        || text
+            .lines()
+            .any(|l| l.contains("port ") && l.contains("is already in use"))
+}
+
+/// Start `what`, which must be told its port, on one that is free. Nothing holds the
+/// port between the pick and the bind, so another program can take it first: then
+/// again on another port, a few times.
+pub fn on_a_free_port<T>(what: &str, mut start: impl FnMut(u16) -> Result<T>) -> Result<T> {
+    const TRIES: usize = 5;
+    let mut taken = Vec::new();
+    loop {
+        let port = free_port()?;
+        match start(port) {
+            Err(e) if port_taken(&format!("{e:#}")) => {
+                taken.push(port);
+                if taken.len() == TRIES {
+                    return Err(e.context(format!("{what}: the ports {taken:?} were all taken")));
+                }
+                eprintln!("{what}: port {port} was taken before it was bound; trying another");
+            }
+            r => return r,
+        }
+    }
 }
 
 fn yaml_str(text: &str) -> String {
@@ -270,8 +306,20 @@ impl Server {
     /// Start a server as `o` describes, setup completed and its users created.
     pub fn start_with(bin: &Path, dir: &Path, o: ServerOptions) -> Result<Server> {
         std::fs::create_dir_all(dir)?;
-        let port = free_port()?;
-        std::fs::write(dir.join("config.yaml"), config_yaml(dir, port, &o))?;
+        let mut server =
+            on_a_free_port("the server", |port| Server::first_start(bin, dir, &o, port))?;
+        server.complete_setup(o.readers)?;
+        for u in &o.users {
+            server.create_user(u)?;
+        }
+        Ok(server)
+    }
+
+    /// Configure the server for `port` and start it, its setup still to do.
+    fn first_start(bin: &Path, dir: &Path, o: &ServerOptions, port: u16) -> Result<Server> {
+        // Each attempt is judged by its own output.
+        let _ = std::fs::remove_file(dir.join("serve.log"));
+        std::fs::write(dir.join("config.yaml"), config_yaml(dir, port, o))?;
         if let Backend::Cloud(login) = &o.backend {
             write_credentials(dir, login)?;
             // A live Drive login puts its client's secret in the config.
@@ -293,10 +341,6 @@ impl Server {
             child: None,
         };
         server.spawn()?;
-        server.complete_setup(o.readers)?;
-        for u in &o.users {
-            server.create_user(u)?;
-        }
         Ok(server)
     }
 
@@ -389,6 +433,7 @@ impl Server {
             .create(true)
             .append(true)
             .open(self.dir.join("serve.log"))?;
+        let said_before = log.metadata()?.len();
         let child = Command::new(&self.bin)
             .arg("-c")
             .arg(self.dir.join("config.yaml"))
@@ -407,13 +452,27 @@ impl Server {
         self.child = Some(child);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(60) {
-            if http::get(self.addr, "/setup/").is_ok() {
+            // An answer alone could be another program's, which took the port first.
+            if self.listens(said_before) && http::get(self.addr, "/setup/").is_ok() {
                 return Ok(());
             }
             self.check_alive()?;
             std::thread::sleep(Duration::from_millis(100));
         }
         bail!("the server did not answer in 60 s\n{}", self.log_tail())
+    }
+
+    /// What the server wrote to its log after the first `from` bytes.
+    fn log_since(&self, from: u64) -> String {
+        let log = std::fs::read(self.dir.join("serve.log")).unwrap_or_default();
+        let from = log.len().min(from as usize);
+        String::from_utf8_lossy(&log[from..]).into_owned()
+    }
+
+    /// The server started at `from` in the log says that it holds its port.
+    fn listens(&self, from: u64) -> bool {
+        self.log_since(from)
+            .contains(&format!("server on http://{}", self.addr))
     }
 
     pub fn check_alive(&mut self) -> Result<()> {
@@ -572,6 +631,51 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Someone else takes the first `n` ports picked, then a start tries to bind them.
+    fn with_thief(n: usize) -> (Result<u16>, Vec<u16>) {
+        let (mut thieves, mut tried) = (Vec::new(), Vec::new());
+        let r = on_a_free_port("a server", |port| {
+            tried.push(port);
+            if tried.len() <= n {
+                thieves.push(TcpListener::bind(("127.0.0.1", port))?);
+            }
+            let bound = TcpListener::bind(("127.0.0.1", port)).context("the server exited")?;
+            Ok(bound.local_addr()?.port())
+        });
+        (r, tried)
+    }
+
+    #[test]
+    fn a_port_taken_before_the_bind_is_left_for_another() {
+        let (r, tried) = with_thief(2);
+        // More than three only if yet another program took the third.
+        assert!(tried.len() >= 3, "{tried:?}");
+        let (last, taken) = tried.split_last().unwrap();
+        assert_eq!(r.unwrap(), *last);
+        assert!(!taken.contains(last), "{tried:?}");
+    }
+
+    #[test]
+    fn the_search_for_a_port_ends_and_names_the_taken_ones() {
+        let (r, tried) = with_thief(usize::MAX);
+        assert_eq!(tried.len(), 5);
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains(&format!("{tried:?}")), "{e}");
+    }
+
+    #[test]
+    fn only_a_taken_port_is_tried_again() {
+        let mut starts = 0;
+        let r: Result<()> = on_a_free_port("a server", |_| {
+            starts += 1;
+            bail!("the server exited (exit status: 1)\nError: no such library")
+        });
+        assert!(r.unwrap_err().to_string().contains("no such library"));
+        assert_eq!(starts, 1);
+        assert!(port_taken("Error: Port 4173 is already in use"));
+        assert!(!port_taken("Error: the library is already in use"));
+    }
 
     #[cfg(unix)]
     #[test]

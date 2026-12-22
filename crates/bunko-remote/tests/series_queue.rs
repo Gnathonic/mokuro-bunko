@@ -745,6 +745,9 @@ fn files_are_written_on_the_store_clock() {
             ],
         )
     });
+    // The files and the marker's block (it comes with a heartbeat) are written in no
+    // order: here the block always comes last.
+    let marker = t.fake.hold_marker_writes();
     t.connect();
     wait_until("Alpha's file", || t.file("Alpha").is_some());
     let a = t.file("Alpha").unwrap();
@@ -763,6 +766,11 @@ fn files_are_written_on_the_store_clock() {
         (job[3].as_f64().unwrap() - (now + 600.0 - off)).abs() < 120.0,
         "{job}"
     );
+    assert_eq!(t.marker().series_queue, None);
+    drop(marker);
+    wait_until("the block in the marker", || {
+        t.marker().series_queue.is_some()
+    });
     let clock_at = t.marker().series_queue.unwrap()["clock_at"]
         .as_f64()
         .unwrap();
