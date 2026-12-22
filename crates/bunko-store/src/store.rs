@@ -255,10 +255,11 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn refused(&self, _p: &Path) -> Option<String> {
         None
     }
-    /// The refused writes at the paths `which` picks may be tried again, also after a
-    /// restart. How many there were.
-    fn release_refused(&self, _which: &dyn Fn(&Path) -> bool) -> io::Result<usize> {
-        Ok(0)
+    /// The refusal that stands for exactly `p` no longer does, also after a restart: the
+    /// same work may be tried again. `false`: none stands there, or it could not be told
+    /// apart from another write by now, and nothing changed.
+    fn release_refused(&self, _p: &Path) -> io::Result<bool> {
+        Ok(false)
     }
     /// Can a Sync write at `p` (a bridge PUT, MOVE, DELETE) reach the store now? `Err`
     /// is the error its publish would fail with (a remote store without the lease,

@@ -1000,9 +1000,6 @@ impl Scheduler {
             return;
         }
         for (rel, mut v) in part.volumes {
-            if !v.blocked.is_empty() {
-                self.recent_finished.shift_remove(&rel);
-            }
             if let Some(old) = self.owed.volumes.get(&rel)
                 && let Some((stamp, read)) = &old.page_suffixes
                 && *stamp == (v.size, v.mtime_ns)
@@ -1039,9 +1036,6 @@ impl Scheduler {
         self.owed = index;
         let owed = &self.owed.volumes;
         self.volumes_started.retain(|rel| owed.contains_key(&**rel));
-        // A refused result is no finished volume, whatever its install said before.
-        self.recent_finished
-            .retain(|rel, _| owed.get(rel).is_none_or(|v| v.blocked.is_empty()));
         self.suffixes_failed.clear();
         self.last_walk_at = Some(self.mono());
         self.walks += 1;

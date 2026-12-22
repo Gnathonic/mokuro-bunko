@@ -60,6 +60,8 @@ pub struct Blocked {
     /// The row's file was Bunko's own at an older revision ([`OwedVolume::outdated`]): when
     /// released, it is owed as that replacement again.
     pub outdated: bool,
+    /// The file the provider refused, as the look that found the refusal named it.
+    pub dest: PathBuf,
     /// The provider's answer.
     pub error: String,
 }
@@ -208,6 +210,12 @@ pub fn refused_at(sidecar: &Path) -> Option<String> {
     bunko_store::store_for(sidecar)?.refused(sidecar)
 }
 
+/// The refusal of exactly this file ([`Blocked::dest`]) no longer stands: `true` when the
+/// store has changed it on record ([`bunko_store::LibraryStore::release_refused`]).
+pub fn release_at(sidecar: &Path) -> std::io::Result<bool> {
+    bunko_store::store_for(sidecar).map_or(Ok(false), |s| s.release_refused(sidecar))
+}
+
 /// `missing_generations(cbz)` with the missing-pages rule. None when nothing is owed.
 pub fn compute(
     library: &Path,
@@ -303,12 +311,15 @@ fn compute_in(
     let mut blocked = Vec::new();
     owed.retain(|r| {
         let refused = listed_sidecar_paths_in(cbz, &r.sidecar_suffix(), names)
-            .and_then(|(plain, _)| refused_at(&plain));
-        let Some(error) = refused else { return true };
+            .and_then(|(plain, _)| Some((refused_at(&plain)?, plain)));
+        let Some((error, dest)) = refused else {
+            return true;
+        };
         blocked.push(Blocked {
             row: Arc::from(r.id.as_str()),
             upgrade: false,
             outdated: outdated.iter().any(|id| **id == *r.id),
+            dest,
             error,
         });
         false
@@ -324,13 +335,15 @@ fn compute_in(
         wants_upgrade = probe.wants_upgrade(cbz, &rel);
         if wants_upgrade
             && let Some(primary) = enabled.iter().find(|r| r.primary)
-            && let Some(error) = probe.upgrade_dest(cbz, &rel).and_then(|p| refused_at(&p))
+            && let Some(dest) = probe.upgrade_dest(cbz, &rel)
+            && let Some(error) = refused_at(&dest)
         {
             wants_upgrade = false;
             blocked.push(Blocked {
                 row: Arc::from(primary.id.as_str()),
                 upgrade: true,
                 outdated: false,
+                dest,
                 error,
             });
         }
@@ -595,34 +608,24 @@ pub fn still_owed_with(
     }
 }
 
-/// The provider's answer when the file this job would write is one it refused for good
-/// ([`refused_at`]): the claim's own look, as [`still_owed_with`] is, after a walk that may
-/// be older than the refusal.
+/// The file this job would write and the provider's answer, when it is one it refused for
+/// good ([`refused_at`]): the claim's own look, as [`still_owed_with`] is, after a walk that
+/// may be older than the refusal.
 pub fn blocked_by(
     library: &Path,
     rel: &str,
     row: &Generation,
     upgrade: bool,
     probe: Option<&dyn UpgradeProbe>,
-) -> Option<String> {
-    refusal_dest(library, rel, row, upgrade, probe).and_then(|dest| refused_at(&dest))
-}
-
-/// The file this job writes, where a refusal of it would stand (`None`: its folder cannot
-/// be read now).
-pub fn refusal_dest(
-    library: &Path,
-    rel: &str,
-    row: &Generation,
-    upgrade: bool,
-    probe: Option<&dyn UpgradeProbe>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, String)> {
     let cbz = library.join(rel);
-    match (upgrade, probe) {
-        (false, _) => listed_sidecar_paths(&cbz, &row.sidecar_suffix()).map(|(plain, _)| plain),
-        (true, Some(probe)) => probe.upgrade_dest(&cbz, rel),
-        (true, None) => sidecar::sibling(&cbz, ".mokuro"),
-    }
+    let dest = match (upgrade, probe) {
+        (false, _) => listed_sidecar_paths(&cbz, &row.sidecar_suffix())?.0,
+        (true, Some(probe)) => probe.upgrade_dest(&cbz, rel)?,
+        (true, None) => sidecar::sibling(&cbz, ".mokuro")?,
+    };
+    let error = refused_at(&dest)?;
+    Some((dest, error))
 }
 
 /// A case merge journal group is open on `cbz` (or its folder) on a remote store

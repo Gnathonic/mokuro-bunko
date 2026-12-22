@@ -48,8 +48,6 @@ struct Flags {
     cut: Mutex<Option<Cut>>,
     /// Answer PUTs without an `ETag` (nginx, many plain servers).
     drop_put_etag: AtomicBool,
-    /// Answer a PUT the server did store with 202 Accepted: done later, if at all.
-    accept_put: AtomicBool,
 }
 
 /// A listing whose walk the server gave up part-way: the response whose href contains
@@ -152,9 +150,6 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     let mut resp = app.dav.handle(Request::from_parts(parts, body), ctx).await;
     if put && app.flags.drop_put_etag.load(Ordering::SeqCst) {
         resp.headers_mut().remove("etag");
-    }
-    if put && resp.status().is_success() && app.flags.accept_put.load(Ordering::SeqCst) {
-        *resp.status_mut() = axum::http::StatusCode::ACCEPTED;
     }
     if propagate {
         resp = propagate_etags(&app.lib, resp).await;
@@ -328,29 +323,21 @@ async fn upload(
     tmp: &Path,
     data: &[u8],
 ) -> Result<RNode, BErr> {
-    upload_wrote(b, to, tmp, data).await.0
-}
-
-/// An upload, and whether the driver says it wrote the bytes itself.
-async fn upload_wrote(
-    b: &WebDavBackend,
-    to: UploadTarget<'_>,
-    tmp: &Path,
-    data: &[u8],
-) -> (Result<RNode, BErr>, bool) {
     let (path, size, sha256) = source(tmp, "src.bin", data);
     let mut op = OpCtx {
         op_id: "op1".into(),
         resume: None,
-        wrote: false,
     };
-    let src = UploadSource::File {
-        path: &path,
-        size,
-        sha256,
-    };
-    let r = b.upload(to, src, &mut op).await;
-    (r, op.wrote)
+    b.upload(
+        to,
+        UploadSource::File {
+            path: &path,
+            size,
+            sha256,
+        },
+        &mut op,
+    )
+    .await
 }
 
 async fn overwrite(
@@ -360,29 +347,22 @@ async fn overwrite(
     tmp: &Path,
     data: &[u8],
 ) -> Result<RNode, BErr> {
-    overwrite_wrote(b, pid, if_cver, tmp, data).await.0
-}
-
-async fn overwrite_wrote(
-    b: &WebDavBackend,
-    pid: &str,
-    if_cver: Option<&str>,
-    tmp: &Path,
-    data: &[u8],
-) -> (Result<RNode, BErr>, bool) {
     let (path, size, sha256) = source(tmp, "src.bin", data);
     let mut op = OpCtx {
         op_id: "op2".into(),
         resume: None,
-        wrote: false,
     };
-    let src = UploadSource::File {
-        path: &path,
-        size,
-        sha256,
-    };
-    let r = b.overwrite(pid, if_cver, src, &mut op).await;
-    (r, op.wrote)
+    b.overwrite(
+        pid,
+        if_cver,
+        UploadSource::File {
+            path: &path,
+            size,
+            sha256,
+        },
+        &mut op,
+    )
+    .await
 }
 
 /// The request log since the last call, emptied.
@@ -812,45 +792,6 @@ async fn overwrite_without_a_put_etag_stats_once() {
         ]
     );
     assert_eq!(n2.cver, b.stat(&n.pid).await.unwrap().unwrap().cver);
-}
-
-/// Only a PUT the server says it stored (200, 201, 204) counts as a write of Bunko's own:
-/// a 202 is a promise, and the file found there afterwards may not be those bytes. With and
-/// without conditional requests, new and replaced.
-#[tokio::test]
-async fn a_put_the_server_only_accepted_is_no_write_of_ours() {
-    for cas in [true, false] {
-        let s = Server::start().await;
-        let b = WebDavBackend::connect(WebDavConfig {
-            disable_cas: !cas,
-            ..s.cfg()
-        })
-        .await
-        .unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        for accepted in [false, true] {
-            s.flags.accept_put.store(accepted, Ordering::SeqCst);
-            let name = format!("v{accepted}.mokuro");
-            let new = UploadTarget::New {
-                parent: "series",
-                name: &name,
-            };
-            let (n, wrote) = upload_wrote(&b, new, tmp.path(), b"first").await;
-            let n = n.unwrap();
-            assert_eq!(wrote, !accepted, "new, cas {cas}");
-            let again = UploadTarget::Replace {
-                pid: &n.pid,
-                if_cver: Some(&n.cver),
-            };
-            let (n2, wrote) = upload_wrote(&b, again, tmp.path(), b"second").await;
-            let n2 = n2.unwrap();
-            assert_eq!(wrote, !accepted, "replace, cas {cas}");
-            let (r, wrote) =
-                overwrite_wrote(&b, &n2.pid, Some(&n2.cver), tmp.path(), b"third").await;
-            r.unwrap();
-            assert_eq!(wrote, !accepted, "overwrite, cas {cas}");
-        }
-    }
 }
 
 /// Without CAS an overwrite is the temporary name, its MOVE and one stat: never a
@@ -1549,139 +1490,6 @@ async fn a_case_only_rename_is_a_removal_the_listing_explains() {
     assert_eq!(stats(&s), ["Other/a/b.txt"]);
 }
 
-/// What Bunko writes again itself leaves the outbox over `backend`: after the first round
-/// and after three times as many, only the last write of each file waits for its echo, and
-/// one poll settles those. (A write Bunko then deletes or moves waits until a restart: see
-/// `a_move_or_a_delete_settles_nothing` in `write_path`.)
-fn overtaken_writes_are_settled(backend: WebDavBackend) {
-    use bunko_store::{LibraryStore, fs};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("cloud/s");
-    let root = dir.join("library");
-    let mut cfg = bunko_remote::RemoteStoreConfig::new(&root, dir.clone(), "mokuro-reader");
-    cfg.disk = bunko_remote::disk::DiskProbe::roomy();
-    cfg.lease = false;
-    cfg.mount_id = 9;
-    // No echo until it is asked for.
-    cfg.poll_active = std::time::Duration::from_secs(3600);
-    cfg.poll_idle = cfg.poll_active;
-    let store = bunko_remote::RemoteStore::open_shared(cfg, Arc::new(backend)).unwrap();
-    let _mount = bunko_store::mount(store.clone() as Arc<dyn LibraryStore>);
-    let wait = std::time::Duration::from_secs(30);
-    assert!(store.wait_steady(wait), "{:?}", store.engine_state());
-    let at = |rel: &str| root.join(rel);
-    let round = |i: usize| {
-        for (rel, n) in [("S/v.webp", 2), ("S/series.json", 3)] {
-            for k in 0..n {
-                fs::write(at(rel), format!("{k} {i:04}")).unwrap();
-            }
-        }
-    };
-    let files = || std::fs::read_dir(dir.join("outbox")).unwrap().count();
-    fs::create_dir(at("S")).unwrap();
-    for (from, to) in [(0, 1), (1, 4)] {
-        (from..to).for_each(round);
-        let mut left: Vec<String> = store.outbox().into_iter().map(|o| o.dest).collect();
-        left.sort();
-        let want = vec!["S/series.json".to_string(), "S/v.webp".to_string()];
-        assert_eq!((left, files()), (want, 2), "{to}");
-        let until = std::time::Instant::now() + wait;
-        while !store.outbox().is_empty() {
-            assert!(std::time::Instant::now() < until, "{:?}", store.outbox());
-            store.feed().poll_now();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!((files(), store.echoes_waiting()), (0, 0));
-        assert_eq!(
-            fs::read(at("S/v.webp")).unwrap(),
-            format!("1 {:04}", to - 1).as_bytes()
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn overtaken_writes_leave_the_outbox() {
-    for cas in [true, false] {
-        let s = Server::start().await;
-        let b = WebDavBackend::connect(WebDavConfig {
-            disable_cas: !cas,
-            ..s.cfg()
-        });
-        let b = b.await.unwrap();
-        bunko_core::mem::spawn_blocking(move || overtaken_writes_are_settled(b))
-            .await
-            .unwrap();
-    }
-}
-
-/// The same over rclone, which has no conditional requests.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs BUNKO_LIVE_RCLONE (the rclone binary)"]
-async fn live_rclone_overtaken_writes_leave_the_outbox() {
-    let Ok(rclone) = std::env::var("BUNKO_LIVE_RCLONE") else {
-        eprintln!("BUNKO_LIVE_RCLONE not set; skipping");
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let served = dir.path().join("served");
-    std::fs::create_dir_all(served.join("mokuro-reader")).unwrap();
-    let (_kill, port) = serve_rclone(&rclone, &served).await;
-    let b = WebDavBackend::connect(rclone_cfg(port, &dir.path().join("state")))
-        .await
-        .unwrap();
-    bunko_core::mem::spawn_blocking(move || overtaken_writes_are_settled(b))
-        .await
-        .unwrap();
-}
-
-/// A running `rclone serve webdav`, killed with the test.
-struct Rclone(std::process::Child);
-
-impl Drop for Rclone {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// `rclone serve webdav` of the folder `served`, and its port, once it answers.
-async fn serve_rclone(rclone: &str, served: &Path) -> (Rclone, u16) {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let server = std::process::Command::new(rclone)
-        .args(["serve", "webdav"])
-        .arg(served)
-        .args(["--addr", &format!("127.0.0.1:{port}")])
-        .args(["--config", "/dev/null"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("rclone starts");
-    let server = Rclone(server);
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    (server, port)
-}
-
-fn rclone_cfg(port: u16, state: &Path) -> WebDavConfig {
-    WebDavConfig {
-        url: format!("http://127.0.0.1:{port}/"),
-        username: "u".into(),
-        password: "p".into(),
-        folder: "mokuro-reader".into(),
-        allow_http: true,
-        allow_bunko_backend_for_tests: false,
-        state_dir: state.to_path_buf(),
-        disable_cas: false,
-    }
-}
-
 /// rclone's `serve webdav` (Go's `x/net/webdav`) cuts a listing short when an entry
 /// vanishes between its readdir and its stat, and the driver's own staged uploads
 /// (PUT to a temporary name, MOVE into place) make exactly that happen. While one
@@ -1711,9 +1519,44 @@ async fn live_rclone_cut_listings_remove_nothing() {
     }
     std::fs::create_dir_all(lib.join(".bunko")).unwrap();
     stable.insert(".bunko".to_string());
-    let (_kill, port) = serve_rclone(&rclone, &dir.path().join("served")).await;
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut server = std::process::Command::new(&rclone)
+        .args(["serve", "webdav"])
+        .arg(dir.path().join("served"))
+        .args(["--addr", &format!("127.0.0.1:{port}")])
+        .args(["--config", "/dev/null"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("rclone starts");
+    struct Kill<'a>(&'a mut std::process::Child);
+    impl Drop for Kill<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _kill = Kill(&mut server);
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let state = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let cfg = |i: usize| rclone_cfg(port, state[i].path());
+    let cfg = |i: usize| WebDavConfig {
+        url: format!("http://127.0.0.1:{port}/"),
+        username: "u".into(),
+        password: "p".into(),
+        folder: "mokuro-reader".into(),
+        allow_http: true,
+        allow_bunko_backend_for_tests: false,
+        state_dir: state[i].path().to_path_buf(),
+        disable_cas: false,
+    };
     let b = WebDavBackend::connect(cfg(0)).await.unwrap();
     eprintln!("probe: {:?}", b.probe());
     // No conditional requests on this server: uploads are staged.
@@ -1743,7 +1586,6 @@ async fn live_rclone_cut_listings_remove_nothing() {
                     let mut op = OpCtx {
                         op_id: format!("op{n}"),
                         resume: None,
-                        wrote: false,
                     };
                     let src = UploadSource::File {
                         path: &path,

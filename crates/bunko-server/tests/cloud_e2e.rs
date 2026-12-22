@@ -653,12 +653,10 @@ async fn ocr_running_turns_the_cloud_feed_to_its_active_interval() {
 }
 
 /// The provider refuses every sidecar and every `series.json` for good. The scans that
-/// follow do not run the OCR again. Each refusal of `series.json` brings the library's next
-/// pass, which sends it again, as on the base; the outbox keeps one copy of the same bytes,
-/// not one per pass. The admin's retry of all failures leaves the volume waiting; the retry
-/// of that one volume runs its OCR again, and the next pass sends `series.json`.
+/// follow do not run the OCR again (`series.json` is sent again on each pass, as ever). The admin's retry of all failures leaves the volume
+/// waiting; the retry of that one volume runs its OCR again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
+async fn refused_ocr_is_not_run_again_until_the_admin_asks() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("storage");
     let fake = fake_library();
@@ -684,31 +682,40 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
             .map(|o| o.id)
             .collect()
     };
-    let both = || {
-        [
-            refused("Series/Vol 2.mokuro"),
-            refused("Series/series.json"),
-        ]
-    };
+    let ocr = || refused("Series/Vol 2.mokuro");
     eventually("both refused", Duration::from_secs(30), || {
-        both().iter().all(|r| !r.is_empty())
+        !ocr().is_empty()
+            && !refused("Series/series.json").is_empty()
             && node(&fake, "Series/Vol 1.webp").is_some()
             && node(&fake, "Series/Vol 2.webp").is_some()
     })
     .await;
-    let sent = || fake.calls(bunko_remote::fake::FakeOp::Upload);
-    let passes = |n: usize| {
-        let from = sent();
-        eventually("more passes", Duration::from_secs(30), move || {
-            sent() >= from + n
-        })
+    // Whole scans that started after now: what they made of the volume.
+    let scans = async || {
+        let sched = &server.services.ocr;
+        let from = sched.ask(|s| s.walks).await.unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (walks, waits) = sched
+                .ask(|s| {
+                    s.start_walk();
+                    let vol = s.owed.volumes.get("Series/Vol 2.cbz");
+                    let waits = vol.is_some_and(|v| v.rows.is_empty() && v.blocked.len() == 1);
+                    (s.walks, waits && s.claims.is_empty())
+                })
+                .await
+                .unwrap();
+            if walks >= from + 3 {
+                return waits;
+            }
+            assert!(Instant::now() < until, "no more scans");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     };
-    // `series.json` more than once where a pass came before the covers it names now.
-    passes(4).await;
-    let kept = both();
-    assert_eq!(kept[0].len(), 1, "one OCR result: {kept:?}");
-    passes(8).await;
-    assert_eq!(both(), kept, "kept once");
+    assert!(scans().await, "read again");
+    let kept = ocr();
+    assert!(scans().await, "read again");
+    assert_eq!(ocr(), kept, "read again");
 
     refuse(None);
     let retry = |body: serde_json::Value| {
@@ -737,6 +744,6 @@ async fn what_the_cloud_refuses_is_not_sent_again_until_the_admin_asks() {
         node(&fake, "Series/series.json").is_some()
     })
     .await;
-    assert_eq!(both(), kept, "the refused files are kept as they were");
+    assert_eq!(ocr(), kept, "the refused result is kept as it was");
     server.stop().await;
 }

@@ -239,9 +239,6 @@ struct State {
     /// A misbehaving provider: this many next uploads store their bytes with the
     /// last one dropped.
     mangle_uploads: usize,
-    /// This many next replaces answer with the file as it is and write nothing, as Drive
-    /// does for bytes it holds already, and OneDrive for an upload it finds landed.
-    unchanged: usize,
     /// A misbehaving provider: `list_all` leaves these nodes and what is below them
     /// out, and still answers `Ok`.
     unlisted: HashSet<Pid>,
@@ -433,13 +430,6 @@ impl FakeBackend {
         self
     }
 
-    /// The same provider without its push channel: the feed hears of changes when it
-    /// polls, however long after them.
-    pub fn without_push(mut self) -> Self {
-        self.profile.caps.push = false;
-        self
-    }
-
     /// The same provider, claiming it cannot hold two nodes of one name: a gate that
     /// reads `caps.duplicate_names`, tested on duplicates that are really there.
     pub fn without_duplicate_names(mut self) -> Self {
@@ -510,20 +500,6 @@ impl FakeBackend {
     /// The next call of `op` fails with `e` (queued: several calls fail in order).
     pub fn fail_next(&self, op: FakeOp, e: BErr) {
         self.state.lock().fail.entry(op).or_default().push_back(e);
-    }
-
-    /// The next `n` replaces answer with the file as it is, writing nothing.
-    pub fn answer_unchanged(&self, n: usize) {
-        self.state.lock().unchanged = n;
-    }
-
-    fn unchanged_answer(&self, pid: &str) -> Option<RNode> {
-        let mut st = self.state.lock();
-        if st.unchanged == 0 || st.live(pid).is_none_or(|n| n.is_dir) {
-            return None;
-        }
-        st.unchanged -= 1;
-        Some(st.rnode(&self.profile, pid))
     }
 
     /// From now on every upload of a file whose name ends in `ending` fails with `e`
@@ -1742,7 +1718,7 @@ impl Backend for FakeBackend {
         &self,
         to: UploadTarget<'_>,
         src: UploadSource<'_>,
-        op: &mut OpCtx,
+        _op: &mut OpCtx,
     ) -> Result<RNode, BErr> {
         self.enter(FakeOp::Upload).await?;
         let name = match &to {
@@ -1774,12 +1750,7 @@ impl Backend for FakeBackend {
             return Err(e);
         }
         let mut data = load_source(src)?;
-        if let UploadTarget::Replace { pid, .. } = to
-            && let Some(node) = self.unchanged_answer(pid)
-        {
-            return Ok(node);
-        }
-        let r = self.mutate(FakeOp::Upload, |st, prof, now| {
+        self.mutate(FakeOp::Upload, |st, prof, now| {
             if st.mangle_uploads > 0 && !data.is_empty() {
                 st.mangle_uploads -= 1;
                 data = data.slice(..data.len() - 1);
@@ -1833,9 +1804,7 @@ impl Backend for FakeBackend {
             let name = String::from_utf8_lossy(&st.nodes[&pid].name).into_owned();
             st.upload_log.push(name);
             Ok(st.rnode(prof, &pid))
-        });
-        op.wrote = r.is_ok();
-        r
+        })
     }
 
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {

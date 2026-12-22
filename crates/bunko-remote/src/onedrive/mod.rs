@@ -729,7 +729,7 @@ impl Inner {
         path: &Path,
         size: u64,
         local: &mut LocalHash,
-    ) -> Result<(Item, bool), BErr> {
+    ) -> Result<Item, BErr> {
         let data = tokio::fs::read(path).await.map_err(io_err)?;
         let url = format!(
             "{}:/content?@microsoft.graph.conflictBehavior=fail",
@@ -738,14 +738,13 @@ impl Inner {
         let c = Call::new(Method::PUT, url, units::UPLOAD).raw(Bytes::from(data));
         let resp = self.send_raw(&c).await?;
         if resp.status().is_success() {
-            return Ok((Self::parse(resp).await?, true));
+            return Self::parse(resp).await;
         }
         match self.fail(resp).await {
             // A retry whose earlier attempt landed.
             BErr::NameConflict => self
                 .landed(UploadTarget::New { parent, name }, size, local)
                 .await?
-                .map(|it| (it, false))
                 .ok_or(BErr::NameConflict),
             e => Err(e),
         }
@@ -886,7 +885,7 @@ impl Inner {
         st: &mut Resume,
         op: &mut OpCtx,
         local: &mut LocalHash,
-    ) -> Result<(Item, bool), BErr> {
+    ) -> Result<Item, BErr> {
         let mut restarts = 0;
         loop {
             let (url, offset) = match st.url.clone() {
@@ -897,7 +896,7 @@ impl Inner {
                         st.url = None;
                         st.save(op);
                         if let Some(it) = self.landed(to, size, local).await? {
-                            return Ok((it, false));
+                            return Ok(it);
                         }
                         restarts += 1;
                         if restarts > 1 {
@@ -911,7 +910,7 @@ impl Inner {
                         Ok(u) => u,
                         Err(e @ (BErr::PreconditionFailed | BErr::NameConflict)) => {
                             return match self.landed(to, size, local).await? {
-                                Some(it) => Ok((it, false)),
+                                Some(it) => Ok(it),
                                 None => Err(e),
                             };
                         }
@@ -927,7 +926,7 @@ impl Inner {
                 Ok(it) => {
                     st.url = None;
                     st.save(op);
-                    return Ok((it, true));
+                    return Ok(it);
                 }
                 Err(FragErr::Keep(e)) => return Err(e),
                 Err(FragErr::Restart(e)) => {
@@ -939,7 +938,7 @@ impl Inner {
                     st.url = None;
                     st.save(op);
                     if let Some(it) = self.landed(to, size, local).await? {
-                        return Ok((it, false));
+                        return Ok(it);
                     }
                     restarts += 1;
                     if restarts > 1 {
@@ -969,13 +968,13 @@ impl Inner {
             st = Resume::default();
             st.save(op);
         }
-        let (it, wrote) = match to {
+        let it = match to {
             UploadTarget::New { parent, name } if st.url.is_none() && size <= SIMPLE_UPLOAD_MAX => {
                 self.simple_new(parent, name, path, size, &mut local)
                     .await?
             }
             UploadTarget::Replace { pid, if_cver } if size == 0 => {
-                (self.empty_replace(pid, if_cver).await?, true)
+                self.empty_replace(pid, if_cver).await?
             }
             _ => {
                 self.session_upload(to, path, size, &mut st, op, &mut local)
@@ -991,7 +990,6 @@ impl Inner {
                 it.id
             )));
         }
-        op.wrote = wrote;
         Ok(self.node(&it))
     }
 
@@ -1032,7 +1030,6 @@ impl Inner {
                 it.id
             )));
         }
-        op.wrote = true;
         Ok(self.node(&it))
     }
 

@@ -1221,9 +1221,12 @@ fn run_local_claim(cloud: Cloud) {
         };
         waits(&mut sched, 0.0);
         assert_eq!(sent(&mut ops), 0, "read again");
+        // The result was taken first, and the volume is among the lately finished ones: what
+        // is read for the series' queue file leaves it out all the same.
+        assert!(sched.recent_finished.contains_key(VOL));
         assert!(
-            !sched.recent_finished.contains_key(VOL),
-            "a refused volume is shown as done"
+            sched.series_queue_snapshot().finished.is_empty(),
+            "a refused volume is told as finished"
         );
         let kept = |r: &bunko_remote::RemoteStore<FakeBackend>| {
             r.outbox()
@@ -1248,7 +1251,6 @@ fn run_local_claim(cloud: Cloud) {
         waits(&mut sched, 30_000.0);
         assert_eq!(sent(&mut ops), 0, "read again after a restart");
 
-        assert!(!sched.recent_finished.contains_key(VOL));
         // The retry of every failure and another volume's retry are not this one's.
         remote.backend().refuse_uploads(".mokuro", None);
         assert_eq!(sched.retry_failed(None).unwrap(), 0);
@@ -1261,6 +1263,31 @@ fn run_local_claim(cloud: Cloud) {
         assert_eq!(vol.blocked.len(), 1, "{:?}", vol.blocked);
         vol.blocked[0].outdated = true;
         let row = vol.blocked[0].row.clone();
+        // The store cannot put the release on record: an error, and nothing changes.
+        let db = rusqlite::Connection::open(
+            handle
+                .cloud_dir
+                .join(handle.store_id.as_deref().unwrap())
+                .join("state.sqlite"),
+        )
+        .unwrap();
+        db.busy_timeout(Duration::from_secs(20)).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON outbox BEGIN SELECT RAISE(FAIL, 'full'); END",
+        )
+        .unwrap();
+        sched.retry_failed(Some(VOL)).unwrap_err();
+        // Its row is another write's by now: nothing is released, and nothing is said to be.
+        let theirs = "DROP TRIGGER full; UPDATE outbox SET size = size + 1 WHERE state = 'FAILED'";
+        db.execute_batch(theirs).unwrap();
+        assert_eq!(sched.retry_failed(Some(VOL)).unwrap(), 0);
+        db.execute(
+            "UPDATE outbox SET size = size - 1 WHERE state = 'FAILED'",
+            [],
+        )
+        .unwrap();
+        let vol = &sched.owed.volumes[VOL];
+        assert!(vol.blocked.len() == 1 && vol.rows.is_empty(), "{vol:?}");
         sched.walking = true;
         let epoch = sched.walk_epoch;
         assert_eq!(sched.retry_failed(Some(VOL)).unwrap(), 1);

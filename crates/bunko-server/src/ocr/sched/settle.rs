@@ -2,6 +2,7 @@
 //! hand-off, returned claims and the download breaker, WebDAV arrivals and removals.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use bunko_sched::breaker::{
     DOWNLOAD_RETURN_LIMIT, DownloadBreaker, JobReturns, return_counts_for_job,
@@ -216,90 +217,77 @@ impl Scheduler {
         Ok(volumes.len())
     }
 
-    /// [`Self::retry_failed`]'s part in the library's store, for the volume `rel`: the
-    /// refusals of the files its OCR writes (every enabled row's, and its upgrade's) are
-    /// released, and what they blocked is owed again, the replacement of an outdated layer
-    /// as that. Only what no longer stands afterwards: a file the store did not release, or
-    /// whose folder cannot be read now, stays blocked. A walk that started before this is
-    /// not published. The volume, as `(series, volume)`, if anything was released.
+    /// [`Self::retry_failed`]'s part in the library's store: the refusals that block the
+    /// volume `rel`. `rel` is only compared with the names of the blocked volumes: whatever
+    /// names none of them, or two that differ in case only, changes nothing and is looked up
+    /// nowhere. What is released are the files those blocks name, each only when the store
+    /// says it did, and exactly those jobs are owed again (the replacement of an outdated
+    /// layer as that). A walk that started before this is not published. The volume, as
+    /// `(series, volume)`, if anything was released; an error if nothing was for one.
     fn release_blocked(
         &mut self,
         rel: &str,
     ) -> std::io::Result<std::collections::HashSet<(String, String)>> {
-        let mut out = std::collections::HashSet::new();
-        let library = self.library();
-        let Some(store) = bunko_store::store_for(&library) else {
-            return Ok(out);
-        };
         let fold = bunko_library::pyunicode::casefold;
         let want = fold(rel);
-        // The volume in the walk's spelling, else as asked.
-        let key = self
+        let mut named = self
             .owed
             .volumes
-            .keys()
-            .find(|k| fold(k) == want)
-            .cloned()
-            .unwrap_or_else(|| rel.to_string());
-        let probe = self.upgrade_probe();
-        let probe = probe
-            .as_deref()
-            .map(|u| u as &dyn crate::ocr::owed::UpgradeProbe);
-        let rows = self.settings.rows.clone();
-        let mut dests = std::collections::HashSet::new();
-        for row in bunko_core::generations::enabled_generations(&rows) {
-            for upgrade in [false, true] {
-                if upgrade && !row.primary {
-                    continue;
-                }
-                if let Some(d) = crate::ocr::owed::refusal_dest(&library, &key, row, upgrade, probe)
-                {
-                    dests.insert(fold(&d.to_string_lossy()));
-                }
-            }
-        }
-        let released = store.release_refused(&|p| dests.contains(&fold(&p.to_string_lossy())))?;
-        let mut restored = false;
-        if let Some(vol) = self.owed.volumes.get_mut(&key) {
-            for b in std::mem::take(&mut vol.blocked) {
-                let still = rows.iter().find(|r| *r.id == *b.row).is_none_or(|row| {
-                    crate::ocr::owed::blocked_by(&library, &key, row, b.upgrade, probe).is_some()
+            .iter()
+            .filter(|(k, v)| !v.blocked.is_empty() && fold(k) == want)
+            .map(|(k, _)| k.clone());
+        let (Some(key), None) = (named.next(), named.next()) else {
+            return Ok(Default::default());
+        };
+        let order: Vec<Arc<str>> =
+            bunko_core::generations::enabled_generations(&self.settings.rows)
+                .map(|r| Arc::from(r.id.as_str()))
+                .collect();
+        let Some(vol) = self.owed.volumes.get_mut(&key) else {
+            return Ok(Default::default());
+        };
+        let (mut released, mut failed) = (false, None);
+        for b in std::mem::take(&mut vol.blocked) {
+            // A row that is off by now runs nothing.
+            let done = order.contains(&b.row)
+                && crate::ocr::owed::release_at(&b.dest).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    false
                 });
-                if still {
-                    vol.blocked.push(b);
-                    continue;
-                }
-                restored = true;
-                if b.upgrade {
-                    vol.upgrade = true;
-                    continue;
-                }
-                if !vol.rows.contains(&b.row) {
-                    vol.rows.push(b.row.clone());
-                }
-                if b.outdated && !vol.outdated.contains(&b.row) {
-                    vol.outdated.push(b.row);
-                }
+            if !done {
+                vol.blocked.push(b);
+                continue;
             }
-            let order: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-            vol.rows
-                .sort_by_key(|id| order.iter().position(|o| *o == &**id));
+            released = true;
+            if b.upgrade {
+                vol.upgrade = true;
+                continue;
+            }
+            if b.outdated && !vol.outdated.contains(&b.row) {
+                vol.outdated.push(b.row.clone());
+            }
+            if !vol.rows.contains(&b.row) {
+                vol.rows.push(b.row);
+            }
         }
-        if released == 0 && !restored {
-            return Ok(out);
+        vol.rows
+            .sort_by_key(|id| order.iter().position(|o| o == id));
+        if !released {
+            return failed.map_or_else(|| Ok(Default::default()), Err);
+        }
+        if let Some(e) = failed {
+            self.log(format!(
+                "{key}: not every refused OCR result could be released: {e}"
+            ));
         }
         // A walk already on its way judged the volume before this: its result is not
         // published, and the walk runs again (`walked`).
         if self.walking {
             self.walk_epoch += 1;
             self.walk_cancel.cancel();
-        } else if !restored && !self.stopping {
-            // Released in the store, and not known blocked here: the next walk judges it.
-            self.start_walk();
         }
         let job = Job::new(&key, "");
-        out.insert((job.series().to_string(), job.volume().to_string()));
-        Ok(out)
+        Ok([(job.series().to_string(), job.volume().to_string())].into())
     }
 
     /// `release_ocr_job`: give the claim back, recording nothing.

@@ -3,24 +3,16 @@
 ## [Unreleased]
 
 ### Fixed
-- **A file Bunko uploads and then uploads again itself no longer stays in the outbox.**
-  Bunko keeps a copy of each upload until the library reports that upload back. Of a file
-  it wrote again within moments, no report ever came, and the copy stayed on the disk until
-  the next restart. It now goes when Bunko's own next upload of the same file is through.
-  A file Bunko moves or deletes within moments of uploading it, and one somebody else
-  changes in the library before the report comes, still wait for the next restart.
 - **A volume whose OCR the library refuses for good is no longer read over and over.** When
   a library would not take the text of a volume (a folder Bunko may not write to, a name
   it does not allow), every scan ran the same OCR again and kept one more copy. The volume
-  is now listed with the failed ones, with the library's answer, and is not shown as done.
-  Once the cause is fixed, a retry of that one volume runs its OCR again (for now through
-  the API: `POST /api/ocr/failures/retry` with the volume); **Retry failed volumes** leaves
-  it waiting.
-- A cover or a `series.json` the library refused is still sent again, but the outbox keeps
-  one copy of the same bytes, not one more each time.
-- The Storage page's outbox figure counts every file in the outbox folder. It left out the
-  copies of uploaded and refused files. A folder that cannot be read is shown as unknown,
-  not as empty.
+  is now listed with the failed ones, with the library's answer. Once the cause is fixed, a
+  retry of that one volume runs its OCR again, for now through the API
+  (`POST /api/ocr/failures/retry` with the volume); **Retry failed volumes** leaves it
+  waiting.
+- The outbox figure of the storage API and of `mokuro-bunko library status` counts every
+  file in the outbox folder. It left out the copies of uploaded and refused files. A folder
+  that cannot be read is given as unknown, not as empty.
 - A start that cannot read all records of the outbox skips the sweep of files no record
   names, instead of deleting them.
 - A `series.json` that a reader and Bunko wrote at almost the same moment could keep only

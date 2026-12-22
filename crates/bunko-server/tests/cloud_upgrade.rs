@@ -778,10 +778,9 @@ impl Cloud {
     }
 
     /// The admin's retry, as far as the store has a part in it.
-    async fn release(&self) -> usize {
-        let store = self.store().clone();
-        blocking(move || bunko_store::LibraryStore::release_refused(&*store, &|_| true).unwrap())
-            .await
+    async fn release(&self, b: &bunko_server::ocr::owed::Blocked) -> bool {
+        let dest = b.dest.clone();
+        blocking(move || bunko_server::ocr::owed::release_at(&dest).unwrap()).await
     }
 }
 
@@ -826,9 +825,10 @@ async fn an_upgrade_the_provider_refused_waits_for_the_admin() {
         assert_eq!(owed.blocked.len(), 1, "{dest}");
         assert!(owed.blocked[0].upgrade, "{dest}");
         assert!(owed.blocked[0].error.contains("no access to this folder"));
+        assert_eq!(owed.blocked[0].dest, cloud.lib(dest));
 
         fake.refuse_uploads(".mokuro", None);
-        assert_eq!(cloud.release().await, 1);
+        assert!(cloud.release(&owed.blocked[0]).await);
         let owed = cloud.owed(rel, rows()).await.unwrap();
         assert!(owed.upgrade && owed.blocked.is_empty(), "{dest}: {owed:?}");
         let outcome = run(&cloud).await;
@@ -886,4 +886,112 @@ async fn a_refused_result_is_never_taken_for_done() {
     let owed = cloud.owed("Series/Vol 2.cbz", rows()).await.unwrap();
     assert!(owed.rows.is_empty() && !owed.upgrade, "{owed:?}");
     assert_eq!(ids(&owed.blocked), [("g-1".to_string(), false)]);
+}
+
+/// An old sidecar an early beta's upgrade kept as a layer: the clean-up of an upgraded volume
+/// removes it.
+const KEPT_BY_BETA: &str = r#"{"version":"0.2.1","title":"S","volume":"Vol 1","ocr_engine":{"id":"mokuro","generation":"mokuro","generator":"mokuro-bunko 0.7.0-beta.3","upgraded_from_primary":true},"pages":[{"img_path":"001.jpg","blocks":[]},{"img_path":"002.jpg","blocks":[]},{"img_path":"003.jpg","blocks":[]}]}"#;
+
+/// The retry of one volume compares the name it is given with those of the blocked volumes,
+/// and does nothing else with it. A path of another folder, with a volume an upgrade's
+/// clean-up would find work in, climbing names, names that are no archive's and those of
+/// volumes that wait for nothing: no file is looked up, none goes, no call is made and no
+/// job is owed. The blocked volume's own name releases it, in any case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_uses_the_name_it_is_given_for_nothing_but_the_blocked_volumes() {
+    use bunko_server::ocr::sched::{Exec, Msg, SchedDeps, Scheduler, Settings};
+    let fake = Arc::new(FakeBackend::drive_like());
+    library(&fake, hayai());
+    fake.reader_put(&format!("{ROOT}/Series/Vol 2.cbz"), &cbz(3));
+    let cloud = Cloud::start(fake.clone()).await;
+    let primary = bunko_core::generations::default_generation("g-1");
+    fake.refuse_uploads(".mokuro", Some(no_access()));
+    collect(&cloud, "Series/Vol 2.cbz", primary.clone(), hayai().into()).await;
+    let store = cloud.store().clone();
+    assert!(blocking(move || store.wait_outbox_idle(Duration::from_secs(20))).await);
+
+    let outside = tempfile::tempdir().unwrap();
+    let there = |name: &str| outside.path().join(name);
+    std::fs::write(there("Vol 1.cbz"), cbz(3)).unwrap();
+    std::fs::write(there("Vol 1.mokuro"), sealed(hayai())).unwrap();
+    std::fs::write(there("Vol 1.mokuro.mokuro"), KEPT_BY_BETA).unwrap();
+
+    let deps = SchedDeps {
+        layout: cloud.services.core.layout.clone(),
+        db: None,
+        facts: Arc::new(bunko_server::ocr::types::FileFacts),
+        locks: Arc::new(bunko_library::service::NoPathLocks),
+        clock: Arc::new(bunko_sched::rate::ManualClock::new(1_800_000_000.0)),
+        exec: Exec::Inline,
+        upgrade: Some(cloud.up()),
+        generator: "mokuro-bunko test".into(),
+        version: "0.8.0-test".into(),
+    };
+    let abs = there("Vol 1.cbz").to_string_lossy().into_owned();
+    let layer = there("Vol 1.mokuro.mokuro");
+    let calls = move || {
+        use FakeOp::{FindNamed, ListAll, ListDir, Read, Stat, Trash, Update, Upload};
+        [
+            FindNamed, ListAll, ListDir, Read, Stat, Trash, Update, Upload,
+        ]
+        .map(|op| fake.calls(op))
+    };
+    blocking(move || {
+        let mut s = Scheduler::new(
+            deps,
+            Settings {
+                rows: vec![primary],
+                poll_interval: 30.0,
+                local_processing: false,
+                concurrency: 1,
+                autobench: false,
+                upgrade: Default::default(),
+                by_volume: false,
+                preset: bunko_core::presets::CUSTOM.into(),
+            },
+        );
+        s.handle(Msg::Tick);
+        const VOL: &str = "Series/Vol 2.cbz";
+        assert_eq!(s.owed.volumes[VOL].blocked.len(), 1);
+        let before = (calls(), s.walks, format!("{:?}", s.owed.volumes));
+        let climbing = format!("../../../../../../../..{abs}");
+        for name in [
+            &*abs,
+            &climbing,
+            "Series/../Series/Vol 2.cbz",
+            "./Series/Vol 2.cbz",
+            "/Series/Vol 2.cbz",
+            "Series/Vol 2",
+            "Series/Vol 2.mokuro",
+            "Series/Vol 2.cbz/",
+            "Series/Vol 1.cbz",
+            "Series/Vol 9.cbz",
+            "Series",
+            "",
+            "x",
+            "Series/\u{5dfb}",
+            "\u{5dfb}",
+        ] {
+            let released = s.retry_failed(Some(name)).unwrap();
+            assert!(
+                layer.is_file(),
+                "{name}: a file outside the library is gone"
+            );
+            assert_eq!(released, 0, "{name}");
+        }
+        let after = (calls(), s.walks, format!("{:?}", s.owed.volumes));
+        assert_eq!(after, before);
+        assert_eq!(s.retry_failed(Some("series/VOL 2.CBZ")).unwrap(), 1);
+        let vol = &s.owed.volumes[VOL];
+        assert!(
+            vol.blocked.is_empty() && vol.rows == ["g-1".into()],
+            "{vol:?}"
+        );
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(there("Vol 1.mokuro.mokuro")).unwrap(),
+        KEPT_BY_BETA
+    );
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 3);
 }

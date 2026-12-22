@@ -2686,7 +2686,6 @@ impl<B: Backend> RemoteStore<B> {
             let mut ctx = OpCtx {
                 op_id: oid,
                 resume: None,
-                wrote: false,
             };
             backend
                 .upload(

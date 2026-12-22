@@ -49,20 +49,11 @@
 //! Status file's is dropped (its writer writes it again), any other is a `lost-write`
 //! conflict.
 //!
-//! **Receipts.** A COMMITTED put keeps its row and its bytes until the feed brings its echo
-//! (CONFIRMED), or the next start, which drops every COMMITTED row. No echo ever names a
-//! version Bunko itself wrote over before the feed got to it, so one more thing settles it
-//! (`Core::settle`): this Bunko's own later put of the same file, at the same destination,
-//! that wrote its bytes there and is on record. A move, a trash, a delete or anything done
-//! to a folder settles nothing: those wait for the echo or the start, as before. Whose an
-//! echo is, the ledger says, with or without a receipt.
-//!
-//! **Refused writes.** An OCR result the provider refused for good stands for its file
+//! **Refused OCR results.** An OCR result the provider refused for good stands for its file
 //! until a later operation of Bunko commits there or the admin retries that volume
 //! (`Op::refused`). While it stands, the OCR is not run again
-//! ([`bunko_store::LibraryStore::refused`]). A cover or a compiled file is sent again on
-//! each pass as before, but a refusal of the very bytes a kept refusal holds is not kept a
-//! second time (`Core::refused_like`).
+//! ([`bunko_store::LibraryStore::refused`]). The row and its bytes stay, as those of every
+//! refused write.
 //!
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
 //! root `.mokuro-queue.json` (a 0.8 pre-release's status writer; queue file v2 writes
@@ -349,21 +340,6 @@ impl Op {
             && self.extra.as_deref() == Some(OCR_RESULT)
     }
 
-    /// Its upload made this version.
-    pub(crate) fn wrote(&self, pid: &str, cver: &str) -> bool {
-        self.result_pid.as_deref() == Some(pid) && self.result_cver.as_deref() == Some(cver)
-    }
-
-    /// It made this version and waits for its echo: sent and not settled (UPLOADING with a
-    /// result whose COMMITTED row could not be saved yet, COMMITTED, SUPERSEDE_OLD).
-    pub(crate) fn awaits(&self, pid: &str, cver: &str) -> bool {
-        self.wrote(pid, cver)
-            && matches!(
-                self.state,
-                OpState::Uploading | OpState::Committed | OpState::SupersedeOld
-            )
-    }
-
     fn series_compile(&self) -> bool {
         self.kind == OpKind::Put
             && self.origin == Origin::Compiler
@@ -398,12 +374,6 @@ impl From<&Op> for OpSummary {
         }
     }
 }
-
-/// Uploaded writes that wait for their echo (COMMITTED), found just before a put of the same
-/// file: `(op, destination, pid, version)`. When that put is through, they are settled
-/// ([`Core::settle`]).
-#[derive(Default)]
-pub(crate) struct Receipts(Vec<(u64, RelPath, Pid, String)>);
 
 /// The store stopped at a failpoint (a simulated crash).
 #[derive(Debug)]
@@ -600,26 +570,8 @@ impl<B: Backend> Core<B> {
     /// Persist `op` (and mirror it in memory).
     pub(crate) fn save_op(&self, op: &Op) -> io::Result<()> {
         self.persist_op(op)?;
-        self.mirror(&mut self.ops.lock(), op.clone());
+        self.ops.lock().insert(op.id, op.clone());
         Ok(())
-    }
-
-    /// `op` as the op map holds it now, under `ops`. The echo of a version it no longer
-    /// waits for, and no other op does, is forgotten (ops → echoed).
-    pub(crate) fn mirror(&self, ops: &mut BTreeMap<u64, Op>, op: Op) {
-        let old = ops.insert(op.id, op);
-        if let Some(old) = old {
-            self.retire_echo(ops, &old);
-        }
-    }
-
-    /// `gone` no longer waits for its version: forget that echo unless another op does.
-    fn retire_echo(&self, ops: &BTreeMap<u64, Op>, gone: &Op) {
-        if let (Some(pid), Some(cver)) = (&gone.result_pid, &gone.result_cver)
-            && !ops.values().any(|o| o.awaits(pid, cver))
-        {
-            self.echoed.lock().remove(&(pid.clone(), cver.clone()));
-        }
     }
 
     /// Write `op`'s row only (the caller mirrors it, under `ops` when it must not
@@ -675,49 +627,7 @@ impl<B: Backend> Core<B> {
         let _ = self.state.with("drop_op", |c| {
             c.execute("DELETE FROM outbox WHERE op_id = ?1", [op.op_id()])
         });
-        let mut ops = self.ops.lock();
-        if let Some(old) = ops.remove(&op.id) {
-            self.retire_echo(&ops, &old);
-        }
-        self.retire_echo(&ops, op);
-    }
-
-    /// Forget the receipt `o` (COMMITTED, waiting for its echo) by everything that names
-    /// it: its number, destination, state and version, in one statement. Its bytes go only
-    /// when exactly that row did: a row that is another write's by now (another process on
-    /// the same folder took the number) keeps its file. `false`: nothing was removed.
-    fn drop_receipt(&self, o: &Op) -> bool {
-        let removed = self.state.with("drop_receipt", |c| {
-            c.execute(
-                "DELETE FROM outbox WHERE op_id = ?1 AND dest = ?2 AND state = ?3 \
-                 AND result_pid IS ?4 AND result_cver IS ?5",
-                params![
-                    o.op_id(),
-                    o.dest.to_string(),
-                    OpState::Committed.as_str(),
-                    o.result_pid,
-                    o.result_cver,
-                ],
-            )
-        });
-        if removed.ok() != Some(1) {
-            return false;
-        }
-        {
-            let mut ops = self.ops.lock();
-            let same = ops.get(&o.id).is_some_and(|m| {
-                m.state == OpState::Committed
-                    && m.result_pid == o.result_pid
-                    && m.result_cver == o.result_cver
-            });
-            if same && let Some(old) = ops.remove(&o.id) {
-                self.retire_echo(&ops, &old);
-            }
-        }
-        if let Some(p) = self.staged_path(o) {
-            let _ = std::fs::remove_file(p);
-        }
-        true
+        self.ops.lock().remove(&op.id);
     }
 
     /// Every persisted op, by `seq`, and whether that is all of them (`false`: the table or
@@ -950,15 +860,6 @@ impl<B: Backend> Core<B> {
         self.fence_open() && custom.is_none_or(|g| g())
     }
 
-    /// A point a test may pause at (its failpoint is asked and answers `false`). Never a
-    /// crash: the store goes on as if nothing was asked.
-    pub(crate) fn pause_at(&self, point: &str) {
-        let fp = self.failpoint.lock().clone();
-        if let Some(f) = fp {
-            f(point);
-        }
-    }
-
     pub(crate) fn fail_at(&self, point: &str) -> Result<(), Crash> {
         if self.crashed.load(Ordering::Acquire) {
             return Err(Crash);
@@ -1169,74 +1070,6 @@ impl<B: Backend> Core<B> {
         Ok(op)
     }
 
-    // ---- receipts: uploaded writes that wait for their echo --------------------------------
-
-    /// The receipts a put of `op` would write over when it replaces the file `pid`: the
-    /// uploads of that very file at the same destination that wait for their echo. Taken
-    /// before the provider is asked, under `exec`, so in the order the operations run.
-    ///
-    /// The same file is the same id. Where the id is the path (WebDAV, a folder library),
-    /// that is the path Bunko put twice: whatever happened there in between, by any hand,
-    /// what the path holds after the second put are its bytes, and the first put is over.
-    fn receipts_of(&self, op: &Op, pid: &str) -> Receipts {
-        if op.group.is_some() || op.kind != OpKind::Put {
-            // A merge settles its own steps.
-            return Receipts::default();
-        }
-        let ops = self.ops.lock();
-        Receipts(
-            ops.values()
-                .filter(|o| {
-                    o.id != op.id
-                        && o.group.is_none()
-                        && o.kind == OpKind::Put
-                        && o.state == OpState::Committed
-                        && o.dest == op.dest
-                        && o.result_pid.as_deref() == Some(pid)
-                })
-                .filter_map(|o| {
-                    Some((
-                        o.id,
-                        o.dest.clone(),
-                        o.result_pid.clone()?,
-                        o.result_cver.clone()?,
-                    ))
-                })
-                .collect(),
-        )
-    }
-
-    /// `by`, a put of the file `node` is, went through: its upload wrote the bytes there
-    /// (`wrote`, the driver's word: not a node that was there already, an earlier attempt
-    /// found landed, or a write the server only accepted), and its row, ledger and index say
-    /// so (`recorded`). The uploads `receipts` found before it of that same file are over,
-    /// and nothing will ask for their bytes. Each goes only if it is still as it was found,
-    /// and not when it made the very version `by` did. Under `exec`, as every run is.
-    ///
-    /// A late echo of the old version is known by its ledger row, which does not depend on
-    /// the receipt ([`crate::state::StateDb::is_echo`]).
-    fn settle(&self, by: &Op, node: &RNode, wrote: bool, recorded: bool, receipts: Receipts) {
-        if receipts.0.is_empty() || !wrote || !recorded || by.state != OpState::Committed {
-            return;
-        }
-        for (id, dest, pid, cver) in receipts.0 {
-            if pid != node.pid || cver == node.cver || dest != by.dest {
-                continue;
-            }
-            let same = self
-                .ops
-                .lock()
-                .get(&id)
-                .filter(|o| o.state == OpState::Committed && o.wrote(&pid, &cver))
-                .cloned();
-            if let Some(o) = same
-                && self.drop_receipt(&o)
-            {
-                tracing::debug!(op = o.id, by = by.id, dest = %o.dest, "outbox: written over");
-            }
-        }
-    }
-
     // ---- refused writes --------------------------------------------------------------------
 
     /// The refused OCR result that stands for `dest`, if one does. The newest write the
@@ -1260,103 +1093,72 @@ impl<B: Backend> Core<B> {
             .map(|o| o.last_error.unwrap_or_default())
     }
 
-    /// The refused OCR results `which` picks no longer stand for their files. Rows and bytes
-    /// stay. Each row is changed only if it still is what was read (number, destination,
-    /// state and mark), so nothing another writer put there since is written back. How
-    /// many were released; an error leaves the rest as they are.
-    pub(crate) fn release_refused(&self, which: impl Fn(&Op) -> bool) -> io::Result<usize> {
-        let found: Vec<Op> = {
-            let ops = self.ops.lock();
-            ops.values().filter(|o| o.refused()).cloned().collect()
+    /// The refusal of an OCR result that stands for `dest` no longer does. `false`: none
+    /// stands there, or its record is not what was read, and nothing changed. Older refusals
+    /// of the same file go first, so an error leaves the one that stands as it is.
+    pub(crate) fn release_refusal(&self, dest: &RelPath) -> io::Result<bool> {
+        let Some(standing) = self.standing_refusal(dest) else {
+            return Ok(false);
         };
-        // Asked with the ops free: the answer may need the index, which is locked first.
-        let mut n = 0;
-        for op in found.into_iter().filter(which) {
-            let changed = self.state.with("release_refused", |c| {
-                c.execute(
-                    "UPDATE outbox SET resume = ?1 WHERE op_id = ?2 AND dest = ?3 \
-                     AND state = ?4 AND resume = ?5",
-                    params![
-                        RELEASED,
-                        op.op_id(),
-                        op.dest.to_string(),
-                        OpState::Failed.as_str(),
-                        OCR_RESULT,
-                    ],
-                )
-            })?;
-            self.released_in_memory(&op);
-            n += changed;
+        for op in self.refusals(|d| d == dest) {
+            if op.id != standing.id {
+                self.release(&op)?;
+            }
         }
-        Ok(n)
+        self.release(&standing)
     }
 
-    /// The op map's copy of the refusal `op` no longer stands (if it still is that one).
-    fn released_in_memory(&self, op: &Op) {
+    /// The refused OCR results at the paths `there`.
+    fn refusals(&self, there: impl Fn(&RelPath) -> bool) -> Vec<Op> {
+        let ops = self.ops.lock();
+        ops.values()
+            .filter(|o| o.refused() && there(&o.dest))
+            .cloned()
+            .collect()
+    }
+
+    /// Mark the refused OCR result `op` as [`RELEASED`]: its row, if that still is this very
+    /// refusal (number, destination, state, mark, maker and bytes), and only then the op map.
+    /// Row and bytes stay. `false`: the row is another by now, and nothing changed.
+    fn release(&self, op: &Op) -> io::Result<bool> {
+        let changed = self.state.with("release", |c| {
+            c.execute(
+                "UPDATE outbox SET resume = ?1 WHERE op_id = ?2 AND dest = ?3 AND state = ?4 \
+                 AND resume = ?5 AND origin = ?6 AND staged IS ?7 AND sha256 IS ?8 \
+                 AND size = ?9",
+                params![
+                    RELEASED,
+                    op.op_id(),
+                    op.dest.to_string(),
+                    OpState::Failed.as_str(),
+                    OCR_RESULT,
+                    origin_str(&op.origin),
+                    op.staged,
+                    op.sha256.map(hex::encode),
+                    op.size as i64,
+                ],
+            )
+        })?;
+        if changed != 1 {
+            return Ok(false);
+        }
         if let Some(o) = self.ops.lock().get_mut(&op.id)
             && o.refused()
-            && o.dest == op.dest
         {
             o.extra = Some(RELEASED.into());
         }
+        Ok(true)
     }
 
     /// An operation of this Bunko commits at the paths `there`: what was refused there
-    /// before is history. On record before the operation is, whose own row may be gone soon.
-    /// Not on record (a full disk): released for this run all the same, and a refusal that
-    /// comes back at the next start blocks only an OCR whose file is missing again.
+    /// before is history. One that cannot be marked so (a full disk) stands on: it matters
+    /// only if its file goes missing again, and the admin's retry is there for it.
     fn outdate_refusals(&self, there: impl Fn(&RelPath) -> bool) {
-        let which = |o: &Op| there(&o.dest);
-        if let Err(e) = self.release_refused(which) {
-            tracing::warn!("outbox: an older refusal is released for this run only: {e}");
-            let found: Vec<Op> = {
-                let ops = self.ops.lock();
-                ops.values()
-                    .filter(|o| o.refused() && which(o))
-                    .cloned()
-                    .collect()
-            };
-            for op in &found {
-                self.released_in_memory(op);
+        for op in self.refusals(there) {
+            if let Err(e) = self.release(&op) {
+                tracing::warn!(op = op.id, dest = %op.dest, "outbox: an older refusal stands on: {e}");
             }
         }
-    }
-
-    /// `op`, a cover or a compiled file the provider has just refused for good, has the very
-    /// bytes of a refusal the outbox keeps already: same destination, same maker, same
-    /// size and hash, and those kept bytes are intact. Kept a second time, they would only
-    /// be one more copy.
-    fn refused_like(&self, op: &Op) -> Option<u64> {
-        if op.group.is_some()
-            || op.kind != OpKind::Put
-            || !matches!(op.origin, Origin::Compiler | Origin::Thumbs)
-            || op.sha256.is_none()
-        {
-            return None;
-        }
-        let kept: Vec<Op> = {
-            let ops = self.ops.lock();
-            ops.values()
-                .filter(|o| {
-                    o.id != op.id
-                        && o.group.is_none()
-                        && o.kind == OpKind::Put
-                        && o.state == OpState::Failed
-                        && o.dest == op.dest
-                        && o.origin == op.origin
-                        && o.size == op.size
-                        && o.sha256 == op.sha256
-                })
-                .cloned()
-                .collect()
-        };
-        kept.into_iter()
-            .find(|o| {
-                self.staged_path(o).is_some_and(|p| {
-                    digest_file(&p).is_ok_and(|d| d.size == o.size && Some(d.sha256) == o.sha256)
-                })
-            })
-            .map(|o| o.id)
     }
 
     // ---- running ops ------------------------------------------------------------------
@@ -1449,30 +1251,21 @@ impl<B: Backend> Core<B> {
         if is_series_queue_op(op) {
             self.series_queue_outcome(op.id, false);
         }
-        let kept = matches!(state, OpState::Failed | OpState::Conflict);
-        if kept && self.save_op(op).is_err() {
-            // Not on record (a full disk): this run knows of it all the same, so a refused
-            // OCR result is not taken for one that never ran.
-            self.mirror(&mut self.ops.lock(), op.clone());
-        }
-        if kept {
-            self.pause_at("KEPT");
-        }
-        // After the op's end is known: a look in between finds the file neither marked nor
-        // refused.
         if op.durability == Durability::Deferred
             && let Ok(ch) = self.index.lock().clear_pending(&op.op_id())
         {
             self.emit_changes(&ch);
         }
         match state {
-            // The bytes of a conflicting op are of no use any more.
-            OpState::Conflict => {
-                if let Some(p) = self.staged_path(op) {
-                    let _ = std::fs::remove_file(p);
+            OpState::Failed | OpState::Conflict => {
+                let _ = self.save_op(op);
+                if state == OpState::Conflict {
+                    // The bytes of a conflicting op are of no use any more.
+                    if let Some(p) = self.staged_path(op) {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
-            OpState::Failed => {}
             _ => self.drop_op(op, false),
         }
     }
@@ -1494,27 +1287,9 @@ impl<B: Backend> Core<B> {
         if self.save_op(op).is_err() {
             // Not saved (a full disk): the delay holds in memory all the same, so the
             // worker does not send it again at once.
-            self.mirror(&mut self.ops.lock(), op.clone());
+            self.ops.lock().insert(op.id, op.clone());
         }
         Step::Retry(msg, after)
-    }
-
-    /// The provider refused `op` for good. Kept with its bytes as FAILED, unless the outbox
-    /// keeps a refusal of these very bytes already ([`Self::refused_like`]): then this one
-    /// goes, and that one stands for both.
-    fn refused_for_good(&self, op: &mut Op, msg: String) -> Step {
-        let Some(kept) = self.refused_like(op) else {
-            return self.give_up(op, msg);
-        };
-        tracing::info!(
-            op = op.id,
-            kept,
-            dest = %op.dest,
-            "outbox: refused again with the bytes it keeps already: {msg}"
-        );
-        op.last_error = Some(msg.clone());
-        self.finish(op, OpState::Discarded);
-        Step::Gave(io::Error::other(msg))
     }
 
     fn give_up(&self, op: &mut Op, msg: String) -> Step {
@@ -1552,7 +1327,7 @@ impl<B: Backend> Core<B> {
                 }
                 Some(self.retry(op, e.to_string(), after))
             }
-            Class::Permanent => Some(self.refused_for_good(op, e.to_string())),
+            Class::Permanent => Some(self.give_up(op, e.to_string())),
             Class::Conflict => self.on_conflict(op, e.to_string(), current).await,
             Class::Gone => self.on_conflict(op, format!("gone: {e}"), None).await,
         }
@@ -1895,12 +1670,7 @@ impl<B: Backend> Core<B> {
         let mut ctx = OpCtx {
             op_id: op.op_id(),
             resume: None,
-            wrote: false,
         };
-        let overtaken = target
-            .as_ref()
-            .map(|n| self.receipts_of(op, &n.pid))
-            .unwrap_or_default();
         let r = self
             .backend
             .upload(
@@ -1919,13 +1689,12 @@ impl<B: Backend> Core<B> {
                 if self.hash_proof(&node, op, Some(&digest)) == Proof::Mismatch {
                     return Ok(Some(self.corrupt_upload(op, node, target.is_none()).await));
                 }
-                let (step, recorded) = self.commit_put_recorded(op, node.clone(), &parent)?;
-                match &target {
-                    Some(old) if old.pid == node.pid => {
-                        self.settle(op, &node, ctx.wrote, recorded, overtaken);
-                    }
-                    Some(old) if !self.caps.atomic_replace => self.supersede(op, old).await,
-                    _ => {}
+                let step = self.commit_put(op, node.clone(), &parent)?;
+                if let Some(old) = &target
+                    && old.pid != node.pid
+                    && !self.caps.atomic_replace
+                {
+                    self.supersede(op, old).await;
                 }
                 Ok(Some(step))
             }
@@ -1995,8 +1764,10 @@ impl<B: Backend> Core<B> {
             return Step::Gave(io::Error::other(why));
         }
         if !gone {
-            // Not the provider's word on the file: the next write of it is sent.
-            op.extra = Some(RELEASED.into());
+            if op.extra.as_deref() == Some(OCR_RESULT) {
+                // Not the provider's word on the file: the OCR may run again.
+                op.extra = Some(RELEASED.into());
+            }
             return self.give_up(op, why);
         }
         tracing::warn!(op = op.id, dest = %op.dest, "outbox: a write is lost: {why}");
@@ -2066,9 +1837,7 @@ impl<B: Backend> Core<B> {
         let mut ctx = OpCtx {
             op_id: op.op_id(),
             resume: None,
-            wrote: false,
         };
-        let overtaken = self.receipts_of(op, &known.pid);
         let r = self
             .backend
             .overwrite(
@@ -2110,10 +1879,8 @@ impl<B: Backend> Core<B> {
                 if self.hash_proof(&node, op, Some(&digest)) == Proof::Mismatch {
                     return Ok(Some(Some(self.corrupt_upload(op, node, false).await)));
                 }
-                let (step, recorded) = self.commit_put_recorded(op, node.clone(), parent)?;
-                if node.pid == known.pid {
-                    self.settle(op, &node, ctx.wrote, recorded, overtaken);
-                } else if !self.caps.atomic_replace {
+                let step = self.commit_put(op, node.clone(), parent)?;
+                if node.pid != known.pid && !self.caps.atomic_replace {
                     self.supersede(op, &known).await;
                 }
                 Ok(Some(Some(step)))
@@ -2162,39 +1929,10 @@ impl<B: Backend> Core<B> {
 
     /// COMMITTED (§5.7 step 6): ledger, index, caches, event.
     pub(crate) fn commit_put(&self, op: &mut Op, node: RNode, parent: &str) -> Result<Step, Crash> {
-        self.commit_put_recorded(op, node, parent)
-            .map(|(step, _)| step)
-    }
-
-    /// [`Self::commit_put`], and whether all of it is on record: the COMMITTED row, the
-    /// ledger row and the index.
-    fn commit_put_recorded(
-        &self,
-        op: &mut Op,
-        node: RNode,
-        parent: &str,
-    ) -> Result<(Step, bool), Crash> {
         self.feed.own_write(&node.pid, false);
-        op.result_pid = Some(node.pid.clone());
-        op.result_cver = Some(node.cver.clone());
-        {
-            // From here on the feed may bring the echo (its ledger row is next): the version
-            // this op waits for, none heard of before. A version it made at an earlier try
-            // is no longer waited for.
-            let mut ops = self.ops.lock();
-            if let Some(o) = ops.get(&op.id) {
-                let mut o = o.clone();
-                o.result_pid.clone_from(&op.result_pid);
-                o.result_cver.clone_from(&op.result_cver);
-                self.mirror(&mut ops, o);
-            }
-            self.echoed
-                .lock()
-                .remove(&(node.pid.clone(), node.cver.clone()));
-        }
         let name = nfc(&node.name_raw);
         let sha = op.sha256.map(hex::encode);
-        let ledger = self.state.ledger_put(&LedgerRow {
+        let _ = self.state.ledger_put(&LedgerRow {
             pid: node.pid.clone(),
             cver: node.cver.clone(),
             parent_pid: node.parent.clone().or_else(|| Some(parent.to_string())),
@@ -2204,7 +1942,7 @@ impl<B: Backend> Core<B> {
             trashed: false,
             echo_only: false,
         });
-        let (rel, indexed) = {
+        let rel = {
             let idx = self.index.lock();
             let r = idx.begin().and_then(|tx| {
                 let ch =
@@ -2215,12 +1953,10 @@ impl<B: Backend> Core<B> {
             if let Err(e) = &r {
                 tracing::warn!("outbox commit: index: {e}");
             }
-            let cleared = idx.clear_pending(&op.op_id());
-            let rel = idx
-                .entry_by_pid(&node.pid)
+            let _ = idx.clear_pending(&op.op_id());
+            idx.entry_by_pid(&node.pid)
                 .and_then(|e| idx.path_of(e.eid))
-                .unwrap_or_else(|| op.dest.clone());
-            (rel, r.is_ok() && cleared.is_ok())
+                .unwrap_or_else(|| op.dest.clone())
         };
         if node.size <= SMALL_MAX
             && let (Some(p), Some(sha)) = (self.staged_path(op), op.sha256)
@@ -2242,17 +1978,15 @@ impl<B: Backend> Core<B> {
         self.outdate_refusals(|d| *d == op.dest || *d == rel);
         // Last: whoever waits for the op to stop being live sees all of the above.
         op.state = OpState::Committed;
-        let saved = self.save_op(op);
+        op.result_pid = Some(node.pid.clone());
+        op.result_cver = Some(node.cver.clone());
+        let _ = self.save_op(op);
         self.fail_at("COMMITTED")?;
-        let recorded = ledger.is_ok() && indexed && saved.is_ok();
-        Ok((
-            Step::Done(Published {
-                version: Some(Version::new(node.cver)),
-                sha256: op.sha256,
-                op: (op.durability == Durability::Deferred).then_some(bunko_store::OpId(op.id)),
-            }),
-            recorded,
-        ))
+        Ok(Step::Done(Published {
+            version: Some(Version::new(node.cver)),
+            sha256: op.sha256,
+            op: (op.durability == Durability::Deferred).then_some(bunko_store::OpId(op.id)),
+        }))
     }
 
     /// SUPERSEDE_OLD (MEGA-style replaces): the previous node goes away — trashed
@@ -2330,7 +2064,6 @@ impl<B: Backend> Core<B> {
         let ctx = OpCtx {
             op_id: op.op_id(),
             resume: None,
-            wrote: false,
         };
         match self.backend.mkdir(&parent, &name, &ctx).await {
             Ok(n) => {
@@ -2660,12 +2393,11 @@ impl<B: Backend> Core<B> {
             .filter(|o| o.state == OpState::Committed)
             .cloned()
             .collect();
+        let mut echoed = self.echoed.lock();
         for mut op in committed {
-            let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver) else {
-                continue;
-            };
-            let echoed = self.echoed.lock().remove(&(p.clone(), c.clone()));
-            if echoed {
+            if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver)
+                && echoed.remove(&(p.clone(), c.clone()))
+            {
                 op.state = OpState::Confirmed;
                 self.drop_op(&op, false);
             }

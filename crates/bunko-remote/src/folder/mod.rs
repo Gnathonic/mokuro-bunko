@@ -2170,13 +2170,13 @@ impl Backend for FolderBackend {
         &self,
         to: UploadTarget<'_>,
         src: UploadSource<'_>,
-        op: &mut OpCtx,
+        _op: &mut OpCtx,
     ) -> Result<RNode, BErr> {
         let UploadSource::File { path, size, sha256 } = src;
         let path = path.to_path_buf();
         // A transfer: a minute plus a second per MiB.
         let limit = OP_LIMIT + Duration::from_secs(size >> 20);
-        let r = match to {
+        match to {
             UploadTarget::New { parent, name } => {
                 let (parent, name) = (parent.to_string(), name.to_string());
                 self.run(limit, move |i| {
@@ -2192,10 +2192,7 @@ impl Backend for FolderBackend {
                 })
                 .await
             }
-        };
-        // Each way renames the bytes into place, or fails.
-        op.wrote = r.is_ok();
-        r
+        }
     }
 
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {

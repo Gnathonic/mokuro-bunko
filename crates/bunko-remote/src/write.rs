@@ -561,7 +561,8 @@ impl<B: Backend> RemoteStore<B> {
         forget_staging(self);
         match w.durability {
             Durability::Deferred => {
-                // On disk, and not in the index yet.
+                // On disk, and not in the index yet: a test may stop here.
+                #[cfg(feature = "testing")]
                 self.core.fail_at("SAVED")?;
                 let op = self.core.stage_deferred(op).map_err(no_room)?;
                 self.core.fail_at("STAGED")?;

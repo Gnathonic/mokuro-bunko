@@ -566,8 +566,7 @@ pub(crate) struct Core<B: Backend> {
     /// this, then the index.
     pub commit_gate: Arc<tokio::sync::RwLock<()>>,
     pub wake: tokio::sync::Notify,
-    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED), of versions an op
-    /// here made; an entry goes with its op. Locked last, after `ops`.
+    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED).
     pub echoed: Arc<Mutex<HashSet<(String, String)>>>,
     pub gate: Mutex<Option<Gate>>,
     pub fence: OnceLock<Fence>,
@@ -646,15 +645,10 @@ impl FeedState for LedgerFeed {
 
     fn is_own_echo(&self, pid: &str, parent_pid: Option<&str>, name: &str, cver: &str) -> bool {
         let echo = self.state.is_echo(pid, parent_pid, name, cver);
-        // Whose echo it is, the ledger says. The outbox hears of it only for a write that
-        // waits for it.
         if echo {
-            let ops = self.ops.lock();
-            if ops.values().any(|o| o.awaits(pid, cver)) {
-                self.echoed
-                    .lock()
-                    .insert((pid.to_string(), cver.to_string()));
-            }
+            self.echoed
+                .lock()
+                .insert((pid.to_string(), cver.to_string()));
         }
         echo
     }
@@ -1303,12 +1297,6 @@ impl<B: Backend> RemoteStore<B> {
         self.core.ops.lock().values().map(OpSummary::from).collect()
     }
 
-    /// How many echoes stand for writes that wait for them (tests: never more than those).
-    #[cfg(feature = "testing")]
-    pub fn echoes_waiting(&self) -> usize {
-        self.core.echoed.lock().len()
-    }
-
     /// How often the outbox worker came round (tests).
     #[cfg(feature = "testing")]
     pub fn worker_rounds(&self) -> u64 {
@@ -1319,13 +1307,6 @@ impl<B: Backend> RemoteStore<B> {
     #[cfg(feature = "testing")]
     pub fn wake_worker(&self) {
         self.core.wake.notify_one();
-    }
-
-    /// Every store event posted so far has been delivered: watch sinks and cloud hooks have
-    /// run (tests).
-    #[cfg(feature = "testing")]
-    pub fn drain_events(&self) {
-        let _ = self.events.call(|| ());
     }
 
     /// Wait (blocking) until no op is waiting to commit; `false` on timeout.
@@ -2281,9 +2262,11 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         self.core.refused_ocr(&self.rel(p).ok()?)
     }
 
-    fn release_refused(&self, which: &dyn Fn(&Path) -> bool) -> io::Result<usize> {
-        self.core
-            .release_refused(|o| which(&self.core.abs(&o.dest)))
+    fn release_refused(&self, p: &Path) -> io::Result<bool> {
+        match self.rel(p) {
+            Ok(rel) => self.core.release_refusal(&rel),
+            Err(_) => Ok(false),
+        }
     }
 
     /// A Sync write needs the lease fence open (§9.2): otherwise the error its

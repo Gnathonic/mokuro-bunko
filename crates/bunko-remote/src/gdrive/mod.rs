@@ -917,9 +917,7 @@ impl Inner {
                     {
                         // The id is taken: an earlier attempt landed after all.
                         Err(BErr::NameConflict) => {
-                            return Ok(
-                                self.node(&self.get_file(&id).await?.ok_or(BErr::NameConflict)?)
-                            );
+                            self.get_file(&id).await?.ok_or(BErr::NameConflict)?
                         }
                         r => r?,
                     }
@@ -976,9 +974,6 @@ impl Inner {
                 }
             }
         };
-        // Written by this call: the same bytes found there, or an earlier attempt found
-        // landed, returned above.
-        op.wrote = true;
         Ok(self.node(&f))
     }
 
@@ -1007,7 +1002,6 @@ impl Inner {
         if f.is_dir() {
             return Err(BErr::NotFound);
         }
-        op.wrote = true;
         Ok(self.node(&f))
     }
 }

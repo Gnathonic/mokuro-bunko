@@ -77,7 +77,6 @@ async fn upload(g: &Governed<FakeBackend>, fake: &FakeBackend, name: &str) -> Re
     let mut op = OpCtx {
         op_id: name.into(),
         resume: None,
-        wrote: false,
     };
     g.upload(
         UploadTarget::New {
