@@ -60,6 +60,10 @@
 - **A queue page in a hidden tab no longer keeps growing** in memory.
 - **The app's log view shows the log you picked.** A slow answer for the log picked before,
   or its error, could replace it.
+- **Android: restarting the server inside the app releases the previous server's
+  database and cached data.**
+- **Android: the admin page shows failed sign-ins on processor requests after a
+  restart.**
 
 ## [0.8.0-beta.3] - 2026-12-17
 
