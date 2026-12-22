@@ -7,8 +7,8 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bunko_library::index::LibraryIndexCache;
@@ -20,7 +20,7 @@ use bunko_library::service::{
 use bunko_library::store::{
     CachedEntryRow, CachedEntryWrite, CatalogSeriesRow, MetadataStore, SeriesFactsRow, StoreResult,
 };
-use common::{SqliteStore, fixture_library, load_json};
+use common::{SqliteStore, load_json};
 use parking_lot::Mutex;
 
 fn schema() -> Vec<String> {
@@ -584,10 +584,550 @@ fn a_busy_orphan_series_file_is_kept_and_retried() {
     assert_eq!(*hooks.scheduled.lock(), vec![Some(Duration::from_secs(5))]);
 }
 
+/// Counts the warnings logged on this thread while it is the default subscriber.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Two subscribers that live as long as the process. While there are fewer, a warning first
+/// met by a test that has none is switched off for the tests that count it as well.
+static WARNINGS_ARE_ON: LazyLock<[tracing::Dispatch; 2]> =
+    LazyLock::new(|| std::array::from_fn(|_| tracing::Dispatch::new(warnings_to(std::io::sink))));
+
+/// The fixture, with [`WARNINGS_ARE_ON`] before a service logs anything.
+fn fixture_library() -> (tempfile::TempDir, PathBuf) {
+    LazyLock::force(&WARNINGS_ARE_ON);
+    common::fixture_library()
+}
+
+fn warnings_to<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish()
+}
+
+impl Warnings {
+    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        let writer = self.clone();
+        tracing::subscriber::with_default(warnings_to(move || writer.clone()), work)
+    }
+
+    fn take(&self) -> Vec<String> {
+        String::from_utf8(std::mem::take(&mut *self.0.lock()))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// A full pass as the retry asks for it.
+fn assert_ok(service: &MetadataService) {
+    assert!(service.retry_all().is_ok());
+}
+
+/// A folder that stays unwritable is tried less and less often and logged once. Before,
+/// every pass asked for the next one 5 s later, for good, with a warning each time.
+#[test]
+fn an_unwritable_folder_is_retried_with_growing_waits_and_logged_once() {
+    let (_temp, root) = fixture_library();
+    let hooks = Arc::new(RecordingHooks::default());
+    let squatter = root.join("Dr Stone/series.json");
+    std::fs::create_dir(&squatter).unwrap();
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let warnings = Warnings::default();
+    let delays = |passes: usize| {
+        warnings.during(|| (0..passes).for_each(|_| assert_ok(&service)));
+        std::mem::take(&mut *hooks.scheduled.lock())
+            .into_iter()
+            .map(|delay| delay.unwrap().as_secs())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        delays(16),
+        [
+            5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560, 5120, 10240, 20480, 21600, 21600, 21600
+        ]
+    );
+    let logged = warnings.take();
+    assert_eq!(logged.len(), 1, "{logged:#?}");
+    assert!(logged[0].contains("Dr Stone"), "{logged:#?}");
+
+    // Work on another series neither shortens the wait nor logs anything.
+    warnings.during(|| {
+        service
+            .recompile_series_batch(&["Nested/Inner".into()])
+            .unwrap()
+    });
+    assert!(hooks.scheduled.lock().is_empty());
+    // A change of the folder itself tries it, at the same pace.
+    warnings.during(|| {
+        service
+            .recompile_series_batch(&["Dr Stone".into()])
+            .unwrap()
+    });
+    assert_eq!(delays(0), [21600]);
+    assert!(warnings.take().is_empty());
+
+    // A second folder is news: logged, and tried again soon.
+    let second = root.join("Odd.Name. With.Dots/series.json");
+    std::fs::remove_file(&second).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    assert_eq!(delays(3), [5, 10, 20]);
+    let logged = warnings.take();
+    assert_eq!(logged.len(), 1, "{logged:#?}");
+    assert!(logged[0].contains("Odd.Name"), "{logged:#?}");
+
+    // Writable again, and written by a pass over that series alone: the retry that is
+    // armed for it may be hours away, so a full pass is asked for soon.
+    std::fs::remove_dir(&squatter).unwrap();
+    std::fs::remove_dir(&second).unwrap();
+    warnings.during(|| {
+        service
+            .recompile_series_batch(&["Dr Stone".into()])
+            .unwrap()
+    });
+    assert_eq!(delays(0), [5]);
+    // It writes the other one, and nothing is left to retry.
+    assert!(delays(2).is_empty());
+    assert!(squatter.is_file() && second.is_file());
+    // Unwritable once more: that is news again.
+    std::fs::remove_file(&squatter).unwrap();
+    std::fs::create_dir(&squatter).unwrap();
+    assert_eq!(delays(2), [5, 10]);
+    assert_eq!(warnings.take().len(), 1);
+}
+
+/// The library root cannot be listed (a disk that went away): the short wait every time,
+/// one warning.
+#[test]
+fn an_unreadable_root_is_retried_at_the_short_wait_and_logged_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        temp.path().join("gone"),
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let warnings = Warnings::default();
+    warnings.during(|| (0..4).for_each(|_| assert_ok(&service)));
+    let secs = |s| Some(Duration::from_secs(s));
+    assert_eq!(*hooks.scheduled.lock(), [secs(5); 4]);
+    let logged = warnings.take();
+    assert_eq!(logged.len(), 1, "{logged:#?}");
+    assert!(logged[0].contains("os error"), "says why: {logged:#?}");
+}
+
+/// Full passes that something else asked for try a refused path again, but only the
+/// retry makes the next wait longer: a passing fault is not left for hours because the
+/// library was busy.
+#[test]
+fn only_the_retry_makes_the_wait_longer() {
+    let (_temp, root) = fixture_library();
+    std::fs::create_dir(root.join("Dr Stone/series.json")).unwrap();
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let delays = || {
+        std::mem::take(&mut *hooks.scheduled.lock())
+            .into_iter()
+            .map(|delay| delay.unwrap().as_secs())
+            .collect::<Vec<_>>()
+    };
+    // The first, and 13 more.
+    (0..14).for_each(|_| assert!(service.recompile_all().is_ok()));
+    assert_eq!(delays(), [5; 14]);
+    assert_ok(&service);
+    assert!(service.recompile_all().is_ok());
+    assert_ok(&service);
+    assert_eq!(delays(), [10, 10, 20]);
+}
+
+/// A refusal that lasts is logged again once the longest wait has gone by since its last
+/// warning, a few lines a day at most: the log, which keeps a few days, still says why the
+/// folder is not written.
+#[test]
+fn a_lasting_refusal_is_logged_again_after_the_longest_wait() {
+    // On time, and each a moment early.
+    for early in [0, 1] {
+        two_days_of_a_lasting_refusal(early);
+    }
+}
+
+/// `early`: how many seconds before its time each retry fires.
+fn two_days_of_a_lasting_refusal(early: u64) {
+    let (_temp, root) = fixture_library();
+    std::fs::create_dir(root.join("Dr Stone/series.json")).unwrap();
+    let hooks = Arc::new(RecordingHooks::default());
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    )
+    .with_clock({
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst) as f64
+    });
+    let warnings = Warnings::default();
+    // Two days on a clock that moves only here: each retry, and a pass something else
+    // asked for at the same moment.
+    let start = now.load(Ordering::SeqCst);
+    let mut at = Vec::new();
+    while now.load(Ordering::SeqCst) - start < 2 * 24 * 3600 {
+        warnings.during(|| {
+            assert_ok(&service);
+            assert!(service.recompile_all().is_ok());
+        });
+        let lines = warnings.take().len();
+        assert!(lines <= 1);
+        if lines == 1 {
+            at.push(now.load(Ordering::SeqCst) - start);
+        }
+        let asked = hooks.scheduled.lock().drain(..).map(Option::unwrap).max();
+        now.fetch_add(asked.unwrap().as_secs() - early, Ordering::SeqCst);
+    }
+    // Logged at once, at the 13th retry (the waits grow 5 s, 10 s ... to 6 h, and the
+    // 12th comes before 6 h have gone by), then at every one.
+    let again = (0..7).map(|n| 40955 - 13 * early + n * (21600 - early));
+    let expected: Vec<u64> = std::iter::once(0).chain(again).collect();
+    assert_eq!(at, expected, "{early} s early");
+}
+
+/// Another kind of error, or another operation, on a path that is refused already is
+/// news: logged, and tried again soon. Going back to one of those met before is not.
+#[test]
+fn a_different_failure_of_the_same_path_is_logged_again() {
+    use std::io::ErrorKind;
+    let (_temp, root) = fixture_library();
+    let gated = Arc::new(GatedStore {
+        inner: bunko_store::LocalStore::new(&root),
+        health: Mutex::new(bunko_store::Health::Online),
+        fails: Mutex::default(),
+        listing: Mutex::default(),
+    });
+    let _mount = bunko_store::mount(gated.clone());
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    service.recompile_all().unwrap();
+    let series = root.join("Dr Stone/series.json");
+    let warnings = Warnings::default();
+    // One pass that has the file to write (or to remove) while the store fails so.
+    let pass = |fails: Option<ErrorKind>| {
+        *gated.fails.lock() = fails.map(|kind| (series.clone(), kind));
+        warnings.during(|| assert_ok(&service));
+        let delay = hooks.scheduled.lock().pop().flatten();
+        (warnings.take().len(), delay.map_or(0, |d| d.as_secs()))
+    };
+    std::fs::write(&series, b"stale").unwrap();
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (1, 5));
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (0, 10));
+    assert_eq!(pass(Some(ErrorKind::StorageFull)), (1, 5));
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (0, 10));
+    assert_eq!(pass(Some(ErrorKind::StorageFull)), (0, 20));
+    // Written, then refused as at first.
+    assert_eq!(pass(None), (0, 0));
+    std::fs::write(&series, b"stale").unwrap();
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (1, 5));
+    // The same error where the file is to go: the series lost its archives.
+    service
+        .store()
+        .put_series_facts(&facts_row("dr stone", "Dr Stone"))
+        .unwrap();
+    for entry in std::fs::read_dir(root.join("Dr Stone")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (1, 5));
+    assert_eq!(pass(Some(ErrorKind::PermissionDenied)), (0, 10));
+}
+
+/// A busy path frees itself: asked for again after the same 5 s however often it is met.
+#[test]
+fn a_busy_path_keeps_the_short_retry() {
+    let (_temp, root) = fixture_library();
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(BusyLocks(root.join("catalog.json"))),
+        DebouncePolicy::default(),
+    );
+    for _ in 0..5 {
+        service.recompile_all().unwrap();
+    }
+    assert_eq!(*hooks.scheduled.lock(), [Some(Duration::from_secs(5)); 5]);
+}
+
+/// A path's lock that another writer holds while `held`.
+struct LockedWhile {
+    path: PathBuf,
+    held: AtomicBool,
+}
+
+impl PathWriteLocks for LockedWhile {
+    fn try_lock(&self, path: &Path) -> Option<Box<dyn Send>> {
+        (path != self.path || !self.held.load(Ordering::SeqCst))
+            .then(|| Box::new(()) as Box<dyn Send>)
+    }
+}
+
+/// Finding the path busy says nothing about the error known of it: that is neither
+/// forgotten (and logged again) nor does its wait start over.
+#[test]
+fn a_busy_pass_does_not_forget_a_refusal() {
+    use std::io::ErrorKind::PermissionDenied;
+    let (_temp, root) = fixture_library();
+    let gated = Arc::new(GatedStore {
+        inner: bunko_store::LocalStore::new(&root),
+        health: Mutex::new(bunko_store::Health::Online),
+        fails: Mutex::default(),
+        listing: Mutex::default(),
+    });
+    let _mount = bunko_store::mount(gated.clone());
+    let hooks = Arc::new(RecordingHooks::default());
+    let series = root.join("Dr Stone/series.json");
+    let locks = Arc::new(LockedWhile {
+        path: series.clone(),
+        held: AtomicBool::new(false),
+    });
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        locks.clone(),
+        DebouncePolicy::default(),
+    );
+    service.recompile_all().unwrap();
+    let warnings = Warnings::default();
+    // The file is to be written: is it held by another writer, does the disk refuse it?
+    let pass = |held: bool, refused: bool| {
+        std::fs::write(&series, b"stale").unwrap();
+        locks.held.store(held, Ordering::SeqCst);
+        *gated.fails.lock() = refused.then(|| (series.clone(), PermissionDenied));
+        warnings.during(|| assert_ok(&service));
+        let delay = hooks.scheduled.lock().pop().flatten();
+        (warnings.take().len(), delay.map_or(0, |d| d.as_secs()))
+    };
+    assert_eq!(pass(false, true), (1, 5));
+    assert_eq!(pass(true, true), (0, 5), "busy: the short retry");
+    assert_eq!(pass(false, true), (0, 10));
+    assert_eq!(pass(false, false), (0, 0));
+    assert_eq!(pass(false, true), (1, 5));
+}
+
+/// A PUT is refused while a full pass runs, at a folder that pass does not come to: the
+/// pass, which met no refusal, does not make it news again.
+#[test]
+fn a_full_pass_does_not_forget_a_newer_refusal() {
+    let (_temp, root) = fixture_library();
+    let gated = Arc::new(GatedStore {
+        inner: bunko_store::LocalStore::new(&root),
+        health: Mutex::new(bunko_store::Health::Online),
+        fails: Mutex::default(),
+        listing: Mutex::default(),
+    });
+    let _mount = bunko_store::mount(gated.clone());
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = Arc::new(MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    ));
+    service.recompile_all().unwrap();
+    let warnings = Warnings::default();
+    // The pass has begun and listed the library, and holds no series' lock: the PUT is
+    // over before it goes on, however long it takes.
+    *gated.listing.lock() = Some(Box::new({
+        let (service, gated, warnings) = (service.clone(), gated.clone(), warnings.clone());
+        let late = root.join("Late");
+        move || {
+            std::fs::create_dir(&late).unwrap();
+            std::fs::write(late.join("v1.cbz"), b"").unwrap();
+            let refused = (
+                late.join("series.json"),
+                std::io::ErrorKind::PermissionDenied,
+            );
+            *gated.fails.lock() = Some(refused);
+            let put = std::thread::spawn(move || {
+                warnings.during(|| service.apply_series_update("Late", PUT, None))
+            });
+            assert!(put.join().unwrap().unwrap(), "accepted");
+        }
+    }));
+    assert_ok(&service);
+    assert!(gated.listing.lock().is_none(), "the PUT ran");
+    assert_eq!(warnings.take().len(), 1, "the PUT's");
+    warnings.during(|| assert_ok(&service));
+    assert_eq!(warnings.take(), Vec::<String>::new());
+    let secs = |s| Some(Duration::from_secs(s));
+    assert_eq!(*hooks.scheduled.lock(), [secs(5), secs(10)]);
+}
+
+/// The `series.json` of a series without volumes could not be removed. A pass over that
+/// series alone that removes it, or finds it gone when it removes it, asks for a full
+/// pass soon: the retry that is armed may be hours away. Refused again, it is news again.
+#[test]
+fn a_retired_file_is_no_longer_refused() {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    // Spelled as Bunko writes it, and as a cloud library may hold it.
+    for name in ["series.json", "Series.json"] {
+        let (_temp, root) = fixture_library();
+        std::fs::create_dir(root.join("Emptied")).unwrap();
+        let file = root.join("Emptied").join(name);
+        let gated = Arc::new(GatedStore {
+            inner: bunko_store::LocalStore::new(&root),
+            health: Mutex::new(bunko_store::Health::Online),
+            fails: Mutex::default(),
+            listing: Mutex::default(),
+        });
+        let _mount = bunko_store::mount(gated.clone());
+        let hooks = Arc::new(RecordingHooks::default());
+        let service = MetadataService::new(
+            &root,
+            Arc::new(SqliteStore::new(&schema())),
+            hooks.clone(),
+            Arc::new(NoPathLocks),
+            DebouncePolicy::default(),
+        );
+        service
+            .store()
+            .put_series_facts(&facts_row("emptied", "Emptied"))
+            .unwrap();
+        let warnings = Warnings::default();
+        let delays = || {
+            std::mem::take(&mut *hooks.scheduled.lock())
+                .into_iter()
+                .map(|delay| delay.unwrap().as_secs())
+                .collect::<Vec<_>>()
+        };
+        let batch = || service.recompile_series_batch(&["Emptied".into()]).unwrap();
+        // Or found gone: removed by someone else since the listing.
+        for gone in [false, true, false] {
+            std::fs::write(&file, b"{}").unwrap();
+            *gated.fails.lock() = Some((file.clone(), PermissionDenied));
+            warnings.during(|| (0..4).for_each(|_| assert_ok(&service)));
+            assert_eq!(delays(), [5, 10, 20, 40]);
+            assert_eq!(warnings.take().len(), 1, "news, {name}");
+            warnings.during(batch);
+            assert_eq!(delays(), [40], "still refused");
+            *gated.fails.lock() = gone.then(|| (file.clone(), NotFound));
+            warnings.during(batch);
+            assert_eq!(file.exists(), gone);
+            assert_eq!(delays(), [5]);
+            *gated.fails.lock() = None;
+            warnings.during(|| assert_ok(&service));
+            assert!(!file.exists());
+            assert_eq!(delays(), [0; 0]);
+            assert_eq!(warnings.take(), Vec::<String>::new());
+        }
+    }
+}
+
+/// A PUT, or a submission found in a cloud library, can be the first to read the library
+/// again after it could not be read: that ends the long wait too.
+#[test]
+fn an_update_that_reads_the_library_again_ends_the_long_wait() {
+    let (temp, root) = fixture_library();
+    let away = temp.path().join("away");
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let secs = |s| Some(Duration::from_secs(s));
+    let updates: [&dyn Fn(); 3] = [
+        &|| {
+            let answer = service.apply_series_update("Dr Stone", PUT, None);
+            assert!(answer.unwrap());
+        },
+        // Refused, but it read the library.
+        &|| {
+            let answer = service.apply_series_update("Nope", PUT, None);
+            assert!(!answer.unwrap());
+        },
+        &|| {
+            let answer = service.ingest_series_submission("Not here yet", PUT, None);
+            assert_eq!(answer.unwrap(), SeriesUpdate::Applied);
+        },
+    ];
+    for update in updates {
+        std::fs::rename(&root, &away).unwrap();
+        (0..3).for_each(|_| assert_ok(&service));
+        assert_eq!(std::mem::take(&mut *hooks.scheduled.lock()), [secs(5); 3]);
+        std::fs::rename(&away, &root).unwrap();
+        update();
+        assert_eq!(std::mem::take(&mut *hooks.scheduled.lock()), [secs(5)]);
+        // Once: the next one finds nothing to end.
+        update();
+        assert!(hooks.scheduled.lock().is_empty());
+        assert_ok(&service);
+    }
+}
+
 /// The library root as a "remote" store whose health the test sets; files are local.
 struct GatedStore {
     inner: bunko_store::LocalStore,
     health: Mutex<bunko_store::Health>,
+    /// Writing over or removing this path fails so.
+    fails: Mutex<Option<(PathBuf, std::io::ErrorKind)>>,
+    /// Runs at the first listing of a folder below the root, before it.
+    listing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl GatedStore {
+    fn check(&self, path: &Path) -> std::io::Result<()> {
+        match &*self.fails.lock() {
+            Some((refused, kind)) if refused == path => Err((*kind).into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 mod gated {
@@ -619,6 +1159,12 @@ mod gated {
             self.inner.symlink_metadata(p)
         }
         fn read_dir(&self, p: &Path) -> io::Result<ReadDir> {
+            if p != self.inner.root() {
+                let listing = self.listing.lock().take();
+                if let Some(listing) = listing {
+                    listing();
+                }
+            }
             self.inner.read_dir(p)
         }
         fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
@@ -637,6 +1183,7 @@ mod gated {
             self.inner.open_with(p, o)
         }
         fn publish(&self, staged: &Path, dest: &Path, w: &WriteIntent) -> io::Result<Published> {
+            self.check(dest)?;
             self.inner.publish(staged, dest, w)
         }
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -646,6 +1193,7 @@ mod gated {
             self.inner.copy(from, to)
         }
         fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.check(p)?;
             self.inner.remove_file(p)
         }
         fn remove_dir(&self, p: &Path) -> io::Result<()> {
@@ -681,6 +1229,8 @@ fn a_remote_library_retires_only_while_online() {
     let gated = Arc::new(GatedStore {
         inner: bunko_store::LocalStore::new(&root),
         health: Mutex::new(Health::Syncing { done: 3, total: 0 }),
+        fails: Mutex::default(),
+        listing: Mutex::default(),
     });
     let _mount = bunko_store::mount(gated.clone());
     let hooks = Arc::new(RecordingHooks::default());

@@ -44,6 +44,7 @@ that on a machine that has both.
 | Processor state | `mokuro-bunko processor status --config processor.yaml` (on the processor) |
 | Processor log | `<processor storage>/logs/server.log` (default `~/.local/share/mokuro-bunko-processor`, `%LOCALAPPDATA%\mokuro-bunko-processor` on Windows) |
 | Processor console output | `journalctl [--user] -u mokuro-bunko-processor` (systemd), `~/Library/Logs/mokuro-bunko-processor.log` (macOS) or its minimized window (Windows) for `processor service --install`, `logs/processor-console.log` (started from the setup page) or `logs/tray-processor-console.log` (started by the tray) in its storage, `docker logs mokuro-bunko-processor` |
+| What the desktop app, the tray or the setup page caught | `logs/*-console.log` in the storage: warnings, failed starts and crashes, since `server.log` has the rest (everything, while `server.log` cannot be written) |
 | Docker | `docker logs <container>` |
 
 `<storage>` defaults to `%LOCALAPPDATA%\mokuro-bunko` on Windows and

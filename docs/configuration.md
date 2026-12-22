@@ -2314,6 +2314,21 @@ not during a full sync, not while it waits for removals to be confirmed, not whi
 another Bunko holds the library. A pass held back that way looks again a minute
 later, and keeps doing so until the library is back in step.
 
+A file that cannot be written is logged once for each kind of failure, and again every
+6 hours while it lasts. It is tried again after 5 seconds, then after twice as long each
+time, up to the 6-hour rescan; any other pass over the whole library tries it at once,
+but only these retries make the wait longer. A library root that cannot be read is
+logged the same way and tried again every 5 seconds: a pass that cannot list it does no
+other work.
+
+Repaired permissions, freed disk space and a file another program let go of are no
+change Bunko can see: after a long failure they may take up to 6 hours to be noticed. A
+change at the top of the library (a series folder added, removed or renamed), a metadata
+update that writes the file, a restart, or the retry when it is due ends the wait. A
+change inside the series ends it only while that series still has volumes. While such a
+retry is due, finished OCR jobs stay in the queue files of all series, shown as
+finishing.
+
 Each volume entry may also carry `mokuro_size`/`mokuro_modified` and
 `cover_size`/`cover_modified`: the byte size and integer epoch-second mtime of the
 `.mokuro` sidecar and the cover `.webp`, taken from a plain filesystem stat when the
