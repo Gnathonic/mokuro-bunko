@@ -8,7 +8,11 @@
   more), each volume read with one model while another stayed loaded left a copy of that
   model's weights on the card, until the card was full. With one session at a time, part of
   the memory stayed in use until the program ended. This comes with a new Vulkan pack:
-  `mokuro-bunko install-ocr --variant vulkan --force`. The one you have keeps working.
+  `mokuro-bunko install-ocr --variant vulkan --force`, then restart Mokuro Bunko (on
+  Windows, stop it before the command). The pack you have keeps working.
+- **A Vulkan card that is short of free memory for a moment is tried again later.** Until
+  now, a model that did not fit because another program held part of the card's memory was
+  never tried on that card again.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

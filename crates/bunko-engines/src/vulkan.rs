@@ -149,19 +149,33 @@ fn verdict_slot(key: &str) -> Option<(&str, &str, &str)> {
     Some((runtime, device, engine))
 }
 
-/// Stores a verdict in the place of a pass of an earlier pack, driver or model file (if
-/// that comes back, it is tested again). A failure stays: its key can come back too, with
-/// another pack chosen or an update undone, and trying it again may crash the driver again.
-/// At its own key it also outlasts a pass, which can only be that of a self-test that began
-/// before the failure: a failed key is not tested.
+/// Stores a verdict. A pass takes the place of the passes of earlier packs, drivers and
+/// model files (if one comes back, it is tested again). A failure stays: its key can come
+/// back too, with another pack chosen or an update undone, and trying it again may crash the
+/// driver again. At its own key it also outlasts a pass, which can only be that of a
+/// self-test that began before the failure: a failed key is not tested. A failure removes
+/// no other key's pass: that of an old pack's crash, noticed late, is not the pass in use.
 fn insert_verdict(verdicts: &mut BTreeMap<String, Verdict>, key: String, v: Verdict) {
     if v.pass && verdicts.get(&key).is_some_and(|old| !old.pass) {
         return;
     }
-    if let Some(slot) = verdict_slot(&key) {
+    if v.pass
+        && let Some(slot) = verdict_slot(&key)
+    {
         verdicts.retain(|k, v| !v.pass || verdict_slot(k) != Some(slot));
     }
     verdicts.insert(key, v);
+}
+
+/// A load ncnn refused because the card has too little free memory at the moment
+/// (`check_vram` in the pack): another time it may have enough, so this is no verdict.
+fn is_memory_refusal(err: &str) -> bool {
+    err.contains(" MiB of GPU memory, ")
+}
+
+/// An error that says nothing lasting about ncnn on the device: no verdict is stored.
+fn no_verdict(err: &str) -> bool {
+    crate::torch::is_pack_budget_refusal(err) || is_memory_refusal(err)
 }
 
 /// The verdict cache and markers of one storage (`<backends>/vulkan-state.json`),
@@ -552,7 +566,7 @@ pub fn select(
             .and_then(|r| g.check(r.as_ref()));
         if let Err(e) = checked {
             store.unmark(&c.key);
-            return Err(fail(e));
+            return Err(if no_verdict(&e) { e } else { fail(e) });
         }
         pass(g);
     }
@@ -562,8 +576,9 @@ pub fn select(
         Err(e) => {
             store.unmark(&c.key);
             // A pack from before 0.8.0 reads hayai-nova at patch budget 512 only: the
-            // pack is to update, ncnn is fine on this device (no verdict).
-            return Err(if crate::torch::is_pack_budget_refusal(&e) {
+            // pack is to update, ncnn is fine on this device. A card short of free memory
+            // may have enough later. Neither is a verdict.
+            return Err(if no_verdict(&e) {
                 format!("could not load: {e}")
             } else {
                 fail(format!("could not load: {e}"))
@@ -1551,10 +1566,11 @@ mod tests {
         assert!(pick(&f, &store, &again, Some(&golden("a"))).is_ok());
     }
 
-    /// Installing a pack again gives a new key when it is the pack in use, not when that is
-    /// another one ([`PACK_ENV`]).
+    /// The key follows the stamp of the pack folder it is made from: a new `pack.json` time
+    /// in that folder makes a new key, one in another folder does not. (Neither the installer
+    /// nor the choice of the pack in use is run here.)
     #[test]
-    fn only_the_pack_in_use_changes_the_key() {
+    fn the_key_follows_the_stamp_of_its_own_pack_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let [used, other] = ["used", "other"].map(|n| tmp.path().join(n));
         let t = SystemTime::now();
@@ -1575,6 +1591,54 @@ mod tests {
         assert_eq!(key(), first);
         install(&used, later);
         assert_ne!(key(), first);
+    }
+
+    /// A card short of free memory for a moment (a game holds some): the load is refused,
+    /// the verdicts stay as they were, an earlier pass included, and the next open tries the
+    /// card again.
+    #[test]
+    fn a_card_short_of_memory_for_a_moment_is_tried_again() {
+        let refusal =
+            "ncnn: needs about 1250 MiB of GPU memory, AMD Radeon RX 580 has 800 MiB free";
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let old = of_pack("pack old", tmp.path());
+        let c = cand(tmp.path());
+        let ok = Fake::new("a");
+        assert!(pick(&ok, &store, &old, Some(&golden("a"))).is_ok());
+        let before = std::fs::read(&store.path).unwrap();
+        for budget in [None, Some(GOLDEN_BUDGET / 2)] {
+            let mut short = Fake::new("a");
+            Arc::get_mut(&mut short).unwrap().load_err = Some(refusal.into());
+            let e = pick_at(&short, &store, &c, Some(&golden("a")), budget)
+                .err()
+                .unwrap();
+            assert!(e.contains(refusal), "{e}");
+            assert_eq!(short.loads.load(Ordering::SeqCst), 1);
+            assert_eq!(std::fs::read(&store.path).unwrap(), before, "{budget:?}");
+            assert!(store.read().markers.is_empty());
+        }
+        assert!(pick(&ok, &store, &c, Some(&golden("a"))).is_ok());
+        assert!(store.verdict(&c.key).unwrap().pass);
+    }
+
+    /// An old pack crashed and left its marker; a new one has passed since, in another
+    /// process. Noticing the old crash at the next start keeps the new pack's pass.
+    #[test]
+    fn an_old_packs_crash_leaves_the_pass_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let [old, new] = ["pack old", "pack new"].map(|p| of_pack(p, tmp.path()));
+        left_marker(&store.path, &old);
+        let f = Fake::new("a");
+        let other = VerdictStore::new(store.path.clone());
+        assert!(pick(&f, &other, &new, Some(&golden("a"))).is_ok());
+        assert_eq!(store.reap_crashes().len(), 1);
+        assert!(!store.verdict(&old.key).unwrap().pass);
+        assert!(store.verdict(&new.key).unwrap().pass);
+        let reads = f.reads.load(Ordering::SeqCst);
+        assert!(pick(&f, &store, &new, Some(&golden("a"))).is_ok());
+        assert_eq!(f.reads.load(Ordering::SeqCst), reads, "no self-test again");
     }
 
     /// Review I3: a process that opens ncnn and closes again without reading (the
