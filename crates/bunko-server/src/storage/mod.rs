@@ -884,6 +884,8 @@ pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
         outbox["bytes"] = Value::Null;
     }
     outbox["listed"] = json!(d.outbox_listed.as_str());
+    // What the budget limits: `bytes` is of every file, uploaded and refused ones too.
+    outbox["waiting_bytes"] = json!(d.outbox_waiting);
     let detail = match d.state {
         DiskState::Ok => None,
         DiskState::Low => Some(format!(
@@ -1636,6 +1638,7 @@ mod tests {
             index_file: part,
             outbox: part,
             outbox_listed: bunko_remote::room::Listed::Full,
+            outbox_waiting: 0,
             outbox_hold: 0,
         };
         let later = disk_json(&report(Some(10_000_000_000)));
@@ -1677,16 +1680,18 @@ mod tests {
             index_file: part,
             outbox: part,
             outbox_listed: listed,
+            outbox_waiting: 3,
             outbox_hold: 0,
         };
         let outbox = |listed| disk_json(&report(listed))["parts"]["outbox"].clone();
         assert_eq!(
             outbox(Listed::Full),
-            json!({"bytes": 7, "budget_bytes": 10, "listed": "full"})
+            json!({"bytes": 7, "budget_bytes": 10, "listed": "full", "waiting_bytes": 3})
         );
         assert_eq!(outbox(Listed::Partial)["listed"], "partial");
         assert_eq!(outbox(Listed::Partial)["bytes"], 7);
         assert!(outbox(Listed::Unreadable)["bytes"].is_null());
+        assert_eq!(outbox(Listed::Unreadable)["waiting_bytes"], 3);
     }
 
     /// Regression: the Storage panel's Lease showed Epoch and Last seen as "-" while

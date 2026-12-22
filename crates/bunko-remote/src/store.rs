@@ -1603,6 +1603,7 @@ impl<B: Backend> RemoteStore<B> {
                 budget: Some(b.outbox_max),
             },
             outbox_listed: outbox.1,
+            outbox_waiting: self.core.outbox_bytes(),
             outbox_hold: b.outbox_hold,
         }
     }

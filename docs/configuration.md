@@ -245,7 +245,10 @@ them.
 - **Where to see it.** The admin panel's storage status and
   `mokuro-bunko library status` show the disk's free space, the space Bunko keeps
   free, its state (`ok`, `low`, `full`, or `unknown` when the disk cannot be
-  measured) and each part's size against its budget. `mokuro-bunko doctor` warns
+  measured) and each part's size against its budget. `outbox_max_gb` limits the
+  uploads that wait to be sent, so only those stand against it. The size of all files
+  in the outbox, with uploaded and refused ones Bunko still keeps, is given beside it
+  by `mokuro-bunko library status` and the storage API. `mokuro-bunko doctor` warns
   when the disk is under the floor or cannot be measured, or when budgets set in
   `config.yaml` add up to more than the disk.
 

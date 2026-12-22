@@ -2611,9 +2611,15 @@ fn the_disk_report_counts_the_outbox_files_that_are_there() {
     assert!(echo.wait_cut(WAIT), "the page with the echo");
     assert_eq!(t.s().disk_report().outbox.bytes, 1500);
     // What waits for the provider is another figure: nothing does.
-    assert_eq!(t.s().outbox_bytes(), 0);
+    assert_eq!(t.s().disk_report().outbox_waiting, 0);
     echo.release();
     wait_until("the echo", || t.s().disk_report().outbox.bytes == 500);
+    // One that waits is in both.
+    t.gate(false);
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/w.webp", &[7; 200], w);
+    let r = t.s().disk_report();
+    assert_eq!((r.outbox.bytes, r.outbox_waiting), (700, 200));
 }
 
 /// With a row unread nobody knows which files no write names: the start skips the sweep of

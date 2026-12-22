@@ -163,12 +163,18 @@ impl Listed {
 /// holds nothing.
 pub(crate) fn files_bytes(dir: &Path) -> (u64, Listed) {
     match std::fs::read_dir(dir) {
-        Ok(rd) => add_up(rd.map(|e| {
-            let m = e.and_then(|e| e.metadata())?;
-            Ok(m.is_file().then_some(m.len()))
-        })),
+        Ok(rd) => add_up(rd.map(|e| entry_len(&e?))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, Listed::Full),
         Err(_) => (0, Listed::Unreadable),
+    }
+}
+
+/// The length of the file `e` is (`None`: it is no file, or was deleted since it was listed).
+fn entry_len(e: &std::fs::DirEntry) -> std::io::Result<Option<u64>> {
+    match e.metadata() {
+        Ok(m) => Ok(m.is_file().then_some(m.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -206,10 +212,12 @@ pub struct DiskReport {
     /// `index.sqlite` with its WAL (no budget: it holds the listing).
     pub index_file: Part,
     /// The files in the outbox folder, whatever their writes' state (waiting, uploaded,
-    /// refused); the budget is `outbox_max_gb`, which counts the waiting ones only.
+    /// refused); the budget is `outbox_max_gb`, which limits [`Self::outbox_waiting`] only.
     pub outbox: Part,
     /// How much of the outbox folder `outbox.bytes` is of.
     pub outbox_listed: Listed,
+    /// The writes that wait for the provider: what the budget limits.
+    pub outbox_waiting: u64,
     /// New OCR claims wait above this much in the outbox.
     pub outbox_hold: u64,
 }
@@ -526,6 +534,18 @@ mod tests {
         assert_eq!(files_bytes(dir.path()), (3, Listed::Full));
         assert_eq!(files_bytes(&dir.path().join("none")), (0, Listed::Full));
         assert_eq!(files_bytes(&dir.path().join("1")).1, Listed::Unreadable);
+    }
+
+    /// An uploaded write's file goes while the folder is walked: the figure is complete all
+    /// the same.
+    #[test]
+    fn a_file_deleted_after_it_was_listed_is_no_file_that_could_not_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1"), b"abc").unwrap();
+        let listed: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        std::fs::remove_file(dir.path().join("1")).unwrap();
+        let (_, whole) = add_up(listed.into_iter().map(|e| entry_len(&e?)));
+        assert_eq!(whole, Listed::Full);
     }
 
     fn gb(n: f64) -> u64 {

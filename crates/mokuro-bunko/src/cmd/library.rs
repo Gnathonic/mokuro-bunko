@@ -277,23 +277,30 @@ fn disk_line(d: &Value) -> Option<String> {
     };
     let part = |k: &str, label: &str| {
         let p = &d["parts"][k];
-        let size = match (n(&p["bytes"]), p["listed"].as_str()) {
-            (_, Some("unreadable")) => "unknown".to_string(),
-            (Some(b), Some("partial")) => format!("at least {}", bytes(b)),
-            (b, _) => bytes(b?),
-        };
-        match n(&p["budget_bytes"]) {
+        // The outbox's budget limits the writes that wait, not every file there. A server
+        // from before the two were told apart gives the waiting ones as `bytes`.
+        let waiting = n(&p["waiting_bytes"]);
+        let size = bytes(waiting.or(n(&p["bytes"]))?);
+        let mut out = match n(&p["budget_bytes"]) {
             Some(b) => format!("{label} {size} of {}", bytes(b)),
             None => format!("{label} {size}"),
+        };
+        if waiting.is_some() {
+            let files = match (n(&p["bytes"]), p["listed"].as_str()) {
+                (Some(b), Some("partial")) => format!("at least {}", bytes(b)),
+                (Some(b), _) => bytes(b),
+                (None, _) => "unknown".to_string(),
+            };
+            out.push_str(&format!(", all outbox files {files}"));
         }
-        .into()
+        Some(out)
     };
     let parts: Vec<String> = [
         ("blobs", "small files"),
         ("spool", "archives"),
         ("directories", "archive directories"),
         ("index_file", "index"),
-        ("outbox", "uploads"),
+        ("outbox", "waiting uploads"),
     ]
     .iter()
     .filter_map(|(k, l)| part(k, l))
@@ -1347,20 +1354,21 @@ mod tests {
         });
         assert_eq!(
             disk_line(&d).unwrap(),
-            "Disk:    low (256.0 MiB free of 10.0 GiB, 512.0 MiB kept free); small files 0 B of 512.0 MiB, archives 1.0 GiB of 1.5 GiB, archive directories 1.0 MiB of 204.8 MiB, index 4.0 MiB, uploads 0 B of 1.5 GiB: Less than 512.0 MiB is free."
+            "Disk:    low (256.0 MiB free of 10.0 GiB, 512.0 MiB kept free); small files 0 B of 512.0 MiB, archives 1.0 GiB of 1.5 GiB, archive directories 1.0 MiB of 204.8 MiB, index 4.0 MiB, waiting uploads 0 B of 1.5 GiB: Less than 512.0 MiB is free."
         );
-        // An outbox folder read in part, or not at all, says so.
-        d["parts"]["outbox"] =
-            json!({"bytes": 1024, "budget_bytes": 1_610_612_736u64, "listed": "partial"});
-        let line = disk_line(&d).unwrap();
-        assert!(
-            line.contains("uploads at least 1.0 KiB of 1.5 GiB"),
-            "{line}"
-        );
-        d["parts"]["outbox"] =
-            json!({"bytes": null, "budget_bytes": 1_610_612_736u64, "listed": "unreadable"});
-        let line = disk_line(&d).unwrap();
-        assert!(line.contains("uploads unknown of 1.5 GiB"), "{line}");
+        // The limit stands beside the writes it limits; every file there is its own number,
+        // which says when the folder was read in part or not at all.
+        for (size, listed, reads) in [
+            (json!(9_663_676_416u64), "full", "9.0 GiB"),
+            (json!(1024), "partial", "at least 1.0 KiB"),
+            (Value::Null, "unreadable", "unknown"),
+        ] {
+            d["parts"]["outbox"] = json!({"bytes": size, "budget_bytes": 1_610_612_736u64,
+                "listed": listed, "waiting_bytes": 2048});
+            let line = disk_line(&d).unwrap();
+            let want = format!("waiting uploads 2.0 KiB of 1.5 GiB, all outbox files {reads}: ");
+            assert!(line.contains(&want), "{line}");
+        }
         assert_eq!(disk_line(&Value::Null), None);
     }
 
