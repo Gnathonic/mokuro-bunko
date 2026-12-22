@@ -318,8 +318,9 @@ such as the lite image, skips the question and hosts a library):
   before putting anything in front of it (see [the admin without a
   password](configuration.md#server)).
 - **Host a shared library**: where the library lives, the admin account, who
-  may join, remote access (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web
-  apps) and, in a full build, OCR on this machine (a preset, then its install).
+  may join (only admins create accounts unless you choose otherwise), remote access
+  (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web apps) and, in a full build, OCR
+  on this machine (a preset, then its install).
 - **Help another computer with OCR** (a build with OCR): pairs this machine
   with a library elsewhere (see [Remote OCR processors](#remote-ocr-processors)).
 
@@ -1185,6 +1186,13 @@ volumes:
 ```bash
 docker compose -f deploy/docker-compose.lite.yml up -d
 ```
+
+In a container only admins create accounts unless you say otherwise. To let people sign
+up, set `MOKURO_REGISTRATION_MODE` to `self`, `invite` or `approval` ([registration
+modes](configuration.md#registration-modes)) and recreate the container: the image sets
+this variable, so the setup page and the admin panel cannot change it for good. If your
+compose file came from an older copy of these samples, it sets `self`; keep that line
+when you take over a newer copy, or sign-up closes.
 
 ### nginx download offload (full image)
 

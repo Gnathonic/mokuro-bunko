@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- **On a new server only admins create accounts, unless you choose otherwise.** The setup
+  page's "Who may join" starts at Nobody instead of Anyone, and the sample Docker compose
+  files no longer open sign-up. Servers already set up keep their setting. If you replace
+  your compose file with the new sample, keep your `MOKURO_REGISTRATION_MODE` line.
+
 ### Fixed
 - **A stalled connection no longer holds up updates for ever.** An update check or a
   download of the program that gets no more data fails and is tried again later. The

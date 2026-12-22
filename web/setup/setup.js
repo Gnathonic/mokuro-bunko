@@ -1557,7 +1557,7 @@
             library: { serve_readers: readers },
         };
         if (!readers) payload.registration = { mode: 'disabled' };
-        else if (registrationSeen) payload.registration = { mode: checked('reg-mode') || 'self' };
+        else if (registrationSeen) payload.registration = { mode: checked('reg-mode') || 'disabled' };
         if (readers) payload.remote = remote();
         if (options.ocr) payload.ocr = { on: $('ocr-on').checked, backend: $('ocr-backend').value };
         if (lite()) payload.processor = { create: $('proc-create').checked };

@@ -98,6 +98,39 @@ try {
     await page.click('#admin-next');
     await page.waitForSelector('#step-registration.active');
     assert.equal(await page.locator('#readers-link-row').count(), 0);
+
+    // Who may join. Untouched: nobody signs up by themselves. Each choice is sent as
+    // chosen, and a mode MOKURO_REGISTRATION_MODE pins shows as pinned.
+    const ocrOptions = options.ocr;
+    options.ocr = null; // the lite build: the wizard ends without an install
+    async function whoMayJoin(choose, pinned) {
+        options.pinned = { registration: pinned };
+        await page.goto('http://localhost/setup?purpose=host');
+        await page.waitForSelector('#step-admin.active');
+        await page.fill('#admin-password', 'example-password');
+        await page.fill('#admin-password-confirm', 'example-password');
+        await page.click('#admin-next');
+        await page.waitForSelector('#step-registration.active');
+        if (choose) await page.click(`#reg-cards label:has([value="${choose}"])`);
+        const cards = await page.locator('[name="reg-mode"]').evaluateAll((els) => els.map((e) => [e.value, e.checked, e.disabled]));
+        const note = await page.locator('#reg-pinned').evaluate((e) => (e.hidden ? '' : e.textContent));
+        await page.click('#step-registration [data-next]');
+        await page.click('#remote-next');
+        const sent = page.waitForRequest('**/setup/api/complete');
+        await page.click('#proc-finish');
+        return { cards, note, sent: (await sent).postDataJSON().registration };
+    }
+    const modes = ['self', 'invite', 'approval', 'disabled'];
+    const cardsWith = (mode, locked) => modes.map((m) => [m, m === mode, locked]);
+    assert.deepEqual(await whoMayJoin(), { cards: cardsWith('disabled', false), note: '', sent: { mode: 'disabled' } });
+    for (const mode of modes) {
+        assert.deepEqual(await whoMayJoin(mode), { cards: cardsWith(mode, false), note: '', sent: { mode } });
+        assert.deepEqual(await whoMayJoin(null, mode),
+            { cards: cardsWith(mode, true), note: `Set by MOKURO_REGISTRATION_MODE: ${mode}.`, sent: { mode } });
+    }
+    delete options.pinned;
+    options.ocr = ocrOptions;
+
     await page.goto('http://localhost/setup?purpose=simple');
     await page.waitForSelector('#ocr-presets .choice');
     const selected = () => page.locator('[name="setup-preset"]:checked').inputValue();

@@ -462,6 +462,13 @@ registration:
 | `invite` | Invite codes required. Generate codes via admin panel or CLI. |
 | `approval` | Users can register but admin must approve accounts. |
 
+The setup page starts at `disabled` ("Nobody") and saves the answer you give there. A
+config file that names no mode still means `self`.
+
+`MOKURO_REGISTRATION_MODE` wins over the file at every start. While it is set, the
+setup page shows the mode and cannot change it, and a change in the admin panel
+lasts until the next start. The Docker images set it to `disabled`.
+
 #### Signing in: bearer tokens
 
 A client checks a password once and then sends a token instead of it:

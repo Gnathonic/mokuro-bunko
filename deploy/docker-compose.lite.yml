@@ -16,7 +16,10 @@ services:
       - PGID=1000
       - MOKURO_STORAGE=/data
       - MOKURO_CONFIG=/data/config.yaml
-      - MOKURO_REGISTRATION_MODE=self
+      # Who may create an account: `disabled` (only admins, the image's default), `self`
+      # (anyone), `invite` (with an invite code) or `approval` (an admin approves each).
+      # In a container it is chosen here: the setup page shows it and cannot change it.
+      # - MOKURO_REGISTRATION_MODE=invite
 
 volumes:
   mokuro-data:
