@@ -487,8 +487,13 @@ async fn approval_mode_stops_while_too_many_accounts_wait() {
     let r = register(&env, body.clone()).await;
     assert_eq!(r.status, 429, "{}", r.text());
     assert!(env.db.get_user("late").unwrap().is_none());
+    // The owner was told: it is news again only after a sign-up found room.
+    let limiter = &env.deps.core.signup_limiter;
+    assert!(!limiter.queue_filled(true));
     env.db.approve_user("waiting0").unwrap();
     assert_eq!(register(&env, body).await.status, 201);
+    assert!(limiter.queue_filled(true));
+    assert!(!limiter.queue_filled(true));
 }
 
 /// A sign-up the database refuses at the last moment, after its place was taken, gives

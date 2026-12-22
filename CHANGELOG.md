@@ -4,12 +4,14 @@
 
 ### Fixed
 - **On Windows, a server started without the tray came back only most of the time after a
-  restart** (another library chosen, an update applied). The new server could meet its
-  database while the old one was still closing it, and stopped with "disk I/O error". It
-  now tries again for a few seconds.
+  restart** (another library chosen, an update applied). The new server could meet one of
+  its databases, or of a connected library's, while the old server was still closing it,
+  and stopped with "disk I/O error". It now tries again for a few seconds.
 - **Open sign-up is limited.** Accounts opened without an invite are limited per client
-  address and for the whole server, and in `approval` mode no more than 100 accounts wait
-  for you at a time. No account is ever removed by this.
+  address and for the whole server. In `approval` mode sign-up stops while 100 accounts
+  wait for you, the ones already waiting included; the server log says so. Approve or
+  delete some, or set `registration.mode: invite` meanwhile. No account is ever removed
+  by this.
 - **Signing in with very long made-up names no longer keeps those names in memory** until
   the attempts are forgotten.
 - **An analytics file moved aside as damaged is no longer deleted.** When

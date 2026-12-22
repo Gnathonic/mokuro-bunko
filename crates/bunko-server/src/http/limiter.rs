@@ -122,6 +122,8 @@ impl Bucket {
 #[derive(Default)]
 pub struct SignupLimiter {
     inner: Mutex<Signups>,
+    /// The last sign-up that asked found the list of waiting accounts full.
+    queue_full: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -147,6 +149,15 @@ impl SignupLimiter {
         for b in s.all.iter_mut().chain(s.per_address.get_mut(address)) {
             b.tokens = (b.tokens + 1.0).min(f64::from(b.size));
         }
+    }
+
+    /// A sign-up found the list of waiting accounts `full`, or with room. True when it
+    /// is full and had room the last time: the owner is told once, until it has room again.
+    pub fn queue_filled(&self, full: bool) -> bool {
+        !self
+            .queue_full
+            .swap(full, std::sync::atomic::Ordering::Relaxed)
+            && full
     }
 
     /// Stop this limiter's clock at `now` (tests).

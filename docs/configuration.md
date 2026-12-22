@@ -38,7 +38,7 @@ server:
 |--------|------|---------|-------------|
 | `host` | string | `"0.0.0.0"` | Network interface to bind to. Use `127.0.0.1` for local-only access. The setup's **Add OCR to my Mokuro Reader library**, finished on the server's own computer, sets `127.0.0.1` (or `::1` for a browser at `http://[::1]:…`) unless `MOKURO_HOST`, `MOKURO_SERVER_HOST` or `serve --host` sets it (see [Deployment](deployment.md#first-start)). |
 | `port` | integer | `8080` | TCP port for the server. |
-| `trusted_proxies` | list | `[]` | Networks or addresses of reverse proxies whose `X-Real-IP` / `X-Forwarded-For` are believed. Only a loopback peer (such as the Docker image's own nginx) is trusted without an entry. Add one for a proxy on another host or container, or on the host in front of a published Docker port (the server then sees the Docker gateway address); otherwise every client is counted as the proxy and login rate limits are shared. With `MOKURO_NGINX_ACCEL=1` the bundled nginx already takes the client from `X-Forwarded-For` of private-range proxies. Set as `MOKURO_SERVER_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.5`. |
+| `trusted_proxies` | list | `[]` | Networks or addresses of reverse proxies whose `X-Real-IP` / `X-Forwarded-For` are believed. Only a loopback peer (such as the Docker image's own nginx) is trusted without an entry. Add one for a proxy on another host or container, or on the host in front of a published Docker port (the server then sees the Docker gateway address); otherwise every client is counted as the proxy, and login rate limits and the [sign-ups per address](#registration-modes) are shared. With `MOKURO_NGINX_ACCEL=1` the bundled nginx already takes the client from `X-Forwarded-For` of private-range proxies. Set as `MOKURO_SERVER_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.5`. |
 | `threads` | integer | `0` | Worker threads of the runtime that serves requests, 0-256. `0` means the smaller of the CPU count and 4. Background work (metadata compiles, cache refreshes, thumbnails, OCR control) runs on a separate runtime of two threads and never takes these. Each connected processor costs a socket, not a thread, so this rarely needs raising. Replaces 0.5's `MOKURO_THREADS`. At startup. |
 | `cache_mb` | integer | `32` | Byte budget, in MiB (1-65536), of the in-memory caches: half for WebDAV `Depth: infinity` listings, a quarter for the library index (a soft cap). Raise it for a very large library on a machine with spare RAM, lower it on a tiny host. At startup. |
 | `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`, or choose **Settings → Setup wizard → Host a shared library**. When off, the admin panel shows only library, text recognition and system controls. Turning it on there asks an admin who has no password (a server set up to listen on this computer only) for one first, and sets it in the same step; the switch leaves `host` unchanged. Once readers are enabled, a local admin in a browser can use **Connectivity → Network access** to switch between `127.0.0.1` and all IPv4 interfaces (`0.0.0.0`). The change needs a restart. Custom addresses and launch overrides stay under external control. |
@@ -464,9 +464,12 @@ registration:
 
 Without an invite (`self` and `approval`), a client address can open 10 accounts at once
 and one more every 5 minutes, and the whole server 60 at once and one more a minute; past
-that the form asks to try again later (429, with `Retry-After`). In `approval` mode no
-more than 100 accounts wait at a time: the next can sign up once you approved or refused
-one. Accounts that exist are never removed by this.
+that the form asks to try again later (429, with `Retry-After`). Behind a proxy that is
+not in [`trusted_proxies`](#server), all clients count as one address. In `approval` mode
+no more than 100 accounts wait at a time, the ones from before an update included. Then
+nobody can sign up, and the server log says so, until you approve or delete waiting
+accounts in the admin panel (Accounts). If strangers keep filling the list, set
+`mode: invite` meanwhile. Accounts that exist are never removed by this.
 
 #### Signing in: bearer tokens
 
@@ -955,7 +958,8 @@ and `-shm` together before you delete any of them.
 before you go back to one of those versions. If `analytics.sqlite` is healthy but cannot
 be opened (locked by another process, read-only) it is left as it is and the analytics
 are kept in memory for that run: most of them for a day or two, whatever the retention
-settings say. The client
+settings say. The salt is then replaced daily, so an anonymous visitor who comes back
+another day counts as a new one, and Health still names the retention you set. The client
 IP is the one the server resolves, so `server.trusted_proxies` applies. Byte counts
 are response and request **body** bytes (headers and TLS are not counted); behind the
 image's nginx (`MOKURO_NGINX_ACCEL=1`) the archives nginx sends are counted from the

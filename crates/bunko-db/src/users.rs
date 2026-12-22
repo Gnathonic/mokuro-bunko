@@ -644,8 +644,6 @@ mod tests {
     use super::*;
     use crate::testutil::temp_db;
 
-    /// Regression (review finding): the admin API could delete, disable or demote the only
-    /// active admin, leaving nobody able to administer the server.
     /// Whoever signs up at once, through however many processes, the queue holds no more
     /// than it may, and an approval makes room for one.
     #[test]
@@ -693,6 +691,8 @@ mod tests {
         assert!(db.get_user("later").unwrap().is_none());
     }
 
+    /// Regression (review finding): the admin API could delete, disable or demote the only
+    /// active admin, leaving nobody able to administer the server.
     #[test]
     fn the_last_active_admin_is_kept_when_asked() {
         let (_dir, db) = temp_db();

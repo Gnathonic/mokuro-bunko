@@ -108,8 +108,16 @@ fn too_many(retry: u64) -> Response {
     resp
 }
 
-/// 429: [`PENDING_MAX`] accounts wait already.
-fn queue_full() -> Response {
+/// 429: [`PENDING_MAX`] accounts wait already. It stays so until the owner acts, so the
+/// log says it, once until there is room again.
+fn queue_full(core: &crate::core::Core) -> Response {
+    if core.signup_limiter.queue_filled(true) {
+        tracing::warn!(
+            "Nobody can sign up: {PENDING_MAX} or more accounts wait for approval. \
+             Approve or delete waiting accounts in the admin panel (Accounts), or set \
+             registration.mode to invite meanwhile"
+        );
+    }
     json_error(
         429,
         "Too many accounts are waiting for approval. Try again later.",
@@ -190,8 +198,11 @@ async fn register(
         if invite_code.is_none() {
             // Asked here so that a full queue costs no password hash; what holds is the
             // count in the transaction that creates the account.
-            if approval && db.count_users(Some(UserStatus::Pending))? >= PENDING_MAX {
-                return Ok(Err(queue_full()));
+            if approval {
+                if db.count_users(Some(UserStatus::Pending))? >= PENDING_MAX {
+                    return Ok(Err(queue_full(&core)));
+                }
+                core.signup_limiter.queue_filled(false);
             }
             if let Err(retry) = core.signup_limiter.take(&address) {
                 return Ok(Err(too_many(retry)));
@@ -215,7 +226,7 @@ async fn register(
         }
         match created {
             Ok(Some(_)) => Ok(Ok(())),
-            Ok(None) => Ok(Err(queue_full())),
+            Ok(None) => Ok(Err(queue_full(&core))),
             Err(DbError::Invalid(msg) | DbError::Conflict(msg)) => Ok(Err(json_error(400, &msg))),
             Err(e) => Err(e),
         }

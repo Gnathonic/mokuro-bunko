@@ -850,8 +850,18 @@ type Databases = (Arc<StateDb>, Arc<Mutex<Index>>, Arc<CacheDb>);
 
 /// Make the store's folders, then open its databases: `state.sqlite`, then
 /// `index.sqlite` (the index and the cache tables' connection). `SQLITE_FULL` is
-/// `StorageFull`.
+/// `StorageFull`. Tries again for a few seconds when an `-shm` file cannot be used yet:
+/// on Windows a server that is still ending may have them mapped.
 fn open_databases(dir: &Path, fault: Option<&crate::index::IndexFault>) -> io::Result<Databases> {
+    bunko_core::open_retry::retry_open(dir, crate::disk::sqlite_code, || {
+        open_databases_once(dir, fault)
+    })
+}
+
+fn open_databases_once(
+    dir: &Path,
+    fault: Option<&crate::index::IndexFault>,
+) -> io::Result<Databases> {
     if fault.is_some_and(|f| (f.0)("store folders")) {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,

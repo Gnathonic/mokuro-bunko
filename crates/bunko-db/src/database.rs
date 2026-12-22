@@ -35,6 +35,7 @@
 use crate::error::{DbError, Result};
 use crate::schema;
 use bunko_core::config::DatabaseConfig;
+use bunko_core::open_retry::retry_open_by;
 use parking_lot::{Condvar, Mutex};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::path::{Path, PathBuf};
@@ -123,29 +124,6 @@ const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 /// Prepared statement cache per connection (default 16 thrashes on ~35+ distinct queries).
 const STMT_CACHE_CAPACITY: usize = 64;
 
-/// No new try to open a database starts later than this after the first one, while its
-/// errors are ones that may pass ([`may_pass`]).
-const OPEN_RETRY_FOR: Duration = Duration::from_secs(5);
-const OPEN_RETRY_EVERY: Duration = Duration::from_millis(75);
-
-/// Is `e` an I/O error an open may get over by trying again? These are the codes of the
-/// `-shm` file (it cannot be cut to a size, opened, sized, locked or mapped). On Windows
-/// an open meets them while another process still has that file mapped, as a server that
-/// is ending does; the codes themselves do not say why.
-fn may_pass(e: &DbError) -> bool {
-    use rusqlite::ffi;
-    sqlite_code(e).is_some_and(|code| {
-        matches!(
-            code,
-            ffi::SQLITE_IOERR_TRUNCATE
-                | ffi::SQLITE_IOERR_SHMOPEN
-                | ffi::SQLITE_IOERR_SHMSIZE
-                | ffi::SQLITE_IOERR_SHMLOCK
-                | ffi::SQLITE_IOERR_SHMMAP
-        )
-    })
-}
-
 /// SQLite's extended result code of `e`.
 fn sqlite_code(e: &DbError) -> Option<i32> {
     match e {
@@ -154,71 +132,16 @@ fn sqlite_code(e: &DbError) -> Option<i32> {
     }
 }
 
-/// `e` for the log, with SQLite's code when it has one.
-fn with_code(e: &DbError) -> String {
-    match sqlite_code(e) {
-        Some(code) => format!("{e} (SQLite code {code})"),
-        None => e.to_string(),
-    }
-}
-
-/// Run `open`, a whole open that makes its own connections, again while it fails with an
-/// error that [`may_pass`]. No try starts once [`OPEN_RETRY_FOR`] is over. That bounds
-/// the tries, not the time: one that has started may finish, and it waits for locks as
-/// long as any open does. [`Database::retry`] is no help here: it waits out locks, and
-/// the first statement of a new connection already fails.
+/// [`bunko_core::open_retry::retry_open`] for this crate's databases. [`Database::retry`]
+/// is no help here: it waits out locks, and the first statement of a new connection
+/// already fails.
 pub(crate) fn retry_open<T>(path: &Path, open: impl FnMut() -> Result<T>) -> Result<T> {
     let pause = |d| {
         #[cfg(test)]
         tests::while_waiting();
         std::thread::sleep(d);
     };
-    retry_open_by(path, Instant::now, pause, open)
-}
-
-/// [`retry_open`] by the clock `now` and the sleep `pause`.
-fn retry_open_by<T>(
-    path: &Path,
-    now: impl Fn() -> Instant,
-    mut pause: impl FnMut(Duration),
-    mut open: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    let deadline = now() + OPEN_RETRY_FOR;
-    let mut last = match open() {
-        Err(e) if may_pass(&e) => e,
-        done => return done,
-    };
-    let first = with_code(&last);
-    tracing::info!(
-        "{} cannot be opened yet: {first}; trying again for up to {} s",
-        path.display(),
-        OPEN_RETRY_FOR.as_secs()
-    );
-    let mut tries = 1;
-    while now() < deadline {
-        pause(OPEN_RETRY_EVERY);
-        // The sleep may have taken longer than it was asked to.
-        if now() >= deadline {
-            break;
-        }
-        tries += 1;
-        match open() {
-            Err(e) => {
-                let stop = !may_pass(&e);
-                last = e;
-                if stop {
-                    break;
-                }
-            }
-            done => return done,
-        }
-    }
-    tracing::warn!(
-        "{} could not be opened in {tries} tries: first {first}, last {}",
-        path.display(),
-        with_code(&last)
-    );
-    Err(last)
+    retry_open_by(path, Instant::now, pause, sqlite_code, open)
 }
 
 fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<Connection> {
@@ -481,6 +404,7 @@ pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> Res
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use bunko_core::open_retry::{OPEN_RETRY_EVERY, OPEN_RETRY_FOR, may_pass};
 
     fn quick() -> DbOptions {
         DbOptions {
@@ -594,6 +518,7 @@ pub(crate) mod tests {
             Path::new("m.db"),
             || start + spent.get(),
             |d| spent.set(spent.get() + d * slept),
+            sqlite_code,
             || {
                 began.push(spent.get());
                 let (took, r) = open(began.len());
@@ -605,6 +530,21 @@ pub(crate) mod tests {
     }
 
     const QUICK: Duration = Duration::from_millis(1);
+
+    /// `bunko-core` has no SQLite: it knows the codes by number.
+    #[test]
+    fn the_codes_that_may_pass_are_the_shm_files() {
+        use rusqlite::ffi;
+        let shm = [
+            ffi::SQLITE_IOERR_TRUNCATE,
+            ffi::SQLITE_IOERR_SHMOPEN,
+            ffi::SQLITE_IOERR_SHMSIZE,
+            ffi::SQLITE_IOERR_SHMLOCK,
+            ffi::SQLITE_IOERR_SHMMAP,
+        ];
+        let passing: Vec<i32> = (0..=0xffff).filter(|c| may_pass(*c)).collect();
+        assert_eq!(passing, shm);
+    }
 
     /// An error that stays is returned, the last one met, and no try starts late.
     #[test]

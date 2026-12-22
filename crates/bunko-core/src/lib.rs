@@ -16,6 +16,7 @@ pub mod gpu_packs;
 pub mod ignorable_table;
 pub mod mem;
 pub mod names;
+pub mod open_retry;
 pub mod presets;
 pub mod reader_tree;
 pub mod roles;
