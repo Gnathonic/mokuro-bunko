@@ -556,7 +556,7 @@ fn not_undone_problem(m: &Marker, error: &str) -> Problem {
     Problem::update_needs_you(
         format!("The update to {} could not be undone: {error}", m.to),
         format!(
-            "The program on disk may be the new one ({}) or the old one ({}). Check the program and its OCR pack before relying on OCR.",
+            "The program on disk may be the new one ({}), the old one ({}), or missing. Check the program and its OCR pack before relying on OCR.",
             m.to, m.from
         ),
     )
@@ -1149,7 +1149,7 @@ mod tests {
                         "The update to {version} could not be undone: putting mokuro-bunko 0.0.1 back failed: denied"
                     ),
                     format!(
-                        "The program on disk may be the new one ({version}) or the old one (0.0.1). Check the program and its OCR pack before relying on OCR."
+                        "The program on disk may be the new one ({version}), the old one (0.0.1), or missing. Check the program and its OCR pack before relying on OCR."
                     ),
                 )],
                 "{case}"
