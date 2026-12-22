@@ -2411,6 +2411,52 @@ async fn a_failed_save_leaves_setup_open() {
     assert_eq!(r.json(), json!({"needs_setup": true}));
 }
 
+/// Hosting: a registration mode that could not be saved would be another one after the
+/// next start. Setup reports the error and stays open; with the file writable again the
+/// same answers finish it.
+#[tokio::test]
+async fn hosting_reports_a_mode_it_cannot_save() {
+    let env = Env::new();
+    let config = env.dir.path().join("config.yaml");
+    std::fs::write(&config, "server:\n  port: 8080\n").unwrap();
+    // The new file is written here first: a directory in its place stops the save.
+    let blocked = env.dir.path().join("config.yaml.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let finish = |mode: &str| {
+        json_body(
+            req("POST", "/setup/api/complete"),
+            json!({"purpose": "host",
+                   "admin": {"username": "admin", "password": "password123"},
+                   "library": {"serve_readers": true},
+                   "registration": {"mode": mode}}),
+        )
+    };
+    let r = env.send(finish("disabled")).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    let error = r.json()["error"].as_str().unwrap().to_string();
+    assert!(error.contains("could not save"), "{error}");
+    assert!(env.db.list_users(None).unwrap().is_empty());
+    assert_eq!(env.deps.core.config.read().registration.mode, "self");
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "server:\n  port: 8080\n"
+    );
+    let r = env.send(empty(req("GET", "/setup/api/status"))).await;
+    assert_eq!(r.json(), json!({"needs_setup": true}));
+
+    std::fs::remove_dir(&blocked).unwrap();
+    let r = env.send(finish("disabled")).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let saved = bunko_core::config::load_config(Some(&config)).unwrap();
+    assert_eq!(saved.registration.mode, "disabled");
+
+    // The mode the server has already: nothing is lost, setup goes on as before.
+    let env = Env::new();
+    std::fs::create_dir(env.dir.path().join("config.yaml.tmp")).unwrap();
+    let r = env.send(finish("self")).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
 /// A browser at `http://[::1]:…` keeps reaching the server: it listens on `::1`.
 #[tokio::test]
 async fn a_browser_at_the_ipv6_loopback_keeps_it() {

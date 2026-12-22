@@ -1310,7 +1310,11 @@ async fn complete(
         }
     };
     if let Err(e) = save(d.core.clone()).await {
-        if listen.is_some() || app_simple {
+        // Another mode than the one the next start would have, unless the environment
+        // names that one.
+        let mode_changed = mode.is_some_and(|m| m != before.registration.mode)
+            && env_pin("MOKURO_REGISTRATION_MODE").is_none();
+        if listen.is_some() || app_simple || mode_changed {
             *d.core.config.write() = before;
             warn!("setup: could not save the config: {e}");
             return json_error(
@@ -1320,7 +1324,7 @@ async fn complete(
                 ),
             );
         }
-        // Nothing waits on the file: the setup goes on (0.5.2 answered 500 here, leaving
+        // Otherwise the setup goes on without the file (0.5.2 answered 500 here, leaving
         // the wizard stuck on "Setup already completed" for a retry).
         warn!("setup: could not save the config: {e}");
     }

@@ -12,6 +12,8 @@
   your user profile, as before.
 - **Sign-up opens when setup is finished,** in the way the owner chose there. Until the
   server has an admin account, nobody can register.
+- **Setup reports an error when it cannot save who may join,** and stays open, so you can
+  make the config file writable and finish it again.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

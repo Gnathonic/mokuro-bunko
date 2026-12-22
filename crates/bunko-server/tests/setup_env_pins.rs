@@ -104,6 +104,20 @@ async fn pinned_answers_and_the_admin_password_variable() {
         options.text()
     );
     assert_eq!(r.status, 201, "{}", r.text());
+    // The variable names the mode at every start: a config that cannot be saved does not
+    // hold hosting up.
+    let env = Env::with_config(|c| c.registration.mode = "disabled".into());
+    std::fs::create_dir(env.dir.path().join("config.yaml.tmp")).unwrap();
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete"),
+            json!({"purpose": "host",
+                   "admin": {"username": "admin", "password": "password123"},
+                   "library": {"serve_readers": true},
+                   "registration": {"mode": "invite"}}),
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
     unsafe { std::env::remove_var("MOKURO_REGISTRATION_MODE") };
 
     // MOKURO_SERVE_READERS=true serves readers whatever the answer.
