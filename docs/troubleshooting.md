@@ -239,7 +239,7 @@ reading as an extra layer and can wait for it, or connect a
   value you set yourself is kept, and `install-ocr` warns about it: unset it
   or set `10.3.0`.
 - The backend also sets `MIOPEN_FIND_MODE=FAST` when the variable is unset
-  (the log says `libtorch backend: set MIOPEN_FIND_MODE=FAST`). By default MIOpen, the
+  (the log says `libtorch backend: MIOPEN_FIND_MODE=FAST`). By default MIOpen, the
   ROCm library that runs the convolutions, times several methods for every
   new input shape before it uses one, which makes the first pages of each new
   page size slow and can make a benchmark on a fresh card put the work on the
@@ -247,13 +247,17 @@ reading as an extra layer and can wait for it, or connect a
   read slower this way once the card is warmed up; a value you set yourself
   (`NORMAL` to search as before) is kept.
 - The backend also sets `GPU_PINNED_MIN_XFER_SIZE=1000000` when the variable is
-  unset or empty (the log says `libtorch backend: set GPU_PINNED_MIN_XFER_SIZE=1000000`).
+  unset or empty (the log says `libtorch backend: GPU_PINNED_MIN_XFER_SIZE=1000000`).
   The value is in MiB, larger than any copy, so the ROCm runtime copies a model's
   weights to the card through its own staging buffers instead of locking the
   program's memory pages and letting the card read them directly. Without it the
   program could hand those pages back to the system mid-copy: the card stopped with
   `Memory access fault by GPU node`, the OCR worker restarted, and the volume was read
   again. A value you set yourself is kept.
+- The backend also sets `ROCPROFILER_REGISTER_ENABLED=0` when the variable is unset or
+  empty. The ROCm build of libtorch carries a profiler that keeps a record of every
+  model ever loaded, which made a long-running OCR worker grow. Set it to `1` to
+  attach a ROCm profiler to the program.
 
 ## `doctor`: "Compiled packages" FAIL
 

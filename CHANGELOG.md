@@ -90,6 +90,21 @@
 - **A Vulkan card that is short of free memory for a moment is tried again later.** Until
   now, a model that did not fit because another program held part of the card's memory was
   never tried on that card again.
+- **The OCR worker and `processor serve` no longer grow with every volume they read.**
+  Each time an engine was loaded, and on graphics cards with every page as well, some
+  memory stayed behind for as long as the process ran, until a machine that read without
+  a pause ran short of it. The causes were in the libraries the OCR backend uses:
+  - every libtorch engine left a small object behind for each of its weights, on every
+    system;
+  - on AMD cards, the ROCm runtime kept a record of each copy to the card, and a
+    profiler that comes with libtorch kept one of each model loaded;
+  - on NVIDIA cards, each session left the convolutions it had prepared behind;
+  - on Windows, with a graphics card or without, each session left threads running, and
+    their number only ever rose.
+
+  The fixes for the object left for each weight and for AMD's record of each copy are in
+  this release's OCR backend pack, which an update downloads once. The others are in the
+  program.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

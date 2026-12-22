@@ -970,6 +970,7 @@ dependencies = [
  "bunko-vlm",
  "cc",
  "image",
+ "libc",
  "libloading 0.9.1",
  "semver",
  "serde",

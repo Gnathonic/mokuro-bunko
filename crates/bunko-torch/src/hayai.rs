@@ -21,7 +21,7 @@ use bunko_vlm::resample::{Filter, aa_weights, resize};
 use tch::{Kind, Tensor};
 
 use crate::TorchError;
-use crate::aoti::{Aoti, Placement, TPrec, dev_f32, dev_i64, host_i64};
+use crate::aoti::{Aoti, Placement, TPrec, dev_f32, dev_i64, host_bool, host_i64};
 use crate::package::{PackageSet, Weights, split_decoder_out};
 
 const BOS_I: i64 = BOS as i64;
@@ -408,7 +408,7 @@ impl TorchHayai {
                 }
                 if (step == 1 || step % SYNC_STRIDE == 0)
                     && let Some(l) = &live_t
-                    && !bool::try_from(&l.any()).unwrap_or(true)
+                    && !host_bool(&l.any()).unwrap_or(true)
                 {
                     break;
                 }

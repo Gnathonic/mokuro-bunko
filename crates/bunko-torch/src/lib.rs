@@ -24,6 +24,8 @@ mod animetext;
 #[cfg(feature = "libtorch")]
 mod aoti;
 #[cfg(feature = "libtorch")]
+mod copies;
+#[cfg(feature = "libtorch")]
 mod ffi;
 #[cfg(feature = "libtorch")]
 mod gpu;
