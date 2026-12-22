@@ -5,6 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -74,21 +75,25 @@ fn refused_get(port: u16, path: &str, user: &str) -> String {
     out.lines().next().unwrap_or_default().to_string()
 }
 
-/// What this process has open, one entry per descriptor (empty for one that closed
-/// while it was being read), sorted.
-#[cfg(target_os = "linux")]
-fn open_now() -> Vec<String> {
-    let mut open: Vec<String> = bunko_store::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .flatten()
-        .map(|e| {
-            bunko_store::fs::read_link(e.path())
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        })
-        .collect();
+/// One scan of a descriptor folder: what each entry links to, sorted. A failed entry
+/// or link read fails the whole scan, since a scan with a gap could equal the idle one.
+fn scan(
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    link: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<Vec<String>> {
+    let mut open = Vec::new();
+    for entry in entries {
+        open.push(link(&entry?)?.display().to_string());
+    }
     open.sort();
-    open
+    Ok(open)
+}
+
+/// What this process has open, one entry per descriptor.
+#[cfg(target_os = "linux")]
+fn open_now() -> std::io::Result<Vec<String>> {
+    let entries = bunko_store::fs::read_dir("/proc/self/fd")?.map(|e| e.map(|e| e.path()));
+    scan(entries, |p| bunko_store::fs::read_link(p))
 }
 
 /// What `now` has open beyond `then`, and what of `then` it lacks.
@@ -189,8 +194,9 @@ fn one_server(base: &std::path::Path, user: &str) -> Stopped {
 }
 
 /// Waits until stopped server `n` is gone: its database and library dropped and, on
-/// Linux, exactly the idle descriptors open. Fails naming what is still there. Returns
-/// the number of open descriptors.
+/// Linux, a complete scan finding exactly the idle descriptors (each wait up to
+/// [`SETTLE`]). Fails naming what is still there, or the last scan's error. Returns the
+/// number of open descriptors.
 fn wait_freed(n: usize, s: &Stopped, idle: &[String]) -> usize {
     let held = wait_for(
         || (s.db.strong_count(), s.library.strong_count()),
@@ -204,14 +210,16 @@ fn wait_freed(n: usize, s: &Stopped, idle: &[String]) -> usize {
     }
     #[cfg(target_os = "linux")]
     {
-        match wait_for(open_now, |open| open == idle, deadline(SETTLE)) {
-            Ok(open) => open.len(),
-            Err(open) => {
+        let idle_now = |open: &std::io::Result<Vec<String>>| matches!(open, Ok(o) if o == idle);
+        match wait_for(open_now, idle_now, deadline(SETTLE)) {
+            Ok(open) => open.map_or(0, |o| o.len()),
+            Err(Ok(open)) => {
                 let (extra, missing) = difference(&open, idle);
                 panic!(
                     "server {n}: {SETTLE:?} after its stop, still open {extra:?}, closed {missing:?}"
                 )
             }
+            Err(Err(e)) => panic!("server {n}: no complete descriptor scan in {SETTLE:?}: {e}"),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -225,7 +233,7 @@ fn wait_freed(n: usize, s: &Stopped, idle: &[String]) -> usize {
 fn a_stopped_server_is_freed_and_the_next_one_hears_its_own_refusals() {
     warm_up();
     #[cfg(target_os = "linux")]
-    let idle = open_now();
+    let idle = open_now().expect("a complete scan of the idle descriptors");
     #[cfg(not(target_os = "linux"))]
     let idle = Vec::new();
     let dir = tempfile::tempdir().unwrap();
@@ -297,4 +305,50 @@ fn the_wait_ends_on_the_settled_state_only() {
     );
     assert_eq!(got, Err(extra.clone()));
     assert_eq!(tries, 11);
+}
+
+/// A descriptor scan with a gap never counts as the idle one: an entry that failed to
+/// read, or a link that failed to read, fails the scan, and the wait goes on; errors
+/// that never stop run the wait out with the error.
+#[test]
+fn an_incomplete_scan_never_matches_the_idle_one() {
+    let idle = vec!["pipe".to_string(), "socket".to_string()];
+    let fd = |n: &str| Ok(PathBuf::from(n));
+    let link = |p: &Path| match p.to_str() {
+        Some("3") => Ok(PathBuf::from("pipe")),
+        Some("4") => Ok(PathBuf::from("socket")),
+        _ => Err(std::io::Error::other("the descriptor closed")),
+    };
+    let broken = || Err(std::io::Error::other("the folder could not be read"));
+    let scans = [
+        // Every idle entry, and an error where a third one was.
+        vec![fd("3"), fd("4"), broken()],
+        // Every idle entry, and one whose link failed to read.
+        vec![fd("3"), fd("4"), fd("5")],
+        // Complete.
+        vec![fd("3"), fd("4")],
+    ];
+    let mut scans = scans.into_iter();
+    let mut taken = 0;
+    let got = wait_for(
+        || {
+            taken += 1;
+            scan(scans.next().unwrap(), link)
+        },
+        |s| matches!(s, Ok(o) if *o == idle),
+        || false,
+    );
+    assert_eq!(got.unwrap().unwrap(), idle);
+    assert_eq!(taken, 3, "only the complete scan ends the wait");
+    // Errors that never stop.
+    let mut tries = 0;
+    let got = wait_for(
+        || scan(vec![fd("3"), fd("4"), broken()], link),
+        |s| matches!(s, Ok(o) if *o == idle),
+        || {
+            tries += 1;
+            tries > 10
+        },
+    );
+    assert!(matches!(got, Err(Err(_))), "{got:?}");
 }
