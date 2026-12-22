@@ -1432,6 +1432,8 @@
         if (p.registration) {
             $('reg-pinned').textContent = 'Set by MOKURO_REGISTRATION_MODE: ' + p.registration + '.';
             $('reg-pinned').hidden = false;
+            $('reg-later').textContent = 'MOKURO_REGISTRATION_MODE decides this at every start. '
+                + 'To change it for good, change the variable (with Docker, in the compose file) and start Bunko again.';
             document.querySelectorAll('input[name="reg-mode"]').forEach((r) => {
                 r.checked = r.value === p.registration;
                 r.disabled = true;
@@ -2028,6 +2030,24 @@
         return false;
     }
 
+    // What this server offers, and the answers its environment has given already. The
+    // wizard waits for them: without them it would ask what is settled.
+    async function loadOptions() {
+        for (;;) {
+            try {
+                const r = await fetch('setup/api/options', { cache: 'no-store' });
+                if (r.ok) return await r.json();
+            } catch (_) { /* no answer, or half of one */ }
+            $('start-btn').hidden = true;
+            $('options-error').hidden = false;
+            $('options-retry').hidden = false;
+            await new Promise((again) => $('options-retry').addEventListener('click', again, { once: true }));
+            $('options-error').hidden = true;
+            $('options-retry').hidden = true;
+            $('start-btn').hidden = false;
+        }
+    }
+
     document.addEventListener('DOMContentLoaded', async () => {
         $('pa-test').addEventListener('click', () => processorStep(false, $('pa-test')));
         $('pa-finish').addEventListener('click', () => processorStep(true, $('pa-finish')));
@@ -2057,10 +2077,7 @@
                 return;
             }
         } catch (_) { /* go on */ }
-        try {
-            const r = await fetch('setup/api/options');
-            if (r.ok) options = await r.json();
-        } catch (_) { /* the defaults */ }
+        options = await loadOptions();
         try {
             storage = await getJSON('setup/api/storage');
         } catch (_) { storage = null; }

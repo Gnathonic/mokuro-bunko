@@ -39,8 +39,10 @@ try {
     let desktop = true;
     const loginWrites = [];
     let offline = false;
+    let optionsFailure = null;
     await page.route('**/*', async (route) => {
         const path = new URL(route.request().url()).pathname;
+        if (optionsFailure && path === '/setup/api/options') return route.fulfill(optionsFailure);
         if (offline && path === '/queue/api/status') return route.fulfill({ status: 503, json: {} });
         if (path.endsWith('/autostart') && route.request().method() !== 'GET') {
             const { on } = route.request().postDataJSON();
@@ -103,17 +105,20 @@ try {
     // chosen, and a mode MOKURO_REGISTRATION_MODE pins shows as pinned.
     const ocrOptions = options.ocr;
     options.ocr = null; // the lite build: the wizard ends without an install
-    async function whoMayJoin(choose, pinned) {
+    async function whoMayJoin(choose, pinned, atStart = async () => {}) {
         options.pinned = { registration: pinned };
         await page.goto('http://localhost/setup?purpose=host');
+        await atStart();
         await page.waitForSelector('#step-admin.active');
         await page.fill('#admin-password', 'example-password');
         await page.fill('#admin-password-confirm', 'example-password');
         await page.click('#admin-next');
         await page.waitForSelector('#step-registration.active');
-        if (choose) await page.click(`#reg-cards label:has([value="${choose}"])`);
+        if (choose === 'none') await page.evaluate(() => document.getElementsByName('reg-mode').forEach((r) => { r.checked = false; }));
+        else if (choose) await page.click(`#reg-cards label:has([value="${choose}"])`);
         const cards = await page.locator('[name="reg-mode"]').evaluateAll((els) => els.map((e) => [e.value, e.checked, e.disabled]));
         const note = await page.locator('#reg-pinned').evaluate((e) => (e.hidden ? '' : e.textContent));
+        assert.match(await page.innerText('#reg-later'), pinned ? /change the variable/ : /later in Settings/);
         await page.click('#step-registration [data-next]');
         await page.click('#remote-next');
         const sent = page.waitForRequest('**/setup/api/complete');
@@ -127,6 +132,23 @@ try {
         assert.deepEqual(await whoMayJoin(mode), { cards: cardsWith(mode, false), note: '', sent: { mode } });
         assert.deepEqual(await whoMayJoin(null, mode),
             { cards: cardsWith(mode, true), note: `Set by MOKURO_REGISTRATION_MODE: ${mode}.`, sent: { mode } });
+    }
+    // Nothing chosen at all is not an answer that opens sign-up.
+    assert.deepEqual((await whoMayJoin('none')).sent, { mode: 'disabled' });
+    // The options do not come, or only half of them: the wizard waits, and goes on with
+    // what the server has settled.
+    for (const failure of [{ status: 500, json: {} }, { status: 200, contentType: 'application/json', body: '{"pinned":' }]) {
+        optionsFailure = failure;
+        const late = await whoMayJoin(null, 'self', async () => {
+            await page.waitForSelector('#options-retry:visible');
+            assert(await page.isVisible('#options-error'));
+            assert(await page.isHidden('#start-btn'));
+            assert.equal(await page.locator('.setup-step.active').getAttribute('id'), 'step-welcome');
+            await fits('Setup without its options');
+            optionsFailure = null;
+            await page.click('#options-retry');
+        });
+        assert.deepEqual(late, { cards: cardsWith('self', true), note: 'Set by MOKURO_REGISTRATION_MODE: self.', sent: { mode: 'self' } });
     }
     delete options.pinned;
     options.ocr = ocrOptions;
@@ -498,8 +520,7 @@ try {
             };
             await page.click('#connect-btn');
             if (kind === 'gdrive') {
-                await page.waitForSelector('#connect-live progress');
-                assert.match(await page.innerText('#connect-live'), /720 items checked · 143 volumes found/);
+                await page.waitForSelector('#connect-live:has-text("720 items checked · 143 volumes found") progress');
                 assert.equal(await page.locator('#connect-live progress').getAttribute('value'), null);
                 await fits('Checking cloud library');
                 responses['/_admin/api/storage/connect'] = ready;
@@ -728,7 +749,7 @@ try {
     responses['/_admin/api/status'].panel.has_password = true;
     responses['/_admin/api/status'].panel.serve_readers = true;
     responses['/_admin/api/settings'] = {
-        registration: { allow_anonymous_browse: true, allow_anonymous_download: false },
+        registration: { mode: 'invite', allow_anonymous_browse: true, allow_anonymous_download: false },
     };
     responses['/_admin/api/storage'].serve_readers = true;
     responses['/_admin/api/users'] = { users: [{ username: 'Sora', role: 'registered', status: 'pending' }] };
@@ -757,6 +778,8 @@ try {
     assert(await page.isChecked('[name="purpose"][value="host"]'));
     await page.click('#start-btn');
     await page.click('#where-next');
+    // The saved mode is the one selected; changing guest access below sends no mode.
+    assert.equal(await page.locator('[name="reg-mode"]:checked').inputValue(), 'invite');
     await page.click('#existing-access summary');
     assert(await page.isChecked('#review-browse'));
     assert(!await page.isChecked('#review-download'));

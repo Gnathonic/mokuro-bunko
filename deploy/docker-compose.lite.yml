@@ -18,7 +18,9 @@ services:
       - MOKURO_CONFIG=/data/config.yaml
       # Who may create an account: `disabled` (only admins, the image's default), `self`
       # (anyone), `invite` (with an invite code) or `approval` (an admin approves each).
-      # In a container it is chosen here: the setup page shows it and cannot change it.
+      # It is decided here at every start; a change in the settings lasts until the next.
+      # Upgrading from an older copy of this file? Keep your MOKURO_REGISTRATION_MODE
+      # line (it was `self`), or sign-up closes, even if config.yaml says `self`.
       # - MOKURO_REGISTRATION_MODE=invite
 
 volumes:

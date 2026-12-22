@@ -462,12 +462,13 @@ registration:
 | `invite` | Invite codes required. Generate codes via admin panel or CLI. |
 | `approval` | Users can register but admin must approve accounts. |
 
-The setup page starts at `disabled` ("Nobody") and saves the answer you give there. A
-config file that names no mode still means `self`.
+The first-run setup page and `mokuro-bunko setup` start at `disabled` and save the
+answer you give there. A config file that names no mode still means `self`.
 
 `MOKURO_REGISTRATION_MODE` wins over the file at every start. While it is set, the
-setup page shows the mode and cannot change it, and a change in the admin panel
-lasts until the next start. The Docker images set it to `disabled`.
+first-run setup page shows the mode and does not let you change it. A change in the
+admin panel, or in the setup wizard opened from Settings, lasts until the next start.
+To change it for good, change the variable. The Docker images set it to `disabled`.
 
 #### Signing in: bearer tokens
 

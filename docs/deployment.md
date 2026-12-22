@@ -1183,16 +1183,18 @@ volumes:
   adds a Cloudflare tunnel (`CLOUDFLARE_TUNNEL_TOKEN` from the Zero Trust
   dashboard) and exposes no port.
 
+**Upgrading from an older `docker-compose.yml` or `docker-compose.lite.yml`?** Keep your
+`MOKURO_REGISTRATION_MODE` line, or sign-up closes, even if `config.yaml` says `self`.
+Older copies of these two files set `self`.
+
 ```bash
 docker compose -f deploy/docker-compose.lite.yml up -d
 ```
 
 In a container only admins create accounts unless you say otherwise. To let people sign
 up, set `MOKURO_REGISTRATION_MODE` to `self`, `invite` or `approval` ([registration
-modes](configuration.md#registration-modes)) and recreate the container: the image sets
-this variable, so the setup page and the admin panel cannot change it for good. If your
-compose file came from an older copy of these samples, it sets `self`; keep that line
-when you take over a newer copy, or sign-up closes.
+modes](configuration.md#registration-modes)) and recreate the container. The image sets
+this variable, so a change in the admin panel lasts until the next start.
 
 ### nginx download offload (full image)
 

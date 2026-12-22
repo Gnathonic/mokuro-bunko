@@ -3,10 +3,13 @@
 ## [Unreleased]
 
 ### Changed
-- **On a new server only admins create accounts, unless you choose otherwise.** The setup
-  page's "Who may join" starts at Nobody instead of Anyone, and the sample Docker compose
-  files no longer open sign-up. Servers already set up keep their setting. If you replace
-  your compose file with the new sample, keep your `MOKURO_REGISTRATION_MODE` line.
+- **Setup now starts with sign-up closed.** The first-run setup page and
+  `mokuro-bunko setup` suggest that only admins create accounts, instead of anyone; you
+  can still choose otherwise. `deploy/docker-compose.yml` and
+  `deploy/docker-compose.lite.yml` leave sign-up closed too. Servers already set up keep
+  their setting. **If you use one of these two files, keep your
+  `MOKURO_REGISTRATION_MODE` line when you take over the new one,** or sign-up closes,
+  even if `config.yaml` says `self`.
 
 ### Fixed
 - **A stalled connection no longer holds up updates for ever.** An update check or a

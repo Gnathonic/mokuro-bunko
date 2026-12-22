@@ -2556,6 +2556,12 @@ mod tests {
             for mode in REGISTRATION_MODES {
                 assert!(comment.contains(&format!("`{mode}`")), "{mode}: {comment}");
             }
+            // An older copy set `self`: without its line the image's value applies.
+            assert!(
+                comment.contains("Upgrading from an older copy")
+                    && comment.contains("sign-up closes, even if config.yaml says `self`"),
+                "{comment}"
+            );
         }
     }
 
