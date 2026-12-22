@@ -39,8 +39,8 @@ pub struct DebouncePolicy {
     pub debounce: Duration,
     /// A pending pass never drifts more than this past its first scheduling.
     pub max_debounce: Duration,
-    /// Self-reschedule after a busy path; the first wait after an unwritable file or an
-    /// unreadable root (doubled per failed full pass, up to `periodic_rescan`).
+    /// Self-reschedule after a busy path or an unreadable root; the first wait after an
+    /// unwritable file (doubled per failed retry, up to `periodic_rescan`).
     pub retry_delay: Duration,
     /// First full pass after startup.
     pub startup_delay: Duration,
@@ -247,6 +247,8 @@ struct Refusals {
     busy: HashSet<PathBuf>,
     /// [`Refused::seen`] when the pass began.
     began: u64,
+    /// The pass the retry asked for.
+    retry: bool,
     /// One of `paths` was not refused before, or not for this reason.
     new: bool,
     /// A path refused before was accepted.
@@ -269,7 +271,7 @@ struct Refused {
     known: HashMap<PathBuf, Known>,
     /// Counts the refusals.
     seen: u64,
-    /// Full passes in a row that met a refusal.
+    /// Retries in a row that met a refusal.
     streak: u32,
 }
 
@@ -280,6 +282,8 @@ struct Known {
     errors: HashSet<(Operation, std::io::ErrorKind)>,
     /// [`Refused::seen`] at the last one.
     at: u64,
+    /// When it was last logged as a warning, by the service's clock.
+    warned: f64,
 }
 
 /// Owns `<Series>/series.json` and the root `catalog.json`.
@@ -341,8 +345,9 @@ impl MetadataService {
             .schedule_regeneration(Some(self.policy.retry_delay));
     }
 
-    /// Note that `path` was refused; true when that is news (worth a warning): the path,
-    /// or this operation or kind of error on it, since it was last accepted.
+    /// Note that `path` was refused; true when that is worth a warning: news (the path, or
+    /// this operation or kind of error on it, since it was last accepted), or a refusal
+    /// that has lasted the longest wait since its last warning, which the log keeps.
     fn refuse(
         &self,
         pass: &mut Refusals,
@@ -357,8 +362,13 @@ impl MetadataService {
         let known = state.known.entry(path.to_path_buf()).or_default();
         known.at = at;
         let new = known.errors.insert((operation, error.kind()));
+        let now = (self.clock)();
+        let warn = new || now - known.warned >= self.policy.periodic_rescan.as_secs_f64();
+        if warn {
+            known.warned = now;
+        }
         pass.new |= new;
-        new
+        warn
     }
 
     /// `path` was written or removed, or needed neither: refused again, it is news again.
@@ -366,12 +376,18 @@ impl MetadataService {
         pass.recovered |= self.refused.lock().known.remove(path).is_some();
     }
 
-    /// Ask for the retry `pass` needs. The wait doubles with every full pass in a row
-    /// that met a refusal (a folder of another user stays unwritable for months, and
-    /// every retry walks the whole library) and starts over when something new is
-    /// refused. `full`: this was a full pass; `complete`: it saw the whole library.
+    /// Ask for the retry `pass` needs. The wait doubles with every retry in a row that met
+    /// a refusal (a folder of another user stays unwritable for months, and every retry
+    /// walks the whole library) and starts over when something new is refused. Not for
+    /// the library root alone: a pass that cannot list it walks nothing, and is tried
+    /// again as soon as a busy path is. `full`: this was a full pass; `complete`: it saw
+    /// the whole library.
     fn retry_refused(&self, pass: &Refusals, full: bool, complete: bool) {
         let refused = !pass.paths.is_empty();
+        if pass.paths.len() == 1 && pass.paths.contains(&self.library_path) {
+            self.hooks.schedule_retry(self.policy.retry_delay);
+            return;
+        }
         let streak = {
             let mut state = self.refused.lock();
             if full && complete {
@@ -381,7 +397,7 @@ impl MetadataService {
             }
             if pass.new {
                 state.streak = 1;
-            } else if full && refused {
+            } else if pass.retry && refused {
                 state.streak = state.streak.saturating_add(1);
             } else if full && complete && state.known.is_empty() {
                 state.streak = 0;
@@ -490,7 +506,7 @@ impl MetadataService {
             }
             Err(WriteError::Io(error)) => {
                 if self.refuse(pass, &path, Operation::Write, &error) {
-                    tracing::warn!(series = %folder.title, %error, "[METADATA] skipped unwritable series folder (tried again less and less often; not logged again while it lasts)");
+                    tracing::warn!(series = %folder.title, %error, "[METADATA] skipped unwritable series folder (tried again less and less often; logged again only after the longest wait)");
                 } else {
                     tracing::debug!(series = %folder.title, %error, "[METADATA] series folder still unwritable");
                 }
@@ -518,7 +534,7 @@ impl MetadataService {
             }
             Err(WriteError::Io(error)) => {
                 if self.refuse(pass, &path, Operation::Write, &error) {
-                    tracing::warn!(%error, "[METADATA] skipped unwritable catalog.json (tried again less and less often; not logged again while it lasts)");
+                    tracing::warn!(%error, "[METADATA] skipped unwritable catalog.json (tried again less and less often; logged again only after the longest wait)");
                 } else {
                     tracing::debug!(%error, "[METADATA] catalog.json still unwritable");
                 }
@@ -685,7 +701,7 @@ impl MetadataService {
                 }
                 Err(error) => {
                     if self.refuse(pass, &known_as, Operation::Remove, &error) {
-                        tracing::warn!(series = %title, %error, "[METADATA] could not retire series.json of empty folder (tried again less and less often; not logged again while it lasts)");
+                        tracing::warn!(series = %title, %error, "[METADATA] could not retire series.json of empty folder (tried again less and less often; logged again only after the longest wait)");
                     } else {
                         tracing::debug!(series = %title, %error, "[METADATA] still could not retire series.json of empty folder");
                     }
@@ -716,11 +732,22 @@ impl MetadataService {
     /// `regenerate_all`: recompile every series and the catalog, prune rows
     /// of vanished volumes/series. Returns the number of files written.
     pub fn recompile_all(&self) -> Result<usize, PassError> {
+        self.recompile_all_as(false)
+    }
+
+    /// [`Self::recompile_all`] as the retry asked for through
+    /// [`MetadataHooks::schedule_retry`]: only those make the next wait longer.
+    pub fn retry_all(&self) -> Result<usize, PassError> {
+        self.recompile_all_as(true)
+    }
+
+    fn recompile_all_as(&self, retry: bool) -> Result<usize, PassError> {
         if self.is_stopped() {
             return Ok(0);
         }
         let mut pass = Refusals {
             began: self.refused.lock().seen,
+            retry,
             ..Refusals::default()
         };
         let result = self.full_pass(&mut pass);

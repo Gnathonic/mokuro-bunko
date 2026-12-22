@@ -4,11 +4,12 @@
 
 ### Fixed
 - **A series folder the server may not write no longer makes it walk the whole library
-  every few seconds for good.** The same goes for a library root it cannot read. Bunko
-  now waits longer after each failed try, up to the regular rescan, and logs each kind of
-  failure once until the folder works again, with the reason. If you repair only a
-  folder's permissions, restart the server or change something in that series to have it
-  tried at once.
+  every few seconds for good.** Bunko now waits longer after each failed try, up to the
+  regular rescan, and logs each kind of failure once with the reason, then again every
+  6 hours while it lasts. A library root it cannot read is still tried every few
+  seconds, and logged the same way. Repairs Bunko cannot see, such as fixed permissions,
+  freed disk space or a file another program let go of, can take up to 6 hours to be
+  noticed: restart the server to have the folder tried at once.
 - **The console logs of a server or processor started from the desktop app, the tray or
   the setup page are no longer a second copy of `server.log`.** `serve-console.log`,
   `processor-console.log` and `tray-*-console.log` now get warnings, failed starts and

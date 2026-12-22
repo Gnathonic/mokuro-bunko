@@ -370,6 +370,43 @@ async fn a_step_waits_for_a_late_dispatch() {
     env.runtime.stop().await;
 }
 
+/// A library root that cannot be listed is tried again at the short wait, however long it
+/// was gone: a pass over it walks nothing. A drive back after two hours is compiled within
+/// a minute, and finished OCR jobs no longer wait.
+#[tokio::test(start_paused = true)]
+async fn a_library_root_back_after_two_hours_is_compiled_within_a_minute() {
+    let env = Env::with(
+        |_| {},
+        Options {
+            policy: bunko_library::DebouncePolicy {
+                retry_delay: Duration::from_secs(5),
+                periodic_rescan: Duration::from_secs(6 * 3600),
+                ..fast_policy()
+            },
+            ..Options::default()
+        },
+    );
+    write_cbz(&env.series_dir("Open").join("o1.cbz"), 1);
+    env.runtime.start();
+    step(&env.runtime, Duration::from_secs(1)).await;
+    let away = env.dir.path().join("away");
+    std::fs::rename(&env.library, &away).unwrap();
+    // A pass meets it gone (the periodic rescan, say).
+    env.runtime.schedule_regeneration(None);
+    for _ in 0..120 {
+        step(&env.runtime, Duration::from_secs(60)).await;
+    }
+    assert!(env.runtime.series_regeneration_pending("Open"));
+    std::fs::rename(&away, &env.library).unwrap();
+    // Nothing tells the runtime: only a pass finds it.
+    write_cbz(&env.series_dir("Open").join("o2.cbz"), 1);
+    step(&env.runtime, Duration::from_secs(60)).await;
+    let series = read_json(&env.library.join("Open/series.json"));
+    assert_eq!(series["volumes"][1]["volume_title"], "o2");
+    assert!(!env.runtime.series_regeneration_pending("Open"));
+    env.runtime.stop().await;
+}
+
 /// An env whose refused paths are first tried again after half an hour.
 fn half_hour_retry() -> Env {
     Env::with(
@@ -500,13 +537,18 @@ async fn long_retry_ends_soon<F: Fn(bool)>(refusing: impl FnOnce(&Env) -> F, the
     let refused = refusing(&env);
     refused(true);
     env.runtime.start();
-    for _ in 0..6 {
-        env.runtime.schedule_regeneration(None);
-        step(&env.runtime, Duration::from_secs(1)).await;
+    step(&env.runtime, Duration::from_secs(1)).await;
+    for wait in [60, 120, 240, 480, 960] {
+        step(&env.runtime, Duration::from_secs(wait + 1)).await;
     }
-    // Half an hour to go.
-    step(&env.runtime, Duration::from_secs(1000)).await;
+    // Half an hour to go: none within the short wait.
     let passes = env.runtime.passes_run();
+    step(&env.runtime, Duration::from_secs(70)).await;
+    assert_eq!(
+        env.runtime.passes_run(),
+        passes,
+        "the retries made it longer"
+    );
     assert!(env.runtime.series_regeneration_pending("Open"));
 
     refused(false);

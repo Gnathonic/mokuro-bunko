@@ -705,7 +705,12 @@ impl LibraryRuntime {
                 } else {
                     tracing::info!("[METADATA] full pass fired");
                 }
-                match self.service.recompile_all() {
+                let result = if retry {
+                    self.service.retry_all()
+                } else {
+                    self.service.recompile_all()
+                };
+                match result {
                     Ok(0) if retry => {
                         tracing::debug!("[METADATA] full pass done (retry, changed=0)")
                     }

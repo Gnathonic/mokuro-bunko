@@ -7,7 +7,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -635,8 +635,9 @@ impl Warnings {
     }
 }
 
+/// A full pass as the retry asks for it.
 fn assert_ok(service: &MetadataService) {
-    assert!(service.recompile_all().is_ok());
+    assert!(service.retry_all().is_ok());
 }
 
 /// A folder that stays unwritable is tried less and less often and logged once. Before,
@@ -720,7 +721,7 @@ fn an_unwritable_folder_is_retried_with_growing_waits_and_logged_once() {
 /// The library root cannot be listed (a disk that went away): the same growing waits,
 /// one warning.
 #[test]
-fn an_unreadable_root_is_retried_with_growing_waits_and_logged_once() {
+fn an_unreadable_root_is_retried_at_the_short_wait_and_logged_once() {
     let temp = tempfile::tempdir().unwrap();
     let hooks = Arc::new(RecordingHooks::default());
     let service = MetadataService::new(
@@ -733,13 +734,83 @@ fn an_unreadable_root_is_retried_with_growing_waits_and_logged_once() {
     let warnings = Warnings::default();
     warnings.during(|| (0..4).for_each(|_| assert_ok(&service)));
     let secs = |s| Some(Duration::from_secs(s));
-    assert_eq!(
-        *hooks.scheduled.lock(),
-        [secs(5), secs(10), secs(20), secs(40)]
-    );
+    assert_eq!(*hooks.scheduled.lock(), [secs(5); 4]);
     let logged = warnings.take();
     assert_eq!(logged.len(), 1, "{logged:#?}");
     assert!(logged[0].contains("os error"), "says why: {logged:#?}");
+}
+
+/// Full passes that something else asked for try a refused path again, but only the
+/// retry makes the next wait longer: a passing fault is not left for hours because the
+/// library was busy.
+#[test]
+fn only_the_retry_makes_the_wait_longer() {
+    let (_temp, root) = fixture_library();
+    std::fs::create_dir(root.join("Dr Stone/series.json")).unwrap();
+    let hooks = Arc::new(RecordingHooks::default());
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let delays = || {
+        std::mem::take(&mut *hooks.scheduled.lock())
+            .into_iter()
+            .map(|delay| delay.unwrap().as_secs())
+            .collect::<Vec<_>>()
+    };
+    // The first, and 13 more.
+    (0..14).for_each(|_| assert!(service.recompile_all().is_ok()));
+    assert_eq!(delays(), [5; 14]);
+    assert_ok(&service);
+    assert!(service.recompile_all().is_ok());
+    assert_ok(&service);
+    assert_eq!(delays(), [10, 10, 20]);
+}
+
+/// A refusal that lasts is logged again once the longest wait has gone by since its last
+/// warning, a few lines a day at most: the log, which keeps a few days, still says why the
+/// folder is not written.
+#[test]
+fn a_lasting_refusal_is_logged_again_after_the_longest_wait() {
+    let (_temp, root) = fixture_library();
+    std::fs::create_dir(root.join("Dr Stone/series.json")).unwrap();
+    let hooks = Arc::new(RecordingHooks::default());
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        hooks.clone(),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    )
+    .with_clock({
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst) as f64
+    });
+    let warnings = Warnings::default();
+    // Two days on a clock that moves only here: each retry when it was asked for, and a
+    // pass something else asked for at the same moment.
+    let start = now.load(Ordering::SeqCst);
+    let mut at = Vec::new();
+    while now.load(Ordering::SeqCst) - start < 2 * 24 * 3600 {
+        warnings.during(|| {
+            assert_ok(&service);
+            assert!(service.recompile_all().is_ok());
+        });
+        let lines = warnings.take().len();
+        assert!(lines <= 1);
+        if lines == 1 {
+            at.push(now.load(Ordering::SeqCst) - start);
+        }
+        let asked = hooks.scheduled.lock().drain(..).map(Option::unwrap).max();
+        now.fetch_add(asked.unwrap().as_secs(), Ordering::SeqCst);
+    }
+    // The waits grow 5 s, 10 s ... to 6 h: logged at once, then every 6 h or a little
+    // more.
+    assert_eq!(at, [0, 40955, 62555, 84155, 105755, 127355, 148955, 170555]);
 }
 
 /// Another kind of error, or another operation, on a path that is refused already is
@@ -1019,10 +1090,7 @@ fn an_update_that_reads_the_library_again_ends_the_long_wait() {
     for update in updates {
         std::fs::rename(&root, &away).unwrap();
         (0..3).for_each(|_| assert_ok(&service));
-        assert_eq!(
-            std::mem::take(&mut *hooks.scheduled.lock()),
-            [secs(5), secs(10), secs(20)]
-        );
+        assert_eq!(std::mem::take(&mut *hooks.scheduled.lock()), [secs(5); 3]);
         std::fs::rename(&away, &root).unwrap();
         update();
         assert_eq!(std::mem::take(&mut *hooks.scheduled.lock()), [secs(5)]);
