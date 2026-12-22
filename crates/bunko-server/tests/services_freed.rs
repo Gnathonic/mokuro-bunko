@@ -1,7 +1,7 @@
 //! A server stopped inside a process that goes on (the Android app restarts its server
 //! that way) is freed: its database and library go, and nothing of it stays open,
 //! however many servers come after it. Each later server gets its own refused
-//! processor logins.
+//! processor logins. One whose library is in a cloud folder is freed too.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bunko_core::Config;
+use bunko_core::config::LibraryBackend;
+use bunko_remote::fake::FakeBackend;
 use bunko_server::admin::OcrAdmin;
 use bunko_server::app::{ServeOptions, Services, assemble, serve_router};
 
@@ -136,9 +138,10 @@ fn warm_up() {
     });
 }
 
-/// One server as the Android app runs it: its own runtime, built, served until it
-/// answered one refused processor login (`user`), stopped and dropped.
-fn one_server(base: &std::path::Path, user: &str) -> Stopped {
+/// One server as the Android app runs it: its own runtime, built, served until its
+/// library services started and it answered one refused processor login (`user`),
+/// stopped and dropped.
+fn one_server(config: Config, user: &str) -> Stopped {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -147,7 +150,7 @@ fn one_server(base: &std::path::Path, user: &str) -> Stopped {
     let opts = ServeOptions::default();
     let services = {
         let _in = runtime.enter();
-        Services::new(config(base.to_path_buf()), None, &opts).unwrap()
+        Services::new(config, None, &opts).unwrap()
     };
     let db = Arc::downgrade(&services.db);
     let library = Arc::downgrade(&services.library);
@@ -172,6 +175,11 @@ fn one_server(base: &std::path::Path, user: &str) -> Stopped {
             .await
             .unwrap();
             assert!(status.contains(" 401 "), "{status}");
+            // A cloud library starts once its first sync and adoption are over.
+            while !services.library.is_started() {
+                assert!(Instant::now() < until, "the library did not start");
+                tokio::task::yield_now().await;
+            }
             let (ocr, config) = (services.ocr.clone(), services.core.config.read().clone());
             let listed = bunko_core::mem::spawn_blocking(move || ocr.processors(&config))
                 .await
@@ -193,11 +201,9 @@ fn one_server(base: &std::path::Path, user: &str) -> Stopped {
     }
 }
 
-/// Waits until stopped server `n` is gone: its database and library dropped and, on
-/// Linux, a complete scan finding exactly the idle descriptors (each wait up to
-/// [`SETTLE`]). Fails naming what is still there, or the last scan's error. Returns the
-/// number of open descriptors.
-fn wait_freed(n: usize, s: &Stopped, idle: &[String]) -> usize {
+/// Waits (up to [`SETTLE`]) until the database and library of stopped `server` are
+/// dropped. Fails naming what is still held.
+fn wait_dropped(server: &str, s: &Stopped) {
     let held = wait_for(
         || (s.db.strong_count(), s.library.strong_count()),
         |&(db, library)| db == 0 && library == 0,
@@ -205,27 +211,23 @@ fn wait_freed(n: usize, s: &Stopped, idle: &[String]) -> usize {
     );
     if let Err((db, library)) = held {
         panic!(
-            "server {n} still held {SETTLE:?} after its stop: its database by {db} references, its library by {library}"
+            "{server} still held {SETTLE:?} after its stop: its database by {db} references, its library by {library}"
         );
     }
-    #[cfg(target_os = "linux")]
-    {
-        let idle_now = |open: &std::io::Result<Vec<String>>| matches!(open, Ok(o) if o == idle);
-        match wait_for(open_now, idle_now, deadline(SETTLE)) {
-            Ok(open) => open.map_or(0, |o| o.len()),
-            Err(Ok(open)) => {
-                let (extra, missing) = difference(&open, idle);
-                panic!(
-                    "server {n}: {SETTLE:?} after its stop, still open {extra:?}, closed {missing:?}"
-                )
-            }
-            Err(Err(e)) => panic!("server {n}: no complete descriptor scan in {SETTLE:?}: {e}"),
+}
+
+/// Waits (up to [`SETTLE`]) for a complete scan finding exactly the `idle` descriptors.
+/// Fails naming what `server` left open, or the last scan's error.
+#[cfg(target_os = "linux")]
+fn wait_closed(server: &str, idle: &[String]) {
+    let idle_now = |open: &std::io::Result<Vec<String>>| matches!(open, Ok(o) if o == idle);
+    match wait_for(open_now, idle_now, deadline(SETTLE)) {
+        Ok(_) => {}
+        Err(Ok(open)) => {
+            let (extra, missing) = difference(&open, idle);
+            panic!("{server}: {SETTLE:?} after its stop, still open {extra:?}, closed {missing:?}")
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = idle;
-        0
+        Err(Err(e)) => panic!("{server}: no complete descriptor scan in {SETTLE:?}: {e}"),
     }
 }
 
@@ -234,16 +236,15 @@ fn a_stopped_server_is_freed_and_the_next_one_hears_its_own_refusals() {
     warm_up();
     #[cfg(target_os = "linux")]
     let idle = open_now().expect("a complete scan of the idle descriptors");
-    #[cfg(not(target_os = "linux"))]
-    let idle = Vec::new();
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("storage");
-    let mut open = Vec::new();
     let mut refused = Vec::new();
     for n in 1..=CYCLES {
         let user = format!("ghost{n}");
-        let stopped = one_server(&base, &user);
-        open.push(wait_freed(n, &stopped, &idle));
+        let stopped = one_server(config(base.clone()), &user);
+        wait_dropped(&format!("server {n}"), &stopped);
+        #[cfg(target_os = "linux")]
+        wait_closed(&format!("server {n}"), &idle);
         let names: Vec<String> = stopped
             .refused
             .iter()
@@ -254,12 +255,16 @@ fn a_stopped_server_is_freed_and_the_next_one_hears_its_own_refusals() {
     // Each server lists the processor login it refused itself, and only that one.
     let expected: Vec<Vec<String>> = (1..=CYCLES).map(|n| vec![format!("ghost{n}")]).collect();
     assert_eq!(refused, expected, "refused logins each server listed");
-    // Nothing of a stopped server stays open.
-    assert_eq!(
-        open[CYCLES - 1],
-        open[1],
-        "open descriptors after each stop: {open:?}"
-    );
+
+    // The same for a cloud library, whose store holds the library and the OCR control.
+    // Here and not in a test of its own: the descriptors above are the whole process's.
+    let base = dir.path().join("cloud");
+    let fake = Arc::new(FakeBackend::drive_like());
+    fake.reader_put("mokuro-reader/Series/Vol 1.cbz", b"zip");
+    bunko_server::storage::testing::register(&base, fake);
+    let mut cloud = config(base);
+    cloud.storage.library.backend = LibraryBackend::GDrive;
+    wait_dropped("the cloud server", &one_server(cloud, "ghost"));
 }
 
 /// The wait above ends on what it waits for, not on two equal readings, and only a
