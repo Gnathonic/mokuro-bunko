@@ -1287,6 +1287,12 @@ impl<B: Backend> Backend for Governed<B> {
             .await
     }
 
+    async fn holds_anything(&self, dir: &str) -> Result<bool, BErr> {
+        self.gov
+            .run(CallKind::List, self.inner.holds_anything(dir))
+            .await
+    }
+
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
         self.gov
             .run(CallKind::Get, self.inner.find_named(parent, name))

@@ -164,6 +164,16 @@ pub fn is_reserved_name(seg: &str) -> bool {
         || s.ends_with(TRASHED_SUFFIX)
 }
 
+/// A staged upload of Bunko's own (`.<name>.bunko-<op>.tmp` on WebDAV,
+/// `.bunko-<op>.tmp` in a library folder): the one entry a folder removed as empty may
+/// still hold. A case-rename stop is none: it may be the only name an owner's file has.
+pub fn is_staged_upload(name: &str) -> bool {
+    name.starts_with('.')
+        && name.ends_with(".tmp")
+        && name.contains(".bunko-")
+        && !name.starts_with(".bunko-case-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

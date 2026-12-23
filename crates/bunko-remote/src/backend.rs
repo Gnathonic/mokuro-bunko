@@ -275,6 +275,19 @@ pub trait Backend: Send + Sync + 'static {
         dir: &str,
         sink: &mut (dyn FnMut(RNode) + Send),
     ) -> impl Future<Output = Result<(), BErr>> + Send;
+    /// Whether the folder `dir` holds anything: asked before a folder is removed
+    /// because it is empty, which [`Backend::list_dir`] giving nothing does not say
+    /// where it leaves entries out (a name Bunko cannot use, one the server reports an
+    /// error for). Those count here; only a staged upload of Bunko's own does not
+    /// ([`crate::names::is_staged_upload`]). An answer that settles nothing is an error.
+    /// By default the listing is asked: right for a driver that leaves nothing out.
+    fn holds_anything(&self, dir: &str) -> impl Future<Output = Result<bool, BErr>> + Send {
+        async move {
+            let mut any = false;
+            self.list_dir(dir, &mut |n| any |= !n.trashed).await?;
+            Ok(any)
+        }
+    }
     /// The live children of `parent` named exactly `name`, and the provider's clock.
     fn find_named(
         &self,

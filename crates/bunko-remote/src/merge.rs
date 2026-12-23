@@ -41,8 +41,10 @@
 //!   (MEGA's push wakes the feed at once) waits for the ledger row. The DB hooks run once per file
 //!   ([`CloudHooks::merged`](crate::CloudHooks::merged) for a move,
 //!   [`CloudHooks::removed`](crate::CloudHooks::removed) for a trashed loser file).
-//! - **Finishing:** an emptied losing member node is trashed only after a direct
-//!   listing shows it empty; anything else is re-planned in a later pass.
+//! - **Finishing:** an emptied losing member node is trashed only after the provider
+//!   says it holds nothing ([`Backend::holds_anything`]: entries a listing leaves out
+//!   count); anything else is re-planned in a later pass. A folder that holds only what
+//!   Bunko cannot list stays, with a `case-merge-blocked` conflict that says so.
 //! - **Closing:** a group is audited ([`CaseMergePolicy::audit`]) before it closes;
 //!   its row turns `done` and its paths stop being busy at once. Whoever sees a merge
 //!   finished, by either, finds its audit record.
@@ -72,7 +74,7 @@
 //!   strictly newer write stays and the other goes to the trash (a tie or an unknown
 //!   time: the canonical copy), a losing `series.json` submitted first (D18; its facts
 //!   only, [`crate::submissions`]; trashed even when refused, as the reader does). A
-//!   member is trashed only once a listing shows it empty.
+//!   member is trashed only once it holds nothing, as in a case merge.
 //! - **Paths never change:** every node stays at its library path, so no step runs a DB
 //!   hook or announces a removal, and D19 never counts one.
 //!
@@ -604,6 +606,30 @@ struct Block {
     detail: String,
 }
 
+/// A losing folder that stays because of what Bunko cannot list in it.
+struct Kept {
+    path: RelPath,
+    pid: Pid,
+    detail: String,
+}
+
+impl Kept {
+    fn new(l: &RelPath, w: &RelPath, pid: &str) -> Kept {
+        Kept {
+            path: l.clone(),
+            pid: pid.to_string(),
+            detail: format!(
+                "this folder is not merged into {w} and not removed: it holds something \
+                 Bunko cannot list, or the storage does not say that it is empty. Look into \
+                 it in your storage for a name with \":\" or \"\\\", a link, a browser's \
+                 leftover .crswap file or a file the server reports an error for, and \
+                 rename, move out or delete what is there. Until then this series takes no \
+                 uploads and no OCR"
+            ),
+        }
+    }
+}
+
 /// A merge's steps, in the order they run: the older copies a duplicate merge
 /// replaces first; moves and in-place replaces next; loser files are trashed only
 /// after every move (a duplicate a move meets stops all trashing); emptied folders
@@ -620,7 +646,10 @@ struct Plan {
     blocks: Vec<Block>,
     /// Folded names planned into each target node (moves and layers).
     taken: HashMap<Pid, HashSet<String>>,
-    /// A losing member listed empty: its finish is work of its own.
+    /// Losing folders with nothing that can move, and not known to be empty.
+    kept: Vec<Kept>,
+    /// A losing member is empty ([`RemoteStore::known_empty`]): its finish is work of its
+    /// own.
     empty_loser: bool,
 }
 
@@ -1067,6 +1096,7 @@ impl<B: Backend> RemoteStore<B> {
         if !self.cfg.case_merge {
             return;
         }
+        self.clear_kept(|r, _| !self.still_a_variant(r));
         for set in self.variant_sets() {
             if !self.can_run() {
                 return;
@@ -1174,6 +1204,8 @@ impl<B: Backend> RemoteStore<B> {
                 return Ok(());
             }
         };
+        // First: a row that is over must not stand in for a block at the same path.
+        self.say_kept(scope, &plan.kept);
         self.record_blocks(&plan.blocks);
         if !plan.work() {
             self.merge
@@ -1433,7 +1465,7 @@ impl<B: Backend> RemoteStore<B> {
             }
             have.extend(planned.iter().map(|(k, v)| (k.clone(), v.clone())));
             let items = self.list(&d.pid).map_err(defer)?;
-            plan.empty_loser |= items.is_empty();
+            plan.empty_loser |= items.is_empty() && self.known_empty(&d.pid)?;
             for item in items {
                 let name = nfc(&item.name_raw);
                 // A name that is no library path stays (and so does its folder).
@@ -1623,6 +1655,77 @@ impl<B: Backend> RemoteStore<B> {
         })
     }
 
+    fn holds_anything(&self, pid: &str) -> Result<bool, BErr> {
+        let backend = self.core.backend.clone();
+        let pid = pid.to_string();
+        self.block_on_as("case merge", Some(ApiClass::Background), async move {
+            backend.holds_anything(&pid).await
+        })
+    }
+
+    /// Whether the losing folder `pid`, which a listing showed empty, is. One the
+    /// provider does not describe is not known to be.
+    fn known_empty(&self, pid: &str) -> Result<bool, Defer> {
+        match self.holds_anything(pid) {
+            Ok(false) => return Ok(true),
+            Ok(true) => {
+                tracing::info!(%pid, "merge: a folder holds files Bunko cannot list; it stays")
+            }
+            Err(e) if e == BErr::NotFound || retryable(&e) => return Err(defer(e)),
+            Err(e) => tracing::info!(%pid, "merge: a folder may not be empty ({e}); it stays"),
+        }
+        Ok(false)
+    }
+
+    /// Tell the owner why losing folders of `scope` stay, as its new plan has them
+    /// ([`Plan::kept`]); what earlier plans said and this one does not is over. The rows
+    /// have no copies to choose from: "keep that copy" would trash the folder with what
+    /// is in it.
+    fn say_kept(&self, scope: &Scope, kept: &[Kept]) {
+        self.clear_kept(|r, detail| {
+            !scope.stem
+                && scope.covers(&folded(r))
+                && !kept.iter().any(|k| k.path == *r && k.detail == detail)
+        });
+        for k in kept {
+            self.core.state.conflict_once(
+                ConflictRow::CaseMergeBlocked,
+                &k.path.to_string(),
+                Some(&k.pid),
+                &k.detail,
+            );
+        }
+    }
+
+    /// Resolve the rows of [`Self::say_kept`] that are `over` (the folder, the text).
+    fn clear_kept(&self, over: impl Fn(&RelPath, &str) -> bool) {
+        for c in self.core.state.conflict_rows() {
+            if c.kind == ConflictRow::CaseMergeBlocked.as_str()
+                && c.this.is_empty()
+                && RelPath::parse(&c.path).is_none_or(|r| over(&r, &c.detail))
+            {
+                self.core.state.conflict_resolve(c.id);
+            }
+        }
+    }
+
+    /// Whether the folder `r` is there and it, or a folder above it, still stands beside
+    /// another spelling of its name.
+    fn still_a_variant(&self, r: &RelPath) -> bool {
+        let idx = self.core.index.lock();
+        let mut dir = RelPath::root();
+        let mut beside = false;
+        for seg in r.segments() {
+            let (Some(eid), Some(next)) = (idx.dir_eid(&dir), dir.join(seg.clone())) else {
+                return false;
+            };
+            let vars = idx.variants(eid, &fold(seg));
+            beside |= vars.iter().filter(|e| e.is_dir).count() > 1;
+            dir = next;
+        }
+        beside && idx.dir_eid(r).is_some()
+    }
+
     fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
         let backend = self.core.backend.clone();
         let pid = pid.to_string();
@@ -1806,7 +1909,14 @@ impl<B: Backend> RemoteStore<B> {
         let mut l_kids = Vec::new();
         for m in l_members {
             let kids = self.list(m).map_err(defer)?;
-            plan.empty_loser |= kids.is_empty();
+            if kids.iter().all(|k| l.join(nfc(&k.name_raw)).is_none()) {
+                // Nothing here can move: it is empty, or it stays.
+                if kids.is_empty() && self.known_empty(m)? {
+                    plan.empty_loser = true;
+                } else {
+                    plan.kept.push(Kept::new(l, w, m));
+                }
+            }
             l_kids.extend(kids);
         }
         let taken: HashSet<String> = w_kids.iter().map(|n| fold(&nfc(&n.name_raw))).collect();
@@ -2897,10 +3007,11 @@ impl<B: Backend> RemoteStore<B> {
         if let Some(w) = op.src.clone() {
             self.rebase_pending(&op.dest, &w);
         }
-        // §5.9 Finishing: only a member a direct listing shows empty.
-        match self.list(&pid) {
-            Ok(kids) if kids.is_empty() => {}
-            Ok(_) | Err(BErr::NotFound) => {
+        // §5.9 Finishing: only a member that holds nothing, what listings leave out
+        // included.
+        match self.holds_anything(&pid) {
+            Ok(false) => {}
+            Ok(true) | Err(BErr::NotFound) => {
                 self.core.drop_op(op, false);
                 return Ok(StepEnd::Done);
             }

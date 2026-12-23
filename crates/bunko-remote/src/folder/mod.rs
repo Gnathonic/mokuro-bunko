@@ -58,7 +58,7 @@ use crate::backend::{
     RNode, RemoteBody, ServerTime, UploadSource, UploadTarget,
 };
 use crate::governor::Limits;
-use crate::names::{fold, fold_path_pid, nfc};
+use crate::names::{fold, fold_path_pid, is_staged_upload, nfc};
 
 use fsops::{Act, io_err};
 use snap::{Entries, Generation, SnapFile};
@@ -1968,6 +1968,29 @@ impl Backend for FolderBackend {
             .await?;
         nodes.into_iter().for_each(sink);
         Ok(())
+    }
+
+    /// Every directory entry counts, those `list_children` leaves out included.
+    async fn holds_anything(&self, dir: &str) -> Result<bool, BErr> {
+        let dir = dir.to_string();
+        self.run(OP_LIMIT, move |i| {
+            let abs = i.exact_dir(&dir)?;
+            let look = || -> std::io::Result<bool> {
+                for e in std::fs::read_dir(&abs)? {
+                    let e = e?;
+                    let staged = e.file_name().to_str().is_some_and(is_staged_upload);
+                    if !staged || e.file_type()?.is_dir() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            look().map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => BErr::NotFound,
+                _ => BErr::Transient(format!("cannot list {dir}: {e}")),
+            })
+        })
+        .await
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {

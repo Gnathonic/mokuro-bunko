@@ -1237,6 +1237,116 @@ async fn hrefs_outside_the_folder_are_ignored() {
     assert_eq!(got[0].size, 3);
 }
 
+/// Before a folder is removed as empty the server is asked what it holds, and every
+/// entry it answers with counts, the ones `list_dir` leaves out included; an answer
+/// that does not say what the folder is settles nothing.
+#[tokio::test]
+async fn a_folder_with_entries_a_listing_leaves_out_is_not_empty() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    let file = |href: &str| {
+        format!(
+            "<D:response><D:href>/mokuro-reader/series/{href}</D:href><D:propstat><D:prop>\
+             <D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+             </D:response>"
+        )
+    };
+    let itself = file("").replace(
+        "<D:resourcetype/>",
+        "<D:resourcetype><D:collection/></D:resourcetype>",
+    );
+    let answer = |entries: &[&str]| {
+        *s.flags.inject.lock() = Some((
+            "/mokuro-reader/series/".into(),
+            format!(
+                "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>",
+                entries.concat()
+            ),
+        ));
+    };
+    let refused = "<D:response><D:href>/mokuro-reader/series/v3.cbz</D:href>\
+                   <D:status>HTTP/1.1 403 Forbidden</D:status></D:response>";
+    for (what, entry) in [
+        ("a colon", file("v3:%20extra.cbz")),
+        ("a backslash", file("v3%5Cextra.cbz")),
+        ("a control character", file("v3%01.cbz")),
+        ("no UTF-8", file("v3%FF.cbz")),
+        ("an entry the server reports failed", refused.to_string()),
+        // The folder driver's stop on a case-only rename: maybe a file's only name.
+        ("a case rename's stop", file(".bunko-case-1f.tmp")),
+    ] {
+        answer(&[&itself, &entry]);
+        // A listing goes on without it, as before.
+        let mut got = Vec::new();
+        b.list_dir("series", &mut |n| got.push(n.pid))
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "{what}: {got:?}");
+        assert_eq!(b.holds_anything("series").await, Ok(true), "{what}");
+    }
+    // An entry that reads as the folder itself, or as nothing, is still something in it:
+    // a `?` or `#` the server did not escape, a second entry for the folder, a response
+    // without an href. In whatever order they come.
+    let nameless = refused.replace("/mokuro-reader/series/v3.cbz", "");
+    for (what, entry) in [
+        (
+            "a raw # folder",
+            itself.replace("series/", "series/#extras/"),
+        ),
+        ("a raw ? folder", itself.replace("series/", "series/?what/")),
+        ("a raw # file", file("#1 extra.cbz")),
+        ("a raw ? file", file("?.cbz")),
+        ("a raw # after a staged name", file(".a.bunko-1.tmp#.cbz")),
+        ("a failed raw # file", refused.replace("v3.cbz", "#1.cbz")),
+        ("the folder twice", itself.clone()),
+        ("the folder, failed too", refused.replace("v3.cbz", "")),
+        ("an empty href", nameless.clone()),
+        ("no href", nameless.replace("<D:href></D:href>", "")),
+        ("an empty response", "<D:response/>".into()),
+    ] {
+        for entries in [[&itself, &entry], [&entry, &itself]] {
+            answer(&entries.map(String::as_str));
+            assert_eq!(b.holds_anything("series").await, Ok(true), "{what}");
+        }
+    }
+    // Escaped they are names like any other.
+    answer(&[&itself, &file("%231%3F.cbz")]);
+    assert_eq!(b.holds_anything("series").await, Ok(true));
+    // Nothing else hears of a response without an href.
+    *s.flags.inject.lock() = Some((
+        "/mokuro-reader/series".into(),
+        format!("<D:multistatus xmlns:D=\"DAV:\">{nameless}<D:response/>{itself}</D:multistatus>"),
+    ));
+    assert!(b.stat("series").await.unwrap().is_some_and(|n| n.is_dir));
+    // Empty: nothing but itself, or besides a staged upload of Bunko's own.
+    answer(&[&itself]);
+    assert_eq!(b.holds_anything("series").await, Ok(false));
+    answer(&[&itself, &file(".v1.cbz.bunko-17.tmp")]);
+    assert_eq!(b.holds_anything("series").await, Ok(false));
+    // The folder itself is missing from the answer, or its own entry failed.
+    let itself_refused = refused.replace("v3.cbz", "");
+    for entries in [&[][..], &[itself_refused.as_str()][..]] {
+        answer(entries);
+        b.list_dir("series", &mut |_| ()).await.unwrap();
+        assert!(
+            matches!(b.holds_anything("series").await, Err(BErr::Fatal(_))),
+            "{entries:?}"
+        );
+    }
+    // A file stands there now.
+    answer(&[&file("")]);
+    assert_eq!(b.holds_anything("series").await, Err(BErr::NotFound));
+    // A real answer: a folder with a file, then without.
+    *s.flags.inject.lock() = None;
+    s.out_of_band(|lib| {
+        std::fs::create_dir(lib.join("T")).unwrap();
+        std::fs::write(lib.join("T/v1.cbz"), b"one").unwrap();
+    });
+    assert_eq!(b.holds_anything("T").await, Ok(true));
+    s.out_of_band(|lib| std::fs::remove_file(lib.join("T/v1.cbz")).unwrap());
+    assert_eq!(b.holds_anything("T").await, Ok(false));
+}
+
 #[tokio::test]
 async fn changes_diff_out_of_band_writes_propagating_etags() {
     let s = Server::start().await;

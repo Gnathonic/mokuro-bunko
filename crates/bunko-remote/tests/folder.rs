@@ -621,6 +621,46 @@ async fn links_are_not_followed_and_unsafe_names_are_reported() {
     ));
 }
 
+/// What a listing leaves out still counts when a folder is about to be removed as
+/// empty; only a staged upload of Bunko's own does not.
+#[tokio::test]
+async fn a_folder_with_entries_a_listing_leaves_out_is_not_empty() {
+    let lib = Lib::new();
+    lib.mkdir("Empty");
+    lib.put("Staged/.bunko-0123456789abcdef.tmp", b"half");
+    let mut held: Vec<&str> = Vec::new();
+    held.extend(["Stop", "Swap", "Trashed", "New"]);
+    lib.put("Stop/.bunko-case-0123456789abcdef.tmp", b"the only copy");
+    lib.put("Swap/v1.cbz.crswap", b"half");
+    lib.put("Trashed/v1.cbz.bunko-trashed", b"one");
+    // An empty file just made: a write in progress, held back from listings.
+    lib.put("New/v1.cbz", b"");
+    #[cfg(unix)]
+    {
+        lib.mkdir("Link");
+        std::os::unix::fs::symlink(lib.tmp.path(), lib.abs("Link/out")).unwrap();
+        held.push("Link");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        lib.mkdir("Latin");
+        let bad = std::ffi::OsStr::from_bytes(b"bad\xff.cbz");
+        std::fs::write(lib.abs("Latin").join(bad), b"latin-1").unwrap();
+        held.push("Latin");
+    }
+    let b = lib.open().await;
+    for dir in held {
+        let mut got = Vec::new();
+        b.list_dir(dir, &mut |n| got.push(n.pid)).await.unwrap();
+        assert!(got.is_empty(), "{dir}: {got:?}");
+        assert_eq!(b.holds_anything(dir).await, Ok(true), "{dir}");
+    }
+    assert_eq!(b.holds_anything("Empty").await, Ok(false));
+    assert_eq!(b.holds_anything("Staged").await, Ok(false));
+    assert_eq!(b.holds_anything("Gone").await, Err(BErr::NotFound));
+}
+
 /// A folder link inside the library that leads out of it (a symbolic link on Unix, a
 /// junction on Windows) and the files below it: the outside folder is never touched.
 /// Listings skip the link; `stat` and `find_named` see nothing below it; no read,

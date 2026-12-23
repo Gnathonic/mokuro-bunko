@@ -122,6 +122,22 @@ fn src(path: &std::path::Path) -> (u64, [u8; 32]) {
     (data.len() as u64, Sha256::digest(&data).into())
 }
 
+/// A node this account cannot decrypt has no name to list, but it is there: its folder
+/// is not empty.
+#[tokio::test]
+async fn a_folder_with_a_node_that_does_not_decrypt_is_not_empty() {
+    let e = env().await;
+    let empty = e.mock.mkdir(&e.root, "series a");
+    let dir = e.mock.mkdir(&e.root, "Series B");
+    let sealed = e.mock.put(&dir, "Vol 1.cbz", b"zip");
+    e.mock.seal(&sealed);
+    let mut got = Vec::new();
+    e.be.list_dir(&dir, &mut |n| got.push(n.pid)).await.unwrap();
+    assert!(got.is_empty(), "{got:?}");
+    assert_eq!(e.be.holds_anything(&dir).await, Ok(true));
+    assert_eq!(e.be.holds_anything(&empty).await, Ok(false));
+}
+
 #[tokio::test]
 async fn locates_exact_roots_and_lists_only_the_subtree() {
     let e = env().await;

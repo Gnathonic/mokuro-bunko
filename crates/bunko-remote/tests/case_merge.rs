@@ -841,6 +841,195 @@ fn suspect_mid_merge_pauses_and_resumes_from_the_journal() {
     assert!(t.at("kingdom").is_none());
 }
 
+// ---- a folder with files Bunko cannot list ------------------------------------------
+
+/// A losing folder that a listing shows empty, but that holds a file the driver leaves
+/// out (`v3: extra.cbz`: a colon makes no library path), is not empty. It was deleted
+/// with the file in it, for good on a server without a trash. It stays, its merge ends
+/// (no loop, later merges run), the admin page says why without offering to trash a
+/// copy, and once the owner renames the file the merge finishes and the notice goes.
+#[test]
+fn a_losing_folder_with_a_file_bunko_cannot_list_is_kept() {
+    for (name, make) in profiles() {
+        let fake = make();
+        fake.skip_unusable_names(true);
+        let t = T::new(
+            fake,
+            &[
+                ("Kingdom/v1.cbz", b"one"),
+                ("Kingdom/v2.cbz", b"two"),
+                ("kingdom/v3.cbz", b"three"),
+                ("kingdom/v3: extra.cbz", b"extra"),
+                ("Yotsuba/v1.cbz", b"y1"),
+                ("yotsuba/v2.cbz", b"y2"),
+            ],
+        );
+        t.steady();
+        t.policy();
+        t.wait_merges(2);
+        assert_eq!(
+            t.names("Kingdom"),
+            ["v1.cbz", "v2.cbz", "v3.cbz"],
+            "{name}: what Bunko can list moved"
+        );
+        assert_eq!(
+            t.bytes("kingdom/v3: extra.cbz").as_deref(),
+            Some(&b"extra"[..]),
+            "{name}: the folder and the file in it stay"
+        );
+        assert_eq!(t.names("Yotsuba"), ["v1.cbz", "v2.cbz"], "{name}");
+        assert!(t.at("yotsuba").is_none(), "{name}: an emptied folder goes");
+        // The owner sees why; nothing offers to trash the folder.
+        wait_until("the notice", || !t.blocked().is_empty());
+        let rows = t.blocked();
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0].path, "kingdom", "{name}");
+        assert!(
+            rows[0].this.is_empty() && rows[0].that.is_empty(),
+            "{name}: {rows:?}"
+        );
+        assert!(rows[0].detail.contains("Kingdom"), "{name}: {rows:?}");
+        // Looked at again (a memo expiring): nothing more is journaled or said.
+        for _ in 0..3 {
+            let before = t.fake.calls(FakeOp::ListDir);
+            t.s().expire_merge_memos();
+            wait_until("planned again", || t.fake.calls(FakeOp::ListDir) > before);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(t.s().recent_merges().len(), 2, "{name}");
+        assert_eq!(t.blocked().len(), 1, "{name}");
+        assert!(t.at("kingdom/v3: extra.cbz").is_some(), "{name}");
+        // The owner gives the file a usable name: the merge finishes.
+        t.fake.reader_rename(
+            &format!("{FOLDER}/kingdom/v3: extra.cbz"),
+            &format!("{FOLDER}/kingdom/v3 extra.cbz"),
+        );
+        t.sync_feed();
+        t.wait_merges(3);
+        assert_eq!(
+            t.names("Kingdom"),
+            ["v1.cbz", "v2.cbz", "v3 extra.cbz", "v3.cbz"],
+            "{name}"
+        );
+        assert!(t.at("kingdom").is_none(), "{name}: emptied, so it goes");
+        wait_until("the notice to go", || t.blocked().is_empty());
+    }
+}
+
+/// The same with nothing in the losing folder that Bunko can list: there is nothing to
+/// merge, so nothing is journaled, and the folder stays until its owner removes it.
+#[test]
+fn a_losing_folder_with_only_files_bunko_cannot_list_starts_no_merge() {
+    for (name, make) in profiles() {
+        let fake = make();
+        fake.skip_unusable_names(true);
+        let t = T::new(
+            fake,
+            &[("Kingdom/v1.cbz", b"one"), ("kingdom/v2: a.cbz", b"two")],
+        );
+        t.steady();
+        t.policy();
+        wait_until("planned", || {
+            !t.blocked().is_empty() || !t.s().recent_merges().is_empty()
+        });
+        assert_eq!(
+            t.bytes("kingdom/v2: a.cbz").as_deref(),
+            Some(&b"two"[..]),
+            "{name}"
+        );
+        assert!(t.s().recent_merges().is_empty(), "{name}");
+        assert_eq!(t.blocked().len(), 1, "{name}: {:?}", t.blocked());
+        t.fake.reader_delete(&format!("{FOLDER}/kingdom"));
+        t.sync_feed();
+        wait_until("the notice to go", || t.blocked().is_empty());
+    }
+}
+
+/// The notice goes once it is over: when the kept folder is the only spelling left, and
+/// when the file in it got a name Bunko can use (what still blocks the merge then says so
+/// itself). One about a folder further down stays while the folders above it differ.
+#[test]
+fn the_notice_of_a_kept_folder_goes_when_it_is_over() {
+    for (name, make) in profiles() {
+        let fake = make();
+        fake.skip_unusable_names(true);
+        let t = T::new(
+            fake,
+            &[
+                ("Kingdom/v1.cbz", b"one"),
+                ("kingdom/v3: extra.cbz", b"extra"),
+                ("Yotsuba/v1.cbz", b"y1"),
+                ("yotsuba/v1: b.cbz", b"other"),
+                ("Aria/extras/a.jpg", b"a"),
+                ("aria/Extras/b: c.jpg", b"b"),
+            ],
+        );
+        let paths = || {
+            let mut v: Vec<String> = t.blocked().into_iter().map(|c| c.path).collect();
+            v.sort();
+            v
+        };
+        t.steady();
+        t.policy();
+        wait_until("the notices", || t.blocked().len() == 3);
+        std::thread::sleep(QUIET);
+        assert_eq!(paths(), ["aria/Extras", "kingdom", "yotsuba"], "{name}");
+        // The owner keeps the folder with the files, under a usable name.
+        t.fake.reader_rename(
+            &format!("{FOLDER}/kingdom/v3: extra.cbz"),
+            &format!("{FOLDER}/kingdom/v4.cbz"),
+        );
+        t.fake.reader_delete(&format!("{FOLDER}/Kingdom"));
+        // The file now meets another one of its name.
+        t.fake.reader_rename(
+            &format!("{FOLDER}/yotsuba/v1: b.cbz"),
+            &format!("{FOLDER}/yotsuba/v1.cbz"),
+        );
+        t.sync_feed();
+        wait_until("the notices that are over to go", || {
+            paths() == ["aria/Extras", "yotsuba/v1.cbz"]
+        });
+        assert_eq!(t.bytes("kingdom/v4.cbz").as_deref(), Some(&b"extra"[..]));
+        // The folder above has one spelling left.
+        t.fake.reader_delete(&format!("{FOLDER}/Aria"));
+        t.sync_feed();
+        wait_until("the last notice to go", || paths() == ["yotsuba/v1.cbz"]);
+        assert!(t.at("aria/Extras/b: c.jpg").is_some(), "{name}");
+    }
+}
+
+/// A server whose answer does not say what the emptied folder holds: that is no proof
+/// it is empty. The folder stays, the merge ends all the same, and the next one runs.
+#[test]
+fn a_folder_the_server_does_not_describe_is_kept() {
+    for (name, make) in profiles() {
+        let t = T::new(
+            make(),
+            &[("Kingdom/v1.cbz", b"one"), ("kingdom/v2.cbz", b"two")],
+        );
+        t.steady();
+        // Once v2 moved, every look into a folder settles nothing.
+        let fake = Arc::downgrade(&t.fake);
+        let looks = Arc::new(AtomicUsize::new(0));
+        let n = looks.clone();
+        t.fake.set_after_hook(Some(Arc::new(move |op| {
+            if op == FakeOp::Update
+                && n.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(f) = fake.upgrade()
+            {
+                for _ in 0..50 {
+                    f.fail_next(FakeOp::ListDir, BErr::Fatal("not described".into()));
+                }
+            }
+        })));
+        t.policy();
+        t.wait_merges(1);
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "{name}: v2 moved");
+        assert_eq!(t.bytes("Kingdom/v2.cbz").unwrap(), b"two", "{name}");
+        assert!(t.at("kingdom").is_some(), "{name}: the folder stays");
+    }
+}
+
 // ---- volume groups ------------------------------------------------------------------
 
 fn mokuro(text: &str) -> Vec<u8> {

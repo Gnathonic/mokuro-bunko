@@ -2020,6 +2020,159 @@ fn staged_bytes_that_cannot_be_read_are_kept() {
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
 }
 
+// ---- The store closes while a write is on its way ---------------------------------
+
+/// Regression: the store closed while the worker was about to hash a write's staged
+/// file. The hashing task was cancelled, which was taken for bytes that cannot be read:
+/// the write ended FAILED (a status file's was dropped) and was never sent, its bytes
+/// still there. A closing store gives nothing up: the write is as it was, and the next
+/// start sends it.
+///
+/// `drive: local file: background task failed` is what a driver reports in the same
+/// moment for the file it is about to send (`tokio::fs` runs on the same tasks).
+#[test]
+fn a_write_is_not_given_up_because_the_store_closes() {
+    let status = format!("S/{QUEUE_FILE}");
+    for (at, rel, origin) in [
+        ("the hash of the staged file", "S/S 1.mokuro", ocr()),
+        ("a status file's hash", status.as_str(), Origin::Status),
+        ("the upload", "S/S 1.mokuro", ocr()),
+    ] {
+        let mut t = T::new(FakeBackend::drive_like(), &[("S/S 1.cbz", b"zip")]);
+        t.wait_steady();
+        t.gate(false);
+        let w = deferred(origin, Mode::Replace { base: None });
+        t.publish(rel, b"{\"v\":1}", w);
+        // The worker stops where `at` says until the store is closed.
+        let (reached, wait_reached) = std::sync::mpsc::channel::<()>();
+        let (closed, wait_closed) = std::sync::mpsc::channel::<()>();
+        let (reached, wait_closed) = (Mutex::new(reached), Mutex::new(wait_closed));
+        let hold = move || {
+            let _ = reached.lock().send(());
+            let _ = wait_closed.lock().recv_timeout(WAIT);
+        };
+        if at == "the upload" {
+            t.fake.fail_next(
+                FakeOp::Upload,
+                bunko_remote::BErr::Fatal("drive: local file: background task failed".into()),
+            );
+            t.fake.set_call_hook(Some(Arc::new(move |op| {
+                if op == FakeOp::Upload {
+                    hold();
+                }
+            })));
+        } else {
+            t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                if p == "UPLOADING" {
+                    hold();
+                }
+                false
+            })));
+        }
+        t.gate(true);
+        wait_reached.recv_timeout(WAIT).expect(at);
+        t.stop();
+        t.fake.set_call_hook(None);
+        closed.send(()).unwrap();
+        // The worker's last run ends within this poll of its task.
+        std::thread::sleep(Duration::from_millis(300));
+        let sent = t.fake.calls(FakeOp::Upload);
+        t.start();
+        t.wait_steady();
+        t.idle();
+        let outbox = t.s().outbox();
+        assert_eq!(
+            t.remote_bytes(rel).as_deref(),
+            Some(&b"{\"v\":1}"[..]),
+            "{at}: {outbox:?}"
+        );
+        assert_eq!(t.fake.calls(FakeOp::Upload), sent + 1, "{at}");
+        assert!(outbox.iter().all(|o| o.attempts == 0), "{at}: {outbox:?}");
+        assert!(
+            t.s().conflicts().is_empty(),
+            "{at}: {:?}",
+            t.s().conflicts()
+        );
+    }
+}
+
+/// The same for a replaced version (MEGA: every replace makes a new node): the store
+/// closed while its removal waited for a cancelled task. That was taken for a refusal:
+/// the write ended, and the old file stayed beside the new one for good.
+#[test]
+fn a_replaced_version_is_still_removed_after_the_store_closed() {
+    let mut t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/S 1.mokuro", b"old")],
+    );
+    t.wait_steady();
+    let old = t.remote_named("S", "S 1.mokuro").remove(0).pid;
+    let (reached, wait_reached) = std::sync::mpsc::channel::<()>();
+    let (closed, wait_closed) = std::sync::mpsc::channel::<()>();
+    let (reached, wait_closed) = (Mutex::new(reached), Mutex::new(wait_closed));
+    t.fake.fail_next(
+        FakeOp::Trash,
+        bunko_remote::BErr::Fatal("mega: background task failed".into()),
+    );
+    t.fake.set_call_hook(Some(Arc::new(move |op| {
+        if op == FakeOp::Trash {
+            let _ = reached.lock().send(());
+            let _ = wait_closed.lock().recv_timeout(WAIT);
+        }
+    })));
+    let w = deferred(Origin::Dav { user: None }, Mode::Replace { base: None });
+    t.publish("S/S 1.mokuro", b"new", w);
+    wait_reached.recv_timeout(WAIT).expect("the removal");
+    t.stop();
+    t.fake.set_call_hook(None);
+    closed.send(()).unwrap();
+    // The worker's last run ends within this poll of its task.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(t.fake.content(&old).is_some(), "not removed yet");
+    t.start();
+    t.wait_steady();
+    wait_until("the replaced version removed", || {
+        t.remote_named("S", "S 1.mokuro").len() == 1
+    });
+    assert!(t.fake.trashed_log().contains(&old));
+    assert_eq!(t.remote_bytes("S/S 1.mokuro").as_deref(), Some(&b"new"[..]));
+    t.idle();
+}
+
+// ---- A folder that only looks empty ------------------------------------------------
+
+/// Removing a folder because it is empty (`remove_dir`, or a folder renamed onto it)
+/// asks the provider, not only the index, which never holds a file whose name makes no
+/// library path.
+#[test]
+fn a_folder_with_a_file_bunko_cannot_list_is_not_removed_as_empty() {
+    let fake = FakeBackend::webdav_plain();
+    fake.skip_unusable_names(true);
+    let t = T::new(
+        fake,
+        &[
+            ("S/v1.cbz", b"one"),
+            ("T/v1: extra.cbz", b"extra"),
+            ("E/", b""),
+        ],
+    );
+    t.wait_steady();
+    let not_empty = std::io::ErrorKind::DirectoryNotEmpty;
+    assert_eq!(fs::remove_dir(t.abs("T")).unwrap_err().kind(), not_empty);
+    let onto = fs::rename(t.abs("S"), t.abs("T")).unwrap_err();
+    assert_eq!(onto.kind(), not_empty);
+    assert_eq!(
+        t.remote_bytes("T/v1: extra.cbz").as_deref(),
+        Some(&b"extra"[..])
+    );
+    assert!(t.remote_bytes("S/v1.cbz").is_some());
+    // An empty one goes, and a user's delete of the whole folder still removes it.
+    fs::remove_dir(t.abs("E")).unwrap();
+    fs::remove_dir_all(t.abs("T")).unwrap();
+    assert!(t.fake.node_at(&format!("{FOLDER}/E")).is_none());
+    assert!(t.fake.node_at(&format!("{FOLDER}/T")).is_none());
+}
+
 // ---- A change page cut before an own write and applied after it ------------------
 
 /// A stable-id provider, then two path-id ones (the folder driver, WebDAV).

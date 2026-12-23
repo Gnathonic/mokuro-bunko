@@ -24,7 +24,7 @@ use crate::names::{
 use crate::outbox::{BARRIER, Op, OpKind, OpState};
 use crate::state::{ConflictRow, random_id};
 use crate::status::MARKER_NAME;
-use crate::store::{Core, RemoteStore};
+use crate::store::{Core, RemoteStore, berr_to_io};
 
 /// What a remove may remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +748,16 @@ impl<B: Backend> RemoteStore<B> {
             // Still pending: an upload whose outcome is in doubt, settled at its next run.
             return Ok(());
         };
+        if how == Remove::EmptyDir {
+            // The index holds no file whose name makes no library path: ask.
+            let (backend, dir) = (self.core.backend.clone(), pid.clone());
+            let any = self
+                .block_on("remove", async move { backend.holds_anything(&dir).await })
+                .map_err(berr_to_io)?;
+            if any {
+                return Err(kind_err(io::ErrorKind::DirectoryNotEmpty, p, "not empty"));
+            }
+        }
         let own = !e.is_dir
             && e.cver
                 .as_ref()
