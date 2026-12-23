@@ -465,6 +465,14 @@ registration:
 | `invite` | Invite codes required. Generate codes via admin panel or CLI. |
 | `approval` | Users can register but admin must approve accounts. |
 
+The first-run setup page and `mokuro-bunko setup` start at `disabled` and save the
+answer you give there. A config file that names no mode still means `self`.
+
+`MOKURO_REGISTRATION_MODE` wins over the file at every start. While it is set, the
+first-run setup page shows the mode and does not let you change it. A change in the
+admin panel, or in the setup wizard opened from Settings, lasts until the next start.
+To change it for good, change the variable. The Docker images set it to `disabled`.
+
 Without an invite (`self` and `approval`), a client address can open 10 accounts at once
 and one more every 5 minutes, and the whole server 60 at once and one more a minute; past
 that the form asks to try again later (429, with `Retry-After`). Behind a proxy that is

@@ -1432,6 +1432,9 @@
         if (p.registration) {
             $('reg-pinned').textContent = 'Set by MOKURO_REGISTRATION_MODE: ' + p.registration + '.';
             $('reg-pinned').hidden = false;
+            $('reg-later').textContent = 'MOKURO_REGISTRATION_MODE decides this at every start. '
+                + 'To change it for good, change the variable and start Bunko again. With Docker: change it in the compose file, '
+                + 'the run command or the container template, then recreate the container.';
             document.querySelectorAll('input[name="reg-mode"]').forEach((r) => {
                 r.checked = r.value === p.registration;
                 r.disabled = true;
@@ -1557,7 +1560,7 @@
             library: { serve_readers: readers },
         };
         if (!readers) payload.registration = { mode: 'disabled' };
-        else if (registrationSeen) payload.registration = { mode: checked('reg-mode') || 'self' };
+        else if (registrationSeen) payload.registration = { mode: checked('reg-mode') || 'disabled' };
         if (readers) payload.remote = remote();
         if (options.ocr) payload.ocr = { on: $('ocr-on').checked, backend: $('ocr-backend').value };
         if (lite()) payload.processor = { create: $('proc-create').checked };
@@ -2028,6 +2031,24 @@
         return false;
     }
 
+    // What this server offers, and the answers its environment has given already. The
+    // wizard waits for them: without them it would ask what is settled.
+    async function loadOptions() {
+        for (;;) {
+            try {
+                const r = await fetch('setup/api/options', { cache: 'no-store' });
+                if (r.ok) return await r.json();
+            } catch (_) { /* no answer, or half of one */ }
+            $('start-btn').hidden = true;
+            $('options-error').hidden = false;
+            $('options-retry').hidden = false;
+            await new Promise((again) => $('options-retry').addEventListener('click', again, { once: true }));
+            $('options-error').hidden = true;
+            $('options-retry').hidden = true;
+            $('start-btn').hidden = false;
+        }
+    }
+
     document.addEventListener('DOMContentLoaded', async () => {
         $('pa-test').addEventListener('click', () => processorStep(false, $('pa-test')));
         $('pa-finish').addEventListener('click', () => processorStep(true, $('pa-finish')));
@@ -2049,6 +2070,7 @@
             await revisit.start();
             return;
         }
+        $('start-btn').disabled = true; // until it does something: see below
         try {
             const resp = await fetch('setup/api/status');
             const data = await resp.json();
@@ -2057,10 +2079,7 @@
                 return;
             }
         } catch (_) { /* go on */ }
-        try {
-            const r = await fetch('setup/api/options');
-            if (r.ok) options = await r.json();
-        } catch (_) { /* the defaults */ }
+        options = await loadOptions();
         try {
             storage = await getJSON('setup/api/storage');
         } catch (_) { storage = null; }
@@ -2094,6 +2113,7 @@
         }
 
         $('start-btn').addEventListener('click', purposeNext);
+        $('start-btn').disabled = false;
         $('where-change').addEventListener('click', changePurpose);
         document.querySelectorAll('[data-prev]').forEach((b) => b.addEventListener('click', prev));
         document.querySelectorAll('[data-next]').forEach((b) => b.addEventListener('click', next));

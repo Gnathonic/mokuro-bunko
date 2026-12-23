@@ -39,7 +39,9 @@
                     <p class="form-hint setup-center" id="login-note">Run Bunko in the background when you sign in to this computer.</p>
                     <p class="form-error" role="alert" id="login-error" hidden></p>
                 </div>
+                <p class="form-error setup-center" role="alert" id="options-error" hidden>Setup could not load this server’s settings. Try again, or reload the page.</p>
                 <div class="setup-actions">
+                    <button type="button" class="btn btn--primary btn--lg" id="options-retry" hidden>Try again</button>
                     <button type="button" class="btn btn--primary btn--lg" id="start-btn">Get started</button>
                 </div>
             </div>
@@ -235,13 +237,13 @@
             <!-- Who may join -->
             <div class="setup-step" id="step-registration">
                 <h2 class="setup-step-title">Who may join</h2>
-                <p class="setup-lede">You can change this later in Settings.</p>
+                <p class="setup-lede" id="reg-later">You can change this later in Settings.</p>
                 <p class="form-hint" id="reg-pinned" hidden></p>
                 <div class="radio-cards" id="reg-cards">
-                    <label class="radio-card"><input type="radio" name="reg-mode" value="self" checked><div class="radio-card__content"><strong>Anyone</strong><span>Anyone who reaches the server can register.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="reg-mode" value="self"><div class="radio-card__content"><strong>Anyone</strong><span>Anyone who reaches the server can register.</span></div></label>
                     <label class="radio-card"><input type="radio" name="reg-mode" value="invite"><div class="radio-card__content"><strong>By invite</strong><span>New users need an invite code.</span></div></label>
                     <label class="radio-card"><input type="radio" name="reg-mode" value="approval"><div class="radio-card__content"><strong>With approval</strong><span>Anyone can sign up; an admin approves them.</span></div></label>
-                    <label class="radio-card"><input type="radio" name="reg-mode" value="disabled"><div class="radio-card__content"><strong>Nobody</strong><span>Only admins create accounts.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="reg-mode" value="disabled" checked><div class="radio-card__content"><strong>Nobody</strong><span>Only admins create accounts.</span></div></label>
                 </div>
                 <details class="mt-3" id="existing-access" hidden>
                     <summary>Roles and guest access</summary>

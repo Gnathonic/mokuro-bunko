@@ -12,6 +12,13 @@
   `processor.yaml` again if it was set: beta.3 does not start with a setting it does not know.
 
 ### Changed
+- **Setup now starts with sign-up closed.** The first-run setup page and
+  `mokuro-bunko setup` suggest that only admins create accounts, instead of anyone; you
+  can still choose otherwise. `deploy/docker-compose.yml` and
+  `deploy/docker-compose.lite.yml` leave sign-up closed too. Servers already set up keep
+  their setting. **If you use one of these two files, keep your
+  `MOKURO_REGISTRATION_MODE` line when you take over the new one,** or sign-up closes,
+  even if `config.yaml` says `self`.
 - **The compose file for a processor keeps the backend and models on its volume.** They
   were inside the container unless `processor.storage` was set, so each new image
   downloaded them again. A container you already have does not change;

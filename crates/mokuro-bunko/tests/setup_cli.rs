@@ -32,7 +32,7 @@ fn defaults() {
         "{s}"
     );
     assert!(
-        s.contains("Registration mode (disabled, self, invite, approval) [self]: "),
+        s.contains("Registration mode (disabled, self, invite, approval) [disabled]: "),
         "{s}"
     );
     assert!(s.contains("\nConnectivity options:\nAccess method (lan, cloudflare, dyndns, reverse-proxy) [lan]: "), "{s}");
@@ -164,6 +164,7 @@ fn admin_ssl_and_dyndns() {
     assert_eq!(v["dyndns"]["domain"], "me.duckdns.org");
     assert_eq!(v["dyndns"]["token"], "secret-token");
     assert_eq!(v["dyndns"]["interval"], 300);
+    assert_eq!(v["registration"]["mode"], "disabled");
     // The admin exists in the new storage's database.
     env.cmd()
         .args(["admin", "list-users"])

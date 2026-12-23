@@ -91,7 +91,7 @@ pub fn run(ctx: &Ctx, skip_if_exists: bool) -> CmdResult {
     }
 
     // 5. Registration mode
-    let reg_mode = prompt::choice("Registration mode", REGISTRATION_MODES, Some("self"))?;
+    let reg_mode = prompt::choice("Registration mode", REGISTRATION_MODES, Some("disabled"))?;
 
     // 6. Connectivity
     let mut dyndns = DynDnsConfig::default();

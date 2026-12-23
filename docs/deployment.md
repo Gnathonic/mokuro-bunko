@@ -319,8 +319,9 @@ such as the lite image, skips the question and hosts a library):
   before putting anything in front of it (see [the admin without a
   password](configuration.md#server)).
 - **Host a shared library**: where the library lives, the admin account, who
-  may join, remote access (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web
-  apps) and, in a full build, OCR on this machine (a preset, then its install).
+  may join (only admins create accounts unless you choose otherwise), remote access
+  (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web apps) and, in a full build, OCR
+  on this machine (a preset, then its install).
 - **Help another computer with OCR** (a build with OCR): pairs this machine
   with a library elsewhere (see [Remote OCR processors](#remote-ocr-processors)).
 
@@ -1204,9 +1205,18 @@ such as journald or a log collector, and lines beyond the limit are dropped.
   adds a Cloudflare tunnel (`CLOUDFLARE_TUNNEL_TOKEN` from the Zero Trust
   dashboard) and exposes no port.
 
+**Upgrading from an older `docker-compose.yml` or `docker-compose.lite.yml`?** Keep your
+`MOKURO_REGISTRATION_MODE` line, or sign-up closes, even if `config.yaml` says `self`.
+Older copies of these two files set `self`.
+
 ```bash
 docker compose -f deploy/docker-compose.lite.yml up -d
 ```
+
+In a container only admins create accounts unless you say otherwise. To let people sign
+up, set `MOKURO_REGISTRATION_MODE` to `self`, `invite` or `approval` ([registration
+modes](configuration.md#registration-modes)) and recreate the container. The image sets
+this variable, so a change in the admin panel lasts until the next start.
 
 ### nginx download offload (full image)
 

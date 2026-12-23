@@ -2544,6 +2544,71 @@ mod tests {
         assert_eq!(gone(&c), 1);
     }
 
+    /// The setup page's default changes no server that is already set up: a mode in the
+    /// file or the environment stays, and with neither it is `self` as before.
+    #[test]
+    fn a_named_registration_mode_is_kept() {
+        for in_file in REGISTRATION_MODES {
+            let file = yaml(&format!("registration: {{mode: {in_file}}}"));
+            let c = Config::from_value(&file).unwrap();
+            assert_eq!(c.registration.mode, *in_file);
+            for named in REGISTRATION_MODES {
+                let mut c = Config::from_value(&file).unwrap();
+                c.apply_env_overrides(|k| {
+                    (k == "MOKURO_REGISTRATION_MODE").then(|| named.to_string())
+                })
+                .unwrap();
+                assert_eq!(c.registration.mode, *named, "over {in_file}");
+            }
+        }
+        let c = Config::from_value(&yaml("server: {port: 8080}")).unwrap();
+        assert_eq!(c.registration.mode, "self");
+    }
+
+    /// The sample compose files leave sign-up to the images, which close it, and name
+    /// the four values.
+    #[test]
+    fn the_sample_compose_files_leave_sign_up_closed() {
+        const NAME: &str = "MOKURO_REGISTRATION_MODE";
+        for (sample, image) in [
+            (
+                include_str!("../../../deploy/docker-compose.yml"),
+                include_str!("../../../deploy/docker/Dockerfile"),
+            ),
+            (
+                include_str!("../../../deploy/docker-compose.lite.yml"),
+                include_str!("../../../deploy/docker/Dockerfile.lite"),
+            ),
+        ] {
+            let sample_yaml = yaml(sample);
+            let set = sample_yaml["services"]["mokuro-bunko"]["environment"]
+                .as_array()
+                .expect("a list of variables");
+            assert!(!set.is_empty());
+            assert!(
+                set.iter().all(|v| !v.as_str().unwrap().starts_with(NAME)),
+                "{set:?}"
+            );
+            assert!(image.contains(&format!("{NAME}=\"disabled\"")));
+            let comment = sample
+                .split_once(&format!("# - {NAME}="))
+                .expect("the variable, commented out")
+                .0
+                .rsplit_once("\n      - ")
+                .unwrap()
+                .1;
+            for mode in REGISTRATION_MODES {
+                assert!(comment.contains(&format!("`{mode}`")), "{mode}: {comment}");
+            }
+            // An older copy set `self`: without its line the image's value applies.
+            assert!(
+                comment.contains("Upgrading from an older copy")
+                    && comment.contains("sign-up closes, even if config.yaml says `self`"),
+                "{comment}"
+            );
+        }
+    }
+
     #[test]
     fn defaults() {
         let c = Config::from_value(&Value::Null).unwrap();
