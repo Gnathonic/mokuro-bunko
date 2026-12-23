@@ -36,6 +36,17 @@ use super::worker_log::{self, LastWords};
 /// How often the wait thread looks at its child.
 const POLL: Duration = Duration::from_millis(100);
 
+/// What the server or the processor may be given in its environment that no worker needs:
+/// the account's password (a processor's worker gets it over its input), and a server's
+/// own secrets. A worker's environment can be read by whoever may look at the process,
+/// and everything it starts inherits it.
+const SECRETS: [&str; 4] = [
+    bunko_processor::config::PASSWORD_ENV,
+    "MOKURO_ADMIN_PASSWORD",
+    "MOKURO_SECRETS_KEY",
+    "MOKURO_DYNDNS_TOKEN",
+];
+
 /// The command line of the worker.
 #[derive(Debug, Clone)]
 pub struct WorkerCommand {
@@ -77,6 +88,9 @@ impl WorkerCommand {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .windowless();
+        for name in SECRETS {
+            cmd.env_remove(name);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

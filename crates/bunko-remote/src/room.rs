@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -138,6 +138,59 @@ pub struct Part {
     pub budget: Option<u64>,
 }
 
+/// How much of a folder could be read for its figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    /// Every file in it.
+    Full,
+    /// It was listed, but some entries could not be read: the figure is of the others.
+    Partial,
+    /// It could not be listed: there is no figure.
+    Unreadable,
+}
+
+impl Listed {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Listed::Full => "full",
+            Listed::Partial => "partial",
+            Listed::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// The bytes of the files in `dir`, and how much of it that is. A folder that is not there
+/// holds nothing.
+pub(crate) fn files_bytes(dir: &Path) -> (u64, Listed) {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => add_up(rd.map(|e| entry_len(&e?))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, Listed::Full),
+        Err(_) => (0, Listed::Unreadable),
+    }
+}
+
+/// The length of the file `e` is (`None`: it is no file, or was deleted since it was listed).
+fn entry_len(e: &std::fs::DirEntry) -> std::io::Result<Option<u64>> {
+    match e.metadata() {
+        Ok(m) => Ok(m.is_file().then_some(m.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The lengths of the files among `entries` (`None`: not a file), and whether each entry
+/// could be read.
+fn add_up(entries: impl Iterator<Item = std::io::Result<Option<u64>>>) -> (u64, Listed) {
+    let (mut bytes, mut listed) = (0, Listed::Full);
+    for e in entries {
+        match e {
+            Ok(len) => bytes += len.unwrap_or(0),
+            Err(_) => listed = Listed::Partial,
+        }
+    }
+    (bytes, listed)
+}
+
 /// The store's disk at a glance (admin status, `doctor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskReport {
@@ -158,8 +211,13 @@ pub struct DiskReport {
     pub zipdir: Part,
     /// `index.sqlite` with its WAL (no budget: it holds the listing).
     pub index_file: Part,
-    /// Writes waiting for the provider; the budget is `outbox_max_gb`.
+    /// The files in the outbox folder, whatever their writes' state (waiting, uploaded,
+    /// refused); the budget is `outbox_max_gb`, which limits [`Self::outbox_waiting`] only.
     pub outbox: Part,
+    /// How much of the outbox folder `outbox.bytes` is of.
+    pub outbox_listed: Listed,
+    /// The writes that wait for the provider: what the budget limits.
+    pub outbox_waiting: u64,
     /// New OCR claims wait above this much in the outbox.
     pub outbox_hold: u64,
 }
@@ -456,6 +514,39 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An entry that cannot be read leaves a figure of the others, said to be partial; a
+    /// folder that cannot be listed has none.
+    #[test]
+    fn a_folder_figure_says_what_it_could_not_read() {
+        let err = || Err(io::Error::other("unreadable"));
+        assert_eq!(
+            add_up([Ok(Some(3)), Ok(None), Ok(Some(4))].into_iter()),
+            (7, Listed::Full)
+        );
+        assert_eq!(
+            add_up([Ok(Some(3)), err(), Ok(Some(4))].into_iter()),
+            (7, Listed::Partial)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1"), b"abc").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(files_bytes(dir.path()), (3, Listed::Full));
+        assert_eq!(files_bytes(&dir.path().join("none")), (0, Listed::Full));
+        assert_eq!(files_bytes(&dir.path().join("1")).1, Listed::Unreadable);
+    }
+
+    /// An uploaded write's file goes while the folder is walked: the figure is complete all
+    /// the same.
+    #[test]
+    fn a_file_deleted_after_it_was_listed_is_no_file_that_could_not_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1"), b"abc").unwrap();
+        let listed: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        std::fs::remove_file(dir.path().join("1")).unwrap();
+        let (_, whole) = add_up(listed.into_iter().map(|e| entry_len(&e?)));
+        assert_eq!(whole, Listed::Full);
+    }
 
     fn gb(n: f64) -> u64 {
         (n * 1e9) as u64

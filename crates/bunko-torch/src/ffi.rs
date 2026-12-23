@@ -100,6 +100,21 @@ pub unsafe extern "C" fn bt_devices(json_out: *mut *mut c_char, err: *mut *mut c
     }
 }
 
+/// What the loaded engines hold now ([`crate::abi::LiveObjects`]).
+///
+/// # Safety
+/// `json_out` and `err` are null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bt_live_objects(json_out: *mut *mut c_char, err: *mut *mut c_char) -> i32 {
+    match guarded(err, || to_json(&crate::runtime::live_objects())) {
+        Ok(s) => {
+            put(json_out, s);
+            BT_OK
+        }
+        Err(code) => code,
+    }
+}
+
 /// # Safety
 /// String arguments are NUL-terminated (`opts_json` may be null); `err` is null or
 /// writable. Returns null on error.

@@ -28,6 +28,7 @@ use tch::{Kind, Tensor};
 use crate::TorchError;
 use crate::abi::{CharEntry, CharsRead};
 use crate::aoti::{Aoti, Placement, dev_f32, dev_i32, dev_i64, host_f32, host_i64};
+use crate::copies::to_device;
 use crate::package::GraphSet;
 
 /// nar-small's one graph role.
@@ -369,7 +370,7 @@ impl TorchCharspot {
                 part_emb,
                 &dev_f32(&t.boxes, &[r_, n, 4], dev),
                 &dev_f32(&t.geo, &[r_, n, 4], dev),
-                &Tensor::from_slice(&t.mask).view([r_, n]).to_device(dev),
+                &to_device(&Tensor::from_slice(&t.mask).view([r_, n]), dev),
             ])?;
             let [ids, pair, start, end] = &o[..] else {
                 return Err(revision("tail", format!("{} outputs, not 4", o.len())));

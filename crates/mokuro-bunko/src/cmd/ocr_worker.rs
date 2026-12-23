@@ -1,5 +1,6 @@
-//! `ocr-worker` (hidden): this server's OCR, in a process the server starts when it has
-//! OCR to do (`crate::local_ocr`). Frames on standard input and output
+//! `ocr-worker` (hidden): the OCR of this server, or of this processor (`processor
+//! serve`), in a process either starts when it has OCR to do (`crate::local_ocr`;
+//! "server" below is whichever started it). Frames on standard input and output
 //! (`bunko_processor::worker`), the log on standard error. In order:
 //!
 //! 1. The frames get a descriptor of their own and standard output becomes standard
@@ -17,6 +18,7 @@
 
 use super::Ctx;
 use crate::cli::OcrWorkerArgs;
+use crate::local_ocr::WorkerSettings;
 use crate::local_ocr::state::{LoadedPack, WorkerReport};
 use crate::out::{CmdResult, Fail};
 use bunko_processor::worker::wire::{self, FromWorker};
@@ -46,7 +48,24 @@ pub fn run(ctx: &Ctx, args: OcrWorkerArgs) -> CmdResult {
         std::process::id(),
         args.results.display()
     );
-    let opened = open(ctx, &args, started);
+    let settings = worker_settings(&args);
+    // A processor's: it fetches its volumes and uploads what it read itself.
+    let remote = settings
+        .as_ref()
+        .ok()
+        .and_then(|s| s.as_ref())
+        .and_then(|s| {
+            let p = s.processor.as_ref()?;
+            Some((
+                s.jobs,
+                bunko_processor::remote::remote_options(
+                    s.storage.clone(),
+                    p.archive_memory_mb,
+                    s.jobs,
+                ),
+            ))
+        });
+    let opened = settings.and_then(|s| open(ctx, &args, s, started));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -62,11 +81,17 @@ pub fn run(ctx: &Ctx, args: OcrWorkerArgs) -> CmdResult {
                 return Err(Fail::Exit(1));
             }
         };
+        let mut bench = BenchConfig::default();
+        let remote = remote.map(|(sessions, remote)| {
+            bench.jobs = sessions.max(1) as usize;
+            remote
+        });
         let options = ChildOptions {
             results_dir: args.results,
             machine,
             report,
-            bench: BenchConfig::default(),
+            bench,
+            remote,
         };
         serve_child(pipeline, options, tokio::io::stdin(), output).await;
         Ok(())
@@ -82,14 +107,28 @@ pub fn run(ctx: &Ctx, args: OcrWorkerArgs) -> CmdResult {
 type Opened = (Arc<dyn PagePipeline>, MachineInfo, serde_json::Value);
 
 /// The pipeline the worker serves, what it runs and its report.
-fn open(ctx: &Ctx, args: &OcrWorkerArgs, started: Instant) -> Result<Opened, String> {
-    let config = worker_config(ctx, args)?;
+fn open(
+    ctx: &Ctx,
+    args: &OcrWorkerArgs,
+    settings: Option<WorkerSettings>,
+    started: Instant,
+) -> Result<Opened, String> {
+    let processor = settings.as_ref().is_some_and(|s| s.processor.is_some());
+    let config = worker_config(ctx, args, settings)?;
     #[cfg(feature = "testing")]
     if let Some(json) = &args.fake {
         let pipeline: Arc<dyn PagePipeline> = Arc::new(fake::pipeline(json)?);
         let machine = pipeline.describe();
         let report = fake::report(&config, started);
         return Ok((pipeline, machine, to_value(&report)));
+    }
+    if processor {
+        // Nobody reads a processor's report: its library has the catalog.
+        let engines =
+            crate::cmd::processor::engine_config(&config.storage.base_path, config.ocr.concurrency);
+        let pipeline = Arc::new(bunko_engines::EnginePipeline::new(engines));
+        let machine = pipeline.describe();
+        return Ok((pipeline, machine, serde_json::Value::Null));
     }
     let engines = crate::local_ocr::engine_config(&config);
     let pipeline = Arc::new(bunko_engines::EnginePipeline::new(engines));
@@ -98,12 +137,24 @@ fn open(ctx: &Ctx, args: &OcrWorkerArgs, started: Instant) -> Result<Opened, Str
     Ok((pipeline, machine, to_value(&report)))
 }
 
-/// The configuration the worker runs with: the server's settings (`--settings`), else
-/// (started by hand) the configuration file with `--ocr`.
-fn worker_config(ctx: &Ctx, args: &OcrWorkerArgs) -> Result<bunko_core::Config, String> {
-    if let Some(json) = &args.settings {
-        let settings: crate::local_ocr::WorkerSettings =
-            serde_json::from_str(json).map_err(|e| format!("--settings is not valid: {e}"))?;
+/// What the server passed (`--settings`).
+fn worker_settings(args: &OcrWorkerArgs) -> Result<Option<WorkerSettings>, String> {
+    let Some(json) = &args.settings else {
+        return Ok(None);
+    };
+    serde_json::from_str(json)
+        .map(Some)
+        .map_err(|e| format!("--settings is not valid: {e}"))
+}
+
+/// The configuration the worker runs with: the server's settings, else (started by hand)
+/// the configuration file with `--ocr`.
+fn worker_config(
+    ctx: &Ctx,
+    args: &OcrWorkerArgs,
+    settings: Option<WorkerSettings>,
+) -> Result<bunko_core::Config, String> {
+    if let Some(settings) = settings {
         return Ok(settings.config());
     }
     let mut config = crate::cfgfile::load_effective_quiet(&ctx.config_path)

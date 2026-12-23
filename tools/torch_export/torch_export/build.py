@@ -209,6 +209,7 @@ def build(engine: str, precision: str, t: Target, out: Path, io: int = IO_VERSIO
         T.refuse_embedding(os.environ)  # before anything is built or written
     if engine in D.PINS:
         D.refuse_embedding(os.environ)
+    # A newer torch: see `leaves_bound_handles` in crates/bunko-torch/shim/aoti_shim.cpp first.
     want = f"2.13.0+{t.torch_variant}"
     if t.gpu and torch.__version__ != want:
         raise SystemExit(f"{t.name} needs torch {want}, this is {torch.__version__}")

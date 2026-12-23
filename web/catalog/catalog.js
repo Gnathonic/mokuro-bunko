@@ -12,7 +12,7 @@ let filteredVolumes = [];
 let readerUrl = 'https://reader.mokuro.app';
 let serverReaderUrl = 'https://reader.mokuro.app';
 let ocrStatus = { active: false };
-let ocrStatusTimer = null;
+let ocrStatusPoll = null;
 let ocrEtaTickTimer = null;
 let lastOcrStatusReceivedAtMs = 0;
 // Root-view state, preserved across a series visit and restored on the way back.
@@ -404,15 +404,12 @@ async function logout() {
 async function loadCatalog() {
     try {
         // Fetch config and library in parallel
-        const [configRes, libraryRes, ocrRes] = await Promise.all([
+        const [configRes, libraryRes] = await Promise.all([
             fetch(API_BASE + '/config'),
             fetch(API_BASE + '/library'),
-            fetch(API_BASE + '/ocr-status'),
         ]);
         const config = await configRes.json();
         const data = await libraryRes.json();
-        ocrStatus = ocrRes.ok ? await ocrRes.json() : { active: false };
-        lastOcrStatusReceivedAtMs = Date.now();
         serverReaderUrl = config.reader_url || serverReaderUrl;
         // User override from localStorage takes priority
         const userOverride = localStorage.getItem('mokuro_reader_url');
@@ -438,30 +435,30 @@ async function loadCatalog() {
 }
 
 function startOcrStatusPolling() {
-    if (ocrStatusTimer) clearInterval(ocrStatusTimer);
-    ocrStatusTimer = setInterval(refreshOcrStatus, 2000);
+    if (ocrStatusPoll) ocrStatusPoll.stop();
+    // Only a series' cards show it.
+    ocrStatusPoll = mokuroPoll(refreshOcrStatus, {
+        every: 2000, when: () => currentView === 'series',
+    });
 }
 
 function startEtaTicker() {
     if (ocrEtaTickTimer) clearInterval(ocrEtaTickTimer);
-    ocrEtaTickTimer = setInterval(() => {
+    ocrEtaTickTimer = setInterval(() => { // interval ok: repaint only
         if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
             updateVolumeOcrBadges();
         }
     }, 1000);
 }
 
-async function refreshOcrStatus() {
-    try {
-        const response = await fetch(API_BASE + '/ocr-status');
-        if (!response.ok) return;
-        ocrStatus = await response.json();
-        lastOcrStatusReceivedAtMs = Date.now();
-        if (currentView === 'series') {
-            updateVolumeOcrBadges();
-        }
-    } catch (_) {
-        // Ignore transient polling errors.
+// Throws when there is no answer: the poll asks less often then.
+async function refreshOcrStatus(signal) {
+    const response = await fetch(API_BASE + '/ocr-status', { signal });
+    if (!response.ok) throw new Error('status ' + response.status);
+    ocrStatus = await response.json();
+    lastOcrStatusReceivedAtMs = Date.now();
+    if (currentView === 'series') {
+        updateVolumeOcrBadges();
     }
 }
 
@@ -598,7 +595,10 @@ async function openSeries(seriesName, fromPopState) {
         renderBreadcrumb();
         updateToolbarForView();
         window.scrollTo(0, 0);
+        // The status from an earlier visit is not shown again: the poll asks at once.
+        if (Date.now() - lastOcrStatusReceivedAtMs > 2000) ocrStatus = { active: false };
         renderVolumes();
+        if (ocrStatusPoll) ocrStatusPoll.now();
 
         if (!fromPopState) {
             history.pushState({ series: seriesName }, '', window.location.pathname + window.location.search + '#' + encodeURIComponent(seriesName));

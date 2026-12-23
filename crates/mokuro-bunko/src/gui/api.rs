@@ -987,7 +987,7 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
     let tail = if up {
         String::new()
     } else {
-        spawn::tail_file(&log, 30).unwrap_or_default()
+        spawn::tail_start(&log, 30)
     };
     (
         up,
@@ -1160,7 +1160,7 @@ pub(crate) async fn start_processor(
     let output = if state_s == "connected" {
         String::new()
     } else {
-        spawn::tail_file(&log, 30).unwrap_or_default()
+        spawn::tail_start(&log, 30)
     };
     Ok(json!({"pid": pid, "state": state_s, "status": status,
               "running": spawn::pid_alive(pid), "log": log, "output": output}))

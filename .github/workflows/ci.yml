@@ -244,6 +244,37 @@ jobs:
             --from dist --dir "$RUNNER_TEMP/backends" --no-models
           test -f "$RUNNER_TEMP/backends/torch-cpu-2.13.0/pack.json"
           test -f "$RUNNER_TEMP/backends/torch-cpu-2.13.0/libbunko_torch.so"
+          nm -D "$RUNNER_TEMP/backends/torch-cpu-2.13.0/libbunko_torch.so" | grep -q ' T bt_live_objects$'
+      # Loads a small compiled package 40 times: no live object in the shim's count, no
+      # reference to its weights and a flat C heap (which has to have been read here).
+      # AOTInductor leaves a tensor object per weight and load behind, which our shim
+      # deletes (only from packages of torch 2.13 and 2.14). A bind that fails half way leaves
+      # the count unknown; the copy streams.
+      - name: loading engines leaks no weight handles
+        run: |
+          set -eux
+          export PATH="$CARGO_HOME/bin:$PATH"
+          libtorch="$PWD/$(ls -d target/torch-pack-cache/work-cpu-*/libtorch)"
+          pkg="$RUNNER_TEMP/hayai-nova_fp32_linux-cpu-x86_64-v3_step.pt2"
+          curl -sSfL --retry 3 -o "$pkg" \
+            "https://github.com/Gnathonic/mokuro-bunko/releases/download/torch-models-v1/${pkg##*/}"
+          echo "1e1b448b61492171339f834e9f02a46565f9c07c063af6c79b55de286ecb9134  $pkg" | sha256sum -c
+          python3 -I -m zipfile -e "$pkg" "$RUNNER_TEMP/package"
+          LIBTORCH="$libtorch" LD_LIBRARY_PATH="$libtorch/lib" MOKURO_AOTI_CPU_PACKAGE="$RUNNER_TEMP/package/step" \
+            cargo test -p bunko-torch --locked --features libtorch --lib -- --include-ignored --show-output \
+            package::tests::dropped_packages_keep_no_reference_to_their_weights \
+            package::tests::a_bind_that_fails_in_the_library_leaves_the_count_unknown \
+            package::tests::handles_are_taken_over_only_from_a_torch_that_leaves_them copies:: \
+            > "$RUNNER_TEMP/leak.txt" 2>&1 || { cat "$RUNNER_TEMP/leak.txt"; exit 1; }
+          cat "$RUNNER_TEMP/leak.txt"
+          grep -q "5 passed" "$RUNNER_TEMP/leak.txt"
+          grep -q "bytes a load" "$RUNNER_TEMP/leak.txt"
+      # They read the C heap too, and link on this glibc.
+      - name: the loader's tests link and pass here
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=$PWD/target/glibc_compat.o"
+          cargo test -p bunko-engines --locked --test torch_loader
 
   scripts:
     runs-on: ubuntu-latest

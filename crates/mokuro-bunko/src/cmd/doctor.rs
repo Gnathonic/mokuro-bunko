@@ -47,7 +47,6 @@ impl Check {
             needs_you: false,
         }
     }
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     fn info(label: &'static str, detail: impl Into<String>) -> Check {
         Check {
             status: Status::Info,
@@ -96,10 +95,8 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
 
     #[cfg(feature = "ocr")]
     {
-        let processor_machine = processor
-            || (!crate::machine::library_configured(&ctx.config_path)
-                && crate::machine::find_processor_config().is_some());
-        if processor_machine {
+        use crate::ocr_target::{Role, role};
+        if role(&ctx.config_path, processor) == Role::Processor {
             let mut results = vec![check_build()];
             results.extend(processor_checks(ctx, processor));
             results.extend(check_tray_libs());
@@ -148,6 +145,7 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
         results.extend(storage_checks(config));
         results.push(check_port(&config.server.host, config.server.port));
         results.push(check_failures(storage));
+        results.extend(moved_aside(config));
     }
     results.extend(check_tray_libs());
     report(&results)
@@ -710,9 +708,9 @@ fn check_packages(
     if rows.is_empty() {
         return None;
     }
-    let pipeline = bunko_engines::EnginePipeline::new(target.engine_config(
-        bunko_engines::Backend::parse(config.ocr.effective_backend()),
-    ));
+    let pipeline = bunko_engines::EnginePipeline::new(
+        target.engine_config(bunko_engines::Backend::parse(&target.backend_preference())),
+    );
     // No backend pack: the OCR backend check already says so (and how to install one).
     let tb = pipeline.torch().ok()?;
     let notes: Vec<String> = tb
@@ -977,6 +975,33 @@ fn check_failures(storage: &Path) -> Check {
         format!("{count} volume(s) failing OCR (see the Queue page)"),
         Some(format!("Full per-volume logs: {}", logs.display())),
     )
+}
+
+/// The files named like an analytics file the server moved aside, or a part of one. The
+/// server never deletes one, so here is what there is and how much it holds. The name is
+/// all that is known: the words claim no more.
+fn moved_aside(config: &Config) -> Vec<Check> {
+    bunko_server::analytics::moved_aside(&config.storage.layout().database())
+        .into_iter()
+        .map(|m| Check::info("Possibly moved aside", moved_aside_text(&m)))
+        .collect()
+}
+
+fn moved_aside_text(m: &bunko_server::analytics::MovedAside) -> String {
+    let path = m.path.display();
+    match &m.size {
+        Ok(size) => format!(
+            "{path} ({}): its name resembles an analytics database that was moved aside, or a \
+             part of one. The server does not know what it is and never deletes it. It may \
+             hold visitors' addresses, or data you want back: check the main file and its \
+             -wal and -shm together before you delete any of them",
+            bunko_server::storage::human_bytes(*size)
+        ),
+        Err(e) => format!(
+            "{path} cannot be read ({e}): files that may be analytics databases moved aside \
+             can be missing here, or their size"
+        ),
+    }
 }
 
 /// Where the library lives (0.8): the store, the Google pairing (D25), the spool and

@@ -8,8 +8,8 @@ use bunko_vlm::Rgb;
 
 use crate::TorchError;
 use crate::abi::{
-    BT_ABI_VERSION, CharsRead, DETECT_IO, DetectOut, DevicesReport, InitConfig, LoadInfo,
-    LoadOptions, TEXTBOX_IO,
+    BT_ABI_VERSION, CharsRead, DETECT_IO, DetectOut, DevicesReport, InitConfig, LiveObjects,
+    LoadInfo, LoadOptions, TEXTBOX_IO,
 };
 use crate::animetext::{DETECTOR_ROLE, TorchAnimeText};
 use crate::aoti::{Placement, TPrec, set_threads};
@@ -49,6 +49,11 @@ pub fn init(cfg: &InitConfig) -> Result<(), TorchError> {
     // fp32 graphs compute in fp32 on every card (libtorch lets cuDNN use TF32 on Ampere
     // and newer by default), for every engine. Process-wide; a no-op on the CPU.
     crate::aoti::tf32_off();
+    // On Linux the process has the limit from its start (`abi::set_gpu_env_defaults`):
+    // here other threads may be reading the environment.
+    if cfg!(windows) && crate::gpu::backend() == Some("cuda") {
+        crate::aoti::bound_cudnn_cache();
+    }
     Ok(())
 }
 
@@ -178,6 +183,36 @@ pub struct Handle {
     engine: Engine,
     threads: u32,
     info: LoadInfo,
+    _live: Live,
+}
+
+/// [`Handle`]s not dropped yet.
+static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Counts its [`Handle`] in [`LIVE`].
+struct Live;
+
+impl Live {
+    fn new() -> Live {
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Live
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `bt_live_objects`.
+pub fn live_objects() -> LiveObjects {
+    let (packages, weight_handles) = crate::aoti::live();
+    LiveObjects {
+        engines: LIVE.load(std::sync::atomic::Ordering::Relaxed),
+        packages,
+        weight_handles,
+    }
 }
 
 thread_local! {
@@ -293,6 +328,7 @@ pub fn load(
         load_recognizer(engine, model_dir, prec, at, opts, &mut unpacked)?
     };
     Ok(Handle {
+        _live: Live::new(),
         engine: engine_,
         threads: opts.threads,
         info: LoadInfo {

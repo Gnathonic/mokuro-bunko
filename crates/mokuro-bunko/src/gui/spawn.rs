@@ -27,6 +27,7 @@ pub fn spawn_detached_env(
     // codes (the console log honours NO_COLOR).
     cmd.args(args)
         .env("NO_COLOR", "1")
+        .env(bunko_control::types::CONSOLE_LOG_ENV, log)
         // A tray marks the setup app it started as its own (it stops it on Quit); what
         // the setup app starts is not the tray's child.
         .env_remove(bunko_control::types::MANAGED_ENV)
@@ -145,6 +146,25 @@ pub fn tail_file(path: &Path, n: usize) -> std::io::Result<String> {
     Ok(lines[from..].join("\n"))
 }
 
+/// What a page shows of a start that did not come up: the last `n` lines of its console
+/// file (what was said before its log was open, a crash), then of the `server.log` beside
+/// it (the rest). Each under its name, as recent lines: both files are appended to, so
+/// some may be an earlier run's.
+pub fn tail_start(console: &Path, n: usize) -> String {
+    [
+        console,
+        &console.with_file_name(crate::logging::SERVER_LOG_NAME),
+    ]
+    .into_iter()
+    .filter_map(|path| {
+        let text = tail_file(path, n).ok().filter(|text| !text.is_empty())?;
+        let name = path.file_name()?.to_string_lossy();
+        Some(format!("--- recent lines of {name} ---\n{text}"))
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 /// `<logs>/<name>` for a started instance's own output.
 pub fn stdout_log(storage: &Path, name: &str) -> PathBuf {
     storage.join("logs").join(name)
@@ -191,6 +211,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(out, "NO_COLOR=1.");
+    }
+
+    /// A start's own log lines are no longer in its console file: the page shows both, and
+    /// says which is which. An earlier run's lines do not read as this start's.
+    #[test]
+    fn the_page_shows_the_console_and_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("serve-console.log");
+        assert_eq!(tail_start(&console, 2), "");
+        std::fs::write(dir.path().join("server.log"), "a\nb\nc\n").unwrap();
+        let log = "--- recent lines of server.log ---\nb\nc";
+        assert_eq!(tail_start(&console, 2), log);
+        std::fs::write(&console, "Port in use\n").unwrap();
+        assert_eq!(
+            tail_start(&console, 2),
+            format!("--- recent lines of serve-console.log ---\nPort in use\n{log}")
+        );
     }
 
     #[test]

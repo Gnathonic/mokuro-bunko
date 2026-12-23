@@ -29,7 +29,9 @@ tower.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# serve: TCP keepalive on accepted connections (tokio has no call for it).
+socket2 = { version = "0.6", features = ["all"] }
 bytes.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
@@ -80,6 +82,9 @@ bunko-thumb = { path = "../bunko-thumb" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+# stall: the bytes a client has not taken yet (TIOCOUTQ).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # admin::update tests: the automatic update's quiet-moment polling in paused time.
@@ -95,5 +100,7 @@ bunko-cloudsim = { path = "../bunko-cloudsim" }
 # cloud_readonly: a server whose library is the in-memory FakeBackend.
 bunko-server = { path = ".", features = ["testing"] }
 bunko-remote = { workspace = true, features = ["testing"] }
+# cloud_volume_reads: told when a write starts to wait for its client.
+tracing-subscriber.workspace = true
 # analytics: the tests read analytics.sqlite directly (which tables hold a raw IP).
 rusqlite.workspace = true

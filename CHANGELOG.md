@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+- `ocr.worker_memory_mb` (`MOKURO_OCR_WORKER_MEMORY_MB`) and, in `processor.yaml`,
+  `processor.worker_memory_mb`: how much memory the OCR worker may hold before a fresh one
+  takes over. Unset, it is half of the machine's memory, but at least 3 GB and at most
+  12 GB (on Windows, where a card's memory counts too, at least 10 GB and at most 16 GB).
+  `0` turns the limit off.
+  A processor that goes back to beta.3 needs `processor.worker_memory_mb` taken out of
+  `processor.yaml` again if it was set: beta.3 does not start with a setting it does not know.
+
+### Changed
+- **The compose file for a processor keeps the backend and models on its volume.** They
+  were inside the container unless `processor.storage` was set, so each new image
+  downloaded them again. A container you already have does not change;
+  [the Docker section](docs/deployment.md#docker) says how to move its storage.
+- **The compose files show how to limit a container's log,** commented out.
+
 ### Fixed
 - **A stalled connection no longer holds up updates for ever.** An update check or a
   download of the program that gets no more data fails and is tried again later. The
@@ -10,6 +26,126 @@
 - **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
   folder**, however you start it. If that folder cannot be written to, the copy stays in
   your user profile, as before.
+- **A client that goes silent no longer holds on to the server.** A request whose body
+  stops arriving is ended after two minutes, and a processor then sends its result again.
+  A response that nobody reads is let go after ten minutes in which nothing more could be
+  sent, together with its file and, on a cloud library, the copy of the volume kept on
+  disk for it. On Linux, a client that still takes what was sent before gets more time. A
+  link slower than that can still be cut off; whether the download then goes on from
+  where it stopped is up to the client. This is about whoever is connected to Bunko:
+  behind a proxy, that is the proxy. If you copied the nginx settings from the
+  documentation, add `proxy_buffering off;` to the `location` that passes requests to
+  Bunko, or a slow client can lose the download of a volume larger than 1 GiB.
+- **Bunko speaks HTTP/1.1 only.** A proxy that speaks HTTP/2 without TLS (h2c) to Bunko
+  must be set to HTTP/1.1.
+- **WebDAV locks have limits.** A lock ends after a week at most, and one account can no
+  longer take all of them. Mokuro Reader uses none.
+- **On Windows, a server started without the tray came back only most of the time after a
+  restart** (another library chosen, an update applied). The new server could meet one of
+  its databases, or of a connected library's, while the old server was still closing it,
+  and stopped with "disk I/O error". It now tries again for a few seconds.
+- **Open sign-up is limited.** Accounts opened without an invite are limited per client
+  address and for the whole server. In `approval` mode sign-up stops while 100 accounts
+  wait for you, the ones already waiting included; the server log says so. Approve or
+  delete some, or set `registration.mode: invite` meanwhile. No account is ever removed
+  by this.
+- **Signing in with very long made-up names no longer keeps those names in memory** until
+  the attempts are forgotten.
+- **An analytics file moved aside as damaged is no longer deleted.** When
+  `analytics.sqlite` cannot be read, the server renames it and starts a new one. It used
+  to delete the renamed file after a while, and any other file with such a name. Now
+  `mokuro-bunko doctor` lists them with their size, and you decide. 0.8.0-beta.3 and
+  earlier still delete them, so move them elsewhere before you go back to one.
+- **Analytics kept in memory** (when their file cannot be opened) hold their daily and
+  hourly figures for a day or two, whatever the retention settings say. They used to
+  grow for as long as the server ran. Reading progress is still kept for all of that time.
+- **A page left open piles up fewer requests.** The catalog's OCR status, the admin
+  panel's storage, status and processor cards and the app's dashboard and log view ask
+  for one update at a time and pause while the tab is hidden (the log view goes on while
+  followed). While the server does not answer, the OCR status, the processor cards, the
+  dashboard and the log view ask less often; the storage and status cards keep their
+  usual pace. The admin panel's update check and the job and install progress still poll
+  as before. The catalog's front page no longer waits for OCR progress it does not show.
+- **A queue page in a hidden tab no longer keeps growing** in memory.
+- **The app's log view shows the log you picked.** A slow answer for the log picked before,
+  or its error, could replace it.
+- An automatic update that failed and could not be undone is no longer reported as
+  successful, and the clean-up that follows a successful update no longer runs then.
+- The outbox figure of the storage API and of `mokuro-bunko library status` counts every
+  file in the outbox folder. It left out the copies of uploaded and refused files. A folder
+  that cannot be read is given as unknown, not as empty. The uploads that wait to be sent,
+  which is what `outbox_max_gb` limits, are given beside it (`waiting_bytes`), and
+  `library status` prints the limit against those.
+- A start that cannot read all records of the outbox skips the sweep of files no record
+  names, instead of deleting them.
+- **A series folder the server may not write no longer makes it walk the whole library
+  every few seconds for good.** Bunko now waits longer after each failed try, up to the
+  regular rescan, and logs each kind of failure once with the reason, then again every
+  6 hours while it lasts. A library root it cannot read is still tried every few
+  seconds, and logged the same way. Repairs Bunko cannot see, such as fixed permissions,
+  freed disk space or a file another program let go of, can take up to 6 hours to be
+  noticed: restart the server to have the folder tried at once.
+- **The console logs of a server or processor started from the desktop app, the tray or
+  the setup page are no longer a second copy of `server.log`.** `serve-console.log`,
+  `processor-console.log` and `tray-*-console.log` now get warnings, failed starts and
+  crashes, and everything else only while `server.log` cannot be written. `-v` and
+  `MOKURO_LOG` still send more there. Docker, systemd and macOS agent logs are as before.
+- **On the Vulkan route, a model that is no longer in use gives its graphics memory back.**
+  With two OCR sessions at a time (`ocr.concurrency` or `processor.max_sessions` of 2 or
+  more), each volume read with one model while another stayed loaded left a copy of that
+  model's weights on the card, until the card was full. With one session at a time, part of
+  the memory stayed in use until the program ended. The fix is in this release's Vulkan
+  pack, which an update downloads once.
+- **A Vulkan card that is short of free memory for a moment is tried again later.** Until
+  now, a model that did not fit because another program held part of the card's memory was
+  never tried on that card again.
+- **The OCR worker and `processor serve` no longer grow with every volume they read.**
+  Each time an engine was loaded, and on graphics cards with every page as well, some
+  memory stayed behind for as long as the process ran, until a machine that read without
+  a pause ran short of it. The causes were in the libraries the OCR backend uses:
+  - every libtorch engine left a small object behind for each of its weights, on every
+    system;
+  - on AMD cards, the ROCm runtime kept a record of each copy to the card, and a
+    profiler that comes with libtorch kept one of each model loaded;
+  - on NVIDIA cards, each session left the convolutions it had prepared behind;
+  - on Windows, with a graphics card or without, each session left threads running, and
+    their number only ever rose.
+
+  The fixes for the object left for each weight and for AMD's record of each copy are in
+  this release's OCR backend pack, which an update downloads once. The others are in the
+  program.
+- **OCR no longer uses more and more memory while it works through a long queue.** The
+  process that reads the volumes gives its memory back when it exits, a minute after its
+  last volume. On a queue that never paused, it never exited. It is now replaced by a
+  fresh one between two volumes once it holds more than its limit, and in any case after
+  250 OCR sessions and an hour. It takes no new work, finishes the volumes it is reading and
+  exits; what it had not started goes back to the queue, and the queue goes on by itself
+  in the new process. A benchmark is never cut short: the replacement waits for it. The log
+  says why each time, and the list of processors shows "Replacing OCR worker" meanwhile.
+- **A processor (`processor serve`) gives its memory back too.** It read the volumes in
+  its own process, so it grew until it was restarted, and on a busy one the system could
+  end it for lack of memory. It now reads them in the same kind of separate process as a
+  library server (`mokuro-bunko ocr-worker`), which is replaced in the same way and exits
+  a minute after the last volume. It stays connected throughout. (A library older than
+  this processor shows it as paused by its owner while the process is replaced.)
+  - If that process crashes, the processor stays up, connects again and goes on. The
+    library gets the volumes back and counts nothing against them, as before.
+  - After a quiet minute the next volume waits for the models to load again.
+  - The copy of an archive that a processor keeps for a volume's next job (the order "by
+    volume") goes with that process: after it was replaced, or left after a quiet minute,
+    the archive is downloaded again.
+  - If the process cannot start at all, the processor stays connected and says so: in its
+    log, in `processor status` and in the library's list of processors. It takes no work
+    and tries again after longer and longer waits, also when the connection to the library
+    drops meanwhile.
+  - The process is not given the processor's password in its environment.
+  - An automatic update of a processor now waits for that process to exit before it
+    switches, as on a library server.
+- **An automatic update of a processor is no longer lost when the connection to the
+  library drops while it installs.** The processor waits for the install to end and then
+  restarts once into the new version.
+- **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
+  when Bunko works out how much memory a machine has.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

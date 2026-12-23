@@ -14,7 +14,7 @@
 //!    installed pack is one X opens (the same pack), it loads that one instead and stages
 //!    nothing: only the executable switches. Nothing installed has changed yet; any
 //!    failure ends the attempt here;
-//! 3. switch both together (once this server's OCR worker, which has the pack open, is
+//! 3. switch both together (once the OCR worker, which has the pack open, is
 //!    gone: [`WORKER_GONE_WAIT`]): the running executable is copied aside
 //!    (`.mokuro-bunko-previous`), the installed pack moves to `.prev-<name>`, the staged
 //!    one takes its place, the executable is replaced, and `<storage>/.update.json`
@@ -34,7 +34,7 @@ use futures_util::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// How long an update waits for this server's OCR worker to be gone before the switch.
+/// How long an update waits for the OCR worker (a server's or a processor's) to be gone before the switch.
 /// While the update waits nothing new is claimed and no benchmark starts (the manual
 /// "Update now" holds new work as the automatic update does), so the worker leaves when
 /// idle (a minute after its last volume). Still running after that, the switch does not
@@ -102,7 +102,7 @@ struct InstallerInner {
     who: Who,
     /// Where the marker goes (the instance's storage).
     storage: PathBuf,
-    /// The library server's OCR worker, waited for before the switch.
+    /// This instance's OCR worker, waited for before the switch.
     #[cfg(feature = "ocr")]
     worker: std::sync::OnceLock<Arc<crate::local_ocr::state::WorkerState>>,
 }
@@ -140,8 +140,8 @@ impl Installer {
         }
     }
 
-    /// The switch waits (at most [`WORKER_GONE_WAIT`]) for this server's OCR worker to
-    /// be gone.
+    /// The switch waits (at most [`WORKER_GONE_WAIT`]) for this instance's OCR
+    /// worker to be gone.
     #[cfg(feature = "ocr")]
     pub fn wait_for_worker(&self, worker: Arc<crate::local_ocr::state::WorkerState>) {
         let _ = self.inner.worker.set(worker);
@@ -303,8 +303,8 @@ pub fn update_failure(e: bunko_update::UpdateError) -> InstallFailure {
     }
 }
 
-/// Run `switch` (on a blocking thread) once this server's OCR worker is gone, none
-/// starting until it is done (`worker`: none for a processor, which has no worker).
+/// Run `switch` (on a blocking thread) once this instance's OCR worker is gone, none
+/// starting until it is done (`worker`: none where the OCR has no worker).
 /// Still running after `wait`, the worker has the pack open: nothing is switched, the
 /// staged release is discarded, and the attempt fails to be tried again later (the
 /// automatic update's backoff; "Update now" says why).
@@ -315,32 +315,37 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
     switch: impl FnOnce(S) -> Result<(), InstallFailure> + Send + 'static,
     discard: impl FnOnce(S),
 ) -> Result<(), InstallFailure> {
-    let _no_worker = match worker {
+    let no_worker = match worker {
         Some(w) => match w.lock_out(wait).await {
             Some(locked) => Some(locked),
             None => {
                 discard(staged);
                 tracing::warn!(
-                    "Update: this server's OCR worker still runs after {} s; nothing was switched",
+                    "Update: the OCR worker still runs after {} s; nothing was switched",
                     wait.as_secs()
                 );
                 return Err(InstallFailure::retry(format!(
-                    "this server's OCR worker was still running after {} s (it has the OCR backend open); nothing was changed",
+                    "the OCR worker was still running after {} s (it has the OCR backend open); nothing was changed",
                     wait.as_secs()
                 )));
             }
         },
         None => None,
     };
-    bunko_core::mem::spawn_blocking(move || switch(staged))
-        .await
-        .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
+    // Kept by the switch itself: it goes on when whoever waits for it is gone (a
+    // processor whose connection ended meanwhile), and no worker may start under it.
+    bunko_core::mem::spawn_blocking(move || {
+        let _no_worker = no_worker;
+        switch(staged)
+    })
+    .await
+    .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
 }
 
-/// What the switch waits for ([`switch_once_gone`]): this server's OCR worker gone, and
+/// What the switch waits for ([`switch_once_gone`]): this instance's OCR worker gone, and
 /// none started until the guard goes.
 trait WorkerGone: Sync {
-    type Locked: Send;
+    type Locked: Send + 'static;
     fn lock_out(&self, wait: std::time::Duration) -> BoxFuture<'_, Option<Self::Locked>>;
 }
 
@@ -358,7 +363,7 @@ impl WorkerGone for crate::local_ocr::state::WorkerState {
     fn lock_out(&self, wait: std::time::Duration) -> BoxFuture<'_, Option<Self::Locked>> {
         Box::pin(async move {
             if let Some(pid) = self.running() {
-                tracing::info!("Update: waiting for this server's OCR worker (pid {pid}) to stop");
+                tracing::info!("Update: waiting for the OCR worker (pid {pid}) to stop");
             }
             self.lock_out_when_gone(wait).await
         })
@@ -551,14 +556,56 @@ pub fn blocked_problem(b: &Blocked) -> Problem {
     )
 }
 
+/// The problem a rollback raises when the program could not be put back.
+fn not_undone_problem(m: &Marker, error: &str) -> Problem {
+    Problem::update_needs_you(
+        format!("The update to {} could not be undone: {error}", m.to),
+        format!(
+            "The program on disk may be the new one ({}), the old one ({}), or missing. Check the program and its OCR pack before relying on OCR.",
+            m.to, m.from
+        ),
+    )
+}
+
+/// What a start does to the installed program; a test brings its own.
+struct Program {
+    restore: Box<dyn Fn() -> std::io::Result<()>>,
+    /// Comes back only when it fails.
+    restart: Box<dyn Fn() -> std::io::Error>,
+    drop_previous: Box<dyn Fn()>,
+}
+
+impl Program {
+    fn installed() -> Program {
+        Program {
+            restore: Box::new(bunko_update::restore_previous),
+            restart: Box::new(|| {
+                let Err(e) = bunko_update::restart();
+                e
+            }),
+            drop_previous: Box::new(bunko_update::drop_previous),
+        }
+    }
+}
+
 /// At start, before OCR or the processor loop: finish (or undo) an automatic update the
 /// previous process made. `probe` checks the pack this role will open (a child
 /// process); `Err(reason)` rolls back and does not return (it restarts into the
-/// previous release). Only the full build has packs to check.
+/// previous release), unless the program could not be put back: then the report says
+/// so. Only the full build has packs to check.
 pub fn after_restart(
     storage: &Path,
     auto: bool,
     probe: impl FnOnce() -> Result<(), String>,
+) -> StartReport {
+    after_restart_with(storage, auto, probe, &Program::installed())
+}
+
+fn after_restart_with(
+    storage: &Path,
+    auto: bool,
+    probe: impl FnOnce() -> Result<(), String>,
+    program: &Program,
 ) -> StartReport {
     let blocked = Blocked::read(storage);
     let Some(m) = Marker::take(storage) else {
@@ -594,12 +641,25 @@ pub fn after_restart(
                     m.to,
                     m.from
                 );
-                rollback(storage, &m, &reason);
+                // It comes back only when it failed: no update that worked, so none of
+                // the clean-up below.
+                let error = rollback(storage, &m, &reason, program);
+                return StartReport {
+                    view: Some(view(
+                        "blocked",
+                        &m.to,
+                        Some(&m.from),
+                        Some(format!("could not be undone: {error}")),
+                        auto,
+                    )),
+                    problems: vec![not_undone_problem(&m, &error)],
+                    proven: false,
+                };
             }
             if let (Some(root), Some(prev)) = (&m.pack_root, &m.prev_pack) {
                 let _ = std::fs::remove_dir_all(root.join(format!(".prev-{prev}")));
             }
-            bunko_update::drop_previous();
+            (program.drop_previous)();
             Blocked::clear(storage);
             tracing::info!(
                 "Automatic update: now running mokuro-bunko {} (was {}){}",
@@ -675,9 +735,9 @@ pub fn after_restart(
 }
 
 /// Undo the switch `m` describes (pack and executable), leave a `rollback` marker and
-/// restart into the previous release. Returns only when that fails (then this release
-/// keeps running, without OCR, and says so).
-fn rollback(storage: &Path, m: &Marker, reason: &str) {
+/// restart into the previous release. Returns only when the program could not be put
+/// back (or that is unknown), with what failed.
+fn rollback(storage: &Path, m: &Marker, reason: &str, program: &Program) -> String {
     let reason = format!("its OCR backend failed to load on this machine: {reason}");
     if let (Some(root), Some(pack)) = (&m.pack_root, &m.pack) {
         let failed = root.join(format!(".failed-{pack}"));
@@ -706,21 +766,22 @@ fn rollback(storage: &Path, m: &Marker, reason: &str) {
         at: back.at.clone(),
     }
     .write(storage);
-    match bunko_update::restore_previous() {
+    match (program.restore)() {
         Ok(()) => {
             let _ = back.write(storage);
             tracing::error!(
                 "Automatic update: rolled back to mokuro-bunko {}; restarting into it",
                 m.from
             );
-            let Err(e) = bunko_update::restart();
+            let e = (program.restart)();
             tracing::error!("rollback: could not restart: {e}; start mokuro-bunko again");
             std::process::exit(bunko_update::RESTART_EXIT_CODE);
         }
-        Err(e) => tracing::error!(
-            "rollback: could not restore mokuro-bunko {}: {e}; this release runs on without its OCR backend",
-            m.from
-        ),
+        Err(e) => {
+            let error = format!("putting mokuro-bunko {} back failed: {e}", m.from);
+            tracing::error!("rollback: {error}");
+            error
+        }
     }
 }
 
@@ -847,7 +908,7 @@ mod tests {
         assert!(!e.needs_owner, "tried again later");
         assert!(
             e.message
-                .contains("this server's OCR worker was still running after 0 s"),
+                .contains("the OCR worker was still running after 0 s"),
             "{}",
             e.message
         );
@@ -979,14 +1040,169 @@ mod tests {
         .write(dir.path())
         .unwrap();
         let mut probed = false;
-        let r = after_restart(dir.path(), true, || {
+        let probe = || {
             probed = true;
             Ok(())
-        });
+        };
+        let program = fake_program(dir.path(), Restore::Never);
+        std::fs::write(dir.path().join(KEPT), "old").unwrap();
+        let r = after_restart_with(dir.path(), true, probe, &program);
         assert!(probed, "the new pack is checked");
         let v = r.view.unwrap();
         assert_eq!(v.state, "updated");
         assert_eq!(v.from.as_deref(), Some("0.0.1"));
         assert!(!root.join(".prev-torch-cpu-2.13.0").exists());
+        assert!(!dir.path().join(KEPT).exists());
+        assert!(r.proven);
+    }
+
+    /// The fake installation's program and the copy kept for a rollback.
+    const EXE: &str = "program";
+    const KEPT: &str = "program.previous";
+    const NEW: &str = "torch-cpu-2.14.0";
+    const OLD: &str = "torch-cpu-2.13.0";
+
+    #[derive(Clone, Copy, Debug)]
+    enum Restore {
+        Works,
+        /// Fails and changes nothing.
+        Fails,
+        /// Replaces the program, then reports an error: the result is unknown.
+        FailsAfter,
+        Never,
+    }
+
+    /// The program in `dir`. Only a restore that works may restart, in a process of its
+    /// own, which that ends.
+    fn fake_program(dir: &Path, restore: Restore) -> Program {
+        let (exe, kept) = (dir.join(EXE), dir.join(KEPT));
+        let previous = kept.clone();
+        Program {
+            restore: Box::new(move || match restore {
+                Restore::Works => std::fs::rename(&kept, &exe),
+                Restore::Fails => Err(std::io::Error::other("denied")),
+                Restore::FailsAfter => {
+                    std::fs::copy(&kept, &exe)?;
+                    Err(std::io::Error::other("denied"))
+                }
+                Restore::Never => panic!("the program was restored"),
+            }),
+            restart: Box::new(move || match restore {
+                Restore::Works => std::process::exit(0),
+                _ => panic!("restarted"),
+            }),
+            drop_previous: Box::new(move || {
+                let _ = std::fs::remove_file(&previous);
+            }),
+        }
+    }
+
+    /// `dir` as the start after a switch from 0.0.1 to this release finds it.
+    fn switched(dir: &Path) {
+        let root = dir.join("backends");
+        for (pack, text) in [(NEW.to_string(), "new"), (format!(".prev-{OLD}"), "old")] {
+            std::fs::create_dir_all(root.join(&pack)).unwrap();
+            std::fs::write(root.join(pack).join("pack.json"), text).unwrap();
+        }
+        std::fs::write(dir.join(EXE), "new").unwrap();
+        std::fs::write(dir.join(KEPT), "old").unwrap();
+        Marker {
+            kind: "binary".into(),
+            from: "0.0.1".into(),
+            to: bunko_core::VERSION.into(),
+            at: "x".into(),
+            pack: Some(NEW.into()),
+            prev_pack: Some(OLD.into()),
+            pack_root: Some(root),
+            reason: None,
+        }
+        .write(dir)
+        .unwrap();
+    }
+
+    /// The program is not put back, or that is unknown: blocked, not proven, and what the
+    /// clean-up after an update that worked removes is still there.
+    #[test]
+    fn a_rollback_that_fails_is_no_update_that_worked() {
+        for (restore, old_name_taken) in [
+            (Restore::Fails, false),
+            (Restore::FailsAfter, false),
+            (Restore::Fails, true),
+        ] {
+            let case = format!("{restore:?}, old name taken: {old_name_taken}");
+            let dir = tempfile::tempdir().unwrap();
+            switched(dir.path());
+            let root = dir.path().join("backends");
+            if old_name_taken {
+                std::fs::create_dir_all(root.join(OLD)).unwrap();
+                std::fs::write(root.join(OLD).join("other"), "x").unwrap();
+            }
+            let program = fake_program(dir.path(), restore);
+            let r = after_restart_with(dir.path(), true, || Err("boom".into()), &program);
+            assert!(!r.proven, "{case}");
+            let v = r.view.unwrap();
+            assert_eq!(
+                (v.state.as_str(), v.version.as_deref()),
+                ("blocked", Some(bunko_core::VERSION)),
+                "{case}"
+            );
+            let version = bunko_core::VERSION;
+            assert_eq!(
+                r.problems,
+                [Problem::update_needs_you(
+                    format!(
+                        "The update to {version} could not be undone: putting mokuro-bunko 0.0.1 back failed: denied"
+                    ),
+                    format!(
+                        "The program on disk may be the new one ({version}), the old one (0.0.1), or missing. Check the program and its OCR pack before relying on OCR."
+                    ),
+                )],
+                "{case}"
+            );
+            // The clean-up drops the kept program and `.prev-`, and clears the block.
+            assert!(dir.path().join(KEPT).exists(), "{case}");
+            assert_eq!(
+                root.join(format!(".prev-{OLD}")).exists(),
+                old_name_taken,
+                "{case}"
+            );
+            assert!(Blocked::read(dir.path()).is_some(), "{case}");
+        }
+    }
+
+    /// A rollback that works, in a process of its own (it ends by restarting).
+    #[test]
+    fn a_rollback_that_works_restores_the_previous_release() {
+        const DIR: &str = "BUNKO_TEST_ROLLBACK_DIR";
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = PathBuf::from(dir);
+            let program = fake_program(&dir, Restore::Works);
+            after_restart_with(&dir, true, || Err("boom".into()), &program);
+            panic!("the rollback came back");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        switched(dir.path());
+        let test = "autoupdate::tests::a_rollback_that_works_restores_the_previous_release";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(DIR, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child: {status}");
+        let m = Marker::take(dir.path()).expect("the child rolled back");
+        assert_eq!(
+            (m.kind.as_str(), m.from.as_str(), m.to.as_str()),
+            ("rollback", bunko_core::VERSION, "0.0.1")
+        );
+        assert!(
+            Blocked::read(dir.path())
+                .unwrap()
+                .blocks(bunko_core::VERSION)
+        );
+        let read = |p: &str| std::fs::read_to_string(dir.path().join(p)).unwrap();
+        assert_eq!(read(EXE), "old");
+        assert_eq!(read(&format!("backends/{OLD}/pack.json")), "old");
+        let left = std::fs::read_dir(dir.path().join("backends")).unwrap();
+        assert_eq!(left.count(), 1, "only the old pack");
     }
 }

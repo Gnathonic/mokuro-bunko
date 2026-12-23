@@ -1192,6 +1192,83 @@ fn run_local_claim(refuse: bool) {
     );
 }
 
+/// This server's OCR on a cloud library starts replacing its worker while a session
+/// still fetches its archive: the session is closed at once, not when the download ends,
+/// and the claim the download was for goes back to the queue when it arrives, sent to no
+/// worker and recorded nowhere.
+#[test]
+fn a_replacement_does_not_wait_for_an_archive_being_fetched() {
+    let c = cloud_sched();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (mut sched, clock) = sched_with(&c.layout, Exec::Threads(tx), Arc::new(FileFacts));
+    sched.settings.local_processing = true;
+    let (ops_tx, mut ops) = tokio::sync::mpsc::unbounded_channel();
+    let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
+        "engines": ocr_common::ENGINES,
+        "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"}],
+        "engine_revisions": ocr_common::current_revisions(ocr_common::ENGINES),
+    }))
+    .unwrap();
+    sched.handle(Msg::LocalUp {
+        ops: ops_tx,
+        catalog,
+        host: bunko_proto::HostInfo {
+            cpu: "Test CPU".into(),
+            backend: "cpu".into(),
+            ..Default::default()
+        },
+    });
+    clock.set(ocr_common::t0() + 1.0);
+    sched.handle(Msg::Tick);
+    // Everything off the actor is answered, but the archive's download is held.
+    let fetched = loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("a fetch") {
+            msg @ Msg::Spooled { .. } => break msg,
+            msg => sched.handle(msg),
+        }
+    };
+    let sent = drain(&mut ops);
+    let sid = sent
+        .iter()
+        .find_map(|o| match o {
+            Op::OpenSession { sid, .. } => Some(sid.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("a local session opens: {sent:?}"));
+    assert!(volume_ops(&sent).is_empty(), "{sent:?}");
+    let job = sched.claims.keys().next().cloned().expect("the claim");
+    let replacing: Event = serde_json::from_value(serde_json::json!({
+        "event": "availability", "paused": true, "reason": "replacing",
+    }))
+    .unwrap();
+    sched.handle(Msg::Event {
+        pid: "local".into(),
+        event: replacing,
+    });
+    let sent = drain(&mut ops);
+    assert!(
+        sent.iter()
+            .any(|o| matches!(o, Op::CloseSession { sid: s } if *s == sid)),
+        "closed at once: {sent:?}"
+    );
+    sched.handle(fetched);
+    assert!(!sched.claims.contains_key(&job), "back in the queue");
+    sched.handle(Msg::Event {
+        pid: "local".into(),
+        event: Event::Exit {
+            sid: sid.clone(),
+            returncode: Some(0),
+            unfinished: Some(Vec::new()),
+        },
+    });
+    let sent = drain(&mut ops);
+    assert!(volume_ops(&sent).is_empty(), "{sent:?}");
+    assert!(sched.sessions.is_empty());
+    assert!(sched.failures.is_empty() && sched.strikes.is_empty());
+    assert!(sched.owed.volumes.contains_key(&*job.rel), "still owed");
+}
+
 /// A spool with room for two of [`local_volume_jobs`]' archives, not three. A new
 /// archive may wait for room while the download that filled the one it evicts still
 /// holds it (it lets go just after the fill ends): the wait is long enough for a

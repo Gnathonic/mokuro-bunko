@@ -38,7 +38,7 @@ server:
 |--------|------|---------|-------------|
 | `host` | string | `"0.0.0.0"` | Network interface to bind to. Use `127.0.0.1` for local-only access. The setup's **Add OCR to my Mokuro Reader library**, finished on the server's own computer, sets `127.0.0.1` (or `::1` for a browser at `http://[::1]:…`) unless `MOKURO_HOST`, `MOKURO_SERVER_HOST` or `serve --host` sets it (see [Deployment](deployment.md#first-start)). |
 | `port` | integer | `8080` | TCP port for the server. |
-| `trusted_proxies` | list | `[]` | Networks or addresses of reverse proxies whose `X-Real-IP` / `X-Forwarded-For` are believed. Only a loopback peer (such as the Docker image's own nginx) is trusted without an entry. Add one for a proxy on another host or container, or on the host in front of a published Docker port (the server then sees the Docker gateway address); otherwise every client is counted as the proxy and login rate limits are shared. With `MOKURO_NGINX_ACCEL=1` the bundled nginx already takes the client from `X-Forwarded-For` of private-range proxies. Set as `MOKURO_SERVER_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.5`. |
+| `trusted_proxies` | list | `[]` | Networks or addresses of reverse proxies whose `X-Real-IP` / `X-Forwarded-For` are believed. Only a loopback peer (such as the Docker image's own nginx) is trusted without an entry. Add one for a proxy on another host or container, or on the host in front of a published Docker port (the server then sees the Docker gateway address); otherwise every client is counted as the proxy, and login rate limits and the [sign-ups per address](#registration-modes) are shared. With `MOKURO_NGINX_ACCEL=1` the bundled nginx already takes the client from `X-Forwarded-For` of private-range proxies. Set as `MOKURO_SERVER_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.5`. |
 | `threads` | integer | `0` | Worker threads of the runtime that serves requests, 0-256. `0` means the smaller of the CPU count and 4. Background work (metadata compiles, cache refreshes, thumbnails, OCR control) runs on a separate runtime of two threads and never takes these. Each connected processor costs a socket, not a thread, so this rarely needs raising. Replaces 0.5's `MOKURO_THREADS`. At startup. |
 | `cache_mb` | integer | `32` | Byte budget, in MiB (1-65536), of the in-memory caches: half for WebDAV `Depth: infinity` listings, a quarter for the library index (a soft cap). Raise it for a very large library on a machine with spare RAM, lower it on a tiny host. At startup. |
 | `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`, or choose **Settings → Setup wizard → Host a shared library**. When off, the admin panel shows only library, text recognition and system controls. Turning it on there asks an admin who has no password (a server set up to listen on this computer only) for one first, and sets it in the same step; the switch leaves `host` unchanged. Once readers are enabled, a local admin in a browser can use **Connectivity → Network access** to switch between `127.0.0.1` and all IPv4 interfaces (`0.0.0.0`). The change needs a restart. Custom addresses and launch overrides stay under external control. |
@@ -245,7 +245,10 @@ them.
 - **Where to see it.** The admin panel's storage status and
   `mokuro-bunko library status` show the disk's free space, the space Bunko keeps
   free, its state (`ok`, `low`, `full`, or `unknown` when the disk cannot be
-  measured) and each part's size against its budget. `mokuro-bunko doctor` warns
+  measured) and each part's size against its budget. `outbox_max_gb` limits the
+  uploads that wait to be sent, so only those stand against it. The size of all files
+  in the outbox, with uploaded and refused ones Bunko still keeps, is given beside it
+  by `mokuro-bunko library status` and the storage API. `mokuro-bunko doctor` warns
   when the disk is under the floor or cannot be measured, or when budgets set in
   `config.yaml` add up to more than the disk.
 
@@ -461,6 +464,15 @@ registration:
 | `self` | Open registration - anyone can create an account. |
 | `invite` | Invite codes required. Generate codes via admin panel or CLI. |
 | `approval` | Users can register but admin must approve accounts. |
+
+Without an invite (`self` and `approval`), a client address can open 10 accounts at once
+and one more every 5 minutes, and the whole server 60 at once and one more a minute; past
+that the form asks to try again later (429, with `Retry-After`). Behind a proxy that is
+not in [`trusted_proxies`](#server), all clients count as one address. In `approval` mode
+no more than 100 accounts wait at a time, the ones from before an update included. Then
+nobody can sign up, and the server log says so, until you approve or delete waiting
+accounts in the admin panel (Accounts). If strangers keep filling the list, set
+`mode: invite` meanwhile. Accounts that exist are never removed by this.
 
 #### Signing in: bearer tokens
 
@@ -939,11 +951,18 @@ address (a visitor is one id within such a period only); a day keeps at most 10,
 anonymous visitors apart, the rest count together as `a:other`. A download counts
 toward popularity once most of the file (95 %) was sent that day, so a one-byte range
 probe is no download. If `analytics.sqlite` is damaged (SQLite or its `quick_check`
-says so) it is moved aside as `analytics.sqlite.broken-<time>` and a new one is made
-(the moved file holds raw IPs too, so the hourly upkeep deletes it once it is
-`retention.ip_days` old);
-if it is healthy but cannot be opened (locked by another process, read-only) it is
-left as it is and the analytics are kept in memory for that run. The client
+says so) it is moved aside as `analytics.sqlite.broken-<time>` and a new one is made.
+The server never deletes such a file, which can hold raw IPs older than
+`retention.ip_days`: `mokuro-bunko doctor` lists every file with such a name, with its
+size. The name does not prove where a file came from: check the main file and its `-wal`
+and `-shm` together before you delete any of them.
+0.8.0-beta.3 and earlier do delete them, and anything else with such a name, once
+`retention.ip_days` have passed since the time in the name: move them somewhere else
+before you go back to one of those versions. If `analytics.sqlite` is healthy but cannot
+be opened (locked by another process, read-only) it is left as it is and the analytics
+are kept in memory for that run: most of them for a day or two, whatever the retention
+settings say. The salt is then replaced daily, so an anonymous visitor who comes back
+another day counts as a new one, and Health still names the retention you set. The client
 IP is the one the server resolves, so `server.trusted_proxies` applies. Byte counts
 are response and request **body** bytes (headers and TLS are not counted); behind the
 image's nginx (`MOKURO_NGINX_ACCEL=1`) the archives nginx sends are counted from the
@@ -1104,7 +1123,7 @@ the channel starts an update:
    and fetches its model files with it. When the installed pack is one it opens,
    it loads that one instead and downloads no pack. Nothing installed has changed
    yet.
-3. The switch, once this server's OCR worker has exited (it does a minute after
+3. The switch, once the machine's OCR worker has exited (it does a minute after
    its last volume, and none starts during the switch; still running after 90 s,
    nothing is switched and the update is tried again later): the
    running program is copied aside (`.mokuro-bunko-previous`;
@@ -1212,6 +1231,7 @@ run on this machine.
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
+| `worker_memory_mb` | integer | unset | How many megabytes this server's OCR worker may hold before a fresh one takes over between two volumes (see [Backends](#ocr-backends)). Unset (or `auto`): half of the machine's memory (of the container's limit, in one), but at least 3072 and at most 12288; on Windows at least 10240 and at most 16384, because the memory used on the card counts there. At least 1024; `0`: no limit. `MOKURO_OCR_WORKER_MEMORY_MB` sets it. At startup. | Lower it on a machine that also does other work; raise it if the log shows the worker being replaced over and over. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
 | `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in their configured order (the queue's order unless a measured preset runs them fastest first). | To add OCR layers, change engines, or reorder. See below. |
@@ -1292,6 +1312,24 @@ admin panel's **This server** applies without restarting the server: it
 installs what is missing, then restarts only this server's OCR. The first
 volume after a quiet minute waits for the worker to start and open the
 backend.
+
+A worker that is busy for hours slowly holds more memory than it needs, and
+gives it back only when it exits. So on a queue that never pauses, a worker
+that holds more than `ocr.worker_memory_mb` (and is at least 10 minutes old),
+or that has run 250 OCR sessions and for an hour, is replaced: it takes no new work, finishes the volumes it
+is reading, and exits, and a fresh one goes on with the queue. A benchmark is never cut
+short: the replacement waits for its end. That costs
+one load of the models. The log says so each time (see
+[troubleshooting](troubleshooting.md#this-servers-ocr-worker-holds-x-gb-of-memory)).
+The limit counts the process's own memory, also what the system has moved to swap or
+to the page file, and not the files the system keeps cached for it. What is read:
+
+| System | What counts | Memory on the card |
+|---|---|---|
+| Linux | The process's own and shared memory, swapped memory included (`RssAnon`, `RssShmem` and `VmSwap` in `/proc/<pid>/status`) | Not counted |
+| macOS | The physical footprint ("Memory" in Activity Monitor) | The graphics chip shares the machine's memory, so what the process uses there counts |
+| Windows | The private bytes ("Commit size" in Task Manager's Details) | Counted on an NVIDIA card, so the default limit is higher |
+| Others | Nothing: only the number of sessions counts | |
 
 #### Presets: ready-made sets of layers
 
@@ -1570,12 +1608,13 @@ By volume costs throughput: a machine loads each generation's models again
 for every volume (a session runs one generation), it takes no volume ahead
 of the one it runs, and it runs the rest of a volume even when another
 machine would be faster. A volume waits for its machine through that
-machine's benchmark or hold (a storage hold, an update): the jobs it can run
+machine's benchmark, hold (a storage hold, an update) or the replacement of
+its OCR worker: the jobs it can run
 are offered to no other machine meanwhile, however long the hold lasts. A
 machine that keeps a volume but takes none of its jobs for 10 minutes, while
 not held or benchmarking, gives the volume up.
 
-The archive is downloaded once per volume per machine:
+The archive is normally downloaded once per volume per machine:
 
 - This server's own OCR on a cloud library keeps the volume's spooled archive
   pinned from its first job until its last job ends (or the volume is given
@@ -1585,8 +1624,10 @@ The archive is downloaded once per volume per machine:
   the library asks it to (`processor.archive_memory_mb` holds it, or the
   processor's storage), until the library no longer runs the volume there
   (it says so with each job it sends), the connection ends, or 6 hours pass
-  with no job of the volume. A copy makes way for a new download that has
-  no room without it. Only a job that finished keeps its copy. Older
+  with no job of the volume. The copy belongs to the process that runs the OCR:
+  when that process is [replaced](#ocr-backends), or leaves after a minute without work,
+  the archive is downloaded again for the volume's next job. A copy also makes way for
+  a new download that has no room without it. Only a job that finished keeps its copy. Older
   processors download the archive for each job.
 
 The queue page, the reader's queue file and the ETAs follow the order: by
@@ -2177,9 +2218,17 @@ while that runs.
 | `processor.public_name` | unset | What queue-page visitors see; unset, they see "machine 1", "machine 2"…. At most 64 characters. |
 | `processor.max_sessions` | `1` | How many OCR pipelines this machine runs at once: one per card is the rule, like `ocr.concurrency`. |
 | `processor.storage` | `$XDG_DATA_HOME/mokuro-bunko-processor` (`~/.local/share/...`) on Linux and macOS, `%LOCALAPPDATA%\mokuro-bunko-processor` on Windows | Logs, working directories, archives too big for memory, the status file, the downloaded OCR models (`<storage>/models`, several GB), the backend pack (`<storage>/backends`) and update state. One per processor; a second processor on the same storage refuses to start. |
-| `processor.archive_memory_mb` | `2048` | RAM for the archives being read and the one on deck, shared by every session (in-memory files on Linux), and, when the library takes work [by volume](#queue-order-by-generation-or-by-volume), the copy of a volume's archive kept for its next job; an archive that does not fit goes to `storage`. `0` keeps every archive on disk. Other platforms always use `storage`. |
+| `processor.archive_memory_mb` | `2048` | RAM for the archives being read and the one on deck, shared by every session (in-memory files on Linux), and, when the library takes work [by volume](#queue-order-by-generation-or-by-volume), the copy of a volume's archive kept for its next job (until the OCR worker is replaced or leaves after a quiet minute); an archive that does not fit goes to `storage`. `0` keeps every archive on disk. Other platforms always use `storage`. |
+| `processor.worker_memory_mb` | unset | How many megabytes this machine's OCR worker may hold before a fresh one takes over between two volumes. As `ocr.worker_memory_mb` on a library server (see [OCR](#ocr)): unset or `auto` is half of the machine's memory, from 3072 to 12288 (on Windows from 10240 to 16384); `0` is no limit. |
 | `processor.auto_update` | `true` | On by default. Follow the library: when it reports a newer version, finish the running volume, install exactly the library's release and restart (never a downgrade). Set `false` to update the machine yourself. Docker and package-managed installs never update themselves. See [Automatic updates](#automatic-updates). |
 | `update.manifest_url`, `update.public_key` | GitHub latest, empty | A mirror or fork's latest `release.json`, and its signing key (from this file only; logged loudly). Used by `auto_update` and by the processor's OCR backend pack downloads. |
+
+The processor reads the volumes in a process of its own, its OCR worker
+(`mokuro-bunko ocr-worker`), as a library server does (see
+[Backends](#ocr-backends)): it starts with each connection and whenever there is
+work, exits a minute after the last volume, and is replaced when it holds too much
+memory. Meanwhile the library's list of processors shows "Replacing OCR worker" for
+that machine (a library older than the processor shows it as paused by its owner).
 
 A 0.5 `ocr:` section in the file (`ocr.backend` chose a torch build) is
 accepted and ignored. The processor uses every device its backend pack and
@@ -2295,6 +2344,21 @@ not during a full sync, not while it waits for removals to be confirmed, not whi
 another Bunko holds the library. A pass held back that way looks again a minute
 later, and keeps doing so until the library is back in step.
 
+A file that cannot be written is logged once for each kind of failure, and again every
+6 hours while it lasts. It is tried again after 5 seconds, then after twice as long each
+time, up to the 6-hour rescan; any other pass over the whole library tries it at once,
+but only these retries make the wait longer. A library root that cannot be read is
+logged the same way and tried again every 5 seconds: a pass that cannot list it does no
+other work.
+
+Repaired permissions, freed disk space and a file another program let go of are no
+change Bunko can see: after a long failure they may take up to 6 hours to be noticed. A
+change at the top of the library (a series folder added, removed or renamed), a metadata
+update that writes the file, a restart, or the retry when it is due ends the wait. A
+change inside the series ends it only while that series still has volumes. While such a
+retry is due, finished OCR jobs stay in the queue files of all series, shown as
+finishing.
+
 Each volume entry may also carry `mokuro_size`/`mokuro_modified` and
 `cover_size`/`cover_modified`: the byte size and integer epoch-second mtime of the
 `.mokuro` sidecar and the cover `.webp`, taken from a plain filesystem stat when the
@@ -2391,6 +2455,7 @@ Other variables:
 | `MOKURO_PROCESSOR_PASSWORD` | — | The processor's password; overrides `library.password` and `password_file`. |
 | `MOKURO_DEBUG` | unset | Any value but empty/`0`/`false`: one line per request on stderr (`[REQUEST] METHOD path -> status (seconds)`), as in 0.5.2. |
 | `MOKURO_OCR_INSTALL_FROM` | unset | `ocr.install_from`: a folder the OCR backend pack is installed from instead of the release (see [OCR](#ocr)). |
+| `MOKURO_OCR_WORKER_MEMORY_MB` | unset | `ocr.worker_memory_mb`: the most memory this server's OCR worker may hold (see [OCR](#ocr)). A processor has `processor.worker_memory_mb` instead. |
 | `MOKURO_OCR_AUTO_INSTALL` | `true` | `false`: `serve` / `processor serve` never install a missing OCR backend by themselves (anywhere, not only in Docker); the missing backend is a problem with an Install button (dashboard, admin panel), or run `mokuro-bunko install-ocr`. The setup wizard's own install still runs: it is asked for. 0.5.2's `OCR_AUTO_INSTALL=true` also keeps it on; `OCR_AUTO_INSTALL=false` is ignored. |
 
 The 0.5 variables `MOKURO_THREADS` (use `MOKURO_SERVER_THREADS`), `MOKURO_EFT_TRACE`,
@@ -2484,6 +2549,8 @@ location /bunko/ {
     proxy_set_header X-Forwarded-Proto $scheme;
     client_max_body_size 0;
     proxy_request_buffering off;
+    # Or a slow client loses a volume over 1 GiB.
+    proxy_buffering off;
 }
 ```
 

@@ -121,7 +121,7 @@ pub struct PropfindCache {
     cfg: CacheConfig,
     roots: Roots,
     state: Mutex<State>,
-    flights: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    flights: Flights,
     runtime: Option<Handle>,
     /// Listings generated at once for requests (cache fills and live Depth: 1 walks).
     /// Each holds a directory's member list plus its compressed output; without a bound,
@@ -316,6 +316,68 @@ fn compress_identity(body: impl FnOnce(&mut dyn FnMut(&str))) -> Option<LiveIden
     }
 }
 
+/// The listings being generated, by key: requests for one listing take turns, so the
+/// first generates it and the rest find it cached. One that could not be cached (the
+/// library changed meanwhile) helps nobody who waits: its entry goes at once
+/// ([`Flight::retire`]), and whoever comes later does not stand behind them.
+type Flights = Mutex<HashMap<String, Turns>>;
+
+#[derive(Default)]
+struct Turns {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The requests in it, counted under the map's lock.
+    here: usize,
+}
+
+/// One request's part in a [`Flights`] entry. The last to leave takes the entry with it,
+/// also when its request is given up while it waits. The entry under the key can be a
+/// later one than this request's: only its own is counted down or taken.
+struct Flight<'a> {
+    flights: &'a Flights,
+    key: &'a str,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<'a> Flight<'a> {
+    fn join(flights: &'a Flights, key: &'a str) -> Self {
+        let mut map = flights.lock();
+        let turns = map.entry(key.to_string()).or_default();
+        turns.here += 1;
+        let turn = turns.turn.clone();
+        Self { flights, key, turn }
+    }
+
+    fn leave(&self) {
+        let mut map = self.flights.lock();
+        if let Some(turns) = map.get_mut(self.key)
+            && Arc::ptr_eq(&turns.turn, &self.turn)
+        {
+            turns.here -= 1;
+            if turns.here == 0 {
+                map.remove(self.key);
+            }
+        }
+    }
+
+    /// Take the entry out while others still wait in it: they go on taking turns among
+    /// themselves, and the next to come starts a new one.
+    fn retire(&self) {
+        let mut map = self.flights.lock();
+        if map
+            .get(self.key)
+            .is_some_and(|turns| Arc::ptr_eq(&turns.turn, &self.turn))
+        {
+            map.remove(self.key);
+        }
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
 /// A cache answer, before per-user injection.
 pub(crate) struct Hit {
     entry: Entry,
@@ -413,14 +475,15 @@ impl PropfindCache {
         }
     }
 
-    fn insert(&self, key: &str, mut entry: Entry, epoch: u64) {
+    /// Whether the entry was taken.
+    fn insert(&self, key: &str, mut entry: Entry, epoch: u64) -> bool {
         let mut st = self.state.lock();
         if st.stopped || st.epoch != epoch {
-            return; // an invalidation raced this generation: it may predate the write
+            return false; // an invalidation raced this generation: it may predate the write
         }
         let size = entry.byte_len();
         if size > self.cfg.budget_bytes {
-            return;
+            return false;
         }
         if let Some(old) = st.entries.remove(key) {
             st.bytes -= old.byte_len();
@@ -444,6 +507,7 @@ impl PropfindCache {
         entry.last_used = st.tick;
         st.bytes += size;
         st.entries.insert(key.to_string(), entry);
+        true
     }
 
     /// Look the key up, generating it when absent or past `stale_ttl`; `None` when the
@@ -452,13 +516,8 @@ impl PropfindCache {
         if let Some(hit) = self.lookup_fresh(key) {
             return Some(hit);
         }
-        let flight = self
-            .flights
-            .lock()
-            .entry(key.to_string())
-            .or_default()
-            .clone();
-        let _guard = flight.lock().await;
+        let flight = Flight::join(&self.flights, key);
+        let _turn = flight.turn.lock().await;
         if let Some(hit) = self.lookup_fresh(key) {
             return Some(hit);
         }
@@ -473,10 +532,12 @@ impl PropfindCache {
         .await
         .ok()
         .flatten();
-        if let Some(e) = &entry {
-            self.insert(key, e.clone(), epoch);
+        let cached = entry
+            .as_ref()
+            .is_some_and(|e| self.insert(key, e.clone(), epoch));
+        if !cached {
+            flight.retire();
         }
-        self.flights.lock().remove(key);
         entry.map(|entry| Hit { entry })
     }
 
@@ -879,6 +940,127 @@ mod tests {
             wrong.len(),
             &wrong[..wrong.len().min(6)]
         );
+    }
+
+    /// A request given up while its listing waits or is made leaves no entry behind,
+    /// and the requests that wait beside it still take turns.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn a_listing_given_up_leaves_no_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["library/a", "library/b", "users"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let roots = Roots {
+            library: dir.path().join("library"),
+            users: dir.path().join("users"),
+            history: Default::default(),
+        };
+        let cache = PropfindCache::new(CacheConfig::default(), roots);
+        let slots = cache.slots.available_permits() as u32;
+        for rounds in [1, 3] {
+            let held = cache.slots.clone().acquire_many_owned(slots).await.unwrap();
+            for _ in 0..rounds {
+                for key in ["/mokuro-reader/a", "/mokuro-reader/b"] {
+                    let mut first = Box::pin(cache.get(key));
+                    let mut second = Box::pin(cache.get(key));
+                    assert!(futures_util::poll!(&mut first).is_pending());
+                    assert!(futures_util::poll!(&mut second).is_pending());
+                    drop(first);
+                    assert_eq!(cache.flights.lock().len(), 1, "one still waits");
+                    drop(second);
+                    assert_eq!(cache.flights.lock().len(), 0);
+                }
+            }
+            drop(held);
+            assert!(cache.get("/mokuro-reader").await.is_some());
+            assert_eq!(cache.flights.lock().len(), 0);
+        }
+    }
+
+    /// The last two leave together: the second is out of the map before the first has let
+    /// go of what it holds. One that joins between them still finds the entry.
+    #[test]
+    fn two_that_leave_a_listing_together_leave_no_flight() {
+        let flights = Flights::default();
+        let join = || Flight::join(&flights, "/a");
+        let (first, second) = (join(), join());
+        // As if neither had let go of it yet.
+        let held = [first.turn.clone(), second.turn.clone()];
+        drop(first);
+        let third = join();
+        assert!(Arc::ptr_eq(&held[0], &third.turn));
+        drop(second);
+        assert_eq!(flights.lock().len(), 1, "the third still waits");
+        drop(third);
+        assert_eq!(flights.lock().len(), 0);
+    }
+
+    /// While library writes keep a listing from being cached, whoever comes after one
+    /// that was refused starts a new flight and generates beside those who still wait in
+    /// the old one, and neither flight takes or leaves the other's entry.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_listing_that_was_not_cached_holds_up_nobody_who_comes_later() {
+        // The one blocking thread is held when a listing must not get done yet.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let hold = || {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            runtime.spawn_blocking(move || held.recv());
+            release
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["library/a", "users"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let roots = Roots {
+            library: dir.path().join("library"),
+            users: dir.path().join("users"),
+            history: Default::default(),
+        };
+        let key = "/mokuro-reader/a";
+        runtime.block_on(async {
+            let cache = PropfindCache::new(CacheConfig::default(), roots);
+            let here = || cache.flights.lock().get(key).map(|turns| turns.here);
+            let generating = || GENERATION_SLOTS - cache.slots.available_permits();
+
+            let release = hold();
+            let mut first = Box::pin(cache.get(key));
+            let mut second = Box::pin(cache.get(key));
+            let mut third = Box::pin(cache.get(key));
+            for waits in [&mut first, &mut second, &mut third] {
+                assert!(futures_util::poll!(waits).is_pending());
+            }
+            assert_eq!((here(), generating()), (Some(3), 1));
+            // A library write while the first is made: it is answered, not cached.
+            cache.invalidate_paths(&["/mokuro-reader/b".to_string()]);
+            drop(release);
+            assert!(first.await.is_some());
+            assert_eq!(here(), None, "two still wait, and nobody joins them");
+
+            let release = hold();
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let mut later = Box::pin(cache.get(key));
+            let mut last = Box::pin(cache.get(key));
+            assert!(futures_util::poll!(&mut later).is_pending());
+            assert!(futures_util::poll!(&mut last).is_pending());
+            assert_eq!((here(), generating()), (Some(2), 2), "side by side");
+            // The old flight's end, one given up and one refused, is not the new one's.
+            drop(third);
+            assert_eq!(here(), Some(2));
+            cache.invalidate_paths(&["/mokuro-reader/b".to_string()]);
+            drop(release);
+            assert!(second.await.is_some());
+            assert_eq!(here(), Some(2));
+            assert!(later.await.is_some());
+            assert_eq!(here(), None);
+            assert!(last.await.is_some());
+            assert_eq!((here(), generating()), (None, 0));
+            assert!(cache.lookup_fresh(key).is_some(), "the last one is cached");
+        });
     }
 }
 

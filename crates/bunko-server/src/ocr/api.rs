@@ -16,6 +16,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_
 use axum::extract::{FromRef, Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
+use bunko_core::BodyStalled;
 use bunko_proto::{
     ACCOUNT_RECHECK_SECONDS, Event, HEADER_RESULT_NAME, HEADER_RESULT_SHA256, HEARTBEAT_SECONDS,
     MAX_REGISTER_BODY_BYTES, MAX_RESULT_BYTES, Op, SILENCE_SECONDS, valid_id,
@@ -135,6 +136,7 @@ async fn register(State(ocr): State<OcrControl>, ctx: RequestCtx, req: Request) 
     }
     let body = match axum::body::to_bytes(req.into_body(), MAX_REGISTER_BODY_BYTES).await {
         Ok(b) => b,
+        Err(e) if BodyStalled::caused(&e) => return error(408, "the registration stalled"),
         Err(_) => return error(400, "registration body too large"),
     };
     if body.is_empty() {
@@ -547,6 +549,11 @@ async fn result_upload(
             Ok(c) => c,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&part).await;
+                // The listener's own limit is as long as the one above, and may be the
+                // first seen: the same answer, which the processor tries again after.
+                if BodyStalled::caused(&e) {
+                    return error(408, "the upload stalled");
+                }
                 return error(400, format!("the upload was cut short: {e}"));
             }
         };

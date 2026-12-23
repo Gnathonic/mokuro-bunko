@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 
 use bunko_torch::abi::{
     self, BT_ABI_VERSION, BT_OK, BtCrop, CharsRead, DetectBlocksFn, DetectOut, DevicesReport,
-    InitConfig, LoadInfo, LoadOptions, PACK_JSON, PackManifest, ReadCharsFn,
+    InitConfig, LiveObjects, LiveObjectsFn, LoadInfo, LoadOptions, PACK_JSON, PackManifest,
+    ReadCharsFn,
 };
+
+use super::lasting;
 
 /// Why a pack could not be used.
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +74,8 @@ struct Api {
     read_chars: Option<ReadCharsFn>,
     /// `bt_detect_blocks`, optional: packs before 0.8 lack it.
     detect_blocks: Option<DetectBlocksFn>,
+    /// `bt_live_objects`, optional: packs before 0.8.0-beta.4 lack it.
+    live_objects: Option<LiveObjectsFn>,
 }
 
 /// An opened backend pack.
@@ -437,6 +442,9 @@ impl Pack {
                 detect_blocks: sym(abi::symbols::DETECT_BLOCKS)
                     .ok()
                     .map(|p| std::mem::transmute::<*const c_void, DetectBlocksFn>(p)),
+                live_objects: sym(abi::symbols::LIVE_OBJECTS)
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, LiveObjectsFn>(p)),
             }
         };
         let gpu_archs = manifest.requires.gpu_archs.clone();
@@ -508,6 +516,23 @@ impl Pack {
         Ok(report)
     }
 
+    /// `bt_live_objects`: what the engines loaded now hold in the pack; all 0 when none
+    /// is. `None` for a pack before 0.8.0-beta.4, which does not count.
+    pub fn live_objects(&self) -> Option<Result<LiveObjects, String>> {
+        let live_objects = self.api.live_objects?;
+        let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: out pointers.
+        let status = unsafe { live_objects(&mut out, &mut err) };
+        let out = take(self.api.free_str, out);
+        let err = take(self.api.free_str, err);
+        Some(if status == BT_OK {
+            serde_json::from_str(&out.unwrap_or_default())
+                .map_err(|e| format!("bt_live_objects: {e}"))
+        } else {
+            Err(err.unwrap_or_else(|| format!("bt_live_objects: status {status}")))
+        })
+    }
+
     /// `bt_load`: a handle owned by the returned [`Loaded`].
     pub fn load(
         &self,
@@ -523,25 +548,33 @@ impl Pack {
         let dev_c = cstring(device, "device")?;
         let opts = serde_json::to_string(opts).map_err(|e| e.to_string())?;
         let opts_c = cstring(&opts, "options")?;
-        let mut err = std::ptr::null_mut();
-        // SAFETY: valid NUL-terminated strings that outlive the call.
-        let h = unsafe {
-            (self.api.load)(
-                engine_c.as_ptr(),
-                dir_c.as_ptr(),
-                prec_c.as_ptr(),
-                dev_c.as_ptr(),
-                opts_c.as_ptr(),
-                &mut err,
-            )
+        let lasting = lasting::needed(&self.manifest.variant, device);
+        let load = || {
+            let mut err = std::ptr::null_mut();
+            // SAFETY: valid NUL-terminated strings that outlive the call.
+            let h = unsafe {
+                (self.api.load)(
+                    engine_c.as_ptr(),
+                    dir_c.as_ptr(),
+                    prec_c.as_ptr(),
+                    dev_c.as_ptr(),
+                    opts_c.as_ptr(),
+                    &mut err,
+                )
+            };
+            let err = take(self.api.free_str, err);
+            // A handle may go from thread to thread (`Loaded` is `Send`), a pointer may not.
+            (h.expose_provenance(), err)
         };
-        let err = take(self.api.free_str, err);
+        let (h, err) = if lasting { lasting::run(load) } else { load() };
+        let h: *mut c_void = std::ptr::with_exposed_provenance_mut(h);
         if h.is_null() {
             return Err(err.unwrap_or_else(|| "bt_load failed".into()));
         }
         let loaded = Loaded {
             api: self.api,
             handle: h,
+            lasting,
         };
         Ok(loaded)
     }
@@ -552,6 +585,8 @@ impl Pack {
 pub struct Loaded {
     api: Api,
     handle: *mut c_void,
+    /// Its calls run on [`lasting`] threads ([`lasting::needed`]).
+    lasting: bool,
 }
 
 // SAFETY: the ABI makes a handle usable from any thread, concurrently for `bt_read`;
@@ -567,6 +602,11 @@ impl Drop for Loaded {
 }
 
 impl Loaded {
+    /// A call that runs the model, on a [`lasting`] thread where it needs one.
+    fn call<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        if self.lasting { lasting::run(f) } else { f() }
+    }
+
     pub fn info(&self) -> Result<LoadInfo, String> {
         let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: live handle, out pointers.
@@ -581,6 +621,14 @@ impl Loaded {
 
     /// `bt_read`: one text per crop. `crops` are `(rgb bytes, width, height)`.
     pub fn read(
+        &self,
+        crops: &[(&[u8], u32, u32)],
+        caps: Option<&[u32]>,
+    ) -> Result<Vec<String>, String> {
+        self.call(|| self.read_here(crops, caps))
+    }
+
+    fn read_here(
         &self,
         crops: &[(&[u8], u32, u32)],
         caps: Option<&[u32]>,
@@ -625,6 +673,10 @@ impl Loaded {
     /// characters' boxes). `crops` are `(rgb bytes, width, height)`; an empty crop reads
     /// `""` in its place.
     pub fn read_chars(&self, crops: &[(&[u8], u32, u32)]) -> Result<Vec<CharsRead>, String> {
+        self.call(|| self.read_chars_here(crops))
+    }
+
+    fn read_chars_here(&self, crops: &[(&[u8], u32, u32)]) -> Result<Vec<CharsRead>, String> {
         let Some(read_chars) = self.api.read_chars else {
             return Err("the OCR backend pack predates GPU text-box reading".into());
         };
@@ -656,6 +708,14 @@ impl Loaded {
     /// `canvases` are `(rgb bytes, width, height)`, letterboxed pages whose sides are
     /// positive multiples of 32, at most 640 (the library refuses any other).
     pub fn detect_blocks(
+        &self,
+        canvases: &[(&[u8], u32, u32)],
+        min_score: f32,
+    ) -> Result<Vec<DetectOut>, String> {
+        self.call(|| self.detect_blocks_here(canvases, min_score))
+    }
+
+    fn detect_blocks_here(
         &self,
         canvases: &[(&[u8], u32, u32)],
         min_score: f32,

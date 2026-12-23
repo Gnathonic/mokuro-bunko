@@ -466,6 +466,7 @@ mod tests {
         a.event(&Event::Exit {
             sid: "s".into(),
             returncode: Some(0),
+            unfinished: None,
         });
         assert_eq!(a.sessions(), 0);
     }

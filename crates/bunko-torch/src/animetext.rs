@@ -171,8 +171,7 @@ impl TorchAnimeText {
                 )));
             }
         };
-        let host = t
-            .to_device(tch::Device::Cpu)
+        let host = crate::copies::to_device(t, tch::Device::Cpu)
             .to_kind(Kind::Float)
             .reshape([-1]);
         let data = Vec::<f32>::try_from(&host).map_err(|e| TorchError::Run(e.to_string()))?;

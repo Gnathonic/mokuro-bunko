@@ -883,3 +883,30 @@ async fn copy_or_move_onto_itself_by_another_spelling_is_refused() {
     assert_eq!(r.code(), 201);
     assert_eq!(std::fs::read(dir.join("B/x.cbz")).unwrap(), b"PK-x");
 }
+
+const LOCK_VOL: &str = "/mokuro-reader/series/vol1.cbz";
+
+const SHARED_LOCK: &str = r#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>OWNER</D:owner></D:lockinfo>"#;
+
+#[tokio::test]
+async fn a_lock_ends_and_no_account_takes_every_place() {
+    let env = Env::new();
+    let lock = |user: &'static str, owner: String| {
+        let body = SHARED_LOCK.replace("OWNER", &owner);
+        let env = &env;
+        async move {
+            let headers = [("depth", "0"), ("timeout", "Infinite")];
+            env.req(Some(user), "LOCK", LOCK_VOL, &headers, body.as_bytes())
+                .await
+        }
+    };
+    let long = lock("admin", "&amp;".repeat(2000)).await;
+    assert_eq!(long.code(), 400, "{}", long.text());
+    for n in 0..100 {
+        let r = lock("admin", "me".into()).await;
+        assert_eq!(r.code(), 200, "{n}: {}", r.text());
+        assert!(!r.text().contains("Infinite"), "{}", r.text());
+    }
+    assert_eq!(lock("admin", "me".into()).await.code(), 507);
+    assert_eq!(lock("editor", "me".into()).await.code(), 200);
+}
