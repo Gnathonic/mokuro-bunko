@@ -9,8 +9,11 @@
 //! serves the generated document, and a write of any answers 405, on a local library as
 //! on a cloud one (where the store lists the file). Bunko's other control file at the
 //! library root, the cloud lease marker `.mokuro-bunko.json`, is written by the lease
-//! only: every write of it, in any spelling, answers 403 for every account, as a cloud
-//! store refuses it, so a local library holds none a client made either.
+//! only: every write of it, in any spelling and any folder
+//! ([`bunko_core::names::is_marker_name`]), answers 403 for every account, as a cloud
+//! store refuses it, so a local library holds none a client made either. Bunko reads it
+//! from the store; over HTTP a read of it, or a COPY or MOVE from it, is answered as for
+//! a file that is not there, and no listing shows it (`bunko_dav`).
 //!
 //! The same middleware serves the queue file v2 of each series,
 //! `/mokuro-reader/<series>/.mokuro-series-queue.json` ([`super::series_queue`]), in
@@ -359,17 +362,17 @@ pub fn is_queue_file(path: &str) -> bool {
     root_name(path).is_some_and(|n| bunko_core::names::is_fixed_name(&n, QUEUE_FILE_NAME))
 }
 
-/// Whether `path` (decoded) is the cloud lease marker, in any spelling the filename
-/// fold joins with `.mokuro-bunko.json`.
+/// Whether `path` (decoded) names a cloud lease marker, at the library root or in a
+/// folder below it ([`bunko_core::names::is_marker_name`]).
 pub fn is_marker_file(path: &str) -> bool {
-    root_name(path)
-        .is_some_and(|n| bunko_core::names::is_fixed_name(&n, bunko_remote::status::MARKER_NAME))
+    matches!(segments(path)[..], ["mokuro-reader", .., name]
+        if bunko_core::names::is_marker_name(name))
 }
 
 /// The refusals, decided before authentication: any write to the queue file in any
 /// spelling, and a MOVE/COPY whose Destination is it (405); any write to the lease
-/// marker in any spelling, a MOVE of it, and a MOVE/COPY onto it (403). None: not this
-/// module's request.
+/// marker in any spelling, and a MOVE/COPY onto it (403). None: not this module's
+/// request.
 pub fn refusal(method: &Method, path: &str, destination: Option<&str>) -> Option<Response> {
     let m = method.as_str();
     if m == "MOVE" || m == "COPY" {
@@ -391,7 +394,7 @@ pub fn refusal(method: &Method, path: &str, destination: Option<&str>) -> Option
     if series_queue_folder(path).is_some() && !read && m != "PROPFIND" {
         return Some(not_allowed());
     }
-    if is_marker_file(path) && !read && m != "PROPFIND" && m != "COPY" {
+    if is_marker_file(path) && !read && !matches!(m, "PROPFIND" | "COPY" | "MOVE") {
         return Some(marker_refused());
     }
     None

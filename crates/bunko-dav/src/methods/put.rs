@@ -22,6 +22,7 @@ use crate::resource::{FileKind, Resource, Stat};
 use crate::response::{self, DavError, Resp};
 use crate::upload::{self, Rejection, Staging, Stored};
 use crate::{Inner, paths};
+use bunko_core::Role;
 use bunko_core::reader_tree::{self, HistoryShape};
 
 enum PutError {
@@ -48,39 +49,56 @@ pub(crate) async fn put(inner: &Arc<Inner>, req: &Req, body: Body) -> Resp {
     let verdict = crate::put_gives_verdict(&req.path);
     let result = put_inner(inner, req, body).await;
     match &result {
-        Err(PutError::Rejected(rej)) if rej.status >= 500 => {
-            super::log_server_error(req, rej.status, &rej.detail)
+        Err(PutError::Rejected(rej)) if rej.status >= 500 || rej.cause.is_some() => {
+            super::log_server_error(req, rej.status, &rej.log_text())
         }
-        Err(PutError::Dav(e)) if e.status.is_server_error() => {
-            super::log_server_error(req, e.status.as_u16(), &e.context)
+        Err(PutError::Dav(e)) if e.status.is_server_error() || e.cause.is_some() => {
+            super::log_server_error(req, e.status.as_u16(), &e.log_text())
         }
         _ => {}
     }
+    let role = req.ctx.role;
     let mut resp = match result {
         Ok(resp) => resp,
-        Err(PutError::Rejected(rej)) if verdict => failure_response(&rej),
+        Err(PutError::Rejected(rej)) if verdict => failure_response_for(rej, role),
         Err(PutError::Rejected(rej)) => {
+            let (rej, own) = rej.said_to(role);
             let mut resp = response::status_page(
                 StatusCode::from_u16(rej.status).unwrap_or(crate::SERVER_ERROR),
                 &rej.detail,
             );
             set_retry_after(&mut resp, rej.retry_after);
+            if own {
+                response::set_no_store(&mut resp);
+            }
             resp
         }
         Err(PutError::Dav(e)) if verdict => {
             let (status, reason, detail, retry) = upload::failure_for_status(e.status.as_u16());
-            failure_response(&Rejection {
+            let rej = Rejection {
                 status,
                 reason,
                 detail,
                 retry,
                 retry_after: e.retry_after,
-            })
+                cause: e.cause,
+            };
+            failure_response_for(rej, role)
         }
-        Err(PutError::Dav(e)) => e.into_response(),
+        Err(PutError::Dav(e)) => e.into_response_for(role),
     };
     if req.path.to_lowercase().ends_with(".cbz") {
         response::set_header(&mut resp, "x-mokuro-put", "verified");
+    }
+    resp
+}
+
+/// [`failure_response`] as `role` reads it ([`Rejection::said_to`]).
+fn failure_response_for(rej: Rejection, role: Role) -> Resp {
+    let (rej, own) = rej.said_to(role);
+    let mut resp = failure_response(&rej);
+    if own {
+        response::set_no_store(&mut resp);
     }
     resp
 }
@@ -470,6 +488,7 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
                     detail,
                     retry: true,
                     retry_after: None,
+                    cause: None,
                 }
                 .into());
             }
@@ -722,6 +741,20 @@ mod tests {
     use futures_util::Stream;
     use http::Request;
     use parking_lot::Mutex;
+
+    /// An upload's answer that says the store's own message (an admin's) is kept by no
+    /// cache.
+    #[test]
+    fn an_answer_with_the_stores_own_message_is_not_cached() {
+        use bunko_core::Role;
+        for role in [Role::Uploader, Role::Editor, Role::Admin] {
+            let rej = crate::upload::Rejection::from_io(&io::Error::other("own"), "x");
+            let resp = super::failure_response_for(rej, role);
+            let cache = resp.headers().get("cache-control");
+            let kept_out = cache.is_some_and(|v| v == "no-store");
+            assert_eq!(kept_out, role == Role::Admin, "{role:?}");
+        }
+    }
 
     type StatHook = Box<dyn FnOnce(&Path) + Send>;
 

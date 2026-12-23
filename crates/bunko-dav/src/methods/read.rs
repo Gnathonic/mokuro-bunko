@@ -341,9 +341,11 @@ fn local_stream_capacity(len: u64) -> usize {
 /// file changed behind the index a 503 retry ([`DavError::from_read_io`], never 412).
 fn read_error(e: std::io::Error) -> DavError {
     match bunko_store::classify(&e) {
-        bunko_store::ErrorClass::NotFound | bunko_store::ErrorClass::Other => {
-            DavError::new(StatusCode::NOT_FOUND, e.to_string())
-        }
+        bunko_store::ErrorClass::NotFound | bunko_store::ErrorClass::Other => DavError::of_store(
+            StatusCode::NOT_FOUND,
+            "the library storage could not read this file",
+            &e,
+        ),
         _ => DavError::from_read_io(&e),
     }
 }
@@ -779,7 +781,25 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
     use tokio_util::io::ReaderStream;
 
-    use super::local_stream_capacity;
+    use super::{local_stream_capacity, read_error};
+
+    /// A file that cannot be read is answered 404 with a fixed text; the store's own
+    /// message, or the operating system's, is the cause.
+    #[test]
+    fn a_failed_read_answers_with_a_fixed_text() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::Other] {
+            let own = "the store's own words (E42)";
+            let e = read_error(io::Error::new(kind, own));
+            assert_eq!(e.status.as_u16(), 404);
+            assert_eq!(e.context, "the library storage could not read this file");
+            assert_eq!(e.cause.as_deref(), Some(own));
+        }
+        let gone = || io::Error::from_raw_os_error(2);
+        let e = read_error(gone());
+        assert_eq!(e.status.as_u16(), 404);
+        assert_eq!(e.context, "the library storage could not read this file");
+        assert_eq!(e.cause, Some(gone().to_string()));
+    }
 
     /// Fault-injecting `AsyncRead` for S9: counts polls, optionally fails on the first
     /// read, or yields short chunks / early EOF.

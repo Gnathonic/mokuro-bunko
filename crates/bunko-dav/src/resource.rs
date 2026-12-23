@@ -519,7 +519,7 @@ impl Roots {
                     ));
                 }
                 let phys = self.library_member(&self.library, &rel)?;
-                if !self.listed_as_spelled(&phys) {
+                if self.is_marker(&phys) || !self.listed_as_spelled(&phys) {
                     return None;
                 }
                 let meta = fs::metadata(&phys).ok()?;
@@ -545,6 +545,16 @@ impl Roots {
             Some(rel) => crate::path_case::reachable_as_spelled(&self.library, &rel, true),
             None => true,
         }
+    }
+
+    /// Is `phys` a library's marker file ([`bunko_core::names::is_marker_name`]), at the
+    /// library root or in a folder that was a library itself? No request finds it and no
+    /// listing shows it.
+    fn is_marker(&self, phys: &Path) -> bool {
+        phys.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(bunko_core::names::is_marker_name)
+            && phys.starts_with(&self.library)
     }
 
     /// The library path `rel` as a personal correction (D27): its name reads as an
@@ -1043,6 +1053,9 @@ impl Roots {
                 continue;
             }
             let phys = entry.path();
+            if self.is_marker(&phys) {
+                continue;
+            }
             // Follow symlinks for the stat, as 0.5.2's DirEntry did; a dangling link is
             // skipped (0.5.2 listed it with no properties). Otherwise the entry's own
             // metadata saves a lookup (a remote store's listing carries it; on Unix it

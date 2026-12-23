@@ -50,7 +50,7 @@ use crate::backend::{
 // ---- the marker ---------------------------------------------------------------
 
 /// The marker's file name, in the merged `mokuro-reader` root.
-pub const MARKER_NAME: &str = ".mokuro-bunko.json";
+pub const MARKER_NAME: &str = bunko_core::names::MARKER_FILE;
 /// `kind` of every Bunko marker.
 pub const MARKER_KIND: &str = "mokuro-bunko";
 /// The marker format's `version`.

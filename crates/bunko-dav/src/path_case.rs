@@ -835,6 +835,10 @@ fn resolve(base: &Path, relative: &str, keep: Option<&str>, top_reserved: bool) 
     let mut resolved: Vec<String> = Vec::new();
     for (position, &index) in named.iter().enumerate() {
         let part = parts[index].clone();
+        // A library's marker file is there for no request: its name stays as sent.
+        if top_reserved && bunko_core::names::is_marker_name(&part) {
+            break;
+        }
         let Some(on_disk) = on_disk_name(&parent, &part, top_reserved && position == 0) else {
             break;
         };
