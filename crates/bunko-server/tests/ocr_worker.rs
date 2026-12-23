@@ -1242,7 +1242,14 @@ async fn a_benchmark_sent_as_the_worker_is_replaced_runs() {
     };
     assert_eq!(done["state"], "done", "{done}");
     env.until_installed(&["A/V1.mokuro", "A/V2.mokuro"]).await;
-    assert!(env.spawner.spawned() >= 2, "{}", env.spawner.spawned());
+    // The worker past its limit goes, also when it read both itself (the scheduler may hand
+    // them out between the benchmark's result and its end), and the next volume is a new
+    // one's.
+    env.until_gone(1).await;
+    let had = env.spawner.spawned();
+    env.arrive("A/V3.cbz", 3);
+    env.until_installed(&["A/V3.mokuro"]).await;
+    assert!(env.spawner.spawned() > had, "{had}");
     env.stop().await;
 }
 
