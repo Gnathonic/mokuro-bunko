@@ -8,8 +8,8 @@
 
 use super::AccountsDeps;
 use super::util::{
-    Client, JsonBody, blocking, db_failed, json_error, json_response, limited_message,
-    parse_object, read_body, serve_page_text_errors, str_field,
+    Client, JsonBody, blocking, body_stalled, db_failed, json_error, json_response,
+    limited_message, parse_object, read_body, serve_page_text_errors, str_field,
 };
 use crate::auth::{Perm, has_perm, parse_basic};
 use axum::Router;
@@ -127,6 +127,7 @@ async fn check(
     let data = match read_body(&headers, body).await {
         JsonBody::Empty => return json_error(400, "Missing credentials"),
         JsonBody::TooLarge => return json_error(413, "Request body too large"),
+        JsonBody::Stalled => return body_stalled(),
         JsonBody::Bytes(b) => match parse_object(&b) {
             Some(m) => m,
             None => return json_error(400, "Invalid request"),
@@ -202,6 +203,7 @@ async fn issue_token(
     let data = match read_body(&headers, body).await {
         JsonBody::Empty => serde_json::Map::new(),
         JsonBody::TooLarge => return json_error(413, "Request body too large"),
+        JsonBody::Stalled => return body_stalled(),
         JsonBody::Bytes(b) => match parse_object(&b) {
             Some(m) => m,
             None => return json_error(400, "Invalid request"),

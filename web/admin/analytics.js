@@ -1910,7 +1910,7 @@
             field('flush_seconds', 'Write to disk every', numInput(v.flush_seconds, 5, 3600), 'Seconds. A crash loses at most this much.'),
         ]));
         form.appendChild(section('Retention', 'Daily totals are kept forever; these say how long the detail stays.', [
-            field('retention.ip_days', 'Client IPs', numInput(v.retention.ip_days, 1, 3650), 'Days. Rows naming a raw IP (per-IP traffic, anonymous visitor IPs, failed sign-ins, slow requests, crawl episodes); after that only pseudonymous ids remain.'),
+            field('retention.ip_days', 'Client IPs', numInput(v.retention.ip_days, 1, 3650), 'Days. Rows naming a raw IP (per-IP traffic, anonymous visitor IPs, failed sign-ins, slow requests, crawl episodes); after that only pseudonymous ids remain. A damaged file that was moved aside is not covered; see mokuro-bunko doctor.'),
             field('retention.hourly_days', 'Hourly detail', numInput(v.retention.hourly_days, 1, 3650), 'Days of hourly traffic and latency.'),
             field('retention.host_minute_days', 'Per-minute server readings', numInput(v.retention.host_minute_days, 1, 365), 'Days.'),
             field('retention.crawl_days', 'Crawl episodes', numInput(v.retention.crawl_days, 1, 3650), 'Days.'),

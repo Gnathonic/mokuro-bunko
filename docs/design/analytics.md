@@ -370,9 +370,18 @@ stored path is decoded, cut to 256 characters and has no query.
     older than `retention.host_minute_days` (7); `slow_requests` older than 7 days. Daily aggregates are kept forever. **Built:** the last two
     complete days keep their hourly rows whatever `hourly_days` says (the rollup still
     rebuilds them), so a short retention never erodes a day's total.
-  - **Built:** deletes the damaged files an open moved aside
-    (`analytics.sqlite.broken-<epoch s>[-<n>]` with their `-wal`/`-shm`) once they were
-    moved `retention.ip_days` ago: they hold raw IPs and the salt like the live file.
+  - **Built:** what every table keeps, and why the ones the upkeep leaves alone are kept
+    for good, is one list (`bunko-db/src/analytics/retain.rs`, `RULES`). The tests fail for
+    a table that is not in it and for an entry the upkeep does not act on.
+- **Built:** analytics that live in memory (the file could not be opened) keep dated rows
+  for a day whatever the settings say. Reading cursors, positions and passes stay for the
+  run: without them an upload seen before would count twice.
+- **Built:** an open that finds a damaged file, or something that is no database, moves it
+  aside with its `-wal`/`-shm` to `analytics.sqlite.broken-<epoch s>[-<n>]`. The upkeep
+  leaves these files alone, though they can hold raw IPs and the salt: a name does not
+  prove who made a file. `doctor` lists them (`analytics/aside.rs`). 0.8.0-beta.3 and
+  earlier delete them `retention.ip_days` after the time in the name, so they do not
+  survive a downgrade.
 - A crash loses at most one flush window.
 
 ## 5. Tables (`analytics.sqlite`)

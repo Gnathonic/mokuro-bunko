@@ -5,9 +5,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use bunko_engines::torch::{Pack, PackLoadError, discover};
-use bunko_torch::abi::{BT_ABI_VERSION, DetectOut, PACK_JSON, library_file_name};
+use bunko_torch::abi::{
+    BT_ABI_VERSION, DetectOut, DeviceEntry, LiveObjects, PACK_JSON, library_file_name,
+};
+
+#[path = "../../bunko-torch/tests/support/heap.rs"]
+mod heap;
 
 fn manifest(abi: u32, os: &str) -> serde_json::Value {
     serde_json::json!({
@@ -241,6 +247,225 @@ fn a_pack_without_bt_read_chars_reads_no_chars() {
     assert_eq!(h.info().unwrap().batch, 64);
     let e = h.read_chars(&[(&[0u8; 3], 1, 1)]).unwrap_err();
     assert!(e.contains("predates GPU text-box reading"), "{e}");
+}
+
+/// A pack that counts its live objects, and one from before that.
+#[test]
+fn a_pack_says_what_it_holds_when_it_can() {
+    let counting = r##"
+#[unsafe(no_mangle)] pub unsafe extern "C" fn bt_live_objects(out: *mut *mut std::ffi::c_char, _e: *mut *mut std::ffi::c_char) -> i32 {
+    unsafe { *out = std::ffi::CString::new(r#"{"engines":1,"packages":3,"weight_handles":445}"#).unwrap().into_raw() };
+    0
+}
+"##;
+    // (libtorch failed half way through a bind: how many handles there are is not known.)
+    let unknown = counting.replace("445", "null");
+    for (extra, want) in [
+        ("", None),
+        (counting, Some((1, 3, Some(445)))),
+        (&unknown, Some((1, 3, None))),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = pack_dir(tmp.path(), &manifest(BT_ABI_VERSION, std::env::consts::OS));
+        if !fixture_library(&dir, &abi1_fixture(extra)) {
+            return;
+        }
+        let pack = Pack::open(&dir, true).unwrap();
+        let got = pack.live_objects().map(|r| r.unwrap());
+        assert_eq!(got.map(|l| (l.engines, l.packages, l.weight_handles)), want);
+    }
+}
+
+/// Entry points that note the thread they run on, `bt_load` and `bt_read` in place of the
+/// plain ones. A `bt_read` of two crops and a `bt_detect_blocks` of two canvases wait for
+/// each other: each runs while the other does.
+const THREADS_BODY: &str = r##"
+use std::sync::{Barrier, Mutex};
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static BOTH: Barrier = Barrier::new(2);
+
+fn note(call: &str) {
+    LOG.lock().unwrap().push(format!("{call} {:?}", std::thread::current().id()));
+}
+
+/// The notes so far, which it forgets.
+#[unsafe(no_mangle)] pub extern "C" fn fixture_threads(out: *mut *mut c_char) {
+    give(out, &std::mem::take(&mut *LOG.lock().unwrap()).join("\n"));
+}
+
+#[unsafe(no_mangle)] pub extern "C" fn bt_load(_engine: *const c_char, _dir: *const c_char, _prec: *const c_char, _dev: *const c_char, _opts: *const c_char, _e: *mut *mut c_char) -> *mut c_void {
+    note("load");
+    &HANDLE as *const u8 as *mut c_void
+}
+
+#[unsafe(no_mangle)] pub extern "C" fn bt_read(_h: *mut c_void, _c: *const u8, n: usize, _caps: *const u32, out: *mut *mut c_char, _e: *mut *mut c_char) -> i32 {
+    note("read");
+    if n == 2 {
+        BOTH.wait();
+    }
+    give(out, &format!("[{}]", vec![r#""ab""#; n].join(",")));
+    0
+}
+
+#[unsafe(no_mangle)] pub extern "C" fn bt_read_chars(_h: *mut c_void, _c: *const u8, _n: usize, out: *mut *mut c_char, _e: *mut *mut c_char) -> i32 {
+    note("read_chars");
+    give(out, r#"[{"text":"ab","chars":null}]"#);
+    0
+}
+
+#[unsafe(no_mangle)] pub extern "C" fn bt_detect_blocks(_h: *mut c_void, _c: *const u8, n: usize, _min: f32, out: *mut *mut c_char, _e: *mut *mut c_char) -> i32 {
+    note("detect_blocks");
+    if n == 2 {
+        BOTH.wait();
+    }
+    give(out, &format!("[{}]", vec![r#"{"n":0,"cand":[]}"#; n].join(",")));
+    0
+}
+"##;
+
+/// Runs the test `name` of this binary again in a process of its own, started as `how` sets
+/// it up: true in that process, false here once it has passed. Killed after `limit`; without
+/// one it takes the time it needs (and removes its temporary folders).
+fn in_child_as(name: &str, limit: Option<Duration>, how: impl FnOnce(&mut Command)) -> bool {
+    const CHILD: &str = "BUNKO_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "--include-ignored", "--nocapture", name])
+        .env(CHILD, "1");
+    how(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if limit.is_some_and(|l| start.elapsed() > l) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{name}: the process does not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{name}: {status}");
+    false
+}
+
+/// Starts a process with the GPU settings the program has, those set here kept.
+fn as_the_program(cmd: &mut Command) {
+    cmd.envs(bunko_torch::abi::missing_gpu_env());
+}
+
+/// A real pack is measured as the program runs it, whatever shell the test is started from:
+/// one without the settings, one with a value of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_measurement_has_the_programs_settings() {
+    use bunko_torch::abi::{GPU_PINNED_MIN_XFER, GPU_PINNED_MIN_XFER_VAR as VAR, gpu_env};
+    const NAME: &str = "a_measurement_has_the_programs_settings";
+    const EXPECTED: &str = "BUNKO_TEST_EXPECTED";
+    let Some(expected) = std::env::var_os(EXPECTED) else {
+        for (own, expected) in [(None, GPU_PINNED_MIN_XFER), (Some("5"), "5")] {
+            let mut shell = Command::new(std::env::current_exe().unwrap());
+            shell.args(["--exact", NAME]).env(EXPECTED, expected);
+            match own {
+                Some(v) => shell.env(VAR, v),
+                None => shell.env_remove(VAR),
+            };
+            let out = shell.output().unwrap();
+            assert!(out.status.success(), "{own:?}: {out:?}");
+        }
+        return;
+    };
+    if !in_child_as(NAME, Some(Duration::from_secs(30)), as_the_program) {
+        return;
+    }
+    assert_eq!(std::env::var_os(VAR), Some(expected));
+    for variant in ["rocm7.1", "cu130"] {
+        assert!(gpu_env(variant).iter().all(|(_, v)| v.is_some()));
+    }
+}
+
+/// Every call that runs a model goes to a thread that outlives its caller (a CUDA pack on a
+/// GPU here; Windows does it for any pack): sessions one after another, each on threads of
+/// its own, all reach the pack on one thread; a call beside a running one gets a second;
+/// and those threads do not keep the process from ending.
+///
+/// The fixture is built before the process of the test starts, so that its half minute is
+/// the test's own.
+#[test]
+fn a_packs_calls_run_on_lasting_threads() {
+    const PACK: &str = "BUNKO_TEST_PACK";
+    let Some(dir) = std::env::var_os(PACK).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = manifest(BT_ABI_VERSION, std::env::consts::OS);
+        m["variant"] = "cu130".into();
+        let dir = pack_dir(tmp.path(), &m);
+        // The plain fixture without the two functions this one brings.
+        let plain: String = abi1_fixture("")
+            .split("#[unsafe(no_mangle)] ")
+            .filter(|f| !f.contains("fn bt_load(") && !f.contains("fn bt_read("))
+            .collect::<Vec<_>>()
+            .join("#[unsafe(no_mangle)] ");
+        if fixture_library(&dir, &(plain + THREADS_BODY)) {
+            let name = "a_packs_calls_run_on_lasting_threads";
+            // False here; in a process of the test, which has its pack, never reached.
+            let child = in_child_as(name, Some(Duration::from_secs(30)), |c| {
+                c.env(PACK, &dir);
+            });
+            assert!(!child, "a process of the test without its pack");
+        }
+        return;
+    };
+    let pack = Pack::open(&dir, true).unwrap();
+    let noted = || -> Vec<(String, String)> {
+        type Notes = unsafe extern "C" fn(*mut *mut std::ffi::c_char);
+        let notes = pack.optional_symbol(b"fixture_threads\0").unwrap();
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the fixture's signature; the string is leaked, as this process ends soon.
+        let text = unsafe {
+            std::mem::transmute::<*const std::ffi::c_void, Notes>(notes)(&mut out);
+            std::ffi::CStr::from_ptr(out).to_str().unwrap()
+        };
+        let line = |l: &str| {
+            l.split_once(' ')
+                .map(|(c, t)| (c.into(), t.into()))
+                .unwrap()
+        };
+        text.lines().map(line).collect()
+    };
+    let load = || {
+        pack.load("nar-small", &dir, "fp32", "gpu:0", &Default::default())
+            .unwrap()
+    };
+    let px = [0u8; 3];
+    let one = [(&px[..], 1, 1)];
+    // A session's stages: a thread for each, gone after its call.
+    fn stage<R: Send>(call: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|s| s.spawn(call).join().unwrap())
+    }
+    for _ in 0..5 {
+        let h = stage(load);
+        stage(|| h.read(&one, None).unwrap());
+        stage(|| h.read_chars(&one).unwrap());
+        stage(|| h.detect_blocks(&one, 0.5).unwrap());
+    }
+    let calls = noted();
+    assert_eq!(calls.len(), 20);
+    for (call, thread) in &calls {
+        assert_eq!(thread, &calls[0].1, "{call} ran on a thread of its own");
+    }
+
+    // A read and a detection, each of which waits for the other.
+    let h = load();
+    let two = [one[0], one[0]];
+    std::thread::scope(|s| {
+        s.spawn(|| h.read(&two, None).unwrap());
+        s.spawn(|| h.detect_blocks(&two, 0.5).unwrap());
+    });
+    let threads: std::collections::HashSet<String> = noted().into_iter().map(|c| c.1).collect();
+    assert_eq!(threads.len(), 2);
 }
 
 #[test]
@@ -578,6 +803,181 @@ fn real_pack_reads_hayai_nova_at_every_patch_budget() {
         bunko_engines::Backend::Auto,
     ));
     budgets_read(&p, &device);
+}
+
+/// The package of `engine` in the models directory `models` for the device `d` of a pack's
+/// report, as the pipeline picks it: a whole one, for the best target the device runs, in
+/// the first of `precisions` it computes in. (Its precision, its directory.)
+fn package_for<'a>(
+    models: &Path,
+    engine: &str,
+    d: &DeviceEntry,
+    precisions: &[&'a str],
+) -> Option<(&'a str, PathBuf)> {
+    let store =
+        bunko_engines::EngineConfig::new(models.to_path_buf(), bunko_engines::Backend::Auto)
+            .store();
+    precisions
+        .iter()
+        .filter(|p| d.formats.iter().any(|f| f == *p))
+        .find_map(|p| {
+            let targets = bunko_ocr::models::torch_targets(&d.kind, &d.arch, &d.isa, p);
+            let found = store.locate_torch_package(engine, p, &targets)?;
+            Some((*p, found.dir))
+        })
+}
+
+/// A device's package among those of others: neither the name of the folder above nor
+/// another architecture's package counts, nor one that lacks a graph.
+#[test]
+fn a_package_is_picked_for_the_device_of_the_report() {
+    let name = "a_package_is_picked_for_the_device_of_the_report";
+    // Packages of the developer's own would go first.
+    let without = |c: &mut Command| {
+        c.env_remove(bunko_ocr::models::TORCH_MODELS_DIR_ENV);
+    };
+    if !in_child_as(name, Some(Duration::from_secs(30)), without) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let models = tmp.path().join("test-cpu-rocm-models");
+    let os = std::env::consts::OS;
+    let put = |precision: &str, target: &str, graphs: &[&str]| {
+        let rel = format!("torch/hayai-nova/{precision}/{os}-{target}");
+        let dir = models.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        for w in ["weights-vision.safetensors", "weights-decoder.safetensors"] {
+            std::fs::write(dir.parent().unwrap().join(w), "").unwrap();
+        }
+        for g in graphs {
+            std::fs::write(dir.join(format!("{g}.pt2")), "").unwrap();
+        }
+        dir
+    };
+    let whole = ["vision", "prefill", "step"];
+    put("fp32", "rocm-gfx1100", &whole);
+    put("fp32", "cpu-x86_64-v3", &whole);
+    put("bf16", "cuda-sm_80", &whole[..2]);
+    let older = put("bf16", "cuda-sm_75", &whole);
+    let mine = put("fp32", "rocm-gfx1030", &whole);
+    let device = |kind: &str, arch: &str, formats: &[&str]| DeviceEntry {
+        kind: kind.into(),
+        arch: arch.into(),
+        formats: formats.iter().map(|f| f.to_string()).collect(),
+        ..Default::default()
+    };
+    let pick = |d| package_for(&models, "hayai-nova", &d, &["bf16", "fp32"]);
+    let all = ["fp32", "fp16", "bf16"];
+    assert_eq!(pick(device("rocm", "gfx1030", &all)), Some(("fp32", mine)));
+    assert_eq!(pick(device("cuda", "sm_86", &all)), Some(("bf16", older)));
+    assert_eq!(pick(device("cuda", "sm_86", &["fp32"])), None);
+    assert_eq!(pick(device("rocm", "gfx1201", &all)), None);
+}
+
+/// Every file and folder under `dir`, with its size and time of change.
+fn tree(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            }
+            out.push((e.path(), m.len(), m.modified().unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// hayai-nova loaded and freed 130 times on a real libtorch pack leaves nothing behind: no
+/// live object in the pack (one that counts them: from 0.8.0-beta.4 on), and a C heap whose
+/// low points stay level (glibc only; elsewhere it says that it did not check). The low
+/// points, because on an AMD card the heap climbs until the pack replaces its copy stream
+/// (every 50 loads or so) and then falls back. The models directory is only read. In a
+/// process of its own with the program's GPU settings. By hand:
+/// `MOKURO_TORCH_PACK=<pack> MOKURO_MODELS_ROOT=<models dir> [MOKURO_TEST_DEVICE=gpu:0]
+/// cargo test -p bunko-engines --test torch_loader -- --ignored --exact
+/// real_pack_loads_leave_nothing_behind --nocapture`.
+#[test]
+#[ignore = "needs a real backend pack in MOKURO_TORCH_PACK and hayai-nova's models"]
+fn real_pack_loads_leave_nothing_behind() {
+    let (Some(pack), Some(models)) = (
+        std::env::var_os("MOKURO_TORCH_PACK"),
+        std::env::var_os("MOKURO_MODELS_ROOT"),
+    ) else {
+        eprintln!("skipping: MOKURO_TORCH_PACK or MOKURO_MODELS_ROOT is not set");
+        return;
+    };
+    let name = "real_pack_loads_leave_nothing_behind";
+    if !in_child_as(name, None, as_the_program) {
+        return;
+    }
+    let missing = bunko_torch::abi::missing_gpu_env();
+    assert!(missing.is_empty(), "not as the program runs: {missing:?}");
+    let models = PathBuf::from(models);
+    let device = std::env::var("MOKURO_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
+    let pack = Pack::open(&PathBuf::from(pack), device == "cpu").unwrap_or_else(|e| panic!("{e}"));
+    let report = pack.devices().unwrap();
+    let entry = report.devices.iter().find(|d| d.id == device);
+    let entry = entry.unwrap_or_else(|| panic!("no {device} in {report:?}"));
+    let (precision, package) = package_for(&models, "hayai-nova", entry, &["bf16", "fp32"])
+        .unwrap_or_else(|| panic!("no hayai-nova package for {entry:?}"));
+    println!("{}", package.display());
+
+    let before = tree(&models);
+    // Zipped graphs are unpacked here, not beside the models.
+    let cache = tempfile::tempdir().unwrap();
+    let file = |n: &str| Some(models.join(n).to_string_lossy().into_owned());
+    let opts = bunko_torch::abi::LoadOptions {
+        tokenizer: file("hayai-nova_tokenizer.json").unwrap(),
+        pos_table: file("hayai-nova_pos_table.npy"),
+        embeddings: file("hayai-nova_token_embeddings.npy"),
+        cache_dir: Some(cache.path().to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let live = || pack.live_objects().expect("the pack counts").unwrap();
+    let nothing = LiveObjects {
+        weight_handles: Some(0),
+        ..Default::default()
+    };
+    // The lowest reading of loads 11 to 70, and of loads 71 to 130.
+    let mut low = [None::<i64>; 2];
+    for n in 1..=130 {
+        let h = pack
+            .load("hayai-nova", &package, precision, &device, &opts)
+            .unwrap();
+        let held = live();
+        assert_eq!(held.engines, 1);
+        assert!(
+            held.packages > 0 && held.weight_handles > Some(0),
+            "{held:?}"
+        );
+        drop(h);
+        assert_eq!(live(), nothing, "after load {n}");
+        if let Some(now) = heap::heap_in_use().filter(|_| n > 10) {
+            let half = &mut low[(n - 11) / 60];
+            *half = Some(half.map_or(now, |low| low.min(now)));
+        }
+    }
+    // A load that fails once its graphs are there writes nothing to the models either.
+    let bad = bunko_torch::abi::LoadOptions {
+        tokenizer: file("no-tokenizer.json").unwrap(),
+        ..opts
+    };
+    let failed = pack.load("hayai-nova", &package, precision, &device, &bad);
+    assert!(failed.is_err());
+    assert_eq!(live(), nothing, "after a load that failed");
+    assert!(before == tree(&models), "the models directory was changed");
+    let [Some(first), Some(second)] = low else {
+        println!("the C heap cannot be read here: not checked");
+        return;
+    };
+    let per_load = (second - first) / 60;
+    println!("{per_load} bytes a load over loads 11 to 130");
+    assert!(per_load <= 4096, "{per_load} bytes a load");
 }
 
 /// The same on a Vulkan pack (ncnn). Run with

@@ -22,6 +22,8 @@
 //! // The block detector (animetext-blocks):
 //! int32_t  bt_detect_blocks(void *handle, const BtCrop *canvases, size_t n, float min_score,
 //!                           char **json_out, char **err);         // [DetectOut, ...], one per canvas
+//! // For tests and leak checks:
+//! int32_t  bt_live_objects(char **json_out, char **err);           // LiveObjects
 //! ```
 //!
 //! `bt_read_chars` answers one [`CharsRead`] per crop, in crop order:
@@ -80,6 +82,26 @@ pub mod symbols {
     pub const READ_CHARS: &[u8] = b"bt_read_chars\0";
     /// Optional: packs before 0.8 lack it.
     pub const DETECT_BLOCKS: &[u8] = b"bt_detect_blocks\0";
+    /// Optional: packs before 0.8.0-beta.4 lack it.
+    pub const LIVE_OBJECTS: &[u8] = b"bt_live_objects\0";
+}
+
+/// `bt_live_objects`.
+pub type LiveObjectsFn =
+    unsafe extern "C" fn(*mut *mut std::ffi::c_char, *mut *mut std::ffi::c_char) -> i32;
+
+/// What a pack holds for the engines loaded now, as `bt_live_objects` answers. All 0 once
+/// every handle is freed; another number is a leak.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveObjects {
+    /// Handles of `bt_load` not freed.
+    pub engines: i64,
+    /// Compiled packages (graphs) loaded.
+    pub packages: i64,
+    /// Tensor handles made for the weights bound to those packages. None: not known any
+    /// more in this process, since libtorch failed in the middle of binding a package.
+    pub weight_handles: Option<i64>,
 }
 
 /// `bt_read_chars`.
@@ -649,14 +671,6 @@ pub const MIOPEN_FIND_MODE_VAR: &str = "MIOPEN_FIND_MODE";
 /// method first (the default, which costs seconds per new page size).
 pub const MIOPEN_FIND_MODE: &str = "FAST";
 
-/// The find mode [`prepare_rocm_env`] sets, given the variable's current value: None
-/// when the user set one (an empty value counts as unset).
-pub fn miopen_find_mode_for(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
-    current
-        .is_none_or(|v| v.is_empty())
-        .then_some(MIOPEN_FIND_MODE)
-}
-
 /// The HIP runtime's (ROCclr's) size, in MiB, from which a copy between pageable host
 /// memory and the card pins the host pages on the fly and lets the card's copy engine
 /// read them directly; smaller copies go through the runtime's own staging buffers. A
@@ -671,13 +685,72 @@ pub const GPU_PINNED_MIN_XFER_VAR: &str = "GPU_PINNED_MIN_XFER_SIZE";
 /// starts again. Staged copies run at the same speed.
 pub const GPU_PINNED_MIN_XFER: &str = "1000000";
 
-/// The pinning threshold [`prepare_rocm_env`] sets, given the variable's current value:
-/// None when the user set one (an empty value counts as unset).
-pub fn gpu_pinned_min_xfer_for(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
-    current
-        .is_none_or(|v| v.is_empty())
-        .then_some(GPU_PINNED_MIN_XFER)
+/// Whether the ROCm runtime offers itself to profilers (`0`: no).
+pub const ROCPROFILER_REGISTER_VAR: &str = "ROCPROFILER_REGISTER_ENABLED";
+/// The value set when the user sets none. libtorch's ROCm build carries a profiler that
+/// attaches to every process and keeps a record of each GPU kernel a model registers,
+/// also after the model is unloaded: a worker that loads engine after engine grew by it.
+/// Nothing here reads those records.
+pub const ROCPROFILER_REGISTER: &str = "0";
+
+/// How many prepared cuDNN convolutions libtorch keeps for each thread that runs them.
+pub const CUDNN_CACHE_LIMIT_VAR: &str = "TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT";
+/// The limit set when the user sets none: about 40 page shapes of the block detector, some
+/// 50 MB, instead of libtorch's 10,000 ("roughly 2 GiB").
+pub const CUDNN_CACHE_LIMIT: &str = "2000";
+
+/// The settings of the GPU runtimes that do not depend on the machine: (the start of the
+/// pack variants whose runtime reads it, name, the value when the user set none).
+pub const GPU_ENV_DEFAULTS: &[(&str, &str, &str)] = &[
+    ("rocm", MIOPEN_FIND_MODE_VAR, MIOPEN_FIND_MODE),
+    ("rocm", GPU_PINNED_MIN_XFER_VAR, GPU_PINNED_MIN_XFER),
+    ("rocm", ROCPROFILER_REGISTER_VAR, ROCPROFILER_REGISTER),
+    ("cu", CUDNN_CACHE_LIMIT_VAR, CUDNN_CACHE_LIMIT),
+];
+
+/// Sets [`GPU_ENV_DEFAULTS`] where the user set nothing (an empty value is nothing), for a
+/// process that may open a backend pack on a GPU. All of them: which pack it will be may
+/// not be known yet (an installation can still come), and each is read by one vendor's
+/// runtime only. Linux; elsewhere nothing. (Windows packs take the cuDNN limit from
+/// `bt_init`: a C runtime there keeps a copy of the environment, and setting it is safe
+/// beside other threads.)
+///
+/// # Safety
+/// No other thread may run: another one could be reading the environment. So this belongs
+/// at the start of `main`, never where a pack is opened.
+pub unsafe fn set_gpu_env_defaults() {
+    for (name, value) in missing_gpu_env() {
+        // SAFETY: the caller's promise.
+        unsafe { std::env::set_var(name, value) };
+    }
 }
+
+/// The settings of [`GPU_ENV_DEFAULTS`] this process does not have, with their values: what
+/// [`set_gpu_env_defaults`] sets here, or a process gives to one it starts. Linux; elsewhere
+/// none.
+pub fn missing_gpu_env() -> Vec<(&'static str, &'static str)> {
+    GPU_ENV_DEFAULTS
+        .iter()
+        .filter(|(_, name, _)| {
+            cfg!(target_os = "linux") && std::env::var_os(name).is_none_or(|v| v.is_empty())
+        })
+        .map(|(_, name, value)| (*name, *value))
+        .collect()
+}
+
+/// The settings of [`GPU_ENV_DEFAULTS`] a pack of `variant` reads, as this process has
+/// them (None: not set, so [`set_gpu_env_defaults`] did not run). Linux; elsewhere none.
+pub fn gpu_env(variant: &str) -> Vec<(&'static str, Option<String>)> {
+    GPU_ENV_DEFAULTS
+        .iter()
+        .filter(|(packs, ..)| cfg!(target_os = "linux") && variant.starts_with(packs))
+        .map(|(_, name, _)| {
+            let v = std::env::var_os(name).filter(|v| !v.is_empty());
+            (*name, v.map(|v| v.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
 /// The ROCm targets the packs' kernels are built for when `pack.json` does not say.
 pub const ROCM_DEFAULT_ARCHS: &[&str] = &[
     "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201",
@@ -771,14 +844,11 @@ pub struct RocmEnv {
 ///   names every card "AMD Radeon Graphics".
 /// * `HSA_OVERRIDE_GFX_VERSION`: [`rocm_override_for`] the cards in the kfd topology
 ///   and the pack's built targets (`gpu_archs`, or [`ROCM_DEFAULT_ARCHS`]).
-/// * `MIOPEN_FIND_MODE`: [`MIOPEN_FIND_MODE`] ([`miopen_find_mode_for`]): MIOpen
-///   does not time every candidate convolution method for each new input shape (a
-///   page size), which made the first pages over varied sizes many times slower.
-/// * `GPU_PINNED_MIN_XFER_SIZE`: [`GPU_PINNED_MIN_XFER`] ([`gpu_pinned_min_xfer_for`]):
-///   no host-to-card copy pins pageable memory on the fly, so a heap trim cannot pull a
-///   page from under the card's copy engine (a GPU memory fault that ends the process).
 /// * `TMPDIR`: see [`ensure_rocm_temp_dir`]; when no usable folder exists at all,
 ///   [`RocmEnv::gpu_off`] says why.
+///
+/// These three depend on the pack and the machine. What does not is set at the start of the
+/// process ([`set_gpu_env_defaults`]), not here.
 ///
 /// Must run before the ROCm runtime starts. It changes the process environment, so
 /// it is called while the process loads its OCR backend, before any OCR thread runs.
@@ -819,18 +889,6 @@ pub fn prepare_rocm_env(pack_dir: &Path, gpu_archs: &[String]) -> RocmEnv {
             unsafe { std::env::set_var(HSA_OVERRIDE_VAR, &v) };
             env.set.push((HSA_OVERRIDE_VAR.to_string(), v));
         }
-    }
-    if let Some(v) = miopen_find_mode_for(std::env::var_os(MIOPEN_FIND_MODE_VAR).as_deref()) {
-        // SAFETY: as above.
-        unsafe { std::env::set_var(MIOPEN_FIND_MODE_VAR, v) };
-        env.set
-            .push((MIOPEN_FIND_MODE_VAR.to_string(), v.to_string()));
-    }
-    if let Some(v) = gpu_pinned_min_xfer_for(std::env::var_os(GPU_PINNED_MIN_XFER_VAR).as_deref()) {
-        // SAFETY: as above.
-        unsafe { std::env::set_var(GPU_PINNED_MIN_XFER_VAR, v) };
-        env.set
-            .push((GPU_PINNED_MIN_XFER_VAR.to_string(), v.to_string()));
     }
     match ensure_rocm_temp_dir(pack_dir) {
         TempDirFix::Usable => {}
@@ -1244,88 +1302,28 @@ mod tests {
         assert_eq!(from(&[("TEMPDIR", "/d")]).0, PathBuf::from("/d"));
     }
 
-    /// MIOpen is told not to time every candidate method for each new shape, and the HIP
-    /// runtime not to pin host memory for a copy, unless the user set them: an empty
-    /// value is no setting, and a value set before (the user's, or the one set by a first
-    /// call) is kept and not set again. One test, as both run [`prepare_rocm_env`].
+    /// The settings each vendor's runtime reads; the pinning threshold, in MiB, times
+    /// 1 MiB fits a 64-bit size_t. (Setting them: mokuro-bunko `tests/gpu_env_cli.rs`,
+    /// in processes of its own.)
     #[test]
-    fn miopen_and_hip_settings_are_set_only_where_the_user_set_none() {
-        use std::ffi::OsStr;
-        assert_eq!(miopen_find_mode_for(None), Some("FAST"));
-        assert_eq!(miopen_find_mode_for(Some(OsStr::new(""))), Some("FAST"));
-        assert_eq!(miopen_find_mode_for(Some(OsStr::new("NORMAL"))), None);
-        assert_eq!(miopen_find_mode_for(Some(OsStr::new("2"))), None);
-        let pack = tempfile::tempdir().unwrap();
-        let found = |env: &RocmEnv| {
-            env.set
-                .iter()
-                .find(|(k, _)| k == MIOPEN_FIND_MODE_VAR)
-                .map(|(_, v)| v.clone())
+    fn gpu_env_defaults_go_to_their_vendors_packs() {
+        let names = |v: &str| gpu_env(v).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let on_linux = |v: &[&'static str]| match cfg!(target_os = "linux") {
+            true => v.to_vec(),
+            false => Vec::new(),
         };
-        let before = std::env::var_os(MIOPEN_FIND_MODE_VAR).filter(|v| !v.is_empty());
-        let first = prepare_rocm_env(pack.path(), &[]);
-        match &before {
-            None => {
-                assert_eq!(found(&first).as_deref(), Some("FAST"), "{first:?}");
-                assert_eq!(std::env::var(MIOPEN_FIND_MODE_VAR).as_deref(), Ok("FAST"));
-            }
-            Some(theirs) => {
-                assert_eq!(found(&first), None, "{first:?}");
-                assert_eq!(
-                    std::env::var_os(MIOPEN_FIND_MODE_VAR).as_ref(),
-                    Some(theirs)
-                );
-            }
-        }
-        // Set now, whoever set it: kept as it is.
-        let kept = std::env::var_os(MIOPEN_FIND_MODE_VAR);
-        let second = prepare_rocm_env(pack.path(), &[]);
-        assert_eq!(found(&second), None, "{second:?}");
-        assert_eq!(std::env::var_os(MIOPEN_FIND_MODE_VAR), kept);
-        check_pinned_min_xfer(pack.path());
-    }
-
-    /// The HIP runtime pins no host memory for a copy (`GPU_PINNED_MIN_XFER_SIZE`) unless
-    /// the user set a size: the same rule as the find mode.
-    fn check_pinned_min_xfer(pack: &Path) {
-        use std::ffi::OsStr;
-        assert_eq!(gpu_pinned_min_xfer_for(None), Some("1000000"));
         assert_eq!(
-            gpu_pinned_min_xfer_for(Some(OsStr::new(""))),
-            Some("1000000")
+            names("rocm7.1"),
+            on_linux(&[
+                MIOPEN_FIND_MODE_VAR,
+                GPU_PINNED_MIN_XFER_VAR,
+                ROCPROFILER_REGISTER_VAR
+            ])
         );
-        assert_eq!(gpu_pinned_min_xfer_for(Some(OsStr::new("128"))), None);
-        // In MiB, times 1 MiB in a 64-bit size_t: no overflow.
+        assert_eq!(names("cu130"), on_linux(&[CUDNN_CACHE_LIMIT_VAR]));
+        assert!(names("cpu").is_empty());
         let mib: u64 = GPU_PINNED_MIN_XFER.parse().unwrap();
         assert!(mib.checked_mul(1 << 20).is_some());
-        let found = |env: &RocmEnv| {
-            env.set
-                .iter()
-                .find(|(k, _)| k == GPU_PINNED_MIN_XFER_VAR)
-                .map(|(_, v)| v.clone())
-        };
-        let before = std::env::var_os(GPU_PINNED_MIN_XFER_VAR).filter(|v| !v.is_empty());
-        let first = prepare_rocm_env(pack, &[]);
-        match &before {
-            None => {
-                assert_eq!(found(&first).as_deref(), Some("1000000"), "{first:?}");
-                assert_eq!(
-                    std::env::var(GPU_PINNED_MIN_XFER_VAR).as_deref(),
-                    Ok("1000000")
-                );
-            }
-            Some(theirs) => {
-                assert_eq!(found(&first), None, "{first:?}");
-                assert_eq!(
-                    std::env::var_os(GPU_PINNED_MIN_XFER_VAR).as_ref(),
-                    Some(theirs)
-                );
-            }
-        }
-        let kept = std::env::var_os(GPU_PINNED_MIN_XFER_VAR);
-        let second = prepare_rocm_env(pack, &[]);
-        assert_eq!(found(&second), None, "{second:?}");
-        assert_eq!(std::env::var_os(GPU_PINNED_MIN_XFER_VAR), kept);
     }
 
     #[test]

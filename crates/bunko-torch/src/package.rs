@@ -188,7 +188,7 @@ impl Weights {
                         .map_err(|e| err(format!("{name} to {to:?}: {e}")))?;
                 }
                 if dev != tch::Device::Cpu {
-                    t = t.to_device(dev);
+                    t = crate::copies::to_device(&t, dev);
                 }
                 tensors.insert(name.clone(), t);
             }
@@ -229,9 +229,8 @@ impl Weights {
                 .map_err(|e| err(format!("{name}: {e}")))?;
             // ONNX raw_data is little-endian, as tch reads host bytes on every target we build.
             let t = Tensor::f_from_data_size(&bytes, &t.dims, Kind::Float)
-                .map_err(|e| err(format!("{name}: {e}")))?
-                .to_device(dev);
-            tensors.insert(name, t);
+                .map_err(|e| err(format!("{name}: {e}")))?;
+            tensors.insert(name, crate::copies::to_device(&t, dev));
         }
         Ok(Self {
             tensors,
@@ -253,11 +252,10 @@ impl Weights {
     }
 }
 
-/// Frees the weights' memory. Dropping the tensors is not enough: the packages they
-/// were bound to (user-managed) leak a reference to each one, so without this every
-/// recognizer load kept a full copy of its weights for the life of the process (a
-/// processor filled a 24 GB GPU in about 80 OCR sessions, then fell back to the CPU).
-/// Holders declare `Weights` after their packages, so the packages are gone first.
+/// Frees the weights' memory, even if a package they were bound to left a reference
+/// behind (`bt_tensor_release_storage` in the shim): a processor once filled a 24 GB GPU
+/// with leaked copies in about 80 OCR sessions, then fell back to the CPU. Holders declare
+/// `Weights` after their packages, so the packages are gone first.
 impl Drop for Weights {
     fn drop(&mut self) {
         for t in self.tensors.values() {
@@ -557,7 +555,12 @@ pub fn split_decoder_out(
 }
 
 #[cfg(all(test, feature = "libtorch"))]
+#[path = "../tests/support/heap.rs"]
+mod heap;
+
+#[cfg(all(test, feature = "libtorch"))]
 mod tests {
+    use super::heap::heap_in_use;
     use super::*;
 
     /// Writes a safetensors file of `(name, dtype, shape, bytes)` tensors: the 8-byte
@@ -615,6 +618,224 @@ mod tests {
         .unwrap();
         assert!(crate::gpu::loaded(), "no GPU half of libtorch loaded");
         Aoti::load(Path::new(pkg), 0).unwrap()
+    }
+
+    /// Packages loaded, bound and dropped again and again keep no reference to what they
+    /// were bound to: AOTInductor leaves a tensor object per constant behind on each
+    /// load, which the shim deletes. A leaked one shows as one more reference, stays in
+    /// the count of `bt_live_objects`, and (glibc) in the C heap.
+    ///
+    /// Nothing is run, so one-element tensors stand in for the weights (binding checks the
+    /// dtypes, not the shapes), and a `*-cpu-*` fp32 package of this system needs no GPU:
+    ///
+    /// Unpacked, as installed packages are: a zip is extracted to a new temporary path at
+    /// every load, and the system's loader keeps some 2 KB for each path.
+    ///
+    /// MOKURO_AOTI_CPU_PACKAGE=<hayai-nova_fp32_linux-cpu-x86_64-v3_step.pt2, unpacked> LIBTORCH=<dir> \
+    ///   cargo test -p bunko-torch --features libtorch --lib -- --ignored dropped_packages
+    #[test]
+    #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
+    fn dropped_packages_keep_no_reference_to_their_weights() {
+        let pkg = std::env::var_os("MOKURO_AOTI_CPU_PACKAGE")
+            .expect("MOKURO_AOTI_CPU_PACKAGE names an fp32 CPU package");
+        let mut weights: Vec<(String, Tensor)> = Vec::new();
+        let live = crate::runtime::live_objects;
+        let before = live();
+        assert_eq!(before.weight_handles, Some(0));
+        let mut warm = None;
+        for cycle in 1..=40 {
+            let g = Aoti::load(Path::new(&pkg), -1).unwrap();
+            if weights.is_empty() {
+                weights = g
+                    .constant_fqns()
+                    .unwrap()
+                    .into_iter()
+                    .map(|fqn| (fqn, Tensor::zeros([1], (Kind::Float, tch::Device::Cpu))))
+                    .collect();
+                assert!(!weights.is_empty(), "a package without constants");
+            }
+            let bound: Vec<(String, &Tensor)> =
+                weights.iter().map(|(n, t)| (n.clone(), t)).collect();
+            g.bind(&bound).unwrap();
+            let refs = |t: &Tensor| crate::aoti::tensor_refs(t);
+            assert!(
+                weights.iter().all(|(_, t)| refs(t) > 1),
+                "a bound package holds its weights"
+            );
+            let now = live();
+            assert_eq!(now.packages, before.packages + 1);
+            assert_eq!(
+                now.weight_handles,
+                before.weight_handles.map(|n| n + weights.len() as i64)
+            );
+            drop(g);
+            assert_eq!(live(), before, "after {cycle} load(s)");
+            let left: i64 = weights.iter().map(|(_, t)| refs(t) - 1).sum();
+            assert_eq!(
+                left,
+                0,
+                "references left to {} weights after {cycle} load(s)",
+                weights.len()
+            );
+            if cycle == 10 {
+                warm = heap_in_use();
+            }
+        }
+        match (warm, heap_in_use()) {
+            (Some(warm), Some(now)) => {
+                let per_load = (now - warm) / 30;
+                println!("{per_load} bytes a load over loads 10 to 40");
+                assert!(per_load <= 1024, "{per_load} bytes a load");
+            }
+            _ => println!("the C heap cannot be read here: not checked"),
+        }
+    }
+
+    /// A bind that fails in the model library once it has made a handle its map does not
+    /// name: the load says why, the count of handles is unknown from then on (never 0), and
+    /// nothing asks the library for its handles (the stand-in would end the process). A bind
+    /// refused before that leaves the count as it was.
+    ///
+    /// The count stays unknown for the process, so in one of its own: the test runs itself
+    /// again. Needs the package of the test above.
+    #[test]
+    #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
+    fn a_bind_that_fails_in_the_library_leaves_the_count_unknown() {
+        const CHILD: &str = "BUNKO_TEST_BIND_FAILS";
+        let Some(how) = std::env::var_os(CHILD) else {
+            for how in ["status", "exception"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--include-ignored", "--nocapture"])
+                    .arg(
+                        "package::tests::a_bind_that_fails_in_the_library_leaves_the_count_unknown",
+                    )
+                    .env(CHILD, how)
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && text.contains("1 passed"),
+                    "{how}: {text}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+        let pkg = std::env::var_os("MOKURO_AOTI_CPU_PACKAGE").expect("MOKURO_AOTI_CPU_PACKAGE");
+        let load = || Aoti::load(Path::new(&pkg), -1).unwrap();
+        let live = crate::runtime::live_objects;
+        let good = load();
+        let weights: Vec<(String, Tensor)> = good
+            .constant_fqns()
+            .unwrap()
+            .into_iter()
+            .map(|fqn| (fqn, Tensor::zeros([1], (Kind::Float, tch::Device::Cpu))))
+            .collect();
+        let bound: Vec<(String, &Tensor)> = weights.iter().map(|(n, t)| (n.clone(), t)).collect();
+        let refs = || -> i64 {
+            let refs = |(_, t): &(String, Tensor)| crate::aoti::tensor_refs(t) - 1;
+            weights.iter().map(refs).sum()
+        };
+        good.bind(&bound).unwrap();
+        let held = refs();
+        let counted = Some(weights.len() as i64);
+        assert_eq!(live().weight_handles, counted);
+        assert!(load().bind(&bound[1..]).is_err(), "a constant is missing");
+        assert_eq!(live().weight_handles, counted);
+
+        // The sound package goes after the failed one, then before it.
+        for (n, sound_first) in [(1, false), (2, true)] {
+            let sound = load();
+            sound.bind(&bound).unwrap();
+            let failed = load();
+            let e = failed.bind_failing(&bound, how == "exception").unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains("stand-in: no memory for the map"), "{e}");
+            let mut both = [Some(failed), Some(sound)];
+            both[usize::from(sound_first)] = None;
+            let sound_left = i64::from(!sound_first);
+            assert_eq!(refs(), held * (1 + sound_left) + n);
+            drop(both);
+            assert_eq!(refs(), held + n, "the handle of each failed bind is left");
+            let json = serde_json::to_value(live()).unwrap();
+            assert!(json["weight_handles"].is_null(), "{json}");
+        }
+        assert_eq!(live().packages, 1);
+    }
+
+    /// The handles of a bind are taken over only from a package of a torch that leaves them
+    /// behind (its `bunko.torch`: 2.13 and 2.14). From 2.15 on the container deletes them
+    /// itself, and taking them over would free them twice; a package without that metadata
+    /// (or one that cannot be read: the shim takes it as none) is left alone too, a leak and
+    /// never a double free. The 2.13 package of the tests above, bound as each: a handle
+    /// left is one more reference to its weight after the drop, and stays in the count.
+    ///
+    /// Handles left stay in the count for the process, so in one of its own: the test runs
+    /// itself again.
+    #[test]
+    #[ignore = "needs an fp32 CPU package (MOKURO_AOTI_CPU_PACKAGE)"]
+    fn handles_are_taken_over_only_from_a_torch_that_leaves_them() {
+        const CHILD: &str = "BUNKO_TEST_TORCH_AS";
+        const NAME: &str =
+            "package::tests::handles_are_taken_over_only_from_a_torch_that_leaves_them";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--include-ignored", "--nocapture", NAME])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("1 passed"),
+                "{text}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let pkg = std::env::var_os("MOKURO_AOTI_CPU_PACKAGE").expect("MOKURO_AOTI_CPU_PACKAGE");
+        let load = || Aoti::load(Path::new(&pkg), -1).unwrap();
+        let live = crate::runtime::live_objects;
+        let first = load();
+        let own = first
+            .metadata("bunko.torch")
+            .expect("the package names its torch");
+        assert!(own.starts_with("2.13."), "{own}");
+        let weights: Vec<(String, Tensor)> = first
+            .constant_fqns()
+            .unwrap()
+            .into_iter()
+            .map(|fqn| (fqn, Tensor::zeros([1], (Kind::Float, tch::Device::Cpu))))
+            .collect();
+        drop(first);
+        let bound: Vec<(String, &Tensor)> = weights.iter().map(|(n, t)| (n.clone(), t)).collect();
+        let refs = || -> i64 {
+            let refs = |(_, t): &(String, Tensor)| crate::aoti::tensor_refs(t) - 1;
+            weights.iter().map(refs).sum()
+        };
+        let n = weights.len() as i64;
+        let mut left = 0;
+        // (as what, taken over); `Some(None)`: no version; `None`: the package's own.
+        for (torch, taken) in [
+            (None, true),
+            (Some(Some("2.14.1+cu130")), true),
+            (Some(Some("2.15.0")), false),
+            (Some(Some("2.16.0+rocm7.1")), false),
+            (Some(Some("2.130.0")), false),
+            (Some(Some("")), false),
+            (Some(None), false),
+        ] {
+            let g = load();
+            match torch {
+                None => g.bind(&bound).unwrap(),
+                Some(v) => g.bind_as(&bound, v).unwrap(),
+            }
+            drop(g);
+            if !taken {
+                left += n;
+            }
+            assert_eq!(refs(), left, "as {torch:?}");
+            assert_eq!(live().weight_handles, Some(left), "as {torch:?}");
+        }
     }
 
     /// Binds the package `g` (on gpu:0) to the weights file `w` loaded with `cast`, by

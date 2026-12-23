@@ -397,6 +397,30 @@ pub fn parse_queue_order(value: Option<&str>) -> Result<Option<QueueOrder>, Conf
     })
 }
 
+/// The least `ocr.worker_memory_mb` may be (but for 0): no OCR runs in less, and a
+/// number this small was meant as gigabytes.
+pub const WORKER_MEMORY_MIN_MB: u64 = 1024;
+
+/// `ocr.worker_memory_mb` as written: unset, empty or `auto` is None (from the machine's
+/// memory), 0 is no limit.
+pub fn parse_worker_memory_mb(value: Option<&str>) -> Result<Option<u64>, ConfigError> {
+    let Some(v) = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "auto")
+    else {
+        return Ok(None);
+    };
+    v.parse::<u64>()
+        .ok()
+        .filter(|mb| *mb == 0 || (WORKER_MEMORY_MIN_MB..=u64::from(u32::MAX)).contains(mb))
+        .map(Some)
+        .ok_or_else(|| {
+            invalid(format!(
+                "Invalid ocr.worker_memory_mb: {v} (expected auto, a number of megabytes from {WORKER_MEMORY_MIN_MB}, or 0 for no limit)"
+            ))
+        })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrConfig {
     pub backend: String,
@@ -418,6 +442,10 @@ pub struct OcrConfig {
     /// published release (a host without internet, a build that is not published).
     /// Empty: the release.
     pub install_from: String,
+    /// `ocr.worker_memory_mb`: how much memory this server's OCR worker may hold before
+    /// a new one replaces it, between two volumes. None: from the machine's memory; 0:
+    /// no limit.
+    pub worker_memory_mb: Option<u64>,
 }
 
 impl Default for OcrConfig {
@@ -434,6 +462,7 @@ impl Default for OcrConfig {
             queue_order: None,
             preset: crate::presets::DEFAULT_PRESET.to_string(),
             install_from: String::new(),
+            worker_memory_mb: None,
         }
     }
 }
@@ -1587,6 +1616,8 @@ impl Config {
             }
         };
         c.ocr.install_from = get_str(&s, "install_from", "").trim().to_string();
+        c.ocr.worker_memory_mb =
+            parse_worker_memory_mb(get_opt_str(&s, "worker_memory_mb").as_deref())?;
         c.ocr.validate()?;
         let ocr_extra = leftovers(
             s,
@@ -1603,6 +1634,7 @@ impl Config {
                 "queue_order",
                 "preset",
                 "install_from",
+                "worker_memory_mb",
             ],
         );
 
@@ -1859,6 +1891,9 @@ impl Config {
         if !self.ocr.install_from.is_empty() {
             ocr["install_from"] = json!(self.ocr.install_from);
         }
+        if let Some(mb) = self.ocr.worker_memory_mb {
+            ocr["worker_memory_mb"] = json!(mb);
+        }
         // Written only when a config without it would not read the same.
         if self.ocr.preset != crate::presets::infer_preset(&self.ocr.generations) {
             ocr["preset"] = json!(self.ocr.preset);
@@ -2049,6 +2084,9 @@ impl Config {
             }
             "ocr.preset" => self.set_preset(value)?,
             "ocr.install_from" => self.ocr.install_from = value.trim().to_string(),
+            "ocr.worker_memory_mb" => {
+                self.ocr.worker_memory_mb = parse_worker_memory_mb(Some(value))?;
+            }
             "dyndns.enabled" => self.dyndns.enabled = b()?,
             "dyndns.provider" => {
                 self.dyndns.provider = value.to_string();
@@ -2133,6 +2171,7 @@ impl Config {
         "ocr.generations",
         "ocr.preset",
         "ocr.install_from",
+        "ocr.worker_memory_mb",
         "dyndns.enabled",
         "dyndns.provider",
         "dyndns.token",
@@ -2893,6 +2932,40 @@ mod tests {
         })
         .unwrap();
         assert_eq!(env.ocr.preset, "default-then-accurate");
+    }
+
+    #[test]
+    fn worker_memory_mb_is_a_size_none_or_no_limit() {
+        for (text, mb) in [
+            ("ocr: {}", None),
+            ("ocr: {worker_memory_mb: auto}", None),
+            ("ocr: {worker_memory_mb: 6000}", Some(6000)),
+            ("ocr: {worker_memory_mb: '6000'}", Some(6000)),
+            ("ocr: {worker_memory_mb: 0}", Some(0)),
+        ] {
+            let c = Config::from_value(&yaml(text)).unwrap();
+            assert_eq!(c.ocr.worker_memory_mb, mb, "{text}");
+            // Saved only when set, and as it was.
+            let saved = c.to_value();
+            assert_eq!(
+                saved["ocr"].get("worker_memory_mb"),
+                mb.map(|n| json!(n)).as_ref()
+            );
+            assert!(c.warnings.is_empty(), "{text}: {:?}", c.warnings);
+        }
+        // Gigabytes by mistake, or no number.
+        for bad in ["8", "1023", "-1", "8.5", "8GB", "true"] {
+            let text = format!("ocr: {{worker_memory_mb: {bad}}}");
+            let e = Config::from_value(&yaml(&text)).unwrap_err();
+            assert!(e.to_string().contains("ocr.worker_memory_mb"), "{e}");
+        }
+        let mut c = Config::default();
+        c.set_by_dotted_key("ocr.worker_memory_mb", "4096").unwrap();
+        assert_eq!(c.ocr.worker_memory_mb, Some(4096));
+        c.set_by_dotted_key("ocr.worker_memory_mb", "auto").unwrap();
+        assert_eq!(c.ocr.worker_memory_mb, None);
+        assert!(c.set_by_dotted_key("ocr.worker_memory_mb", "8").is_err());
+        assert!(Config::KEYS.contains(&"ocr.worker_memory_mb"));
     }
 
     #[test]

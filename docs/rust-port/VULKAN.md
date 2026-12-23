@@ -64,6 +64,13 @@ index, flags, info)`, `.read_crops(&[&Rgb], caps)`; `self_check(index, flags)`;
 `FLAG_FP16_STORAGE` (opt-in, not parity). Graph files: whatever `bn_hayai_load` /
 `bn_paddle_load` read from `graphs`.
 
+GPU memory: each handle has blob, workspace and staging allocators of its own, and each pair
+of GEMM weights has one, shared by the layers that use it. ncnn's own shared allocators keep
+their memory until the process ends, and its weight allocator returns none while it lives.
+`a_freed_model_gives_its_memory_back` (`bunko-ncnn`, by hand on an AMD card) loads and frees
+one model beside another and reads what the kernel's driver says this process holds;
+`readers_that_go_give_back_what_their_batches_took` does it with batches of a real model.
+
 Device mapping: ncnn numbers devices in loader order — matched to the catalog by name (n-th
 of a name ↔ n-th catalog entry of that name).
 
@@ -118,7 +125,24 @@ pack serves the machines no libtorch pack covers, where the alternative is the C
   starts (the settings the server runs with, not the file's).
 * **Verdicts** are cached in `<backends>/vulkan-state.json` keyed by (runtime, pack release
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
-  when any of them changes.
+  when any of them changes. A new pass takes the place of the passes of earlier keys for
+  that runtime, device UUID and engine; failures stay, as an earlier pack or driver can
+  come back, and a failure removes no pass but that of its own key. A load refused because
+  the card has too little free memory at that moment stores no verdict, as an old pack's
+  patch-budget refusal does not. Only another key gets past a failure. Installing the pack again
+  (`install-ocr --variant vulkan --force`, then restart Mokuro Bunko; on Windows, stop it
+  before the command) normally makes one, as it gives the active pack's `pack.json` a new
+  time. If it does not, check whether `MOKURO_VULKAN_PACK` is set: it names
+  the pack in use, and the installer writes to the backends directory.
+* **A card that is always too small** for an engine is refused again at every session, and the
+  session reads on the CPU. The refusal comes before any weights are read. Its reason is in
+  the log only: `doctor` and the admin page keep saying "not self-tested yet". `models
+  download` keeps planning ncnn's graphs for that engine, not the CPU package, which the
+  session fetches itself. With downloads off (`MOKURO_MODELS_DOWNLOAD=0`) and no CPU package
+  on disk the engine cannot start. The owner of such a card can fetch that package ahead with
+  `MOKURO_OCR_BACKEND=cpu` set for one `mokuro-bunko models download`, which changes no
+  setting; `ocr.backend: cpu` (a processor: `MOKURO_OCR_BACKEND=cpu`) stops trying the card,
+  for every engine.
 * **Covered** is one function for the installer and the engine
   (`bunko_core::gpu_packs::machine_covered`), decided from the hardware: NVIDIA's own
   driver at a version new enough for CUDA 13, or present with its version unread; an AMD

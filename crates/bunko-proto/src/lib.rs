@@ -199,8 +199,12 @@ pub struct Availability {
     /// When the pause lifts by itself (RFC 3339), if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
-    /// `user`, `schedule`, or `installing` (its OCR backend is still installing: it
-    /// takes no work until that is done; [`Availability::INSTALLING`]).
+    /// `user`, `schedule`, `update` (its automatic update waits for the running
+    /// volume), `installing` (its OCR backend is still installing: it takes no work
+    /// until that is done; [`Availability::INSTALLING`]), `no-ocr` (its OCR does not
+    /// start: `install.message` says why; 0.8, [`Availability::NO_OCR`]) or `replacing`
+    /// (its OCR worker is being replaced; 0.8, [`Availability::REPLACING`]). An older
+    /// library reads one it does not know as a pause by the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// How far the processor's OCR backend install is (0.7 addition, optional): set
@@ -213,6 +217,45 @@ impl Availability {
     /// `reason` of a processor that is installing its OCR backend.
     pub const INSTALLING: &'static str = "installing";
 
+    /// `reason` of a processor whose OCR does not start.
+    pub const NO_OCR: &'static str = "no-ocr";
+
+    /// `reason` of a machine whose OCR worker is being replaced by a new one: it finishes
+    /// what it reads, and takes work again in a moment. Nobody's pause and no error; and
+    /// a worker that fails meanwhile has failed as at any other time.
+    pub const REPLACING: &'static str = "replacing";
+
+    /// The `fatal` of a benchmark refused because of [`Self::REPLACING`]: nothing of it
+    /// ran, and the library keeps it for the new worker, whatever pause it hears of next.
+    pub const REPLACING_REFUSAL: &'static str = "this processor is replacing its OCR worker";
+
+    /// Not available because its OCR does not start, for `error`; `needs_owner`: it will
+    /// not by itself.
+    pub fn no_ocr(error: impl Into<String>, needs_owner: bool) -> Availability {
+        Availability {
+            paused: true,
+            until: None,
+            reason: Some(Self::NO_OCR.into()),
+            install: Some(OcrInstall {
+                state: OcrInstall::FAILED.into(),
+                stage: OcrInstall::FAILED.into(),
+                message: Some(error.into()),
+                needs_owner,
+                ..OcrInstall::default()
+            }),
+        }
+    }
+
+    /// Not available because its OCR does not start, and why.
+    pub fn no_ocr_reason(&self) -> Option<&str> {
+        (self.paused && self.reason.as_deref() == Some(Self::NO_OCR)).then(|| {
+            self.install
+                .as_ref()
+                .and_then(|i| i.message.as_deref())
+                .unwrap_or("it does not say why")
+        })
+    }
+
     /// Not available while its OCR backend installs.
     pub fn installing(install: OcrInstall) -> Availability {
         Availability {
@@ -221,6 +264,11 @@ impl Availability {
             reason: Some(Self::INSTALLING.into()),
             install: Some(install),
         }
+    }
+
+    /// Not available only because its OCR worker is being replaced.
+    pub fn is_replacing(&self) -> bool {
+        self.paused && self.reason.as_deref() == Some(Self::REPLACING)
     }
 
     /// Paused only because its OCR backend is installing.
@@ -640,6 +688,8 @@ pub enum Event {
         sid: String,
         error: String,
     },
+    /// Its runner was never started, so nothing the session holds was read: no more is
+    /// handed to it, and no volume is blamed.
     SpawnFailed {
         sid: String,
         error: String,
@@ -649,6 +699,13 @@ pub enum Event {
         sid: String,
         #[serde(default)]
         returncode: Option<i32>,
+        /// The claims its runner had and did not finish (0.8): only these may be blamed
+        /// for the end. Whatever else the library still counts in the session, sent
+        /// before the end or crossing it, was read by nobody and goes back unrecorded.
+        /// None: not said (an older processor; a session that never got ready, which
+        /// answers for all it was given). Older libraries ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unfinished: Option<Vec<String>>,
     },
     VolumeStarted {
         sid: String,
@@ -800,6 +857,25 @@ pub mod return_class {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an older library reads: a pause, with a reason that is any text to it.
+    #[test]
+    fn a_replacement_is_a_pause_on_the_wire() {
+        let said = Event::Availability(Availability {
+            paused: true,
+            reason: Some(Availability::REPLACING.into()),
+            ..Default::default()
+        });
+        let wire = serde_json::to_value(&said).unwrap();
+        assert_eq!(wire["event"], "availability");
+        assert_eq!(wire["paused"], true);
+        assert_eq!(wire["reason"], "replacing");
+        let Event::Availability(heard) = serde_json::from_value(wire).unwrap() else {
+            panic!("another event");
+        };
+        assert!(heard.is_replacing());
+        assert!(!Availability::default().is_replacing());
+    }
 
     #[test]
     fn page_formats_by_release() {

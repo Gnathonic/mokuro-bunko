@@ -5,4 +5,5 @@ disallowed-methods = [
   { path = "tokio::runtime::Runtime::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
   { path = "tokio::task::JoinSet::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
   { path = "tokio::task::JoinSet::spawn_blocking_on", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
+  { path = "axum::serve", reason = "use bunko_server::serve: axum's own has no limit for a client that goes silent" },
 ]

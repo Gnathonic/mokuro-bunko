@@ -6,7 +6,7 @@ const API_BASE = '_admin/api';
 let users = [];
 let invites = [];
 let auditEvents = [];
-let statusRefreshTimer = null;
+let statusRefreshPoll = null;
 let corsOrigins = [];
 
 // DOM Elements
@@ -195,8 +195,11 @@ function openTab(id) {
 let activityTimer;
 let lastActivity = '';
 let activityRevision = 0;
+let utilizationPoll = null;
 function followActivity(tab) {
     clearTimeout(activityTimer);
+    if (utilizationPoll) utilizationPoll.stop();
+    utilizationPoll = null;
     const revision = ++activityRevision;
     const section = { overview: 'library', ocr: 'ocr', server: 'computer' }[tab];
     if (!section) return;
@@ -205,20 +208,20 @@ function followActivity(tab) {
     const progress = panel.querySelector('progress');
     const job = panel.querySelector('.activity-job');
     const recent = panel.querySelector('.activity-recent');
-    async function loadUtilization() {
+    async function loadUtilization(signal) {
         try {
-            const data = await apiGet('/machine/utilization');
-            if (revision !== activityRevision) return;
+            const data = await apiGet('/machine/utilization', signal);
             const readings = [];
             if (Number.isFinite(data.cpu_cores_busy)) readings.push(data.cpu_cores_busy.toFixed(1) + ' CPU cores busy');
             if (Number.isFinite(data.gpu_busy_percent)) readings.push('GPU ' + Math.round(data.gpu_busy_percent) + '% busy');
             summary.textContent = readings.join(' · ');
             if (readings.length) panel.hidden = false;
-        } catch (_) { /* Not all builds report hardware utilization. */ }
+        } catch (_) {
+            return false; // Not all builds report hardware utilization.
+        }
     }
     async function tick() {
         if (!document.hidden) {
-            if (section === 'computer') loadUtilization();
             try {
                 const res = await fetch('queue/api/status', { headers: getAuthHeaders(), cache: 'no-store' });
                 if (!res.ok) throw new Error('Queue unavailable');
@@ -252,6 +255,7 @@ function followActivity(tab) {
         if (revision === activityRevision) activityTimer = setTimeout(tick, 5000);
     }
     tick();
+    if (section === 'computer') utilizationPoll = mokuroPoll(loadUtilization, { every: 5000, first: 0 });
     if (section === 'library') {
         summary.textContent = '';
         apiGet('/ocr/generations/stats').then((data) => {
@@ -346,13 +350,11 @@ function initTabs() {
                 try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) { /* ignore */ }
             }
             if (tabId === 'overview') {
-                loadStorage();
                 startStoragePolling();
             } else if (typeof stopStoragePolling === 'function') {
                 stopStoragePolling();
             }
             if (tabId === 'status') {
-                loadStatus();
                 loadUpdate(false);
                 startStatusRefresh();
             } else {
@@ -614,9 +616,21 @@ function apiError(response, data) {
     return error;
 }
 
-async function apiGet(path) {
+// `signal`: a poll's (_static/poll.js). Once it is aborted this throws `signal.why`, also
+// when the answer's body was already on its way: nothing is painted from it.
+async function apiGet(path, signal) {
+    try {
+        const data = await apiRead(path, signal);
+        if (!signal || !signal.aborted) return data;
+    } catch (e) {
+        if (!signal || !signal.aborted) throw e;
+    }
+    throw signal.why;
+}
+
+async function apiRead(path, signal) {
     const response = await fetch(API_BASE + path, {
-        headers: { ...getAuthHeaders() },
+        headers: { ...getAuthHeaders() }, signal,
     });
     if (!response.ok) {
         // A server that does not have this endpoint at all may answer with
@@ -868,7 +882,7 @@ function confirmDeleteInvite(code) {
 // ============================================
 
 const PROCESSOR_POLL_MS = 15000;
-let processorPollTimer = null;
+let processorPoll = null;
 // The per-machine throughput the Processors card last got: the generation
 // cards' History reads its pages a minute from here too.
 let procSpeed = [];
@@ -997,6 +1011,17 @@ function processorPause(pause) {
         return '<div class="processor-transfer processor-transfer--paused" title="' +
             escapeHtml('it is installing its OCR backend and takes no work until that is done') + '">' +
             escapeHtml(installSummary(pause.install || { state: 'running' })) + '</div>';
+    }
+    if (pause.reason === 'no-ocr') {
+        const why = pause.install && pause.install.message;
+        return '<div class="processor-transfer processor-transfer--paused" title="' +
+            escapeHtml('it goes on trying, and takes no work until its OCR starts') + '">' +
+            escapeHtml('OCR does not start' + (why ? ': ' + why : '')) + '</div>';
+    }
+    if (pause.reason === 'replacing') {
+        return '<div class="processor-transfer" title="' +
+            escapeHtml('its OCR worker used a lot of memory or has run for long: it finishes what it is reading, then a new one goes on') + '">' +
+            'Replacing OCR worker</div>';
     }
     const until = typeof pause.until === 'string' ? Date.parse(pause.until) : NaN;
     const when = isFinite(until)
@@ -1139,7 +1164,7 @@ function processorRowHtml(p, machine) {
         '<span class="processors-machine__name">' + escapeHtml(shown) + '</span>' +
         (online ? '' : ' <span class="processors-machine__offline">offline</span>') +
         (installing ? ' <span class="processors-machine__installing">installing</span>' : '') +
-        (p && p.pause && p.pause.paused && p.pause.reason !== 'installing' ? ' <span class="processors-machine__paused">paused</span>' : '') +
+        (p && p.pause && p.pause.paused && !['installing', 'replacing'].includes(p.pause.reason) ? ' <span class="processors-machine__paused">paused</span>' : '') +
         (p && !local
             ? '<div class="processors-machine__since" title="' +
               escapeHtml('connected ' + processorClock(p.connected_since, true)) + '">connected</div>'
@@ -1177,26 +1202,24 @@ function processorRatesHtml(machine) {
     }).join('') + '</ul>';
 }
 
-async function loadProcessors() {
+async function loadProcessors(signal) {
     try {
-        renderProcessors(await apiGet('/processors'));
+        renderProcessors(await apiGet('/processors', signal));
     } catch (_) {
         // A server that predates processors has no such endpoint: the card
         // simply stays empty.
+        return false;
     }
 }
 
 function startProcessorPolling() {
     stopProcessorPolling();
-    loadProcessors();
-    processorPollTimer = window.setInterval(loadProcessors, PROCESSOR_POLL_MS);
+    processorPoll = mokuroPoll(loadProcessors, { every: PROCESSOR_POLL_MS, first: 0 });
 }
 
 function stopProcessorPolling() {
-    if (processorPollTimer !== null) {
-        window.clearInterval(processorPollTimer);
-        processorPollTimer = null;
-    }
+    if (processorPoll) processorPoll.stop();
+    processorPoll = null;
 }
 
 // ============================================
@@ -5149,9 +5172,9 @@ function benchWidths(map, devices) {
 // Status Tab
 // ============================================
 
-async function loadStatus() {
+async function loadStatus(signal) {
     try {
-        const data = await apiGet('/status');
+        const data = await apiGet('/status', signal);
         document.getElementById('status-uptime').textContent = formatUptime(data.uptime);
         document.getElementById('status-host').textContent = `${data.host}:${data.port}`;
         document.getElementById('status-users').textContent = data.user_count;
@@ -5167,7 +5190,8 @@ async function loadStatus() {
         }
     } catch (err) {
         // Down for an update's restart: the Updates card says so.
-        if (!updateSeen.restarting) showToast('Failed to load status: ' + err.message, 'error');
+        if (!updateSeen.restarting && err.name !== 'AbortError') showToast('Failed to load status: ' + err.message, 'error');
+        return false;
     }
 }
 
@@ -5188,7 +5212,7 @@ async function loadUpdate(refresh) {
     try {
         await readUpdate(refresh);
     } finally {
-        if (statusRefreshTimer) scheduleUpdatePoll();
+        if (statusRefreshPoll) scheduleUpdatePoll();
     }
 }
 
@@ -5414,15 +5438,13 @@ function stopUpdatePoll() {
 
 function startStatusRefresh() {
     stopStatusRefresh();
-    statusRefreshTimer = setInterval(loadStatus, 30000);
+    statusRefreshPoll = mokuroPoll(loadStatus, { every: 30000, first: 0, maxEvery: 30000 });
     scheduleUpdatePoll();
 }
 
 function stopStatusRefresh() {
-    if (statusRefreshTimer) {
-        clearInterval(statusRefreshTimer);
-        statusRefreshTimer = null;
-    }
+    if (statusRefreshPoll) statusRefreshPoll.stop();
+    statusRefreshPoll = null;
     stopUpdatePoll();
 }
 
@@ -6121,7 +6143,7 @@ function renderMachineInstall(i) {
 
 function startMachineInstallPolling() {
     if (machinePollTimer) return;
-    machinePollTimer = setInterval(async () => {
+    machinePollTimer = setInterval(async () => { // interval ok: follows an install to its end
         try {
             const r = await apiGet('/ocr/install');
             renderMachineInstall(r.install);
@@ -6235,7 +6257,7 @@ async function machineJob(kind) {
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     if (machineJobTimer) clearInterval(machineJobTimer);
     if (job.state !== 'running') return;
-    machineJobTimer = setInterval(async () => {
+    machineJobTimer = setInterval(async () => { // interval ok: a job's output, read in the background too
         try {
             const j = await apiGet('/machine/jobs/' + job.id + '?from=' + next);
             if (j.output && j.output.length) {

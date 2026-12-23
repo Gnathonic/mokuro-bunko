@@ -3,7 +3,7 @@
 
 use crate::auth::{self, AnonymousAccess, AuthBackend, Identity};
 use crate::http::client_ip::TrustedProxies;
-use crate::http::limiter::AuthLimiter;
+use crate::http::limiter::{AuthLimiter, SignupLimiter};
 use axum::extract::{ConnectInfo, FromRequestParts};
 use bunko_core::{Config, StorageLayout};
 use http::request::Parts;
@@ -26,6 +26,8 @@ pub struct CoreInner {
     /// WebDAV / Basic failures (separate from the login page's, as in 0.5.2).
     pub dav_limiter: AuthLimiter,
     pub login_limiter: AuthLimiter,
+    /// The accounts open registration makes.
+    pub signup_limiter: SignupLimiter,
     pub started_at: std::time::Instant,
     /// The address the HTTP listener is bound to, once it is (`None`: not serving, as
     /// in tests): [`crate::accounts::local::local_only`] goes by the socket, not only by
@@ -112,6 +114,7 @@ impl Core {
             backend,
             dav_limiter: AuthLimiter::default(),
             login_limiter: AuthLimiter::default(),
+            signup_limiter: SignupLimiter::default(),
             started_at: std::time::Instant::now(),
             listener: RwLock::new(None),
             tunnel_up: RwLock::new(None),

@@ -6,135 +6,29 @@ mod common;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bunko_control::{Activity, Changes, PauseMode, PauseState};
-use bunko_processor::worker::host::{self, EndedBy, ExitInfo, HostLink, HostOptions, WorkerEnd};
-use bunko_processor::worker::in_process::{ChildIo, ChildMain, InProcessSpawner};
+use bunko_processor::config::{LibrarySettings, TlsVerify};
+use bunko_processor::worker::host::{
+    self, EndedBy, ExitInfo, Gone, HostLink, HostOptions, Library, Recycle, WorkerEnd,
+};
+use bunko_processor::worker::in_process::InProcessSpawner;
 use bunko_processor::worker::wire::{
-    FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame, write_frame,
+    FromWorker, Hello, LibraryLink, MAX_FRAME_BYTES, ToWorker, read_frame, write_frame,
 };
 use bunko_processor::{
-    BenchConfig, FakeConfig, FakePipeline, HubControl, LocalConfig, LocalProcessor, PagePipeline,
+    BenchConfig, FakeConfig, FakePipeline, HubControl, LocalConfig, LocalProcessor,
 };
 use bunko_proto::{Availability, BenchOp, Event, Op, VolumeOp};
+use common::script::*;
 use common::*;
 use parking_lot::Mutex;
-use tokio::io::{BufReader, DuplexStream};
+use tokio::io::{AsyncReadExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-
-/// Long enough never to be what fires first on paused time, short enough that a test
-/// waiting for something that never comes fails at once instead of hanging.
-const NEVER: Duration = Duration::from_secs(24 * 3600);
-
-// --- scripted children ----------------------------------------------------------------------
-
-/// A child the test speaks for.
-struct Script {
-    from_host: BufReader<DuplexStream>,
-    to_host: DuplexStream,
-    quit: Option<oneshot::Sender<i32>>,
-}
-
-impl Script {
-    async fn recv(&mut self) -> Option<ToWorker> {
-        tokio::time::timeout(
-            NEVER,
-            read_frame::<_, ToWorker>(&mut self.from_host, MAX_FRAME_BYTES),
-        )
-        .await
-        .expect("the host said nothing")
-        .unwrap()
-    }
-
-    async fn expect(&mut self, frame: ToWorker) {
-        assert_eq!(self.recv().await, Some(frame));
-    }
-
-    async fn send(&mut self, frame: FromWorker) {
-        write_frame(&mut self.to_host, &frame).await.unwrap();
-    }
-
-    async fn say(&mut self, event: Event) {
-        self.send(FromWorker::Event(event)).await;
-    }
-
-    async fn hello(&mut self) {
-        self.send(FromWorker::Hello(Box::new(hello(
-            bunko_processor::worker::VERSION,
-        ))))
-        .await;
-    }
-
-    /// Exit with `code` (its pipes close).
-    fn exit(&mut self, code: i32) {
-        if let Some(quit) = self.quit.take() {
-            let _ = quit.send(code);
-        }
-    }
-}
-
-fn hello(version: &str) -> Hello {
-    let machine = FakePipeline::default().describe();
-    Hello {
-        protocol: WORKER_PROTOCOL,
-        version: version.into(),
-        pid: 4242,
-        catalog: machine.catalog,
-        host: machine.host,
-        report: serde_json::Value::Null,
-    }
-}
-
-fn scripted_main(tx: mpsc::UnboundedSender<Script>) -> ChildMain {
-    Box::new(move |io: ChildIo| {
-        Box::pin(async move {
-            let (quit, quit_rx) = oneshot::channel();
-            let killed = io.killed.clone();
-            let _ = tx.send(Script {
-                from_host: BufReader::new(io.input),
-                to_host: io.output,
-                quit: Some(quit),
-            });
-            tokio::select! {
-                code = quit_rx => code.unwrap_or(0),
-                _ = killed.cancelled() => 137,
-            }
-        })
-    })
-}
-
-/// A spawner whose children are scripts, handed to the test as they start; while
-/// `fail_spawn` is set, a spawn fails.
-fn scripted() -> (
-    Arc<InProcessSpawner>,
-    mpsc::UnboundedReceiver<Script>,
-    Arc<AtomicBool>,
-) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let fail = Arc::new(AtomicBool::new(false));
-    let failing = fail.clone();
-    let spawner = InProcessSpawner::new(move |_| {
-        if failing.load(Ordering::SeqCst) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no such file",
-            ));
-        }
-        Ok(scripted_main(tx.clone()))
-    });
-    (spawner, rx, fail)
-}
-
-async fn next_child(children: &mut mpsc::UnboundedReceiver<Script>) -> Script {
-    tokio::time::timeout(NEVER, children.recv())
-        .await
-        .expect("no child started")
-        .unwrap()
-}
 
 /// Every child's end, as the host reported it.
 type Exits = Arc<Mutex<Vec<ExitInfo>>>;
@@ -160,7 +54,12 @@ fn options_ends(dir: &Path) -> (HostOptions, Ends) {
 
 /// Wait (on paused time) until `ends` holds `n`.
 async fn until_ends(ends: &Ends, n: usize) {
-    for _ in 0..1000 {
+    until_ends_within(ends, n, Duration::from_secs(100)).await;
+}
+
+async fn until_ends_within(ends: &Ends, n: usize, within: Duration) {
+    let by = Instant::now() + within;
+    while Instant::now() < by {
         if ends.lock().len() >= n {
             return;
         }
@@ -230,9 +129,15 @@ fn cancel(sid: &str) -> Op {
 }
 
 fn exit(sid: &str, returncode: Option<i32>) -> Event {
+    exit_with(sid, returncode, &[])
+}
+
+/// An `exit` whose runner had `unfinished` and did not finish it.
+fn exit_with(sid: &str, returncode: Option<i32>, unfinished: &[&str]) -> Event {
     Event::Exit {
         sid: sid.into(),
         returncode,
+        unfinished: Some(unfinished.iter().map(|c| c.to_string()).collect()),
     }
 }
 
@@ -269,7 +174,7 @@ fn is_fatal(e: &Event, sid: &str, says: &str) -> bool {
 
 /// A start failure: the runner was never started (the scheduler blames no volume).
 fn is_spawn_failed(e: &Event, sid: &str, says: &str) -> bool {
-    matches!(e, Event::SpawnFailed { sid: s, error } if s == sid && error.contains(says))
+    matches!(e, Event::SpawnFailed { sid: s, error, .. } if s == sid && error.contains(says))
 }
 
 /// Let the idle child leave (it is told to after `IDLE_EXIT`) and exit.
@@ -374,13 +279,24 @@ async fn a_pause_while_down_is_said_and_the_next_worker_is_told() {
     link.ops.send(open("s1")).await.unwrap();
     let mut child = next_child(&mut children).await;
     pause.send_replace(Some(state.clone()));
-    no_event(&mut link, Duration::from_secs(1)).await;
+    assert_eq!(
+        event(&mut link).await,
+        Event::Availability(state.availability())
+    );
     child.hello().await;
     child.expect(ToWorker::Pause(Some(state.clone()))).await;
     child.expect(ToWorker::Op(open("s1"))).await;
-    // Up: a change is the child's to say.
+    // Up: the host says it too, before the child is told, and what the child says of it
+    // is not said again.
     pause.send_replace(None);
     child.expect(ToWorker::Pause(None)).await;
+    child
+        .say(Event::Availability(Availability::default()))
+        .await;
+    assert_eq!(
+        event(&mut link).await,
+        Event::Availability(Availability::default())
+    );
     no_event(&mut link, Duration::from_secs(1)).await;
 }
 
@@ -719,6 +635,81 @@ async fn cancelling_a_start_kills_the_starting_worker() {
     assert_eq!(exits.lock().len(), 1);
 }
 
+/// A spawn that waits for an earlier worker to be gone (`processor serve` after a
+/// reconnect, the old one stuck in its driver) is called off with the start: a stop is
+/// not held up by it.
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_start_ends_a_spawn_still_waiting() {
+    struct Waits;
+    impl host::Spawn for Waits {
+        fn spawn(
+            &self,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let logged = Logged::here();
+    let dir = tempfile::tempdir().unwrap();
+    let (options, _) = options(dir.path());
+    let cancel = CancellationToken::new();
+    let starting = tokio::spawn(host::start(Arc::new(Waits), options, cancel.clone()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let t = Instant::now();
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(60), starting)
+        .await
+        .expect("the start ends")
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(error, "cancelled");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // A stop is no failure.
+    assert_eq!(logged.count("ERROR"), 0);
+}
+
+/// The same for a later worker's spawn, with a session waiting for it: the host ends
+/// without a word (`spawn_failed` would back the row off for a machine that only leaves).
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_a_later_worker_is_spawned_fails_no_session() {
+    struct ThenWaits(Arc<InProcessSpawner>, AtomicU64);
+    impl host::Spawn for ThenWaits {
+        fn spawn(
+            &self,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+            match self.1.fetch_add(1, Ordering::SeqCst) {
+                0 => self.0.spawn(),
+                _ => Box::pin(std::future::pending()),
+            }
+        }
+    }
+    let logged = Logged::here();
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut children, _) = scripted();
+    let spawner = Arc::new(ThenWaits(first, AtomicU64::new(0)));
+    let (options, exits) = options(dir.path());
+    let cancel = CancellationToken::new();
+    let starting = tokio::spawn(host::start(spawner.clone(), options, cancel.clone()));
+    let mut child = next_child(&mut children).await;
+    child.hello().await;
+    let mut link = starting.await.unwrap().unwrap();
+    child.expect(ToWorker::Pause(None)).await;
+    idle_out(&mut child).await;
+    while exits.lock().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    link.ops.send(open("s1")).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(spawner.1.load(Ordering::SeqCst), 2, "the next one starts");
+    cancel.cancel();
+    let said = tokio::time::timeout(Duration::from_secs(60), link.events.recv())
+        .await
+        .expect("the host ends");
+    assert_eq!(said, None);
+    link.finished.await.unwrap();
+    assert_eq!(logged.count("ERROR"), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn more_ops_than_the_buffer_holds_fail_the_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -842,13 +833,13 @@ async fn a_cancelled_session_that_never_exits_gets_its_worker_killed() {
         is_fatal(&said, "s1", "s1 did not end within 60 s of its cancel"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(-9)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(-9), &["v1"]));
     let said = event(&mut link).await;
     assert!(
         is_spawn_failed(&said, "s2", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s2", Some(1), &["v2"]));
     assert!(spawner.child(0).unwrap().killed_by_host());
 }
 
@@ -924,7 +915,7 @@ async fn a_cancel_whose_load_never_ends_kills_the_worker_and_blames_no_one() {
         is_spawn_failed(&said, "s2", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s2", Some(1), &["v2"]));
     assert!(spawner.child(0).unwrap().killed_by_host());
 }
 
@@ -949,7 +940,7 @@ async fn a_worker_killed_for_breaking_the_protocol_blames_no_session() {
         is_spawn_failed(&said, "s1", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &["v1"]));
     let said = event(&mut link).await;
     assert!(
         is_spawn_failed(&said, "s2", "before this session was ready"),
@@ -975,6 +966,9 @@ async fn a_crash_passes_on_what_was_said_then_ends_what_was_open() {
     for sid in ["s1", "s2"] {
         child.say(ready(sid)).await;
         assert_eq!(event(&mut link).await, ready(sid));
+    }
+    for (sid, claim) in [("s1", "v1"), ("s1", "v2"), ("s2", "v3")] {
+        hand(&mut link, &mut child, volume(sid, claim)).await;
     }
     // What the child left on disk: v1 is done (the server's now), the rest is scratch.
     for (path, file) in [
@@ -1028,9 +1022,9 @@ async fn a_crash_passes_on_what_was_said_then_ends_what_was_open() {
     // nothing yet, so its end is the worker's, not its volume's.
     let error = "this server's OCR worker stopped unexpectedly (signal 9)";
     assert!(is_fatal(&event(&mut link).await, "s1", error));
-    assert_eq!(event(&mut link).await, exit("s1", Some(-9)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(-9), &["v2"]));
     assert!(is_fatal(&event(&mut link).await, "s2", error));
-    assert_eq!(event(&mut link).await, exit("s2", Some(-9)));
+    assert_eq!(event(&mut link).await, exit_with("s2", Some(-9), &["v3"]));
     let said = event(&mut link).await;
     assert!(
         is_spawn_failed(
@@ -1188,7 +1182,9 @@ async fn a_worker_that_stops_reading_its_input_is_killed() {
         is_spawn_failed(&said, "s1", "not because of this session"),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    let sent: Vec<String> = (0..40).map(|n| format!("v{n}")).collect();
+    let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &sent));
     assert!(spawner.child(0).unwrap().killed_by_host());
 }
 
@@ -1394,7 +1390,7 @@ async fn a_crash_never_says_returncode_0() {
         "s1",
         "stopped unexpectedly (exit status 0)"
     ));
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &["v1"]));
 }
 
 /// The input of a child the test builds by hand, which breaks when told.
@@ -1663,7 +1659,7 @@ async fn a_crash_is_a_crash_however_long_the_process_takes_to_exit() {
         );
         assert_eq!(
             event(&mut link).await,
-            exit("s1", Some(-11)),
+            exit_with("s1", Some(-11), &["v1"]),
             "{teardown:?}"
         );
         let said = event(&mut link).await;
@@ -1700,7 +1696,7 @@ async fn a_crash_whose_remains_linger_is_a_crash_and_its_exit_is_recorded_later(
         !matches!(&said, Event::Fatal { error, .. } if error.contains("was killed (")),
         "{said:?}"
     );
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(event(&mut link).await, exit_with("s1", Some(1), &["v1"]));
     assert!(is_spawn_failed(
         &event(&mut link).await,
         "s2",
@@ -1790,6 +1786,854 @@ async fn a_killed_worker_that_never_exits_fails_the_next_starts() {
     second.script.expect(ToWorker::Op(open("s4"))).await;
 }
 
+// --- paused time: replacing a worker that grew ---------------------------------------------------
+
+const GB: u64 = 1 << 30;
+
+/// A limit of 8 GB on workers that hold what the returned number says.
+fn recycling(options: &mut HostOptions) -> Arc<AtomicU64> {
+    let holds = Arc::new(AtomicU64::new(4 * GB));
+    let reads = holds.clone();
+    options.recycle = Some(Recycle {
+        held: Arc::new(move |_| Some(reads.load(Ordering::SeqCst))),
+        ..Recycle::new(Arc::new(AtomicU64::new(8 * GB)), "ocr.worker_memory_mb")
+    });
+    holds
+}
+
+fn volume(sid: &str, claim: &str) -> Op {
+    volume_op(sid, claim, Path::new("/library/a.cbz"))
+}
+
+fn volume_done(sid: &str, claim: &str) -> Event {
+    Event::VolumeDone {
+        sid: sid.into(),
+        id: claim.into(),
+        pages: 5,
+        failed_pages: 0,
+        seconds: 1.0,
+        stats: serde_json::Value::Null,
+        cpu_pressure: None,
+        other_cpu: None,
+        sidecar_sha256: None,
+    }
+}
+
+fn close(sid: &str) -> Op {
+    Op::CloseSession { sid: sid.into() }
+}
+
+/// Send `op` and see the child get it.
+async fn hand(link: &mut HostLink, child: &mut Script, op: Op) {
+    link.ops.send(op.clone()).await.unwrap();
+    child.expect(ToWorker::Op(op)).await;
+}
+
+/// The child says `said`, and it is passed on.
+async fn told(link: &mut HostLink, child: &mut Script, said: Event) {
+    child.say(said.clone()).await;
+    assert_eq!(event(link).await, said);
+}
+
+/// The child gets nothing for `wait`.
+async fn left_alone(child: &mut Script, wait: Duration) {
+    if let Ok(frame) = tokio::time::timeout(wait, child.recv()).await {
+        panic!("unexpected {frame:?}");
+    }
+}
+
+/// Past the age at which what a worker holds counts.
+async fn grow_old() {
+    tokio::time::sleep(host::RECYCLE_MIN_AGE).await;
+}
+
+/// The next child, up and told the pause.
+async fn next_up(children: &mut mpsc::UnboundedReceiver<Script>) -> Script {
+    let mut child = next_child(children).await;
+    child.hello().await;
+    child.expect(ToWorker::Pause(None)).await;
+    child
+}
+
+/// A replacement as the scheduler hears of it: begun (true) or over.
+fn replacing(on: bool) -> Event {
+    Event::Availability(Availability {
+        paused: on,
+        reason: on.then(|| Availability::REPLACING.into()),
+        ..Default::default()
+    })
+}
+
+fn released(claims: &[&str]) -> Event {
+    Event::Released {
+        claims: claims.iter().map(|c| c.to_string()).collect(),
+    }
+}
+
+/// The child is told to take no new work and finish what it reads, for its replacement.
+async fn told_to_drain(child: &mut Script) {
+    match child.recv().await {
+        Some(ToWorker::Pause(Some(p))) => {
+            assert_eq!(
+                (p.mode, p.until, p.reason.as_str()),
+                (PauseMode::AfterVolume, None, Availability::REPLACING)
+            );
+        }
+        other => panic!("not told of the replacement: {other:?}"),
+    }
+}
+
+/// The scheduler, then the child, hear that the child is being replaced.
+async fn drains(link: &mut HostLink, child: &mut Script) {
+    assert_eq!(event(link).await, replacing(true));
+    told_to_drain(child).await;
+}
+
+/// A worker that never runs out of work is replaced once it is past the limit and not
+/// before, between two volumes: the scheduler hears that it takes no new work, gets back
+/// what was not started, closes the session as it closes any, and hears that work is
+/// taken again when the old worker is gone. The host keeps nothing for the next one.
+#[tokio::test(start_paused = true)]
+async fn a_worker_past_its_limit_is_replaced_between_two_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, ends) = options_ends(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    grow_old().await;
+    // Not past the limit: the next volume starts in the same worker.
+    holds.store(8 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    hand(&mut link, &mut child, volume("s1", "v3")).await;
+    told(&mut link, &mut child, volume_started("s1", "v2")).await;
+    // Past it in the middle of a volume: nothing happens to it there.
+    holds.store(8 * GB + 1, Ordering::SeqCst);
+    left_alone(&mut child, Duration::from_secs(300)).await;
+    assert_eq!(*link.replacements.borrow(), 0);
+    child.say(volume_done("s1", "v2")).await;
+    child.say(volume_started("s1", "v3")).await;
+    assert_eq!(event(&mut link).await, volume_done("s1", "v2"));
+    drains(&mut link, &mut child).await;
+    assert_eq!(*link.replacements.borrow(), 1);
+    assert_eq!(event(&mut link).await, volume_started("s1", "v3"));
+    // One that was on its way goes to the worker, which gives it back.
+    hand(&mut link, &mut child, volume("s1", "v4")).await;
+    told(&mut link, &mut child, released(&["v4"])).await;
+    // What it says of its own pause is the host's to say, and was said.
+    child.say(replacing(true)).await;
+    hand(&mut link, &mut child, close("s1")).await;
+    // v3 is in hand: however long that takes, nothing hurries it.
+    left_alone(&mut child, Duration::from_secs(3000)).await;
+    told(&mut link, &mut child, volume_done("s1", "v3")).await;
+    left_alone(&mut child, Duration::from_secs(5)).await;
+    told(&mut link, &mut child, exit("s1", Some(0))).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    // Work that crosses it is refused at once, and nothing of it is kept.
+    for op in [open("s2"), volume("s2", "w1"), bench("bench-1")] {
+        link.ops.send(op).await.unwrap();
+    }
+    assert_eq!(event(&mut link).await, exit("s2", None));
+    let why = "is replacing its OCR worker";
+    assert!(is_fatal(&event(&mut link).await, "bench-1", why));
+    assert_eq!(event(&mut link).await, exit("bench-1", None));
+    no_event(&mut link, Duration::from_secs(5)).await;
+    assert_eq!(*link.replacements.borrow(), 1);
+    child.exit(0);
+    assert_eq!(event(&mut link).await, replacing(false));
+    assert_eq!(*link.replacements.borrow(), 1);
+    assert_eq!(ends.lock()[0].by, EndedBy::Leaving);
+    // The next one starts when there is work, and has that and nothing else.
+    no_event(&mut link, Duration::from_secs(100)).await;
+    assert_eq!(spawner.spawned(), 1);
+    holds.store(4 * GB, Ordering::SeqCst);
+    link.ops.send(open("s3")).await.unwrap();
+    link.ops.send(volume("s3", "v4")).await.unwrap();
+    let mut child = next_up(&mut children).await;
+    child.expect(ToWorker::Op(open("s3"))).await;
+    child.expect(ToWorker::Op(volume("s3", "v4"))).await;
+    told(&mut link, &mut child, ready("s3")).await;
+    told(&mut link, &mut child, volume_done("s3", "v4")).await;
+    hand(&mut link, &mut child, close("s3")).await;
+    told(&mut link, &mut child, exit("s3", Some(0))).await;
+    // And it leaves for being idle as before.
+    idle_out(&mut child).await;
+    until_ends(&ends, 2).await;
+    no_event(&mut link, Duration::from_secs(5)).await;
+}
+
+/// A limit below what the engines need just to run does not replace worker after worker:
+/// each reads for ten minutes first.
+#[tokio::test(start_paused = true)]
+async fn a_young_worker_is_not_replaced_for_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    recycling(&mut options).store(20 * GB, Ordering::SeqCst);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    grow_old().await;
+    told(&mut link, &mut child, volume_done("s1", "v2")).await;
+    drains(&mut link, &mut child).await;
+}
+
+/// Without a memory limit, or where a process's memory cannot be read, the number of
+/// sessions alone replaces a worker (once it has run for an hour: short volumes make many
+/// sessions in no time), and a limit set while it runs applies to it.
+#[tokio::test(start_paused = true)]
+async fn the_number_of_sessions_replaces_a_worker_too() {
+    let dir = tempfile::tempdir().unwrap();
+    for readable in [false, true] {
+        let (spawner, mut children, _) = scripted();
+        let (mut options, _) = options(dir.path());
+        options.idle_exit = NEVER;
+        // 0: no limit.
+        let limit = Arc::new(AtomicU64::new(if readable { 0 } else { GB }));
+        options.recycle = Some(Recycle {
+            max_sessions: 3,
+            held: Arc::new(move |_| readable.then_some(100 * GB)),
+            ..Recycle::new(limit.clone(), "ocr.worker_memory_mb")
+        });
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        grow_old().await;
+        for sid in ["s1", "s2"] {
+            hand(&mut link, &mut child, open(sid)).await;
+            hand(&mut link, &mut child, close(sid)).await;
+            told(&mut link, &mut child, exit(sid, Some(0))).await;
+            left_alone(&mut child, Duration::from_secs(30)).await;
+        }
+        if readable {
+            limit.store(GB, Ordering::SeqCst);
+        } else {
+            for sid in ["y1", "y2"] {
+                hand(&mut link, &mut child, open(sid)).await;
+                hand(&mut link, &mut child, close(sid)).await;
+                told(&mut link, &mut child, exit(sid, Some(0))).await;
+                left_alone(&mut child, Duration::from_secs(30)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(50 * 60)).await;
+        }
+        hand(&mut link, &mut child, open("s3")).await;
+        hand(&mut link, &mut child, close("s3")).await;
+        told(&mut link, &mut child, exit("s3", Some(0))).await;
+        // At once, not after a minute of being idle.
+        let ended = Instant::now();
+        drains(&mut link, &mut child).await;
+        child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+        assert!(ended.elapsed() < Duration::from_secs(1));
+        child.exit(0);
+        assert_eq!(event(&mut link).await, replacing(false));
+        // No work: no other starts.
+        no_event(&mut link, Duration::from_secs(100)).await;
+        assert_eq!(spawner.spawned(), 1);
+    }
+}
+
+/// A benchmark in progress is measured to its end before its worker is replaced.
+#[tokio::test(start_paused = true)]
+async fn a_benchmark_finishes_before_its_worker_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, bench("bench-1")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    // Sessions go on beside it too.
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    left_alone(&mut child, Duration::from_secs(1800)).await;
+    no_event(&mut link, Duration::from_secs(1)).await;
+    told(&mut link, &mut child, exit("bench-1", Some(0))).await;
+    drains(&mut link, &mut child).await;
+}
+
+/// What is logged by this thread while it is held.
+struct Logged {
+    lines: Arc<Mutex<Vec<u8>>>,
+    _here: tracing::subscriber::DefaultGuard,
+}
+
+impl Logged {
+    fn here() -> Logged {
+        let lines: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let to = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Line(to.clone()))
+            .finish();
+        Logged {
+            lines,
+            _here: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    fn count(&self, says: &str) -> usize {
+        let lines = String::from_utf8(self.lines.lock().clone()).unwrap();
+        lines.lines().filter(|l| l.contains(says)).count()
+    }
+}
+
+struct Line(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A worker that does not leave when it is to be replaced is killed as any that does not
+/// leave. If its process does not go even then, no work is taken until it has, however
+/// long that is (the log says so once, when any start would have given it up); a benchmark
+/// that comes meanwhile is told what it waits for, and runs once the old worker is gone.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_ignores_its_replacement_is_killed() {
+    for (lingers, long) in [(false, false), (true, false), (true, true)] {
+        let logged = Logged::here();
+        let not_left = "has not left 30 s after it was killed";
+        let dir = tempfile::tempdir().unwrap();
+        let (spawner, mut children) = stubborn();
+        let (mut options, ends) = options_ends(dir.path());
+        let holds = recycling(&mut options);
+        let starting = tokio::spawn(host::start(
+            spawner.clone(),
+            options,
+            CancellationToken::new(),
+        ));
+        let mut stub = next_stub(&mut children).await;
+        stub.script.hello().await;
+        let mut link = starting.await.unwrap().unwrap();
+        let child = &mut stub.script;
+        child.expect(ToWorker::Pause(None)).await;
+        ready_and_reading(&mut link, child, "s1", "v1").await;
+        grow_old().await;
+        holds.store(20 * GB, Ordering::SeqCst);
+        told(&mut link, child, volume_done("s1", "v1")).await;
+        drains(&mut link, child).await;
+        hand(&mut link, child, close("s1")).await;
+        told(&mut link, child, exit("s1", Some(0))).await;
+        child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+        let told_at = Instant::now();
+        let killed = host::LEAVE_WAIT + host::KILL_GRACE;
+        if !lingers {
+            // It exits when it is killed, a moment later.
+            tokio::time::sleep(killed).await;
+            no_event(&mut link, Duration::from_millis(500)).await;
+        } else {
+            no_event(&mut link, Duration::from_secs(20)).await;
+            assert!(ends.lock().is_empty());
+        }
+        if long {
+            let due = told_at + killed + host::EXIT_WAIT;
+            tokio::time::sleep_until(due - Duration::from_secs(1)).await;
+            assert_eq!(logged.count(not_left), 0);
+            no_event(&mut link, Duration::from_secs(2)).await;
+            assert_eq!(logged.count(not_left), 1);
+            // (An hour, with work coming all the time.)
+            for n in 0..60 {
+                let (sid, bid) = (format!("o{n}"), format!("bench-o{n}"));
+                link.ops.send(open(&sid)).await.unwrap();
+                assert_eq!(event(&mut link).await, exit(&sid, None));
+                link.ops.send(bench(&bid)).await.unwrap();
+                let why = Availability::REPLACING_REFUSAL;
+                assert!(is_fatal(&event(&mut link).await, &bid, why));
+                assert_eq!(event(&mut link).await, exit(&bid, None));
+                no_event(&mut link, Duration::from_secs(60)).await;
+            }
+            assert_eq!(*link.replacements.borrow(), 1);
+            assert!(ends.lock().is_empty());
+            assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(logged.count(not_left), usize::from(long));
+        let dies = Instant::now();
+        stub.die();
+        assert_eq!(event(&mut link).await, replacing(false));
+        assert_eq!(*link.replacements.borrow(), 1);
+        let waited = dies.elapsed();
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        until_ends(&ends, 1).await;
+        assert_eq!(
+            ends.lock()[0].by,
+            EndedBy::Host("it did not leave in time".into())
+        );
+        link.ops.send(bench("bench-1")).await.unwrap();
+        let mut next = next_stub(&mut children).await;
+        next.script.hello().await;
+        next.script.expect(ToWorker::Pause(None)).await;
+        next.script.expect(ToWorker::Op(bench("bench-1"))).await;
+        no_event(&mut link, Duration::from_secs(60)).await;
+    }
+}
+
+/// A worker that is being replaced, whose sessions are all closed (or their runners
+/// failed) and have nothing left to read, and that does not end them (a driver stuck in
+/// letting a model go) is killed after a while. As long as one reads, or the scheduler
+/// has not closed it yet, nothing hurries it.
+#[tokio::test(start_paused = true)]
+async fn a_worker_stuck_closing_a_session_is_replaced_all_the_same() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Last {
+        /// The scheduler closes the last session, which has read all it had.
+        Close,
+        /// The last session, closed, finishes its last volume.
+        Done,
+        /// The runner of the last session, not closed yet, fails.
+        Fatal,
+    }
+    for last in [Last::Close, Last::Done, Last::Fatal] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spawner, mut children, _) = scripted();
+        let (mut options, ends) = options_ends(dir.path());
+        let holds = recycling(&mut options);
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        hand(&mut link, &mut child, open("s2")).await;
+        told(&mut link, &mut child, ready("s2")).await;
+        hand(&mut link, &mut child, volume("s2", "w1")).await;
+        grow_old().await;
+        holds.store(20 * GB, Ordering::SeqCst);
+        told(&mut link, &mut child, volume_done("s1", "v1")).await;
+        drains(&mut link, &mut child).await;
+        hand(&mut link, &mut child, close("s1")).await;
+        if last == Last::Done {
+            hand(&mut link, &mut child, close("s2")).await;
+        } else if last == Last::Close {
+            told(&mut link, &mut child, volume_done("s2", "w1")).await;
+        }
+        left_alone(&mut child, Duration::from_secs(1200)).await;
+        no_event(&mut link, Duration::from_secs(1)).await;
+        assert!(ends.lock().is_empty(), "{last:?}");
+        match last {
+            Last::Close => hand(&mut link, &mut child, close("s2")).await,
+            Last::Done => told(&mut link, &mut child, volume_done("s2", "w1")).await,
+            Last::Fatal => {
+                let fatal = Event::Fatal {
+                    sid: "s2".into(),
+                    error: "the device was lost".into(),
+                };
+                told(&mut link, &mut child, fatal).await;
+            }
+        }
+        let since = Instant::now();
+        until_ends(&ends, 1).await;
+        let waited = since.elapsed();
+        assert!(
+            waited >= host::CANCEL_WAIT && waited < host::CANCEL_WAIT + Duration::from_secs(5),
+            "{last:?}: {waited:?}"
+        );
+        assert!(
+            matches!(&ends.lock()[0].by, EndedBy::Host(why) if why.contains("did not close s1, s2 in time")),
+            "{:?}",
+            ends.lock()
+        );
+        // Nobody is blamed for that.
+        let said = event(&mut link).await;
+        assert!(is_spawn_failed(&said, "s1", "not because of"), "{said:?}");
+        assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+        if last != Last::Fatal {
+            let said = event(&mut link).await;
+            assert!(is_spawn_failed(&said, "s2", "not because of"), "{said:?}");
+        }
+        assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+        assert_eq!(event(&mut link).await, replacing(false));
+        link.ops.send(open("s3")).await.unwrap();
+        let mut child = next_up(&mut children).await;
+        child.expect(ToWorker::Op(open("s3"))).await;
+    }
+}
+
+/// The models of a session closed for the replacement may still be loading: it is given
+/// as long as a load may take, and the time to close from when it is loaded.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_loads_during_the_replacement_is_given_the_time_to() {
+    let dir = tempfile::tempdir().unwrap();
+    for loads in [false, true] {
+        let (spawner, mut children, _) = scripted();
+        let (mut options, ends) = options_ends(dir.path());
+        let holds = recycling(&mut options);
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        hand(&mut link, &mut child, open("s2")).await;
+        grow_old().await;
+        holds.store(20 * GB, Ordering::SeqCst);
+        told(&mut link, &mut child, volume_done("s1", "v1")).await;
+        drains(&mut link, &mut child).await;
+        for sid in ["s1", "s2"] {
+            hand(&mut link, &mut child, close(sid)).await;
+        }
+        told(&mut link, &mut child, exit("s1", Some(0))).await;
+        let mut since = Instant::now();
+        let mut least = host::LOAD_CANCEL_WAIT;
+        if loads {
+            tokio::time::sleep(host::CANCEL_WAIT * 3).await;
+            told(&mut link, &mut child, ready("s2")).await;
+            (since, least) = (Instant::now(), host::CANCEL_WAIT);
+        }
+        until_ends_within(&ends, 1, host::LOAD_CANCEL_WAIT + host::CANCEL_WAIT).await;
+        let waited = since.elapsed();
+        assert!(
+            waited >= least - Duration::from_secs(1) && waited < least + Duration::from_secs(5),
+            "{waited:?}"
+        );
+    }
+}
+
+/// The owner's pause and the replacement are held apart: whichever ends first leaves the
+/// other in force, and work is taken again only when neither is left.
+#[tokio::test(start_paused = true)]
+async fn an_owners_pause_and_a_replacement_do_not_end_each_other() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Owner {
+        /// Pauses and resumes while the old worker still reads.
+        WhileItReads,
+        /// Pauses and resumes while the old worker leaves.
+        WhileItLeaves,
+        /// Pauses while it reads, resumes when it is long gone.
+        Longer,
+    }
+    for owner in [Owner::WhileItReads, Owner::WhileItLeaves, Owner::Longer] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spawner, mut children, _) = scripted();
+        let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+        let (mut options, _) = options(dir.path());
+        options.pause = Some(watched);
+        let holds = recycling(&mut options);
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        hand(&mut link, &mut child, volume("s1", "v2")).await;
+        grow_old().await;
+        holds.store(20 * GB, Ordering::SeqCst);
+        told(&mut link, &mut child, volume_done("s1", "v1")).await;
+        drains(&mut link, &mut child).await;
+        let state = paused(PauseMode::AfterVolume);
+        let by_owner = Event::Availability(state.availability());
+        if owner != Owner::WhileItLeaves {
+            pause.send_replace(Some(state.clone()));
+            assert_eq!(event(&mut link).await, by_owner);
+            child.expect(ToWorker::Pause(Some(state.clone()))).await;
+        }
+        if owner == Owner::WhileItReads {
+            pause.send_replace(None);
+            // Not free: it is still being replaced.
+            assert_eq!(event(&mut link).await, replacing(true));
+            told_to_drain(&mut child).await;
+        }
+        told(&mut link, &mut child, volume_done("s1", "v2")).await;
+        hand(&mut link, &mut child, close("s1")).await;
+        told(&mut link, &mut child, exit("s1", Some(0))).await;
+        child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+        if owner == Owner::WhileItLeaves {
+            pause.send_replace(Some(state.clone()));
+            assert_eq!(event(&mut link).await, by_owner);
+            pause.send_replace(None);
+            assert_eq!(event(&mut link).await, replacing(true));
+        }
+        assert_eq!(*link.replacements.borrow(), 1);
+        link.ops.send(open("s2")).await.unwrap();
+        assert_eq!(event(&mut link).await, exit("s2", None));
+        child.exit(0);
+        if owner == Owner::Longer {
+            // Said once more, though nothing changed for the scheduler: that the
+            // replacement is over is news to who merges the two.
+            assert_eq!(event(&mut link).await, by_owner);
+            assert_eq!(*link.replacements.borrow(), 1);
+            link.ops.send(open("s3")).await.unwrap();
+            assert_eq!(event(&mut link).await, exit("s3", None));
+            no_event(&mut link, Duration::from_secs(100)).await;
+            assert_eq!(spawner.spawned(), 1);
+            pause.send_replace(None);
+        }
+        assert_eq!(event(&mut link).await, replacing(false), "{owner:?}");
+        link.ops.send(open("s4")).await.unwrap();
+        let mut child = next_up(&mut children).await;
+        child.expect(ToWorker::Op(open("s4"))).await;
+    }
+}
+
+/// A session's end names what its runner had and did not finish: a crash that, but not a
+/// volume that was sent to a worker whose runner had failed already.
+#[tokio::test(start_paused = true)]
+async fn an_end_names_only_what_the_runner_had() {
+    let dir = tempfile::tempdir().unwrap();
+    for failed in [false, true] {
+        let (spawner, mut children, _) = scripted();
+        let (options, _) = options(dir.path());
+        let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+        ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+        if failed {
+            let error = || "the device was lost".to_string();
+            let volume_failed = Event::VolumeFailed {
+                sid: "s1".into(),
+                id: "v1".into(),
+                error: error(),
+            };
+            told(&mut link, &mut child, volume_failed).await;
+            hand(&mut link, &mut child, volume("s1", "v2")).await;
+            let fatal = Event::Fatal {
+                sid: "s1".into(),
+                error: error(),
+            };
+            told(&mut link, &mut child, fatal).await;
+            // More work for it goes nowhere; its close does.
+            link.ops.send(volume("s1", "v3")).await.unwrap();
+            hand(&mut link, &mut child, close("s1")).await;
+        } else {
+            hand(&mut link, &mut child, volume("s1", "v2")).await;
+        }
+        child.exit(3);
+        assert!(is_fatal(&event(&mut link).await, "s1", "exit status 3"));
+        let had: &[&str] = if failed { &[] } else { &["v1", "v2"] };
+        assert_eq!(event(&mut link).await, exit_with("s1", Some(3), had));
+        // What still comes for it is dropped: the next worker never sees it.
+        for op in [
+            open("s2"),
+            volume("s1", "v4"),
+            close("s1"),
+            volume("s2", "w1"),
+        ] {
+            link.ops.send(op).await.unwrap();
+        }
+        let mut child = next_up(&mut children).await;
+        for op in [open("s2"), volume("s2", "w1")] {
+            child.expect(ToWorker::Op(op)).await;
+        }
+    }
+}
+
+/// The owner resumes and the scheduler, which heard of it first, sends work at once: the
+/// worker is told of the resume before the work, or it would refuse it as paused and the
+/// session would end as one that never started.
+#[tokio::test(start_paused = true)]
+async fn work_sent_after_a_resume_finds_the_worker_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+    let (mut options, _) = options(dir.path());
+    options.pause = Some(watched);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    // The two reach the host by ways of their own: often enough to see any order.
+    for n in 0..32 {
+        let state = Some(paused(PauseMode::AfterVolume));
+        pause.send_replace(state.clone());
+        child.expect(ToWorker::Pause(state)).await;
+        pause.send_replace(None);
+        let op = open(&format!("s{n}"));
+        link.ops.try_send(op.clone()).unwrap();
+        child.expect(ToWorker::Pause(None)).await;
+        child.expect(ToWorker::Op(op)).await;
+        for on in [true, false] {
+            let said = event(&mut link).await;
+            assert!(
+                matches!(&said, Event::Availability(a) if a.paused == on),
+                "{said:?}"
+            );
+        }
+    }
+}
+
+/// The options of a processor's host, registered with the account below.
+fn at_a_library(options: &mut HostOptions) -> mpsc::UnboundedReceiver<Gone> {
+    let link = LibraryLink {
+        library: LibrarySettings {
+            url: "http://library.test".into(),
+            username: "gpu".into(),
+            password: "the-password".into(),
+            tls_verify: TlsVerify::Yes,
+        },
+        name: "tower".into(),
+        token: Some("the-token".into()),
+        results: "/r/{sid}/{claim}".into(),
+    };
+    let (lost_tx, lost) = mpsc::unbounded_channel();
+    options.library = Some(Library {
+        link: watch::channel(Some(link)).1,
+        lost: lost_tx,
+    });
+    lost
+}
+
+/// The account goes only to a worker that knows the frame it comes in. One of the same
+/// version that speaks the older protocol (an earlier build put in the program's place)
+/// would log the line as one it cannot read, the password in it: it is let go at its
+/// hello, told nothing, and the processor is told to restart into that program.
+#[tokio::test(start_paused = true)]
+async fn an_older_worker_is_never_told_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let mut lost = at_a_library(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    idle_out(&mut child).await;
+    // (This build's is told before its first op.)
+    link.ops.send(open("s1")).await.unwrap();
+    let mut child = next_up(&mut children).await;
+    assert!(matches!(child.recv().await, Some(ToWorker::Library(_))));
+    child.expect(ToWorker::Op(open("s1"))).await;
+    told(&mut link, &mut child, exit("s1", Some(0))).await;
+    idle_out(&mut child).await;
+
+    link.ops.send(open("s2")).await.unwrap();
+    let mut old = next_child(&mut children).await;
+    let hello = Hello {
+        protocol: 1,
+        ..hello(bunko_processor::worker::VERSION)
+    };
+    old.send(FromWorker::Hello(Box::new(hello))).await;
+    let mut heard = String::new();
+    let _ = tokio::time::timeout(NEVER, old.from_host.read_to_string(&mut heard)).await;
+    assert_eq!(heard, "", "nothing at all is said to it");
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s2",
+        "it speaks worker protocol 1"
+    ));
+    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert_eq!(
+        lost.try_recv(),
+        Ok(Gone::Replaced(bunko_processor::worker::VERSION.into()))
+    );
+}
+
+/// A worker replaced while the library had closed its session already, and stuck in that:
+/// the session only ends, and the processor stays connected.
+#[tokio::test(start_paused = true)]
+async fn a_processors_worker_stuck_in_a_closed_session_costs_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let mut lost = at_a_library(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    link.ops.send(open("s1")).await.unwrap();
+    assert!(matches!(child.recv().await, Some(ToWorker::Library(_))));
+    child.expect(ToWorker::Op(open("s1"))).await;
+    told(&mut link, &mut child, ready("s1")).await;
+    hand(&mut link, &mut child, volume("s1", "v1")).await;
+    hand(&mut link, &mut child, close("s1")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s1", "v1")).await;
+    drains(&mut link, &mut child).await;
+    assert_eq!(event(&mut link).await, exit("s1", None));
+    // Said apart from the end of any other pause, to whoever merges them (`remote.rs`).
+    let over = Event::Availability(Availability {
+        reason: Some("replaced".into()),
+        ..Default::default()
+    });
+    assert_eq!(event(&mut link).await, over);
+    no_event(&mut link, Duration::from_secs(1)).await;
+    assert!(lost.try_recv().is_err());
+    link.ops.send(open("s2")).await.unwrap();
+    let mut child = next_up(&mut children).await;
+    assert!(matches!(child.recv().await, Some(ToWorker::Library(_))));
+    child.expect(ToWorker::Op(open("s2"))).await;
+}
+
+/// A program that is not there, or that does not know the worker's command line, will
+/// not start by trying again: the processor is told so. One that merely ended is another
+/// matter.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_can_never_start_is_told_from_one_that_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    for (code, permanent) in [(None, true), (Some(2), true), (Some(1), false)] {
+        let (spawner, mut children, fail) = scripted();
+        fail.store(code.is_none(), Ordering::SeqCst);
+        let (mut options, _) = options(dir.path());
+        let mut lost = at_a_library(&mut options);
+        let starting = tokio::spawn(host::start(
+            spawner.clone(),
+            options,
+            CancellationToken::new(),
+        ));
+        if let Some(code) = code {
+            next_child(&mut children).await.exit(code);
+        }
+        assert!(starting.await.unwrap().is_err());
+        let told = matches!(lost.try_recv(), Ok(Gone::Unstartable(_)));
+        assert_eq!(told, permanent, "{code:?}");
+    }
+}
+
+/// Work that ends while it waits for the next worker ends at once, and no worker is
+/// started for it. (It waits only for one that starts, or for one that left for being
+/// idle to be gone.)
+#[tokio::test(start_paused = true)]
+async fn work_that_ends_while_it_waits_starts_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    link.ops.send(open("s2")).await.unwrap();
+    link.ops.send(close("s2")).await.unwrap();
+    assert_eq!(event(&mut link).await, exit("s2", Some(0)));
+    link.ops.send(open("s4")).await.unwrap();
+    link.ops.send(volume("s4", "s4-v1")).await.unwrap();
+    link.ops.send(cancel("s4")).await.unwrap();
+    assert_eq!(event(&mut link).await, exit("s4", None));
+    link.ops.send(bench("bench-1")).await.unwrap();
+    link.ops
+        .send(Op::Cancel {
+            sid: None,
+            claim: None,
+            bid: Some("bench-1".into()),
+        })
+        .await
+        .unwrap();
+    assert!(is_fatal(&event(&mut link).await, "bench-1", "cancelled"));
+    assert_eq!(event(&mut link).await, exit("bench-1", Some(1)));
+    child.exit(0);
+    no_event(&mut link, Duration::from_secs(100)).await;
+    assert_eq!(spawner.spawned(), 1);
+}
+
+/// A worker that crashes while it is being replaced is a crash like any other: every
+/// session it had ready ends as one, naming what its runner had (not what went back
+/// before, nor what was sent to it behind the pause, which it would have given back), and
+/// only then is work taken again.
+#[tokio::test(start_paused = true)]
+async fn a_crash_during_the_replacement_is_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (mut options, _) = options(dir.path());
+    let holds = recycling(&mut options);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    hand(&mut link, &mut child, volume("s1", "v2")).await;
+    hand(&mut link, &mut child, open("s2")).await;
+    told(&mut link, &mut child, ready("s2")).await;
+    hand(&mut link, &mut child, volume("s2", "w1")).await;
+    grow_old().await;
+    holds.store(20 * GB, Ordering::SeqCst);
+    told(&mut link, &mut child, volume_done("s2", "w1")).await;
+    drains(&mut link, &mut child).await;
+    told(&mut link, &mut child, released(&["v2"])).await;
+    // Topped up before the scheduler heard: it goes to the worker, which has no time to
+    // give it back.
+    hand(&mut link, &mut child, volume("s1", "v3")).await;
+    hand(&mut link, &mut child, volume("s2", "w2")).await;
+    child.exit(3);
+    for (sid, had) in [("s1", &["v1"][..]), ("s2", &[])] {
+        let said = event(&mut link).await;
+        assert!(is_fatal(&said, sid, "stopped unexpectedly (exit status 3)"));
+        assert_eq!(event(&mut link).await, exit_with(sid, Some(3), had));
+    }
+    assert_eq!(event(&mut link).await, replacing(false));
+    link.ops.send(open("s3")).await.unwrap();
+    let mut child = next_up(&mut children).await;
+    child.expect(ToWorker::Op(open("s3"))).await;
+}
+
 // --- real time: the fake engine in the child -------------------------------------------------
 
 fn serving(fake: &FakePipeline, results: &Path) -> Arc<InProcessSpawner> {
@@ -1831,7 +2675,7 @@ async fn a_crash_mid_volume_ends_its_session_and_the_next_one_runs() {
     let rest = until_exit(&mut link.events, "s1", 10).await;
     let told = names(&rest);
     assert_eq!(told, ["fatal", "exit"], "{rest:#?}");
-    assert_eq!(rest.last(), Some(&exit("s1", Some(-9))));
+    assert_eq!(rest.last(), Some(&exit_with("s1", Some(-9), &["v2"])));
     assert!(
         results
             .join("s1/v1")

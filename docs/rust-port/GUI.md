@@ -274,6 +274,11 @@ automatic installs off.)
   bench with a fatal "paused by its owner" (the server also refuses to queue a bench on a
   paused machine: 409). A session that ends because of the pause is not blamed (no strike,
   no start-failure backoff).
+  `reason` is also `installing`, `update` or, since 0.8, `no-ocr` (the processor's OCR
+  does not start: PROTOCOL.md "Lifecycle" 9), a `fail` problem of the processor's
+  own `GET /control/status` too, or `replacing` (a new OCR worker takes over; nothing is
+  wrong). The admin panel shows the last as "Replacing OCR worker", and a benchmark asked
+  for meanwhile is queued.
 - Library server with local OCR: the same pause applies to its OCR worker (told at
   each start and at every change; while no worker runs, the server announces it for
   the worker).
@@ -421,7 +426,8 @@ instance when a service-managed one is running.
   `MOKURO_LAUNCHER=tray` (after an update, on Windows the child exits 75 → restarted at
   once, never counted as a crash; on Linux/macOS it execs the new program in place, same
   pid, verified with a tray-run server 0.7.0-alpha.1 → alpha.2 and a rollback); console output goes to
-  `<logs>/tray-<role>-console.log`. Backoff 1, 2, 4 … 60 s, reset after 60 s up. A role is
+  `<logs>/tray-<role>-console.log`, named to the child in `MOKURO_CONSOLE_LOG` (the child then
+  logs only warnings there, and everything while its `server.log` cannot be written). Backoff 1, 2, 4 … 60 s, reset after 60 s up. A role is
   not started while an instance of it answers or `systemctl [--user] is-active` /
   `launchctl print gui/<uid>/<label>` says its service runs. Quit: `POST /control/stop`, then
   SIGTERM, then kill after 30 s. Linux children get `PR_SET_PDEATHSIG(SIGTERM)`, so a tray

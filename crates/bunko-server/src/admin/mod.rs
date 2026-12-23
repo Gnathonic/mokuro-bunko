@@ -33,7 +33,7 @@ use axum::body::Body;
 use axum::extract::{FromRef, FromRequestParts, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use bunko_core::Role;
+use bunko_core::{BodyStalled, Role};
 use bunko_db::Database;
 use http::{HeaderValue, Method, StatusCode, header};
 use serde_json::{Map, Value, json};
@@ -225,29 +225,33 @@ impl ApiRequest {
     }
 }
 
-async fn read_body(headers: &http::HeaderMap, body: Body) -> Result<Map<String, Value>, String> {
-    const TOO_LARGE: &str = "Request body too large";
+/// [`ApiRequest::body`]; `None` for one that stopped arriving.
+async fn read_body(
+    headers: &http::HeaderMap,
+    body: Body,
+) -> Option<Result<Map<String, Value>, String>> {
+    let too_large = || Some(Err("Request body too large".into()));
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     if declared == Some(0) {
-        return Ok(Map::new());
+        return Some(Ok(Map::new()));
     }
     if declared.is_some_and(|n| n > MAX_JSON_BODY_BYTES as u64) {
-        return Err(TOO_LARGE.into());
+        return too_large();
     }
-    let bytes = axum::body::to_bytes(body, MAX_JSON_BODY_BYTES)
-        .await
-        .map_err(|_| TOO_LARGE.to_string())?;
-    if bytes.is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
+    let bytes = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
+        Ok(bytes) if bytes.is_empty() => return Some(Ok(Map::new())),
+        Ok(bytes) => bytes,
+        Err(e) if BodyStalled::caused(&e) => return None,
+        Err(_) => return too_large(),
+    };
+    Some(match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(m)) => Ok(m),
         // 0.5.2 accepted a non-object and crashed later (500); spec §18.1 says 400.
         _ => Err("Invalid JSON body".into()),
-    }
+    })
 }
 
 /// Percent-decode one path segment (WSGI hands 0.5.2 a decoded `PATH_INFO`).
@@ -321,7 +325,11 @@ async fn entry(State(state): State<AdminState>, req: Request) -> Response {
         .map(str::to_string);
     let this_machine = crate::accounts::local::request_on_this_machine(&parts, &ctx.client_ip);
     let body = if method == Method::POST || method == Method::PUT {
-        read_body(&parts.headers, body).await
+        match read_body(&parts.headers, body).await {
+            Some(body) => body,
+            // No handler sees it: some take a body they cannot read for an empty one.
+            None => return error(408, "The request did not arrive in time"),
+        }
     } else {
         Ok(Map::new())
     };

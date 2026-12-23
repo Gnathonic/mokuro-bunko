@@ -976,6 +976,7 @@ async fn remote_round_trip_over_a_websocket() {
         &Event::Exit {
             sid: sid.clone(),
             returncode: Some(0),
+            unfinished: None,
         },
     )
     .await;
@@ -1062,6 +1063,16 @@ async fn remote_round_trip_over_a_websocket() {
 /// named `sent` (percent-encoded as a processor sends it). The upload's status, and the
 /// installed sidecar's text when the library took it.
 async fn answer_one_claim(stem: &str, sent: &str) -> (u16, Option<String>) {
+    answer_after(stem, sent, None).await
+}
+
+/// [`answer_one_claim`], after a first upload whose body fails with `first` half way:
+/// answered 408, which a processor takes for one to send again, and nothing kept.
+async fn answer_after(
+    stem: &str,
+    sent: &str,
+    first: Option<bunko_core::BodyStalled>,
+) -> (u16, Option<String>) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let e = env(|_| {});
     e.db.create_user(
@@ -1079,6 +1090,7 @@ async fn answer_one_claim(stem: &str, sent: &str) -> (u16, Option<String>) {
     let app = bunko_server::ocr::processor_router(e.ocr.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let router = app.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base = format!("http://{addr}");
     let auth = basic("proc-acct", "processor-pass-1");
@@ -1134,6 +1146,22 @@ async fn answer_one_claim(stem: &str, sent: &str) -> (u16, Option<String>) {
     let sidecar = br#"{"version":"0.2.5","title":"x","volume":"x","ocr_engine":{"id":"hayai-nova","detector":"ppocr-manga"},"pages":[{"img_path":"001.jpg","blocks":[]},{"img_path":"002.jpg","blocks":[]}]}"#;
     use sha2::Digest;
     let sha = hex::encode(sha2::Sha256::digest(sidecar));
+    if let Some(stalled) = first {
+        let half = bytes::Bytes::copy_from_slice(&sidecar[..40]);
+        let body = futures_util::stream::iter([Ok::<_, axum::BoxError>(half), Err(stalled.into())]);
+        let put = Request::put(format!("/_processor/{pid}/results/{sid}/{}", vol.claim))
+            .header("authorization", &auth)
+            .header("x-mokuro-sidecar-name", sent)
+            .header("x-mokuro-sha256", &sha)
+            .body(Body::from_stream(body))
+            .unwrap();
+        let r = router.oneshot(put).await.unwrap();
+        assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
+        let claim = lib.parent().unwrap().join(".processing").join(&sid);
+        let claim = claim.join(&vol.claim);
+        assert!(claim.is_dir());
+        assert_eq!(walk(&claim), Vec::<std::path::PathBuf>::new());
+    }
     let put = http
         .put(format!(
             "{base}/_processor/{pid}/results/{sid}/{}",
@@ -1189,6 +1217,16 @@ async fn answer_one_claim(stem: &str, sent: &str) -> (u16, Option<String>) {
     e.stop.cancel();
     e.ocr.stop().await;
     (status, installed)
+}
+
+/// The listener's limit on a silent request body and this route's own are equally long.
+/// Whichever ends an upload, the processor sends the result again.
+#[tokio::test]
+async fn a_result_that_stalled_is_sent_again() {
+    let stalled = bunko_core::BodyStalled(Duration::from_secs(120));
+    let (status, installed) = answer_after("Vol1", "Vol1.mokuro", Some(stalled)).await;
+    assert_eq!(status, 200);
+    assert!(installed.is_some());
 }
 
 /// Regression (upgrade test): a processor's result for a volume named with a character

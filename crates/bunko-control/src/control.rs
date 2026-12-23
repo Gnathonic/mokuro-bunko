@@ -124,6 +124,8 @@ struct Inner {
     update: Mutex<(Option<UpdateView>, Vec<Problem>)>,
     /// The background OCR install's state and the problem its failure raised.
     install: Mutex<(Option<OcrInstall>, Vec<Problem>)>,
+    /// A processor's OCR does not start.
+    no_ocr: Mutex<Option<Problem>>,
     install_trigger: Mutex<Option<InstallTrigger>>,
     urls: Mutex<Urls>,
     load: Mutex<Option<Arc<dyn LoadProbe>>>,
@@ -190,6 +192,7 @@ impl Control {
             problems: Mutex::new(Vec::new()),
             update: Mutex::new((None, Vec::new())),
             install: Mutex::new((None, Vec::new())),
+            no_ocr: Mutex::new(None),
             install_trigger: Mutex::new(None),
             load: Mutex::new(None),
             stop: Mutex::new(None),
@@ -311,6 +314,16 @@ impl Control {
         if u.1 != problems {
             u.1 = problems;
             drop(u);
+            self.0.changes.bump();
+        }
+    }
+
+    /// A processor's OCR does not start (None: it does), listed with the other problems.
+    pub fn set_no_ocr(&self, problem: Option<Problem>) {
+        let mut p = self.0.no_ocr.lock();
+        if *p != problem {
+            *p = problem;
+            drop(p);
             self.0.changes.bump();
         }
     }
@@ -456,6 +469,7 @@ impl Control {
                 let mut p = self.0.problems.lock().clone();
                 p.extend(self.0.update.lock().1.iter().cloned());
                 p.extend(self.0.install.lock().1.iter().cloned());
+                p.extend(self.0.no_ocr.lock().iter().cloned());
                 p
             },
             urls: self.0.urls.lock().clone(),

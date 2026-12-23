@@ -458,6 +458,7 @@ pub fn exit(sid: &str, code: Option<i32>) -> Event {
     Event::Exit {
         sid: sid.into(),
         returncode: code,
+        unfinished: None,
     }
 }
 

@@ -356,7 +356,9 @@ JSON-over-stdio, and remote processors used an HTTP API. 0.7 has one path:
   looks to the scheduler like a local processor that is always there: the first worker
   starts with the server's OCR (to say what this machine can run), later ones when there
   is a volume or a benchmark to run, and each leaves 60 s after its last session or
-  benchmark, returning its memory and GPU memory. Turning OCR on this machine off,
+  benchmark, returning its memory and GPU memory; one that has grown past its limit is
+  replaced between two volumes (PROTOCOL.md "Recycle"). `processor serve` runs its OCR in
+  the same worker, kept by the same host. Turning OCR on this machine off,
   removing the backend or stopping the server ends it, and it never outlives the server
   (Linux `PR_SET_PDEATHSIG`, a Windows job object, and everywhere a watch on its parent
   and the end of its input). A worker that crashes is a runner that died for each of
@@ -392,7 +394,7 @@ The binary never links libtorch, so it starts (and serves) with no backend insta
 **backend pack** (`<storage>/backends/torch-<variant>-2.13.0/`, variant `cpu`, `cu130` or
 `rocm7.1`) holds a trimmed libtorch and `libbunko_torch` (the `bunko-torch` cdylib built
 against it); `bunko-engines` opens it at run time through its C ABI, in the process that
-runs the OCR (this server's OCR worker, or `processor serve`). A pack belongs to
+runs the OCR (the OCR worker of a server or of `processor serve`). A pack belongs to
 exactly one release. `install-ocr` installs the pack for this hardware and `ocr.backend`,
 and `serve` / `processor serve` run the same install in the background when local OCR
 needs a missing backend (a new server only after its first-run setup). An update installs

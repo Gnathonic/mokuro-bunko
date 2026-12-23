@@ -1,7 +1,8 @@
 //! Hourly upkeep (design §4.6): roll complete days of hourly rows into the daily
 //! tables, then prune what the retention settings let go. Daily aggregates are kept
-//! forever.
+//! forever. [`super::retain`] lists what each table keeps.
 
+use super::retain::{IN_MEMORY_DAYS, prune_in_memory};
 use super::traffic::{Histogram, LATENCY_BUCKETS, merge_histogram, parse_hist};
 use super::{AnalyticsDb, keys};
 use crate::error::Result;
@@ -48,12 +49,24 @@ pub struct MaintainStats {
 const DAY: i64 = 86400;
 
 impl AnalyticsDb {
-    /// Roll up, then prune, as of `now_s` (epoch seconds), in one transaction.
+    /// Roll up, then prune, as of `now_s` (epoch seconds), in one transaction. A database
+    /// in memory keeps [`IN_MEMORY_DAYS`] whatever `retention` says.
     pub fn maintain(&self, now_s: i64, retention: &Retention) -> Result<MaintainStats> {
+        let in_memory = self.path().is_none();
+        let short = Retention {
+            ip_days: IN_MEMORY_DAYS,
+            hourly_days: IN_MEMORY_DAYS,
+            host_minute_days: IN_MEMORY_DAYS,
+            crawl_days: IN_MEMORY_DAYS,
+        };
+        let retention = if in_memory { &short } else { retention };
         let current = self.salt();
         let (stats, salt) = self.write(|tx| {
             let days_rolled = rollup(tx.conn, now_s)?;
-            let pruned = prune(tx.conn, now_s, retention, &current)?;
+            let mut pruned = prune(tx.conn, now_s, retention, &current)?;
+            if in_memory {
+                pruned += prune_in_memory(tx.conn, now_s)?;
+            }
             let salt = rotate_salt(tx.conn, now_s, retention.ip_days)?;
             let stats = MaintainStats {
                 days_rolled,

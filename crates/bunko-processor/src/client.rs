@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite;
 
 use crate::config::LibrarySettings;
 use crate::tls::{self, TlsError};
+use crate::worker::wire::LibraryLink;
 
 /// What a refused or failed exchange means for the serve loop.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -80,6 +81,11 @@ impl Credentials {
 
     pub fn basic(&self) -> &str {
         &self.basic
+    }
+
+    /// The bearer token, once issued.
+    pub fn token(&self) -> Option<String> {
+        self.bearer.read().clone()
     }
 
     pub fn has_token(&self) -> bool {
@@ -167,6 +173,14 @@ impl LibraryClient {
                 creds: Arc::new(Credentials::new(&library.username, &library.password)),
             }),
         })
+    }
+
+    /// The client an OCR worker downloads and uploads with, logged in as the process
+    /// that registered is.
+    pub fn for_link(link: &LibraryLink) -> Result<LibraryClient, ClientError> {
+        let client = LibraryClient::new(&link.library, &link.name)?;
+        client.inner.creds.set_token(link.token.clone());
+        Ok(client)
     }
 
     pub fn url(&self) -> &str {

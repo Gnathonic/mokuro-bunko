@@ -52,7 +52,8 @@
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
 //! root `.mokuro-queue.json` (a 0.8 pre-release's status writer; queue file v2 writes
 //! none) are dropped whatever their state, with the conflicts they left: none is ever
-//! sent, and the lease holder's series-file sink deletes the file itself.
+//! sent, and the lease holder's series-file sink deletes the file itself. Files no row
+//! names go, unless a row could not be read.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -591,8 +592,9 @@ impl<B: Backend> Core<B> {
         self.ops.lock().remove(&op.id);
     }
 
-    /// Every persisted op, by `seq`.
-    pub(crate) fn load_ops(&self) -> Vec<Op> {
+    /// Every persisted op, by `seq`, and whether that is all of them (`false`: the table or
+    /// a row of it could not be read).
+    pub(crate) fn load_ops(&self) -> (Vec<Op>, bool) {
         self.state
             .with("load_ops", |c| {
                 let mut s = c.prepare(
@@ -635,12 +637,14 @@ impl<B: Backend> Core<B> {
                     ))
                 })?;
                 let mut out = Vec::new();
+                let mut all = true;
                 for row in rows {
                     let (seq, kind, dest, src, mode, origin, dur, base, (target, parent), staged, sha, size, state, (attempts, next_at, last_error), (rp, rc, sp), created, (group, extra)) = row?;
                     let (Some(kind), Some(dest), Some(state)) =
                         (OpKind::parse(&kind), RelPath::parse(&dest), OpState::parse(&state))
                     else {
                         tracing::warn!(seq, "outbox: unreadable op row skipped");
+                        all = false;
                         continue;
                     };
                     out.push(Op {
@@ -682,7 +686,7 @@ impl<B: Backend> Core<B> {
                         extra,
                     });
                 }
-                Ok(out)
+                Ok((out, all))
             })
             .unwrap_or_default()
     }
@@ -2393,7 +2397,7 @@ impl<B: Backend> Core<B> {
 
     /// Apply the startup table to the persisted ops and load the survivors.
     pub(crate) fn replay(&self) {
-        let ops = self.load_ops();
+        let (ops, all) = self.load_ops();
         let mut keep = std::collections::HashSet::new();
         let root_queue = ops.iter().filter(|o| is_root_queue_put(o)).count();
         if root_queue > 0 {
@@ -2461,7 +2465,13 @@ impl<B: Backend> Core<B> {
                 }
             }
         }
-        // Unreferenced outbox files.
+        // Unreferenced outbox files. With a row unread nobody knows which those are.
+        if !all {
+            tracing::warn!(
+                "outbox: its rows could not all be read; this start skips the sweep of files no row names"
+            );
+            return;
+        }
         if let Ok(rd) = std::fs::read_dir(self.outbox_dir()) {
             for f in rd.flatten() {
                 let name = f.file_name().to_string_lossy().into_owned();

@@ -306,6 +306,11 @@ pub const UPDATE_FILE: &str = ".update.json";
 /// then stops them. Unset: the instance is a service or was started by hand, and stop
 /// is refused.
 pub const MANAGED_ENV: &str = "MOKURO_CONTROL_MANAGED";
+/// The file an instance's stdout and stderr go to, set by whoever started it with its
+/// console in a file (the tray, the setup pages). The instance then logs only what its
+/// `server.log` does not have there. Unset: its console may be all there is to read
+/// (Docker, systemd, a terminal).
+pub const CONSOLE_LOG_ENV: &str = "MOKURO_CONSOLE_LOG";
 /// `MOKURO_CONTROL=off` starts no control listener (Docker, tests).
 pub const ENABLE_ENV: &str = "MOKURO_CONTROL";
 /// The cookie `/app/login?c=<code>` sets (named `bunko_control_<port>` on a

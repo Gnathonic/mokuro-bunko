@@ -10,8 +10,8 @@
 use super::AccountsDeps;
 use super::login::{AuthHeader, auth_header};
 use super::util::{
-    Client, JsonBody, blocking, db_failed, json_error, json_response, limited_message,
-    options_response, parse_object, read_body, serve_page_text_errors,
+    Client, JsonBody, blocking, body_stalled, db_failed, json_error, json_response,
+    limited_message, options_response, parse_object, read_body, serve_page_text_errors,
 };
 use axum::Router;
 use axum::body::Body;
@@ -143,6 +143,7 @@ async fn object_body(headers: &HeaderMap, body: Body) -> Result<Map<String, Valu
     match read_body(headers, body).await {
         JsonBody::Empty => Err(json_error(400, "Missing request body")),
         JsonBody::TooLarge => Err(json_error(413, "Request body too large")),
+        JsonBody::Stalled => Err(body_stalled()),
         JsonBody::Bytes(b) => parse_object(&b).ok_or_else(|| json_error(400, "Invalid request")),
     }
 }

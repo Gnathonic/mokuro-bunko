@@ -104,6 +104,14 @@ pub fn no_space(e: &io::Error) -> bool {
         .is_some_and(sqlite_full)
 }
 
+/// SQLite's extended result code carried inside `e` ([`sql_io`]).
+pub(crate) fn sqlite_code(e: &io::Error) -> Option<i32> {
+    match e.get_ref()?.downcast_ref::<rusqlite::Error>()? {
+        rusqlite::Error::SqliteFailure(f, _) => Some(f.extended_code),
+        _ => None,
+    }
+}
+
 /// A SQLite error as an `io::Error`: `SQLITE_FULL` is `StorageFull` (507 to a
 /// client, not 500), everything else `Other`.
 pub(crate) fn sql_io(e: rusqlite::Error) -> io::Error {

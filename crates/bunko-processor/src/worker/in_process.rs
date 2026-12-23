@@ -1,6 +1,6 @@
 //! OCR workers inside the current process, for tests: a [`Spawn`] whose children are
-//! tasks talking over in-memory pipes, so the host's whole state machine runs with no
-//! process, no GPU and no models ([`crate::fake::FakePipeline`]).
+//! tasks talking over in-memory pipes, so the host's whole state machine (and a whole
+//! processor, [`crate::ServeOptions::new`]) runs with no process, no GPU and no models ([`crate::fake::FakePipeline`]).
 //!
 //! A child's pipes behave as a process's do: what it wrote before it ended can still be
 //! read, then its output ends; writing to it after it ended fails. [`ChildHandle::crash`]
@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use super::child::{ChildOptions, run};
+use super::child::{ChildOptions, RemoteOptions, run};
 use super::host::{ExitInfo, Spawn, Spawned};
 use crate::bench::BenchConfig;
 use crate::pipeline::PagePipeline;
@@ -54,6 +54,16 @@ pub fn serving(
     results_dir: PathBuf,
     bench: BenchConfig,
 ) -> ChildMain {
+    serving_link(pipeline, results_dir, bench, None)
+}
+
+/// [`serving`] for a library elsewhere, when `remote` says so.
+pub fn serving_link(
+    pipeline: Arc<dyn PagePipeline>,
+    results_dir: PathBuf,
+    bench: BenchConfig,
+    remote: Option<RemoteOptions>,
+) -> ChildMain {
     Box::new(move |io: ChildIo| {
         Box::pin(async move {
             let options = ChildOptions {
@@ -61,6 +71,7 @@ pub fn serving(
                 machine: pipeline.describe(),
                 report: serde_json::Value::Null,
                 bench,
+                remote,
             };
             run(pipeline, options, io.input, io.output, io.killed).await;
             0

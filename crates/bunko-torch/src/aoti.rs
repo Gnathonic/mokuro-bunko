@@ -8,6 +8,7 @@ use tch::{Device as TDev, Kind, Tensor};
 use torch_sys::C_tensor;
 
 use crate::TorchError;
+use crate::copies::{f_to_device, to_device};
 
 unsafe extern "C" {
     fn bt_aoti_load(path: *const c_char, device: c_int, err: *mut *mut c_char) -> *mut c_void;
@@ -31,7 +32,29 @@ unsafe extern "C" {
         err: *mut *mut c_char,
     ) -> c_int;
     fn bt_tensor_release_storage(t: *mut C_tensor);
+    fn bt_aoti_live(packages: *mut i64, handles: *mut i64);
+    #[cfg(test)]
+    fn bt_aoti_fail_constants(
+        h: *mut c_void,
+        names: *const *const c_char,
+        tensors: *const *mut C_tensor,
+        n: c_int,
+        throws: c_int,
+        err: *mut *mut c_char,
+    ) -> c_int;
+    #[cfg(test)]
+    fn bt_aoti_load_constants_as(
+        h: *mut c_void,
+        names: *const *const c_char,
+        tensors: *const *mut C_tensor,
+        n: c_int,
+        torch: *const c_char,
+        err: *mut *mut c_char,
+    ) -> c_int;
+    #[cfg(test)]
+    fn bt_tensor_refs(t: *mut C_tensor) -> i64;
     fn bt_aoti_tf32_off();
+    fn bt_bound_cudnn_cache(limit: *const c_char);
     #[cfg(test)]
     fn bt_aoti_tf32_state() -> c_int;
 }
@@ -41,6 +64,15 @@ unsafe extern "C" {
 pub(crate) fn tf32_off() {
     // SAFETY: sets two flags of libtorch's global context; no arguments.
     unsafe { bt_aoti_tf32_off() }
+}
+
+/// Keeps libtorch's cache of prepared cuDNN convolutions small (see the shim). Before the
+/// first convolution, on Windows only.
+pub(crate) fn bound_cudnn_cache() {
+    let limit = CString::new(crate::abi::CUDNN_CACHE_LIMIT).unwrap_or_default();
+    // SAFETY: a string that outlives the call; it sets an environment variable through
+    // libtorch, which Windows' C runtime makes safe beside other threads.
+    unsafe { bt_bound_cudnn_cache(limit.as_ptr()) }
 }
 
 /// Which TF32 uses libtorch allows: bit 0 cuDNN, bit 1 matmul; -1 when it cannot say.
@@ -56,6 +88,24 @@ pub(crate) fn tf32_state() -> i32 {
 pub(crate) fn release_storage(t: &Tensor) {
     // SAFETY: a live tensor handle; the shim only resets its storage's data.
     unsafe { bt_tensor_release_storage(t.as_ptr() as *mut C_tensor) }
+}
+
+/// The packages alive in this process, and the tensor handles made for the constants bound
+/// to them. Both are 0 once every package is dropped; a handle the shim did not delete
+/// stays in the count. No handle count (None) once a bind has failed in the model library:
+/// how many it had made by then cannot be told.
+pub(crate) fn live() -> (i64, Option<i64>) {
+    let (mut packages, mut handles) = (0, 0);
+    // SAFETY: two out pointers; the shim reads two counters.
+    unsafe { bt_aoti_live(&mut packages, &mut handles) };
+    (packages, (handles >= 0).then_some(handles))
+}
+
+/// References to `t`'s tensor object, `t` included.
+#[cfg(test)]
+pub(crate) fn tensor_refs(t: &Tensor) -> i64 {
+    // SAFETY: a live tensor handle; the shim reads its reference count.
+    unsafe { bt_tensor_refs(t.as_ptr() as *mut C_tensor) }
 }
 
 fn take_err(e: *mut c_char) -> String {
@@ -144,6 +194,53 @@ impl Aoti {
     /// Binds every constant to a caller-owned tensor (`user_managed`: no copy, the
     /// tensors must outlive the package).
     pub fn bind(&self, constants: &[(String, &Tensor)]) -> Result<(), TorchError> {
+        // SAFETY: `bind_by` passes the shim's arguments as they are documented there.
+        self.bind_by(constants, |h, names, tensors, n, err| unsafe {
+            bt_aoti_load_constants(h, names, tensors, n, err)
+        })
+    }
+
+    /// [`Aoti::bind`] with a model library that makes one handle and then fails, by its
+    /// status or with an exception (see the shim).
+    #[cfg(test)]
+    pub(crate) fn bind_failing(
+        &self,
+        constants: &[(String, &Tensor)],
+        throws: bool,
+    ) -> Result<(), TorchError> {
+        // SAFETY: as in `bind`.
+        self.bind_by(constants, |h, names, tensors, n, err| unsafe {
+            bt_aoti_fail_constants(h, names, tensors, n, throws.into(), err)
+        })
+    }
+
+    /// [`Aoti::bind`] with the package taken as compiled by torch `torch` (`None`: a
+    /// package without that metadata), whatever its metadata says.
+    #[cfg(test)]
+    pub(crate) fn bind_as(
+        &self,
+        constants: &[(String, &Tensor)],
+        torch: Option<&str>,
+    ) -> Result<(), TorchError> {
+        let torch = torch.map(|v| CString::new(v).unwrap());
+        let torch = torch.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        // SAFETY: as in `bind`; `torch` is null or NUL-terminated and outlives the call.
+        self.bind_by(constants, |h, names, tensors, n, err| unsafe {
+            bt_aoti_load_constants_as(h, names, tensors, n, torch, err)
+        })
+    }
+
+    fn bind_by(
+        &self,
+        constants: &[(String, &Tensor)],
+        bind: impl FnOnce(
+            *mut c_void,
+            *const *const c_char,
+            *const *mut C_tensor,
+            c_int,
+            *mut *mut c_char,
+        ) -> c_int,
+    ) -> Result<(), TorchError> {
         let names: Vec<CString> = constants
             .iter()
             .map(|(n, _)| CString::new(n.as_str()))
@@ -155,17 +252,15 @@ impl Aoti {
             .map(|(_, t)| t.as_ptr() as *mut C_tensor)
             .collect();
         let mut err = std::ptr::null_mut();
-        // SAFETY: equal-length arrays that outlive the call; the shim copies the
-        // tensor handles (reference-counted), not the data.
-        let r = unsafe {
-            bt_aoti_load_constants(
-                self.h,
-                name_ptrs.as_ptr(),
-                tensors.as_ptr(),
-                constants.len() as c_int,
-                &mut err,
-            )
-        };
+        // Equal-length arrays that outlive the call; the shim copies the tensor handles
+        // (reference-counted), not the data.
+        let r = bind(
+            self.h,
+            name_ptrs.as_ptr(),
+            tensors.as_ptr(),
+            constants.len() as c_int,
+            &mut err,
+        );
         if r != 0 {
             return Err(TorchError::Load(format!(
                 "{}: binding weights: {}",
@@ -309,27 +404,34 @@ impl Placement {
 
 /// A host f32 slice as a tensor on `dev`.
 pub fn dev_f32(v: &[f32], shape: &[i64], dev: TDev) -> Tensor {
-    Tensor::from_slice(v).view(shape).to_device(dev)
+    to_device(&Tensor::from_slice(v).view(shape), dev)
 }
 
 /// A host i64 slice as a tensor on `dev`.
 pub fn dev_i64(v: &[i64], shape: &[i64], dev: TDev) -> Tensor {
-    Tensor::from_slice(v).view(shape).to_device(dev)
+    to_device(&Tensor::from_slice(v).view(shape), dev)
 }
 
 /// A host i32 slice as a tensor on `dev`.
 pub fn dev_i32(v: &[i32], shape: &[i64], dev: TDev) -> Tensor {
-    Tensor::from_slice(v).view(shape).to_device(dev)
+    to_device(&Tensor::from_slice(v).view(shape), dev)
 }
 
 /// A (small) tensor's values on the host.
 pub fn host_i64(t: &Tensor) -> Result<Vec<i64>, TorchError> {
-    Vec::<i64>::try_from(&t.to_device(TDev::Cpu)).map_err(|e| TorchError::Run(e.to_string()))
+    Vec::<i64>::try_from(&to_device(t, TDev::Cpu)).map_err(|e| TorchError::Run(e.to_string()))
+}
+
+/// A one-element tensor's truth value on the host (a decode loop's "is anyone left").
+pub fn host_bool(t: &Tensor) -> Result<bool, TorchError> {
+    f_to_device(t, TDev::Cpu)
+        .and_then(|t| bool::try_from(&t))
+        .map_err(|e| TorchError::Run(e.to_string()))
 }
 
 /// A tensor's values on the host as f32, row-major.
 pub fn host_f32(t: &Tensor) -> Result<Vec<f32>, TorchError> {
-    let t = t.to_device(TDev::Cpu).to_kind(Kind::Float).contiguous();
+    let t = to_device(t, TDev::Cpu).to_kind(Kind::Float).contiguous();
     Vec::<f32>::try_from(&t.reshape([-1])).map_err(|e| TorchError::Run(e.to_string()))
 }
 
