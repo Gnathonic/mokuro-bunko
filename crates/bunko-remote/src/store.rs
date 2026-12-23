@@ -52,6 +52,7 @@ use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::ThreadId;
 use std::time::{Duration, SystemTime};
 
+use bunko_core::local_names::local_name;
 use bunko_store::{
     Caps, DirEntry, File, FoldedChild, Health, LibraryStore, LocalPath, Meta, OpenOptions,
     Published, ReadDir, RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink,
@@ -1336,9 +1337,10 @@ impl<B: Backend> RemoteStore<B> {
     }
 
     /// Disconnect step 1, "Export to a folder" (§7): copy the bytes of every op that
-    /// still owes its write (HELD and FAILED ones included) to `<to>/<library path>`.
-    /// A name already taken in `to` gets ` (<op id>)` before its extension. Moves and
-    /// trashes carry no bytes and are skipped. Returns the files written.
+    /// still owes its write (HELD and FAILED ones included) to `<to>/<library path>`,
+    /// each name as this disk takes it ([`bunko_core::local_names`]). A name already
+    /// taken in `to` gets ` (<op id>)` before its extension. Moves and trashes carry no
+    /// bytes and are skipped. Returns the files written.
     pub fn export_outbox(&self, to: &Path) -> io::Result<Vec<PathBuf>> {
         let ops: Vec<Op> = self
             .core
@@ -1363,17 +1365,17 @@ impl<B: Backend> RemoteStore<B> {
             if !src.is_file() {
                 continue;
             }
-            let mut dest = to.join(op.dest.to_string());
+            let rel = op.dest.to_string();
+            let mut dest = to.to_path_buf();
+            dest.extend(rel.split('/').map(|s| local_name(s).into_owned()));
             if dest.exists() {
-                let stem = dest
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let ext = dest
+                let name = Path::new(rel.rsplit('/').next().unwrap_or_default());
+                let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+                let ext = name
                     .extension()
                     .map(|e| format!(".{}", e.to_string_lossy()))
                     .unwrap_or_default();
-                dest.set_file_name(format!("{stem} ({}){ext}", op.id));
+                dest.set_file_name(&*local_name(&format!("{stem} ({}){ext}", op.id)));
             }
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;

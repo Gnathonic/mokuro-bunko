@@ -14,6 +14,7 @@ pub mod fold_groups;
 pub mod generations;
 pub mod gpu_packs;
 pub mod ignorable_table;
+pub mod local_names;
 pub mod mem;
 pub mod names;
 pub mod open_retry;

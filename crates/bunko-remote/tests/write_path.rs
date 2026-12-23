@@ -2830,3 +2830,29 @@ fn a_write_whose_caller_waits_leaves_nothing_when_it_is_refused() {
     new().unwrap();
     assert_eq!(t.remote_bytes("S/New.cbz").unwrap(), b"new bytes");
 }
+
+/// The export's files carry names the disk takes: on Windows, what it refuses is written
+/// another way that can be read back (`bunko_core::local_names`).
+#[test]
+fn the_export_uses_names_windows_takes() {
+    bunko_core::local_names::use_windows_rules();
+    let t = T::new(FakeBackend::drive_like(), &[("Wait.../", b"")]);
+    t.wait_steady();
+    t.fake.throttle_for(Duration::from_secs(3600));
+    t.publish(
+        "Wait.../Who?.mokuro",
+        b"result",
+        deferred(ocr(), Mode::CreateNew),
+    );
+    let id = t.s().outbox()[0].id;
+    let to = t.local("export", b"").with_file_name("exported");
+    let at = |name: &str| to.join("Wait..␛046").join(name);
+    let first = t.s().export_outbox(&to).unwrap();
+    assert_eq!(first, [at("Who␛063.mokuro")]);
+    // A name that is taken gets the op's number, as ever.
+    let second = t.s().export_outbox(&to).unwrap();
+    assert_eq!(second, [at(&format!("Who␛063 ({id}).mokuro"))]);
+    for file in [&first[0], &second[0]] {
+        assert_eq!(std::fs::read(file).unwrap(), b"result");
+    }
+}

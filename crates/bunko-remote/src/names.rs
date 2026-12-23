@@ -41,26 +41,7 @@ pub fn is_safe_segment(name: &str) -> bool {
     )
 }
 
-/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, with
-/// or without an extension and trailing dots or spaces, in any case. On Windows a path
-/// ending in one of these opens a device, so a remote entry with such a name is
-/// refused there. Names NTFS merely forbids (`<>"|?*`, a trailing dot) are allowed:
-/// they cannot alias another path, the remote store never writes a file to the local
-/// disk under its cloud name, and `?` is common in real titles.
-pub fn is_windows_device_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches([' ', '.']);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || (upper.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.as_bytes()[3].is_ascii_digit())
-}
+pub use bunko_core::names::is_windows_device_name;
 
 /// The spelling-insensitive form two names collide under: the one filename fold (full
 /// Unicode case folding and canonical normalization, [`bunko_core::names::fold_name`],

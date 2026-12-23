@@ -58,6 +58,10 @@
   download of the program that gets no more data fails and is tried again later. The
   server stops without waiting for an update check; it still waits for an automatic
   update that is being installed.
+- **Windows: corrections can be saved for a volume of a cloud library whose name Windows
+  does not take,** such as `Who?`, and a library with results for such a volume can be
+  disconnected with an export. In Bunko's own folder for the corrections, the character is
+  written as `␛` and three digits.
 - **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
   folder**, however you start it. If that folder cannot be written to, the copy stays in
   your user profile, as before.
