@@ -423,7 +423,8 @@ inflate to more than 20 times its size (at least 256 MiB, at most 16 GiB).
   now (an outage, a provider pause, Bunko still claiming the library or another
   Bunko managing it) answers 503 with `Retry-After`, a file changed in the cloud
   since the client's `If-Match` 412, and a full cloud account `disk-full` 507), and
-  `archive-damaged` (422). An archive whose digest matched but
+  `archive-damaged` (422). When the storage failed, a signed-in admin's `detail`
+  also has the storage's own message. An archive whose digest matched but
   whose CRCs fail is the client's own damaged copy (no retry: re-import it).
   Without a digest the first damage to a path is `retry: true` (it may have
   happened in transit); the same size and damaged members arriving again

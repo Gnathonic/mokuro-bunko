@@ -147,8 +147,16 @@ impl Server {
         tune: bunko_server::storage::testing::Tune,
         before: impl FnOnce(&Services),
     ) -> Server {
-        bunko_server::storage::test_cloud::register_tune(base, tune);
-        let services = Services::new(config(base.to_path_buf(), folder), None, &options()).unwrap();
+        Server::start_with(config(base.to_path_buf(), folder), tune, before).await
+    }
+
+    async fn start_with(
+        config: Config,
+        tune: bunko_server::storage::testing::Tune,
+        before: impl FnOnce(&Services),
+    ) -> Server {
+        bunko_server::storage::test_cloud::register_tune(&config.storage.base_path, tune);
+        let services = Services::new(config, None, &options()).unwrap();
         let handle = services.storage.as_ref().expect("a folder library store");
         assert!(handle.connected(), "{:?}", handle.problem());
         before(&services);
@@ -189,6 +197,41 @@ impl Server {
         let status = r.status().as_u16();
         let body = r.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The whole server's answer to a request signed in as `user` ("" is a visitor): its
+    /// status, `Cache-Control` and body. The account's password is `pass1234`.
+    async fn ask_as(
+        &self,
+        user: &str,
+        method: &str,
+        path: &str,
+        body: &'static [u8],
+    ) -> (u16, Option<String>, String) {
+        use base64::Engine;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let mut req = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost:8080")
+            .header("content-length", body.len());
+        if !user.is_empty() {
+            let login =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:pass1234"));
+            req = req.header("authorization", format!("Basic {login}"));
+        }
+        let r = bunko_server::app::assemble(&self.services, &options())
+            .oneshot(req.body(axum::body::Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let cache = r
+            .headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        (status, cache, String::from_utf8_lossy(&body).into_owned())
     }
 
     async fn stop(self) {
@@ -397,6 +440,138 @@ async fn the_lease_marker_is_fresh_and_held_in_the_folder() {
         marker["instance_id"]
     );
     server.stop().await;
+}
+
+/// The library folder is away (a disk or share that is not connected): a read and a
+/// write are answered 503. An admin's answer says the store's own message too, and no
+/// cache keeps it; everyone else's says a fixed text. The log has the message whoever
+/// asked, and the storage status reports it. Not on Windows, which does not rename a folder that is
+/// being watched.
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_library_folder_that_is_away_is_said_in_full_to_an_admin_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let share = dir.path().join("Share");
+    let folder = share.join("Manga");
+    seed(&folder);
+    std::fs::write(folder.join("Series/notes.txt"), b"notes").unwrap();
+    // Readers served, as by default: a visitor may read.
+    let mut c = config(base.clone(), &folder);
+    c.server.serve_readers = true;
+    let server = Server::start_with(c, quick, |s| {
+        use bunko_core::Role;
+        for (name, role) in [
+            ("reader", Role::Registered),
+            ("uploader", Role::Uploader),
+            ("editor", Role::Editor),
+            ("admin", Role::Admin),
+        ] {
+            let active = bunko_db::UserStatus::Active;
+            s.db.create_user(name, "pass1234", role, active, "")
+                .unwrap();
+        }
+    })
+    .await;
+    let library = server.services.core.layout.library();
+    let notes = library.join("Series/notes.txt");
+    bunko_core::mem::spawn_blocking(move || {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !bunko_store::fs::exists(&notes) {
+            assert!(Instant::now() < until, "the store lists the folder");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::rename(&share, dir.path().join("Away")).unwrap();
+
+    let log = Log::default();
+    let to = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || to.clone())
+        .finish();
+    // With one subscriber, `tracing` asks only the thread that reaches a line first
+    // whether it is wanted, and another test's may be that one; with two it asks both.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let logged = tracing::subscriber::set_default(subscriber);
+    let away = share.to_string_lossy().into_owned();
+    let users = ["", "reader", "uploader", "editor", "admin"];
+    for user in users {
+        let (status, cache, page) = server
+            .ask_as(user, "GET", "/mokuro-reader/Series/notes.txt", b"")
+            .await;
+        assert_eq!(status, 503, "{user}: {page}");
+        let said = page.split("<p>").nth(1).unwrap().split("</p>").next();
+        let said = said.unwrap();
+        let fixed = "503 Status: the library storage is unavailable";
+        if user == "admin" {
+            assert!(said.starts_with(&format!("{fixed}: ")), "{page}");
+            assert!(said.contains(&away), "{page}");
+            assert_eq!(cache.as_deref(), Some("no-store"));
+        } else {
+            assert_eq!(said, fixed, "{user}: {page}");
+        }
+    }
+    for user in ["uploader", "editor", "admin"] {
+        let (status, cache, verdict) = server
+            .ask_as(user, "PUT", "/mokuro-reader/Series/more.txt", b"more")
+            .await;
+        assert_eq!(status, 503, "{user}: {verdict}");
+        let verdict: serde_json::Value = serde_json::from_str(&verdict).unwrap();
+        let detail = verdict["detail"].as_str().unwrap();
+        let fixed = "The upload was not stored: the library storage is unavailable";
+        if user == "admin" {
+            assert!(detail.starts_with(&format!("{fixed}: ")), "{detail}");
+            assert!(detail.contains(&away), "{detail}");
+            assert_eq!(cache.as_deref(), Some("no-store"));
+        } else {
+            assert_eq!(detail, format!("{fixed}."), "{user}");
+        }
+    }
+    drop(logged);
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    for (request, asked) in [("GET", users.len()), ("PUT", 3)] {
+        let full = log.lines().filter(|l| {
+            l.contains(&format!("[WEBDAV] {request} "))
+                && l.contains("the library folder is not reachable")
+                && l.contains(&away)
+        });
+        assert_eq!(full.count(), asked, "{request}: {log}");
+    }
+
+    let handle = server.services.storage.clone().unwrap();
+    let shown = bunko_core::mem::spawn_blocking(move || {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let problems = handle.status_json()["problems"].to_string();
+            if problems.contains("storage-offline") || Instant::now() > until {
+                return problems;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .unwrap();
+    assert!(shown.contains("storage-offline"), "{shown}");
+    server.stop().await;
+}
+
+/// The lines a `tracing` subscriber writes.
+#[cfg(not(windows))]
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(not(windows))]
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The store stops right after the folder took the OCR result's bytes, before it

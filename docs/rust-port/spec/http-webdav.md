@@ -1241,6 +1241,8 @@ Rust: a `Mutex<Vec<Vec<String>>>` (or tree) with the same prefix/casefold confli
   `abort()` (client disconnected / error elsewhere): discard temp, destination untouched, no outcome.
 * Error mapping: `OSError` errno in `{ENOSPC, EDQUOT}` -> `507 disk-full` ("The server's disk is full; the upload was not stored.", retry false);
   any other `OSError` -> `500 server-error` ("The server failed <writing the upload|saving the upload|checking the upload|reading the upload back|moving the upload into place>: <strerror>.", retry true).
+  **Rust 0.8:** the text ends after what failed; a signed-in admin's `detail` adds the
+  error's own message.
 * Size check: `expected_size` (the `Content-Length`) set and `!= staged size` (shorter OR longer) -> `422 truncated`
   ("Received N of M bytes; the upload was cut short.", retry true). No `Content-Length` (chunked) -> no check.
 * Digest check: if `Content-Digest` parsed, SHA-256/512 of the staged bytes != expected -> `422 corrupted-in-transit`

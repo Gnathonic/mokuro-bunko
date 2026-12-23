@@ -153,18 +153,20 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
             resp
         }
         Err(e) => {
-            if e.status.is_server_error() {
-                log_server_error(&r, e.status.as_u16(), &e.context);
+            if e.status.is_server_error() || e.cause.is_some() {
+                log_server_error(&r, e.status.as_u16(), &e.log_text());
             }
-            e.into_response()
+            e.into_response_for(r.ctx.role)
         }
     }
 }
 
 /// A 5xx answer is the server's (or the library storage's) failure, so it is logged:
 /// the method, the path and the cause (store and provider errors carry no
-/// credentials; the request's own headers are never logged). A 503 is a wait the
-/// client is told to sit out (WARN); anything else is a fault (ERROR).
+/// credentials; the request's own headers are never logged). So is any other answer to
+/// an error of the library storage, whose own message only an admin's answer has. A 503 is a wait
+/// the client is told to sit out and a 4xx an answer to it (WARN); anything else is a
+/// fault (ERROR).
 pub(crate) fn log_server_error(req: &Req, status: u16, cause: &str) {
     let user = req.username().unwrap_or("-");
     let cause = if cause.is_empty() {
@@ -172,7 +174,7 @@ pub(crate) fn log_server_error(req: &Req, status: u16, cause: &str) {
     } else {
         cause
     };
-    if status == 503 {
+    if status < 500 || status == 503 {
         tracing::warn!(
             "[WEBDAV] {} {} answered {status} (user {user}): {cause}",
             req.method,

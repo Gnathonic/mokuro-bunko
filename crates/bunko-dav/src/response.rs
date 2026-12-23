@@ -4,6 +4,8 @@ use axum::body::Body;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use http::{Response, StatusCode};
 
+use bunko_core::Role;
+
 use crate::xml;
 
 pub type Resp = Response<Body>;
@@ -17,6 +19,10 @@ pub struct DavError {
     pub lock_conflict: Option<Vec<String>>,
     /// `Retry-After` seconds (a 503 from the library storage).
     pub retry_after: Option<u64>,
+    /// The error's own message (the store's, or the operating system's for a file on this
+    /// disk), for the log and for an admin's answer
+    /// ([`DavError::into_response_for`]); anyone else's says `context` alone.
+    pub cause: Option<String>,
 }
 
 impl DavError {
@@ -26,6 +32,7 @@ impl DavError {
             context: context.into(),
             lock_conflict: None,
             retry_after: None,
+            cause: None,
         }
     }
 
@@ -39,7 +46,27 @@ impl DavError {
             context: String::new(),
             lock_conflict: Some(hrefs),
             retry_after: None,
+            cause: None,
         }
+    }
+
+    /// What the log says of it: the answer's text, and the error's own message.
+    pub fn log_text(&self) -> String {
+        with_cause(&self.context, self.cause.as_deref())
+    }
+
+    /// The answer to a request of `role`. An admin's says the error's own message too (the
+    /// folder, the address, the reason) and is not to be kept by a cache on the way.
+    pub(crate) fn into_response_for(mut self, role: Role) -> Resp {
+        let own = self.cause.is_some() && reads_causes(role);
+        if own {
+            self.context = self.log_text();
+        }
+        let mut resp = self.into_response();
+        if own {
+            set_no_store(&mut resp);
+        }
+        resp
     }
 
     pub fn into_response(self) -> Resp {
@@ -67,6 +94,24 @@ impl DavError {
     }
 }
 
+/// Whether answers to `role` say an error's own message: an admin's only.
+pub(crate) fn reads_causes(role: Role) -> bool {
+    role == Role::Admin
+}
+
+/// No cache keeps this answer: it says what only its asker may read.
+pub(crate) fn set_no_store(resp: &mut Resp) {
+    set_header(resp, "cache-control", "no-store");
+}
+
+/// `text`, and the error's own message behind it when there is one.
+pub(crate) fn with_cause(text: &str, cause: Option<&str>) -> String {
+    match cause {
+        Some(cause) => format!("{text}: {cause}"),
+        None => text.to_string(),
+    }
+}
+
 pub type DavResult<T> = Result<T, DavError>;
 
 /// `Retry-After` of a 503 whose cause named none.
@@ -83,20 +128,20 @@ impl From<std::io::Error> for DavError {
 impl DavError {
     /// A store's errors by class (spec §3.5): a precondition 412, an outage, a quota,
     /// the lease or a lapsed sign-in 503 with `Retry-After` (never 401: the reader would
-    /// blame its own login), a full store 507, a refused name 400.
+    /// blame its own login), a full store 507, a refused name 400. The answer says a
+    /// fixed text; the error's own message is the `cause`.
     pub fn from_io(e: &std::io::Error) -> Self {
         use bunko_store::ErrorClass;
-        // The store's own message (without its `unavailable:` class prefix, which
-        // `what` already says).
         let unavailable = |what: &str, after: Option<std::time::Duration>| DavError {
             retry_after: Some(after.map_or(DEFAULT_RETRY_AFTER, |d| d.as_secs().max(1))),
-            ..DavError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("{what}: {}", bunko_store::error_message(e)),
-            )
+            ..DavError::of_store(StatusCode::SERVICE_UNAVAILABLE, what, e)
         };
         match bunko_store::classify(e) {
-            ErrorClass::Conflict => DavError::new(StatusCode::PRECONDITION_FAILED, e.to_string()),
+            ErrorClass::Conflict => DavError::of_store(
+                StatusCode::PRECONDITION_FAILED,
+                "the file changed in the library storage",
+                e,
+            ),
             ErrorClass::Unavailable { retry_after } => {
                 unavailable("the library storage is unavailable", retry_after)
             }
@@ -106,9 +151,10 @@ impl DavError {
             ),
             ErrorClass::NeedsAuth => DavError {
                 retry_after: Some(NEEDS_AUTH_RETRY_AFTER),
-                ..DavError::new(
+                ..DavError::of_store(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "the library storage needs a new sign-in on the server",
+                    e,
                 )
             },
             // The store's message says which Bunko and why (`storage-lease: another
@@ -117,29 +163,60 @@ impl DavError {
                 retry_after: Some(
                     bunko_store::retry_after(e).map_or(DEFAULT_RETRY_AFTER, |d| d.as_secs().max(1)),
                 ),
-                ..DavError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lease_message(e, "storage-lease: another Bunko manages this library"),
-                )
+                ..DavError::of_lease(e, "storage-lease: another Bunko manages this library")
             },
             ErrorClass::LeaseClaiming { retry_after } => DavError {
                 retry_after: Some(retry_after.map_or(DEFAULT_RETRY_AFTER, |d| d.as_secs().max(1))),
-                ..DavError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lease_message(
-                        e,
-                        "storage-lease-claiming: this Bunko is still claiming the library",
-                    ),
+                ..DavError::of_lease(
+                    e,
+                    "storage-lease-claiming: this Bunko is still claiming the library",
                 )
             },
-            ErrorClass::StorageFull => {
-                DavError::new(StatusCode::INSUFFICIENT_STORAGE, e.to_string())
-            }
-            ErrorClass::InvalidName => DavError::new(StatusCode::BAD_REQUEST, e.to_string()),
-            _ if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                DavError::new(StatusCode::FORBIDDEN, e.to_string())
-            }
-            _ => DavError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            ErrorClass::StorageFull => DavError::of_store(
+                StatusCode::INSUFFICIENT_STORAGE,
+                // An operating system's own error is this disk's.
+                if bunko_store::is_local_disk_full(e) || e.get_ref().is_none() {
+                    "the server's disk is full"
+                } else {
+                    "the library storage is full"
+                },
+                e,
+            ),
+            ErrorClass::InvalidName => DavError::of_store(
+                StatusCode::BAD_REQUEST,
+                "the library storage does not take this name",
+                e,
+            ),
+            _ if e.kind() == std::io::ErrorKind::PermissionDenied => DavError::of_store(
+                StatusCode::FORBIDDEN,
+                "the library storage does not allow this",
+                e,
+            ),
+            _ => DavError::of_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the library storage could not do this",
+                e,
+            ),
+        }
+    }
+
+    /// An answer that says `text`, with the error's own message (the store's, or the
+    /// operating system's for a library on this disk) as its `cause`.
+    pub(crate) fn of_store(status: StatusCode, text: &str, e: &std::io::Error) -> Self {
+        DavError {
+            cause: Some(bunko_store::error_message(e)),
+            ..DavError::new(status, text)
+        }
+    }
+
+    /// A lease refusal's own message when it starts with the tag (a fixed text clients
+    /// read), else `fallback` with the message as its `cause`.
+    fn of_lease(e: &std::io::Error, fallback: &str) -> Self {
+        let msg = bunko_store::error_message(e);
+        if msg.starts_with("storage-lease") {
+            DavError::new(StatusCode::SERVICE_UNAVAILABLE, msg)
+        } else {
+            DavError::of_store(StatusCode::SERVICE_UNAVAILABLE, fallback, e)
         }
     }
 }
@@ -153,23 +230,14 @@ impl DavError {
         match bunko_store::classify(e) {
             bunko_store::ErrorClass::Conflict => DavError {
                 retry_after: Some(1),
-                ..DavError::new(
+                ..DavError::of_store(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "the file changed in the library storage; Bunko is reading it again",
+                    e,
                 )
             },
             _ => DavError::from_io(e),
         }
-    }
-}
-
-/// A lease refusal's own message when it carries the tag, else `fallback (message)`.
-fn lease_message(e: &std::io::Error, fallback: &str) -> String {
-    let msg = bunko_store::error_message(e);
-    if msg.starts_with("storage-lease") {
-        msg
-    } else {
-        format!("{fallback} ({msg})")
     }
 }
 
@@ -241,5 +309,131 @@ pub fn bytes_response(status: StatusCode, content_type: &'static str, body: Vec<
 pub fn set_header(resp: &mut Resp, name: &'static str, value: &str) {
     if let Ok(v) = HeaderValue::from_str(value) {
         resp.headers_mut().insert(name, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    const OWN: &str = "the store's own <words> & \"more\" (E42)";
+
+    /// A store's error is answered with the fixed text of its class; the store's own
+    /// message is the `cause`, for the log and an admin.
+    #[test]
+    fn a_store_error_answers_with_a_fixed_text_and_logs_the_stores_own() {
+        let kind = |k: io::ErrorKind| io::Error::new(k, OWN);
+        let cases = [
+            (
+                bunko_store::unavailable(OWN),
+                503,
+                "the library storage is unavailable",
+            ),
+            (
+                bunko_store::conflict(OWN),
+                412,
+                "the file changed in the library storage",
+            ),
+            (
+                kind(io::ErrorKind::StorageFull),
+                507,
+                "the library storage is full",
+            ),
+            (
+                bunko_store::local_disk_full(OWN),
+                507,
+                "the server's disk is full",
+            ),
+            (
+                kind(io::ErrorKind::PermissionDenied),
+                403,
+                "the library storage does not allow this",
+            ),
+            (
+                kind(io::ErrorKind::NotConnected),
+                503,
+                "the library storage needs a new sign-in on the server",
+            ),
+            (
+                io::Error::other(OWN),
+                500,
+                "the library storage could not do this",
+            ),
+        ];
+        for (e, status, text) in cases {
+            let d = DavError::from_io(&e);
+            assert_eq!(d.cause.as_deref(), Some(OWN), "{text}");
+            assert_eq!(d.log_text(), format!("{text}: {OWN}"));
+            assert_eq!((d.status.as_u16(), d.context.as_str()), (status, text));
+        }
+    }
+
+    /// Only an admin's answer says the store's own message, and no cache keeps that one.
+    #[tokio::test]
+    async fn only_an_admin_reads_the_stores_own_message() {
+        use http_body_util::BodyExt;
+        for role in [
+            Role::Anonymous,
+            Role::Registered,
+            Role::Uploader,
+            Role::Editor,
+            Role::Admin,
+        ] {
+            let resp = DavError::from_io(&bunko_store::unavailable(OWN)).into_response_for(role);
+            let admin = role == Role::Admin;
+            assert_eq!(resp.status().as_u16(), 503);
+            assert_eq!(resp.headers()["retry-after"], "30");
+            assert_eq!(resp.headers().contains_key("cache-control"), admin);
+            let page = resp.into_body().collect().await.unwrap().to_bytes();
+            let page = String::from_utf8(page.to_vec()).unwrap();
+            assert!(page.contains("the library storage is unavailable"));
+            // Escaped: a store's message is no markup.
+            assert_eq!(
+                page.contains(&*xml::escape_text(OWN)),
+                admin,
+                "{role:?}: {page}"
+            );
+            assert!(!page.contains("<words>"), "{role:?}: {page}");
+        }
+        // Without a message of the store's there is nothing to add.
+        let resp = DavError::new(StatusCode::CONFLICT, "x").into_response_for(Role::Admin);
+        assert!(!resp.headers().contains_key("cache-control"));
+    }
+
+    /// The lease's texts, which clients read, are answered as they are.
+    #[test]
+    fn the_lease_texts_are_answered_as_they_are() {
+        for text in [
+            "storage-lease: another Bunko manages this library",
+            "storage-lease-claiming: this Bunko is claiming the library",
+        ] {
+            let d = DavError::from_io(&bunko_store::unavailable(text));
+            assert_eq!((d.status.as_u16(), d.context.as_str()), (503, text));
+        }
+        // One that only holds the tag further in is said in the fixed words.
+        let own = format!("{OWN} (storage-lease)");
+        let d = DavError::from_io(&bunko_store::unavailable(own.as_str()));
+        assert_eq!(
+            d.context,
+            "storage-lease: another Bunko manages this library"
+        );
+        assert_eq!(d.cause, Some(own));
+    }
+
+    /// An operating system's error (a library on this disk) follows the same rule.
+    #[test]
+    fn an_os_error_is_the_cause_of_a_fixed_text() {
+        // Access denied and a full disk: Windows' codes, then everyone else's.
+        let (denied, full) = if cfg!(windows) { (5, 112) } else { (13, 28) };
+        for (code, status, text) in [
+            (denied, 403, "the library storage does not allow this"),
+            (full, 507, "the server's disk is full"),
+        ] {
+            let e = io::Error::from_raw_os_error(code);
+            let d = DavError::from_io(&e);
+            assert_eq!((d.status.as_u16(), d.context.as_str()), (status, text));
+            assert_eq!(d.cause, Some(e.to_string()));
+        }
     }
 }

@@ -869,6 +869,105 @@ async fn a_file_changed_behind_the_index_is_a_retry_not_a_412() {
     }
 }
 
+/// The lines a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A 4xx answer the storage's error caused: the log has the storage's own message once,
+/// whoever asked, and only an admin's answer says it. A GET (404) and a PUT over a file
+/// that changed behind the index (412).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cause_of_a_4xx_is_logged_and_said_to_an_admin_only() {
+    const OWN: &str = "the provider's own words (E42)";
+    let fake = Arc::new(FakeBackend::webdav_plain());
+    fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), b"volume");
+    fake.reader_put(&format!("{ROOT}/Series/notes.txt"), b"one");
+    let e = env_tuned(LibraryBackend::WebDav, Some(fake.clone()), no_poll).await;
+    e.services
+        .db
+        .create_user("editor", "pass1234", Role::Editor, UserStatus::Active, "")
+        .unwrap();
+    bridge_polled(&e, &fake).await;
+    let ask = |user: &'static str, method: &'static str, etag: Option<String>| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri("/mokuro-reader/Series/notes.txt")
+            .header("host", "localhost:8080");
+        if !user.is_empty() {
+            b = b.header("authorization", basic(user));
+        }
+        if let Some(etag) = etag {
+            b = b.header("if-match", etag);
+        }
+        let body = if method == "PUT" { "mine" } else { "" };
+        let req = b.header("content-length", body.len());
+        let app = e.app.clone();
+        async move {
+            let resp = app.oneshot(req.body(Body::from(body)).unwrap()).await;
+            let resp = resp.unwrap();
+            let status = resp.status().as_u16();
+            let etag = resp.headers().get("etag").cloned();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let etag = etag.map(|v| v.to_str().unwrap().to_owned());
+            (status, etag, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let own = || bunko_remote::BErr::Fatal(OWN.into());
+    let log = Log::default();
+    let to = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || to.clone())
+        .finish();
+    // With one subscriber, `tracing` asks only the thread that reaches a line first
+    // whether it is wanted, and another test's may be that one; with two it asks both.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let causes = |start: &str| {
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines = log.lines().filter(|l| l.contains(start));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    for (n, user) in ["", "editor", "boss"].into_iter().enumerate() {
+        fake.fail_next(bunko_remote::fake::FakeOp::Read, own());
+        let (status, _, page) = ask(user, "GET", None).await;
+        assert_eq!(status, 404, "{user}: {page}");
+        assert!(page.contains("the library storage could not read this file"));
+        assert_eq!(page.contains("(E42)"), user == "boss", "{user}: {page}");
+        let lines = causes("[WEBDAV] GET ");
+        assert_eq!(lines.len(), n + 1, "{lines:?}");
+        assert!(lines[n].contains("answered 404") && lines[n].contains(OWN));
+    }
+
+    let (status, etag, _) = ask("editor", "HEAD", None).await;
+    assert_eq!(status, 200);
+    fake.reader_put(&format!("{ROOT}/Series/notes.txt"), b"theirs");
+    let (status, _, verdict) = ask("editor", "PUT", etag).await;
+    assert_eq!(status, 412, "{verdict}");
+    let verdict: Value = serde_json::from_str(&verdict).unwrap();
+    assert_eq!(
+        verdict["detail"],
+        "The upload was not stored: the file changed in the library storage."
+    );
+    let lines = causes("[WEBDAV] PUT ");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let (_, cause) = lines[0]
+        .split_once("the file changed in the library storage: ")
+        .expect("the store's own message");
+    assert!(lines[0].contains("answered 412") && !cause.is_empty());
+}
+
 /// A COPY whose source changed behind the index is the same retry as a GET: the client
 /// sent no precondition, so it answers 503 with a short Retry-After, never 412, and
 /// copies the new bytes once Bunko has listed the library again.

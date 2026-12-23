@@ -36,6 +36,10 @@
   library folder and reads it there.
 - **On the queue page, a volume that only held or paused machines could read** gives
   "Waiting for a machine that takes no new work now" as the reason it waits.
+- **When the library storage fails a request, the answer says what kind of failure it is,**
+  such as "the library storage is unavailable". A signed-in admin also reads the storage's
+  own message (the operating system's, for a library on the server's disk), and the
+  server's log has it whoever asked. Statuses and `Retry-After` stay.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was
