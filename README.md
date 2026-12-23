@@ -68,7 +68,7 @@ Unzip the release anywhere and double-click **`mokuro-bunko.exe`**: a tray icon 
 
 ### macOS
 
-Open the disk image and drag **Mokuro Bunko** to Applications (Apple silicon). Opening it puts an icon in the menu bar and the first time opens its setup in Bunko's own window. The app is not notarized: if macOS says it cannot be opened, right-click it and choose Open once (macOS 15 and later: try once, then System Settings → Privacy & Security → Open Anyway); if it says the app is damaged, run `xattr -dr com.apple.quarantine "/Applications/Mokuro Bunko.app"`. The command line is `/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko`. Intel Macs have no build: use the Docker image.
+For Macs with Apple silicon only. Open the disk image and drag **Mokuro Bunko** to Applications. Opening it puts an icon in the menu bar and the first time opens its setup in Bunko's own window. The app is not notarized: if macOS says it cannot be opened, right-click it and choose Open once (macOS 15 and later: try once, then System Settings → Privacy & Security → Open Anyway); if it says the app is damaged, run `xattr -dr com.apple.quarantine "/Applications/Mokuro Bunko.app"`. The command line is `/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko`. Intel Macs have no build: use the Docker image.
 
 ### Docker
 

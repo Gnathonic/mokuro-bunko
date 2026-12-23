@@ -17,6 +17,9 @@
   downloaded them again. A container you already have does not change;
   [the Docker section](docs/deployment.md#docker) says how to move its storage.
 - **The compose files show how to limit a container's log,** commented out.
+- **The Mac download says that it is for Apple silicon only,** in the release page's table
+  and in its file name (`mokuro-bunko-<version>-macos-arm64.dmg`), and `install.sh` says so
+  on an Intel Mac, where the Docker image works.
 
 ### Fixed
 - **A stalled connection no longer holds up updates for ever.** An update check or a

@@ -419,9 +419,9 @@ a tray item or "CLI-only".
 
 ## 10. Packaging & updates
 
-See PACKAGING.md: four downloads per release (Windows zip, macOS disk image, Linux x64
-tarball, static Linux arm64 server), built by GitHub Actions, the backend packs, and the
-Docker images (`lite`, distroless-static; `full`, which downloads its OCR backend pack in
+See PACKAGING.md: four downloads per release (Windows zip, macOS disk image for
+Apple silicon, Linux x64 tarball, static Linux arm64 server), built by
+GitHub Actions, the backend packs, and the Docker images (`lite`, distroless-static; `full`, which downloads its OCR backend pack in
 the background once it serves; `-cuda` is a tag of `full`). A signed `release.json`
 manifest drives `install.sh`, `install.ps1` and the updater, which installs the program,
 its backend pack and its models as one unit.

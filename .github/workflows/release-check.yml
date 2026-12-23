@@ -111,7 +111,7 @@ jobs:
           v="$VERSION"
           # What release.yml uploads: the four downloads, the browser OCR package, the
           # packs (whole or in parts), release.json (+ .sig) and SHA256SUMS.
-          want_files=("mokuro-bunko-$v-windows.zip" "mokuro-bunko-$v-macos.dmg"
+          want_files=("mokuro-bunko-$v-windows.zip" "mokuro-bunko-$v-macos-arm64.dmg"
             "mokuro-bunko-$v-linux-x64.tar.gz" "mokuro-bunko-$v-linux-arm64-server.tar.gz"
             "bunko-web-$v.tar.gz")
           want_archives=(aarch64-apple-darwin/full aarch64-unknown-linux-musl/lite
@@ -138,7 +138,7 @@ jobs:
           [ "$got" = "$(printf '%s\n' "${want_archives[@]}" | sort)" ] || { echo "release.json artifacts: $got"; bad=1; }
           # On a Mac the updater installs from the disk image.
           [ "$(jq -r '.artifacts["aarch64-apple-darwin"].full.url' dist/release.json)" = \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/mokuro-bunko-$v-macos.dmg" ] || bad=1
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/mokuro-bunko-$v-macos-arm64.dmg" ] || bad=1
           got=$(jq -r '.backends | to_entries[] | .key as $t | .value | keys[] | "\($t)/\(.)"' dist/release.json | sort)
           [ "$got" = "$(printf '%s\n' "${want_packs[@]}" | sort)" ] || { echo "release.json backends: $got"; bad=1; }
           [ "$(jq -r .version dist/release.json)" = "$VERSION" ] || bad=1

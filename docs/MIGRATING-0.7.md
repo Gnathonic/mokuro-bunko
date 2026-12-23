@@ -21,8 +21,8 @@ exist, and how OCR processors talk to the library.
   `mokuro-bunko install-ocr`, as with 0.5.2). The Linux full build is x86_64 only
   and runs on glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+).
   **arm64 Linux gets the lite build only** for now (0.5.2's pip install ran OCR there):
-  OCR for an arm64 library comes from a processor on an x86_64 (or Windows/macOS)
-  machine.
+  OCR for an arm64 library comes from a processor on x86_64 Linux, Windows or a Mac
+  with Apple silicon.
   See the [README](../README.md#editions).
 
 ## What carries over unchanged
@@ -218,8 +218,9 @@ There is no Python package any more. Install from a release archive,
 `scripts/install.sh`, `scripts/install.ps1`, the Windows portable zip, a
 Docker image, or build from source (see the [README](../README.md)).
 Self-managed installs (an unpacked tarball, `install.sh` run as a normal user,
-the Windows zip or `install.ps1`, the macOS dmg) update themselves from the admin
-panel's Updates card (signed manifest, checksum, one click). A root `install.sh`
+the Windows zip or `install.ps1`, the disk image for Apple silicon Macs) update
+themselves from the admin panel's Updates card (signed manifest, checksum,
+one click). A root `install.sh`
 with a system unit is updated by re-running `install.sh`; a binary under
 `/usr/bin`, Homebrew or `/nix/store` by its package manager. Docker installs are
 told which image to pull.
