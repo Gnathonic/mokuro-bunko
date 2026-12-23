@@ -24,6 +24,7 @@ use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
     RNode, RemoteBody, ServerTime, UploadSource, UploadTarget,
 };
+use crate::names::{is_safe_segment, nfc};
 
 /// The fake server clock's value at construction (unix ms).
 pub const EPOCH_MS: i64 = 1_760_000_000_000;
@@ -240,6 +241,8 @@ struct State {
     /// A misbehaving provider: `list_all` leaves these nodes and what is below them
     /// out, and still answers `Ok`.
     unlisted: HashSet<Pid>,
+    /// `list_dir` leaves out names that are no library path segment.
+    skip_unusable: bool,
 }
 
 /// The in-memory provider.
@@ -544,6 +547,12 @@ impl FakeBackend {
                     .unwrap_or_else(|| panic!("no node at {p}"))
             })
             .collect();
+    }
+
+    /// `list_dir` leaves out every name that is no library path segment (`a: b.cbz`),
+    /// as the WebDAV driver does; `holds_anything` still sees them.
+    pub fn skip_unusable_names(&self, on: bool) {
+        self.state.lock().skip_unusable = on;
     }
 
     /// `list_all` calls `hook` after every node it streams (to observe the consumer
@@ -1568,6 +1577,7 @@ impl Backend for FakeBackend {
                 .live_children(dir)
                 .iter()
                 .map(|c| st.rnode(&self.profile, c))
+                .filter(|n| !st.skip_unusable || is_safe_segment(&nfc(&n.name_raw)))
                 .collect();
             if st.reverse_lists {
                 v.reverse();
@@ -1576,6 +1586,14 @@ impl Backend for FakeBackend {
         };
         nodes.into_iter().for_each(sink);
         Ok(())
+    }
+
+    /// Counted, delayed and failed as a [`FakeOp::ListDir`].
+    async fn holds_anything(&self, dir: &str) -> Result<bool, BErr> {
+        self.enter(FakeOp::ListDir).await?;
+        let st = self.state.lock();
+        st.live_dir(dir)?;
+        Ok(!st.live_children(dir).is_empty())
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {

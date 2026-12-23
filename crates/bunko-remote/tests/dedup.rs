@@ -827,6 +827,47 @@ fn a_merge_that_made_no_progress_waits_for_a_change() {
     wait_until("planned again", || dedups("S") >= 2);
 }
 
+/// A duplicate folder that a listing shows empty, but that holds a file the driver
+/// leaves out, is not empty: it stays with the file, and its merge ends.
+#[test]
+fn a_duplicate_folder_with_a_file_bunko_cannot_list_is_kept() {
+    for (name, make) in dup_profiles() {
+        let f = make();
+        f.skip_unusable_names(true);
+        let root = top_root(&f);
+        let sa = mkdir(&f, &root, "S");
+        let sb = mkdir(&f, &root, "S");
+        let (ea, eb) = (mkdir(&f, &root, "E"), mkdir(&f, &root, "E"));
+        put(&f, &sa, "v1.cbz", b"one");
+        put(&f, &sb, "v2.cbz", b"two");
+        let extra = put(&f, &sb, "v2: extra.cbz", b"extra");
+        put(&f, &ea, "v1.cbz", b"e");
+        let only = put(&f, &eb, "v1: extra.cbz", b"only");
+        let t = T::new(f);
+        t.steady();
+        t.policy();
+        t.wait_merges(1);
+        assert_eq!(t.fake.trashed_log(), Vec::<Pid>::new(), "{name}");
+        // Looked at again (a memo expiring): still kept, and nothing more is journaled.
+        for _ in 0..3 {
+            let before = t.fake.calls(FakeOp::ListDir);
+            t.s().expire_merge_memos();
+            wait_until("planned again", || t.fake.calls(FakeOp::ListDir) > before);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(t.names(&sa), ["v1.cbz", "v2.cbz"], "{name}");
+        assert_eq!(t.fake.trashed_log(), Vec::<Pid>::new(), "{name}");
+        assert_eq!(t.fake.content(&extra).unwrap(), b"extra", "{name}");
+        assert_eq!(t.fake.content(&only).unwrap(), b"only", "{name}");
+        assert_eq!(
+            t.s().recent_merges().len(),
+            1,
+            "{name}: S once, E never: {:?}",
+            t.s().recent_merges()
+        );
+    }
+}
+
 /// The memo only waits an hour: past it, a set that can never progress is planned
 /// again. An unchanged plan of a group that made no progress journals nothing new, so
 /// however often the memo expires there is one record (no audit row, no "Recent

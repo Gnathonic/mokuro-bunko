@@ -1192,6 +1192,14 @@ impl Backend for MegaBackend {
         Ok(())
     }
 
+    /// Nodes that do not decrypt count too: they have no name to list, but are there.
+    async fn holds_anything(&self, dir: &str) -> Result<bool, BErr> {
+        let h = parse_pid(dir)?;
+        let mut m = self.0.mirror.lock().await;
+        self.0.open_dir(&mut m, h).await?;
+        Ok(m.kids.get(&h).is_some_and(|v| !v.is_empty()))
+    }
+
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
         let h = parse_pid(parent)?;
         let mut m = self.0.mirror.lock().await;

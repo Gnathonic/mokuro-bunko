@@ -66,7 +66,7 @@ use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
     RemoteBody, ServerTime, UploadSource, UploadTarget,
 };
-use crate::names::fold_path_pid;
+use crate::names::{fold_path_pid, is_staged_upload};
 
 pub use probe::{Probe, PutEtag};
 use xml::DavEntry;
@@ -1226,6 +1226,31 @@ impl Backend for WebDavBackend {
             return Err(BErr::NotFound);
         }
         Ok(())
+    }
+
+    /// Every entry of the answer counts, the failed ones and those with names
+    /// [`Self::list_dir`] skips included. `Fatal` when it does not say what `dir` is.
+    async fn holds_anything(&self, dir: &str) -> Result<bool, BErr> {
+        let (mut self_dir, mut any) = (None, false);
+        self.propfind(dir, true, "1", xml::PROPFIND_NODE, &mut |e| {
+            let pid = self.pid_from_href(&e.href);
+            if pid.as_deref() == Some(dir) {
+                if !e.failed {
+                    self_dir = Some(e.is_dir);
+                }
+                return;
+            }
+            let staged = pid.is_some_and(|p| is_staged_upload(split_pid(&p).1));
+            any |= e.is_dir || !staged;
+        })
+        .await?;
+        match self_dir {
+            Some(true) => Ok(any),
+            Some(false) => Err(BErr::NotFound),
+            None => Err(BErr::Fatal(format!(
+                "the server's answer for {dir} does not name the folder itself"
+            ))),
+        }
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {

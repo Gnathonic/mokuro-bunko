@@ -1127,6 +1127,16 @@ impl MockMega {
             .ts = ts;
     }
 
+    /// Take the node's key away: it is there, but no client can read its name or its
+    /// bytes. Seen at the next tree fetch.
+    pub fn seal(&self, h: &str) {
+        self.lock()
+            .nodes
+            .get_mut(h)
+            .expect("seal: unknown handle")
+            .key = String::new();
+    }
+
     /// Append a raw action packet (an unmodelled one, say).
     pub fn push_packet(&self, p: Value) {
         self.lock().log.push(p);

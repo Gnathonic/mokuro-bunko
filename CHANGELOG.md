@@ -146,6 +146,18 @@
   restarts once into the new version.
 - **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
   when Bunko works out how much memory a machine has.
+- **Merging folders in a cloud library no longer deletes files that Bunko cannot list.**
+  When the names of two folders differ only in capitalization, or one folder is there
+  twice, Bunko merges them and removes the emptied one. It took a folder for empty that
+  still held a file it cannot list: on WebDAV, one with `:` or `\` in its name, or one the
+  server reports an error for. The file was deleted with the folder, for good on a server
+  without a trash. The folder now stays. For two spellings of a name, the Storage page
+  says why, under "Sync details and conflicts". Rename those files or move them out in
+  your storage and the merge finishes, an hour later at most; until then the series takes
+  no uploads and no OCR.
+- **An upload no longer fails because Bunko closes the library at that moment.** It was
+  marked as failed and never sent, although the file was still there. It is now sent at
+  the next start.
 
 ## [0.8.0-beta.3] - 2026-12-17
 
