@@ -504,6 +504,14 @@ async fn frozen_refusal(inner: &Arc<Inner>, r: &Req) -> Option<Resp> {
     let roots = inner.roots.clone();
     let refusal = blocking(move || -> Option<String> {
         for rel in targets {
+            // The marker file is there for no request: only its folder can be frozen.
+            let (rel, whole) = match rel.trim_end_matches('/') {
+                r if bunko_core::names::is_marker_name(paths::uri_name(r)) => {
+                    let folder = r.rsplit_once('/').map_or("", |(folder, _)| folder);
+                    (folder.to_string(), false)
+                }
+                _ => (rel, whole),
+            };
             // As spelled (`.` segments stay in their folder, `..` is held), and where
             // the handler will write: the physical path the request resolves to
             // (symlinks followed, `\` a separator on Windows), library-relative.

@@ -29,6 +29,13 @@
   on an Intel Mac, where the Docker image works.
 - **The catalog's OCR status (`/catalog/api/ocr-status`) answers with what the page shows,
   and only that:** the volume being read, its progress and the time left.
+- **The library's marker file (`.mokuro-bunko.json`) is not served over HTTP or WebDAV.**
+  A request that reads it, and a COPY or MOVE from it, is answered as for a file that is
+  not there, in any folder and any spelling of the name, and no listing shows it. The same
+  holds for a copy that a file-sync program leaves beside it. Bunko keeps the file in the
+  library folder and reads it there.
+- **On the queue page, a volume that only held or paused machines could read** gives
+  "Waiting for a machine that takes no new work now" as the reason it waits.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was

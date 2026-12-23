@@ -451,21 +451,13 @@ impl Scheduler {
                 return Some(hold_reason(&row.precision));
             }
             // Only machines that take no new work now could run it.
-            let mut waiting_for: Vec<&str> = stalled
+            stalled
                 .iter()
-                .copied()
-                .filter(|name| {
+                .any(|name| {
                     self.machine_by_name(name)
                         .is_some_and(|m| self.refusal(&m.pid, row).is_none())
                 })
-                .collect();
-            waiting_for.sort_unstable();
-            (!waiting_for.is_empty()).then(|| {
-                format!(
-                    "Waiting for {}, which takes no new work now",
-                    waiting_for.join(", ")
-                )
-            })
+                .then(|| "Waiting for a machine that takes no new work now".to_string())
         };
         let inputs = PlanInputs {
             lane_count: lane_machines.len().max(1),

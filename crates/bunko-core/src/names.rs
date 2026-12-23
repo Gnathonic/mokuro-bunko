@@ -28,6 +28,11 @@ use crate::ignorable_table::DEFAULT_IGNORABLE;
 /// a connected store. Recognised in every spelling the fold joins ([`is_fixed_name`]).
 pub const SERIES_QUEUE_FILE: &str = ".mokuro-series-queue.json";
 
+/// The library's marker file, at the root of a connected library: Bunko's own (the lease
+/// holder writes it, and Bunko reads it from the store). Over HTTP it is a name nothing
+/// has, in every folder ([`is_marker_name`]).
+pub const MARKER_FILE: &str = ".mokuro-bunko.json";
+
 /// Is `c` a Default_Ignorable_Code_Point (UCD 15.0.0, [`DEFAULT_IGNORABLE`])?
 pub fn is_default_ignorable(c: char) -> bool {
     let cp = c as u32;
@@ -94,6 +99,22 @@ pub fn is_fixed_name(name: &str, fixed: &str) -> bool {
         return name.eq_ignore_ascii_case(fixed);
     }
     fold_name(name) == fold_name(fixed)
+}
+
+/// Is `name` that of a library's marker file ([`MARKER_FILE`]), or of a copy a file-sync
+/// program made beside it (`.mokuro-bunko.sync-conflict-….json`, `.mokuro-bunko (1).json`),
+/// in any spelling the filename fold joins?
+pub fn is_marker_name(name: &str) -> bool {
+    // Nearly every other name is told apart by its first letter, without folding it.
+    if !name
+        .trim_start_matches(is_default_ignorable)
+        .starts_with('.')
+    {
+        return false;
+    }
+    let name = fold_name(name);
+    name.strip_suffix(".json")
+        .is_some_and(|stem| stem.starts_with(".mokuro-bunko"))
 }
 
 /// Stack-allocated buffer size for [`FoldKey::Ascii`] hashing.
@@ -194,6 +215,30 @@ mod tests {
         }
         for name in ["series.json.bak", "series_json", "serie.json", "seriesjson"] {
             assert!(!super::is_fixed_name(name, "series.json"), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn the_marker_and_the_copies_made_beside_it_are_recognised_in_every_spelling() {
+        for name in [
+            super::MARKER_FILE,
+            ".MOKURO-BUNKO.JSON",
+            "\u{200B}.mokuro-bunko.j\u{17F}on",
+            ".mokuro-bunko.sync-conflict-20260101-101010-ABCDEFG.json",
+            ".mokuro-bunko (1).json",
+        ] {
+            assert!(super::is_marker_name(name), "{name:?}");
+        }
+        for name in [
+            "mokuro-bunko.json",
+            ".mokuro-bunko",
+            ".mokuro-bunko-trash",
+            ".mokuro-queue.json",
+            super::SERIES_QUEUE_FILE,
+            "Vol 1.cbz",
+            "",
+        ] {
+            assert!(!super::is_marker_name(name), "{name:?}");
         }
     }
 

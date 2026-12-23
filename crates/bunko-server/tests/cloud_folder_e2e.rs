@@ -171,6 +171,26 @@ impl Server {
             .clone()
     }
 
+    /// The status and body WebDAV answers an admin's request with.
+    async fn ask(&self, method: &str, path: &str, body: &'static [u8]) -> (u16, String) {
+        use http_body_util::BodyExt;
+        let ctx = bunko_dav::DavContext::user(
+            "admin",
+            bunko_core::Role::Admin,
+            Arc::new(bunko_dav::NoHooks),
+        );
+        let req = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-length", body.len())
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let r = self.services.dav.handle(req, ctx).await;
+        let status = r.status().as_u16();
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
     async fn stop(self) {
         self.stop.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(10), self.running).await;
@@ -339,6 +359,42 @@ async fn the_lease_marker_is_fresh_and_held_in_the_folder() {
     assert!(
         age < Duration::from_secs(ttl),
         "a fresh marker: {age:?} old"
+    );
+    // Over HTTP it is a file that is not there, also once the store lists it; Bunko goes
+    // on reading it from the store.
+    let on_store = server
+        .services
+        .core
+        .layout
+        .library()
+        .join(".mokuro-bunko.json");
+    let read = bunko_core::mem::spawn_blocking(move || {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            match bunko_store::fs::read(&on_store) {
+                Ok(bytes) => return bytes,
+                Err(e) => assert!(Instant::now() < until, "the store lists the marker: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .unwrap();
+    let read: serde_json::Value = serde_json::from_slice(&read).unwrap();
+    assert_eq!(read["instance_id"], marker["instance_id"]);
+    for method in ["GET", "HEAD", "PROPFIND"] {
+        let (status, body) = server
+            .ask(method, "/mokuro-reader/.mokuro-bunko.json", b"")
+            .await;
+        assert_eq!(status, 404, "{method}: {body}");
+    }
+    let (status, listing) = server.ask("PROPFIND", "/mokuro-reader/", b"").await;
+    assert_eq!(status, 207);
+    assert!(listing.contains("Series/"), "{listing}");
+    assert!(!listing.contains("mokuro-bunko.json"), "{listing}");
+    assert_eq!(
+        json_at(&folder, ".mokuro-bunko.json").unwrap()["instance_id"],
+        marker["instance_id"]
     );
     server.stop().await;
 }
