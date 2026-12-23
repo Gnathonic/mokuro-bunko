@@ -8,11 +8,21 @@ use bunko_db::{InviteStatus, UserStatus};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+/// A server that is set up: it has an admin.
 fn env(mode: &str, default_role: &str) -> Env {
-    Env::with_config(|c| {
+    let env = Env::with_config(|c| {
         c.registration.mode = mode.into();
         c.registration.default_role = default_role.into();
-    })
+    });
+    env.user("owner", "owner-password-1", Role::Admin);
+    env
+}
+
+/// The accounts beside the owner's.
+fn signed_up(env: &Env) -> usize {
+    let users = env.db.list_users(None).unwrap();
+    assert_eq!(env.db.count_users(None).unwrap() as usize, users.len());
+    users.iter().filter(|u| u.username != "owner").count()
 }
 
 async fn register(env: &Env, body: serde_json::Value) -> Resp {
@@ -410,6 +420,50 @@ async fn parallel_registrations_with_one_invite_make_one_account() {
     );
 }
 
+/// Sign-up opens when setup is finished, as the owner chose there: until the server has
+/// an admin nobody registers, in any mode.
+#[tokio::test]
+async fn sign_up_opens_when_setup_is_finished() {
+    for before in ["self", "invite", "approval", "disabled"] {
+        for chosen in ["self", "invite", "approval", "disabled"] {
+            let what = format!("{before}, then {chosen}");
+            let env = Env::with_config(|c| c.registration.mode = before.into());
+            let code = env.db.create_invite(Role::Registered, "7d", None).unwrap();
+            let body = |name: &str| json!({"username": name, "password": "password123", "invite_code": code});
+            let r = register(&env, body("early")).await;
+            let said = if before == "disabled" {
+                "Registration is disabled"
+            } else {
+                "Finish setting up this server first"
+            };
+            assert_eq!(
+                (r.status, r.json()),
+                (403, json!({"error": said})),
+                "{what}"
+            );
+            assert!(env.db.list_users(None).unwrap().is_empty(), "{what}");
+
+            let r = env
+                .send(json_body(
+                    req("POST", "/setup/api/complete"),
+                    json!({"admin": {"username": "admin", "password": "password123"},
+                           "registration": {"mode": chosen}}),
+                ))
+                .await;
+            assert_eq!(r.status, 201, "{what}: {}", r.text());
+
+            let r = register(&env, body("reader")).await;
+            let status = env.db.get_user("reader").unwrap().map(|u| u.status);
+            let expected = match chosen {
+                "disabled" => (403, None),
+                "approval" => (201, Some(UserStatus::Pending)),
+                _ => (201, Some(UserStatus::Active)),
+            };
+            assert_eq!((r.status, status), expected, "{what}: {}", r.text());
+        }
+    }
+}
+
 /// Open registration makes a bounded number of accounts, whoever asks and from however
 /// many addresses; the ones past it are told when to come back.
 #[tokio::test]
@@ -442,13 +496,12 @@ async fn open_registration_makes_a_bounded_number_of_accounts() {
         made += usize::from(status == 201);
     }
     assert_eq!(made, 10);
-    assert_eq!(env.db.list_users(None).unwrap().len(), 10);
+    assert_eq!(signed_up(&env), 10);
     for i in 50..200 {
         let status = sign_up(i, &format!("192.0.2.{i}")).await;
         assert!([201, 429].contains(&status), "{status}");
     }
-    assert_eq!(env.db.list_users(None).unwrap().len(), 60);
-    assert_eq!(env.db.count_users(None).unwrap(), 60);
+    assert_eq!(signed_up(&env), 60);
     // A name that is taken costs no sign-up, and then there is one more a minute.
     assert_eq!(sign_up(0, "192.0.2.1").await, 409);
     clock(59);
@@ -526,7 +579,7 @@ async fn a_failed_account_costs_no_sign_up() {
             assert_eq!(sign_up(format!("lost{i}"), &peer).await, 500, "{mode} {i}");
         }
         database.execute_batch("DROP TRIGGER no_more").unwrap();
-        assert_eq!(env.db.count_users(None).unwrap(), 0, "{mode}");
+        assert_eq!(signed_up(&env), 0, "{mode}");
     }
     env.config().registration.mode = "self".into();
     for address in 1..=6 {
@@ -537,6 +590,6 @@ async fn a_failed_account_costs_no_sign_up() {
         }
         assert_eq!(sign_up(format!("over{address}"), &peer).await, 429);
     }
-    assert_eq!(env.db.count_users(None).unwrap(), 60);
+    assert_eq!(signed_up(&env), 60);
     assert_eq!(sign_up("late".into(), "192.0.2.99").await, 429);
 }

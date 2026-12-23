@@ -159,9 +159,13 @@ pub fn run(ctx: &Ctx, skip_if_exists: bool) -> CmdResult {
     cfgfile::save(&config, path)?;
     println!("\nConfig saved to {}", path.display());
 
+    let mut admin_made = false;
     if let Some((username, password)) = admin {
         match create_admin_user(&config, &username, &password) {
-            Ok(()) => println!("Admin user '{username}' created"),
+            Ok(()) => {
+                admin_made = true;
+                println!("Admin user '{username}' created");
+            }
             Err(e) => eprintln!("Warning: Could not create admin user: {e}"),
         }
     }
@@ -175,6 +179,12 @@ pub fn run(ctx: &Ctx, skip_if_exists: bool) -> CmdResult {
     }
 
     println!("\nSetup complete! Run 'mokuro-bunko serve' to start the server.");
+    println!("If the server is running already, restart it: only then does it use these settings.");
+    if !admin_made {
+        println!(
+            "No admin was made here, and nobody can sign up on a server without one. To make one: mokuro-bunko admin add-user admin --role admin"
+        );
+    }
     Ok(())
 }
 

@@ -29,6 +29,11 @@
 - **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
   folder**, however you start it. If that folder cannot be written to, the copy stays in
   your user profile, as before.
+- **Nobody can sign up before setup is finished.** Until the server has an admin account,
+  sign-up is refused. After that it works the way you chose in setup.
+- **Setup reports an error when it cannot save your answers** about sign-up, readers, the
+  listen address, HTTPS or Dynamic DNS, and stays open. Make the config file and its
+  folder writable, then finish setup again.
 - **A client that goes silent no longer holds on to the server.** A request whose body
   stops arriving is ended after two minutes, and a processor then sends its result again.
   A response that nobody reads is let go after ten minutes in which nothing more could be
