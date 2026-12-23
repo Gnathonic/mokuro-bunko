@@ -1861,7 +1861,8 @@ impl<B: Backend> Core<B> {
     /// that may pass (a dropped connection, a throttle) keeps the op at SUPERSEDE_OLD:
     /// the worker tries again after a back-off, while the fence is open. A node that
     /// is gone already, or a removal the provider refuses for good, ends the op (the
-    /// node then stays, a duplicate the index hides).
+    /// node then stays, a duplicate the index hides). While the store closes nothing is
+    /// judged ([`Self::give_up`]): the next start finishes it.
     async fn supersede(&self, op: &mut Op, old: &RNode) {
         op.state = OpState::SupersedeOld;
         op.superseded_pid = Some(old.pid.clone());
@@ -1880,6 +1881,10 @@ impl<B: Backend> Core<B> {
             }
             Err(e) => match classify(&e) {
                 Class::Gone => {}
+                Class::Conflict | Class::Permanent if self.closing.load(Ordering::Acquire) => {
+                    self.retry(op, format!("removing the replaced version: {e}"), None);
+                    return;
+                }
                 Class::Retry(after) => {
                     tracing::info!(
                         op = op.id,

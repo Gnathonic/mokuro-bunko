@@ -151,13 +151,18 @@
   twice, Bunko merges them and removes the emptied one. It took a folder for empty that
   still held a file it cannot list: on WebDAV, one with `:` or `\` in its name, or one the
   server reports an error for. The file was deleted with the folder, for good on a server
-  without a trash. The folder now stays. For two spellings of a name, the Storage page
-  says why, under "Sync details and conflicts". Rename those files or move them out in
-  your storage and the merge finishes, an hour later at most; until then the series takes
-  no uploads and no OCR.
+  without a trash. The folder now stays.
+  - If it stays because of two spellings, the Storage page says why, under "Sync details
+    and conflicts", and the series takes no uploads and no OCR until you rename those
+    files or move them out in your storage. Bunko then finishes the merge, usually within
+    an hour.
+  - A second folder with exactly the same name stays without a notice and holds nothing up.
+  - In a library folder on a disk that tells capitals from small letters, a link or a
+    browser's leftover `.crswap` file now keeps the folder too.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
-  the next start.
+  the next start. On MEGA, the old version of a file replaced at that moment is now
+  removed at the next start instead of staying beside the new one.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

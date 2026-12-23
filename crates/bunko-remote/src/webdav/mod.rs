@@ -670,8 +670,26 @@ impl WebDavBackend {
         req.send().await.map_err(net_err)
     }
 
-    /// PROPFIND `pid`, streaming each response to `on`. Errors on a non-2xx answer.
+    /// PROPFIND `pid`, streaming each response that names something to `on`. Errors on a
+    /// non-2xx answer.
     async fn propfind(
+        &self,
+        pid: &str,
+        dir: bool,
+        depth: &str,
+        body: &'static str,
+        on: &mut (dyn FnMut(DavEntry) + Send),
+    ) -> Result<ServerTime, BErr> {
+        self.propfind_all(pid, dir, depth, body, &mut |e| {
+            if !e.href.is_empty() {
+                on(e);
+            }
+        })
+        .await
+    }
+
+    /// [`Self::propfind`] with the responses that have no href too.
+    async fn propfind_all(
         &self,
         pid: &str,
         dir: bool,
@@ -1229,14 +1247,21 @@ impl Backend for WebDavBackend {
     }
 
     /// Every entry of the answer counts, the failed ones and those with names
-    /// [`Self::list_dir`] skips included. `Fatal` when it does not say what `dir` is.
+    /// [`Self::list_dir`] skips included; one good entry is `dir` itself. `Fatal` when
+    /// the answer does not say what `dir` is.
     async fn holds_anything(&self, dir: &str) -> Result<bool, BErr> {
         let (mut self_dir, mut any) = (None, false);
-        self.propfind(dir, true, "1", xml::PROPFIND_NODE, &mut |e| {
-            let pid = self.pid_from_href(&e.href);
+        self.propfind_all(dir, true, "1", xml::PROPFIND_NODE, &mut |e| {
+            // A raw `?` or `#` is part of a name the server did not escape: cut there,
+            // `series/#extras/` would read as `series/`.
+            let pid = (!e.href.contains(['?', '#']))
+                .then(|| self.pid_from_href(&e.href))
+                .flatten();
             if pid.as_deref() == Some(dir) {
-                if !e.failed {
+                if self_dir.is_none() && !e.failed {
                     self_dir = Some(e.is_dir);
+                } else {
+                    any = true;
                 }
                 return;
             }

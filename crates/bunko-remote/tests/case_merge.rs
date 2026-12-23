@@ -945,6 +945,59 @@ fn a_losing_folder_with_only_files_bunko_cannot_list_starts_no_merge() {
     }
 }
 
+/// The notice goes once it is over: when the kept folder is the only spelling left, and
+/// when the file in it got a name Bunko can use (what still blocks the merge then says so
+/// itself). One about a folder further down stays while the folders above it differ.
+#[test]
+fn the_notice_of_a_kept_folder_goes_when_it_is_over() {
+    for (name, make) in profiles() {
+        let fake = make();
+        fake.skip_unusable_names(true);
+        let t = T::new(
+            fake,
+            &[
+                ("Kingdom/v1.cbz", b"one"),
+                ("kingdom/v3: extra.cbz", b"extra"),
+                ("Yotsuba/v1.cbz", b"y1"),
+                ("yotsuba/v1: b.cbz", b"other"),
+                ("Aria/extras/a.jpg", b"a"),
+                ("aria/Extras/b: c.jpg", b"b"),
+            ],
+        );
+        let paths = || {
+            let mut v: Vec<String> = t.blocked().into_iter().map(|c| c.path).collect();
+            v.sort();
+            v
+        };
+        t.steady();
+        t.policy();
+        wait_until("the notices", || t.blocked().len() == 3);
+        std::thread::sleep(QUIET);
+        assert_eq!(paths(), ["aria/Extras", "kingdom", "yotsuba"], "{name}");
+        // The owner keeps the folder with the files, under a usable name.
+        t.fake.reader_rename(
+            &format!("{FOLDER}/kingdom/v3: extra.cbz"),
+            &format!("{FOLDER}/kingdom/v4.cbz"),
+        );
+        t.fake.reader_delete(&format!("{FOLDER}/Kingdom"));
+        // The file now meets another one of its name.
+        t.fake.reader_rename(
+            &format!("{FOLDER}/yotsuba/v1: b.cbz"),
+            &format!("{FOLDER}/yotsuba/v1.cbz"),
+        );
+        t.sync_feed();
+        wait_until("the notices that are over to go", || {
+            paths() == ["aria/Extras", "yotsuba/v1.cbz"]
+        });
+        assert_eq!(t.bytes("kingdom/v4.cbz").as_deref(), Some(&b"extra"[..]));
+        // The folder above has one spelling left.
+        t.fake.reader_delete(&format!("{FOLDER}/Aria"));
+        t.sync_feed();
+        wait_until("the last notice to go", || paths() == ["yotsuba/v1.cbz"]);
+        assert!(t.at("aria/Extras/b: c.jpg").is_some(), "{name}");
+    }
+}
+
 /// A server whose answer does not say what the emptied folder holds: that is no proof
 /// it is empty. The folder stays, the merge ends all the same, and the next one runs.
 #[test]

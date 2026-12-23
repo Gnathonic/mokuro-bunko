@@ -606,6 +606,30 @@ struct Block {
     detail: String,
 }
 
+/// A losing folder that stays because of what Bunko cannot list in it.
+struct Kept {
+    path: RelPath,
+    pid: Pid,
+    detail: String,
+}
+
+impl Kept {
+    fn new(l: &RelPath, w: &RelPath, pid: &str) -> Kept {
+        Kept {
+            path: l.clone(),
+            pid: pid.to_string(),
+            detail: format!(
+                "this folder is not merged into {w} and not removed: it holds something \
+                 Bunko cannot list, or the storage does not say that it is empty. Look into \
+                 it in your storage for a name with \":\" or \"\\\", a link, a browser's \
+                 leftover .crswap file or a file the server reports an error for, and \
+                 rename, move out or delete what is there. Until then this series takes no \
+                 uploads and no OCR"
+            ),
+        }
+    }
+}
+
 /// A merge's steps, in the order they run: the older copies a duplicate merge
 /// replaces first; moves and in-place replaces next; loser files are trashed only
 /// after every move (a duplicate a move meets stops all trashing); emptied folders
@@ -622,6 +646,8 @@ struct Plan {
     blocks: Vec<Block>,
     /// Folded names planned into each target node (moves and layers).
     taken: HashMap<Pid, HashSet<String>>,
+    /// Losing folders with nothing that can move, and not known to be empty.
+    kept: Vec<Kept>,
     /// A losing member is empty ([`RemoteStore::known_empty`]): its finish is work of its
     /// own.
     empty_loser: bool,
@@ -1070,7 +1096,7 @@ impl<B: Backend> RemoteStore<B> {
         if !self.cfg.case_merge {
             return;
         }
-        self.clear_kept();
+        self.clear_kept(|r, _| !self.still_a_variant(r));
         for set in self.variant_sets() {
             if !self.can_run() {
                 return;
@@ -1178,6 +1204,8 @@ impl<B: Backend> RemoteStore<B> {
                 return Ok(());
             }
         };
+        // First: a row that is over must not stand in for a block at the same path.
+        self.say_kept(scope, &plan.kept);
         self.record_blocks(&plan.blocks);
         if !plan.work() {
             self.merge
@@ -1649,33 +1677,53 @@ impl<B: Backend> RemoteStore<B> {
         Ok(false)
     }
 
-    /// Tell the owner why the losing folder `l` stays beside `w`. The row has no copies
-    /// to choose from: "keep that copy" would trash the folder with what is in it.
-    fn say_kept(&self, l: &RelPath, w: &RelPath, pid: &str) {
-        self.core.state.conflict_once(
-            ConflictRow::CaseMergeBlocked,
-            &l.to_string(),
-            Some(pid),
-            &format!(
-                "this folder is not merged into {w} and not removed: it holds files Bunko \
-                 cannot list (names with \":\" or \"\\\", or files the server reports an error \
-                 for). Rename them or move them out in your storage. Until then this series \
-                 takes no uploads and no OCR"
-            ),
-        );
+    /// Tell the owner why losing folders of `scope` stay, as its new plan has them
+    /// ([`Plan::kept`]); what earlier plans said and this one does not is over. The rows
+    /// have no copies to choose from: "keep that copy" would trash the folder with what
+    /// is in it.
+    fn say_kept(&self, scope: &Scope, kept: &[Kept]) {
+        self.clear_kept(|r, detail| {
+            !scope.stem
+                && scope.covers(&folded(r))
+                && !kept.iter().any(|k| k.path == *r && k.detail == detail)
+        });
+        for k in kept {
+            self.core.state.conflict_once(
+                ConflictRow::CaseMergeBlocked,
+                &k.path.to_string(),
+                Some(&k.pid),
+                &k.detail,
+            );
+        }
     }
 
-    /// The rows [`Self::say_kept`] added for folders that are gone now.
-    fn clear_kept(&self) {
+    /// Resolve the rows of [`Self::say_kept`] that are `over` (the folder, the text).
+    fn clear_kept(&self, over: impl Fn(&RelPath, &str) -> bool) {
         for c in self.core.state.conflict_rows() {
             if c.kind == ConflictRow::CaseMergeBlocked.as_str()
                 && c.this.is_empty()
-                && RelPath::parse(&c.path)
-                    .is_none_or(|r| self.core.index.lock().lookup(&r).is_none())
+                && RelPath::parse(&c.path).is_none_or(|r| over(&r, &c.detail))
             {
                 self.core.state.conflict_resolve(c.id);
             }
         }
+    }
+
+    /// Whether the folder `r` is there and it, or a folder above it, still stands beside
+    /// another spelling of its name.
+    fn still_a_variant(&self, r: &RelPath) -> bool {
+        let idx = self.core.index.lock();
+        let mut dir = RelPath::root();
+        let mut beside = false;
+        for seg in r.segments() {
+            let (Some(eid), Some(next)) = (idx.dir_eid(&dir), dir.join(seg.clone())) else {
+                return false;
+            };
+            let vars = idx.variants(eid, &fold(seg));
+            beside |= vars.iter().filter(|e| e.is_dir).count() > 1;
+            dir = next;
+        }
+        beside && idx.dir_eid(r).is_some()
     }
 
     fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
@@ -1866,7 +1914,7 @@ impl<B: Backend> RemoteStore<B> {
                 if kids.is_empty() && self.known_empty(m)? {
                     plan.empty_loser = true;
                 } else {
-                    self.say_kept(l, w, m);
+                    plan.kept.push(Kept::new(l, w, m));
                 }
             }
             l_kids.extend(kids);

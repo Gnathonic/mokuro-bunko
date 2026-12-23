@@ -1284,6 +1284,40 @@ async fn a_folder_with_entries_a_listing_leaves_out_is_not_empty() {
         assert!(got.is_empty(), "{what}: {got:?}");
         assert_eq!(b.holds_anything("series").await, Ok(true), "{what}");
     }
+    // An entry that reads as the folder itself, or as nothing, is still something in it:
+    // a `?` or `#` the server did not escape, a second entry for the folder, a response
+    // without an href. In whatever order they come.
+    let nameless = refused.replace("/mokuro-reader/series/v3.cbz", "");
+    for (what, entry) in [
+        (
+            "a raw # folder",
+            itself.replace("series/", "series/#extras/"),
+        ),
+        ("a raw ? folder", itself.replace("series/", "series/?what/")),
+        ("a raw # file", file("#1 extra.cbz")),
+        ("a raw ? file", file("?.cbz")),
+        ("a raw # after a staged name", file(".a.bunko-1.tmp#.cbz")),
+        ("a failed raw # file", refused.replace("v3.cbz", "#1.cbz")),
+        ("the folder twice", itself.clone()),
+        ("the folder, failed too", refused.replace("v3.cbz", "")),
+        ("an empty href", nameless.clone()),
+        ("no href", nameless.replace("<D:href></D:href>", "")),
+        ("an empty response", "<D:response/>".into()),
+    ] {
+        for entries in [[&itself, &entry], [&entry, &itself]] {
+            answer(&entries.map(String::as_str));
+            assert_eq!(b.holds_anything("series").await, Ok(true), "{what}");
+        }
+    }
+    // Escaped they are names like any other.
+    answer(&[&itself, &file("%231%3F.cbz")]);
+    assert_eq!(b.holds_anything("series").await, Ok(true));
+    // Nothing else hears of a response without an href.
+    *s.flags.inject.lock() = Some((
+        "/mokuro-reader/series".into(),
+        format!("<D:multistatus xmlns:D=\"DAV:\">{nameless}<D:response/>{itself}</D:multistatus>"),
+    ));
+    assert!(b.stat("series").await.unwrap().is_some_and(|n| n.is_dir));
     // Empty: nothing but itself, or besides a staged upload of Bunko's own.
     answer(&[&itself]);
     assert_eq!(b.holds_anything("series").await, Ok(false));

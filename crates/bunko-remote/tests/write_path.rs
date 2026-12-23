@@ -2096,6 +2096,49 @@ fn a_write_is_not_given_up_because_the_store_closes() {
     }
 }
 
+/// The same for a replaced version (MEGA: every replace makes a new node): the store
+/// closed while its removal waited for a cancelled task. That was taken for a refusal:
+/// the write ended, and the old file stayed beside the new one for good.
+#[test]
+fn a_replaced_version_is_still_removed_after_the_store_closed() {
+    let mut t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/S 1.mokuro", b"old")],
+    );
+    t.wait_steady();
+    let old = t.remote_named("S", "S 1.mokuro").remove(0).pid;
+    let (reached, wait_reached) = std::sync::mpsc::channel::<()>();
+    let (closed, wait_closed) = std::sync::mpsc::channel::<()>();
+    let (reached, wait_closed) = (Mutex::new(reached), Mutex::new(wait_closed));
+    t.fake.fail_next(
+        FakeOp::Trash,
+        bunko_remote::BErr::Fatal("mega: background task failed".into()),
+    );
+    t.fake.set_call_hook(Some(Arc::new(move |op| {
+        if op == FakeOp::Trash {
+            let _ = reached.lock().send(());
+            let _ = wait_closed.lock().recv_timeout(WAIT);
+        }
+    })));
+    let w = deferred(Origin::Dav { user: None }, Mode::Replace { base: None });
+    t.publish("S/S 1.mokuro", b"new", w);
+    wait_reached.recv_timeout(WAIT).expect("the removal");
+    t.stop();
+    t.fake.set_call_hook(None);
+    closed.send(()).unwrap();
+    // The worker's last run ends within this poll of its task.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(t.fake.content(&old).is_some(), "not removed yet");
+    t.start();
+    t.wait_steady();
+    wait_until("the replaced version removed", || {
+        t.remote_named("S", "S 1.mokuro").len() == 1
+    });
+    assert!(t.fake.trashed_log().contains(&old));
+    assert_eq!(t.remote_bytes("S/S 1.mokuro").as_deref(), Some(&b"new"[..]));
+    t.idle();
+}
+
 // ---- A folder that only looks empty ------------------------------------------------
 
 /// Removing a folder because it is empty (`remove_dir`, or a folder renamed onto it)
