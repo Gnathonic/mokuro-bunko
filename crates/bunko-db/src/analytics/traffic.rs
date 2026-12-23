@@ -4,7 +4,8 @@
 
 use super::{AnalyticsDb, AnalyticsTx, int, uint};
 use crate::error::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
+use std::collections::HashMap;
 
 pub(crate) const DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS traffic_hourly (
@@ -74,6 +75,7 @@ pub(crate) const DDL: &[&str] = &[
         user_agent TEXT, country TEXT,
         PRIMARY KEY (day, ip)
     ) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_ip_daily_ip_day ON ip_daily (ip, day DESC)",
     "CREATE TABLE IF NOT EXISTS auth_failures (
         hour INTEGER NOT NULL, ip TEXT NOT NULL, attempted_username TEXT NOT NULL,
         count INTEGER NOT NULL DEFAULT 0,
@@ -1136,49 +1138,103 @@ impl AnalyticsDb {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let at: std::collections::HashMap<String, usize> = out
+            if out.is_empty() {
+                return Ok(out);
+            }
+            let at: HashMap<String, usize> = out
                 .iter()
                 .enumerate()
                 .map(|(i, p)| (p.principal.clone(), i))
                 .collect();
-            let split = format!(
-                "SELECT k, category, SUM(requests), SUM(bytes_out), SUM(bytes_in) FROM ({keyed}) \
-                 WHERE k IN (SELECT k FROM ({keyed}) GROUP BY k ORDER BY SUM(bytes_out) DESC, k ASC LIMIT ?3) \
-                 GROUP BY k, category"
-            );
-            let mut stmt = c.prepare_cached(&split)?;
-            let mut rows = stmt.query(params![from_day, to_day, limit as i64])?;
-            while let Some(r) = rows.next()? {
-                let k: String = r.get(0)?;
-                if let Some(&i) = at.get(&k) {
+            let anon_idx = at.get(ANON_GROUP).copied();
+            let concrete: Vec<&str> = at
+                .keys()
+                .map(String::as_str)
+                .filter(|&p| p != ANON_GROUP)
+                .collect();
+
+            // Fetch category splits for the already-selected top principals directly
+            // instead of re-executing the top-N GROUP BY/ORDER BY subquery.
+            for chunk in concrete.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let split_sql = format!(
+                    "SELECT principal, category, SUM(requests), SUM(bytes_out), SUM(bytes_in) \
+                     FROM principal_daily WHERE day >= ? AND day <= ? \
+                     AND principal IN ({placeholders}) GROUP BY principal, category"
+                );
+                let mut bound: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 2);
+                bound.push(&from_day);
+                bound.push(&to_day);
+                for p in chunk {
+                    bound.push(p);
+                }
+                let mut stmt = c.prepare(&split_sql)?;
+                let mut rows = stmt.query(params_from_iter(bound))?;
+                while let Some(r) = rows.next()? {
+                    let k: String = r.get(0)?;
+                    if let Some(&i) = at.get(&k) {
+                        out[i].by_category.push((
+                            r.get(1)?,
+                            PrincipalCounts {
+                                requests: uint(r.get(2)?),
+                                bytes_out: uint(r.get(3)?),
+                                bytes_in: uint(r.get(4)?),
+                            },
+                        ));
+                    }
+                }
+            }
+            if let Some(i) = anon_idx {
+                let mut stmt = c.prepare_cached(
+                    "SELECT category, SUM(requests), SUM(bytes_out), SUM(bytes_in) \
+                     FROM principal_daily WHERE day >= ?1 AND day <= ?2 \
+                     AND principal >= 'a:' AND principal < 'a;' GROUP BY category",
+                )?;
+                let mut rows = stmt.query(params![from_day, to_day])?;
+                while let Some(r) = rows.next()? {
                     out[i].by_category.push((
-                        r.get(1)?,
+                        r.get(0)?,
                         PrincipalCounts {
-                            requests: uint(r.get(2)?),
-                            bytes_out: uint(r.get(3)?),
-                            bytes_in: uint(r.get(4)?),
+                            requests: uint(r.get(1)?),
+                            bytes_out: uint(r.get(2)?),
+                            bytes_in: uint(r.get(3)?),
                         },
                     ));
                 }
             }
-            let mut seen =
-                c.prepare_cached("SELECT last_seen FROM principal_seen WHERE principal = ?1")?;
-            let mut group_seen = c.prepare_cached(
-                "SELECT MAX(last_seen) FROM principal_seen WHERE principal >= 'a:' AND principal < 'a;' \
-                 AND principal IN (SELECT principal FROM principal_daily WHERE day >= ?1 AND day <= ?2 \
-                 AND principal >= 'a:' AND principal < 'a;')",
-            )?;
+
+            // Batch-load `last_seen` for all concrete principals in chunks instead of N queries.
+            for chunk in concrete.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let seen_sql = format!(
+                    "SELECT principal, last_seen FROM principal_seen \
+                     WHERE principal IN ({placeholders})"
+                );
+                let mut stmt = c.prepare(&seen_sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                while let Some(r) = rows.next()? {
+                    let k: String = r.get(0)?;
+                    if let Some(&i) = at.get(&k) {
+                        out[i].last_seen = r.get(1)?;
+                    }
+                }
+            }
+            if let Some(i) = anon_idx {
+                out[i].last_seen = c
+                    .prepare_cached(
+                        "SELECT MAX(last_seen) FROM principal_seen \
+                         WHERE principal >= 'a:' AND principal < 'a;' \
+                         AND principal IN (SELECT principal FROM principal_daily \
+                         WHERE day >= ?1 AND day <= ?2 AND principal >= 'a:' AND principal < 'a;')",
+                    )?
+                    .query_row(params![from_day, to_day], |r| r.get(0))?;
+            }
             for p in &mut out {
                 p.by_category.sort_by(|a, b| {
                     b.1.bytes_out
                         .cmp(&a.1.bytes_out)
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                p.last_seen = if p.principal == ANON_GROUP {
-                    group_seen.query_row(params![from_day, to_day], |r| r.get(0))?
-                } else {
-                    seen.query_row([&p.principal], |r| r.get(0)).optional()?
-                };
             }
             Ok(out)
         })
@@ -1193,9 +1249,11 @@ impl AnalyticsDb {
     ) -> Result<Vec<PrincipalAgg>> {
         self.read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT principal, SUM(requests), SUM(bytes_out) AS b, SUM(bytes_in) \
-                 FROM principal_daily WHERE day >= ?1 AND day <= ?2 \
-                 GROUP BY principal ORDER BY b DESC, principal ASC LIMIT ?3",
+                "SELECT d.principal, SUM(d.requests), SUM(d.bytes_out) AS b, SUM(d.bytes_in), \
+                 s.last_seen FROM principal_daily d \
+                 LEFT JOIN principal_seen s ON s.principal = d.principal \
+                 WHERE d.day >= ?1 AND d.day <= ?2 \
+                 GROUP BY d.principal ORDER BY b DESC, d.principal ASC LIMIT ?3",
             )?;
             let mut out: Vec<PrincipalAgg> = stmt
                 .query_map(params![from_day, to_day, limit as i64], |r| {
@@ -1207,45 +1265,54 @@ impl AnalyticsDb {
                             bytes_in: uint(r.get(3)?),
                         },
                         by_category: Vec::new(),
-                        last_seen: None,
+                        last_seen: r.get(4)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let at: std::collections::HashMap<String, usize> = out
+            if out.is_empty() {
+                return Ok(out);
+            }
+            let at: HashMap<String, usize> = out
                 .iter()
                 .enumerate()
                 .map(|(i, p)| (p.principal.clone(), i))
                 .collect();
-            let mut split = c.prepare_cached(
-                "SELECT principal, category, SUM(requests), SUM(bytes_out) AS b, SUM(bytes_in) \
-                 FROM principal_daily WHERE day >= ?1 AND day <= ?2 AND principal IN \
-                 (SELECT principal FROM principal_daily WHERE day >= ?1 AND day <= ?2 \
-                  GROUP BY principal ORDER BY SUM(bytes_out) DESC, principal ASC LIMIT ?3) \
-                 GROUP BY principal, category",
-            )?;
-            let mut rows = split.query(params![from_day, to_day, limit as i64])?;
-            while let Some(r) = rows.next()? {
-                let principal: String = r.get(0)?;
-                if let Some(&i) = at.get(&principal) {
-                    out[i].by_category.push((
-                        r.get(1)?,
-                        PrincipalCounts {
-                            requests: uint(r.get(2)?),
-                            bytes_out: uint(r.get(3)?),
-                            bytes_in: uint(r.get(4)?),
-                        },
-                    ));
+            let principals: Vec<&str> = at.keys().map(String::as_str).collect();
+            for chunk in principals.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let split_sql = format!(
+                    "SELECT principal, category, SUM(requests), SUM(bytes_out), SUM(bytes_in) \
+                     FROM principal_daily WHERE day >= ? AND day <= ? \
+                     AND principal IN ({placeholders}) GROUP BY principal, category"
+                );
+                let mut bound: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 2);
+                bound.push(&from_day);
+                bound.push(&to_day);
+                for p in chunk {
+                    bound.push(p);
+                }
+                let mut split = c.prepare(&split_sql)?;
+                let mut rows = split.query(params_from_iter(bound))?;
+                while let Some(r) = rows.next()? {
+                    let principal: String = r.get(0)?;
+                    if let Some(&i) = at.get(&principal) {
+                        out[i].by_category.push((
+                            r.get(1)?,
+                            PrincipalCounts {
+                                requests: uint(r.get(2)?),
+                                bytes_out: uint(r.get(3)?),
+                                bytes_in: uint(r.get(4)?),
+                            },
+                        ));
+                    }
                 }
             }
-            let mut seen =
-                c.prepare_cached("SELECT last_seen FROM principal_seen WHERE principal = ?1")?;
             for p in &mut out {
                 p.by_category.sort_by(|a, b| {
                     b.1.bytes_out
                         .cmp(&a.1.bytes_out)
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                p.last_seen = seen.query_row([&p.principal], |r| r.get(0)).optional()?;
             }
             Ok(out)
         })
@@ -1255,16 +1322,25 @@ impl AnalyticsDb {
     /// `u:`, `a:` and `p:`.
     pub fn principal_kinds(&self, from_day: i64, to_day: i64) -> Result<(u64, u64, u64)> {
         self.read(|c| {
-            let n = |prefix: &str| -> Result<u64> {
-                Ok(uint(
-                    c.prepare_cached(
-                        "SELECT COUNT(DISTINCT principal) FROM principal_daily \
-                     WHERE day >= ?1 AND day <= ?2 AND substr(principal, 1, 2) = ?3",
-                    )?
-                    .query_row(params![from_day, to_day, prefix], |r| r.get(0))?,
-                ))
-            };
-            Ok((n("u:")?, n("a:")?, n("p:")?))
+            let mut stmt = c.prepare_cached(
+                "SELECT substr(principal, 1, 2), COUNT(DISTINCT principal) \
+                 FROM principal_daily \
+                 WHERE day >= ?1 AND day <= ?2 \
+                 GROUP BY substr(principal, 1, 2)",
+            )?;
+            let mut rows = stmt.query(params![from_day, to_day])?;
+            let (mut u, mut a, mut p) = (0u64, 0u64, 0u64);
+            while let Some(r) = rows.next()? {
+                let kind = r.get_ref(0)?.as_str().unwrap_or_default();
+                let count = uint(r.get(1)?);
+                match kind {
+                    "u:" => u = count,
+                    "a:" => a = count,
+                    "p:" => p = count,
+                    _ => {}
+                }
+            }
+            Ok((u, a, p))
         })
     }
 
@@ -1279,6 +1355,24 @@ impl AnalyticsDb {
                 )?
                 .query_row(params![from_day, to_day], |r| r.get(0))?,
             ))
+        })
+    }
+
+    /// `(dau, wau, mau)` of distinct accounts and anonymous visitors ending on `today`,
+    /// computed in one range scan instead of three.
+    pub fn active_principals_windows(&self, today: i64) -> Result<(u64, u64, u64)> {
+        self.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT \
+                 COUNT(DISTINCT CASE WHEN day = ?1 THEN principal END), \
+                 COUNT(DISTINCT CASE WHEN day >= ?2 THEN principal END), \
+                 COUNT(DISTINCT principal) \
+                 FROM principal_daily \
+                 WHERE day >= ?3 AND day <= ?1 AND substr(principal, 1, 2) != 'p:'",
+            )?
+            .query_row(params![today, today - 6, today - 29], |r| {
+                Ok((uint(r.get(0)?), uint(r.get(1)?), uint(r.get(2)?)))
+            })?)
         })
     }
 
@@ -1312,6 +1406,46 @@ impl AnalyticsDb {
                 .query_map(params![principal, from_day, limit as i64], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             Ok(rows)
+        })
+    }
+
+    /// Batched [`AnalyticsDb::anon_ips_of`] for many anonymous principals at once. A
+    /// principal named twice is looked up once.
+    pub fn anon_ips_of_batch(
+        &self,
+        principals: &[&str],
+        from_day: i64,
+        limit: usize,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if principals.is_empty() || limit == 0 {
+            return Ok(out);
+        }
+        let principals = crate::analytics::distinct(principals.iter().copied());
+        self.read(|c| {
+            for chunk in principals.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT principal, ip, SUM(requests) AS n FROM anon_ips \
+                     WHERE day >= ? AND principal IN ({placeholders}) \
+                     GROUP BY principal, ip ORDER BY principal ASC, n DESC, ip ASC"
+                );
+                let mut bound: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
+                bound.push(&from_day);
+                for p in chunk {
+                    bound.push(p);
+                }
+                let mut stmt = c.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(bound))?;
+                while let Some(r) = rows.next()? {
+                    let principal: String = r.get(0)?;
+                    let list = out.entry(principal).or_default();
+                    if list.len() < limit {
+                        list.push(r.get(1)?);
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1795,8 +1929,20 @@ mod tests {
             (t.elapsed(), rows)
         };
         time(5);
-        let (few, rows5) = time(5);
-        let (many, rows) = time(500);
+        // One run on a busy machine can stall for any reason, so each side is timed
+        // five times, alternating, and the fastest run of each is compared: the
+        // minimum is the figure a busy machine disturbs least. A query per principal
+        // would make 500 cost about 100 times the 5, far over the bound.
+        let (mut few, mut many) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        let (mut rows5, mut rows) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let (t, r) = time(5);
+            few = few.min(t);
+            rows5 = r;
+            let (t, r) = time(500);
+            many = many.min(t);
+            rows = r;
+        }
         assert_eq!(rows.len(), 500);
         assert_eq!(rows5[..], rows[..5]);
         let top = &rows[0];
@@ -1815,5 +1961,24 @@ mod tests {
             many < few * 10 + std::time::Duration::from_millis(50),
             "500 principals took {many:?}, 5 took {few:?}"
         );
+    }
+
+    /// A principal named twice, in two different 200-key chunks, gets its addresses
+    /// once.
+    #[test]
+    fn a_repeated_principal_gets_its_ips_once() {
+        let (_d, db) = temp_db();
+        db.write(|tx| {
+            tx.add_anon_ip(5, "anon-a", "192.0.2.1", 3)?;
+            tx.add_anon_ip(5, "anon-a", "192.0.2.2", 1)
+        })
+        .unwrap();
+        let filler: Vec<String> = (0..250).map(|i| format!("nobody-{i:03}")).collect();
+        let mut keys: Vec<&str> = vec!["anon-a"];
+        keys.extend(filler.iter().map(String::as_str));
+        keys.push("anon-a");
+        let ips = db.anon_ips_of_batch(&keys, 0, 10).unwrap();
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips["anon-a"], ["192.0.2.1", "192.0.2.2"]);
     }
 }

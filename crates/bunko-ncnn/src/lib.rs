@@ -13,9 +13,10 @@
     allow(unused_mut, unused_variables, dead_code, unused_imports)
 )]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bunko_vlm::crop::{LINE_MARGIN_EM, Quad, SECOND_MARGIN_EM, hayai_line_crops, paddle_quad_crop};
 use bunko_vlm::detok::Detokenizer;
@@ -277,6 +278,31 @@ pub struct HayaiFiles<'a> {
     pub tokenizer: &'a Path,
 }
 
+const POS_CACHE_MAX: usize = 64;
+
+const HAYAI_NORM_LUT: [f32; 256] = {
+    let inv255 = (1.0f64 / 255.0) as f32;
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32 * inv255 - 0.5) / 0.5;
+        i += 1;
+    }
+    lut
+};
+
+const PADDLE_NORM_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32 / 255.0 - 0.5) / 0.5;
+        i += 1;
+    }
+    lut
+};
+
+type PosCache = Mutex<HashMap<(usize, usize), Arc<Vec<f32>>>>;
+
 pub struct NcnnHayai {
     handle: Mutex<Handle>,
     /// The crops' patch budget (at most [`HAYAI_BUDGET`]).
@@ -284,6 +310,7 @@ pub struct NcnnHayai {
     pos_grid: Vec<f32>,
     grid: usize,
     pos_dim: usize,
+    pos_cache: PosCache,
     detok: Detokenizer,
     info: RecognizerInfo,
 }
@@ -347,6 +374,7 @@ impl NcnnHayai {
                 pos_grid,
                 grid,
                 pos_dim,
+                pos_cache: Mutex::new(HashMap::new()),
                 detok,
                 info,
             })
@@ -357,8 +385,16 @@ impl NcnnHayai {
         ))
     }
 
-    /// The resized position table of an (hp, wp) grid (bunko-torch's `pos_for`).
-    fn pos_for(&self, hp: usize, wp: usize) -> Vec<f32> {
+    /// The resized position table of an (hp, wp) grid (cached per grid shape).
+    fn pos_for(&self, hp: usize, wp: usize) -> Arc<Vec<f32>> {
+        if let Some(v) = self
+            .pos_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(hp, wp))
+        {
+            return Arc::clone(v);
+        }
         let (g, d) = (self.grid, self.pos_dim);
         let wy = aa_weights(g, hp);
         let wx = aa_weights(g, wp);
@@ -384,13 +420,23 @@ impl NcnnHayai {
                 }
             }
         }
+        let r = Arc::new(r);
+        let mut cache = self.pos_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= POS_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert((hp, wp), Arc::clone(&r));
         r
     }
 
     /// Generated ids per crop (EOS/PAD removed), one batch.
     pub fn generate_ids(&self, crops: &[&Rgb]) -> Result<Vec<Vec<u32>>, NcnnError> {
-        let inv255 = (1.0f64 / 255.0) as f32;
-        let (mut hp, mut wp, mut pvs, mut poss) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut hp, mut wp, mut pvs, mut poss) = (
+            Vec::with_capacity(crops.len()),
+            Vec::with_capacity(crops.len()),
+            Vec::with_capacity(crops.len()),
+            Vec::with_capacity(crops.len()),
+        );
         for crop in crops {
             let (th, tw) = hayai::size_for_budget(crop.height, crop.width, self.budget);
             let img = resize(crop, tw, th, Filter::Bilinear);
@@ -399,14 +445,14 @@ impl NcnnHayai {
             for py in 0..h {
                 for px in 0..w {
                     let base = (py * w + px) * hayai::PATCH_DIM;
+                    let dst_patch = &mut pv[base..base + hayai::PATCH_DIM];
                     for iy in 0..hayai::PATCH {
-                        for ix in 0..hayai::PATCH {
-                            let s = ((py * hayai::PATCH + iy) * tw + px * hayai::PATCH + ix) * 3;
-                            for c in 0..3 {
-                                let v = f32::from(img.data[s + c]);
-                                pv[base + (iy * hayai::PATCH + ix) * 3 + c] =
-                                    (v * inv255 - 0.5) / 0.5;
-                            }
+                        let s0 = ((py * hayai::PATCH + iy) * tw + px * hayai::PATCH) * 3;
+                        let src_row = &img.data[s0..s0 + hayai::PATCH * 3];
+                        let dst_row =
+                            &mut dst_patch[iy * hayai::PATCH * 3..(iy + 1) * hayai::PATCH * 3];
+                        for (o, &v) in dst_row.iter_mut().zip(src_row) {
+                            *o = HAYAI_NORM_LUT[usize::from(v)];
                         }
                     }
                 }
@@ -617,17 +663,21 @@ impl NcnnPaddle {
         let img = resize(crop, wb, hb, Filter::Bicubic);
         let (gh, gw) = (hb / PATCH, wb / PATCH);
         let n = gh * gw;
-        let mut pixels = vec![0f32; n * 3 * PATCH * PATCH];
+        const PLANE: usize = PATCH * PATCH;
+        let mut pixels = vec![0f32; n * 3 * PLANE];
         for r in 0..gh {
             for c in 0..gw {
-                let base = (r * gw + c) * 3 * PATCH * PATCH;
+                let base = (r * gw + c) * 3 * PLANE;
+                let (p0, rest) = pixels[base..base + 3 * PLANE].split_at_mut(PLANE);
+                let (p1, p2) = rest.split_at_mut(PLANE);
                 for iy in 0..PATCH {
+                    let src_start = ((r * PATCH + iy) * wb + c * PATCH) * 3;
+                    let src_row = &img.data[src_start..src_start + PATCH * 3];
+                    let dst_off = iy * PATCH;
                     for ix in 0..PATCH {
-                        let s = ((r * PATCH + iy) * wb + c * PATCH + ix) * 3;
-                        for ch in 0..3 {
-                            let v = f32::from(img.data[s + ch]);
-                            pixels[base + (ch * PATCH + iy) * PATCH + ix] = (v / 255.0 - 0.5) / 0.5;
-                        }
+                        p0[dst_off + ix] = PADDLE_NORM_LUT[usize::from(src_row[ix * 3])];
+                        p1[dst_off + ix] = PADDLE_NORM_LUT[usize::from(src_row[ix * 3 + 1])];
+                        p2[dst_off + ix] = PADDLE_NORM_LUT[usize::from(src_row[ix * 3 + 2])];
                     }
                 }
             }
@@ -642,37 +692,58 @@ impl NcnnPaddle {
             let i0 = (fl.max(0.0) as usize).min(SIDE - 1);
             (i0, (i0 + 1).min(SIDE - 1), src - fl)
         };
-        let inv: [f32; V_HALF / 2] =
+        const Q: usize = V_HALF / 2;
+        let inv: [f32; Q] =
             std::array::from_fn(|i| 1.0 / 10000f32.powf((2 * i) as f32 / V_HALF as f32));
+        let col_taps: Vec<(usize, usize, f64)> = (0..gw).map(|c| taps(c, gw)).collect();
+        let mut r_cos = Vec::with_capacity(gh * Q);
+        let mut r_sin = Vec::with_capacity(gh * Q);
+        for r in 0..gh {
+            let rf = r as f32;
+            for &f in &inv {
+                let a = rf * f;
+                r_cos.push(a.cos());
+                r_sin.push(a.sin());
+            }
+        }
+        let mut c_cos = Vec::with_capacity(gw * Q);
+        let mut c_sin = Vec::with_capacity(gw * Q);
+        for c in 0..gw {
+            let cf = c as f32;
+            for &f in &inv {
+                let a = cf * f;
+                c_cos.push(a.cos());
+                c_sin.push(a.sin());
+            }
+        }
         let mut pos_idx = Vec::with_capacity(n * 4);
         let mut pos_w = Vec::with_capacity(n * 4);
         let mut cos = Vec::with_capacity(n * V_HALF);
         let mut sin = Vec::with_capacity(n * V_HALF);
         for r in 0..gh {
             let (r0, r1, fr) = taps(r, gh);
-            for c in 0..gw {
-                let (c0, c1, fc) = taps(c, gw);
-                pos_idx.extend(
-                    [
-                        r0 * SIDE + c0,
-                        r0 * SIDE + c1,
-                        r1 * SIDE + c0,
-                        r1 * SIDE + c1,
-                    ]
-                    .map(|v| v as i32),
-                );
-                let (rw0, rw1, cw0, cw1) = (1.0 - fr, fr, 1.0 - fc, fc);
-                pos_w.extend([rw0 * cw0, rw0 * cw1, rw1 * cw0, rw1 * cw1].map(|v| v as f32));
+            let (rw0, rw1) = (1.0 - fr, fr);
+            let rc = &r_cos[r * Q..(r + 1) * Q];
+            let rs = &r_sin[r * Q..(r + 1) * Q];
+            for (c, &(c0, c1, fc)) in col_taps.iter().enumerate() {
+                pos_idx.extend_from_slice(&[
+                    (r0 * SIDE + c0) as i32,
+                    (r0 * SIDE + c1) as i32,
+                    (r1 * SIDE + c0) as i32,
+                    (r1 * SIDE + c1) as i32,
+                ]);
+                let (cw0, cw1) = (1.0 - fc, fc);
+                pos_w.extend_from_slice(&[
+                    (rw0 * cw0) as f32,
+                    (rw0 * cw1) as f32,
+                    (rw1 * cw0) as f32,
+                    (rw1 * cw1) as f32,
+                ]);
                 // one half of the cat(f, f) table: the graph's RotaryEmbed takes halves
-                for k in 0..V_HALF {
-                    let a = if k < V_HALF / 2 {
-                        r as f32 * inv[k]
-                    } else {
-                        c as f32 * inv[k - V_HALF / 2]
-                    };
-                    cos.push(a.cos());
-                    sin.push(a.sin());
-                }
+                cos.extend_from_slice(rc);
+                cos.extend_from_slice(&c_cos[c * Q..(c + 1) * Q]);
+                sin.extend_from_slice(rs);
+                sin.extend_from_slice(&c_sin[c * Q..(c + 1) * Q]);
             }
         }
         Ok(VisionPrep {
@@ -804,19 +875,255 @@ impl Recognizer for NcnnPaddle {
 mod tests {
     use super::*;
 
+    /// Three hayai-nova folders in a new private folder under `parent`, which goes with the
+    /// guard: the first two load and are not meant to read; the last one's step graph is
+    /// broken, so its load fails with the graphs before it on the card.
+    fn small_models(parent: &Path) -> (tempfile::TempDir, [CString; 3]) {
+        let tmp = tempfile::tempdir_in(parent).unwrap();
+        let models = [("a", 1, 4), ("b", 101, 1), ("broken", 201, 2)]
+            .map(|(name, id, layers)| small_model(&tmp.path().join(name), id, layers));
+        std::fs::write(
+            tmp.path().join("broken/step.param"),
+            "7767517\n1 1\nNo n 0 0\n",
+        )
+        .unwrap();
+        (tmp, models)
+    }
+
+    /// Its decoder is `layers` layers of 16 MiB, with weight ids of its own from `id` on.
+    fn small_model(dir: &Path, id: usize, layers: usize) -> CString {
+        std::fs::create_dir_all(dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let sized = |name: &str, bytes: usize| {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_len(bytes as u64).unwrap();
+        };
+        let graph = |inputs: &[String], gemms: usize| {
+            let n = inputs.len() + gemms;
+            let mut g = format!("7767517\n{n} {n}\n");
+            for i in inputs {
+                g += &format!("Input {i} 0 1 {i}\n");
+            }
+            let mut from = "x".to_string();
+            for n in 0..gemms {
+                let to = match n + 1 == gemms {
+                    true => "ids".to_string(),
+                    false => format!("o{n}"),
+                };
+                let wid = id + n;
+                g += &format!("BnGemm g{n} 1 1 {from} {to} 0=2048 1=2048 2=0 3={wid}\n");
+                from = to;
+            }
+            g
+        };
+        let inputs = |per_layer: &[&str]| -> Vec<String> {
+            let each = |n| per_layer.iter().map(move |p| format!("{p}{n}"));
+            ["x", "mask", "cos", "sin", "logits"]
+                .map(String::from)
+                .into_iter()
+                .chain((0..12).flat_map(each))
+                .collect()
+        };
+        write("vision.param", &graph(&["x".into()], 0));
+        write("vision.bin", "");
+        write("prefill.param", &graph(&inputs(&["k", "v"]), layers));
+        let step = inputs(&["pk", "pv", "nk", "nv"]);
+        write("step.param", &graph(&step, layers));
+        sized("decoder.bin", layers * 2048 * 2048 * 4);
+        sized("token_embeddings.f32", 16004 * 512 * 4);
+        dir_cstring(dir).unwrap()
+    }
+
+    /// The models above are made and removed (also by a test that fails half-way) beside
+    /// whatever is there already, a folder of a name they might guess and a link included.
+    #[test]
+    fn the_test_models_leave_what_was_there_alone() {
+        let parent = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), "outside").unwrap();
+        let old = parent
+            .path()
+            .join(format!("bn-small-{}", std::process::id()));
+        std::fs::create_dir_all(old.join("a")).unwrap();
+        std::fs::write(old.join("a/keep"), "keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), old.join("a/vision.param")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(old.join("a/vision.param"), "outside").unwrap();
+
+        drop(small_models(parent.path()));
+        let failed = std::panic::catch_unwind(|| {
+            let _models = small_models(parent.path());
+            panic!("a test that fails here");
+        });
+        assert!(failed.is_err());
+
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(outside.path()), "outside");
+        assert_eq!(read(&old.join("a/keep")), "keep");
+        assert_eq!(read(&old.join("a/vision.param")), "outside");
+        let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        assert_eq!((count(parent.path()), count(&old)), (1, 1));
+        assert_eq!(count(&old.join("a")), 2);
+    }
+
+    /// The GPU memory this process holds, on the card and mapped from the host, in MiB: what
+    /// the kernel's driver says of each of its open devices.
+    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    fn gpu_mib() -> i64 {
+        let mut clients = std::collections::BTreeMap::new();
+        for f in std::fs::read_dir("/proc/self/fdinfo").unwrap().flatten() {
+            let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+            let of = |name: &str| -> Option<i64> {
+                let line = text.lines().find_map(|l| l.strip_prefix(name))?;
+                line.split_whitespace().next()?.parse().ok()
+            };
+            if let Some(id) = of("drm-client-id:") {
+                let held = [of("drm-memory-vram:"), of("drm-memory-gtt:")];
+                clients.insert(id, held.into_iter().flatten().sum::<i64>() / 1024);
+            }
+        }
+        assert!(!clients.is_empty(), "the driver does not say");
+        clients.values().sum()
+    }
+
+    /// A model that goes gives its GPU memory back at once: its weights while another model
+    /// stays loaded on the card, and the rest with the last one. So does one whose load fails
+    /// half-way. By hand, on an AMD card (its driver says what a process holds):
+    /// `BUNKO_NCNN_DIR=<ncnn install> BN_IGNORE_VRAM=1 cargo test -p bunko-ncnn
+    /// a_freed_model_gives_its_memory_back -- --ignored --nocapture` (these models need
+    /// little of the memory a real one is checked for).
+    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn a_freed_model_gives_its_memory_back() {
+        let (_tmp, [a, b, broken]) = small_models(&std::env::temp_dir());
+        let gpu = devices().first().expect("no GPU").index as c_int;
+        let try_load = |dir: &CString| {
+            let mut err = vec![0 as c_char; 1024];
+            // SAFETY: a NUL-terminated folder and a buffer of the length given.
+            let h =
+                unsafe { ffi::bn_hayai_load(dir.as_ptr(), gpu, 0, err.as_mut_ptr(), err.len()) };
+            (h, cstr(&err))
+        };
+        let load = |dir: &CString| {
+            let (h, err) = try_load(dir);
+            assert!(!h.is_null(), "{err}");
+            h
+        };
+        // SAFETY: each handle is freed once.
+        let free = |h| unsafe { ffi::bn_hayai_free(h) };
+        let start = gpu_mib();
+        let mut model = load(&a);
+        let other = load(&b);
+        let loaded = gpu_mib();
+        assert!(loaded >= start + 5 * 16, "{start} {loaded}");
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            free(model);
+            held.push(gpu_mib());
+            model = load(&a);
+            held.push(gpu_mib());
+        }
+        let (none, err) = try_load(&broken);
+        assert!(none.is_null());
+        let failed = gpu_mib();
+        free(model);
+        free(other);
+        let end = gpu_mib();
+        println!(
+            "MiB: {start} before, {loaded} loaded, {held:?}, {failed} after a failed load \
+             ({err}), {end} after"
+        );
+        assert!(failed <= loaded + 1, "{failed}");
+        for round in held.chunks(2) {
+            assert!(round[0] <= loaded - 4 * 16 + 1, "{held:?}");
+            assert!(round[1] <= loaded + 1, "{held:?}");
+        }
+        assert!(end <= start + 1, "{end} MiB left of {start}");
+    }
+
+    /// Two readers that share their weights read a batch each; one goes on another thread,
+    /// the other still reads the right texts, and with it goes what is left. By hand, on an
+    /// AMD card, with the models Bunko downloaded for the Vulkan route:
+    /// `BUNKO_NCNN_DIR=<ncnn install> BN_TEST_MODELS=<storage>/models cargo test
+    /// -p bunko-ncnn readers_that_go_give_back_what_their_batches_took -- --ignored
+    /// --nocapture`.
+    #[cfg(all(bunko_ncnn, target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a Vulkan GPU and hayai-nova's files"]
+    fn readers_that_go_give_back_what_their_batches_took() {
+        use base64::Engine as _;
+        let models = std::env::var_os("BN_TEST_MODELS").expect("BN_TEST_MODELS is not set");
+        let at = |p: &str| Path::new(&models).join(p);
+        let golden = std::fs::read(at("vulkan/selftest/hayai-nova.json")).unwrap();
+        let golden: serde_json::Value = serde_json::from_slice(&golden).unwrap();
+        let (mut crops, mut texts) = (Vec::new(), Vec::new());
+        for c in golden["crops"].as_array().unwrap() {
+            let rgb = base64::engine::general_purpose::STANDARD.decode(c["rgb"].as_str().unwrap());
+            let size = |k: &str| c[k].as_u64().unwrap() as usize;
+            crops.push(Rgb::from_raw(size("width"), size("height"), rgb.unwrap()).unwrap());
+            texts.push(c["text"].as_str().unwrap().to_owned());
+        }
+        let crops: Vec<&Rgb> = crops.iter().collect();
+        let gpu = devices().first().expect("no GPU").index;
+        let load = || {
+            let files = HayaiFiles {
+                graphs: &at("vulkan/hayai-nova/ncnn"),
+                pos_table: &at("hayai-nova_pos_table.npy"),
+                tokenizer: &at("hayai-nova_tokenizer.json"),
+            };
+            let info = RecognizerInfo {
+                engine: "hayai-nova",
+                recognizer: "",
+                repos: Vec::new(),
+                precision: bunko_vlm::Precision::Fp32,
+                device: bunko_vlm::Device::Gpu(0),
+                token_caps: false,
+                second_read: false,
+                default_max_tokens: 64,
+                batch: hayai::BATCH,
+                patch_budget: Some(HAYAI_BUDGET as u32),
+            };
+            NcnnHayai::load(&files, gpu, 0, HAYAI_BUDGET, info).unwrap()
+        };
+        // What the driver keeps from a first batch is not ours.
+        assert_eq!(load().read_crops(&crops).unwrap(), texts);
+        let start = gpu_mib();
+        let (one, two) = (load(), load());
+        let loaded = gpu_mib();
+        assert_eq!(one.read_crops(&crops).unwrap(), texts);
+        assert_eq!(two.read_crops(&crops).unwrap(), texts);
+        let both = gpu_mib();
+        std::thread::spawn(move || drop(one)).join().unwrap();
+        let left = gpu_mib();
+        assert_eq!(two.read_crops(&crops).unwrap(), texts);
+        let read = gpu_mib();
+        drop(two);
+        let end = gpu_mib();
+        println!(
+            "MiB: {start} before, {loaded} loaded, {both} read, {left} with one gone, {read} \
+             read again, {end} after"
+        );
+        assert!(both > loaded + 1, "the batches took no memory");
+        assert!(left < both, "the first reader kept its memory");
+        assert!(read <= left + 1, "{left} {read}");
+        assert!(end <= start + 1, "{end} MiB left of {start}");
+    }
+
     #[test]
     fn graphs_dir_needs_the_decoder() {
-        let t = std::env::temp_dir().join(format!("bn-graphs-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
         let d = t.join("hayai-nova/fp32");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("step.param"), "").unwrap();
         // SAFETY: tests in this module do not read the variable concurrently
-        unsafe { std::env::set_var("MOKURO_NCNN_MODELS_DIR", &t) };
+        unsafe { std::env::set_var("MOKURO_NCNN_MODELS_DIR", t) };
         assert!(graphs_dir("hayai-nova").is_none());
         std::fs::write(d.join("decoder.bin"), "").unwrap();
         assert_eq!(graphs_dir("hayai-nova"), Some(d));
         assert!(graphs_dir("paddle-manga").is_none());
-        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

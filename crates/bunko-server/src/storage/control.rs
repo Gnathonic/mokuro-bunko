@@ -3,7 +3,8 @@
 //! `library connect` / `library disconnect` (through the local control API) all go
 //! through one [`StorageControl`].
 //!
-//! A Connect writes the credentials and `storage.library` at once; the server opens
+//! A Connect writes the credentials and `storage.library` at once (the admin
+//! wizard's preview waits for Save changes). The server opens
 //! the new store when it restarts (the running one cannot be swapped under the library
 //! services). The setup wizard restarts at its finish, the admin panel and the CLI
 //! right after the sign-in. A Disconnect writes `released`, removes the credentials and
@@ -52,6 +53,8 @@ pub struct StorageControl {
     busy: Mutex<()>,
     /// Physical correction files nobody owns, from the startup sweep (D27).
     unowned_corrections: AtomicUsize,
+    /// The folder field's looks: one at a time per client.
+    pub looks: super::folder_look::OneLook,
 }
 
 impl std::fmt::Debug for StorageControl {
@@ -93,6 +96,7 @@ impl StorageControl {
             restart_pending: AtomicBool::new(false),
             busy: Mutex::new(()),
             unowned_corrections: AtomicUsize::new(0),
+            looks: Default::default(),
         });
         // "Use this account's library instead": the old store's Disconnect, drained.
         let weak = Arc::downgrade(&control);
@@ -102,13 +106,7 @@ impl StorageControl {
             };
             c.disconnect_store(id, &DisconnectMode::Drain(super::disconnect::DEFAULT_DRAIN))
                 .map(|_| ())
-                .map_err(|e| match e {
-                    DisconnectError::Owed(o) => format!(
-                        "the other account's library still has {}: disconnect it first in Storage (wait, export or discard)",
-                        o.describe()
-                    ),
-                    DisconnectError::Failed(e) => e,
-                })
+                .map_err(switch_error)
         }));
         control
     }
@@ -198,6 +196,8 @@ impl StorageControl {
         v["connect"] = self.connector.status().as_json();
         v["restart_pending"] = json!(self.restart_pending());
         v["configured"] = configured_json(lib);
+        v["disconnected"] = json!(lib.disconnected);
+        v["local_folder"] = json!(config.storage.layout().with_cloud_library(false).library());
         v["serve_readers"] = json!(config.server.serve_readers);
         v["progress_user"] = json!(lib.progress_user);
         v
@@ -222,11 +222,61 @@ impl StorageControl {
             n => format!("{n} correction files have no owner"),
         };
         let hint = if cloud {
-            "Readers that read the cloud folder directly wrote them. Pick their account in Readers, \"Reading progress linked to the cloud\": the cloud folder's progress, reading history and OCR corrections are that account's."
+            if (self.read)().server.serve_readers {
+                "These corrections stay in the library folder. Readers who connect through Bunko save their own corrections separately."
+            } else {
+                "Mokuro Reader can use these corrections directly from the library folder."
+            }
         } else {
             "They are <volume>.edit.mokuro files in the library that no account wrote through this Bunko, so nobody sees them. To give one to an account, move it to users/<account>/edits/<the same library path>. This count is taken at start."
         };
         Some(json!({"kind": "unowned-corrections", "severity": "warn", "text": text, "hint": hint}))
+    }
+
+    /// The library folder field (`GET /setup/api/storage/folder`, `GET
+    /// /_admin/api/storage/folder`). Blocking (it reads the disk).
+    ///
+    /// With `path`: what Bunko finds there for this caller ([`super::folder_look::look`]).
+    /// Without: what the field offers this caller: `browse` (a browser on this
+    /// computer: the folder browser answers it), the operator's `roots` (only to a
+    /// caller elsewhere, the folders it may name), and a `suggestion` (this computer
+    /// only, [`super::folder_look::suggestion`]).
+    /// `ocr_only`: the setup that only adds OCR (purpose `simple`), where a folder
+    /// Bunko cannot write is refused.
+    pub fn folder_field(&self, path: Option<&str>, origin: RequestOrigin, ocr_only: bool) -> Value {
+        use super::folder_look::{Asking, look, suggestion};
+        let config = (self.read)();
+        let lib = &config.storage.library;
+        let base = self
+            .cloud_dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let asker = origin.asker();
+        let asking = Asking {
+            base: &base,
+            roots: &lib.folder_roots,
+            asker,
+            cloud_dir: &self.cloud_dir,
+            ocr_only,
+        };
+        if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
+            return json!(look(p, &asking));
+        }
+        let here = asker.anywhere();
+        let roots: Vec<String> = if here {
+            Vec::new()
+        } else {
+            lib.folder_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect()
+        };
+        json!({
+            "browse": here,
+            "roots": roots,
+            "suggestion": suggestion(&bunko_core::storage::home_dir(), &asking),
+        })
     }
 
     /// Start a sign-in. `restart_after`: restart the server once it connected (admin,
@@ -241,6 +291,13 @@ impl StorageControl {
         if restart_after {
             self.restart_when_connected(status.session);
         }
+        Ok(status)
+    }
+
+    pub async fn apply_preview(&self, session: u64) -> Result<ConnectStatus, String> {
+        let status = self.connector.apply_preview(session).await?;
+        self.restart_pending.store(true, Ordering::SeqCst);
+        self.restart_soon();
         Ok(status)
     }
 
@@ -275,6 +332,52 @@ impl StorageControl {
         });
     }
 
+    /// Change provider signs out immediately. Give active uploads a short head
+    /// start, then keep the durable outbox under its original store ID. Normal
+    /// Disconnect would mark the directory for deletion at the next startup.
+    pub fn change_provider(&self, expected: Option<&str>) -> Result<usize, String> {
+        let _one = self.busy.lock();
+        let active = self.handle.as_ref().and_then(|h| h.store_id.as_deref());
+        if expected != active
+            || self.restart_pending()
+            || self.connector.status().state == "applying"
+        {
+            return Err("The active library changed. Reopen setup to continue.".into());
+        }
+        self.connector.cancel();
+        let Some(handle) = &self.handle else {
+            return Ok(0);
+        };
+        let creds = CredentialStore::open(&self.cloud_dir).map_err(|e| e.to_string())?;
+        // An unreachable WebDAV server can have a saved sign-in but no mount.
+        let mut id = active.map(str::to_owned);
+        if id.is_none() {
+            for key in creds.store_ids().map_err(|e| e.to_string())? {
+                let entry = creds.get(&key).map_err(|e| e.to_string())?;
+                if entry.is_some_and(|c| c.provider == handle.backend.as_str()) {
+                    if id.is_some() {
+                        return Err("Bunko couldn’t identify which account to disconnect.".into());
+                    }
+                    id = Some(key);
+                }
+            }
+        }
+        // Persist the signed-out state first. A folder would otherwise mount
+        // itself again from its path after restart, even without a saved login.
+        (self.write)(&mut |c| c.storage.library.disconnected = true)?;
+        if let Some(store) = &handle.store {
+            store.wait_outbox_idle(Duration::from_secs(3));
+            if let Err(e) = store.release_lease(Duration::from_secs(3)) {
+                tracing::warn!("Provider unavailable during sign-out, the lease will expire: {e}");
+            }
+        }
+        if let Some(id) = id {
+            creds.remove(&id).map_err(|e| e.to_string())?;
+        }
+        self.restart_pending.store(true, Ordering::SeqCst);
+        Ok(handle.owed().total())
+    }
+
     /// The library on this disk again (`backend: local`). Refused while a cloud store
     /// that ran here still has its credentials: that needs its Disconnect.
     pub fn use_local(&self) -> Result<(), String> {
@@ -284,7 +387,10 @@ impl StorageControl {
             ));
         }
         let was_cloud = self.handle.is_some();
-        (self.write)(&mut |c: &mut Config| c.storage.library.backend = LibraryBackend::Local)?;
+        (self.write)(&mut |c: &mut Config| {
+            c.storage.library.backend = LibraryBackend::Local;
+            c.storage.library.disconnected = false;
+        })?;
         if was_cloud {
             self.restart_pending.store(true, Ordering::SeqCst);
         }
@@ -321,6 +427,23 @@ impl StorageControl {
     pub fn take_over(&self) -> Result<(), String> {
         match &self.handle {
             Some(h) => h.take_over().map_err(|e| e.to_string()),
+            None => Err("the library is on this disk".into()),
+        }
+    }
+
+    /// An explicit Quit: write `released` into the cloud library's marker (§9.2 step
+    /// 5), within `timeout`. `Ok(false)`: no cloud library, or no lease runs. Blocking.
+    pub fn release_on_quit(&self, timeout: Duration) -> std::io::Result<bool> {
+        match self.handle.as_ref().and_then(|h| h.store.as_ref()) {
+            Some(s) => s.release_lease(timeout),
+            None => Ok(false),
+        }
+    }
+
+    /// "Leave it to {name}" (§9.2): the question about that Bunko is not asked again.
+    pub fn leave_lease_to(&self, instance_id: &str) -> Result<(), String> {
+        match &self.handle {
+            Some(h) => h.leave_lease_to(instance_id).map_err(|e| e.to_string()),
             None => Err("the library is on this disk".into()),
         }
     }
@@ -446,6 +569,16 @@ impl StorageControl {
     }
 }
 
+fn switch_error(error: DisconnectError) -> String {
+    match error {
+        DisconnectError::Owed(o) => format!(
+            "The current library still has {}. Let it finish syncing, then try again.",
+            o.describe()
+        ),
+        DisconnectError::Failed(e) => e,
+    }
+}
+
 /// What the configuration names (it may differ from the mounted store until the
 /// restart), and what a Connect may offer.
 fn configured_json(lib: &LibraryConfig) -> Value {
@@ -484,7 +617,12 @@ fn hhmm(t: std::time::SystemTime) -> String {
 /// The store's `problems[]` (§11): kinds `storage-auth`, `storage-offline`,
 /// `storage-throttled`, `storage-full`, `storage-transfer-quota`, `storage-conflict`,
 /// `storage-lease`. Each `{kind, severity, text, hint}`.
-pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> Vec<Value> {
+pub fn storage_problems(
+    h: &StoreHandle,
+    health: &Health,
+    conflicts: usize,
+    disk: Option<&bunko_remote::room::DiskReport>,
+) -> Vec<Value> {
     let name = provider_name(h.backend);
     let folder = h.backend == LibraryBackend::Folder;
     let path = h
@@ -575,9 +713,9 @@ pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> V
         Health::LeaseHeld { by } => push(
             "storage-lease",
             "warn",
-            format!("Another Bunko ({by}) manages this library"),
+            format!("Another Bunko ({by}) is using this library"),
             Some(
-                "This Bunko waits as a standby. Take over in Storage if that one is gone for good."
+                "This Bunko writes nothing to it. To use this one instead: Storage → Use this computer instead."
                     .into(),
             ),
         ),
@@ -592,30 +730,35 @@ pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> V
             .into(),
             Some("Check the folder, then apply the removals in Storage.".into()),
         ),
-        _ if h
-            .store
-            .as_ref()
-            .and_then(|s| s.lease_claiming_left())
-            .is_some() =>
-        {
-            let left = h
-                .store
-                .as_ref()
-                .and_then(|s| s.lease_claiming_left())
-                .unwrap_or_default();
-            push(
-                "storage-lease",
-                "warn",
-                format!(
-                    "This Bunko is still claiming the library: about {} left",
-                    bunko_remote::status::about(left)
-                ),
-                Some(
-                    "Uploads and changes through Bunko wait until then; reading works. The first claim waits so that two Bunkos never write to one library at once."
-                        .into(),
-                ),
-            )
-        }
+        _ => {}
+    }
+    // The disk under Bunko's own data (its caches, index and outbox), not the
+    // provider's storage.
+    match disk.map(|d| (d.state, d.floor.unwrap_or_default())) {
+        Some((bunko_remote::room::DiskState::Full, _)) => push(
+            "storage-disk-full",
+            "fail",
+            "The server's disk is full: the library is served without caching, uploads are refused".into(),
+            Some("Free space on the disk that holds Bunko's data folder. Bunko goes on by itself once there is room.".into()),
+        ),
+        Some((bunko_remote::room::DiskState::Low, floor)) => push(
+            "storage-disk-low",
+            "warn",
+            format!(
+                "The server's disk has less than {} free: before it writes, Bunko deletes cached archives, then cached small files; while that is not enough, new OCR work waits and uploads are refused",
+                super::human_bytes(floor)
+            ),
+            Some("Free space on the disk that holds Bunko's data folder, or lower the library's cache budgets (see docs/configuration.md).".into()),
+        ),
+        Some((bunko_remote::room::DiskState::Unknown, _)) => push(
+            "storage-disk-unknown",
+            "warn",
+            format!(
+                "The size of the server's disk cannot be read: {}",
+                super::unknown_disk_text(disk.and_then(|d| d.sized_to))
+            ),
+            Some("Bunko reads the disk that holds its data folder; a network volume that does not report its size has no free-space floor.".into()),
+        ),
         _ => {}
     }
     if conflicts > 0 {

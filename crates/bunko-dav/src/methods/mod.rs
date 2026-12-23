@@ -153,18 +153,20 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
             resp
         }
         Err(e) => {
-            if e.status.is_server_error() {
-                log_server_error(&r, e.status.as_u16(), &e.context);
+            if e.status.is_server_error() || e.cause.is_some() {
+                log_server_error(&r, e.status.as_u16(), &e.log_text());
             }
-            e.into_response()
+            e.into_response_for(r.ctx.role)
         }
     }
 }
 
 /// A 5xx answer is the server's (or the library storage's) failure, so it is logged:
 /// the method, the path and the cause (store and provider errors carry no
-/// credentials; the request's own headers are never logged). A 503 is a wait the
-/// client is told to sit out (WARN); anything else is a fault (ERROR).
+/// credentials; the request's own headers are never logged). So is any other answer to
+/// an error of the library storage, whose own message only an admin's answer has. A 503 is a wait
+/// the client is told to sit out and a 4xx an answer to it (WARN); anything else is a
+/// fault (ERROR).
 pub(crate) fn log_server_error(req: &Req, status: u16, cause: &str) {
     let user = req.username().unwrap_or("-");
     let cause = if cause.is_empty() {
@@ -172,7 +174,7 @@ pub(crate) fn log_server_error(req: &Req, status: u16, cause: &str) {
     } else {
         cause
     };
-    if status == 503 {
+    if status < 500 || status == 503 {
         tracing::warn!(
             "[WEBDAV] {} {} answered {status} (user {user}): {cause}",
             req.method,
@@ -194,7 +196,7 @@ pub(crate) fn log_server_error(req: &Req, status: u16, cause: &str) {
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> DavResult<T> {
-    tokio::task::spawn_blocking(move || bunko_store::interactive(f))
+    bunko_core::mem::spawn_blocking(move || bunko_store::interactive(f))
         .await
         .map_err(|_| DavError::new(crate::SERVER_ERROR, "internal error"))
 }
@@ -214,16 +216,24 @@ pub(crate) async fn read_body(body: Body, limit: usize) -> DavResult<Bytes> {
     }
 }
 
-/// Resolve `path` for the requesting account. Blocking work, off the async workers.
+/// Resolve `path` for the requesting account. Blocking work, off the async workers,
+/// except virtual roots (`/` and `/mokuro-reader`) and unmapped targets which need no I/O.
 pub(crate) async fn lookup(
     inner: &Arc<Inner>,
     path: &str,
     req: &Req,
 ) -> DavResult<Option<Resource>> {
+    let norm = paths::normalize(path);
+    match paths::classify(&norm) {
+        paths::Target::Root | paths::Target::ReaderRoot => {
+            return Ok(Some(Resource::Virtual { path: norm }));
+        }
+        paths::Target::Inbox | paths::Target::Other => return Ok(None),
+        _ => {}
+    }
     let inner = inner.clone();
-    let path = path.to_string();
     let ctx = req.ctx.clone();
-    blocking(move || inner.roots.lookup(&path, ctx.caller())).await
+    blocking(move || inner.roots.lookup(&norm, ctx.caller())).await
 }
 
 /// A write auth admitted only as the caller's own correction
@@ -496,24 +506,35 @@ async fn frozen_refusal(inner: &Arc<Inner>, r: &Req) -> Option<Resp> {
     let roots = inner.roots.clone();
     let refusal = blocking(move || -> Option<String> {
         for rel in targets {
+            // The marker file is there for no request: only its folder can be frozen.
+            let (rel, whole) = match rel.trim_end_matches('/') {
+                r if bunko_core::names::is_marker_name(paths::uri_name(r)) => {
+                    let folder = r.rsplit_once('/').map_or("", |(folder, _)| folder);
+                    (folder.to_string(), false)
+                }
+                _ => (rel, whole),
+            };
             // As spelled (`.` segments stay in their folder, `..` is held), and where
             // the handler will write: the physical path the request resolves to
             // (symlinks followed, `\` a separator on Windows), library-relative.
             if let Some(frozen) = crate::path_case::frozen(&library, &rel) {
                 return Some(frozen.describe());
             }
-            let Some(rel) = roots
+            let Some(resolved_rel) = roots
                 .library_member(&library, &rel)
                 .and_then(|phys| roots.library_rel(&phys))
             else {
                 continue;
             };
-            if let Some(frozen) = crate::path_case::frozen(&library, &rel) {
+            if resolved_rel != rel
+                && let Some(frozen) = crate::path_case::frozen(&library, &resolved_rel)
+            {
                 return Some(frozen.describe());
             }
             if whole
-                && crate::path_case::reachable_as_spelled(&library, &rel, true)
-                && let Some((dir, group)) = crate::path_case::frozen_inside(&library.join(&rel))
+                && crate::path_case::reachable_as_spelled(&library, &resolved_rel, true)
+                && let Some((dir, group)) =
+                    crate::path_case::frozen_inside(&library.join(&resolved_rel))
             {
                 let folder = paths::relative_posix(&dir, &library).unwrap_or_default();
                 return Some(bunko_core::fold_groups::Frozen::Group { folder, group }.describe());
@@ -676,7 +697,7 @@ pub(crate) fn primary_leaving(inner: &Inner, req: &Req, phys: &Path) {
 }
 
 pub(crate) fn is_cbz(path: &Path) -> bool {
-    paths::py_suffix(&paths::file_name(path)).eq_ignore_ascii_case(".cbz")
+    bunko_core::sidecar_names::cbz_stem(&paths::file_name(path)).is_some()
 }
 
 /// What a committed write changed, reported once the operation is done (0.5.2

@@ -62,7 +62,10 @@ is no separate non-SSL path).
 bytes) is cut by cheroot. The production image puts nginx in front (`proxy_request_buffering off`,
 `client_max_body_size 2048M`, `proxy_read_timeout 300s`; `deploy/nginx-internal.conf.template`), so
 the effective limits behind the bundled nginx are nginx's. Open question Q1: what read/idle timeouts the Rust server
-should use.
+should use. *Rust: the head of a request has 30 s; a body 120 s without data arriving
+(WebDAV then answers as it does for any body it cannot read); a response 600 s without a
+write going through, more on Linux while the client still takes some of what was sent.
+Neither counts the length of a transfer.*
 
 TLS details:
 
@@ -1133,7 +1136,8 @@ Nothing in the repo or reader uses this. **Proposal: DROP** (or answer `207` wit
 
 Auth: progress files by `WRITE_PROGRESS` holders, otherwise `MODIFY_DELETE`; never on compiled metadata.
 WsgiDAV's in-memory `LockManager(LockStorageDict)`; nothing is persisted; **default timeout 604800 s (1 week)**,
-header `Timeout: Second-N | Infinite` (values over ~10 years => infinite).
+header `Timeout: Second-N | Infinite` (values over ~10 years => infinite). *Rust: a week is also the most given,
+`Infinite` included; one account holds at most 100 locks (`507`), and an `owner` over 4 KiB is refused (`400`).*
 
 * LOCK on an **existing** resource: `Depth` default `infinity` (only `0`/`infinity` else `400`); body
   `<D:lockinfo>` with `lockscope` (`exclusive`|`shared`), `locktype` `write`, optional `owner`
@@ -1245,6 +1249,8 @@ Rust: a `Mutex<Vec<Vec<String>>>` (or tree) with the same prefix/casefold confli
   `abort()` (client disconnected / error elsewhere): discard temp, destination untouched, no outcome.
 * Error mapping: `OSError` errno in `{ENOSPC, EDQUOT}` -> `507 disk-full` ("The server's disk is full; the upload was not stored.", retry false);
   any other `OSError` -> `500 server-error` ("The server failed <writing the upload|saving the upload|checking the upload|reading the upload back|moving the upload into place>: <strerror>.", retry true).
+  **Rust 0.8:** the text ends after what failed; a signed-in admin's `detail` adds the
+  error's own message.
 * Size check: `expected_size` (the `Content-Length`) set and `!= staged size` (shorter OR longer) -> `422 truncated`
   ("Received N of M bytes; the upload was cut short.", retry true). No `Content-Length` (chunked) -> no check.
 * Digest check: if `Content-Digest` parsed, SHA-256/512 of the staged bytes != expected -> `422 corrupted-in-transit`

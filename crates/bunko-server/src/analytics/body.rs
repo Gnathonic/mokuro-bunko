@@ -59,7 +59,7 @@ pub(crate) struct Pending {
     /// The record, its byte and time fields filled in at the end.
     pub record: RequestRecord,
     pub started: Instant,
-    pub bytes_in: Arc<AtomicU64>,
+    pub bytes_in: Option<Arc<AtomicU64>>,
     /// The response's `Content-Length`.
     pub declared: Option<u64>,
     /// HEAD, 1xx, 204, 304: no body was ever due, so nothing can be cut short.
@@ -112,7 +112,7 @@ impl CountingBody {
             }
         };
         record.bytes_out = self.sent;
-        record.bytes_in = bytes_in.load(Ordering::Relaxed);
+        record.bytes_in = bytes_in.as_deref().map_or(0, |b| b.load(Ordering::Relaxed));
         record.total_ms = started.elapsed().as_millis() as u64;
         record.aborted = !complete && !no_body;
         analytics.commit(record);

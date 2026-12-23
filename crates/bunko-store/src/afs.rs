@@ -5,10 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::meta::Meta;
-use crate::mount::store_for;
+use crate::mount::is_remote;
 
 fn local(p: &Path) -> bool {
-    store_for(p).is_none_or(|s| !s.caps().remote)
+    !is_remote(p)
 }
 
 /// The tokio shim serves requests (bridge reads and writes, catalog covers), so its
@@ -17,7 +17,7 @@ fn local(p: &Path) -> bool {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(move || crate::interactive(f))
+    bunko_core::mem::spawn_blocking(move || crate::interactive(f))
         .await
         .map_err(io::Error::other)?
 }
@@ -29,6 +29,16 @@ pub async fn metadata(p: impl AsRef<Path>) -> io::Result<Meta> {
     }
     let p = p.to_path_buf();
     blocking(move || crate::fs::metadata(&p)).await
+}
+
+/// [`crate::fs::writable`], skipping the blocking hop when `!has_remote()` makes it
+/// a guaranteed no-op.
+pub async fn writable(p: impl AsRef<Path>) -> io::Result<()> {
+    if !crate::mount::has_remote() {
+        return Ok(());
+    }
+    let p = p.as_ref().to_path_buf();
+    blocking(move || crate::fs::writable(&p)).await
 }
 
 pub async fn create_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
@@ -46,9 +56,11 @@ pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<
     if local(from) && local(to) {
         // A case-only rename takes two steps (`fs::local_rename`); a plain one is a
         // single `rename(2)` there too.
-        return tokio::task::spawn_blocking(move || crate::fs::local_rename(&from_buf, &to_buf))
-            .await
-            .map_err(io::Error::other)?;
+        return bunko_core::mem::spawn_blocking(move || {
+            crate::fs::local_rename(&from_buf, &to_buf)
+        })
+        .await
+        .map_err(io::Error::other)?;
     }
     blocking(move || crate::fs::rename(&from_buf, &to_buf)).await
 }

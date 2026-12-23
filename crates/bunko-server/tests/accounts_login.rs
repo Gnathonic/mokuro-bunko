@@ -450,6 +450,7 @@ async fn token_request_errors() {
     let r = env
         .send(
             req("POST", "/login/api/token")
+                .header("content-type", "application/json")
                 .header("content-length", big.len().to_string())
                 .body(big.into())
                 .unwrap(),

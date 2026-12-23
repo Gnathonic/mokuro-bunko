@@ -54,11 +54,29 @@ pub struct LibrarySnapshot {
     /// order (membership only; not the OCR queue's order).
     pub pending_ocr: Vec<(String, String)>,
     pub pending_thumbnails: usize,
+    /// O(1) index from `series.name` -> index in `series`.
+    by_name: HashMap<String, usize>,
 }
 
 impl LibrarySnapshot {
     pub fn series_by_name(&self, name: &str) -> Option<&SeriesSnapshot> {
-        self.series.iter().find(|series| series.name == name)
+        if let Some(&idx) = self.by_name.get(name) {
+            return self.series.get(idx);
+        }
+        if self.by_name.is_empty() {
+            return self.series.iter().find(|series| series.name == name);
+        }
+        None
+    }
+
+    pub fn series_index(&self, name: &str) -> Option<usize> {
+        if let Some(&idx) = self.by_name.get(name) {
+            return Some(idx);
+        }
+        if self.by_name.is_empty() {
+            return self.series.iter().position(|series| series.name == name);
+        }
+        None
     }
 
     /// Rough heap footprint, for cache accounting.
@@ -90,22 +108,22 @@ fn scan_dir(
     snapshot: &mut LibrarySnapshot,
 ) -> Vec<(String, PathBuf)> {
     // `os.walk` skips directories it cannot list.
-    let Ok(entries) = fsutil::list_dir(dir) else {
+    let Ok(entries) = fsutil::list_dir_typed(dir) else {
         return Vec::new();
     };
     // Folders and archives another listed spelling shadows are never reached: not
     // walked, not volumes. Their sidecars stay in the listing rule 2 reads.
-    let losers = fsutil::case_losers(dir, entries.iter().map(|(n, _)| n.as_str()));
+    let losers = fsutil::case_losers(dir, entries.iter().map(|(n, ..)| n.as_str()));
     let mut subdirs = Vec::new();
-    let mut filenames: HashSet<String> = HashSet::new();
-    for (name, path) in entries {
-        if fsutil::is_dir(&path) {
+    let mut filenames: HashSet<String> = HashSet::with_capacity(entries.len());
+    for (name, path, is_dir) in entries {
+        if is_dir {
             subdirs.push((name, path));
         } else {
             filenames.insert(name);
         }
     }
-    subdirs.retain(|(name, _)| !name.starts_with('.') && !losers.contains(name));
+    subdirs.retain(|(name, ..)| !name.starts_with('.') && !losers.contains(name));
     subdirs.sort_by(|a, b| a.0.cmp(&b.0));
     if series_name.starts_with('.') {
         return subdirs;
@@ -115,8 +133,8 @@ fn scan_dir(
     sorted_names.sort();
     let volume_names: BTreeSet<String> = sorted_names
         .iter()
-        .filter(|name| crate::pyunicode::lower(name).ends_with(".cbz") && !losers.contains(**name))
-        .map(|name| name.chars().take(name.chars().count() - 4).collect())
+        .filter(|name| !losers.contains(**name))
+        .filter_map(|name| sidecar_names::cbz_stem(name).map(str::to_owned))
         .collect();
     let mut layers_by_stem: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for name in &filenames {
@@ -132,11 +150,11 @@ fn scan_dir(
         layers_by_stem.entry(stem).or_default().insert(layer);
     }
 
-    // Stems with an archive, its extension in any case (`Vol 1.CBZ`), to its name.
+    // Stems with an archive, its extension in any spelling (`Vol 1.CBZ`), to its name.
     let archive_stems: HashMap<&str, &str> = filenames
         .iter()
-        .filter(|name| crate::sidecar::is_cbz_name(name) && !losers.contains(*name))
-        .map(|name| (&name[..name.len() - 4], name.as_str()))
+        .filter(|name| !losers.contains(*name))
+        .filter_map(|name| Some((sidecar_names::cbz_stem(name)?, name.as_str())))
         .collect();
     // What rule 2 reads: the names a request reaches, and every shadowed archive. A
     // shadowed archive is no volume here, but the files its exact stem names stay its
@@ -148,15 +166,21 @@ fn scan_dir(
         .filter(|name| !losers.contains(*name) || crate::sidecar::is_cbz_name(name))
         .collect();
     let folder = Folder::new(&listed);
-    let mut volumes = Vec::new();
+    let mut volumes = Vec::with_capacity(volume_names.len());
     let mut series_cover = None;
+    let mut probe = String::new();
     for volume_name in &volume_names {
-        let has = |suffix: &str| filenames.contains(&format!("{volume_name}{suffix}"));
         let archive = archive_stems.get(volume_name.as_str());
         let has_cbz = archive.is_some();
-        let mut has_mokuro = has(".mokuro");
-        let mut has_mokuro_gz = has(".mokuro.gz");
-        // Rule v1: the primary in another spelling of the stem (`V.MOKURO` on a
+        let has_exact = |probe: &mut String, suffix: &str| {
+            probe.clear();
+            probe.push_str(volume_name);
+            probe.push_str(suffix);
+            filenames.contains(probe.as_str())
+        };
+        let mut has_mokuro = has_exact(&mut probe, ".mokuro");
+        let mut has_mokuro_gz = has_exact(&mut probe, ".mokuro.gz");
+        // Rule 2: the primary in another spelling of the stem (`V.MOKURO` on a
         // case-sensitive disk) is the volume's too; the OCR walk agrees.
         if !has_mokuro
             && !has_mokuro_gz
@@ -168,27 +192,35 @@ fn scan_dir(
             }
         }
         // The cover and the marker in any spelling of the stem (rule 2: `V.WEBP`), as
-        // the thumbnail worker finds them: listed under their own names.
-        let files = archive
-            .map(|name| folder.volume_files(name))
-            .unwrap_or_default();
-        let listed_as = |wanted: fn(&sidecar_names::VolumeFile) -> bool, suffix: &str| {
-            let exact = format!("{volume_name}{suffix}");
-            if filenames.contains(&exact) {
-                return Some(exact);
-            }
+        // the thumbnail worker finds them: listed under their own names. Compute
+        // `folder.volume_files` lazily only when an exact suffix lookup misses.
+        let mut lazy_files: Option<Vec<(&str, sidecar_names::VolumeFile)>> = None;
+        let cover_name = if has_exact(&mut probe, ".webp") {
+            Some(probe.clone())
+        } else {
+            let files = lazy_files.get_or_insert_with(|| {
+                archive
+                    .map(|name| folder.volume_files(name))
+                    .unwrap_or_default()
+            });
             files
                 .iter()
-                .find(|(_, f)| wanted(f))
+                .find(|(_, f)| matches!(f, sidecar_names::VolumeFile::Cover))
                 .map(|(n, _)| (*n).to_string())
         };
-        let cover_name = listed_as(|f| matches!(f, sidecar_names::VolumeFile::Cover), ".webp");
         let has_webp = cover_name.is_some();
-        let has_nocover = listed_as(
-            |f| matches!(f, sidecar_names::VolumeFile::NoCover),
-            ".nocover",
-        )
-        .is_some();
+        let has_nocover = if has_exact(&mut probe, ".nocover") {
+            true
+        } else {
+            let files = lazy_files.get_or_insert_with(|| {
+                archive
+                    .map(|name| folder.volume_files(name))
+                    .unwrap_or_default()
+            });
+            files
+                .iter()
+                .any(|(_, f)| matches!(f, sidecar_names::VolumeFile::NoCover))
+        };
         let cover = cover_name.map(|name| format!("{series_name}/{name}"));
         if series_cover.is_none() {
             series_cover.clone_from(&cover);
@@ -214,6 +246,8 @@ fn scan_dir(
         });
     }
     if !volumes.is_empty() {
+        let idx = snapshot.series.len();
+        snapshot.by_name.insert(series_name.to_owned(), idx);
         snapshot.series.push(SeriesSnapshot {
             name: series_name.to_owned(),
             cover: series_cover,
@@ -241,6 +275,8 @@ pub fn scan_library(library_path: &Path) -> LibrarySnapshot {
             if name == "." && bunko_core::reader_tree::is_per_user_root_name(&child) {
                 continue;
             }
+            // Checked here, at descent, not taken from the listing: a folder replaced
+            // by a link since, or one the listing could not type, is never followed.
             if bunko_store::fs::symlink_metadata(&path)
                 .is_ok_and(|meta| meta.file_type().is_symlink())
             {
@@ -395,6 +431,23 @@ impl LibraryIndexCache {
         }
     }
 
+    /// Current scan counter (monotonically incremented whenever a new snapshot lands).
+    pub fn scan_generation(&self) -> u64 {
+        self.0.state.lock().scans
+    }
+
+    /// Borrow a series directly from the cached snapshot without cloning `SeriesSnapshot`,
+    /// or fall back to scanning just that one series before the first walk finishes.
+    pub fn with_series<R>(&self, name: &str, f: impl FnOnce(&SeriesSnapshot) -> R) -> Option<R> {
+        let walked = self.0.state.lock().last.is_some();
+        if walked {
+            let snap = self.get_snapshot();
+            return snap.series_by_name(name).map(f);
+        }
+        self.refresh_in_background();
+        scan_one_series(&self.0.library_path, name).map(|s| f(&s))
+    }
+
     /// One series as [`get_snapshot`](Self::get_snapshot) would list it. Before the
     /// first walk has finished, only that series' folder is listed (and the walk starts
     /// in the background), so a series view right after startup does not wait for the
@@ -539,6 +592,47 @@ impl Inner {
 mod tests {
     use super::*;
 
+    /// The walk classifies every entry as `fsutil::is_dir` does (links followed) and
+    /// never descends into a linked folder: a linked series folder, a link inside a
+    /// series, a link to a file and a dangling link are listed, never walked.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_is_listed_but_never_walked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let a = lib.join("A");
+        bunko_store::fs::create_dir_all(a.join("Inner")).unwrap();
+        bunko_store::fs::write(a.join("v1.cbz"), b"").unwrap();
+        bunko_store::fs::write(a.join("Inner").join("v2.cbz"), b"").unwrap();
+        let outside = dir.path().join("outside");
+        bunko_store::fs::create_dir_all(&outside).unwrap();
+        bunko_store::fs::write(outside.join("x.cbz"), b"").unwrap();
+        symlink(&a, lib.join("L")).unwrap();
+        symlink(&outside, a.join("Out")).unwrap();
+        symlink(a.join("v1.cbz"), a.join("v3.cbz")).unwrap();
+        symlink(lib.join("missing"), lib.join("Dangling")).unwrap();
+
+        for d in [&lib, &a] {
+            for (name, path, is_dir) in fsutil::list_dir_typed(d).unwrap() {
+                assert_eq!(is_dir, fsutil::is_dir(&path), "{name}");
+            }
+        }
+        let snapshot = scan_library(&lib);
+        let mut names: Vec<(&str, Vec<&str>)> = snapshot
+            .series
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.volumes.iter().map(|v| v.name.as_str()).collect(),
+                )
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, [("A", vec!["v1", "v3"]), ("A/Inner", vec!["v2"])]);
+    }
+
     /// Sidecar names rule 2: a primary in another spelling of the stem (`V.MOKURO`,
     /// `v.mokuro.gz`) means the volume is not pending OCR. (Two archives whose stems fold
     /// alike are bunko-core's synthetic-listing vectors.)
@@ -574,6 +668,32 @@ mod tests {
         assert_eq!(flags("B"), (false, true));
         assert_eq!(flags("C"), (false, false));
         assert_eq!(flags("D"), (true, false));
+    }
+
+    /// An archive whose suffix only the fold shows (`A.cb\u{200B}z`) is a volume, as
+    /// rule 2 reads it, and its sidecars are its own.
+    #[test]
+    fn an_archive_suffix_the_fold_shows_is_a_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        for name in ["A.cb\u{200B}z", "A.mokuro", "A.x.mokuro", "B.cb\u{200B}z"] {
+            bunko_store::fs::write(series.join(name), b"{}").unwrap();
+        }
+        let snapshot = scan_library(dir.path());
+        let volumes: Vec<(&str, bool, &[String])> = snapshot.series[0]
+            .volumes
+            .iter()
+            .map(|v| (v.name.as_str(), v.has_mokuro, v.sidecars.as_slice()))
+            .collect();
+        assert_eq!(
+            volumes,
+            [
+                ("A", true, ["x".to_string()].as_slice()),
+                ("B", false, [].as_slice())
+            ]
+        );
+        assert_eq!(snapshot.pending_ocr, [("S".to_string(), "B".to_string())]);
     }
 
     /// A cover or a no-cover marker in another spelling of the stem (`a.WEBP`) is the

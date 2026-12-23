@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
-use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker};
-use bunko_remote::{Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
+use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker, MarkerState};
+use bunko_remote::{BErr, Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
 use bunko_store::{
     Durability, Health, LibraryStore, Mode, MountGuard, Origin, WatchEvent, WriteIntent, fs,
 };
@@ -105,6 +105,7 @@ impl T {
 
     fn cfg(&self) -> RemoteStoreConfig {
         let mut cfg = RemoteStoreConfig::new(&self.root, self.tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
@@ -1308,17 +1309,28 @@ fn standby_holds_deferred_ops_and_refuses_sync_writes() {
     assert!(bunko_store::is_unavailable(&e), "{e}");
 }
 
-/// The lease on, with a short CLAIM_LEASE settle wait.
+/// The lease on.
 fn lease_quick(c: &mut RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(300));
 }
 
-/// The lease on, with a settle wait no test outlasts: a run that reaches Holder
-/// within [`WAIT`] resumed without settling.
-fn lease_slow(c: &mut RemoteStoreConfig) {
-    c.lease = true;
-    c.lease_settle = Some(Duration::from_secs(3600));
+/// A store whose lease claim never lands while the returned hold lives (its marker
+/// write waits): it stays "claiming".
+fn claiming_store(files: &[(&str, &[u8])]) -> (T, bunko_remote::fake::MarkerHold) {
+    let fake = FakeBackend::drive_like();
+    let hold = fake.hold_marker_writes();
+    let t = T::with(fake, files, lease_quick);
+    t.wait_steady();
+    wait_until("the claim", || {
+        lease_event(t.s()) == Some(LeaseEvent::Claiming)
+    });
+    // The claim says it is claiming before it records its epoch and sends its marker:
+    // wait for the marker itself, so a test that stops the store here stops it mid-write.
+    assert!(
+        hold.wait_held(Duration::from_secs(30)),
+        "the claim's marker write never reached the provider"
+    );
+    (t, hold)
 }
 
 fn lease_event(s: &Store) -> Option<LeaseEvent> {
@@ -1356,7 +1368,6 @@ fn a_clean_restart_resumes_the_lease_at_once_with_the_same_epoch() {
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].1.epoch, 1);
     t.stop();
-    t.tune = lease_slow;
     t.start();
     t.wait_steady();
     wait_holder(t.s());
@@ -1364,13 +1375,14 @@ fn a_clean_restart_resumes_the_lease_at_once_with_the_same_epoch() {
     assert_eq!(after.len(), 1, "{after:?}");
     assert_eq!(after[0].0.pid, before[0].0.pid, "rewritten in place");
     assert_eq!(after[0].1.instance_id, before[0].1.instance_id);
+    // Resumed, not claimed anew (a new claim would be epoch 2).
     assert_eq!(after[0].1.epoch, before[0].1.epoch, "the same epoch");
     assert_eq!(after[0].1.claimed_at, before[0].1.claimed_at);
     assert_ne!(after[0].1.boot_id, before[0].1.boot_id, "the new boot id");
     assert_eq!(t.s().health(), Health::Online);
 }
 
-/// A Sync write while this Bunko is still claiming the library (its settle wait) is
+/// A Sync write while this Bunko is still claiming the library (its marker write) is
 /// refused before the store takes the caller's bytes: the caller keeps its file, as on
 /// an outbox-full refusal, and nothing of it is left in the outbox or the cloud. (An
 /// upgrade's result was moved into
@@ -1378,15 +1390,7 @@ fn a_clean_restart_resumes_the_lease_at_once_with_the_same_epoch() {
 /// vanished file: "No such file or directory".)
 #[test]
 fn a_sync_write_refused_while_claiming_keeps_the_callers_file() {
-    let t = T::with(
-        FakeBackend::drive_like(),
-        &[("S/", b""), ("S/v.mokuro", b"old")],
-        lease_slow,
-    );
-    t.wait_steady();
-    wait_until("the claim's settle wait", || {
-        t.s().lease().and_then(|l| l.claiming_left()).is_some()
-    });
+    let (t, _hold) = claiming_store(&[("S/", b""), ("S/v.mokuro", b"old")]);
     let src = t.local("result", b"new");
     let w = WriteIntent::new(
         Mode::Replace { base: None },
@@ -1415,26 +1419,15 @@ fn a_sync_write_refused_while_claiming_keeps_the_callers_file() {
     assert_eq!(t.fake.content(&node.pid).unwrap(), b"old");
 }
 
-/// The store says whether this Bunko is still claiming the library, with what is left
-/// of the settle wait; once it holds the library it is not, and a Sync write goes.
+/// The store says whether this Bunko is still claiming the library; once its marker
+/// is written it holds the library, is not claiming, and a Sync write goes.
 #[test]
 fn the_store_says_it_is_claiming_until_it_holds_the_library() {
-    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_slow);
-    t.wait_steady();
-    wait_until("the claim's settle wait", || {
-        t.s().lease().and_then(|l| l.claiming_left()).is_some()
-    });
-    let claiming = t.s().claiming().expect("the store says it is claiming");
-    assert!(
-        claiming.left.is_some_and(|l| l > Duration::from_secs(3000)),
-        "{claiming:?}"
-    );
-    drop(t);
-
-    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
-    t.wait_steady();
+    let (t, hold) = claiming_store(&[("S/", b"")]);
+    assert!(t.s().claiming(), "the store says it is claiming");
+    drop(hold);
     wait_holder(t.s());
-    assert_eq!(t.s().claiming(), None);
+    assert!(!t.s().claiming());
     let w = WriteIntent::new(Mode::CreateNew, Origin::Upgrade, Durability::Sync);
     t.publish("S/v.mokuro", b"new", w);
     let node = t.fake.node_at(&format!("{FOLDER}/S/v.mokuro")).unwrap();
@@ -1442,22 +1435,19 @@ fn the_store_says_it_is_claiming_until_it_holds_the_library() {
 }
 
 #[test]
-fn a_crash_during_the_claim_settle_resumes_the_lease_at_once() {
-    let mut t = T::with(FakeBackend::drive_like(), &[], lease_slow);
-    t.wait_steady();
-    // The claim wrote its marker and now waits out the settle period: crash.
-    wait_until("the claim's marker", || markers(&t.fake).len() == 1);
-    assert_eq!(lease_event(t.s()), Some(LeaseEvent::Claiming));
-    let before = markers(&t.fake);
+fn a_crash_during_the_claim_claims_at_once_on_restart() {
+    let (mut t, hold) = claiming_store(&[]);
+    // The claim's marker write is on its way: crash.
     t.stop();
+    drop(hold);
+    assert!(markers(&t.fake).is_empty());
     t.start();
     t.wait_steady();
     wait_holder(t.s());
     let after = markers(&t.fake);
     assert_eq!(after.len(), 1, "{after:?}");
-    assert_eq!(after[0].0.pid, before[0].0.pid, "rewritten in place");
-    assert_eq!(after[0].1.epoch, 1);
-    assert_ne!(after[0].1.boot_id, before[0].1.boot_id);
+    // Above the epoch the stopped run recorded before its write.
+    assert_eq!(after[0].1.epoch, 2);
     assert_eq!(t.s().health(), Health::Online);
 }
 
@@ -2059,4 +2049,662 @@ fn a_replace_of_a_decomposed_name_writes_into_that_file() {
     assert_eq!(nfd.len(), 1);
     assert_eq!(t.fake.content(&nfd[0].pid).unwrap(), b"newer");
     assert!(t.remote_named("S", "Caf\u{e9}.mokuro").is_empty());
+}
+
+// ---- A change page cut before an own write and applied after it ------------------
+
+/// A stable-id provider, then two path-id ones (the folder driver, WebDAV).
+type Profile = (&'static str, fn() -> FakeBackend);
+
+fn stale_page_profiles() -> [Profile; 3] {
+    [
+        ("drive_like", FakeBackend::drive_like),
+        ("folder_like", FakeBackend::folder_like),
+        ("webdav_cas", FakeBackend::webdav_cas),
+    ]
+}
+
+/// Runs `test` on each of [`stale_page_profiles`], then fails naming every profile it
+/// failed on (each failure's message is printed as it happens).
+fn each_stale_page_profile(test: impl Fn(&'static str, fn() -> FakeBackend)) {
+    let failed: Vec<&str> = stale_page_profiles()
+        .into_iter()
+        .filter(|(name, mk)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(name, *mk))).is_err()
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(failed.is_empty(), "failed on {failed:?}");
+}
+
+/// The feed cuts a page before `write` and applies it after: the reader touches `rel`
+/// (a new modification time, so the page carries the node as it is before the write),
+/// the page is cut and held, `write` runs (Bunko's own write, committed when it
+/// returns), then the page is answered. Returns once that page is applied: the poll
+/// after it, which carries the write's own change, is cut and held, so the index shows
+/// what the earlier page left. Dropping the hold lets the feed go on.
+fn page_cut_before(t: &T, rel: &str, write: impl FnOnce()) -> bunko_remote::fake::PageHold {
+    let n = t.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap();
+    let held = t.fake.hold_page_with(&n.pid);
+    t.fake
+        .set_times(&n.pid, n.created_ms, n.base_mtime_ms + 5_000);
+    t.s().feed().poll_now();
+    assert!(held.wait_cut(WAIT), "a page with {rel} is cut");
+    write();
+    let next = t.fake.hold_page_with(&n.pid);
+    t.s().feed().poll_now();
+    held.release();
+    assert!(next.wait_cut(WAIT), "the page after it is cut");
+    next
+}
+
+/// Bunko deletes a volume while a page cut before the delete is on its way: the page
+/// must not list it again. It did, until the next poll (the folder driver in CI: the
+/// catalog answered 200 for a manifest right after a successful DELETE).
+#[test]
+fn an_own_delete_stays_deleted_when_a_page_cut_before_it_applies() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/keep.cbz", b"k")]);
+        t.wait_steady();
+        t.events();
+        let next = page_cut_before(&t, "S/v.cbz", || fs::remove_file(t.abs("S/v.cbz")).unwrap());
+        assert!(
+            !fs::exists(t.abs("S/v.cbz")),
+            "{name}: the deleted volume is back"
+        );
+        let ev = t.events();
+        assert!(
+            !ev.contains(&added(t.abs("S/v.cbz"))),
+            "{name}: announced again: {ev:?}"
+        );
+        assert!(removed_at(&ev, &t.abs("S/v.cbz")), "{name}: {ev:?}");
+        drop(next);
+        t.sync_feed();
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert!(fs::exists(t.abs("S/keep.cbz")), "{name}");
+        assert!(t.hooks.removed.lock().is_empty(), "{name}: own delete");
+    });
+}
+
+/// Bunko renames a volume while a page cut before the rename is on its way: the new
+/// name stays, the old one does not come back (and, by id, no move hook runs back to it).
+#[test]
+fn an_own_rename_stays_when_a_page_cut_before_it_applies() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let next = page_cut_before(&t, "S/v.cbz", || {
+            fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap()
+        });
+        assert!(fs::exists(t.abs("S/w.cbz")), "{name}: the new name is gone");
+        assert!(
+            !fs::exists(t.abs("S/v.cbz")),
+            "{name}: the old name is back"
+        );
+        drop(next);
+        t.sync_feed();
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert_eq!(fs::read(t.abs("S/w.cbz")).unwrap(), b"zip", "{name}");
+        assert!(
+            t.hooks.moved.lock().is_empty(),
+            "{name}: {:?}",
+            t.hooks.moved.lock()
+        );
+    });
+}
+
+/// Bunko writes a new version while a page cut before the write is on its way: the
+/// index keeps the new version.
+#[test]
+fn an_own_overwrite_stays_when_a_page_cut_before_it_applies() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.mokuro", b"old")]);
+        t.wait_steady();
+        let p = t.abs("S/v.mokuro");
+        let next = page_cut_before(&t, "S/v.mokuro", || fs::write(&p, b"new").unwrap());
+        let now = t.fake.node_at(&format!("{FOLDER}/S/v.mokuro")).unwrap();
+        assert_eq!(
+            version(&fs::metadata(&p).unwrap()),
+            now.cver,
+            "{name}: the index went back to the old version"
+        );
+        assert_eq!(fs::read(&p).unwrap(), b"new", "{name}");
+        drop(next);
+        t.sync_feed();
+        assert_eq!(version(&fs::metadata(&p).unwrap()), now.cver, "{name}");
+        assert_eq!(fs::read(&p).unwrap(), b"new", "{name}");
+    });
+}
+
+/// What the reader changes after Bunko's own write, while the page cut before it is on
+/// its way, is never lost: the index shows it once the poll after that page is in, at
+/// the latest. A file edited after Bunko renamed it, and a file the reader put back
+/// after Bunko deleted it.
+#[test]
+fn a_foreign_change_after_an_own_write_is_still_applied() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/x.cbz", b"x")]);
+        t.wait_steady();
+        let fake = t.fake.clone();
+        let next = page_cut_before(&t, "S/v.cbz", || {
+            fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+            fake.reader_put(&format!("{FOLDER}/S/w.cbz"), b"theirs");
+        });
+        drop(next);
+        let next = page_cut_before(&t, "S/x.cbz", || {
+            fs::remove_file(t.abs("S/x.cbz")).unwrap();
+            fake.reader_put(&format!("{FOLDER}/S/x.cbz"), b"back");
+        });
+        drop(next);
+        t.sync_feed();
+        for (rel, bytes) in [("S/w.cbz", &b"theirs"[..]), ("S/x.cbz", b"back")] {
+            let p = t.abs(rel);
+            let now = t.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap();
+            assert_eq!(
+                version(&fs::metadata(&p).unwrap()),
+                now.cver,
+                "{name} {rel}"
+            );
+            assert_eq!(fs::read(&p).unwrap(), bytes, "{name} {rel}");
+        }
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+    });
+}
+
+/// A foreign change with no own write of that node applies as it always did, with no
+/// extra provider call, own writes of other nodes during the poll notwithstanding.
+#[test]
+fn a_foreign_change_applies_without_a_stat() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/a.json", b"a")]);
+        t.wait_steady();
+        let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+        let stats = t.fake.calls(FakeOp::Stat);
+        let held = t.fake.hold_page_with(&pid);
+        t.fake
+            .reader_rename(&format!("{FOLDER}/S/v.cbz"), &format!("{FOLDER}/S/w.cbz"));
+        t.s().feed().poll_now();
+        assert!(held.wait_cut(WAIT), "{name}");
+        // Bunko's own writes of other nodes meanwhile.
+        fs::write(t.abs("S/a.json"), b"b").unwrap();
+        fs::write(t.abs("S/new.json"), b"n").unwrap();
+        drop(held);
+        t.sync_feed();
+        assert!(fs::exists(t.abs("S/w.cbz")), "{name}");
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"b", "{name}");
+        assert_eq!(
+            *t.hooks.moved.lock(),
+            vec![(t.abs("S/v.cbz"), t.abs("S/w.cbz"))],
+            "{name}"
+        );
+        assert_eq!(t.fake.calls(FakeOp::Stat), stats, "{name}: no stat");
+    });
+}
+
+/// The echo of Bunko's own write, in a page cut after its provider call and applied
+/// after its commit, agrees with the index: it applies with no extra provider call.
+#[test]
+fn an_echo_cut_before_its_commit_applies_without_a_stat() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+        let store = Arc::downgrade(t.s());
+        let cut = Arc::new(AtomicBool::new(false));
+        let c2 = cut.clone();
+        // The hold is set before the rename: the feed may cut the page by itself the
+        // moment the provider has renamed, before the hook below runs, and a hold set
+        // only in the hook then never saw that page (the test failed so, once).
+        let held = Arc::new(Mutex::new(Some(t.fake.hold_page_with(&pid))));
+        let h2 = held.clone();
+        t.fake.set_after_hook(Some(Arc::new(move |op| {
+            if op != FakeOp::Update {
+                return;
+            }
+            let (Some(store), Some(held)) = (store.upgrade(), h2.lock().take()) else {
+                return;
+            };
+            // The provider renamed it; Bunko has not committed yet.
+            store.feed().poll_now();
+            c2.store(held.wait_cut(WAIT), Ordering::SeqCst);
+        })));
+        let stats = t.fake.calls(FakeOp::Stat);
+        fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+        t.fake.set_after_hook(None);
+        drop(held.lock().take());
+        assert!(
+            cut.load(Ordering::SeqCst),
+            "{name}: a page was cut in between"
+        );
+        t.sync_feed();
+        assert!(fs::exists(t.abs("S/w.cbz")), "{name}");
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert_eq!(t.fake.calls(FakeOp::Stat), stats, "{name}: no stat");
+        assert!(t.hooks.moved.lock().is_empty(), "{name}");
+    });
+}
+
+/// A MEGA-style replace is COMMITTED for a moment before its SUPERSEDE_OLD step. Its
+/// echo arriving then does not end the op mid-run (which lost the SUPERSEDE_OLD row,
+/// so a stop at that step left the replaced node for good, and otherwise left the op
+/// COMMITTED with its echo used up): the op runs to its end, then the echo confirms it.
+#[test]
+fn an_echo_does_not_end_a_replace_mid_run() {
+    let t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/a.json", b"old")],
+    );
+    t.wait_steady();
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    // No change page is fetched until the op's ledger row is written, so the new
+    // node's page reads as Bunko's own echo. (A page fetched between the upload and
+    // the commit takes the node for another writer's, and no echo ever comes: a gap
+    // of its own, not this test's.)
+    let hold = Arc::new(AtomicBool::new(true));
+    let h2 = hold.clone();
+    t.fake.set_call_hook(Some(Arc::new(move |op| {
+        while op == FakeOp::Changes && h2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })));
+    let (fake, store) = (Arc::downgrade(&t.fake), Arc::downgrade(t.s()));
+    let ended_mid_run = Arc::new(AtomicBool::new(false));
+    let (h3, e2) = (hold.clone(), ended_mid_run.clone());
+    t.s().set_failpoint(Some(Arc::new(move |at: &str| {
+        if at != "COMMITTED" {
+            return false;
+        }
+        let (Some(fake), Some(store)) = (fake.upgrade(), store.upgrade()) else {
+            return false;
+        };
+        h3.store(false, Ordering::SeqCst);
+        // The new node's echo is in: a feed poll that started after the commit has
+        // been applied (a poll starts only after the one before it ended).
+        for _ in 0..2 {
+            let n = fake.calls(FakeOp::Changes);
+            store.feed().poll_now();
+            wait_until("a feed poll", || fake.calls(FakeOp::Changes) > n);
+        }
+        // The worker looks for echoes at least every 200 ms: give it a few rounds.
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(1) {
+            if store.outbox().is_empty() {
+                e2.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    })));
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
+    t.s().set_failpoint(None);
+    hold.store(false, Ordering::SeqCst);
+    t.fake.set_call_hook(None);
+    assert!(
+        !ended_mid_run.load(Ordering::SeqCst),
+        "the echo ended the op between COMMITTED and SUPERSEDE_OLD"
+    );
+    assert!(
+        t.fake.trashed_log().contains(&old) || t.fake.deleted_log().contains(&old),
+        "the replaced node is gone"
+    );
+    wait_until("the echo confirms the finished op", || {
+        t.s().outbox().is_empty()
+    });
+}
+
+/// A MEGA-style replace whose SUPERSEDE_OLD step could not remove the replaced node
+/// (the provider failed for a moment) keeps the op at SUPERSEDE_OLD and tries again,
+/// as it would after a restart; the old node does not stay beside the new one.
+#[test]
+fn a_supersede_the_provider_failed_is_tried_again() {
+    let t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/a.json", b"old")],
+    );
+    t.wait_steady();
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    t.fake.fail_next(
+        FakeOp::Trash,
+        bunko_remote::BErr::Transient("connection reset".into()),
+    );
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
+    wait_until("the replaced node removed on a later try", || {
+        t.fake.trashed_log().contains(&old) || t.fake.deleted_log().contains(&old)
+    });
+    assert_eq!(t.fake.calls(FakeOp::Trash), 2, "one failed try, one more");
+    assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"new");
+    // Nothing is left to do (the op is COMMITTED, or confirmed by its echo).
+    t.idle();
+}
+
+/// A removal the provider refuses for good (not a passing failure) is not tried
+/// forever: the op ends, and the replaced node stays (a duplicate the index hides).
+#[test]
+fn a_supersede_the_provider_refused_ends() {
+    let t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/a.json", b"old")],
+    );
+    t.wait_steady();
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    t.fake.fail_next(
+        FakeOp::Trash,
+        bunko_remote::BErr::Fatal("access denied".into()),
+    );
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
+    // The worker takes up only ops at SUPERSEDE_OLD: this one is past it.
+    assert!(
+        t.s().outbox().iter().all(|o| o.state != "SUPERSEDE_OLD"),
+        "{:?}",
+        t.s().outbox()
+    );
+    t.idle();
+    assert_eq!(t.fake.calls(FakeOp::Trash), 1, "not tried again");
+    assert!(t.fake.content(&old).is_some(), "the replaced node stays");
+    assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"new");
+}
+
+/// A replace interrupted at SUPERSEDE_OLD (MEGA: the replaced node is still there)
+/// finishes only while this Bunko holds the library: in standby, after another Bunko
+/// took it, the leftover op leaves that node alone.
+#[test]
+fn supersede_old_does_not_run_in_standby() {
+    let mut t = T::with(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/a.json", b"old")],
+        lease_quick,
+    );
+    t.wait_steady();
+    wait_holder(t.s());
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    t.s()
+        .set_failpoint(Some(Arc::new(|at: &str| at == "SUPERSEDE_OLD")));
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    let _ = fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w);
+    assert!(
+        t.s().outbox().iter().any(|o| o.state == "SUPERSEDE_OLD"),
+        "{:?}",
+        t.s().outbox()
+    );
+    assert!(
+        t.fake.content(&old).is_some(),
+        "the replaced node is still there"
+    );
+    t.stop();
+    // Meanwhile another Bunko holds the library.
+    let other = br#"{"kind":"mokuro-bunko","instance_id":"other","instance_name":"laptop",
+        "epoch":99,"state":"active","ttl_s":900}"#;
+    t.fake.reader_put(&format!("{FOLDER}/{MARKER_NAME}"), other);
+    t.start();
+    t.wait_steady();
+    wait_until("standby", || {
+        matches!(lease_event(t.s()), Some(LeaseEvent::Standby { .. }))
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !t.fake.trashed_log().contains(&old) && !t.fake.deleted_log().contains(&old),
+        "the replaced node stays while another Bunko holds the library"
+    );
+    assert!(
+        t.s().outbox().iter().any(|o| o.state == "SUPERSEDE_OLD"),
+        "{:?}",
+        t.s().outbox()
+    );
+}
+
+/// Another Bunko's take over reaches this one through the change feed: it stands down
+/// within a feed round (MEGA pushes changes), not at its next heartbeat (20 min on
+/// MEGA), and nothing of its own is written in reply.
+#[test]
+fn feed_seen_foreign_marker_triggers_a_check() {
+    let t = T::with(FakeBackend::mega_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    let mine = markers(&t.fake);
+    assert_eq!(mine.len(), 1);
+    let uploads = t.fake.calls(FakeOp::Upload);
+    let other = format!(
+        r#"{{"kind":"mokuro-bunko","instance_id":"other","instance_name":"laptop",
+        "epoch":{},"state":"active","ttl_s":3600,"took_over_from":"{}"}}"#,
+        mine[0].1.epoch + 1,
+        mine[0].1.instance_id
+    );
+    t.fake
+        .reader_put(&format!("{FOLDER}/{MARKER_NAME}"), other.as_bytes());
+    wait_until("the take over seen", || {
+        matches!(lease_event(t.s()), Some(LeaseEvent::Lost { .. }))
+    });
+    assert!(!t.s().lease().unwrap().fence().ok());
+    assert_eq!(
+        t.fake.calls(FakeOp::Upload),
+        uploads,
+        "no marker write in reply"
+    );
+}
+
+/// A start after a Quit (the record says this Bunko released the library) is a claim
+/// like any other: while its marker write is on its way the store says it is claiming
+/// (a Sync write gets `storage-lease-claiming` with a Retry-After), never "this Bunko
+/// released the library".
+#[test]
+fn a_start_after_quit_is_claiming_not_released() {
+    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    assert!(t.s().release_lease(Duration::from_secs(10)).unwrap());
+    assert_eq!(markers(&t.fake)[0].1.state, MarkerState::Released);
+    t.stop();
+    let hold = t.fake.hold_marker_writes();
+    t.start();
+    t.wait_steady();
+    wait_until("the claim", || {
+        lease_event(t.s()) == Some(LeaseEvent::Claiming)
+    });
+    assert!(t.s().claiming(), "claiming, not released");
+    let w = WriteIntent::new(
+        Mode::CreateNew,
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    let e = fs::publish(t.local("x", b"x"), t.abs("S/x.json"), &w).unwrap_err();
+    assert!(
+        matches!(
+            bunko_store::classify(&e),
+            bunko_store::ErrorClass::LeaseClaiming {
+                retry_after: Some(_)
+            }
+        ),
+        "{e}"
+    );
+    drop(hold);
+    wait_holder(t.s());
+    assert!(!t.s().claiming());
+}
+
+/// Release waits for the write in flight (the op barrier) before the marker says
+/// `released`, so that write is never later than the hand-over; and it is bounded by
+/// its timeout when that write takes too long.
+#[test]
+fn release_waits_for_the_operation_in_flight() {
+    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    t.fake.set_latency(Duration::from_millis(300));
+    let uploads = t.fake.calls(FakeOp::Upload);
+    let writer = {
+        let (src, dest) = (t.local("in-flight", b"bytes"), t.abs("S/in-flight.json"));
+        std::thread::spawn(move || {
+            let w = WriteIntent::new(
+                Mode::CreateNew,
+                Origin::Dav { user: None },
+                Durability::Sync,
+            );
+            fs::publish(src, dest, &w)
+        })
+    };
+    // In flight means its upload has started (a call is counted as it starts, before
+    // the latency): a write that has not reached the provider yet is rightly refused
+    // by a release, and a fixed sleep let a slow machine release first.
+    wait_until("the write's upload to start", || {
+        t.fake.calls(FakeOp::Upload) > uploads
+    });
+    assert!(t.s().release_lease(Duration::from_secs(20)).unwrap());
+    writer.join().unwrap().unwrap();
+    let log = t.fake.upload_log();
+    let write = log
+        .iter()
+        .position(|n| n == "in-flight.json")
+        .expect("the write landed");
+    let released = log.iter().rposition(|n| n == MARKER_NAME).unwrap();
+    assert!(
+        write < released,
+        "the write before the released marker: {log:?}"
+    );
+
+    // Bounded: a write in flight longer than the release's timeout.
+    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    t.fake.set_latency(Duration::from_secs(3));
+    let writer = {
+        let (src, dest) = (t.local("slow", b"bytes"), t.abs("S/slow.json"));
+        std::thread::spawn(move || {
+            let w = WriteIntent::new(
+                Mode::CreateNew,
+                Origin::Dav { user: None },
+                Durability::Sync,
+            );
+            let _ = fs::publish(src, dest, &w);
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let at = std::time::Instant::now();
+    let e = t.s().release_lease(Duration::from_millis(500)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+    writer.join().unwrap();
+}
+
+// ---- the outbox folder ------------------------------------------------------------------
+
+impl T {
+    fn outbox_dir(&self) -> PathBuf {
+        self.tmp.path().join("cloud/s/outbox")
+    }
+
+    fn outbox_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.outbox_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// The outbox figure is of every file in the folder: an uploaded write's, whose echo has not
+/// been applied, and a refused one's.
+#[test]
+fn the_disk_report_counts_the_outbox_files_that_are_there() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"before")]);
+    t.wait_steady();
+    // No page that names the file is applied until this lets go.
+    let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+    let echo = t.fake.hold_page_with(&pid);
+    fs::write(t.abs("S/v.cbz"), [7; 1000]).unwrap();
+    t.fake
+        .fail_next(FakeOp::Upload, BErr::Fatal("no such thing here".into()));
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/v.webp", &[7; 500], w);
+    t.idle();
+    t.s().feed().poll_now();
+    assert!(echo.wait_cut(WAIT), "the page with the echo");
+    assert_eq!(t.s().disk_report().outbox.bytes, 1500);
+    // What waits for the provider is another figure: nothing does.
+    assert_eq!(t.s().disk_report().outbox_waiting, 0);
+    echo.release();
+    wait_until("the echo", || t.s().disk_report().outbox.bytes == 500);
+    // One that waits is in both.
+    t.gate(false);
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/w.webp", &[7; 200], w);
+    let r = t.s().disk_report();
+    assert_eq!((r.outbox.bytes, r.outbox_waiting), (700, 200));
+}
+
+/// With a row unread nobody knows which files no write names: the start skips the sweep of
+/// files no row names. What the readable rows decide happens as ever: an uploaded write's
+/// bytes go, the waiting ones stay.
+#[test]
+fn a_start_that_cannot_read_every_row_skips_the_sweep_of_files_no_row_names() {
+    // A row of a later version, and one the table cannot give at all.
+    for damage in ["state = 'LATER'", "size = 'many'"] {
+        let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+        t.wait_steady();
+        // The provider takes no call from here on: no write leaves, whatever the worker
+        // does at a start before its gate is set, and no echo comes.
+        t.gate(false);
+        t.fake.throttle_for(Duration::from_secs(3600));
+        let stop = |t: &mut T| {
+            t.stop();
+            // Its worker may still be saving a row: the store is gone when nothing of it
+            // holds the provider any more.
+            wait_until("the store to be gone", || Arc::strong_count(&t.fake) == 1);
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|name| {
+            let w = deferred(ocr(), Mode::CreateNew);
+            let p = t.publish(&format!("S/{name}.mokuro"), name.as_bytes(), w);
+            p.op.unwrap().0.to_string()
+        });
+        stop(&mut t);
+        let sql = |sql: &str| {
+            let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+            db.busy_timeout(WAIT).unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+        };
+        sql("UPDATE outbox SET state = 'COMMITTED' WHERE dest = 'S/c.mokuro'");
+        sql(&format!(
+            "UPDATE outbox SET {damage} WHERE dest = 'S/a.mokuro'"
+        ));
+        std::fs::write(t.outbox_dir().join("9999"), b"no row").unwrap();
+        // A row of a later version is passed over, and the others are read: the uploaded
+        // write's bytes go. A row the table cannot give stops the reading: none goes.
+        let mut want = vec![a, b.clone(), "9999".to_string()];
+        if damage.starts_with("size") {
+            want.push(c);
+        }
+        want.sort();
+        t.start();
+        assert_eq!(t.outbox_names(), want, "{damage}");
+        stop(&mut t);
+        // Read in full again, the start sweeps as ever.
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db.execute("DELETE FROM outbox WHERE dest = 'S/a.mokuro'", [])
+            .unwrap();
+        drop(db);
+        t.start();
+        assert_eq!(t.outbox_names(), [b], "{damage}");
+    }
 }

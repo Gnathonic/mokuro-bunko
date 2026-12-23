@@ -21,6 +21,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// One series' shareable facts plus its shelf alignment. `series_key` is the
@@ -42,6 +43,15 @@ pub struct SeriesFacts {
     pub updated_by: Option<String>,
     /// Row bookkeeping stamp, set by the database on write (ignored on input).
     pub updated_at: String,
+}
+
+/// The display-only subset of [`SeriesFacts`] read by `/catalog/api/library`: avoids
+/// decoding `external_ids`, `synonyms` and `volume_offsets` on every catalog load.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SeriesDisplayFacts {
+    pub series_key: String,
+    pub titles: Map<String, Value>,
+    pub tag: Option<String>,
 }
 
 /// One series folder's render-ready catalog entry (`catalog_folders`; filesystem-derived,
@@ -71,14 +81,21 @@ pub struct CommunityDetails {
     pub fetched_at: String,
 }
 
-/// Read a column leniently as text (numbers stringified, blobs lossily decoded).
-pub(crate) fn opt_text(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+/// Read a column leniently as row-scoped text: borrows valid UTF-8 SQLite text/blob
+/// buffers directly without copying, decodes invalid UTF-8 with U+FFFD, and stringifies
+/// numbers identically to [`opt_text`].
+fn opt_text_cow<'a>(row: &'a Row<'_>, idx: usize) -> rusqlite::Result<Option<Cow<'a, str>>> {
     Ok(match row.get_ref(idx)? {
         ValueRef::Null => None,
-        ValueRef::Integer(i) => Some(i.to_string()),
-        ValueRef::Real(f) => Some(pyfmt::float_repr(f)),
-        ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Integer(i) => Some(Cow::Owned(i.to_string())),
+        ValueRef::Real(f) => Some(Cow::Owned(pyfmt::float_repr(f))),
+        ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t)),
     })
+}
+
+/// Read a column leniently as text (numbers stringified, blobs lossily decoded).
+pub(crate) fn opt_text(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+    Ok(opt_text_cow(row, idx)?.map(Cow::into_owned))
 }
 
 fn text(row: &Row<'_>, idx: usize) -> rusqlite::Result<String> {
@@ -87,17 +104,15 @@ fn text(row: &Row<'_>, idx: usize) -> rusqlite::Result<String> {
 
 /// `_load_json_object(raw, {})`: a JSON object, else (missing, corrupt, other type) `{}`.
 pub(crate) fn load_json_object(raw: Option<&str>) -> Map<String, Value> {
-    match raw.map(serde_json::from_str::<Value>) {
-        Some(Ok(Value::Object(map))) => map,
-        _ => Map::new(),
+    let Some(raw) = raw else {
+        return Map::new();
+    };
+    if raw.is_empty() || raw == "{}" {
+        return Map::new();
     }
-}
-
-/// `_load_json_object(raw, [])`.
-pub(crate) fn load_json_array(raw: Option<&str>) -> Vec<Value> {
-    match raw.map(serde_json::from_str::<Value>) {
-        Some(Ok(Value::Array(items))) => items,
-        _ => Vec::new(),
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
     }
 }
 
@@ -123,29 +138,43 @@ fn numeric(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Number>> {
     })
 }
 
+/// `_load_json_object(raw, [])`.
+pub(crate) fn load_json_array(raw: Option<&str>) -> Vec<Value> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    if raw.is_empty() || raw == "[]" {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Array(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
 fn facts_from_row(r: &Row<'_>) -> rusqlite::Result<SeriesFacts> {
     Ok(SeriesFacts {
         series_key: text(r, 0)?,
         series_title: text(r, 1)?,
-        external_ids: load_json_object(opt_text(r, 2)?.as_deref()),
-        titles: load_json_object(opt_text(r, 3)?.as_deref()),
-        synonyms: load_json_array(opt_text(r, 4)?.as_deref()),
+        external_ids: load_json_object(opt_text_cow(r, 2)?.as_deref()),
+        titles: load_json_object(opt_text_cow(r, 3)?.as_deref()),
+        synonyms: load_json_array(opt_text_cow(r, 4)?.as_deref()),
         tag: opt_text(r, 5)?,
         unit: opt_text(r, 6)?,
         facts_updated_at: text(r, 7)?,
         spine_offset: numeric(r, 8)?,
-        volume_offsets: load_json_object(opt_text(r, 9)?.as_deref()),
+        volume_offsets: load_json_object(opt_text_cow(r, 9)?.as_deref()),
         updated_by: opt_text(r, 10)?,
         updated_at: text(r, 11)?,
     })
 }
 
-const FACTS_COLUMNS: &str = "series_key, series_title, external_ids, titles, synonyms, tag, unit, \
-    facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at";
-
-fn unicode_json(v: &Value) -> String {
-    pyfmt::dumps(v, JsonStyle::DEFAULT_UNICODE)
-}
+const SELECT_SERIES_FACTS_ONE: &str = "SELECT series_key, series_title, external_ids, titles, \
+    synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
+    FROM series_facts WHERE series_key = ?";
+const SELECT_SERIES_FACTS_ALL: &str = "SELECT series_key, series_title, external_ids, titles, \
+    synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
+    FROM series_facts";
 
 fn unicode_json_map(m: &Map<String, Value>) -> String {
     let mut out = String::from("{");
@@ -162,15 +191,7 @@ fn unicode_json_map(m: &Map<String, Value>) -> String {
 }
 
 fn ascii_json_list(items: &[Value]) -> String {
-    let mut out = String::from("[");
-    for (i, v) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        pyfmt::write_value(&mut out, v, JsonStyle::DEFAULT_ASCII);
-    }
-    out.push(']');
-    out
+    pyfmt::dumps_array(items, JsonStyle::DEFAULT_ASCII)
 }
 
 impl Database {
@@ -178,9 +199,7 @@ impl Database {
     pub fn get_series_facts(&self, series_key: &str) -> Result<Option<SeriesFacts>> {
         self.read(|conn| {
             Ok(conn
-                .prepare_cached(&format!(
-                    "SELECT {FACTS_COLUMNS} FROM series_facts WHERE series_key = ?"
-                ))?
+                .prepare_cached(SELECT_SERIES_FACTS_ONE)?
                 .query_row([series_key], facts_from_row)
                 .optional()?)
         })
@@ -190,17 +209,34 @@ impl Database {
     pub fn list_series_facts(&self) -> Result<Vec<SeriesFacts>> {
         self.read(|conn| {
             Ok(conn
-                .prepare_cached(&format!("SELECT {FACTS_COLUMNS} FROM series_facts"))?
+                .prepare_cached(SELECT_SERIES_FACTS_ALL)?
                 .query_map([], facts_from_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Only the display fields (`series_key`, `titles`, `tag`) of every stored series, for
+    /// `/catalog/api/library`.
+    pub fn list_series_display_facts(&self) -> Result<Vec<SeriesDisplayFacts>> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached("SELECT series_key, titles, tag FROM series_facts")?
+                .query_map([], |r| {
+                    Ok(SeriesDisplayFacts {
+                        series_key: text(r, 0)?,
+                        titles: load_json_object(opt_text_cow(r, 1)?.as_deref()),
+                        tag: opt_text(r, 2)?,
+                    })
+                })?
                 .collect::<rusqlite::Result<_>>()?)
         })
     }
 
     /// Insert or replace one series' facts and shelf alignment (`updated_at` = now).
     pub fn put_series_facts(&self, row: &SeriesFacts) -> Result<()> {
-        let synonyms = unicode_json(&Value::Array(row.synonyms.clone()));
+        let synonyms = pyfmt::dumps_array(&row.synonyms, JsonStyle::DEFAULT_UNICODE);
         self.write(|conn| {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO series_facts (series_key, series_title, external_ids, titles, \
                  synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, \
                  updated_by, updated_at) \
@@ -217,20 +253,20 @@ impl Database {
                  volume_offsets = excluded.volume_offsets, \
                  updated_by = excluded.updated_by, \
                  updated_at = datetime('now')",
-                params![
-                    row.series_key,
-                    row.series_title,
-                    unicode_json_map(&row.external_ids),
-                    unicode_json_map(&row.titles),
-                    synonyms,
-                    row.tag,
-                    row.unit,
-                    row.facts_updated_at,
-                    bindable_offset(&row.spine_offset),
-                    unicode_json_map(&row.volume_offsets),
-                    row.updated_by,
-                ],
-            )?;
+            )?
+            .execute(params![
+                row.series_key,
+                row.series_title,
+                unicode_json_map(&row.external_ids),
+                unicode_json_map(&row.titles),
+                synonyms,
+                row.tag,
+                row.unit,
+                row.facts_updated_at,
+                bindable_offset(&row.spine_offset),
+                unicode_json_map(&row.volume_offsets),
+                row.updated_by,
+            ])?;
             Ok(())
         })
     }
@@ -425,13 +461,28 @@ impl Database {
 
     fn prune_keyed(&self, table: &str, key: &str, keep: &HashSet<String>) -> Result<usize> {
         self.write(|conn| {
-            let stale: Vec<String> = conn
-                .prepare(&format!("SELECT {key} FROM {table}"))?
-                .query_map([], |r| text(r, 0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|k| !keep.contains(k))
-                .collect();
+            let mut stale = Vec::new();
+            {
+                let mut stmt = conn.prepare(&format!("SELECT {key} FROM {table}"))?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    if let ValueRef::Text(b) = r.get_ref(0)?
+                        && let Ok(s) = std::str::from_utf8(b)
+                    {
+                        if !keep.contains(s) {
+                            stale.push(s.to_string());
+                        }
+                    } else {
+                        let k = text(r, 0)?;
+                        if !keep.contains(&k) {
+                            stale.push(k);
+                        }
+                    }
+                }
+            }
+            if stale.is_empty() {
+                return Ok(0);
+            }
             let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE {key} = ?"))?;
             for k in &stale {
                 delete.execute([k])?;
@@ -476,8 +527,8 @@ impl Database {
                     Ok(CommunityDetails {
                         series_key: text(r, 0)?,
                         score: r.get(1)?,
-                        tags: load_json_array(opt_text(r, 2)?.as_deref()),
-                        genres: load_json_array(opt_text(r, 3)?.as_deref()),
+                        tags: load_json_array(opt_text_cow(r, 2)?.as_deref()),
+                        genres: load_json_array(opt_text_cow(r, 3)?.as_deref()),
                         source: text(r, 4)?,
                         fetched_at: text(r, 5)?,
                     })
@@ -492,6 +543,157 @@ mod tests {
     use super::*;
     use crate::testutil::temp_db;
     use serde_json::json;
+
+    /// A facts column holding bytes that are not UTF-8 reads as before: decoded with
+    /// U+FFFD in their place, then parsed (it never reads as an empty object or list).
+    #[test]
+    fn a_facts_column_that_is_not_utf8_reads_with_replacement_characters() {
+        let (_dir, db) = temp_db();
+        db.put_series_facts(&facts("k", None)).unwrap();
+        db.write(|c| {
+            // {"ja": "<FF>"} and ["<FF>"], as text and as a blob.
+            c.execute(
+                "UPDATE series_facts SET titles = CAST(X'7B226A61223A2022FF227D' AS TEXT), \
+                 synonyms = X'5B22FF225D'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let got = db.get_series_facts("k").unwrap().unwrap();
+        assert_eq!(got.titles["ja"], "\u{FFFD}");
+        assert_eq!(got.synonyms, vec![json!("\u{FFFD}")]);
+        let listed = db.list_series_facts().unwrap();
+        assert_eq!(listed[0].titles, got.titles);
+        let display = db.list_series_display_facts().unwrap();
+        assert_eq!(display[0].titles, got.titles);
+    }
+
+    /// S16: borrowed row decoding preserves lossy UTF-8 replacement, NULL, numeric,
+    /// empty, malformed, wrong-shaped values and insertion order across display facts,
+    /// full facts and community tags/genres.
+    #[test]
+    fn borrowed_json_columns_preserve_lossy_and_edge_cases() {
+        let (_dir, db) = temp_db();
+        db.put_series_facts(&facts("order", None)).unwrap();
+        db.put_series_facts(&facts("bad", None)).unwrap();
+        db.put_series_facts(&facts("empty", None)).unwrap();
+        db.write(|c| {
+            // Preserve key insertion order (`z` before `a`).
+            c.execute(
+                "UPDATE series_facts SET titles = '{\"z\": \"last\", \"a\": \"first\"}' \
+                 WHERE series_key = 'order'",
+                [],
+            )?;
+            // Wrong shapes, numeric, and malformed text across JSON columns.
+            c.execute(
+                "UPDATE series_facts SET external_ids = '[]', titles = 42, \
+                 synonyms = '{\"not\": \"array\"}', volume_offsets = 'not json' \
+                 WHERE series_key = 'bad'",
+                [],
+            )?;
+            c.execute(
+                "UPDATE series_facts SET external_ids = '{}', titles = '', \
+                 synonyms = '[]', volume_offsets = 3.5 WHERE series_key = 'empty'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let order = db.get_series_facts("order").unwrap().unwrap();
+        let order_keys: Vec<&str> = order.titles.keys().map(String::as_str).collect();
+        assert_eq!(order_keys, ["z", "a"]);
+        let display: std::collections::HashMap<_, _> = db
+            .list_series_display_facts()
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.series_key, d.titles))
+            .collect();
+        let display_keys: Vec<&str> = display["order"].keys().map(String::as_str).collect();
+        assert_eq!(display_keys, ["z", "a"]);
+        assert!(display["bad"].is_empty());
+        assert!(display["empty"].is_empty());
+
+        let bad = db.get_series_facts("bad").unwrap().unwrap();
+        assert!(bad.external_ids.is_empty());
+        assert!(bad.titles.is_empty());
+        assert!(bad.synonyms.is_empty());
+        assert!(bad.volume_offsets.is_empty());
+
+        let empty = db.get_series_facts("empty").unwrap().unwrap();
+        assert!(empty.external_ids.is_empty());
+        assert!(empty.titles.is_empty());
+        assert!(empty.synonyms.is_empty());
+        assert!(empty.volume_offsets.is_empty());
+
+        // Direct row-helper check for NULL, integer, float, valid UTF-8, and invalid UTF-8.
+        db.read(|conn| {
+            conn.query_row(
+                "SELECT NULL, 42, 1.5, '{\"a\": 1}', X'5B22FF225D'",
+                [],
+                |r| {
+                    assert_eq!(opt_text_cow(r, 0)?, None);
+                    assert_eq!(opt_text_cow(r, 1)?.as_deref(), Some("42"));
+                    assert_eq!(opt_text_cow(r, 2)?.as_deref(), Some("1.5"));
+                    assert!(matches!(
+                        opt_text_cow(r, 3)?,
+                        Some(Cow::Borrowed("{\"a\": 1}"))
+                    ));
+                    assert_eq!(opt_text_cow(r, 4)?.as_deref(), Some("[\"\u{FFFD}\"]"));
+                    assert!(load_json_object(opt_text_cow(r, 0)?.as_deref()).is_empty());
+                    assert!(load_json_array(opt_text_cow(r, 0)?.as_deref()).is_empty());
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Community details: non-UTF-8 text & blob, empty, wrong-shaped, and numeric.
+        for key in ["c_utf8", "c_bad", "c_empty"] {
+            db.upsert_community_details(&CommunityDetails {
+                series_key: key.into(),
+                score: Some(7.5),
+                tags: vec![],
+                genres: vec![],
+                source: "anilist".into(),
+                fetched_at: "2026-10-01T00:00:00Z".into(),
+            })
+            .unwrap();
+        }
+        db.write(|c| {
+            c.execute(
+                "UPDATE community_details SET tags = CAST(X'5B2261FF62225D' AS TEXT), \
+                 genres = X'5B22FF225D' WHERE series_key = 'c_utf8'",
+                [],
+            )?;
+            c.execute(
+                "UPDATE community_details SET tags = '{}', genres = 123 \
+                 WHERE series_key = 'c_bad'",
+                [],
+            )?;
+            c.execute(
+                "UPDATE community_details SET tags = '[]', genres = '' \
+                 WHERE series_key = 'c_empty'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let comm: std::collections::HashMap<_, _> = db
+            .list_community_details()
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.series_key.clone(), c))
+            .collect();
+        assert_eq!(comm["c_utf8"].tags, vec![json!("a\u{FFFD}b")]);
+        assert_eq!(comm["c_utf8"].genres, vec![json!("\u{FFFD}")]);
+        assert!(comm["c_bad"].tags.is_empty());
+        assert!(comm["c_bad"].genres.is_empty());
+        assert!(comm["c_empty"].tags.is_empty());
+        assert!(comm["c_empty"].genres.is_empty());
+    }
 
     fn facts(key: &str, offset: Option<Number>) -> SeriesFacts {
         SeriesFacts {
@@ -570,6 +772,52 @@ mod tests {
             got.titles.is_empty() && got.synonyms.is_empty(),
             "corrupt JSON degrades"
         );
+    }
+
+    /// S17: writing borrowed `synonyms` through `pyfmt::dumps_array` stores the exact
+    /// same bytes as `pyfmt::dumps(&Value::Array(synonyms.clone()), DEFAULT_UNICODE)`
+    /// across empty arrays, nested maps, control characters, floats, and Unicode.
+    #[test]
+    fn borrowed_synonyms_match_dumps_byte_for_byte() {
+        let (_dir, db) = temp_db();
+        let cases: Vec<Vec<Value>> = vec![
+            vec![],
+            vec![json!("plain"), json!("\u{1F600}"), json!("日本")],
+            vec![
+                json!({"nested": [1, 2.0, 1e-5, true, null, "a\nb\t\u{0007}\"\\"]}),
+                json!([{"z": 0.0, "a": -42}, []]),
+                json!(1e20),
+            ],
+        ];
+        for (i, synonyms) in cases.iter().enumerate() {
+            let expected =
+                pyfmt::dumps(&Value::Array(synonyms.clone()), JsonStyle::DEFAULT_UNICODE);
+            assert_eq!(
+                pyfmt::dumps_array(synonyms, JsonStyle::DEFAULT_UNICODE),
+                expected
+            );
+            assert_eq!(
+                pyfmt::dumps_array(synonyms, JsonStyle::DEFAULT_ASCII),
+                pyfmt::dumps(&Value::Array(synonyms.clone()), JsonStyle::DEFAULT_ASCII)
+            );
+            assert_eq!(
+                pyfmt::dumps_array(synonyms, JsonStyle::COMPACT_ASCII),
+                pyfmt::dumps(&Value::Array(synonyms.clone()), JsonStyle::COMPACT_ASCII)
+            );
+            let mut row = facts(&format!("syn_{i}"), None);
+            row.synonyms = synonyms.clone();
+            db.put_series_facts(&row).unwrap();
+            let stored: String = db
+                .with_writer_connection(|c| {
+                    c.query_row(
+                        "SELECT synonyms FROM series_facts WHERE series_key = ?",
+                        [&row.series_key],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(stored, expected, "case {i}");
+        }
     }
 
     #[test]

@@ -56,7 +56,7 @@ pub struct StatusCache {
 impl Default for StatusCache {
     fn default() -> Self {
         let mut key = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut key);
         StatusCache {
             key,
             auth: Mutex::new(HashMap::new()),
@@ -156,10 +156,14 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
     if let Some(token) = auth.strip_prefix("Bearer ") {
         let token = token.trim().to_string();
         let backend = core.backend.clone();
-        let user = tokio::task::spawn_blocking(move || backend.resolve_token(&token))
+        let user = bunko_core::mem::spawn_blocking(move || backend.resolve_token_detail(&token))
             .await
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|(_, passwordless)| {
+                crate::accounts::local::token_honoured(&core, *passwordless, headers)
+            })
+            .map(|(u, _)| u);
         return match user {
             Some(u) => Viewer {
                 role: Some(u.role.as_str().to_string()),
@@ -213,7 +217,7 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
             };
         }
     };
-    let key = format!("{client_ip}:{}", creds.0);
+    let key = crate::http::limiter::login_key(client_ip, &creds.0);
     if core.dav_limiter.allow(&key).is_err() {
         return Viewer {
             limited: true,
@@ -221,7 +225,7 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
         };
     }
     let backend = core.backend.clone();
-    let user = tokio::task::spawn_blocking(move || backend.check_password(&creds.0, &creds.1))
+    let user = bunko_core::mem::spawn_blocking(move || backend.check_password(&creds.0, &creds.1))
         .await
         .ok()
         .flatten();
@@ -248,7 +252,15 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
 
 /// `GET /queue/api/status`.
 async fn status(State(ocr): State<OcrControl>, ctx: RequestCtx, headers: HeaderMap) -> Response {
-    let who = viewer(&ocr, &headers, &ctx.client_ip).await;
+    // The desktop app's owner (its control channel) sees what an admin sees.
+    let who = if ctx.identity.in_app {
+        Viewer {
+            role: Some("admin".into()),
+            ..Viewer::default()
+        }
+    } else {
+        viewer(&ocr, &headers, &ctx.client_ip).await
+    };
     let (public, level) = {
         let c = ocr.core().config.read();
         (

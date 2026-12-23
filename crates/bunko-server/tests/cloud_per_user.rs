@@ -25,6 +25,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+mod library_support;
+
 const ROOT: &str = "mokuro-reader";
 
 /// Each account's events file, under a device folder named for it: a listing or a read
@@ -70,6 +72,22 @@ async fn env_tuned(
     fake: Option<Arc<FakeBackend>>,
     tune: bunko_server::storage::testing::Tune,
 ) -> Env {
+    env_with(backend, fake, tune, Some(library_support::fast_policy())).await
+}
+
+/// [`env`] with the library's production pass timings (a 10 s debounce), for a test
+/// whose checks need passes to stay away while it looks.
+async fn env_production_passes(backend: LibraryBackend, fake: Option<Arc<FakeBackend>>) -> Env {
+    env_with(backend, fake, tune, None).await
+}
+
+/// `library_policy`: None is the production policy.
+async fn env_with(
+    backend: LibraryBackend,
+    fake: Option<Arc<FakeBackend>>,
+    tune: bunko_server::storage::testing::Tune,
+    library_policy: Option<bunko_library::DebouncePolicy>,
+) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
     if let Some(fake) = &fake {
@@ -85,7 +103,13 @@ async fn env_tuned(
     config.server.serve_readers = true;
     config.ocr.autobench = false;
     config.catalog.enrich_community = false;
-    let opts = ServeOptions::default();
+    // Passwords hash at the lowest cost; the library's passes come after the debounce
+    // the caller chose (most take milliseconds, not 10 s).
+    let opts = ServeOptions {
+        bcrypt_cost: Some(4),
+        library_policy,
+        ..ServeOptions::default()
+    };
     let services = Services::new(config, None, &opts).unwrap();
     for (name, role) in [
         ("boss", Role::Admin),
@@ -104,7 +128,7 @@ async fn env_tuned(
         .0;
     if let Some(storage) = services.storage.clone() {
         let steady =
-            tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
                 .await
                 .unwrap();
         assert!(steady, "the first sync finishes");
@@ -266,7 +290,13 @@ fn library_fake() -> Arc<FakeBackend> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_progress_user_owns_the_cloud_roots_files() {
     let fake = library_fake();
-    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    // The production debounce on purpose: the checks below see no pass scheduled while
+    // history is written. A cloud store's change feed reaches the library unfiltered
+    // (the disk watcher drops `series.json`, `catalog.json` and the series queue file),
+    // so the store's first series queue write, about 1 s in, schedules a recompile;
+    // with a short debounce that lands inside those checks, while with 10 s it falls
+    // into the startup passes' wait.
+    let e = env_production_passes(LibraryBackend::GDrive, Some(fake.clone())).await;
     let library = e.services.library.clone();
     // The startup pass and the one after it each wait out the 10 s debounce.
     eventually("the startup passes publish catalog.json", || {
@@ -441,17 +471,49 @@ async fn a_local_library_ignores_the_progress_user() {
 async fn an_archive_in_the_owners_history_is_no_volume() {
     let fake = Arc::new(FakeBackend::drive_like());
     fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), &cbz(2));
-    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    // The production debounce on purpose: the shared listing cached below must stay
+    // cached while history is written, and a library pass (Vol 1's cover is a series
+    // change) refreshes it; with 10 s none runs in that time.
+    let e = env_production_passes(LibraryBackend::GDrive, Some(fake.clone())).await;
     let node = |rel: &str| fake.node_at(&format!("{ROOT}/{rel}"));
     eventually("the cover loop covers Vol 1", || {
         node("Series/Vol 1.webp").is_some()
     })
     .await;
 
-    // The shared whole-library listing, cached.
-    e.propfind("boss", "/mokuro-reader/", "infinity").await;
+    // The shared whole-library listing, cached once nothing announced can still drop
+    // it. The cover is at the provider before the store commits it, and the commit's
+    // change event (on the store's events thread) drops the shared listings and voids
+    // a fill in flight: seen right away, the PROPFIND can race it (Windows CI did).
+    // So: the store's outbox empty (the cover committed, its event posted), the
+    // library's metadata thread idle, then the fill, made again while an event still
+    // on its way voids it.
     let cache = e.services.dav.propfind_cache().clone();
-    let cached = cache.usage().0;
+    let store = e
+        .services
+        .storage
+        .as_ref()
+        .unwrap()
+        .fake_store()
+        .unwrap()
+        .clone();
+    let until = Instant::now() + Duration::from_secs(20);
+    let cached = loop {
+        let (store, library) = (store.clone(), e.services.library.clone());
+        let quiet = bunko_core::mem::spawn_blocking(move || {
+            store.wait_outbox_idle(Duration::from_secs(20))
+                && library.wait_idle(Duration::from_secs(20))
+        })
+        .await
+        .unwrap();
+        assert!(quiet, "the cover's write is committed and no pass runs");
+        e.propfind("boss", "/mokuro-reader/", "infinity").await;
+        let cached = cache.usage().0;
+        if cached >= 1 || Instant::now() >= until {
+            break cached;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     assert!(cached >= 1);
 
     let archive = cbz(2);
@@ -807,6 +869,105 @@ async fn a_file_changed_behind_the_index_is_a_retry_not_a_412() {
     }
 }
 
+/// The lines a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A 4xx answer the storage's error caused: the log has the storage's own message once,
+/// whoever asked, and only an admin's answer says it. A GET (404) and a PUT over a file
+/// that changed behind the index (412).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cause_of_a_4xx_is_logged_and_said_to_an_admin_only() {
+    const OWN: &str = "the provider's own words (E42)";
+    let fake = Arc::new(FakeBackend::webdav_plain());
+    fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), b"volume");
+    fake.reader_put(&format!("{ROOT}/Series/notes.txt"), b"one");
+    let e = env_tuned(LibraryBackend::WebDav, Some(fake.clone()), no_poll).await;
+    e.services
+        .db
+        .create_user("editor", "pass1234", Role::Editor, UserStatus::Active, "")
+        .unwrap();
+    bridge_polled(&e, &fake).await;
+    let ask = |user: &'static str, method: &'static str, etag: Option<String>| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri("/mokuro-reader/Series/notes.txt")
+            .header("host", "localhost:8080");
+        if !user.is_empty() {
+            b = b.header("authorization", basic(user));
+        }
+        if let Some(etag) = etag {
+            b = b.header("if-match", etag);
+        }
+        let body = if method == "PUT" { "mine" } else { "" };
+        let req = b.header("content-length", body.len());
+        let app = e.app.clone();
+        async move {
+            let resp = app.oneshot(req.body(Body::from(body)).unwrap()).await;
+            let resp = resp.unwrap();
+            let status = resp.status().as_u16();
+            let etag = resp.headers().get("etag").cloned();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let etag = etag.map(|v| v.to_str().unwrap().to_owned());
+            (status, etag, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let own = || bunko_remote::BErr::Fatal(OWN.into());
+    let log = Log::default();
+    let to = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || to.clone())
+        .finish();
+    // With one subscriber, `tracing` asks only the thread that reaches a line first
+    // whether it is wanted, and another test's may be that one; with two it asks both.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let causes = |start: &str| {
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines = log.lines().filter(|l| l.contains(start));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    for (n, user) in ["", "editor", "boss"].into_iter().enumerate() {
+        fake.fail_next(bunko_remote::fake::FakeOp::Read, own());
+        let (status, _, page) = ask(user, "GET", None).await;
+        assert_eq!(status, 404, "{user}: {page}");
+        assert!(page.contains("the library storage could not read this file"));
+        assert_eq!(page.contains("(E42)"), user == "boss", "{user}: {page}");
+        let lines = causes("[WEBDAV] GET ");
+        assert_eq!(lines.len(), n + 1, "{lines:?}");
+        assert!(lines[n].contains("answered 404") && lines[n].contains(OWN));
+    }
+
+    let (status, etag, _) = ask("editor", "HEAD", None).await;
+    assert_eq!(status, 200);
+    fake.reader_put(&format!("{ROOT}/Series/notes.txt"), b"theirs");
+    let (status, _, verdict) = ask("editor", "PUT", etag).await;
+    assert_eq!(status, 412, "{verdict}");
+    let verdict: Value = serde_json::from_str(&verdict).unwrap();
+    assert_eq!(
+        verdict["detail"],
+        "The upload was not stored: the file changed in the library storage."
+    );
+    let lines = causes("[WEBDAV] PUT ");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let (_, cause) = lines[0]
+        .split_once("the file changed in the library storage: ")
+        .expect("the store's own message");
+    assert!(lines[0].contains("answered 412") && !cause.is_empty());
+}
+
 /// A COPY whose source changed behind the index is the same retry as a GET: the client
 /// sent no precondition, so it answers 503 with a short Retry-After, never 412, and
 /// copies the new bytes once Bunko has listed the library again.
@@ -898,4 +1059,179 @@ async fn a_large_file_changed_behind_the_index_is_a_retry_before_any_header() {
         assert!(Instant::now() < until, "the new version is read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+const SHARE: &str = "/_admin/api/storage/readers";
+
+fn personal_mode(e: &Env) {
+    let mut config = e.services.core.config.write();
+    config.server.serve_readers = false;
+    config.storage.library.progress_user = None;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_moves_only_tracking_and_settings_to_the_acting_admin() {
+    let fake = library_fake();
+    let files = [
+        ("positions.json", b"last page".as_slice()),
+        ("profiles.json", b"profiles"),
+        ("goals.json", b"goals"),
+        ("volume-data.json", b"volume data"),
+        ("history/device/2026-10.events", b"events"),
+        ("history/device/device.json", b"device"),
+        ("history/device/legacy.events", b"legacy"),
+    ];
+    let edit = correction("personal");
+    let keep = [
+        ("Series/Vol 1.edit.mokuro", edit.as_slice()),
+        ("Series/Vol 1.mokuro", b"ocr"),
+        ("Series/profiles.json", b"other"),
+        ("history/unrelated.txt", b"other"),
+        ("history/device/other.json", b"other"),
+        ("history/device/unrelated.events", b"other"),
+        ("history/device/book.cbz", b"book"),
+    ];
+    for (rel, data) in files.into_iter().chain(keep) {
+        fake.reader_put(&format!("{ROOT}/{rel}"), data);
+    }
+    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    personal_mode(&e);
+    let request = serde_json::json!({"serve_readers":true, "admin_username":"other"});
+    let (status, response) = e.admin("PUT", SHARE, request).await;
+    assert_eq!(status, 200, "{response}");
+    assert!(e.services.core.config.read().server.serve_readers);
+    assert!(
+        e.services
+            .core
+            .config
+            .read()
+            .storage
+            .library
+            .progress_user
+            .is_none()
+    );
+    for (rel, data) in files {
+        assert_eq!(
+            std::fs::read(e.users(&format!("boss/{rel}"))).unwrap(),
+            data
+        );
+        let path = format!("/mokuro-reader/{rel}");
+        assert_eq!(e.get("boss", &path).await, (200, data.to_vec()));
+        assert_eq!(e.get("other", &path).await.0, 404);
+    }
+    eventually("personal files moved", || {
+        files
+            .iter()
+            .all(|(rel, _)| cloud_bytes(&fake, rel).is_none())
+    })
+    .await;
+    for (rel, data) in keep {
+        assert_eq!(cloud_bytes(&fake, rel).unwrap(), data, "{rel}");
+    }
+    assert!(cloud_bytes(&fake, "Series/Vol 1.cbz").is_some());
+    assert!(!e.users("other/positions.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_keeps_unrelated_files_when_copies_match() {
+    let e = env(LibraryBackend::Local, None).await;
+    personal_mode(&e);
+    let lib = e.services.core.layout.library();
+    let positions = lib.join("positions.json");
+    let private = e.users("boss/positions.json");
+    std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+    std::fs::write(&private, b"latest").unwrap();
+    let extra = e.users("boss/volume-data.json");
+    std::fs::write(&extra, b"account only").unwrap();
+    std::fs::write(&positions, b"latest").unwrap();
+    std::fs::write(lib.join("Goals.json"), b"goals").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&private, lib.join("profiles.json")).unwrap();
+    let body = serde_json::json!({"serve_readers":true});
+    let (status, result) = e.admin("PUT", SHARE, body.clone()).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(std::fs::read(&private).unwrap(), b"latest");
+    assert_eq!(std::fs::read(&extra).unwrap(), b"account only");
+    assert_eq!(std::fs::read(e.users("boss/goals.json")).unwrap(), b"goals");
+    assert!(!positions.exists() && !lib.join("Goals.json").exists());
+    assert!(!e.users("boss/profiles.json").exists());
+    // Submitting an already-hosted setting is not another conversion.
+    std::fs::write(&positions, b"other").unwrap();
+    assert_eq!(e.admin("PUT", SHARE, body).await.0, 200);
+    assert_eq!(std::fs::read(&positions).unwrap(), b"other");
+    assert_eq!(std::fs::read(&private).unwrap(), b"latest");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_conflict_replaces_only_the_converting_admin_folder() {
+    let fake = library_fake();
+    let incoming = [
+        ("positions.json", b"current page".as_slice()),
+        ("goals.json", b"same"),
+        ("history/device/2026-10.events", b"new month"),
+    ];
+    for (rel, data) in incoming {
+        fake.reader_put(&format!("{ROOT}/{rel}"), data);
+    }
+    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    personal_mode(&e);
+    let admin = e.users("boss");
+    std::fs::create_dir_all(admin.join("edits/Series")).unwrap();
+    std::fs::write(admin.join("edits/Series/V.edit.mokuro"), b"old edit").unwrap();
+    std::fs::write(admin.join("profiles.json"), b"old profile").unwrap();
+    std::fs::write(admin.join("positions.json"), b"old page").unwrap();
+    std::fs::write(admin.join("goals.json"), b"same").unwrap();
+    std::fs::create_dir_all(e.users("other")).unwrap();
+    let unrelated = e.users("other/positions.json");
+    std::fs::write(&unrelated, b"private").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(e.users("other"), admin.join("unrelated-link")).unwrap();
+    let (status, response) = e
+        .admin("PUT", SHARE, serde_json::json!({"serve_readers":true}))
+        .await;
+    assert_eq!(status, 200, "{response}");
+    assert!(e.services.core.config.read().server.serve_readers);
+    assert!(!admin.join("edits").exists());
+    assert!(!admin.join("profiles.json").exists());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"private");
+    for (rel, data) in incoming {
+        assert_eq!(std::fs::read(admin.join(rel)).unwrap(), data);
+        assert_eq!(
+            e.get("boss", &format!("/mokuro-reader/{rel}")).await,
+            (200, data.to_vec())
+        );
+    }
+    eventually("originals moved", || {
+        incoming
+            .iter()
+            .all(|(rel, _)| cloud_bytes(&fake, rel).is_none())
+    })
+    .await;
+    assert!(cloud_bytes(&fake, "Series/Vol 1.cbz").is_some());
+    assert_eq!(
+        std::fs::read_dir(e.services.core.layout.users())
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_does_not_follow_a_linked_account_folder() {
+    let e = env(LibraryBackend::Local, None).await;
+    personal_mode(&e);
+    let source = e.services.core.layout.library().join("profiles.json");
+    std::fs::write(&source, b"test").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), e.users("boss")).unwrap();
+    assert_eq!(
+        e.admin("PUT", SHARE, serde_json::json!({"serve_readers":true}))
+            .await
+            .0,
+        409
+    );
+    assert!(source.exists());
+    assert!(!outside.path().join("profiles.json").exists());
+    assert!(!e.services.core.config.read().server.serve_readers);
 }

@@ -55,6 +55,33 @@ pub fn is_dir(path: &Path) -> bool {
     stat(path).is_some_and(|meta| meta.is_dir())
 }
 
+/// A directory listing as `(name, path, is_dir)`: whether each entry is a folder as
+/// [`is_dir`] says (links followed), read from the listing's own entry type where that
+/// names a folder or a file, so those cost no `stat()`. A link or an entry of unknown
+/// type is stat'ed. Whether a folder may be descended into is not decided here: the
+/// walk checks that at descent.
+pub(crate) fn list_dir_typed(dir: &Path) -> io::Result<Vec<(String, PathBuf, bool)>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(raw) => {
+                tracing::warn!(dir = %dir.display(), name = ?raw, "skipping a non-UTF-8 file name");
+                continue;
+            }
+        };
+        let path = entry.path();
+        let dir_flag = match entry.file_type() {
+            Ok(ft) if ft.is_dir() && !ft.is_symlink() => true,
+            Ok(ft) if ft.is_file() && !ft.is_symlink() => false,
+            _ => is_dir(&path),
+        };
+        out.push((name, path, dir_flag));
+    }
+    Ok(out)
+}
+
 /// A directory listing as `(name, path)`, names that are not valid UTF-8
 /// skipped with a warning (0.5.2 carried them as lone surrogates; a Rust
 /// `String` cannot, and such a name cannot be served over the UTF-8 WebDAV

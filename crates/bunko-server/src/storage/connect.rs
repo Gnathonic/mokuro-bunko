@@ -43,6 +43,9 @@
 //!   Disconnect first (through the owner's hook);
 //! * a store that ran with another pairing, folder or provider: refused ("disconnect
 //!   the old library first"). A pairing change is a Disconnect plus a new store.
+//!
+//! The admin wizard signs out separately, then previews a replacement and
+//! commits only the library the administrator reviewed.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -155,6 +158,15 @@ pub struct ConnectRequest {
     pub mega: Option<MegaForm>,
     /// The admin chose "use this account's library instead" (§7).
     pub use_this_account: bool,
+    /// Set by the admin wizard's preview endpoint only. Hold the checked choice
+    /// in memory until the administrator saves that particular session.
+    #[serde(skip)]
+    pub preview: bool,
+    /// `simple`: the setup wizard's "Add OCR to my Mokuro Reader library", whose only
+    /// job is to save OCR text in the library: a folder Bunko cannot write is refused
+    /// ([`super::folder_look::SIMPLE_UNWRITABLE`]). Anything else: hosting, where a
+    /// read-only library is fine (the Check warns).
+    pub purpose: Option<String>,
 }
 
 impl fmt::Debug for ConnectRequest {
@@ -177,6 +189,7 @@ impl fmt::Debug for ConnectRequest {
                 &self.mega.as_ref().map(|m| (&m.email, "<redacted>")),
             )
             .field("use_this_account", &self.use_this_account)
+            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -272,6 +285,8 @@ pub struct CheckReport {
     pub lease: Option<String>,
     /// The folder was created by this Check.
     pub created: bool,
+    /// A folder library Bunko cannot write to (its probe could create nothing there).
+    pub unwritable: bool,
     /// The line the wizard shows.
     pub summary: String,
 }
@@ -329,20 +344,51 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 }
 
 fn is_volume(name: &[u8]) -> bool {
-    let name = String::from_utf8_lossy(name).to_lowercase();
-    VOLUME_EXTS.iter().any(|ext| name.ends_with(ext))
+    let name = String::from_utf8_lossy(name);
+    VOLUME_EXTS
+        .iter()
+        .any(|ext| bunko_core::sidecar_names::strip_suffix_folded(&name, ext).is_some())
+}
+
+/// A connection check runs before the store exists. Report only aggregate
+/// counts, without names or any account data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct CheckProgress {
+    pub stage: &'static str,
+    pub entries: u64,
+    pub volumes: u64,
+    pub series: u64,
+}
+
+pub struct CheckContext<'a> {
+    ours: &'a HashSet<String>,
+    progress: &'a (dyn Fn(CheckProgress) + Sync),
+}
+
+impl<'a> From<&'a HashSet<String>> for CheckContext<'a> {
+    fn from(ours: &'a HashSet<String>) -> Self {
+        Self {
+            ours,
+            progress: &|_| {},
+        }
+    }
 }
 
 /// The account and the Check of an opened backend: the folder's volumes and series,
 /// duplicate roots, another Bunko's marker. With `create`, a missing folder is made.
 /// `ours`: instance ids of this machine's stores (their markers are not "another
 /// Bunko").
-pub async fn check_backend<B: Backend>(
+pub async fn check_backend<'a, B: Backend>(
     b: &B,
     folder: &str,
     create: bool,
-    ours: &HashSet<String>,
+    context: impl Into<CheckContext<'a>>,
 ) -> Result<(AccountInfo, CheckReport), BErr> {
+    let CheckContext { ours, progress } = context.into();
+    progress(CheckProgress {
+        stage: "locating",
+        ..Default::default()
+    });
     use bunko_remote::status::{MARKER_NAME, Marker, MarkerNode};
     let account = b.account().await?;
     let mut roots: Vec<RNode> = b
@@ -363,18 +409,34 @@ pub async fn check_backend<B: Backend>(
     report.roots = roots.len();
     if !roots.is_empty() {
         let pids: Vec<String> = roots.iter().map(|r| r.pid.clone()).collect();
-        let mut volumes = 0u64;
+        let mut count = CheckProgress {
+            stage: "listing",
+            ..Default::default()
+        };
+        progress(count);
         let mut series: HashSet<String> = HashSet::new();
         let mut sink = |n: RNode| {
-            if !n.is_dir && !n.trashed && is_volume(&n.name_raw) {
-                volumes += 1;
+            if n.trashed {
+                return;
+            }
+            count.entries += 1;
+            if !n.is_dir && is_volume(&n.name_raw) {
+                count.volumes += 1;
                 if let Some(p) = n.parent {
                     series.insert(p);
+                    count.series = series.len() as u64;
                 }
+            }
+            if count.entries == 1 || count.entries.is_multiple_of(32) {
+                progress(count);
             }
         };
         b.list_all(&pids, &mut sink).await?;
-        report.volumes = volumes;
+        progress(CheckProgress {
+            stage: "ownership",
+            ..count
+        });
+        report.volumes = count.volumes;
         report.series = series.len() as u64;
         for root in &roots {
             let Ok((nodes, now)) = b.find_named(&root.pid, MARKER_NAME).await else {
@@ -405,7 +467,7 @@ pub async fn check_backend<B: Backend>(
                         m.marker.instance_name.clone()
                     };
                     report.lease = Some(format!(
-                        "Another Bunko ({name}) manages this library. This Bunko waits as a standby until it stops, or until you take over in the admin panel."
+                        "Another Bunko ({name}) is using this library. This Bunko writes nothing to it until that one quits, or until you choose \"Use this computer instead\" in the admin panel (Storage)."
                     ));
                 }
             }
@@ -436,6 +498,7 @@ pub fn folder_report(
     };
     let mut warnings = Vec::new();
     if report.found && probe.reachable && !probe.writable {
+        report.unwritable = true;
         warnings.push(
             "Bunko cannot write to this folder, so OCR results, covers and series info cannot be saved there.",
         );
@@ -510,7 +573,7 @@ pub trait ProviderOps: Send + Sync {
         folder: &'a str,
         create: bool,
         scratch: &'a Path,
-        ours: &'a HashSet<String>,
+        ours: CheckContext<'a>,
     ) -> BoxFuture<'a, Result<(AccountInfo, CheckReport), BErr>>;
 
     /// MEGA's one-time login.
@@ -533,7 +596,7 @@ impl ProviderOps for LiveOps {
         folder: &'a str,
         create: bool,
         scratch: &'a Path,
-        ours: &'a HashSet<String>,
+        ours: CheckContext<'a>,
     ) -> BoxFuture<'a, Result<(AccountInfo, CheckReport), BErr>> {
         Box::pin(async move {
             match (backend, auth) {
@@ -637,7 +700,7 @@ pub struct ConnectStatus {
     /// `auth_url` on any device, then paste the address starting with `redirect_uri`
     /// that the browser ends on), `code` (device: enter `user_code` at
     /// `verification_url`), `checking`, `account-mismatch` (waiting for "use this
-    /// account's library instead"), `connected`, `failed`, `stopped` (unused codes:
+    /// account's library instead"), `ready` (admin preview), `connected`, `failed`, `stopped` (unused codes:
     /// waits for a click), `cancelled`.
     pub state: &'static str,
     pub provider: Option<&'static str>,
@@ -660,6 +723,8 @@ pub struct ConnectStatus {
     pub store_id: Option<String>,
     pub pairing: Option<String>,
     pub check: Option<CheckReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<CheckProgress>,
     pub error: Option<String>,
     pub message: Option<String>,
     /// `failed`: the flow that would work (`loopback` or `paste`), when the one that
@@ -689,6 +754,7 @@ impl ConnectStatus {
             store_id: None,
             pairing: None,
             check: None,
+            progress: None,
             error: None,
             message: None,
             suggest_flow: None,
@@ -728,6 +794,7 @@ impl LibraryChoice {
     /// Write the choice into a config's library block.
     pub fn apply_to(&self, lib: &mut LibraryConfig) {
         lib.backend = self.backend;
+        lib.disconnected = false;
         lib.folder = self.folder.clone();
         if let Some(p) = self.google_project
             && !lib.oauth.google.any()
@@ -788,8 +855,7 @@ struct Held {
     choice: LibraryChoice,
     /// A store this one replaces: its credentials go, its directory is marked.
     replaces: Vec<String>,
-    /// The ran store of another account that "use this account's library instead"
-    /// disconnects first.
+    /// The previous library to drain and release before switching.
     other_account: Option<String>,
     session: u64,
 }
@@ -860,8 +926,53 @@ pub fn mark_disconnected(cloud_dir: &Path, id: &str) -> std::io::Result<()> {
     bunko_store::fs::write(dir.join(DISCONNECTED_MARK), b"disconnected\n")
 }
 
-/// The instance ids of this machine's stores (their markers are "ours").
-fn our_instances(cloud_dir: &Path) -> HashSet<String> {
+/// This computer's other store folders, as the lease may count them ours
+/// ([`bunko_remote::status::OtherStore`]): each with its install id and the boot ids
+/// its runs recorded, and only when its lease state was written in that very folder
+/// (`lease_home`, as the store records it), so a store folder copied in from another
+/// computer's data folder does not count. `this` (the store being opened) is left out.
+pub(crate) fn other_stores(cloud_dir: &Path, this: &Path) -> Vec<bunko_remote::status::OtherStore> {
+    let mut out = Vec::new();
+    let Ok(rd) = bunko_store::fs::read_dir(cloud_dir) else {
+        return out;
+    };
+    let canon = |p: &Path| bunko_store::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let this = canon(this);
+    for e in rd.flatten() {
+        let dir = e.path();
+        let state = dir.join("state.sqlite");
+        if canon(&dir) == this || !bunko_store::fs::is_file(&state) {
+            continue;
+        }
+        let Ok(db) = bunko_remote::state::StateDb::open(&state) else {
+            continue;
+        };
+        let (Some(id), Some(home), Some(boots)) = (
+            db.meta_get("instance_id"),
+            db.meta_get("lease_home"),
+            db.meta_get("lease_boot_id"),
+        ) else {
+            continue;
+        };
+        let here = canon(&dir).to_string_lossy().into_owned();
+        if home != here && home.to_lowercase() != here.to_lowercase() {
+            continue;
+        }
+        out.push(bunko_remote::status::OtherStore {
+            instance_id: id,
+            boot_ids: boots
+                .split(',')
+                .filter(|b| !b.is_empty())
+                .map(str::to_string)
+                .collect(),
+        });
+    }
+    out
+}
+
+/// The instance ids of this machine's stores (their markers are "ours" to the connect
+/// Check's warning).
+pub(crate) fn our_instances(cloud_dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     let Ok(rd) = bunko_store::fs::read_dir(cloud_dir) else {
         return out;
@@ -971,14 +1082,23 @@ impl Connector {
 
     /// Stop the sign-in in progress (its state becomes `cancelled`).
     pub fn cancel(&self) {
-        if let Some(t) = self.0.task.lock().take() {
+        self.cancel_session(None);
+    }
+
+    /// Back can race the next Connect. Don't cancel a newer choice.
+    pub fn cancel_session(&self, expected: Option<u64>) {
+        let mut task = self.0.task.lock();
+        let session = self.0.session.load(Ordering::SeqCst);
+        if expected.is_some_and(|s| s != session) || self.status().state == "applying" {
+            return;
+        }
+        if let Some(t) = task.take() {
             t.abort();
         }
-        let session = self.0.session.load(Ordering::SeqCst);
         self.0.held.lock().take();
         self.0.paste.lock().take();
         self.set(session, |s| {
-            if s.in_progress() || s.state == "account-mismatch" {
+            if s.in_progress() || matches!(s.state, "account-mismatch" | "ready") {
                 s.state = "cancelled";
                 s.auth_url = None;
                 s.redirect_uri = None;
@@ -1094,8 +1214,11 @@ impl Connector {
             }
             LibraryBackend::Local => "",
         };
-        // The pairing a Drive sign-in uses: overrides make it custom (no question).
-        if let Some(t) = self.0.task.lock().take() {
+        let mut task_slot = self.0.task.lock();
+        if self.status().state == "applying" {
+            return Err("Bunko is already switching libraries.".into());
+        }
+        if let Some(t) = task_slot.take() {
             t.abort();
         }
         self.0.held.lock().take();
@@ -1114,7 +1237,7 @@ impl Connector {
         let task = tokio::spawn(async move {
             me.run(session, backend, folder, lib, req, origin).await;
         });
-        *self.0.task.lock() = Some(task.abort_handle());
+        *task_slot = Some(task.abort_handle());
         Ok(self.status())
     }
 
@@ -1128,6 +1251,7 @@ impl Connector {
         origin: RequestOrigin,
     ) {
         let use_this_account = req.use_this_account;
+        let preview = req.preview;
         let outcome = match backend {
             LibraryBackend::GDrive | LibraryBackend::OneDrive => {
                 self.oauth(session, backend, &folder, &lib, &req, origin)
@@ -1158,7 +1282,62 @@ impl Connector {
                 return;
             }
         };
-        self.conclude(held, use_this_account).await;
+        if preview {
+            let mut slot = self.0.held.lock();
+            if self.0.session.load(Ordering::SeqCst) == session && self.status().in_progress() {
+                *slot = Some(held);
+                self.set(session, |s| s.state = "ready");
+            }
+        } else {
+            self.conclude(held, use_this_account).await;
+        }
+    }
+
+    /// Apply only the choice reviewed in this wizard. Checking a new source,
+    /// navigating back or cancelling must never disconnect the current library.
+    pub async fn apply_preview(&self, session: u64) -> Result<ConnectStatus, String> {
+        const STALE: &str = "The library choice expired. Go back to Library and check it again.";
+        let mut held = {
+            let _task = self.0.task.lock();
+            let mut slot = self.0.held.lock();
+            let s = self.status();
+            if s.session != session || s.state != "ready" {
+                return Err(STALE.into());
+            }
+            let held = slot.take().filter(|h| h.session == session).ok_or(STALE)?;
+            self.set(session, |s| s.state = "applying");
+            held
+        };
+        let result = async {
+            if self.plan_replacement(&mut held)?.is_some() {
+                return Err(
+                    "Another library is connected. Reopen setup and choose Change provider.".into(),
+                );
+            }
+            if self.status().check.is_some_and(|c| !c.found) {
+                let check = self
+                    .create(
+                        held.backend,
+                        held.auth.clone(),
+                        held.choice.folder.clone(),
+                        session,
+                    )
+                    .await?;
+                if !check.found {
+                    return Err("Could not create the library folder.".into());
+                }
+            }
+            self.persist(held).await
+        }
+        .await;
+        if let Err(e) = result {
+            self.set(session, |s| {
+                s.state = "failed";
+                s.error = Some(e.clone());
+            });
+            return Err(e);
+        }
+        Ok(self.status())
     }
 
     /// Apply the replacement rules, then persist (or wait for the account decision).
@@ -1213,8 +1392,12 @@ impl Connector {
             self.cancel();
             return Ok(self.status());
         }
-        let Some(held) = self.0.held.lock().take() else {
-            return Err("no sign-in is waiting for that choice".into());
+        let held = {
+            let mut slot = self.0.held.lock();
+            if self.status().state != "account-mismatch" {
+                return Err("no sign-in is waiting for that choice".into());
+            }
+            slot.take().ok_or("no sign-in is waiting for that choice")?
         };
         let session = held.session;
         if let Err(e) = self.persist(held).await {
@@ -1295,7 +1478,7 @@ impl Connector {
             match hook {
                 Some(f) => {
                     let o = old.clone();
-                    tokio::task::spawn_blocking(move || f(&o))
+                    bunko_core::mem::spawn_blocking(move || f(&o))
                         .await
                         .map_err(|e| e.to_string())??;
                 }
@@ -1315,7 +1498,7 @@ impl Connector {
         }
         let apply = self.0.apply.clone();
         let choice = held.choice.clone();
-        tokio::task::spawn_blocking(move || apply(&choice))
+        bunko_core::mem::spawn_blocking(move || apply(&choice))
             .await
             .map_err(|e| e.to_string())??;
         tracing::info!(
@@ -1343,20 +1526,33 @@ impl Connector {
 
     /// "Create it?": make the cloud folder with the sign-in just made, and Check again.
     pub async fn create_folder(&self) -> Result<CheckReport, String> {
-        let (backend, auth, folder, session, pairing) = {
+        let (backend, auth, folder, session) = {
             let h = self.0.held.lock();
             let h = h.as_ref().ok_or("connect first")?;
+            if self.status().state == "ready" {
+                return Err("Save the library change to create this folder.".into());
+            }
             (
                 h.backend,
                 h.auth.clone(),
                 h.choice.folder.clone(),
                 h.session,
-                self.status().pairing,
             )
         };
+        self.create(backend, auth, folder, session).await
+    }
+
+    async fn create(
+        &self,
+        backend: LibraryBackend,
+        auth: Auth,
+        folder: String,
+        session: u64,
+    ) -> Result<CheckReport, String> {
+        let pairing = self.status().pairing;
         if let Auth::Folder { path, asker } = &auth {
             let (p, a) = (path.clone(), *asker);
-            let pre = tokio::task::spawn_blocking(move || super::folder::precheck(&p, a))
+            let pre = bunko_core::mem::spawn_blocking(move || super::folder::precheck(&p, a))
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some(why) = pre {
@@ -1368,7 +1564,7 @@ impl Connector {
         let (_, mut check) = self
             .0
             .ops
-            .inspect(backend, &auth, &folder, true, &scratch, &ours)
+            .inspect(backend, &auth, &folder, true, &scratch, (&ours).into())
             .await
             .map_err(|e| match (e, &auth) {
                 (BErr::Transient(_) | BErr::NotFound, Auth::Folder { path, asker }) => {
@@ -1409,9 +1605,20 @@ impl Connector {
         });
         let ours = our_instances(&self.0.cloud_dir);
         let scratch = self.scratch_dir();
+        let update = |progress| self.set(session, |s| s.progress = Some(progress));
         self.0
             .ops
-            .inspect(backend, auth, folder, false, &scratch, &ours)
+            .inspect(
+                backend,
+                auth,
+                folder,
+                false,
+                &scratch,
+                CheckContext {
+                    ours: &ours,
+                    progress: &update,
+                },
+            )
             .await
             .map_err(|e| match (e, auth) {
                 (BErr::Transient(_) | BErr::NotFound, Auth::Folder { path, asker }) => {
@@ -1436,6 +1643,7 @@ impl Connector {
         self.set(session, |s| {
             s.account = Some(a);
             s.check = Some(c);
+            s.progress = None;
             s.pairing = pairing;
             s.message = None;
         });
@@ -1926,7 +2134,9 @@ impl Connector {
         req: ConnectRequest,
         origin: RequestOrigin,
     ) -> Result<Option<Held>, String> {
-        let typed = req.path.unwrap_or_default();
+        let ocr_only = req.purpose.as_deref() == Some("simple");
+        // Quotes, a `file://` address: the field's own normalisation.
+        let typed = super::folder_look::typed_path(&req.path.unwrap_or_default());
         let base = self
             .0
             .cloud_dir
@@ -1936,7 +2146,7 @@ impl Connector {
         let asker = origin.asker();
         let roots = lib.folder_roots.clone();
         // Off the async workers: resolving a path waits on its disk (a share gone away).
-        let path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let path = bunko_core::mem::spawn_blocking(move || -> Result<PathBuf, String> {
             let path = super::folder::check_path(Path::new(typed.trim()), &base, &roots, asker)?;
             match super::folder::precheck(&path, asker) {
                 Some(why) => Err(why),
@@ -1952,6 +2162,9 @@ impl Connector {
         let (_, check) = self
             .inspect(session, LibraryBackend::Folder, &auth, folder)
             .await?;
+        if ocr_only && check.unwritable {
+            return Err(super::folder_look::SIMPLE_UNWRITABLE.into());
+        }
         let id = bunko_remote::folder::account_id(&path);
         let account = AccountInfo {
             id: id.clone(),

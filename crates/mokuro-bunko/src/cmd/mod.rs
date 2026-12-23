@@ -11,6 +11,8 @@ pub mod library;
 #[cfg(feature = "ocr")]
 pub mod models;
 #[cfg(feature = "ocr")]
+pub mod ocr_worker;
+#[cfg(feature = "ocr")]
 pub mod processor;
 #[cfg(feature = "testing")]
 pub mod processor_fake;

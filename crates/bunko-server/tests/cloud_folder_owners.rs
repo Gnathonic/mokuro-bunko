@@ -154,9 +154,10 @@ async fn two_mkcols_at_once_make_one_owner() {
     fake.reader_put(&format!("{ROOT}/Other/Vol 1.cbz"), b"one");
     let e = env(fake.clone()).await;
     let storage = e.services.storage.clone().expect("a cloud library");
-    let steady = tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
-        .await
-        .unwrap();
+    let steady =
+        bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            .await
+            .unwrap();
     assert!(steady);
     let (a, b) = tokio::join!(
         e.mkcol("alice", "/mokuro-reader/Race"),
@@ -213,9 +214,10 @@ async fn a_cloud_library_is_adopted_once_in_sync() {
         db.record_volume_upload(rel, user).unwrap();
     }
     let storage = e.services.storage.clone().expect("a cloud library");
-    let steady = tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
-        .await
-        .unwrap();
+    let steady =
+        bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            .await
+            .unwrap();
     assert!(steady);
     let stop = tokio_util::sync::CancellationToken::new();
     tokio::time::timeout(

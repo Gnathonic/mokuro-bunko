@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bunko_core::reader_tree;
-use bunko_core::sidecar_names::{ARCHIVE_EXTENSIONS, strip_suffix_ci};
+use bunko_core::sidecar_names::{ARCHIVE_EXTENSIONS, strip_suffix_folded};
 use bunko_db::{Database, fold_series_title_key};
 use tokio_util::sync::CancellationToken;
 
@@ -262,7 +262,7 @@ fn is_staging_name(name: &str) -> bool {
 fn is_archive_name(name: &str) -> bool {
     ARCHIVE_EXTENSIONS
         .iter()
-        .any(|ext| strip_suffix_ci(name, ext).is_some())
+        .any(|ext| strip_suffix_folded(name, ext).is_some())
 }
 
 /// The [`Contents`] of a series folder, walked through the store. Blocking.
@@ -420,7 +420,7 @@ pub async fn adopt_series_folder_owners_until_done(
 ) {
     loop {
         let (d, lib) = (db.clone(), library.clone());
-        let done = tokio::task::spawn_blocking(move || {
+        let done = bunko_core::mem::spawn_blocking(move || {
             adopt_series_folder_owners(&d, &lib);
             d.series_folder_adoption_pending()
                 .is_ok_and(|pending| !pending)

@@ -23,6 +23,11 @@ use bunko_proto::{BenchOp, Event, PoolsSpec, RowSpec};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
+    // SAFETY: the first thing this process does: one thread.
+    #[cfg(feature = "torch")]
+    unsafe {
+        bunko_engines::torch::abi::set_gpu_env_defaults()
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -77,6 +82,9 @@ fn main() -> Result<()> {
         sample: sample.to_string_lossy().into_owned(),
         pages,
         precision_only: false,
+        budget_seconds: None,
+        evidence: bunko_proto::BENCH_EVIDENCE,
+        mode: None,
     };
     let workspace = tempfile::tempdir()?;
     let cancel = CancelToken::new();

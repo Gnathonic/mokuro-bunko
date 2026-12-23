@@ -683,7 +683,7 @@ impl Inner {
         let mut keep = m.tracked.clone();
         keep.extend(extra.iter().copied());
         let new =
-            tokio::task::spawn_blocking(move || build(&snap, &session, name.as_deref(), &keep))
+            bunko_core::mem::spawn_blocking(move || build(&snap, &session, name.as_deref(), &keep))
                 .await
                 .map_err(|e| BErr::Fatal(format!("mega: tree build: {e}")))?
                 .map_err(|e| match e {

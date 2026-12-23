@@ -311,12 +311,13 @@ impl Cloud {
     fn open(&mut self) {
         let mut cfg =
             RemoteStoreConfig::new(self.root.clone(), self.tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
         // Smaller than any two sidecars: the small-file cache keeps none of them for
         // the next walk (a library with more sidecar bytes than `cache_mb`).
-        cfg.cache_bytes = 1;
+        cfg.cache_bytes = Some(1);
         let store = RemoteStore::open_shared(cfg, self.fake.clone()).unwrap();
         assert!(store.wait_steady(WAIT), "{:?}", store.engine_state());
         self.mount = Some(bunko_store::mount(store.clone() as Arc<dyn LibraryStore>));
@@ -712,6 +713,7 @@ fn open_folder(tmp: &Path, disk: &Path, root: &Path) -> (FolderStore, MountGuard
         .unwrap();
     drop(rt);
     let mut cfg = RemoteStoreConfig::new(root.to_path_buf(), tmp.join("cloud/s"), FOLDER);
+    cfg.disk = bunko_remote::disk::DiskProbe::roomy();
     cfg.poll_active = Duration::from_secs(3600);
     cfg.poll_idle = Duration::from_secs(3600);
     cfg.lease = false;

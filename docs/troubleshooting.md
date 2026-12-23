@@ -44,6 +44,7 @@ that on a machine that has both.
 | Processor state | `mokuro-bunko processor status --config processor.yaml` (on the processor) |
 | Processor log | `<processor storage>/logs/server.log` (default `~/.local/share/mokuro-bunko-processor`, `%LOCALAPPDATA%\mokuro-bunko-processor` on Windows) |
 | Processor console output | `journalctl [--user] -u mokuro-bunko-processor` (systemd), `~/Library/Logs/mokuro-bunko-processor.log` (macOS) or its minimized window (Windows) for `processor service --install`, `logs/processor-console.log` (started from the setup page) or `logs/tray-processor-console.log` (started by the tray) in its storage, `docker logs mokuro-bunko-processor` |
+| What the desktop app, the tray or the setup page caught | `logs/*-console.log` in the storage: warnings, failed starts and crashes, since `server.log` has the rest (everything, while `server.log` cannot be written) |
 | Docker | `docker logs <container>` |
 
 `<storage>` defaults to `%LOCALAPPDATA%\mokuro-bunko` on Windows and
@@ -97,17 +98,26 @@ mokuro-bunko install-ocr
 
 It prints the pack it chose and why (`OCR backend: cu130 (NVIDIA GeForce RTX
 4090 (driver 595.58.03))`), downloads it, checks it against the signed
-release manifest and fetches the models. Then restart the server: the pack
-is opened once per process. `install-ocr --list` shows what it detects
-without installing anything.
+release manifest and fetches the models. A server that is running uses the
+new pack the next time its OCR worker starts (the worker exits a minute after
+its last volume, and the next volume starts a new one). When that worker offers
+other engines or devices (hayai-nova and paddle-manga, where there was no pack
+before), the server registers this machine again with them as soon as the
+volumes in flight on it are done, holding new ones meanwhile; the log says
+`this server's OCR worker offers other engines or devices than when its OCR
+started` and then `This server's OCR worker says it runs other engines or
+devices than this machine registered with: registering it again once its
+volumes in flight are done`. To use the new pack at once, turn OCR on this
+machine off and on in the admin panel's **This server**. `install-ocr --list`
+shows what it detects without installing anything.
 
 - **"release X has no <variant> backend pack for <target>"**: there are packs
   for Linux x86_64 (`cpu`, `cu130`, `rocm7.1`), Windows x86_64 (`cpu`,
   `cu130`) and macOS on Apple silicon (`cpu`) only.
 - **"... is release X, not Y"** or **"the archive holds the backend pack of
   mokuro-bunko X; release Y opens the packs of A to Y"**: the pack must come from
-  the running version's release, or an earlier one that builds the same pack (0.7.4
-  and later, for 0.8). A source build of an unreleased version needs its own pack
+  the running version's release, or an earlier one that builds the same pack (for
+  0.8.0, 0.8.0-beta.2 and later: no 0.7.x or 0.8.0-beta.1 pack loads, and `install-ocr` replaces it). A source build of an unreleased version needs its own pack
   (`cargo run -p xtask -- torch-pack --variant <variant>` writes it to
   `dist/`; then `install-ocr --from dist`).
 - **A host without internet**: download the pack archive
@@ -117,7 +127,17 @@ without installing anything.
   `mokuro-bunko install-ocr --from <dir>`. Add `release.json` and
   `release.json.sig` to check the archive against the signed manifest; without
   them only the pack's own checksums are checked. A wheel missing from the
-  directory is fetched from PyPI.
+  directory is fetched from PyPI. To have every install take the pack from
+  there (the setup wizard's, the server's in the background, `install-ocr
+  --if-needed` in Docker), set `ocr.install_from: <dir>` in the config, or
+  `MOKURO_OCR_INSTALL_FROM=<dir>` in the environment (a processor's too): each
+  install then does what `--from <dir>` does, checks and warning included, and
+  says so in its log. Model files that lie in the folder under their release
+  names are used; the others still download from their usual place, so a host
+  with no internet at all also needs `MOKURO_MODELS_DIR` (see [OCR
+  models](configuration.md#ocr-models)). A build that is not published (a test
+  build) has no release to fetch from: point the variable at the folder of its
+  packs.
 - **A processor machine**: `install-ocr` installs into the processor's own
   storage when the machine has a `processor.yaml` and no library
   configuration, or with `install-ocr --processor`. The processor also finds
@@ -126,11 +146,12 @@ without installing anything.
 - **Installing in the background** (Docker, or any `serve` / `processor
   serve` whose enabled generations need a backend that is missing): the
   server serves meanwhile; the progress is in the log (`OCR install: ...`
-  lines), the admin panel (This server, and Settings → OCR → Processors), the
+  lines), the admin panel (OCR hardware and Processors), the
   dashboard and the tray. Nothing is installed when `MOKURO_OCR_AUTO_INSTALL=false`
   (the admin panel then offers Install), when local OCR is off
   (`MOKURO_OCR_BACKEND=skip`, `MOKURO_OCR_LOCAL_PROCESSING=false`), or on a new
-  server before its first-run setup (its OCR step decides). A failed
+  server before its first-run setup (its OCR step decides and installs, part by
+  part, before it finishes or in the background after). A failed
   install is a problem with a Retry button and is tried again at the next
   start. Network and checksum errors are also retried after 5, 15 and 60
   minutes; failures only you can fix (no disk space, the NVIDIA driver, no
@@ -172,9 +193,9 @@ without installing anything.
   starting with a negative entry such as `-1`, each hides every GPU it
   applies to; unset them.
 - `ocr.backend` (or `serve --ocr`) limits the devices: `cuda`, `rocm` or
-  `cpu` (the CPU is always allowed). `webgpu`, `directml` and `coreml` are
-  accepted for old configs, but no release has those runtimes, so they leave
-  only the CPU: use `auto`.
+  `cpu` (the CPU is always allowed). `directml` and `coreml` are accepted
+  for old configs, but no release has those runtimes, so they leave only the
+  CPU: use `auto`. `webgpu` (removed in 0.8.0-beta.3) is read as `vulkan`.
 - In Docker, a GPU the container was not given does not count: NVIDIA
   needs `--gpus all` (or `--runtime=nvidia` with `NVIDIA_VISIBLE_DEVICES`)
   and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` (the image sets it); AMD
@@ -190,10 +211,10 @@ without installing anything.
 
 ## paddle-manga is slow on the CPU
 
-paddle-manga runs on the CPU, as in 0.5.2, but slowly: about 40 s a page on 16
-threads (a Ryzen 7 5800X), where hayai-nova takes about 4 s. Its CPU package
-downloads 3.6 GB of weights (fp32; the same files its GPU packages use) and
-needs about 6 GB of RAM while it reads. The processor's OCR pages and the
+paddle-manga runs on the CPU, as in 0.5.2, but much more slowly than hayai-nova.
+Prefer hayai-nova for everyday CPU reading and add paddle-manga for difficult
+pages. Its CPU package downloads 3.6 GB of weights (fp32; the same files its GPU
+packages use) and needs about 6 GB of RAM while it reads. The processor's OCR pages and the
 admin panel's pools table say so where the CPU is picked for it.
 
 On a machine without a GPU, use hayai-nova (the default) for the library's
@@ -217,6 +238,26 @@ reading as an extra layer and can wait for it, or connect a
   `HSA_OVERRIDE_GFX_VERSION=10.3.0 set`); nothing to configure. A different
   value you set yourself is kept, and `install-ocr` warns about it: unset it
   or set `10.3.0`.
+- The backend also sets `MIOPEN_FIND_MODE=FAST` when the variable is unset
+  (the log says `libtorch backend: MIOPEN_FIND_MODE=FAST`). By default MIOpen, the
+  ROCm library that runs the convolutions, times several methods for every
+  new input shape before it uses one, which makes the first pages of each new
+  page size slow and can make a benchmark on a fresh card put the work on the
+  CPU. `FAST` uses MIOpen's own choice for a new shape at once. Some models
+  read slower this way once the card is warmed up; a value you set yourself
+  (`NORMAL` to search as before) is kept.
+- The backend also sets `GPU_PINNED_MIN_XFER_SIZE=1000000` when the variable is
+  unset or empty (the log says `libtorch backend: GPU_PINNED_MIN_XFER_SIZE=1000000`).
+  The value is in MiB, larger than any copy, so the ROCm runtime copies a model's
+  weights to the card through its own staging buffers instead of locking the
+  program's memory pages and letting the card read them directly. Without it the
+  program could hand those pages back to the system mid-copy: the card stopped with
+  `Memory access fault by GPU node`, the OCR worker restarted, and the volume was read
+  again. A value you set yourself is kept.
+- The backend also sets `ROCPROFILER_REGISTER_ENABLED=0` when the variable is unset or
+  empty. The ROCm build of libtorch carries a profiler that keeps a record of every
+  model ever loaded, which made a long-running OCR worker grow. Set it to `1` to
+  attach a ROCm profiler to the program.
 
 ## `doctor`: "Compiled packages" FAIL
 
@@ -301,6 +342,118 @@ Other load errors:
   libraries.
 - **`built for a newer system: needs GLIBC_2.xx`**: the full build and the
   Linux packs need glibc 2.28 or newer (Debian 11+, Ubuntu 20.04+, RHEL 8+).
+
+## "This server's OCR worker holds X GB of memory"
+
+```text
+This server's OCR worker holds 8.1 GB of memory after 412 min and 96 session(s), more than its limit of 8.0 GB (ocr.worker_memory_mb): it takes no new work, finishes what it is reading, and a new one replaces it
+This server's OCR worker (pid 1234) stopped and gave its memory back
+```
+
+Nothing is wrong. The process that runs the OCR slowly holds more memory while it
+works and gives it back only when it exits, so on a long queue it is replaced now
+and then, always between two volumes. Until the new one can start, the list of
+processors says "Replacing OCR worker" (a library older than this processor says that
+its owner paused it), and the queue goes on by itself after that. `has run 250 sessions in ... min` is the same
+replacement by number of OCR sessions. No volume fails, is lost or is read twice;
+the new process loads the models again, which takes a moment. On a processor the
+lines say `This processor's OCR worker` and name `processor.worker_memory_mb`.
+
+- **It happens every ten minutes or so.** Then nothing leaks: the limit is below what
+  the models in use need (on Windows, and on a Mac, whose graphics chip shares the
+  machine's memory, what they use on the graphics side counts too). Set
+  `ocr.worker_memory_mb` (or `processor.worker_memory_mb`) a few GB above the "holds X GB"
+  of those lines, or `0` for no limit: see [configuration](configuration.md#ocr).
+- **The machine still runs out of memory.** Lower the limit, or run fewer models or
+  OCR jobs at once (`ocr.concurrency`, `processor.max_sessions`).
+- **`did not leave in time: killing it`** after such a line: the process was stuck
+  and was ended; the next one starts as usual. `it was to be replaced and had read all
+  its volumes, but did not close ... in time` is the same, one step earlier.
+- **`old OCR worker (pid 1234) has not left 30 s after it was killed`**: the graphics
+  driver does not let go of the stopped process. The list of processors goes on saying
+  "Replacing OCR worker" and nothing is read there until that process is gone, because a
+  second one beside it could fill the card. Other processors go on with the queue, except
+  for the volumes that machine holds where the queue runs
+  [by volume](ocr-internals.md#by-volume): those wait for it. If the process does not go
+  by itself, restart the machine. Those volumes are also let go when the machine
+  disconnects, is paused by its owner or has its OCR turned off.
+
+## "OCR does not start" at a processor
+
+```text
+This processor's OCR does not start; trying again in 5s
+This processor's OCR cannot start, and will not by itself: install mokuro-bunko again on this machine, or update it. Trying again in 5 min
+```
+
+The processor is connected, but the process that reads the volumes
+(`mokuro-bunko ocr-worker`) does not start. The library's list of processors shows
+"OCR does not start" with the reason, and so does `mokuro-bunko processor status` on the
+machine itself. The library sends it no work meanwhile, and no volume fails for it.
+
+- The lines before it in the processor's log say why. `mokuro-bunko doctor` on that
+  machine checks the OCR backend and the libraries it needs.
+- **`cannot start, and will not by itself`**: the program file is missing, may not be
+  run, or does not know the command (an incomplete or mixed install). Install
+  mokuro-bunko again.
+- The wait goes on when the connection to the library drops meanwhile. To try at once,
+  restart the processor.
+- Once it starts, the processor registers again and takes work. Nothing needs to be
+  restarted.
+
+## "This server's OCR worker stopped unexpectedly"
+
+OCR on this machine runs in a process of its own, which the server starts with
+its OCR and whenever there is a volume or a benchmark to run (on Linux it shows
+as `bunko-ocr` in `ps` and `top`) and which exits a minute after the last one. If it crashes, the
+server log says
+
+```text
+This server's OCR worker stopped unexpectedly (exit status 1): 1 session(s) end as a crash, 0 session(s) end blame-free
+```
+
+(the numbers count OCR sessions, not volumes; `signal 9`, `signal 11`, ... in
+place of the exit status for a signal; `; still exiting 2 s on, it was killed to be
+reaped` when its process took longer to go, as a GPU driver's teardown can),
+usually after the worker's own last lines,
+which the server log shows with their own level and target (a panic or a native
+library's message shows as a warning starting `OCR worker:`). The server keeps
+running. The crash counts against the volume the worker was reading: it is
+listed under **Failed** on the Queue page with `this server's OCR worker stopped
+unexpectedly (...)` and retried with the usual backoff, and the other volumes it
+held go back to the queue. Two sessions in a row that end so without finishing a
+volume stop that generation on this server until the next scan. The next volume
+starts a new worker. A volume that crashes it every time points at the pack, the
+driver or the GPU: run `mokuro-bunko doctor`, and see the sections above.
+
+A session whose models were still loading when the worker died had read no
+volume: its volumes go back to the queue unrecorded and its generation waits
+before it tries again (longer each time it happens again). The same holds when
+the server killed the worker itself (`This server's OCR worker was killed (<why>)`):
+it does so when the worker breaks the protocol, stops reading its input, does
+not leave in time or a cancelled session never ends, and only that last session,
+if it was reading, is counted as a crash. The volumes the other sessions were
+reading are not retried before the next scan (the next library walk, or an
+upload).
+
+On a processor the lines say `This processor's OCR worker`, in the processor's log.
+There a worker that dies while it reads makes the processor disconnect and connect
+again: the library takes the volumes back and blames none of them.
+
+- **`This server's OCR worker stopped while idle (...)`**: it crashed with
+  nothing to do; no volume is affected.
+- **`This server's OCR worker did not start: <why> (<how it ended>)`**: it never
+  got as far as saying what it can run (it crashed while it opened the backend, the
+  configuration could not be read, or `it is version X and this server Y
+  (restart the server)` after the executable was replaced under a running
+  server). `<why>` is what it said, or else its last warning or error; `<how it
+  ended>` is its `exit status` or the `signal` that ended it (`signal 9` is often
+  the out-of-memory killer, `signal 11` a crash in a native library). No volume
+  is blamed: the volumes that waited go back to the queue
+  and their generation waits before it tries again. If the first worker fails
+  to start when this server's OCR starts (with the server, or when OCR on this
+  machine is turned on or restarted), the log says `could not start this
+  server's OCR: <why>; trying again in 30 s while OCR on this machine is on`,
+  and it is retried after 30 s, 2 min, 10 min, then every 30 min.
 
 ## A processor connects but never does any work
 
@@ -393,9 +546,16 @@ card and the queue page's detailed level show each machine's speeds; see
   starting it again.
 - **Automatic update "waiting" for a long time.** It installs only when no OCR
   volume is in flight anywhere (on this server and on remote processors) and no
-  upload is running; new OCR work is held meanwhile. The admin panel's Updates
-  card and the server log say what it waits for. Turning `update.auto` off
-  releases the hold.
+  upload is running; new OCR work and benchmarks are held meanwhile. Then it
+  waits up to 90 s more for this server's OCR worker to exit (it does a minute
+  after its last volume) before it switches the backend pack; no worker starts
+  during the switch. A worker still running after that keeps the pack: nothing
+  is switched and the update is tried again later ("the OCR worker was
+  still running after 90 s"). A processor that updates itself waits for its own
+  OCR worker in the same way. The admin panel's Updates card and the server log
+  say what it waits for. Turning `update.auto` off releases the hold. **Update
+  now** holds new OCR work the same way while it downloads and switches, and
+  lets it go again when it fails.
 - **"The update to X was rolled back: <reason>".** "its OCR backend failed to
   load on this machine": X's backend did not load after the switch, so the
   previous release and its pack came back. "after installing it, this machine

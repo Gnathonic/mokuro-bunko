@@ -13,7 +13,9 @@
 #     quay.io/pypa/manylinux_2_28_x86_64 packaging/manylinux/build.sh full [cpu cu130 rocm7.1]
 #
 # Arguments: `full` (xtask dist, the full archive, with the desktop tray: pure Rust,
-# no GTK) and/or pack variants (xtask torch-pack). Output in $OUT (default dist/). The release workflow runs it as a job
+# no GTK; with WINDOW_BIN=<path> it adds that prebuilt mokuro-bunko-window, Bunko's
+# window, built where WebKitGTK 4.1 exists: not in this image) and/or pack variants
+# (xtask torch-pack). Output in $OUT (default dist/). The release workflow runs it as a job
 # `container:`; it needs network access (rustup, crates, libtorch, nasm).
 set -eu
 
@@ -24,9 +26,13 @@ TARGET=x86_64-unknown-linux-gnu
 if ! command -v nasm >/dev/null 2>&1; then
 	dnf -y -q install nasm || yum -y -q install nasm
 fi
+# The same Rust as every workflow, not `stable`: see the note in .github/workflows/ci.yml
+# (Cargo 1.100 and ort-sys 2.0.0-rc.13).
+RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
 if ! command -v cargo >/dev/null 2>&1; then
 	if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
-		curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+		curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
+			--default-toolchain "$RUST_TOOLCHAIN"
 	fi
 	PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 	export PATH
@@ -45,7 +51,8 @@ LOCKED="${LOCKED:---locked}"
 for what in "$@"; do
 	case "$what" in
 	full)
-		cargo run --release ${LOCKED:+"$LOCKED"} -p xtask -- dist ${LOCKED:+"$LOCKED"} --target "$TARGET" --flavor full --out "$OUT"
+		cargo run --release ${LOCKED:+"$LOCKED"} -p xtask -- dist ${LOCKED:+"$LOCKED"} --target "$TARGET" --flavor full --out "$OUT" \
+			${WINDOW_BIN:+--window-bin "$WINDOW_BIN"}
 		;;
 	vulkan)
 		# The Vulkan backend pack (docs/rust-port/VULKAN.md): a static ncnn, then the pack.

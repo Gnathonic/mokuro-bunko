@@ -25,6 +25,11 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("could not write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("invalid YAML in {path}: {message}")]
     Yaml { path: PathBuf, message: String },
 }
@@ -96,13 +101,28 @@ pub const QUEUE_DISPLAY_LEVELS: &[&str] = &["minimal", "normal", "detailed"];
 /// `ocr.backend`: which devices local OCR may use and so which backend pack
 /// `install-ocr` and the Docker images fetch (`cuda`: NVIDIA, `rocm`: AMD, `cpu`, `auto`:
 /// the hardware decides; `vulkan`: any GPU with a Vulkan driver through the Vulkan pack;
-/// `skip`: no local OCR). `webgpu`, `directml`, `coreml` are the unreleased ONNX Runtime
-/// providers.
+/// `skip`: no local OCR). `directml`, `coreml` are the unreleased ONNX Runtime
+/// providers. `webgpu` ([`WEBGPU_GONE`]) is still accepted and read as `vulkan`.
 pub const OCR_BACKENDS: &[&str] = &[
     "auto", "cuda", "rocm", "vulkan", "webgpu", "directml", "coreml", "cpu", "skip",
 ];
-/// The Vulkan pack's runtimes (`ocr.vulkan_backends`), in the default order.
-pub const VULKAN_RUNTIMES: &[&str] = &["ncnn", "webgpu"];
+/// The WebGPU runtime is gone since 0.8.0-beta.3: a configuration that still names it loads, with
+/// `ocr.backend: webgpu` read as `vulkan`, and this line logged.
+pub const WEBGPU_GONE: &str = "WebGPU is no longer an OCR runtime (removed in 0.8.0-beta.3): reading it as the Vulkan route (ncnn)";
+/// `ocr.vulkan_backends` (`MOKURO_OCR_VULKAN_BACKENDS`) is gone since 0.8.0-beta.3: the Vulkan pack
+/// has one runtime. A file that still carries it loads, the key ignored and this line
+/// logged; setting it says so.
+pub const VULKAN_BACKENDS_GONE: &str = "ocr.vulkan_backends is no longer used (since 0.8.0-beta.3 the Vulkan pack runs ncnn only): ignored";
+
+/// `ocr.backend` with the retired `webgpu` read as `vulkan`; true when it was.
+pub fn backend_without_webgpu(backend: &str) -> (String, bool) {
+    if backend.trim().eq_ignore_ascii_case("webgpu") {
+        ("vulkan".into(), true)
+    } else {
+        (backend.to_string(), false)
+    }
+}
+
 pub const DYNDNS_PROVIDERS: &[&str] = &["duckdns", "generic"];
 pub const MAX_OCR_CONCURRENCY: u32 = 8;
 
@@ -199,6 +219,7 @@ impl Default for CorsConfig {
             enabled: true,
             allowed_origins: vec![
                 "https://reader.mokuro.app".into(),
+                "https://mokuro-reader-tan.vercel.app".into(),
                 "http://localhost:5173".into(),
                 "http://localhost:*".into(),
                 "http://127.0.0.1:*".into(),
@@ -244,6 +265,12 @@ pub struct SslConfig {
 pub struct AdminConfig {
     pub enabled: bool,
     pub path: String,
+    /// New in 0.8: the desktop app shows this server's setup and admin pages in its own
+    /// window, through its private control channel, and the network port serves none of
+    /// them; while readers are not served (or no admin account exists yet) the server
+    /// opens no network port at all. Written by the desktop app when it makes a library
+    /// server; no environment variable sets it (a container has no desktop app).
+    pub in_app: bool,
 }
 
 impl Default for AdminConfig {
@@ -251,6 +278,7 @@ impl Default for AdminConfig {
         Self {
             enabled: true,
             path: "/_admin".into(),
+            in_app: false,
         }
     }
 }
@@ -374,6 +402,30 @@ pub fn parse_queue_order(value: Option<&str>) -> Result<Option<QueueOrder>, Conf
     })
 }
 
+/// The least `ocr.worker_memory_mb` may be (but for 0): no OCR runs in less, and a
+/// number this small was meant as gigabytes.
+pub const WORKER_MEMORY_MIN_MB: u64 = 1024;
+
+/// `ocr.worker_memory_mb` as written: unset, empty or `auto` is None (from the machine's
+/// memory), 0 is no limit.
+pub fn parse_worker_memory_mb(value: Option<&str>) -> Result<Option<u64>, ConfigError> {
+    let Some(v) = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "auto")
+    else {
+        return Ok(None);
+    };
+    v.parse::<u64>()
+        .ok()
+        .filter(|mb| *mb == 0 || (WORKER_MEMORY_MIN_MB..=u64::from(u32::MAX)).contains(mb))
+        .map(Some)
+        .ok_or_else(|| {
+            invalid(format!(
+                "Invalid ocr.worker_memory_mb: {v} (expected auto, a number of megabytes from {WORKER_MEMORY_MIN_MB}, or 0 for no limit)"
+            ))
+        })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrConfig {
     pub backend: String,
@@ -384,11 +436,21 @@ pub struct OcrConfig {
     pub autobench: bool,
     pub generations: Vec<Generation>,
     pub upgrade: UpgradeConfig,
-    /// The Vulkan pack's runtimes in order of preference (docs/rust-port/VULKAN.md).
-    pub vulkan_backends: Vec<String>,
     /// `ocr.queue_order` as configured; None: by volume on a MEGA library, else by
     /// generation ([`Config::queue_order`]).
     pub queue_order: Option<QueueOrder>,
+    /// `ocr.preset`: the preset the generations list was made from (a
+    /// [`crate::presets::PRESETS`] id), or `custom` for a list edited by hand.
+    pub preset: String,
+    /// `ocr.install_from` (`MOKURO_OCR_INSTALL_FROM`): a folder every automatic install
+    /// takes the backend pack from, as `install-ocr --from` does, instead of the
+    /// published release (a host without internet, a build that is not published).
+    /// Empty: the release.
+    pub install_from: String,
+    /// `ocr.worker_memory_mb`: how much memory this server's OCR worker may hold before
+    /// a new one replaces it, between two volumes. None: from the machine's memory; 0:
+    /// no limit.
+    pub worker_memory_mb: Option<u64>,
 }
 
 impl Default for OcrConfig {
@@ -402,8 +464,10 @@ impl Default for OcrConfig {
             autobench: true,
             generations: generations::default_generations(),
             upgrade: UpgradeConfig::default(),
-            vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
             queue_order: None,
+            preset: crate::presets::DEFAULT_PRESET.to_string(),
+            install_from: String::new(),
+            worker_memory_mb: None,
         }
     }
 }
@@ -441,7 +505,8 @@ pub struct UpdateConfig {
     /// Release manifest URL (override for mirrors/testing).
     pub manifest_url: String,
     /// Install a newer release on the channel by itself, at a quiet moment, and
-    /// restart (self-managed installs only; opt-in).
+    /// restart. On by default; only self-managed installs act on it (Docker images
+    /// and package-managed installs update from outside and ignore it).
     pub auto: bool,
     /// The ed25519 key (base64) releases are checked against, for a fork or a test
     /// release; empty: the key compiled into this build. Read from the config FILE only:
@@ -457,7 +522,7 @@ impl Default for UpdateConfig {
             manifest_url:
                 "https://github.com/Gnathonic/mokuro-bunko/releases/latest/download/release.json"
                     .into(),
-            auto: false,
+            auto: true,
             public_key: String::new(),
         }
     }
@@ -604,6 +669,9 @@ pub struct OAuthOverrides {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LibraryConfig {
     pub backend: LibraryBackend,
+    /// The wizard signed out. Do not remount a saved path or external account
+    /// until the administrator explicitly connects a library.
+    pub disconnected: bool,
     /// The library folder in the cloud account.
     pub folder: String,
     pub webdav: WebDavLibraryConfig,
@@ -616,10 +684,14 @@ pub struct LibraryConfig {
     /// no HTTP call changes it. The CLI, the desktop app and a browser on the server
     /// itself are not held to it.
     pub folder_roots: Vec<PathBuf>,
-    pub cache_mb: u32,
-    pub spool_gb: u32,
-    pub outbox_hold_mb: u32,
-    pub outbox_max_gb: u32,
+    /// The disk budgets of a cloud library's store (`None`: not set, sized to the
+    /// disk by the store: the smaller of the former default and a share of the
+    /// filesystem). A value equal to the former default ([`FORMER_DEFAULTS`]) reads
+    /// as not set: 0.8 betas wrote all four into every cloud library's file.
+    pub cache_mb: Option<u32>,
+    pub spool_gb: Option<u32>,
+    pub outbox_hold_mb: Option<u32>,
+    pub outbox_max_gb: Option<u32>,
     pub quiet_s: u32,
     pub poll: PollConfig,
     pub drive_background_units_per_min: u32,
@@ -636,14 +708,15 @@ impl Default for LibraryConfig {
     fn default() -> Self {
         Self {
             backend: LibraryBackend::Local,
+            disconnected: false,
             folder: "mokuro-reader".into(),
             webdav: WebDavLibraryConfig::default(),
             path: None,
             folder_roots: Vec::new(),
-            cache_mb: 1024,
-            spool_gb: 4,
-            outbox_hold_mb: 2048,
-            outbox_max_gb: 8,
+            cache_mb: None,
+            spool_gb: None,
+            outbox_hold_mb: None,
+            outbox_max_gb: None,
             quiet_s: 120,
             poll: PollConfig::default(),
             drive_background_units_per_min: 20000,
@@ -654,6 +727,34 @@ impl Default for LibraryConfig {
             oauth: OAuthOverrides::default(),
         }
     }
+}
+
+/// The budgets' defaults before they were sized to the disk: `(key, value)`. Every
+/// 0.8 beta wrote these into a cloud library's `config.yaml`, chosen or not, so a
+/// value equal to one reads as not set (write any other number to pin it).
+pub const FORMER_DEFAULTS: [(&str, u32); 4] = [
+    ("cache_mb", 1024),
+    ("spool_gb", 4),
+    ("outbox_hold_mb", 2048),
+    ("outbox_max_gb", 8),
+];
+
+/// `v` unless it is `key`'s former default ([`FORMER_DEFAULTS`]).
+fn unless_former_default(key: &str, v: Option<u32>) -> Option<u32> {
+    v.filter(|v| !is_former_default(key, *v))
+}
+
+/// Whether `v` is `key`'s former default (`key`: `cache_mb`, `spool_gb`, ... or its
+/// dotted `storage.library.` form): setting it means "sized to the disk".
+pub fn is_former_default(key: &str, v: u32) -> bool {
+    let key = key.strip_prefix("storage.library.").unwrap_or(key);
+    FORMER_DEFAULTS.contains(&(key, v))
+}
+
+/// The value to recommend for `key` when at least `v` is needed: `v`, or the next
+/// whole step up when `v` is the former default (which would read as not set).
+pub fn settable(key: &str, v: u32) -> u32 {
+    if is_former_default(key, v) { v + 1 } else { v }
 }
 
 /// The `storage.library` variables, beside the dotted keys they set.
@@ -695,6 +796,7 @@ impl LibraryConfig {
             l.backend = parse_backend(&value_text(raw))?;
         }
         l.folder = get_str(&m, "folder", &d.folder);
+        l.disconnected = get_bool(&m, SEC, "disconnected", false)?;
         let webdav = section(&m, "webdav")?;
         if webdav.contains_key("password") {
             return Err(invalid(WEBDAV_PASSWORD_REFUSED));
@@ -712,10 +814,13 @@ impl LibraryConfig {
                 .map(PathBuf::from)
                 .collect(),
         };
-        l.cache_mb = get_positive(&m, SEC, "cache_mb", d.cache_mb)?;
-        l.spool_gb = get_positive(&m, SEC, "spool_gb", d.spool_gb)?;
-        l.outbox_hold_mb = get_positive(&m, SEC, "outbox_hold_mb", d.outbox_hold_mb)?;
-        l.outbox_max_gb = get_positive(&m, SEC, "outbox_max_gb", d.outbox_max_gb)?;
+        let budget = |key: &str| -> Result<Option<u32>, ConfigError> {
+            Ok(unless_former_default(key, get_opt_positive(&m, SEC, key)?))
+        };
+        l.cache_mb = budget("cache_mb")?;
+        l.spool_gb = budget("spool_gb")?;
+        l.outbox_hold_mb = budget("outbox_hold_mb")?;
+        l.outbox_max_gb = budget("outbox_max_gb")?;
         l.quiet_s = get_positive(&m, SEC, "quiet_s", d.quiet_s)?;
         let poll = section(&m, "poll")?;
         l.poll.active_s = get_opt_positive(&poll, "storage.library.poll", "active_s")?;
@@ -749,6 +854,7 @@ impl LibraryConfig {
             m,
             &[
                 "backend",
+                "disconnected",
                 "folder",
                 "webdav",
                 "path",
@@ -851,10 +957,11 @@ impl LibraryConfig {
                 "storage.library.backend: webdav needs storage.library.webdav.url (MOKURO_WEBDAV_URL)",
             ));
         }
-        if u64::from(self.outbox_hold_mb) > u64::from(self.outbox_max_gb) * 1024 {
+        if let (Some(hold), Some(max)) = (self.outbox_hold_mb, self.outbox_max_gb)
+            && u64::from(hold) > u64::from(max) * 1024
+        {
             return Err(invalid(format!(
-                "storage.library.outbox_hold_mb ({} MB) must not exceed storage.library.outbox_max_gb ({} GB)",
-                self.outbox_hold_mb, self.outbox_max_gb
+                "storage.library.outbox_hold_mb ({hold} MB) must not exceed storage.library.outbox_max_gb ({max} GB)"
             )));
         }
         let g = &self.oauth.google;
@@ -894,7 +1001,7 @@ impl LibraryConfig {
     }
 
     fn to_value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "backend": self.backend.as_str(),
             "folder": self.folder,
             "webdav": {
@@ -928,7 +1035,19 @@ impl LibraryConfig {
                 },
                 "microsoft": {"client_id": self.oauth.microsoft.client_id},
             },
-        })
+        });
+        if self.disconnected {
+            value["disconnected"] = json!(true);
+        }
+        // A budget that is not set is not written: the store sizes it to the disk.
+        if let Some(obj) = value.as_object_mut() {
+            for (key, _) in FORMER_DEFAULTS {
+                if obj.get(key).is_some_and(Value::is_null) {
+                    obj.remove(key);
+                }
+            }
+        }
+        value
     }
 
     /// One `storage.library.<field>` from its string form (`null` or empty clears an
@@ -962,10 +1081,10 @@ impl LibraryConfig {
             "webdav.password" => return Err(invalid(WEBDAV_PASSWORD_REFUSED)),
             "path" => self.path = opt().map(PathBuf::from),
             "folder_roots" => self.folder_roots = split_roots(value),
-            "cache_mb" => self.cache_mb = pos()?,
-            "spool_gb" => self.spool_gb = pos()?,
-            "outbox_hold_mb" => self.outbox_hold_mb = pos()?,
-            "outbox_max_gb" => self.outbox_max_gb = pos()?,
+            "cache_mb" => self.cache_mb = unless_former_default(field, opt_pos()?),
+            "spool_gb" => self.spool_gb = unless_former_default(field, opt_pos()?),
+            "outbox_hold_mb" => self.outbox_hold_mb = unless_former_default(field, opt_pos()?),
+            "outbox_max_gb" => self.outbox_max_gb = unless_former_default(field, opt_pos()?),
             "quiet_s" => self.quiet_s = pos()?,
             "poll.active_s" => self.poll.active_s = opt_pos()?,
             "poll.idle_s" => self.poll.idle_s = opt_pos()?,
@@ -1407,7 +1526,8 @@ impl Config {
         let s = section(data, "admin")?;
         c.admin.enabled = get_bool(&s, "admin", "enabled", true)?;
         c.admin.path = get_str(&s, "path", "/_admin");
-        let admin_extra = leftovers(s, &["enabled", "path"]);
+        c.admin.in_app = get_bool(&s, "admin", "in_app", false)?;
+        let admin_extra = leftovers(s, &["enabled", "path", "in_app"]);
 
         let s = section(data, "catalog")?;
         c.catalog.enabled = get_bool(&s, "catalog", "enabled", false)?;
@@ -1456,7 +1576,8 @@ impl Config {
 
         let s = section(data, "ocr")?;
         reject_retired_ocr_keys(&s)?;
-        c.ocr.backend = get_str(&s, "backend", "auto");
+        let (backend, webgpu) = backend_without_webgpu(&get_str(&s, "backend", "auto"));
+        c.ocr.backend = backend;
         c.ocr.poll_interval = get_int(&s, "ocr", "poll_interval", 30)?.max(0) as u32;
         c.ocr.concurrency = validate_concurrency(get_int(&s, "ocr", "concurrency", 1)?)?;
         c.ocr.sessions = get_bool(&s, "ocr", "sessions", true)?;
@@ -1474,13 +1595,34 @@ impl Config {
                 &UpgradeConfig::default().replace,
             )?;
         }
-        c.ocr.vulkan_backends = get_list(
-            &s,
-            "ocr",
-            "vulkan_backends",
-            &OcrConfig::default().vulkan_backends,
-        )?;
+        if webgpu {
+            c.warnings.push(WEBGPU_GONE.to_string());
+        }
+        // Read by nothing since 0.8.0-beta.3, whatever it says; never written again.
+        if s.contains_key("vulkan_backends") {
+            c.warnings.push(VULKAN_BACKENDS_GONE.to_string());
+        }
         c.ocr.queue_order = parse_queue_order(get_opt_str(&s, "queue_order").as_deref())?;
+        c.ocr.preset = match get_opt_str(&s, "preset").filter(|v| !v.trim().is_empty()) {
+            None => crate::presets::infer_preset(&c.ocr.generations).to_string(),
+            Some(v) => {
+                let id = crate::presets::parse_preset_id(&v).map_err(invalid)?;
+                let now = crate::presets::effective_preset(id, &c.ocr.generations);
+                if now != id && id != crate::presets::CUSTOM {
+                    c.warnings.push(format!(
+                        "ocr.preset is {id}, but ocr.generations was edited by hand since: the list is custom now"
+                    ));
+                }
+                if id == crate::presets::CUSTOM {
+                    crate::presets::CUSTOM.to_string()
+                } else {
+                    now.to_string()
+                }
+            }
+        };
+        c.ocr.install_from = get_str(&s, "install_from", "").trim().to_string();
+        c.ocr.worker_memory_mb =
+            parse_worker_memory_mb(get_opt_str(&s, "worker_memory_mb").as_deref())?;
         c.ocr.validate()?;
         let ocr_extra = leftovers(
             s,
@@ -1495,6 +1637,9 @@ impl Config {
                 "upgrade",
                 "vulkan_backends",
                 "queue_order",
+                "preset",
+                "install_from",
+                "worker_memory_mb",
             ],
         );
 
@@ -1522,7 +1667,9 @@ impl Config {
         c.update.check = get_bool(&s, "update", "check", true)?;
         c.update.channel = get_str(&s, "channel", "auto");
         c.update.manifest_url = get_str(&s, "manifest_url", &UpdateConfig::default().manifest_url);
-        c.update.auto = get_bool(&s, "update", "auto", false)?;
+        // On unless the file says off. A file that turns update checks off and says
+        // nothing about `auto` stays quiet: it keeps `auto` off too.
+        c.update.auto = get_bool(&s, "update", "auto", c.update.check)?;
         c.update.public_key = get_str(&s, "public_key", "");
         let update_extra = leftovers(
             s,
@@ -1576,6 +1723,40 @@ impl Config {
             }
         }
         Ok(c)
+    }
+
+    /// `ocr.preset` set from the command line or the environment: the generations list
+    /// becomes the preset's ([`crate::presets::apply_preset`], starting order; once
+    /// every layer is measured the server runs them fastest first without rewriting the
+    /// list). A preset that is already in place changes
+    /// nothing. One that would move the primary to another row is refused: the admin
+    /// panel says what that changes and asks first.
+    pub fn set_preset(&mut self, value: &str) -> Result<(), ConfigError> {
+        use crate::presets;
+        let id = presets::parse_preset_id(value).map_err(invalid)?;
+        let Some(p) = presets::preset(id) else {
+            self.ocr.preset = presets::CUSTOM.to_string();
+            return Ok(());
+        };
+        if self.ocr.preset == id && presets::list_matches(p, &self.ocr.generations) {
+            return Ok(());
+        }
+        let plan = presets::apply_preset(p, &self.ocr.generations);
+        if let Some(change) = &plan.primary_change {
+            let from = change
+                .from
+                .as_deref()
+                .and_then(|f| self.ocr.generations.iter().find(|g| g.id == f))
+                .map_or_else(|| "none".to_string(), |g| format!("'{}'", g.name));
+            let engine = p.layers[0];
+            return Err(invalid(format!(
+                "ocr.preset {id} makes {engine} the primary generation in place of {from}; choose the preset \
+                 in the admin panel (OCR), which says what that changes and asks first"
+            )));
+        }
+        self.ocr.generations = plan.rows;
+        self.ocr.preset = id.to_string();
+        Ok(())
     }
 
     fn apply_parsed_generations(&mut self, parsed: ParsedGenerations) {
@@ -1663,6 +1844,9 @@ impl Config {
                 json!({"enabled": self.admin.enabled, "path": self.admin.path}),
             ),
         );
+        if self.admin.in_app {
+            out["admin"]["in_app"] = json!(true);
+        }
         out.insert(
             "catalog".into(),
             merge(
@@ -1706,11 +1890,18 @@ impl Config {
             "autobench": self.ocr.autobench,
             "generations": self.ocr.generations.iter().map(Generation::to_value).collect::<Vec<_>>(),
         });
-        if self.ocr.vulkan_backends != OcrConfig::default().vulkan_backends {
-            ocr["vulkan_backends"] = json!(self.ocr.vulkan_backends);
-        }
         if let Some(order) = self.ocr.queue_order {
             ocr["queue_order"] = json!(order.as_str());
+        }
+        if !self.ocr.install_from.is_empty() {
+            ocr["install_from"] = json!(self.ocr.install_from);
+        }
+        if let Some(mb) = self.ocr.worker_memory_mb {
+            ocr["worker_memory_mb"] = json!(mb);
+        }
+        // Written only when a config without it would not read the same.
+        if self.ocr.preset != crate::presets::infer_preset(&self.ocr.generations) {
+            ocr["preset"] = json!(self.ocr.preset);
         }
         if self.ocr.upgrade != UpgradeConfig::default() {
             ocr["upgrade"] =
@@ -1872,7 +2063,11 @@ impl Config {
                 if !OCR_BACKENDS.contains(&value) {
                     return Err(invalid(format!("Invalid OCR backend: {value}")));
                 }
-                self.ocr.backend = value.to_string();
+                let (backend, webgpu) = backend_without_webgpu(value);
+                if webgpu {
+                    self.warnings.push(WEBGPU_GONE.to_string());
+                }
+                self.ocr.backend = backend;
             }
             "ocr.poll_interval" => {
                 let v = i()?;
@@ -1885,15 +2080,17 @@ impl Config {
             "ocr.sessions" => self.ocr.sessions = b()?,
             "ocr.local_processing" => self.ocr.local_processing = b()?,
             "ocr.autobench" => self.ocr.autobench = b()?,
-            "ocr.vulkan_backends" => {
-                let list = split_list(value);
-                validate_vulkan_backends(&list)?;
-                self.ocr.vulkan_backends = list;
-            }
+            "ocr.vulkan_backends" => return Err(invalid(VULKAN_BACKENDS_GONE)),
             "ocr.queue_order" => self.ocr.queue_order = parse_queue_order(Some(value))?,
             "ocr.generations" => {
                 let parsed = generations::parse_generation_list(&Value::String(value.to_string()))?;
                 self.apply_parsed_generations(parsed);
+                self.ocr.preset = crate::presets::infer_preset(&self.ocr.generations).to_string();
+            }
+            "ocr.preset" => self.set_preset(value)?,
+            "ocr.install_from" => self.ocr.install_from = value.trim().to_string(),
+            "ocr.worker_memory_mb" => {
+                self.ocr.worker_memory_mb = parse_worker_memory_mb(Some(value))?;
             }
             "dyndns.enabled" => self.dyndns.enabled = b()?,
             "dyndns.provider" => {
@@ -1975,9 +2172,11 @@ impl Config {
         "ocr.sessions",
         "ocr.local_processing",
         "ocr.autobench",
-        "ocr.vulkan_backends",
         "ocr.queue_order",
         "ocr.generations",
+        "ocr.preset",
+        "ocr.install_from",
+        "ocr.worker_memory_mb",
         "dyndns.enabled",
         "dyndns.provider",
         "dyndns.token",
@@ -2029,12 +2228,26 @@ impl Config {
                 retired.join(", ")
             )));
         }
+        if env("MOKURO_OCR_VULKAN_BACKENDS").is_some() {
+            self.warnings.push(format!(
+                "MOKURO_OCR_VULKAN_BACKENDS: {VULKAN_BACKENDS_GONE}"
+            ));
+        }
         for key in Self::KEYS {
             let name = format!("MOKURO_{}", key.replace('.', "_").to_uppercase());
             if let Some(v) = env(&name) {
                 self.set_by_dotted_key(key, &v)
                     .map_err(|e| invalid(format!("{name}: {e}")))?;
             }
+        }
+        // `MOKURO_UPDATE_CHECK=false` stops automatic updates too (they check by
+        // themselves) unless `MOKURO_UPDATE_AUTO` says otherwise: what the environment
+        // says about a deployment wins over the file's default.
+        if env("MOKURO_UPDATE_CHECK").is_some()
+            && env("MOKURO_UPDATE_AUTO").is_none()
+            && !self.update.check
+        {
+            self.update.auto = false;
         }
         for (name, key) in [
             ("MOKURO_HOST", "server.host"),
@@ -2129,13 +2342,12 @@ impl OcrConfig {
                 self.poll_interval
             )));
         }
-        validate_vulkan_backends(&self.vulkan_backends)?;
         Ok(())
     }
 
     /// The backend the engines get: `rocm` is the AMD path again in 0.7 (libtorch's
-    /// ROCm build in the `rocm7.1` pack), not an alias of WebGPU as in the ONNX-only
-    /// design, which made `ocr.backend: rocm` hide the AMD GPU.
+    /// ROCm build in the `rocm7.1` pack), not an alias of an ONNX Runtime provider as in
+    /// the ONNX-only design, which made `ocr.backend: rocm` hide the AMD GPU.
     pub fn effective_backend(&self) -> &str {
         &self.backend
     }
@@ -2168,28 +2380,6 @@ fn validate_concurrency(slots: i64) -> Result<u32, ConfigError> {
         )));
     }
     Ok(slots as u32)
-}
-
-/// `ocr.vulkan_backends`: one or more of [`VULKAN_RUNTIMES`], each once.
-pub fn validate_vulkan_backends(list: &[String]) -> Result<(), ConfigError> {
-    if list.is_empty() {
-        return Err(invalid(format!(
-            "ocr.vulkan_backends: name at least one of {}",
-            VULKAN_RUNTIMES.join(", ")
-        )));
-    }
-    for (i, r) in list.iter().enumerate() {
-        if !VULKAN_RUNTIMES.contains(&r.as_str()) {
-            return Err(invalid(format!(
-                "ocr.vulkan_backends: unknown runtime {r} (expected {})",
-                VULKAN_RUNTIMES.join(", ")
-            )));
-        }
-        if list[..i].contains(r) {
-            return Err(invalid(format!("ocr.vulkan_backends: {r} is listed twice")));
-        }
-    }
-    Ok(())
 }
 
 pub fn validate_trusted_proxies(list: &[String]) -> Result<(), ConfigError> {
@@ -2268,17 +2458,17 @@ pub fn save_config(config: &Config, path: Option<&Path>) -> Result<(), ConfigErr
         .map(Path::to_path_buf)
         .unwrap_or_else(storage::default_config_path);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
             path: parent.to_path_buf(),
             source,
         })?;
     }
     let tmp = path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, config.to_yaml()).map_err(|source| ConfigError::Io {
+    std::fs::write(&tmp, config.to_yaml()).map_err(|source| ConfigError::Write {
         path: tmp.clone(),
         source,
     })?;
-    std::fs::rename(&tmp, &path).map_err(|source| ConfigError::Io {
+    std::fs::rename(&tmp, &path).map_err(|source| ConfigError::Write {
         path: path.clone(),
         source,
     })?;
@@ -2291,6 +2481,132 @@ mod tests {
 
     fn yaml(s: &str) -> Value {
         serde_yaml_ng::from_str(s).unwrap()
+    }
+
+    /// WebGPU is gone (0.8.0-beta.3): a file that names it still loads, reads it as the Vulkan
+    /// route and says so once; `set_by_dotted_key` does the same.
+    #[test]
+    fn a_config_that_names_webgpu_loads_as_the_vulkan_route() {
+        let gone = |c: &Config| c.warnings.iter().filter(|w| *w == WEBGPU_GONE).count();
+        let c = Config::from_value(&yaml("ocr: {backend: webgpu}")).unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(gone(&c), 1);
+        let c = Config::from_value(&Value::Null).unwrap();
+        assert_eq!(gone(&c), 0);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.set_by_dotted_key("ocr.backend", "webgpu").unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(gone(&c), 1);
+    }
+
+    /// `ocr.vulkan_backends` is gone (0.8.0-beta.3): whatever a file says there, it loads, the key
+    /// is ignored with one line and never written back; the environment says the same,
+    /// and setting it is refused with that line.
+    #[test]
+    fn a_config_that_still_has_vulkan_backends_loads_and_ignores_it() {
+        let gone = |c: &Config| {
+            c.warnings
+                .iter()
+                .filter(|w| w.contains(VULKAN_BACKENDS_GONE))
+                .count()
+        };
+        for v in [
+            "[webgpu, ncnn]",
+            "[webgpu]",
+            "[ncnn]",
+            "[nonsense]",
+            "[]",
+            "ncnn",
+        ] {
+            let c = Config::from_value(&yaml(&format!("ocr: {{vulkan_backends: {v}}}")))
+                .unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(gone(&c), 1, "{v}");
+            assert!(
+                !c.to_value()["ocr"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("vulkan_backends")
+            );
+        }
+        let c =
+            Config::from_value(&yaml("ocr: {backend: webgpu, vulkan_backends: [webgpu]}")).unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(gone(&c), 1);
+        assert_eq!(gone(&Config::from_value(&Value::Null).unwrap()), 0);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        let err = c
+            .set_by_dotted_key("ocr.vulkan_backends", "ncnn")
+            .unwrap_err();
+        assert!(err.to_string().contains("no longer used"), "{err}");
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(|k| (k == "MOKURO_OCR_VULKAN_BACKENDS").then(|| "webgpu".into()))
+            .unwrap();
+        assert_eq!(gone(&c), 1);
+    }
+
+    /// The setup page's default changes no server that is already set up: a mode in the
+    /// file or the environment stays, and with neither it is `self` as before.
+    #[test]
+    fn a_named_registration_mode_is_kept() {
+        for in_file in REGISTRATION_MODES {
+            let file = yaml(&format!("registration: {{mode: {in_file}}}"));
+            let c = Config::from_value(&file).unwrap();
+            assert_eq!(c.registration.mode, *in_file);
+            for named in REGISTRATION_MODES {
+                let mut c = Config::from_value(&file).unwrap();
+                c.apply_env_overrides(|k| {
+                    (k == "MOKURO_REGISTRATION_MODE").then(|| named.to_string())
+                })
+                .unwrap();
+                assert_eq!(c.registration.mode, *named, "over {in_file}");
+            }
+        }
+        let c = Config::from_value(&yaml("server: {port: 8080}")).unwrap();
+        assert_eq!(c.registration.mode, "self");
+    }
+
+    /// The sample compose files leave sign-up to the images, which close it, and name
+    /// the four values.
+    #[test]
+    fn the_sample_compose_files_leave_sign_up_closed() {
+        const NAME: &str = "MOKURO_REGISTRATION_MODE";
+        for (sample, image) in [
+            (
+                include_str!("../../../deploy/docker-compose.yml"),
+                include_str!("../../../deploy/docker/Dockerfile"),
+            ),
+            (
+                include_str!("../../../deploy/docker-compose.lite.yml"),
+                include_str!("../../../deploy/docker/Dockerfile.lite"),
+            ),
+        ] {
+            let sample_yaml = yaml(sample);
+            let set = sample_yaml["services"]["mokuro-bunko"]["environment"]
+                .as_array()
+                .expect("a list of variables");
+            assert!(!set.is_empty());
+            assert!(
+                set.iter().all(|v| !v.as_str().unwrap().starts_with(NAME)),
+                "{set:?}"
+            );
+            assert!(image.contains(&format!("{NAME}=\"disabled\"")));
+            let comment = sample
+                .split_once(&format!("# - {NAME}="))
+                .expect("the variable, commented out")
+                .0
+                .rsplit_once("\n      - ")
+                .unwrap()
+                .1;
+            for mode in REGISTRATION_MODES {
+                assert!(comment.contains(&format!("`{mode}`")), "{mode}: {comment}");
+            }
+            // An older copy set `self`: without its line the image's value applies.
+            assert!(
+                comment.contains("Upgrading from an older copy")
+                    && comment.contains("sign-up closes, even if config.yaml says `self`"),
+                "{comment}"
+            );
+        }
     }
 
     #[test]
@@ -2307,6 +2623,110 @@ mod tests {
         assert_eq!(UpdateConfig::default().channel, "auto");
         let pinned = Config::from_value(&yaml("update: {channel: stable}")).unwrap();
         assert_eq!(pinned.update.channel, "stable");
+    }
+
+    #[test]
+    fn explicit_cors_origins_replace_the_reader_defaults() {
+        let c = Config::from_value(&yaml(
+            "cors: {allowed_origins: ['https://reader.mokuro.app']}",
+        ))
+        .unwrap();
+        assert!(c.cors.is_origin_allowed("https://reader.mokuro.app"));
+        assert!(
+            !c.cors
+                .is_origin_allowed("https://mokuro-reader-tan.vercel.app")
+        );
+    }
+
+    /// `MOKURO_UPDATE_CHECK=false` stops automatic updates as the file's `check:
+    /// false` does, unless `MOKURO_UPDATE_AUTO` sets them.
+    #[test]
+    fn the_environment_turning_checks_off_turns_automatic_updates_off() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[("MOKURO_UPDATE_CHECK", "false")]))
+            .unwrap();
+        assert!(!c.update.check);
+        assert!(!c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[
+            ("MOKURO_UPDATE_CHECK", "false"),
+            ("MOKURO_UPDATE_AUTO", "true"),
+        ]))
+        .unwrap();
+        assert!(c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[("MOKURO_UPDATE_CHECK", "true")]))
+            .unwrap();
+        assert!(c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[])).unwrap();
+        assert!(c.update.auto);
+    }
+
+    #[test]
+    fn automatic_updates_are_on_unless_the_file_says_off() {
+        // A config with no `update.auto` (written by 0.7 or an earlier 0.8 build) is on.
+        assert!(UpdateConfig::default().auto);
+        assert!(Config::from_value(&Value::Null).unwrap().update.auto);
+        assert!(
+            Config::from_value(&yaml("update: {channel: stable}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        // Update checks turned off, `auto` not mentioned: nothing contacts the release
+        // server, so `auto` stays off with it.
+        assert!(
+            !Config::from_value(&yaml("update: {check: false}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        assert!(
+            Config::from_value(&yaml("update: {check: false, auto: true}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        // A config that sets it keeps what it says.
+        assert!(
+            !Config::from_value(&yaml("update: {auto: false}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        assert!(
+            Config::from_value(&yaml("update: {auto: true}"))
+                .unwrap()
+                .update
+                .auto
+        );
+    }
+
+    #[test]
+    fn turning_automatic_updates_off_is_written_and_read_back() {
+        // Off differs from the default, so `auto: false` is written and survives a reload.
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.update.auto = false;
+        let back = Config::from_value(&c.to_value()).unwrap();
+        assert!(!back.update.auto);
+        assert_eq!(c.to_value()["update"]["auto"], json!(false));
+        // On round-trips as on, whether the section is written or left out.
+        c.update.auto = true;
+        assert!(Config::from_value(&c.to_value()).unwrap().update.auto);
+        // `config set` turns it off and on again.
+        c.set_by_dotted_key("update.auto", "false").unwrap();
+        assert!(!c.update.auto);
+        c.set_by_dotted_key("update.auto", "true").unwrap();
+        assert!(c.update.auto);
     }
 
     #[test]
@@ -2432,6 +2852,127 @@ mod tests {
         );
     }
 
+    /// `ocr.preset`: a fresh config is the Default preset and does not write the key; a
+    /// hand-made list is custom; a named preset round-trips; a list edited outside the
+    /// panel since its preset was applied is custom again.
+    #[test]
+    fn ocr_preset_is_inferred_saved_and_checked() {
+        let c = Config::default();
+        assert_eq!(c.ocr.preset, "default");
+        assert!(c.to_value()["ocr"].get("preset").is_none());
+        let loaded = Config::from_value(&yaml("ocr: {}")).unwrap();
+        assert_eq!(loaded.ocr.preset, "default");
+        let hand = Config::from_value(&yaml(
+            "ocr:\n  generations:\n    - {name: main, engine: hayai-nova, primary: true}\n    - {name: vl, engine: paddle-manga}\n",
+        ))
+        .unwrap();
+        assert_eq!(hand.ocr.preset, "custom");
+        assert!(hand.to_value()["ocr"].get("preset").is_none());
+        let mut c = Config::default();
+        c.set_by_dotted_key("ocr.preset", "everything").unwrap();
+        assert_eq!(c.ocr.preset, "everything");
+        assert_eq!(c.ocr.generations.len(), 5);
+        assert_eq!(c.to_value()["ocr"]["preset"], "everything");
+        let again = Config::from_value(&c.to_value()).unwrap();
+        assert_eq!(again.ocr.preset, "everything");
+        assert_eq!(again.ocr.generations, c.ocr.generations);
+        // Setting it again changes nothing, the order included.
+        let mut same = again.clone();
+        same.ocr.generations.swap(1, 2);
+        let order: Vec<String> = same.ocr.generations.iter().map(|g| g.id.clone()).collect();
+        same.set_by_dotted_key("ocr.preset", "everything").unwrap();
+        assert_eq!(
+            same.ocr
+                .generations
+                .iter()
+                .map(|g| g.id.clone())
+                .collect::<Vec<_>>(),
+            order
+        );
+        // Back to Default: the other layers are turned off, not removed.
+        c.set_by_dotted_key("ocr.preset", "default").unwrap();
+        assert_eq!(c.ocr.generations.len(), 5);
+        assert_eq!(c.ocr.generations.iter().filter(|g| g.enabled).count(), 1);
+        assert_eq!(c.to_value()["ocr"]["preset"], "default");
+        let err = c.set_by_dotted_key("ocr.preset", "cpu-single").unwrap_err();
+        assert!(err.to_string().contains("makes ppocr-manga the primary"));
+        // Edited outside the panel: custom, with a warning.
+        let mut v = c.to_value();
+        v["ocr"]["generations"][1]["enabled"] = json!(true);
+        let edited = Config::from_value(&v).unwrap();
+        assert_eq!(edited.ocr.preset, "custom");
+        assert!(
+            edited.warnings.iter().any(|w| w.contains("ocr.preset")),
+            "{:?}",
+            edited.warnings
+        );
+        // custom keeps the list; a list set by hand is custom.
+        c.set_by_dotted_key("ocr.preset", "custom").unwrap();
+        assert_eq!(c.ocr.preset, "custom");
+        assert_eq!(
+            Config::from_value(&c.to_value()).unwrap().ocr.preset,
+            "custom"
+        );
+        c.set_by_dotted_key("ocr.preset", "open-licences").unwrap();
+        c.set_by_dotted_key(
+            "ocr.generations",
+            r#"[{"engine": "hayai-nova", "primary": true}]"#,
+        )
+        .unwrap();
+        assert_eq!(c.ocr.preset, "default");
+        // Unknown, and a primary change, are refused.
+        let e = c.set_by_dotted_key("ocr.preset", "fastest").unwrap_err();
+        assert!(e.to_string().contains("ocr.preset"), "{e}");
+        assert!(Config::from_value(&yaml("ocr: {preset: fastest}")).is_err());
+        let mut vl = Config::from_value(&yaml(
+            "ocr:\n  generations:\n    - {name: vl, engine: paddle-manga, primary: true}\n",
+        ))
+        .unwrap();
+        let e = vl.set_by_dotted_key("ocr.preset", "default").unwrap_err();
+        assert!(e.to_string().contains("in place of 'vl'"), "{e}");
+        assert_eq!(vl.ocr.generations.len(), 1);
+        let mut env = Config::default();
+        env.apply_env_overrides(|k| {
+            (k == "MOKURO_OCR_PRESET").then(|| "default-then-accurate".into())
+        })
+        .unwrap();
+        assert_eq!(env.ocr.preset, "default-then-accurate");
+    }
+
+    #[test]
+    fn worker_memory_mb_is_a_size_none_or_no_limit() {
+        for (text, mb) in [
+            ("ocr: {}", None),
+            ("ocr: {worker_memory_mb: auto}", None),
+            ("ocr: {worker_memory_mb: 6000}", Some(6000)),
+            ("ocr: {worker_memory_mb: '6000'}", Some(6000)),
+            ("ocr: {worker_memory_mb: 0}", Some(0)),
+        ] {
+            let c = Config::from_value(&yaml(text)).unwrap();
+            assert_eq!(c.ocr.worker_memory_mb, mb, "{text}");
+            // Saved only when set, and as it was.
+            let saved = c.to_value();
+            assert_eq!(
+                saved["ocr"].get("worker_memory_mb"),
+                mb.map(|n| json!(n)).as_ref()
+            );
+            assert!(c.warnings.is_empty(), "{text}: {:?}", c.warnings);
+        }
+        // Gigabytes by mistake, or no number.
+        for bad in ["8", "1023", "-1", "8.5", "8GB", "true"] {
+            let text = format!("ocr: {{worker_memory_mb: {bad}}}");
+            let e = Config::from_value(&yaml(&text)).unwrap_err();
+            assert!(e.to_string().contains("ocr.worker_memory_mb"), "{e}");
+        }
+        let mut c = Config::default();
+        c.set_by_dotted_key("ocr.worker_memory_mb", "4096").unwrap();
+        assert_eq!(c.ocr.worker_memory_mb, Some(4096));
+        c.set_by_dotted_key("ocr.worker_memory_mb", "auto").unwrap();
+        assert_eq!(c.ocr.worker_memory_mb, None);
+        assert!(c.set_by_dotted_key("ocr.worker_memory_mb", "8").is_err());
+        assert!(Config::KEYS.contains(&"ocr.worker_memory_mb"));
+    }
+
     #[test]
     fn queue_order_dotted_key_and_env() {
         let mut c = Config::default();
@@ -2461,7 +3002,7 @@ mod tests {
                 l.outbox_max_gb,
                 l.quiet_s
             ),
-            (1024, 4, 2048, 8, 120)
+            (None, None, None, None, 120)
         );
         assert_eq!(l.poll, PollConfig::default());
         assert_eq!(l.drive_background_units_per_min, 20000);
@@ -2496,7 +3037,10 @@ mod tests {
         assert_eq!(l.webdav.username.as_deref(), Some("alice"));
         assert_eq!(l.poll.active_s, Some(15));
         assert_eq!(l.poll.idle_s, None);
-        assert_eq!((l.cache_mb, l.spool_gb, l.quiet_s), (512, 6, 60));
+        assert_eq!(
+            (l.cache_mb, l.spool_gb, l.quiet_s),
+            (Some(512), Some(6), 60)
+        );
         assert!(!l.status_files);
         assert!(!l.dedup);
         assert_eq!(l.progress_user.as_deref(), Some("alice"));
@@ -2509,6 +3053,57 @@ mod tests {
         assert_eq!(again.storage, c.storage);
         assert_eq!(again.server, c.server);
         assert_eq!(again.extra, c.extra);
+    }
+
+    /// The 0.8 betas wrote the four budgets into every cloud library's file: a value
+    /// equal to the former default reads as not set and is not saved again; any other
+    /// number is kept as written.
+    #[test]
+    fn former_default_budgets_read_as_unset_and_are_not_saved() {
+        let c = Config::from_value(&yaml(
+            "storage:\n  library:\n    backend: gdrive\n    cache_mb: 1024\n    spool_gb: 4\n    outbox_hold_mb: 2048\n    outbox_max_gb: 8\n",
+        ))
+        .unwrap();
+        let l = &c.storage.library;
+        assert_eq!(
+            (l.cache_mb, l.spool_gb, l.outbox_hold_mb, l.outbox_max_gb),
+            (None, None, None, None)
+        );
+        let v = c.to_value();
+        for (key, _) in FORMER_DEFAULTS {
+            assert!(v["storage"]["library"].get(key).is_none(), "{key}: {v}");
+        }
+        assert!(c.to_yaml().contains("backend: gdrive"));
+        for (key, _) in FORMER_DEFAULTS {
+            assert!(!c.to_yaml().contains(key), "{key}");
+        }
+
+        let c = Config::from_value(&yaml(
+            "storage:\n  library:\n    backend: gdrive\n    cache_mb: 1023\n    spool_gb: 2\n    outbox_hold_mb: 512\n    outbox_max_gb: 3\n",
+        ))
+        .unwrap();
+        let l = &c.storage.library;
+        assert_eq!(
+            (l.cache_mb, l.spool_gb, l.outbox_hold_mb, l.outbox_max_gb),
+            (Some(1023), Some(2), Some(512), Some(3))
+        );
+        let again = Config::from_value(&c.to_value()).unwrap();
+        assert_eq!(again.storage.library, c.storage.library);
+        let v = c.to_value();
+        assert_eq!(v["storage"]["library"]["cache_mb"], 1023);
+        assert_eq!(v["storage"]["library"]["outbox_max_gb"], 3);
+
+        // `config set` alike: the former default unsets, another number pins.
+        let mut c = c;
+        c.set_by_dotted_key("storage.library.spool_gb", "4")
+            .unwrap();
+        assert_eq!(c.storage.library.spool_gb, None);
+        c.set_by_dotted_key("storage.library.spool_gb", "5")
+            .unwrap();
+        assert_eq!(c.storage.library.spool_gb, Some(5));
+        c.set_by_dotted_key("storage.library.spool_gb", "null")
+            .unwrap();
+        assert_eq!(c.storage.library.spool_gb, None);
     }
 
     #[test]
@@ -2559,7 +3154,8 @@ mod tests {
         }
         assert!(bad("storage: {library: {poll: {active_s: 0}}}").contains("poll.active_s"));
         assert!(
-            bad("storage: {library: {outbox_hold_mb: 9000, outbox_max_gb: 8}}")
+            // (8, the former default, reads as not set: nothing to compare with.)
+            bad("storage: {library: {outbox_hold_mb: 9000, outbox_max_gb: 7}}")
                 .contains("outbox_hold_mb")
         );
         assert!(bad("storage: {library: {folder: ''}}").contains("folder"));
@@ -2679,6 +3275,24 @@ mod tests {
         let beta = Config::from_value(&yaml("storage: {library: {google_project: beta}}")).unwrap();
         assert_eq!(beta.storage.library.google_project, GoogleProject::Beta);
         assert_eq!(beta.google_flows(), (true, true));
+    }
+
+    /// `admin.in_app`: off by default and then not written; on, it round-trips; no
+    /// environment variable sets it (a container has no desktop app).
+    #[test]
+    fn admin_in_app() {
+        let c = Config::default();
+        assert!(!c.admin.in_app);
+        assert!(c.to_value()["admin"].get("in_app").is_none());
+        let c = Config::from_value(&yaml("admin: {in_app: true}")).unwrap();
+        assert!(c.admin.in_app);
+        let v = c.to_value();
+        assert_eq!(v["admin"]["in_app"], true);
+        assert!(Config::from_value(&v).unwrap().admin.in_app);
+        let mut c = Config::default();
+        c.apply_env_overrides(|k| (k == "MOKURO_ADMIN_IN_APP").then(|| "true".to_string()))
+            .unwrap();
+        assert!(!c.admin.in_app);
     }
 
     #[test]

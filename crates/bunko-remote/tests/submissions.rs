@@ -65,7 +65,7 @@ impl Server {
             let facts = self.facts.lock();
             serde_json::to_vec(&facts.get(series).cloned().unwrap_or_default()).unwrap()
         };
-        let dest = self.root.join(series).join("series.json");
+        let dest = bunko_library::fsutil::spelled(&self.root.join(series), "series.json");
         let base = fs::metadata(&dest).ok().and_then(|m| m.version().cloned());
         let tmp = self.scratch.join(format!(
             "compile-{}",
@@ -201,6 +201,7 @@ impl T {
 
     fn start(&mut self, before_hooks: Option<Before<'_>>) {
         let mut cfg = RemoteStoreConfig::new(&self.root, self.tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
@@ -325,8 +326,158 @@ fn reader_series_write_between_preflight_and_commit_is_merged() {
     assert_eq!(t.server.calls().len(), 2);
 }
 
+// A reader can write just before the name lookup, or win a conditional create
+// or replace after it. No feed poll should be needed to get the merged file.
+fn race_reader_write(during: FakeOp, replacing: bool) {
+    let t = T::new(FakeBackend::onedrive_like(), &[("S/v.cbz", b"zip")]);
+    t.adopted();
+    if replacing {
+        t.server.compile("S");
+        t.idle();
+    }
+    t.server
+        .facts
+        .lock()
+        .entry("S".into())
+        .or_default()
+        .insert("tag".into(), json!("Bunko"));
+    let reader = series("2026-03-01T00:00:00.000Z", json!({"unit": "chapters"}));
+    let armed = Arc::new(AtomicBool::new(true));
+    {
+        let (fake, armed) = (Arc::downgrade(&t.fake), armed.clone());
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == during && armed.swap(false, Ordering::AcqRel) {
+                fake.upgrade()
+                    .unwrap()
+                    .reader_put(&format!("{FOLDER}/S/series.json"), &reader);
+            }
+        })));
+    }
+    t.server.compile("S");
+    t.idle();
+    assert!(!armed.load(Ordering::Acquire));
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    assert_eq!(t.server.calls().len(), 1);
+    let remote = t.remote_json("S/series.json");
+    assert_eq!(remote["tag"], "Bunko");
+    assert_eq!(remote["unit"], "chapters");
+    assert!(t.s().outbox().iter().all(|o| o.state != "CONFLICT"));
+}
+
+#[test]
+fn first_compile_merges_a_reader_file_found_at_preflight() {
+    race_reader_write(FakeOp::FindNamed, false);
+}
+
+#[test]
+fn first_compile_merges_a_reader_file_created_during_upload() {
+    race_reader_write(FakeOp::Upload, false);
+}
+
+#[test]
+fn second_compile_merges_the_new_version_after_a_conditional_write_fails() {
+    race_reader_write(FakeOp::Upload, true);
+}
+
+fn merge_after_empty_search(name: &str) {
+    let t = T::new(FakeBackend::onedrive_like(), &[("S/v.cbz", b"zip")]);
+    t.adopted();
+    let reader = series("2026-03-01T00:00:00.000Z", json!({"unit": "chapters"}));
+    let file = t.fake.reader_put(&format!("{FOLDER}/S/{name}"), &reader);
+    if name == "series.json" {
+        t.fake.hide_from_search(&file.pid);
+    }
+    t.server
+        .facts
+        .lock()
+        .entry("S".into())
+        .or_default()
+        .insert("tag".into(), json!("Bunko"));
+    t.server.compile("S");
+    t.idle();
+    let remote = t.remote_json(&format!("S/{name}"));
+    assert_eq!(remote["unit"], "chapters");
+    assert_eq!(remote["tag"], "Bunko");
+    assert_eq!(t.server.calls().len(), 1);
+    assert!(t.s().conflicts().is_empty());
+}
+
+#[test]
+fn a_lagging_name_search_does_not_block_the_merge() {
+    merge_after_empty_search("series.json");
+}
+
+#[test]
+fn an_existing_file_with_different_capitalization_is_merged_in_place() {
+    merge_after_empty_search("Series.json");
+}
+
+#[test]
+fn old_create_warnings_clear_only_after_a_merge_and_a_later_write() {
+    let mut t = T::new(
+        FakeBackend::onedrive_like(),
+        &[("A/series.json", b"{}"), ("B/series.json", b"{}")],
+    );
+    t.adopted();
+    t.stop();
+    // Recreate two old conditional-create failures. Only A has since
+    // published its merge. The other error at A must survive the cleanup.
+    {
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        for (seq, name) in [(100, "A"), (101, "B")] {
+            let parent = t.fake.node_at(&format!("{FOLDER}/{name}")).unwrap().pid;
+            let path = format!("{name}/series.json");
+            db.execute(
+                "INSERT INTO outbox (op_id, seq, kind, dest, mode, origin, durability, parent_pid, state, created_at, size)
+                 VALUES (?1, ?1, 'put', ?2, 'replace', 'compiler', 'deferred', ?3, 'CONFLICT', 1, 2)",
+                rusqlite::params![seq, path, parent],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO conflict(kind,path,detail,first_seen)
+                 VALUES('lost-write', ?1, 'name already exists', 2)",
+                [&path],
+            )
+            .unwrap();
+            if name == "B" {
+                db.execute("UPDATE ledger SET at = 1 WHERE parent_pid = ?1", [&parent])
+                    .unwrap();
+            }
+        }
+        db.execute(
+            "INSERT INTO conflict(kind,path,detail,first_seen)
+             VALUES('lost-write', 'A/series.json', 'unreadable', 2)",
+            [],
+        )
+        .unwrap();
+    }
+    t.start(None);
+    t.adopted();
+    let remaining = t.s().conflicts();
+    assert_eq!(remaining.len(), 2, "{remaining:?}");
+    assert_eq!(remaining[0].1, "B/series.json");
+    assert_eq!(remaining[1].2, "unreadable");
+    t.server.compile("B");
+    t.idle();
+    assert_eq!(t.s().conflicts(), remaining[1..]);
+}
+
 #[test]
 fn first_adoption_applies_all_series_json_before_any_compile_write() {
+    first_adoption(false);
+}
+
+/// The feed opened a submission for each `series.json` it found, and reads them one at a
+/// time from before the server's hooks are in. One read that ends after them is answered
+/// at once, ahead of the adoption's own pass over the rest: the series files come in no
+/// set order among themselves (here the one read second comes first), and still all
+/// before the catalog's facts and any write.
+#[test]
+fn first_adoption_takes_series_json_in_any_order() {
+    first_adoption(true);
+}
+
+/// `slow_read`: the second `series.json` read ends only once the hooks are in.
+fn first_adoption(slow_read: bool) {
     let catalog = serde_json::to_vec(&json!({
         "version": 1, "updated_at": "2026-01-09T00:00:00.000Z",
         "series": [
@@ -343,10 +494,30 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         json!({"titles": {"native": "A"}}),
     );
     let b = series("2026-01-04T00:00:00.000Z", json!({"tag": "b"}));
+    let fake = FakeBackend::drive_like();
+    let (hooks_in, gate) = std::sync::mpsc::channel::<()>();
+    let (tell_entered, entered) = std::sync::mpsc::channel::<()>();
+    if slow_read {
+        let (gate, tell_entered) = (Mutex::new(gate), Mutex::new(tell_entered));
+        let reads = AtomicUsize::new(0);
+        fake.set_call_hook(Some(Arc::new(move |op| {
+            let n = reads.fetch_add((op == FakeOp::Read) as usize, Ordering::SeqCst);
+            if op == FakeOp::Read && n == 1 {
+                // One submission is read at a time: the other one's read is over.
+                let _ = tell_entered.lock().send(());
+                let _ = gate.lock().recv_timeout(WAIT);
+            }
+        })));
+    }
+    let entered = Mutex::new(entered);
     // A compile queued after the first sync but before the server's hooks (and so
     // the adoption) are in: it must wait for the adoption.
     let early = |s: &Arc<Store>, root: &Path, scratch: &Path| {
         assert!(s.wait_steady(WAIT));
+        if slow_read {
+            let second = entered.lock().recv_timeout(WAIT);
+            assert!(second.is_ok(), "the second series.json was never read");
+        }
         assert!(!s.adopted());
         let w = WriteIntent::new(
             Mode::Replace { base: None },
@@ -360,7 +531,7 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         assert_eq!(s.outbox()[0].state, "HELD", "{:?}", s.outbox());
     };
     let mut t = T::with(
-        FakeBackend::drive_like(),
+        fake,
         &[
             ("A/series.json", &a),
             ("A/v.cbz", b"zip"),
@@ -371,10 +542,27 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         Some(&early),
     );
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+    // Whose read is held: the feed takes the two in either order.
+    let held = slow_read.then(|| {
+        let pid = &t.fake.read_log()[1].pid;
+        let of = |s: &&str| {
+            let node = t.fake.node_at(&format!("{FOLDER}/{s}/series.json"));
+            node.is_some_and(|n| n.pid == *pid)
+        };
+        ["A", "B"].into_iter().find(of).expect("a series.json")
+    });
+    let _ = hooks_in.send(());
     t.adopted();
     let calls = t.server.calls();
-    let order: Vec<&str> = calls.iter().map(|c| c.series.as_str()).collect();
-    assert_eq!(order, vec!["A", "B", "C"], "{calls:?}");
+    let mut order: Vec<&str> = calls.iter().map(|c| c.series.as_str()).collect();
+    // Each series' own file, one after the other in no set order, then the catalog's.
+    assert_eq!(order.len(), 3, "{calls:?}");
+    assert_eq!(order.pop(), Some("C"), "{calls:?}");
+    if let Some(held) = held {
+        assert_eq!(order[0], held, "{calls:?}");
+    }
+    order.sort_unstable();
+    assert_eq!(order, vec!["A", "B"], "{calls:?}");
     // Every fact went in before Bunko wrote anything.
     assert!(calls.iter().all(|c| c.uploads == 0), "{calls:?}");
     // The facts-only body synthesized from the catalog entry (module docs).
@@ -383,8 +571,9 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         json!({"version": 2, "updated_at": "2026-01-05T00:00:00.000Z",
                "tag": "c-tag", "unit": "chapters"})
     );
+    let a_call = calls.iter().find(|c| c.series == "A").unwrap();
     assert_eq!(
-        calls[0].body["titles"]["native"], "A",
+        a_call.body["titles"]["native"], "A",
         "series.json wins over the catalog"
     );
     let rows = t.s().submissions();

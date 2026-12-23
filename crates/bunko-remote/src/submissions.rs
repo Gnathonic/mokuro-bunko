@@ -39,8 +39,8 @@
 //!
 //! **First adoption (INGEST_FACTS, D18).** After the first full sync and before the
 //! lease is claimed or any Compiler op leaves HELD (state meta `adopted_at` unset):
-//! every `series.json` in the index is applied as a submission (in order, each
-//! answered before the next); then every `catalog.json` entry whose series folder has
+//! every `series.json` in the index is applied as a submission (one at a time, in no
+//! set order among series); then every `catalog.json` entry whose series folder has
 //! no `series.json` is applied as a facts-only submission, with this synthesized body:
 //!
 //! ```json
@@ -164,16 +164,16 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    /// A Compiler PREFLIGHT (op `op_id`, which ends in CONFLICT) met the foreign
+    /// A Compiler PREFLIGHT (op `op_id`, superseded by the recompile) met the foreign
     /// version `n` at `dest`: capture and answer it now (the op path waits), and
     /// index that version (dropping the op's pending marker) so the recompile that
-    /// follows the merge sees it as its base.
+    /// follows the merge sees it as its base. Retry if it could not be recorded.
     pub(crate) async fn capture_submission(
         self: &Arc<Self>,
         dest: &RelPath,
         n: &RNode,
         op_id: &str,
-    ) {
+    ) -> bool {
         {
             let idx = self.index.lock();
             let r = idx.clear_pending(op_id).and_then(|mut cleared| {
@@ -190,16 +190,20 @@ impl<B: Backend> Core<B> {
             drop(idx);
             match r {
                 Ok(ch) => self.emit_changes(&ch),
-                Err(e) => tracing::warn!("series.json submission: index: {e}"),
+                Err(e) => {
+                    tracing::warn!("series.json submission: index: {e}");
+                    return false;
+                }
             }
         }
         let Some((id, _, _)) =
             self.state
                 .submission_open(&dest.to_string(), &n.pid, &n.cver, false)
         else {
-            return;
+            return false;
         };
         self.clone().process_submission(id).await;
+        true
     }
 
     /// Fetch (if needed) and apply submission `id`; one at a time, in order. A

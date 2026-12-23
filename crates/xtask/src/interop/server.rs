@@ -28,8 +28,10 @@ pub struct Server {
     child: Option<Child>,
 }
 
-/// Where a rig server keeps its library.
+/// Where a rig server keeps its library. A few per run: the size of a login is no
+/// concern.
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::large_enum_variant)]
 pub enum Backend {
     /// `<dir>/library` on this disk.
     #[default]
@@ -40,8 +42,9 @@ pub enum Backend {
 
 /// A cloud sign-in as a connected server keeps it: the `storage.library` backend and
 /// one entry of `<base>/cloud/credentials.json`. A library folder keeps one too: a stub
-/// with no secret, as the connect flow writes it.
-#[derive(Debug, Clone)]
+/// with no secret, as the connect flow writes it. `Debug` leaves out the credential
+/// and the extra configuration, which hold secrets on a live account.
+#[derive(Clone, Default)]
 pub struct CloudLogin {
     /// `storage.library.backend`: `gdrive`, `onedrive`, `mega`, `webdav` or `folder`.
     pub backend: &'static str,
@@ -54,6 +57,34 @@ pub struct CloudLogin {
     pub webdav: Option<(String, String)>,
     /// A folder: the library folder (`storage.library.path`).
     pub path: Option<PathBuf>,
+    /// The library folder in the account (`storage.library.folder`); default
+    /// [`CLOUD_FOLDER`]. A live run's sandbox has a name of its own.
+    pub folder: Option<String>,
+    /// The Google pairing part of the store id; default `release` for Drive.
+    pub pairing: Option<String>,
+    /// More `storage.library` keys, as YAML lines indented four spaces (a live Drive
+    /// run's `oauth.google` client).
+    pub library_yaml: Option<String>,
+}
+
+impl std::fmt::Debug for CloudLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudLogin")
+            .field("backend", &self.backend)
+            .field("account_id", &self.account_id)
+            .field("webdav", &self.webdav.as_ref().map(|(url, _)| url))
+            .field("path", &self.path)
+            .field("folder", &self.folder)
+            .field("pairing", &self.pairing)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CloudLogin {
+    /// `storage.library.folder`.
+    pub fn folder(&self) -> &str {
+        self.folder.as_deref().unwrap_or(CLOUD_FOLDER)
+    }
 }
 
 /// A folder library's sign-in: the stub the connect flow writes (`provider: folder`,
@@ -66,6 +97,7 @@ pub fn folder_login(path: &Path) -> CloudLogin {
         credential: serde_json::json!({"account_label": account_id}),
         webdav: None,
         path: Some(path.to_path_buf()),
+        ..CloudLogin::default()
     }
 }
 
@@ -117,8 +149,49 @@ pub struct ServerOptions {
     pub env: Vec<(String, String)>,
 }
 
-pub fn free_port() -> Result<u16> {
+fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Does `text`, what a server said as it gave up, blame a port that is taken? Bunko's
+/// (the system's message, as Unix and Windows word it) and vite's.
+fn port_taken(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "address already in use",
+        "only one usage of each socket address",
+    ]
+    .iter()
+    .any(|t| text.contains(t))
+        || text
+            .lines()
+            .any(|l| l.contains("port ") && l.contains("is already in use"))
+}
+
+/// Start `what`, which must be told its port, on one that is free. Nothing holds the
+/// port between the pick and the bind, so another program can take it first: then
+/// again on another port, a few times.
+pub fn on_a_free_port<T>(what: &str, mut start: impl FnMut(u16) -> Result<T>) -> Result<T> {
+    const TRIES: usize = 5;
+    let mut taken = Vec::new();
+    loop {
+        let port = free_port()?;
+        match start(port) {
+            Err(e) if port_taken(&format!("{e:#}")) => {
+                taken.push(port);
+                if taken.len() == TRIES {
+                    return Err(e.context(format!("{what}: the ports {taken:?} were all taken")));
+                }
+                eprintln!("{what}: port {port} was taken before it was bound; trying another");
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The caller's `MOKURO_LOG`, with the line [`Server::listens`] waits for let through.
+fn with_the_listen_line(filter: &str) -> String {
+    format!("{filter},bunko_server::app=info")
 }
 
 fn yaml_str(text: &str) -> String {
@@ -151,10 +224,17 @@ fn config_yaml(dir: &Path, port: u16, o: &ServerOptions) -> String {
     if let Backend::Cloud(login) = &o.backend {
         // Short quiet and poll periods: the rig waits on what the feed sees.
         y.push_str(&format!(
-            "  library:\n    backend: {}\n    folder: {CLOUD_FOLDER}\n    quiet_s: 1\n\
+            "  library:\n    backend: {}\n    folder: {}\n    quiet_s: 1\n\
              \x20   poll:\n      active_s: 2\n      idle_s: 2\n",
-            login.backend
+            login.backend,
+            login.folder(),
         ));
+        if let Some(extra) = &login.library_yaml {
+            y.push_str(extra);
+            if !extra.ends_with('\n') {
+                y.push('\n');
+            }
+        }
         if let Some((url, user)) = &login.webdav {
             y.push_str(&format!(
                 "    webdav:\n      url: {}\n      username: {}\n",
@@ -172,7 +252,7 @@ fn config_yaml(dir: &Path, port: u16, o: &ServerOptions) -> String {
     y.push_str(&format!(
         "catalog:\n  enabled: true\n  enrich_community: false\n\
          ocr:\n  local_processing: false\n  autobench: false\n  sessions: {}\n{}\
-         update:\n  check: false\n\
+         update:\n  check: false\n  auto: false\n\
          registration:\n  mode: disabled\n",
         o.ocr_remote,
         if o.ocr_remote {
@@ -195,12 +275,12 @@ fn write_credentials(dir: &Path, login: &CloudLogin) -> Result<()> {
         std::fs::set_permissions(&cloud, std::fs::Permissions::from_mode(0o700))?;
     }
     // Only Drive has a pairing part; the rig's servers use the release pairing.
-    let pairing = if login.backend == "gdrive" {
-        "release"
-    } else {
-        ""
+    let pairing = match (&login.pairing, login.backend) {
+        (Some(p), _) => p.as_str(),
+        (None, "gdrive") => "release",
+        (None, _) => "",
     };
-    let id = store_id(login.backend, pairing, &login.account_id, CLOUD_FOLDER);
+    let id = store_id(login.backend, pairing, &login.account_id, login.folder());
     let mut cred = login.credential.clone();
     cred["provider"] = login.backend.into();
     cred["account_id"] = login.account_id.clone().into();
@@ -231,10 +311,31 @@ impl Server {
     /// Start a server as `o` describes, setup completed and its users created.
     pub fn start_with(bin: &Path, dir: &Path, o: ServerOptions) -> Result<Server> {
         std::fs::create_dir_all(dir)?;
-        let port = free_port()?;
-        std::fs::write(dir.join("config.yaml"), config_yaml(dir, port, &o))?;
+        let mut server =
+            on_a_free_port("the server", |port| Server::first_start(bin, dir, &o, port))?;
+        server.complete_setup(o.readers)?;
+        for u in &o.users {
+            server.create_user(u)?;
+        }
+        Ok(server)
+    }
+
+    /// Configure the server for `port` and start it, its setup still to do.
+    fn first_start(bin: &Path, dir: &Path, o: &ServerOptions, port: u16) -> Result<Server> {
+        // Each attempt is judged by its own output.
+        let _ = std::fs::remove_file(dir.join("serve.log"));
+        std::fs::write(dir.join("config.yaml"), config_yaml(dir, port, o))?;
         if let Backend::Cloud(login) = &o.backend {
             write_credentials(dir, login)?;
+            // A live Drive login puts its client's secret in the config.
+            #[cfg(unix)]
+            if login.library_yaml.is_some() {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    dir.join("config.yaml"),
+                    std::fs::Permissions::from_mode(0o600),
+                )?;
+            }
         }
         let mut server = Server {
             bin: bin.to_path_buf(),
@@ -245,10 +346,6 @@ impl Server {
             child: None,
         };
         server.spawn()?;
-        server.complete_setup(o.readers)?;
-        for u in &o.users {
-            server.create_user(u)?;
-        }
         Ok(server)
     }
 
@@ -341,7 +438,12 @@ impl Server {
             .create(true)
             .append(true)
             .open(self.dir.join("serve.log"))?;
-        let child = Command::new(&self.bin)
+        let said_before = log.metadata()?.len();
+        let mut cmd = Command::new(&self.bin);
+        if let Ok(filter) = std::env::var("MOKURO_LOG") {
+            cmd.env("MOKURO_LOG", with_the_listen_line(&filter));
+        }
+        let child = cmd
             .arg("-c")
             .arg(self.dir.join("config.yaml"))
             .arg("serve")
@@ -359,13 +461,27 @@ impl Server {
         self.child = Some(child);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(60) {
-            if http::get(self.addr, "/setup/").is_ok() {
+            // An answer alone could be another program's, which took the port first.
+            if self.listens(said_before) && http::get(self.addr, "/setup/").is_ok() {
                 return Ok(());
             }
             self.check_alive()?;
             std::thread::sleep(Duration::from_millis(100));
         }
         bail!("the server did not answer in 60 s\n{}", self.log_tail())
+    }
+
+    /// What the server wrote to its log after the first `from` bytes.
+    fn log_since(&self, from: u64) -> String {
+        let log = std::fs::read(self.dir.join("serve.log")).unwrap_or_default();
+        let from = log.len().min(from as usize);
+        String::from_utf8_lossy(&log[from..]).into_owned()
+    }
+
+    /// The server started at `from` in the log says that it holds its port.
+    fn listens(&self, from: u64) -> bool {
+        self.log_since(from)
+            .contains(&format!("server on http://{}", self.addr))
     }
 
     pub fn check_alive(&mut self) -> Result<()> {
@@ -378,7 +494,7 @@ impl Server {
     }
 
     fn complete_setup(&mut self, readers: bool) -> Result<()> {
-        use rand::RngCore as _;
+        use rand::Rng as _;
         let mut bytes = [0u8; 18];
         rand::rng().fill_bytes(&mut bytes);
         let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
@@ -491,6 +607,10 @@ impl Server {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        // Ended already: its pid may be another process's by now.
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
         #[cfg(unix)]
         {
             let _ = Command::new("kill")
@@ -524,6 +644,56 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Someone else takes the first `n` ports picked, then a start tries to bind them.
+    fn with_thief(n: usize) -> (Result<u16>, Vec<u16>) {
+        let (mut thieves, mut tried) = (Vec::new(), Vec::new());
+        let r = on_a_free_port("a server", |port| {
+            tried.push(port);
+            if tried.len() <= n {
+                thieves.push(TcpListener::bind(("127.0.0.1", port))?);
+            }
+            let bound = TcpListener::bind(("127.0.0.1", port)).context("the server exited")?;
+            Ok(bound.local_addr()?.port())
+        });
+        (r, tried)
+    }
+
+    #[test]
+    fn a_port_taken_before_the_bind_is_left_for_another() {
+        let (r, tried) = with_thief(2);
+        // More than three only if yet another program took the third.
+        assert!(tried.len() >= 3, "{tried:?}");
+        let (last, taken) = tried.split_last().unwrap();
+        assert_eq!(r.unwrap(), *last);
+        assert!(!taken.contains(last), "{tried:?}");
+    }
+
+    #[test]
+    fn the_search_for_a_port_ends_and_names_the_taken_ones() {
+        let (r, tried) = with_thief(usize::MAX);
+        assert_eq!(tried.len(), 5);
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains(&format!("{tried:?}")), "{e}");
+    }
+
+    #[test]
+    fn a_quiet_log_still_lets_the_listen_line_through() {
+        assert_eq!(with_the_listen_line("warn"), "warn,bunko_server::app=info");
+    }
+
+    #[test]
+    fn only_a_taken_port_is_tried_again() {
+        let mut starts = 0;
+        let r: Result<()> = on_a_free_port("a server", |_| {
+            starts += 1;
+            bail!("the server exited (exit status: 1)\nError: no such library")
+        });
+        assert!(r.unwrap_err().to_string().contains("no such library"));
+        assert_eq!(starts, 1);
+        assert!(port_taken("Error: Port 4173 is already in use"));
+        assert!(!port_taken("Error: the library is already in use"));
+    }
 
     #[cfg(unix)]
     #[test]

@@ -82,6 +82,15 @@ pub(super) async fn registration(s: &AdminState, req: &ApiRequest) -> Response {
         Ok(d) => d.clone(),
         Err(r) => return r,
     };
+    // Letting people register opens Bunko to them (super::opening).
+    if data
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m != "disabled" && REGISTRATION_MODES.contains(&m))
+        && let Err(r) = super::opening(s, req, "Registration").await
+    {
+        return r;
+    }
     let s2 = s.clone();
     blocking(move || {
         let _guard = s2.config_lock.lock();
@@ -443,6 +452,12 @@ pub(super) async fn dyndns(s: &AdminState, req: &ApiRequest) -> Response {
         Ok(d) => d.clone(),
         Err(r) => return r,
     };
+    // A Dynamic DNS name points others at Bunko (super::opening).
+    if data.get("enabled").is_some_and(truthy)
+        && let Err(r) = super::opening(s, req, "Dynamic DNS").await
+    {
+        return r;
+    }
     let s2 = s.clone();
     let saved = blocking(
         move || -> Result<bunko_core::config::DynDnsConfig, Response> {

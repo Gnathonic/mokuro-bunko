@@ -10,8 +10,8 @@
 use super::AccountsDeps;
 use super::login::{AuthHeader, auth_header};
 use super::util::{
-    Client, JsonBody, blocking, db_failed, json_error, json_response, limited_message,
-    options_response, parse_object, read_body, serve_page_text_errors,
+    Client, JsonBody, blocking, body_stalled, db_failed, json_error, json_response,
+    limited_message, options_response, parse_object, read_body, serve_page_text_errors,
 };
 use axum::Router;
 use axum::body::Body;
@@ -79,11 +79,14 @@ async fn authenticate(
     let refused = || json_error(401, "Authentication required");
     let db = d.db.clone();
     match auth_header(headers) {
-        AuthHeader::Bearer(token) => match blocking(move || db.resolve_auth_token(&token)).await? {
-            Ok(Some(user)) => Ok(user),
-            Ok(None) => Err(refused()),
-            Err(e) => Err(db_failed("token lookup", &e)),
-        },
+        AuthHeader::Bearer(token) => {
+            let (core, h) = (d.core.clone(), headers.clone());
+            match blocking(move || super::local::token_user(&core, &db, &token, &h)).await? {
+                Ok(Some(user)) => Ok(user),
+                Ok(None) => Err(refused()),
+                Err(e) => Err(db_failed("token lookup", &e)),
+            }
+        }
         AuthHeader::Basic(username, password) => {
             let key = client.limiter_key(&username);
             if let Err(retry) = d.core.login_limiter.allow(&key) {
@@ -140,6 +143,7 @@ async fn object_body(headers: &HeaderMap, body: Body) -> Result<Map<String, Valu
     match read_body(headers, body).await {
         JsonBody::Empty => Err(json_error(400, "Missing request body")),
         JsonBody::TooLarge => Err(json_error(413, "Request body too large")),
+        JsonBody::Stalled => Err(body_stalled()),
         JsonBody::Bytes(b) => parse_object(&b).ok_or_else(|| json_error(400, "Invalid request")),
     }
 }

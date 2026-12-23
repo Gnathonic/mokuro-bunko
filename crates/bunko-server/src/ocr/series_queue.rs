@@ -75,13 +75,90 @@ impl Default for SeriesQueueHttp {
     }
 }
 
+/// Cap cached rendered series queue bodies between refreshes so a full library crawl
+/// cannot accumulate unbounded rendered JSON + gzip buffers.
+const MAX_CACHED_SERIES_BODIES: usize = 128;
+
 /// `"` + the first 32 hex digits of sha256 over the compact body without `at` + `"`.
+///
+/// Streams directly into SHA-256 without deep-cloning `body` or buffering the JSON
+/// bytes, while reproducing `serde_json::Map::remove("at")` (`IndexMap::swap_remove`)
+/// key order exactly.
 pub fn etag(body: &serde_json::Map<String, Value>) -> String {
-    let mut stable = body.clone();
-    stable.remove("at");
-    let text = serde_json::to_vec(&Value::Object(stable)).unwrap_or_default();
-    let digest = hex::encode(sha2::Sha256::digest(&text));
-    format!("\"{}\"", &digest[..32])
+    struct SwapRemovedAt<'a>(&'a [(&'a str, &'a Value)]);
+
+    impl serde::Serialize for SwapRemovedAt<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = s.serialize_map(Some(self.0.len()))?;
+            for &(k, v) in self.0 {
+                map.serialize_entry(k, v)?;
+            }
+            map.end()
+        }
+    }
+
+    struct ShaWriter {
+        hasher: sha2::Sha256,
+        buf: [u8; 4096],
+        len: usize,
+    }
+
+    impl ShaWriter {
+        fn new() -> Self {
+            Self {
+                hasher: sha2::Sha256::new(),
+                buf: [0u8; 4096],
+                len: 0,
+            }
+        }
+
+        fn finish(mut self) -> [u8; 32] {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
+            self.hasher.finalize().into()
+        }
+    }
+
+    impl std::io::Write for ShaWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() >= self.buf.len() - self.len {
+                if self.len > 0 {
+                    self.hasher.update(&self.buf[..self.len]);
+                    self.len = 0;
+                }
+                if buf.len() >= self.buf.len() {
+                    self.hasher.update(buf);
+                    return Ok(buf.len());
+                }
+            }
+            self.buf[self.len..self.len + buf.len()].copy_from_slice(buf);
+            self.len += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
+            Ok(())
+        }
+    }
+
+    let mut entries: Vec<(&str, &Value)> = body.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if let Some(pos) = entries.iter().position(|(k, _)| *k == "at") {
+        entries.swap_remove(pos);
+    }
+    let mut writer = ShaWriter::new();
+    let digest: [u8; 32] = match serde_json::to_writer(&mut writer, &SwapRemovedAt(&entries)) {
+        Ok(()) => writer.finish(),
+        Err(_) => sha2::Sha256::digest([]).into(),
+    };
+    let hex_digest = hex::encode(digest);
+    format!("\"{}\"", &hex_digest[..32])
 }
 
 fn gzip(body: &[u8]) -> bytes::Bytes {
@@ -173,6 +250,9 @@ impl SeriesQueueHttp {
             etag: tag,
             packed,
         };
+        if st.bodies.len() >= MAX_CACHED_SERIES_BODIES {
+            st.bodies.clear();
+        }
         st.bodies.insert(fold.to_string(), out.clone());
         out
     }
@@ -290,5 +370,99 @@ impl bunko_remote::SeriesQueueSource for StoreQueueSource {
     /// The storage status's `waiting_for_first_walk`.
     fn waiting_for(&self) -> Option<&'static str> {
         (!self.walked.load(std::sync::atomic::Ordering::Acquire)).then_some("first_walk")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_etag(body: &serde_json::Map<String, Value>) -> String {
+        let mut stable = body.clone();
+        stable.remove("at");
+        let text = serde_json::to_vec(&Value::Object(stable)).unwrap_or_default();
+        let digest = hex::encode(sha2::Sha256::digest(&text));
+        format!("\"{}\"", &digest[..32])
+    }
+
+    /// The queue's ETag is the trunk's, byte for byte: sha256 of the body without `at`
+    /// as `Map::remove` leaves it (with `preserve_order`, the last key takes `at`'s
+    /// place), so a tag a client holds stays valid across the upgrade.
+    #[test]
+    fn the_queue_etag_is_the_trunks() {
+        let body: serde_json::Map<String, Value> = serde_json::from_str(
+            r#"{"series":"S","at":1700000000.5,"volumes":[{"name":"V1","state":"queued"}],"position":3,"total":9}"#,
+        )
+        .unwrap();
+        assert_eq!(etag(&body), "\"03f2011a63ade10aa9935d1de4a54e6b\"");
+        assert_eq!(etag(&body), reference_etag(&body));
+    }
+
+    /// S25 differential test: absent, only, first, middle, last `at`, nested `"at"` keys
+    /// preserved inside nested objects, empty map, large payloads crossing the 4 KiB
+    /// writer buffer, and pseudo-randomized key orders match clone-and-remove exactly.
+    #[test]
+    fn streamed_queue_etag_matches_reference_across_positions_and_maps() {
+        let cases = [
+            r#"{}"#,
+            r#"{"at":1}"#,
+            r#"{"at":1,"a":"x","b":2}"#,
+            r#"{"a":"x","at":1,"b":2}"#,
+            r#"{"a":"x","b":2,"at":1}"#,
+            r#"{"a":"x","b":2,"nested":{"at":99,"k":"v"}}"#,
+            r#"{"at":1,"nested":{"at":99,"deep":[{"at":"keep"}]}}"#,
+        ];
+        for raw in cases {
+            let body: serde_json::Map<String, Value> = serde_json::from_str(raw).unwrap();
+            let before = body.clone();
+            assert_eq!(etag(&body), reference_etag(&body), "{raw}");
+            assert_eq!(body, before, "body must not be mutated");
+        }
+
+        // Large payload (> 4 KiB) to exercise buffered flush boundaries and direct large writes.
+        let mut large = serde_json::Map::new();
+        large.insert("series".into(), Value::String("Long Series".into()));
+        large.insert("at".into(), serde_json::json!(1700000000.25));
+        let vols: Vec<Value> = (0..250)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("Volume {i:03} — Long Title Padding"),
+                    "state": "queued",
+                    "at": i,
+                    "pages": i * 20
+                })
+            })
+            .collect();
+        large.insert("volumes".into(), Value::Array(vols));
+        large.insert("total".into(), serde_json::json!(250));
+        assert_eq!(etag(&large), reference_etag(&large));
+
+        // Deterministic shuffled key orders with `at` in every position.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..64 {
+            let n = (next() % 10) as usize;
+            let mut keys: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
+            if trial % 3 != 0 {
+                let pos = (next() as usize) % (keys.len() + 1);
+                keys.insert(pos, "at".into());
+            }
+            let mut map = serde_json::Map::new();
+            for (i, k) in keys.into_iter().enumerate() {
+                let v = match i % 4 {
+                    0 => Value::String(format!("val-{trial}-{i}")),
+                    1 => serde_json::json!(i),
+                    2 => serde_json::json!({"at": i, "x": true}),
+                    _ => serde_json::json!([i, "at", null]),
+                };
+                map.insert(k, v);
+            }
+            assert_eq!(etag(&map), reference_etag(&map), "trial {trial}");
+        }
     }
 }

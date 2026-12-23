@@ -249,7 +249,7 @@ async function handleSubmit(event) {
                     showError(data.error);
                 }
             } else if (response.status === 403) {
-                showError('Registration is not available.');
+                showError(data.error || 'Registration is not available.');
             } else {
                 showError(data.error || 'Registration failed. Please try again.');
             }

@@ -144,6 +144,7 @@ impl T {
 
     fn cfg(&self) -> RemoteStoreConfig {
         let mut cfg = RemoteStoreConfig::new(&self.root, self.tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
@@ -1248,7 +1249,6 @@ fn duplicates_recreated_past_the_limit_stop_being_merged() {
 
 fn quick_lease(c: &mut RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(100));
 }
 
 fn no_dedup_lease(c: &mut RemoteStoreConfig) {

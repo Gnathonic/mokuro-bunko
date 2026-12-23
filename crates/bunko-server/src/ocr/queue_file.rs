@@ -9,8 +9,11 @@
 //! serves the generated document, and a write of any answers 405, on a local library as
 //! on a cloud one (where the store lists the file). Bunko's other control file at the
 //! library root, the cloud lease marker `.mokuro-bunko.json`, is written by the lease
-//! only: every write of it, in any spelling, answers 403 for every account, as a cloud
-//! store refuses it, so a local library holds none a client made either.
+//! only: every write of it, in any spelling and any folder
+//! ([`bunko_core::names::is_marker_name`]), answers 403 for every account, as a cloud
+//! store refuses it, so a local library holds none a client made either. Bunko reads it
+//! from the store; over HTTP a read of it, or a COPY or MOVE from it, is answered as for
+//! a file that is not there, and no listing shows it (`bunko_dav`).
 //!
 //! The same middleware serves the queue file v2 of each series,
 //! `/mokuro-reader/<series>/.mokuro-series-queue.json` ([`super::series_queue`]), in
@@ -45,7 +48,9 @@ struct Built {
     body: bytes::Bytes,
     etag: String,
     packed: bytes::Bytes,
-    document: Map<String, Value>,
+    /// Only the published `(series, volume, job_id) -> (parsed_ts, iso_string)` ETAs
+    /// needed for hysteresis, instead of retaining the entire `Map<String, Value>` DOM.
+    etas: std::collections::HashMap<(String, String, String), (f64, String)>,
 }
 
 /// The cached representation.
@@ -100,26 +105,40 @@ fn parse_eta(v: &Value) -> Option<f64> {
     v.as_str().and_then(bunko_sched::py::parse_iso_timestamp)
 }
 
-/// `_keep_close_etas`: a job keeps its published ETA while the new one is within 60 s.
-pub fn keep_close_etas(document: &mut Map<String, Value>, previous: &Map<String, Value>) {
-    let mut published: std::collections::HashMap<(String, String, String), Value> =
-        Default::default();
-    for v in previous
+fn extract_etas(
+    document: &Map<String, Value>,
+) -> std::collections::HashMap<(String, String, String), (f64, String)> {
+    let mut published = std::collections::HashMap::new();
+    for v in document
         .get("volumes")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
+        let s = v["series"].as_str().unwrap_or("");
+        let vol = v["volume"].as_str().unwrap_or("");
         for j in v["jobs"].as_array().into_iter().flatten() {
-            if j["eta"].is_string() {
+            if let Some(iso) = j["eta"].as_str()
+                && let Some(ts) = bunko_sched::py::parse_iso_timestamp(iso)
+            {
                 let key = (
-                    v["series"].as_str().unwrap_or("").into(),
-                    v["volume"].as_str().unwrap_or("").into(),
-                    j["id"].as_str().unwrap_or("").into(),
+                    s.to_string(),
+                    vol.to_string(),
+                    j["id"].as_str().unwrap_or("").to_string(),
                 );
-                published.insert(key, j["eta"].clone());
+                published.insert(key, (ts, iso.to_string()));
             }
         }
+    }
+    published
+}
+
+fn apply_eta_hysteresis(
+    document: &mut Map<String, Value>,
+    published: &std::collections::HashMap<(String, String, String), (f64, String)>,
+) {
+    if published.is_empty() {
+        return;
     }
     let Some(Value::Array(volumes)) = document.get_mut("volumes") else {
         return;
@@ -138,21 +157,28 @@ pub fn keep_close_etas(document: &mut Map<String, Value>, previous: &Map<String,
                 vol.clone(),
                 j["id"].as_str().unwrap_or("").to_string(),
             );
-            let Some(old) = published.get(&key) else {
+            let Some((was, iso)) = published.get(&key) else {
                 continue;
             };
-            if let (Some(new), Some(was)) = (parse_eta(&j["eta"]), parse_eta(old))
+            if let Some(new) = parse_eta(&j["eta"])
                 && (new - was).abs() < ETA_HYSTERESIS_SECONDS
             {
-                j["eta"] = old.clone();
+                j["eta"] = Value::String(iso.clone());
             }
         }
     }
 }
 
+/// `_keep_close_etas`: a job keeps its published ETA while the new one is within 60 s.
+pub fn keep_close_etas(document: &mut Map<String, Value>, previous: &Map<String, Value>) {
+    let published = extract_etas(previous);
+    apply_eta_hysteresis(document, &published);
+}
+
 /// The whole document but `generated_at`: a rebuild that changed only the time keeps
 /// the published copy, any other change (`next_check_after`, `pending_volumes`
 /// included) replaces it.
+#[cfg(test)]
 fn same_queue(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     let rest = |m: &Map<String, Value>| {
         m.iter()
@@ -163,14 +189,30 @@ fn same_queue(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     rest(a) == rest(b)
 }
 
-/// `_etag`: sha256 of the document without `generated_at` (sorted keys, compact).
+/// `_etag`: sha256 of the document without `generated_at` (sorted keys, compact),
+/// computed without cloning `document`.
 pub fn etag(document: &Map<String, Value>) -> String {
-    let stable: Map<String, Value> = document
-        .iter()
-        .filter(|(k, _)| *k != "generated_at")
-        .map(|(k, v)| (k.clone(), v.clone()))
+    let mut keys: Vec<&String> = document
+        .keys()
+        .filter(|k| k.as_str() != "generated_at")
         .collect();
-    let text = super::pyjson::dumps(&Value::Object(stable), super::pyjson::SORTED_COMPACT);
+    keys.sort();
+    let mut text = String::with_capacity(256);
+    text.push('{');
+    for (i, k) in keys.into_iter().enumerate() {
+        if i > 0 {
+            text.push(',');
+        }
+        let encoded_key =
+            super::pyjson::dumps(&Value::String(k.clone()), super::pyjson::SORTED_COMPACT);
+        text.push_str(&encoded_key);
+        text.push(':');
+        text.push_str(&super::pyjson::dumps(
+            &document[k],
+            super::pyjson::SORTED_COMPACT,
+        ));
+    }
+    text.push('}');
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
     format!("\"{}\"", &digest[..32])
 }
@@ -209,15 +251,31 @@ impl QueueFile {
         let mut document = build_document(held, volumes, pending, now);
         let mut built = self.built.lock();
         if let Some(prev) = built.as_mut() {
-            keep_close_etas(&mut document, &prev.document);
-            if same_queue(&document, &prev.document) {
+            apply_eta_hysteresis(&mut document, &prev.etas);
+            let tag = etag(&document);
+            if tag == prev.etag {
                 prev.at = Instant::now();
                 return (prev.body.clone(), prev.etag.clone(), prev.packed.clone());
             }
+            let etas = extract_etas(&document);
+            let body = bytes::Bytes::from(super::pyjson::dumps(
+                &Value::Object(document),
+                super::pyjson::COMPACT,
+            ));
+            let packed = gzip(&body);
+            *built = Some(Built {
+                at: Instant::now(),
+                body: body.clone(),
+                etag: tag.clone(),
+                packed: packed.clone(),
+                etas,
+            });
+            return (body, tag, packed);
         }
         let tag = etag(&document);
+        let etas = extract_etas(&document);
         let body = bytes::Bytes::from(super::pyjson::dumps(
-            &Value::Object(document.clone()),
+            &Value::Object(document),
             super::pyjson::COMPACT,
         ));
         let packed = gzip(&body);
@@ -226,7 +284,7 @@ impl QueueFile {
             body: body.clone(),
             etag: tag.clone(),
             packed: packed.clone(),
-            document,
+            etas,
         });
         (body, tag, packed)
     }
@@ -304,17 +362,17 @@ pub fn is_queue_file(path: &str) -> bool {
     root_name(path).is_some_and(|n| bunko_core::names::is_fixed_name(&n, QUEUE_FILE_NAME))
 }
 
-/// Whether `path` (decoded) is the cloud lease marker, in any spelling the filename
-/// fold joins with `.mokuro-bunko.json`.
+/// Whether `path` (decoded) names a cloud lease marker, at the library root or in a
+/// folder below it ([`bunko_core::names::is_marker_name`]).
 pub fn is_marker_file(path: &str) -> bool {
-    root_name(path)
-        .is_some_and(|n| bunko_core::names::is_fixed_name(&n, bunko_remote::status::MARKER_NAME))
+    matches!(segments(path)[..], ["mokuro-reader", .., name]
+        if bunko_core::names::is_marker_name(name))
 }
 
 /// The refusals, decided before authentication: any write to the queue file in any
 /// spelling, and a MOVE/COPY whose Destination is it (405); any write to the lease
-/// marker in any spelling, a MOVE of it, and a MOVE/COPY onto it (403). None: not this
-/// module's request.
+/// marker in any spelling, and a MOVE/COPY onto it (403). None: not this module's
+/// request.
 pub fn refusal(method: &Method, path: &str, destination: Option<&str>) -> Option<Response> {
     let m = method.as_str();
     if m == "MOVE" || m == "COPY" {
@@ -336,7 +394,7 @@ pub fn refusal(method: &Method, path: &str, destination: Option<&str>) -> Option
     if series_queue_folder(path).is_some() && !read && m != "PROPFIND" {
         return Some(not_allowed());
     }
-    if is_marker_file(path) && !read && m != "PROPFIND" && m != "COPY" {
+    if is_marker_file(path) && !read && !matches!(m, "PROPFIND" | "COPY" | "MOVE") {
         return Some(marker_refused());
     }
     None
@@ -484,7 +542,7 @@ async fn serve_series(
     }
     let lookup = {
         let (core, requested) = (core.clone(), requested.to_string());
-        tokio::task::spawn_blocking(move || series_folder(&core, &requested)).await
+        bunko_core::mem::spawn_blocking(move || series_folder(&core, &requested)).await
     };
     let Ok(Some(folder)) = lookup else {
         return not_found();
@@ -498,6 +556,22 @@ async fn serve_series(
     respond(method, headers, (r.body, r.etag), r.packed, true)
 }
 
+/// Quick check before percent-decoding whether `raw_path` or `destination` could
+/// possibly refer to `.mokuro-queue.json`, `.mokuro-series-queue.json`, or
+/// `.mokuro-bunko.json` (in any ASCII case, percent-encoded, or non-ASCII fold).
+fn may_touch_reserved_json(raw_path: &str, destination: Option<&str>) -> bool {
+    let looks_reserved = |s: &str| {
+        if !s.is_ascii() || s.contains('%') {
+            return true;
+        }
+        // All three reserved names start with `.mokuro-` (ASCII case-insensitive).
+        s.as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b".mokuro-"))
+    };
+    looks_reserved(raw_path) || destination.is_some_and(looks_reserved)
+}
+
 /// The middleware the orchestrator layers before the DAV fallback:
 /// `from_fn_with_state(QueueFileState { core, ocr }, queue_file::middleware)`.
 /// Without OCR it still answers (an empty, unheld queue), as 0.5.2 did.
@@ -507,28 +581,32 @@ pub async fn middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let ocr = st.ocr.clone();
-    let path = percent_encoding::percent_decode_str(req.uri().path())
-        .decode_utf8_lossy()
-        .into_owned();
-    let destination = req
+    let raw_path = req.uri().path();
+    let dest_str = req
         .headers()
         .get("destination")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    if let Some(refused) = refusal(req.method(), &path, destination.as_deref()) {
-        return refused;
-    }
-    if let Some(series) = series_queue_folder(&path)
-        && *req.method() != Method::OPTIONS
-    {
-        return serve_series(&st, &ctx, &series, req.method(), req.headers()).await;
-    }
-    // Any spelling (PathCase may have given the path a listed one): the generated
-    // document, never a file a client made.
-    if !is_queue_file(&path) || *req.method() == Method::OPTIONS {
+        .and_then(|v| v.to_str().ok());
+    if !may_touch_reserved_json(raw_path, dest_str) {
         return next.run(req).await;
     }
+    let is_q = {
+        let path = percent_encoding::percent_decode_str(raw_path).decode_utf8_lossy();
+        if let Some(refused) = refusal(req.method(), &path, dest_str) {
+            return refused;
+        }
+        if let Some(series) = series_queue_folder(&path)
+            && *req.method() != Method::OPTIONS
+        {
+            return serve_series(&st, &ctx, &series, req.method(), req.headers()).await;
+        }
+        is_queue_file(&path)
+    };
+    // Any spelling (PathCase may have given the path a listed one): the generated
+    // document, never a file a client made.
+    if !is_q || *req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let ocr = st.ocr.clone();
     // The same gate as a GET of a library file.
     let core = &st.core;
     if let Err(denied) = crate::auth::authorize(

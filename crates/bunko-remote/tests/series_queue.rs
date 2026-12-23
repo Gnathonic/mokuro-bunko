@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
@@ -46,13 +47,23 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
 struct Src {
     snap: Mutex<Snapshot>,
     regen: Mutex<BTreeSet<String>>,
+    /// While set, a snapshot is not answered (the sink's look hangs on it) …
+    hold: AtomicBool,
+    /// … and this says one was asked for since.
+    held: AtomicBool,
 }
 
 impl SeriesQueueSource for Src {
     fn snapshot(&self) -> SnapshotFuture<'_> {
-        let mut s = self.snap.lock().clone();
-        s.now = wall();
-        Box::pin(async move { Some(s) })
+        Box::pin(async move {
+            while self.hold.load(Ordering::Acquire) {
+                self.held.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut s = self.snap.lock().clone();
+            s.now = wall();
+            Some(s)
+        })
     }
 
     fn regeneration_pending(&self, folder: &str) -> bool {
@@ -144,6 +155,7 @@ impl T {
 
     fn cfg(&self) -> RemoteStoreConfig {
         let mut cfg = RemoteStoreConfig::new(&self.root, self.tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
@@ -231,7 +243,6 @@ impl T {
 
 fn lease_quick(c: &mut RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(300));
 }
 
 /// No file staged (each staging takes a new revision) and none uploaded for `d`.
@@ -428,6 +439,59 @@ fn a_finished_job_stays_running_until_its_series_settles() {
         a["done"].get("Alpha 1").is_some() && a["done"].get("Alpha 2").is_some(),
         "the done tail survived the restart: {a}"
     );
+}
+
+/// Regression: a commit reached the sink's saved state only at the sink's next look,
+/// so a store stopped before that look (a slow one, a busy machine) forgot the file
+/// had landed and wrote it again at its next start.
+#[test]
+fn a_file_that_landed_just_before_a_stop_is_not_written_again() {
+    let mut t = T::new(
+        FakeBackend::drive_like(),
+        &[("Alpha/Alpha 1.cbz", b"zip"), ("Alpha/Alpha 2.cbz", b"zip")],
+        // The retry lands about 2 s after the failure: long after the test has seen the
+        // failure and held the sink's look, long before that look gives up (5 s).
+        |c| c.retry_base = Duration::from_secs(2),
+    );
+    t.src
+        .set(|s| put_series(s, "Alpha", vec![("Alpha 1", queued(None))]));
+    t.connect();
+    wait_until("Alpha's file", || t.file("Alpha").is_some());
+    t.idle();
+    // The next write's first try fails: it waits about two seconds for the next …
+    t.fake.fail_next(
+        FakeOp::Upload,
+        BErr::Transient("a dropped connection".into()),
+    );
+    t.src.set(|s| {
+        put_series(
+            s,
+            "Alpha",
+            vec![("Alpha 1", queued(None)), ("Alpha 2", queued(None))],
+        )
+    });
+    wait_until("the first try", || {
+        t.s().outbox().iter().any(|o| o.last_error.is_some())
+    });
+    // … and the sink's next look hangs on the queue until the store stops.
+    t.src.hold.store(true, Ordering::Release);
+    wait_until("the sink's look on hold", || {
+        t.src.held.load(Ordering::Acquire)
+    });
+    let has_2 = |t: &T| {
+        t.file("Alpha")
+            .is_some_and(|a| a["vols"].get("Alpha 2").is_some())
+    };
+    assert!(!has_2(&t), "the write landed before the look hung");
+    wait_until("Alpha 2 in the file", || has_2(&t));
+    t.idle();
+    let n = t.uploads();
+    t.stop();
+    t.src.hold.store(false, Ordering::Release);
+    t.start();
+    t.connect();
+    quiet(&t, Duration::from_millis(1000));
+    assert_eq!(t.uploads(), n, "the restart wrote the file again");
 }
 
 #[test]
@@ -681,6 +745,9 @@ fn files_are_written_on_the_store_clock() {
             ],
         )
     });
+    // The files and the marker's block (it comes with a heartbeat) are written in no
+    // order: here the block always comes last.
+    let marker = t.fake.hold_marker_writes();
     t.connect();
     wait_until("Alpha's file", || t.file("Alpha").is_some());
     let a = t.file("Alpha").unwrap();
@@ -699,6 +766,11 @@ fn files_are_written_on_the_store_clock() {
         (job[3].as_f64().unwrap() - (now + 600.0 - off)).abs() < 120.0,
         "{job}"
     );
+    assert_eq!(t.marker().series_queue, None);
+    drop(marker);
+    wait_until("the block in the marker", || {
+        t.marker().series_queue.is_some()
+    });
     let clock_at = t.marker().series_queue.unwrap()["clock_at"]
         .as_f64()
         .unwrap();

@@ -37,7 +37,8 @@
 //! `bunko_store::unavailable_for` instead of waiting out a pause longer than 2 s;
 //! bridge writes (`Origin::Dav`) wait up to 60 s. `health()` reports the governor's
 //! `NeedsReauth`, `Blocked(..)` and `Degraded{retry_at}` first;
-//! [`RemoteStore::accepting_claims`] adds the `outbox_hold_mb` threshold, and a
+//! [`RemoteStore::claims_held`] adds the `outbox_hold_mb` threshold and the disk's
+//! free-space floor (the OCR scheduler holds new claims on either), and a
 //! Deferred write past `outbox_max_gb` fails with `StorageFull`.
 
 use std::cell::Cell;
@@ -52,8 +53,9 @@ use std::thread::ThreadId;
 use std::time::{Duration, SystemTime};
 
 use bunko_store::{
-    Caps, DirEntry, File, Health, LibraryStore, LocalPath, Meta, OpenOptions, Published, ReadDir,
-    RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink, WriteIntent,
+    Caps, DirEntry, File, FoldedChild, Health, LibraryStore, LocalPath, Meta, OpenOptions,
+    Published, ReadDir, RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink,
+    WriteIntent,
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -99,7 +101,7 @@ pub fn on_events_thread() -> bool {
 
 /// The message for a content method called from inside an async task.
 const IN_ASYNC_TASK: &str = "called from inside an async task: RemoteStore content methods block on \
-     the network; call them from a std thread or tokio::task::spawn_blocking";
+     the network; call them from a std thread or bunko_core::mem::spawn_blocking";
 
 /// Settings of one RemoteStore.
 #[derive(Debug, Clone)]
@@ -113,12 +115,16 @@ pub struct RemoteStoreConfig {
     pub folder: String,
     /// Create the root folder when the provider has none.
     pub create_root: bool,
-    /// The small-file cache budget (`cache_mb`, §5.5), bytes.
-    pub cache_bytes: u64,
-    /// The archive spool budget (`spool_gb`, §5.6), bytes.
-    pub spool_bytes: u64,
+    /// The small-file cache budget (`cache_mb`, §5.5), bytes; `None`: sized to the
+    /// disk ([`crate::room::Budgets::resolve`]).
+    pub cache_bytes: Option<u64>,
+    /// The archive spool budget (`spool_gb`, §5.6), bytes; `None`: sized to the disk.
+    pub spool_bytes: Option<u64>,
     /// How long `local_path` waits for spool budget before `StorageFull`.
     pub spool_wait: Duration,
+    /// How often a `local_path` waiting for room looks at the free space again, even
+    /// when nothing in the store freed any (default 15 s).
+    pub room_recheck: Duration,
     /// The in-memory 256 KiB block cache budget, bytes.
     pub block_cache_bytes: u64,
     /// `quiet_s` (§5.4).
@@ -140,8 +146,9 @@ pub struct RemoteStoreConfig {
     pub per_user_files: Vec<String>,
     /// `ttl_s` of the marker; `None`: 900 s, 3600 s on MEGA-like providers.
     pub lease_ttl: Option<Duration>,
-    /// CLAIM_LEASE's settle wait; `None`: `max(60 s, 2 × poll_idle)` (tests shorten it).
-    pub lease_settle: Option<Duration>,
+    /// This computer's other store folders: the fresh markers they wrote are not
+    /// another Bunko's ([`crate::status::LeaseConfig::also_ours`]).
+    pub also_ours: Vec<crate::status::OtherStore>,
     /// The first retry delay of an outbox op (doubles per attempt, capped at 5 min).
     pub retry_base: Duration,
     /// The series queue files' batch window W (queue file v2 §6.4); `None`: per
@@ -168,11 +175,11 @@ pub struct RemoteStoreConfig {
     /// minute, for providers that have one (Drive: 20,000).
     pub background_units_per_min: Option<u64>,
     /// `outbox_hold_mb`: above this many bytes of Deferred writes waiting in the
-    /// outbox, [`RemoteStore::accepting_claims`] says no (default 2 GiB).
-    pub outbox_hold_bytes: u64,
+    /// outbox, [`RemoteStore::accepting_claims`] says no; `None`: sized to the disk.
+    pub outbox_hold_bytes: Option<u64>,
     /// `outbox_max_gb`: a Deferred write that would take the outbox above this fails
-    /// with `StorageFull` (507; default 8 GiB).
-    pub outbox_max_bytes: u64,
+    /// with `StorageFull` (507); `None`: sized to the disk.
+    pub outbox_max_bytes: Option<u64>,
     /// Merge case variants automatically (§5.9, owner decision; default on). Merges
     /// run only once a [`crate::merge::CaseMergePolicy`] is installed.
     pub case_merge: bool,
@@ -182,11 +189,24 @@ pub struct RemoteStoreConfig {
     /// "Duplicates"; default on), as Mokuro Reader does. Merges run only once a
     /// [`crate::merge::CaseMergePolicy`] is installed; the marker says so (`dedup`).
     pub dedup: bool,
+    /// The size and free space of `dir`'s filesystem (tests inject their own).
+    pub disk: crate::disk::DiskProbe,
+    /// Run the index upkeep ([`crate::upkeep`]) in the background from the start
+    /// (default on; tests drive it with [`RemoteStore::upkeep_now`]).
+    pub upkeep: bool,
+    /// How long the background upkeep waits after an attempt that could not finish
+    /// (a full disk, no room to compact) before the next (default 10 min).
+    pub upkeep_retry: Duration,
+    /// A test's injected "no space" at open (the store's folders, the index) and
+    /// clearing a pending op.
+    #[doc(hidden)]
+    pub index_fault: Option<crate::index::IndexFault>,
 }
 
 impl RemoteStoreConfig {
-    /// The defaults: 1 GiB small-file cache, 4 GiB spool (10 min admission wait),
-    /// 64 MiB block cache, the feed's WebDAV cadence and quiet period.
+    /// The defaults: the disk budgets sized to the disk (at most a 1 GiB small-file
+    /// cache, a 4 GiB spool with a 10 min admission wait, an 8 GiB outbox), a 64 MiB
+    /// block cache, the feed's WebDAV cadence and quiet period.
     pub fn new(
         root: impl Into<PathBuf>,
         dir: impl Into<PathBuf>,
@@ -209,9 +229,10 @@ impl RemoteStoreConfig {
             dir,
             folder,
             create_root: false,
-            cache_bytes: 1024 << 20,
-            spool_bytes: 4 << 30,
+            cache_bytes: None,
+            spool_bytes: None,
             spool_wait: Duration::from_secs(600),
+            room_recheck: Duration::from_secs(15),
             block_cache_bytes: 64 << 20,
             quiet: feed.quiet,
             poll_active: feed.poll_active,
@@ -223,7 +244,7 @@ impl RemoteStoreConfig {
             bunko_version: env!("CARGO_PKG_VERSION").into(),
             per_user_files: Vec::new(),
             lease_ttl: None,
-            lease_settle: None,
+            also_ours: Vec::new(),
             retry_base: Duration::from_secs(1),
             queue_floor: None,
             status_files: true,
@@ -231,11 +252,15 @@ impl RemoteStoreConfig {
             local_sources,
             limits: None,
             background_units_per_min: None,
-            outbox_hold_bytes: 2048 << 20,
-            outbox_max_bytes: 8 << 30,
+            outbox_hold_bytes: None,
+            outbox_max_bytes: None,
             case_merge: true,
             merge_interval: Duration::from_secs(30),
             dedup: true,
+            disk: crate::disk::DiskProbe::default(),
+            upkeep: true,
+            upkeep_retry: Duration::from_secs(600),
+            index_fault: None,
         }
     }
 
@@ -338,7 +363,7 @@ impl Events {
         // On a store runtime thread, hand the worker back while waiting; anywhere
         // else (a std thread, possibly inside `block_on`) just wait.
         if on_store_runtime() {
-            tokio::task::block_in_place(|| rx.recv().ok())
+            bunko_core::mem::block_in_place(|| rx.recv().ok())
         } else {
             rx.recv().ok()
         }
@@ -504,8 +529,15 @@ pub(crate) struct Core<B: Backend> {
     pub outbox_max: u64,
     pub caps: BackendCaps,
     pub index: Arc<Mutex<Index>>,
-    pub blobs: BlobCache,
-    pub zipdir: ZipDirCache,
+    pub blobs: Arc<BlobCache>,
+    pub zipdir: Arc<ZipDirCache>,
+    /// The disk budgets in force.
+    pub(crate) budgets: crate::room::Budgets,
+    /// The free space the store keeps.
+    pub(crate) room: Arc<crate::room::Room>,
+    /// The index upkeep: old archive directories moved (trimmed, deflated), the file
+    /// compacted.
+    pub(crate) upkeep: Arc<crate::upkeep::Upkeep>,
     pub blocks: BlockCache,
     pub spool: Arc<Spool>,
     pub feed: FeedHandle,
@@ -732,6 +764,11 @@ impl<B: Backend> Core<B> {
         match r {
             Ok(sha) => {
                 let _ = e.sha256.set(sha);
+                // The download's own pin goes before the file is announced: a reader
+                // that waited for it and then let go of its pin finds it evictable,
+                // not still pinned by a download that is over. Unfinished, nothing
+                // evicts it meanwhile; `complete` wakes those waiting for room.
+                drop(entry);
                 self.spool.complete(&e);
             }
             Err(err) => {
@@ -740,9 +777,9 @@ impl<B: Backend> Core<B> {
                     self.feed.poll_now();
                 }
                 self.spool.fail(&e, err);
+                drop(entry);
             }
         }
-        drop(entry);
     }
 
     async fn download_inner(
@@ -750,10 +787,21 @@ impl<B: Backend> Core<B> {
         e: &crate::cache::SpoolEntry,
         v: &Ver,
     ) -> Result<[u8; 32], BErr> {
-        use std::io::Write;
-        let local =
-            |err: io::Error| BErr::Transient(format!("spool file {}: {err}", e.path.display()));
-        let mut f = std::fs::File::create(&e.path).map_err(local)?;
+        use std::io::{Seek, SeekFrom, Write};
+        // No room even after evicting: `StorageFull` (a `local_path` caller gets 507,
+        // an archive reader goes on by ranged reads).
+        let local = |err: io::Error| {
+            if crate::disk::no_space(&err) {
+                tracing::warn!("spool file {}: {err}", e.path.display());
+                BErr::StorageFull
+            } else {
+                BErr::Transient(format!("spool file {}: {err}", e.path.display()))
+            }
+        };
+        let mut f = self
+            .room
+            .attempt("spool create", v.size, || std::fs::File::create(&e.path))
+            .map_err(local)?;
         let pinned = self.caps.pinned_read && v.pin.is_some();
         let pin = if pinned { v.pin.as_deref() } else { None };
         let mut body = self.backend.read(&v.pid, pin, None).await?;
@@ -768,7 +816,14 @@ impl<B: Backend> Core<B> {
                     v.size
                 )));
             }
-            f.write_all(&chunk).map_err(local)?;
+            // A try that failed half-way is written again from the chunk's start.
+            let at = n - chunk.len() as u64;
+            self.room
+                .attempt("spool write", v.size - at, || {
+                    f.seek(SeekFrom::Start(at))?;
+                    f.write_all(&chunk)
+                })
+                .map_err(local)?;
             h.update(&chunk);
             // An unpinned read's bytes are not the indexed version until the re-stat
             // below: readers see them only once it passes.
@@ -788,6 +843,56 @@ impl<B: Backend> Core<B> {
         }
         Ok(sha)
     }
+}
+
+/// The store's databases: `state.sqlite`, the index, the cache tables' connection.
+type Databases = (Arc<StateDb>, Arc<Mutex<Index>>, Arc<CacheDb>);
+
+/// Make the store's folders, then open its databases: `state.sqlite`, then
+/// `index.sqlite` (the index and the cache tables' connection). `SQLITE_FULL` is
+/// `StorageFull`. Tries again for a few seconds when an `-shm` file cannot be used yet:
+/// on Windows a server that is still ending may have them mapped.
+fn open_databases(dir: &Path, fault: Option<&crate::index::IndexFault>) -> io::Result<Databases> {
+    bunko_core::open_retry::retry_open(dir, crate::disk::sqlite_code, || {
+        open_databases_once(dir, fault)
+    })
+}
+
+fn open_databases_once(
+    dir: &Path,
+    fault: Option<&crate::index::IndexFault>,
+) -> io::Result<Databases> {
+    if fault.is_some_and(|f| (f.0)("store folders")) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "making the store's folders: no space left on device (injected)",
+        ));
+    }
+    for d in ["outbox", "staging", "submissions", "lease"] {
+        std::fs::create_dir_all(dir.join(d))?;
+    }
+    let state = Arc::new(StateDb::open(&dir.join("state.sqlite"))?);
+    let index_path = dir.join("index.sqlite");
+    let index = Index::open_with(&index_path, fault).map_err(crate::disk::sql_io)?;
+    let db = Arc::new(CacheDb::open(&index_path)?);
+    Ok((state, Arc::new(Mutex::new(index)), db))
+}
+
+/// Delete every file in the spool folder (`why`: logged). Their rows go when the spool
+/// opens and finds the files missing.
+fn purge_spool(dir: &Path, why: &str) {
+    let mut freed = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for f in rd.flatten() {
+            let len = f
+                .metadata()
+                .map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+            if f.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(f.path()).is_ok() {
+                freed += len;
+            }
+        }
+    }
+    tracing::warn!("{why}: spool files removed, {freed} bytes freed");
 }
 
 // ---- the store ----------------------------------------------------------------------
@@ -818,25 +923,91 @@ impl<B: Backend> RemoteStore<B> {
 
     /// [`RemoteStore::open`] over a backend the caller keeps a handle to.
     pub fn open_shared(cfg: RemoteStoreConfig, backend: Arc<B>) -> io::Result<Arc<RemoteStore<B>>> {
+        // The store's folder only: its disk is measured, and the spool purged when it
+        // is under the floor, before anything else is made in it.
         std::fs::create_dir_all(&cfg.dir)?;
-        for d in ["outbox", "staging", "submissions", "lease"] {
-            std::fs::create_dir_all(cfg.dir.join(d))?;
+        // The disk's size (a failed probe, or a total under `SIZED_MIN`: unknown; the
+        // budgets are then the former defaults and no floor is kept).
+        let space = match cfg.disk.space(&cfg.dir) {
+            Ok(s) if s.total >= crate::room::SIZED_MIN => Some(s),
+            Ok(s) => {
+                tracing::warn!(
+                    "{}'s disk reports a size of {} bytes: the former default budgets, no free-space floor",
+                    cfg.dir.display(),
+                    s.total
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "the size of {}'s disk: {e}; the former default budgets, no free-space floor",
+                    cfg.dir.display()
+                );
+                None
+            }
+        };
+        let budgets = crate::room::Budgets::resolve(
+            crate::room::Explicit {
+                cache: cfg.cache_bytes,
+                spool: cfg.spool_bytes,
+                outbox_hold: cfg.outbox_hold_bytes,
+                outbox_max: cfg.outbox_max_bytes,
+            },
+            space.map(|s| s.total),
+        );
+        tracing::info!(?budgets, "cloud store disk budgets");
+        // A disk already under the floor, or too full to make the store's folders or
+        // open its databases: the spool
+        // (whole archives, downloads under way, all of it fetchable again) goes before
+        // anything else. Never the outbox, staging or a database.
+        let spool_dir = cfg.dir.join("spool");
+        let mut purged = false;
+        if let Some(s) = space
+            && s.available < budgets.floor
+        {
+            purge_spool(
+                &spool_dir,
+                "the disk is under the free-space floor at start",
+            );
+            purged = true;
         }
-        let state = Arc::new(StateDb::open(&cfg.dir.join("state.sqlite"))?);
+        let fault = cfg.index_fault.as_ref();
+        let (state, index, db) = match open_databases(&cfg.dir, fault) {
+            Err(e) if crate::disk::no_space(&e) && !purged => {
+                purge_spool(&spool_dir, &format!("opening the databases: {e}"));
+                open_databases(&cfg.dir, fault)?
+            }
+            r => r?,
+        };
         let instance_id = state.instance_id()?;
         let ops: Arc<Mutex<BTreeMap<u64, Op>>> = Arc::default();
         let echoed: Arc<Mutex<HashSet<(String, String)>>> = Arc::default();
         let index_path = cfg.dir.join("index.sqlite");
-        let index = Index::open(&index_path).map_err(io::Error::other)?;
-        let index = Arc::new(Mutex::new(index));
-        let db = Arc::new(CacheDb::open(&index_path)?);
-        let blobs = BlobCache::open(cfg.dir.join("blobs"), db.clone(), cfg.cache_bytes)?;
+        let room = Arc::new(crate::room::Room::new(
+            cfg.disk.clone(),
+            cfg.dir.clone(),
+            budgets.floor,
+            space.is_some(),
+        ));
+        let blobs = Arc::new(BlobCache::open(
+            cfg.dir.join("blobs"),
+            db.clone(),
+            budgets.cache,
+            room.clone(),
+        )?);
         let spool = Arc::new(Spool::open(
             cfg.dir.join("spool"),
             db.clone(),
-            cfg.spool_bytes,
+            budgets.spool,
             cfg.spool_wait,
+            cfg.room_recheck,
+            room.clone(),
         )?);
+        room.attach(&spool, &blobs);
+        let zipdir = Arc::new(ZipDirCache::new(db.clone(), budgets.zipdir, room.clone()));
+        // Under the floor now (the caches fit their budgets, the disk is still short):
+        // one pass, spool then blobs.
+        room.make(0, None);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("bunko-store")
@@ -885,6 +1056,8 @@ impl<B: Backend> RemoteStore<B> {
         }
         let backend = Arc::new(Governed::new(backend, gov.clone()));
         let commit_gate = Arc::new(tokio::sync::RwLock::new(()));
+        // The marker lease, once it starts (after the first sync).
+        let lease: Arc<OnceLock<LeaseHandle>> = Arc::default();
         let feed = Feed::new(backend.clone(), index.clone(), cfg.feed_config())
             .with_hooks(hooks.clone() as Arc<dyn CloudHooks>)
             .with_commit_gate(commit_gate.clone())
@@ -896,6 +1069,22 @@ impl<B: Backend> RemoteStore<B> {
             .on_foreign_json({
                 let json = json.clone();
                 Arc::new(move |rel: &RelPath, pid: &str, cver: &str| json.call(rel, pid, cver))
+            })
+            .on_foreign_marker({
+                let lease = lease.clone();
+                Arc::new(move || {
+                    if let Some(l) = lease.get() {
+                        l.check_now();
+                    }
+                })
+            })
+            .on_disk_full({
+                let room = Arc::downgrade(&room);
+                Arc::new(move || {
+                    if let Some(r) = room.upgrade() {
+                        r.hit_full("feed: index write");
+                    }
+                })
             });
         {
             let (events, sinks) = (Arc::downgrade(&events), Arc::downgrade(&sinks));
@@ -934,18 +1123,36 @@ impl<B: Backend> RemoteStore<B> {
                 loop {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     let Some(g) = g.upgrade() else { return };
-                    tokio::task::block_in_place(|| g.flush_log());
+                    bunko_core::mem::block_in_place(|| g.flush_log());
                 }
             });
         }
         let core = Arc::new(Core {
             backend,
             gov,
-            outbox_max: cfg.outbox_max_bytes,
+            outbox_max: budgets.outbox_max,
             caps,
             index,
             blobs,
-            zipdir: ZipDirCache::new(db.clone()),
+            zipdir: zipdir.clone(),
+            budgets,
+            room,
+            upkeep: Arc::new(
+                crate::upkeep::Upkeep::new(db.clone(), index_path.clone(), cfg.disk.clone(), {
+                    let z = Arc::downgrade(&zipdir);
+                    Box::new(move |rule_done, guard| {
+                        z.upgrade().map_or(Ok(true), |z| z.settle(rule_done, guard))
+                    })
+                })
+                .with_moved({
+                    let z = Arc::downgrade(&zipdir);
+                    Box::new(move |rows, bytes| {
+                        if let Some(z) = z.upgrade() {
+                            z.moved(rows, bytes);
+                        }
+                    })
+                }),
+            ),
             blocks: BlockCache::new(cfg.block_cache_bytes),
             spool,
             feed,
@@ -980,6 +1187,25 @@ impl<B: Backend> RemoteStore<B> {
             subs_lock: tokio::sync::Mutex::new(()),
         });
         core.seq.store(core.max_seq(), Ordering::Release);
+        if cfg.upkeep {
+            // One step per blocking task, so dropping the store never waits on more
+            // than one batch.
+            let up = core.upkeep.clone();
+            let retry = cfg.upkeep_retry;
+            handle.spawn(async move {
+                loop {
+                    let u = up.clone();
+                    match bunko_core::mem::spawn_blocking(move || u.step()).await {
+                        Ok(crate::upkeep::Step::More) => {}
+                        Ok(crate::upkeep::Step::Done) | Err(_) => return,
+                        Ok(crate::upkeep::Step::Later) => tokio::time::sleep(retry).await,
+                        Ok(crate::upkeep::Step::Wait) => {
+                            tokio::time::sleep(Duration::from_secs(1)).await
+                        }
+                    }
+                }
+            });
+        }
         core.replay();
         crate::write::load_staging(&core);
         {
@@ -997,7 +1223,6 @@ impl<B: Backend> RemoteStore<B> {
         if let Some(sink) = core.series_queue.clone() {
             handle.spawn(crate::series_queue::run(Arc::downgrade(&core), sink));
         }
-        let lease: Arc<OnceLock<LeaseHandle>> = Arc::default();
         if cfg.lease {
             handle.spawn(start_lease(core.clone(), cfg.clone(), lease.clone()));
         }
@@ -1159,19 +1384,45 @@ impl<B: Backend> RemoteStore<B> {
         Ok(written)
     }
 
-    /// Disconnect step 2 (§7): write `state: "released"` into this install's marker
-    /// and stop heartbeating. `Ok(false)` when no lease runs (off, or the first sync
-    /// never finished).
+    /// Quit, and Disconnect step 2 (§7): write `state: "released"` into this
+    /// install's marker and stop heartbeating. The fence shuts first and the op in
+    /// flight (if any) finishes, so nothing this Bunko writes lands after the marker
+    /// hands the library on; nothing is written from then on. `Ok(false)` when no
+    /// lease runs (off, or the first sync never finished).
     pub fn release_lease(&self, timeout: Duration) -> io::Result<bool> {
         let Some(lease) = self.lease.get() else {
             return Ok(false);
         };
+        let core = self.core.clone();
         self.block_on("release_lease", async {
-            tokio::time::timeout(timeout, lease.release()).await
+            tokio::time::timeout(timeout, async {
+                lease.fence().shut();
+                // The op barrier: an upload, move or merge step already running ends
+                // before the marker says the library is free.
+                drop(core.exec.lock().await);
+                lease.release().await
+            })
+            .await
         })
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "releasing the lease timed out"))?
         .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(true)
+    }
+
+    /// The instance id the admin chose to leave the library to ("Leave it to …"), so
+    /// the question about it is not asked again. Kept in `state.sqlite`.
+    pub fn lease_left_to(&self) -> Option<String> {
+        self.core
+            .state
+            .meta_get("lease_left_to")
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Remember (`Some`) or forget (`None`) the instance the admin left the library to.
+    pub fn set_lease_left_to(&self, instance_id: Option<&str>) -> io::Result<()> {
+        self.core
+            .state
+            .meta_set("lease_left_to", instance_id.unwrap_or(""))
     }
 
     /// The admin's [Take over] (§9.2): bump the epoch and hold the lease. Fails when no
@@ -1269,7 +1520,23 @@ impl<B: Backend> RemoteStore<B> {
     /// outbox holds no more than `outbox_hold_mb`. Running jobs finish into the outbox
     /// either way.
     pub fn accepting_claims(&self) -> bool {
-        self.health() == Health::Online && self.outbox_bytes() <= self.cfg.outbox_hold_bytes
+        self.health() == Health::Online && self.claims_held().is_none()
+    }
+
+    /// Why new OCR work waits though the store is reachable (the scheduler's hold
+    /// reason): the disk is under the free-space floor and evicting the spool and the
+    /// blobs could not lift it (`storage-disk-low`), or Deferred writes waiting in the
+    /// outbox exceed `outbox_hold_mb` (`storage-outbox-full`). Evicts nothing (the
+    /// floor acts when the store writes: a claim's spool does). Checked on every
+    /// scheduler tick, so claims resume within a second of space returning.
+    pub fn claims_held(&self) -> Option<&'static str> {
+        if !self.core.room.could_clear_floor() {
+            Some("storage-disk-low")
+        } else if self.outbox_bytes() > self.core.budgets.outbox_hold {
+            Some("storage-outbox-full")
+        } else {
+            None
+        }
     }
 
     /// New credentials are in place after `NeedsReauth`: provider calls resume, the
@@ -1288,15 +1555,86 @@ impl<B: Backend> RemoteStore<B> {
         }
     }
 
+    /// `index.sqlite`: its size, the part a compaction would give back, the upkeep.
+    pub fn index_stats(&self) -> crate::upkeep::IndexStats {
+        self.core.upkeep.stats()
+    }
+
+    /// Run the index upkeep now, until it is done or must wait (tests; the
+    /// background upkeep runs the same steps): `true` when nothing is left to do.
+    pub fn upkeep_now(&self) -> bool {
+        self.core.upkeep.run()
+    }
+
+    /// A test hook before each trimming batch of the index upkeep.
+    pub fn set_upkeep_hook(&self, h: Option<crate::upkeep::UpkeepHook>) {
+        self.core.upkeep.set_hook(h);
+    }
+
+    /// The disk budgets in force (explicit, or sized to the disk at open).
+    pub fn budgets(&self) -> crate::room::Budgets {
+        self.core.budgets
+    }
+
+    /// The store's disk: free space against the floor, the state (ok, low, full) and
+    /// each part's bytes against its budget.
+    pub fn disk_report(&self) -> crate::room::DiskReport {
+        use crate::room::Part;
+        let b = self.core.budgets;
+        let (state, space) = self.core.room.state();
+        let index_path = self.cfg.dir.join("index.sqlite");
+        let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let index_file = len(&index_path) + len(&self.cfg.dir.join("index.sqlite-wal"));
+        let outbox = crate::room::files_bytes(&self.cfg.dir.join("outbox"));
+        crate::room::DiskReport {
+            total: space.map(|s| s.total),
+            available: space.map(|s| s.available),
+            floor: space.map(|_| b.floor),
+            sized_to: b.disk_total,
+            state,
+            blobs: Part {
+                bytes: self.core.blobs.stats().1,
+                budget: Some(b.cache),
+            },
+            spool: Part {
+                bytes: self.core.spool.stats().1,
+                budget: Some(b.spool),
+            },
+            zipdir: Part {
+                bytes: self.core.zipdir.stats().1,
+                budget: Some(b.zipdir),
+            },
+            index_file: Part {
+                bytes: index_file,
+                budget: None,
+            },
+            outbox: Part {
+                bytes: outbox.0,
+                budget: Some(b.outbox_max),
+            },
+            outbox_listed: outbox.1,
+            outbox_waiting: self.core.outbox_bytes(),
+            outbox_hold: b.outbox_hold,
+        }
+    }
+
+    /// A test's injected "no space" for the store's writes (`None`: off).
+    #[doc(hidden)]
+    pub fn set_disk_fault(&self, f: Option<crate::room::DiskFault>) {
+        self.core.room.set_fault(f);
+    }
+
     /// What the caches hold.
     pub fn cache_stats(&self) -> CacheStats {
         let (blobs, blob_bytes) = self.core.blobs.stats();
         let (blocks, block_bytes) = self.core.blocks.stats();
         let (spools, spool_bytes) = self.core.spool.stats();
+        let (zipdirs, zipdir_bytes) = self.core.zipdir.stats();
         CacheStats {
             blobs,
             blob_bytes,
-            zipdirs: self.core.zipdir.count(),
+            zipdirs,
+            zipdir_bytes,
             blocks,
             block_bytes,
             spools,
@@ -1557,13 +1895,19 @@ async fn start_lease<B: Backend>(
     // anything of this run is written; the data folder ties that record to this copy.
     let home = std::fs::canonicalize(&cfg.dir).unwrap_or_else(|_| cfg.dir.clone());
     lc.home = Some(home.to_string_lossy().into_owned());
-    lc.claim_settle = cfg.lease_settle;
+    // Our own id is not "another store's": a fresh marker with it and an unknown boot
+    // id is a copied data folder, which waits as a standby.
+    lc.also_ours = cfg
+        .also_ours
+        .iter()
+        .filter(|o| o.instance_id != core.instance_id)
+        .cloned()
+        .collect();
     lc.per_user_files = cfg.per_user_files.clone();
     let mega = core.caps.push && !core.caps.atomic_replace;
     lc.ttl = cfg
         .lease_ttl
         .unwrap_or(if mega { MEGA_TTL } else { DEFAULT_TTL });
-    lc.feed_interval = cfg.poll_idle;
     lc.heartbeat_new_node = mega;
     lc.dedup = cfg.dedup && core.caps.duplicate_names;
     // The marker follows the canonical root: readers look in `roots()[0]`.
@@ -1582,11 +1926,42 @@ async fn start_lease<B: Backend>(
     let mut events = handle.subscribe();
     let _ = slot.set(handle);
     core.wake.notify_one();
+    // The other Bunko the log last named: one line per standby episode, not per retry.
+    let mut named: Option<String> = None;
     while events.changed().await.is_ok() {
-        let lost = matches!(
-            *events.borrow(),
-            LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. }
-        );
+        let event = events.borrow().clone();
+        match &event {
+            LeaseEvent::Standby { holder } | LeaseEvent::Lost { holder } => {
+                if named.as_deref() != Some(holder.instance_id.as_str()) {
+                    named = Some(holder.instance_id.clone());
+                    tracing::warn!(
+                        "Another Bunko (\"{}\", last seen {}) is using this library; this one \
+                         writes nothing to it. To use this one instead: admin page → Storage → \
+                         Use this computer instead.",
+                        if holder.instance_name.is_empty() {
+                            &holder.instance_id
+                        } else {
+                            &holder.instance_name
+                        },
+                        holder.heartbeat_at
+                    );
+                }
+            }
+            LeaseEvent::Acquired => {
+                named = None;
+                // A choice to leave the library to another Bunko ends once this one
+                // holds it again.
+                if core
+                    .state
+                    .meta_get("lease_left_to")
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    let _ = core.state.meta_set("lease_left_to", "");
+                }
+            }
+            _ => {}
+        }
+        let lost = matches!(event, LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. });
         if lost {
             // Queued status-file ops are dropped on lease loss (§5.10).
             let status: Vec<Op> = core
@@ -1888,12 +2263,30 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         }
     }
 
+    /// Room for `len` bytes above the free-space floor, after evicting the spool and
+    /// the blobs: a PUT that states its length is refused (507) before its body. A
+    /// length the disk could not hold above its floor even empty is refused before
+    /// anything is evicted.
+    fn room_for(&self, p: &Path, len: u64) -> io::Result<()> {
+        self.rel(p)?;
+        if !self.core.room.never_fits(len) && self.core.room.make(len, None) {
+            Ok(())
+        } else {
+            Err(bunko_store::local_disk_full(format!(
+                "not enough free disk space on the server for {len} bytes: it keeps {} bytes free",
+                self.core.room.floor
+            )))
+        }
+    }
+
     /// The fence is shut because this Bunko is still claiming the library (§9.2): its
-    /// first sync, the settle wait (with what is left), or confirming its claim.
-    fn claiming(&self) -> Option<bunko_store::Claiming> {
-        self.core
-            .claiming()
-            .map(|left| bunko_store::Claiming { left })
+    /// first sync, or the claim's marker write.
+    fn claiming(&self) -> bool {
+        self.core.claiming()
+    }
+
+    fn claims_held(&self) -> Option<&'static str> {
+        RemoteStore::claims_held(self)
     }
 
     fn case_winner(&self, parent: &Path, fold: &str) -> Option<String> {
@@ -1904,6 +2297,47 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
             .into_iter()
             .next()
             .map(|v| v.name)
+    }
+
+    fn folded_child(&self, parent: &Path, fold: &str, top_reserved: bool) -> FoldedChild {
+        let Ok(rel) = self.rel(parent) else {
+            return FoldedChild::Fallback;
+        };
+        let is_root = rel.is_root();
+        if top_reserved && is_root && bunko_core::reader_tree::is_per_user_root_name(fold) {
+            return FoldedChild::Missing;
+        }
+        let idx = self.core.index.lock();
+        let Some(parent_eid) = idx.dir_eid(&rel) else {
+            return FoldedChild::Fallback;
+        };
+        let Some(mut rows) = idx.folded_children_limited(parent_eid, fold, 2) else {
+            return FoldedChild::Fallback;
+        };
+        if rows.len() > 1 || rows.first().is_some_and(|(_, _, has_pending)| *has_pending) {
+            return FoldedChild::Fallback;
+        }
+        // Check staging under the same index lock so staged files neither disappear nor
+        // mask a collision with an indexed entry.
+        let staging = self.core.staging.lock();
+        if !staging.is_empty() {
+            let parent_segs = rel.segments();
+            for r in staging.keys() {
+                let segs = r.segments();
+                if segs.len() == parent_segs.len() + 1 && segs.starts_with(parent_segs) {
+                    let stage_name = &segs[parent_segs.len()];
+                    if crate::names::fold(stage_name) == fold {
+                        return FoldedChild::Fallback;
+                    }
+                }
+            }
+        }
+        drop(staging);
+        drop(idx);
+        match rows.pop() {
+            None => FoldedChild::Missing,
+            Some((name, is_dir, _)) => FoldedChild::Unique { name, is_dir },
+        }
     }
 
     /// The change feed's poll cadence (§5.3): a bridge request, OCR work or a

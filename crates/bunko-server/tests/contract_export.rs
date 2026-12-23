@@ -908,11 +908,10 @@ fn no_lease(c: &mut bunko_remote::RemoteStoreConfig) {
     c.retry_base = Duration::from_millis(50);
 }
 
-/// The lease runs with a short settle wait: this Bunko holds it at once. A change of
-/// the queue's hold reaches the marker within a second.
+/// The lease runs: this Bunko holds it at once. A change of the queue's hold reaches
+/// the marker within a second.
 fn quick_claim(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(100));
     c.retry_base = Duration::from_millis(50);
     c.series_queue_timing = bunko_remote::SeriesQueueTiming {
         hold_debounce: Duration::from_millis(100),
@@ -922,10 +921,9 @@ fn quick_claim(c: &mut bunko_remote::RemoteStoreConfig) {
     };
 }
 
-/// The lease runs, and its first claim waits an hour before it may hold the lease.
-fn slow_claim(c: &mut bunko_remote::RemoteStoreConfig) {
+/// The lease runs (the claiming fixture holds its marker write meanwhile).
+fn with_lease(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_secs(3600));
     c.retry_base = Duration::from_millis(50);
 }
 
@@ -1012,10 +1010,11 @@ async fn markers(c: &mut Contract, seed: &Seed) {
     // A marker is `released` only by a disconnect (§7 step 2); a shutdown writes
     // nothing (§9.2 step 5).
     let s = store.clone();
-    let released = tokio::task::spawn_blocking(move || s.release_lease(Duration::from_secs(10)))
-        .await
-        .unwrap()
-        .unwrap();
+    let released =
+        bunko_core::mem::spawn_blocking(move || s.release_lease(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .unwrap();
     assert!(released);
     let marker = cloud_json(&server, ".mokuro-bunko.json").unwrap();
     assert_eq!(marker["state"], "released", "{marker}");
@@ -1028,10 +1027,10 @@ async fn markers(c: &mut Contract, seed: &Seed) {
 }
 
 async fn cloud_errors(c: &mut Contract, seed: &Seed) {
-    let server = Server::cloud(seed, slow_claim).await;
+    let (server, hold) = Server::cloud_claiming(seed, with_lease).await;
     let store = server.store();
-    eventually("the settle wait", Duration::from_secs(20), || {
-        store.lease().and_then(|l| l.claiming_left()).is_some()
+    eventually("the claim", Duration::from_secs(20), || {
+        store.lease().map(|l| l.event()) == Some(bunko_remote::status::LeaseEvent::Claiming)
     })
     .await;
     let r = export(
@@ -1048,6 +1047,7 @@ async fn cloud_errors(c: &mut Contract, seed: &Seed) {
     .await;
     assert_eq!(r.status, 503, "{}", r.text());
     drop(store);
+    drop(hold);
     server.stop().await;
 
     let server = Server::cloud(seed, no_lease).await;

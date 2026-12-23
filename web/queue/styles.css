@@ -7,6 +7,9 @@ html {
     scrollbar-gutter: stable;
 }
 
+/* Wait for a successful poll before displaying counts and empty states. */
+body:not(.queue-ready) .queue-section { display: none; }
+
 .queue-page {
     max-width: 800px;
     margin: 0 auto;
@@ -1301,7 +1304,8 @@ body[data-level="detailed"] .job__detail {
     font-size: 0.8125rem;
 }
 
-.queue-order__label {
+.queue-order__label,
+.queue-order__why {
     color: var(--text-muted);
 }
 

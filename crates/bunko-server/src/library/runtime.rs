@@ -104,6 +104,10 @@ struct Timers {
     stopped: bool,
     generation: u64,
     full: Slot,
+    /// The retry of what the disk refused, and when it fires. Apart from `full`: it may
+    /// be hours away, past the debounce's cap, and any full pass replaces it.
+    retry: Slot,
+    retry_at: Option<tokio::time::Instant>,
     /// Per series key: the slot and the latest raw title scheduled for it.
     series: HashMap<String, (Slot, String)>,
     periodic: Option<AbortHandle>,
@@ -132,6 +136,9 @@ pub struct LibraryRuntime {
     started: AtomicBool,
     hold_until_start: bool,
     worker: Arc<MetadataWorker>,
+    /// Bounded single-entry gzip cache for `/catalog/api/library`, keyed by exact
+    /// uncompressed JSON bytes (non-degraded materialized responses only).
+    library_gzip_cache: Mutex<Option<super::util::CachedGzip>>,
 }
 
 /// What the metadata thread has been asked to do since its last pass.
@@ -141,6 +148,8 @@ struct WorkQueue {
     /// A pass (or a batch) is running now.
     running: bool,
     full: bool,
+    /// A full pass that only tries refused paths again (logged at debug).
+    retry: bool,
     /// Series to recompile, by key: the latest raw title for each.
     series: HashMap<String, String>,
     /// When the last series batch started (batches are spaced by [`batch_gap`]).
@@ -158,7 +167,7 @@ fn batch_gap(policy: &DebouncePolicy) -> Duration {
 
 impl WorkQueue {
     fn is_idle(&self) -> bool {
-        !self.running && !self.full && self.series.is_empty()
+        !self.running && !self.full && !self.retry && self.series.is_empty()
     }
 }
 
@@ -175,7 +184,7 @@ struct MetadataWorker {
 }
 
 enum Work {
-    Full,
+    Full { retry: bool },
     Series(Vec<String>),
 }
 
@@ -192,11 +201,13 @@ impl MetadataWorker {
             if queue.stopped {
                 return None;
             }
-            if queue.full {
+            if queue.full || queue.retry {
+                let retry = !queue.full;
                 queue.full = false;
+                queue.retry = false;
                 queue.series.clear();
                 queue.running = true;
-                return Some(Work::Full);
+                return Some(Work::Full { retry });
             }
             if !queue.series.is_empty() {
                 if let Some(next) = queue.last_batch.map(|at| at + queue.batch_gap)
@@ -220,6 +231,7 @@ impl MetadataWorker {
             let mut queue = self.queue.lock();
             queue.stopped = true;
             queue.full = false;
+            queue.retry = false;
             queue.series.clear();
         }
         self.wake.notify_all();
@@ -233,6 +245,12 @@ impl MetadataHooks for ServiceHooks {
     fn schedule_regeneration(&self, delay: Option<Duration>) {
         if let Some(rt) = self.0.upgrade() {
             rt.schedule_regeneration(delay);
+        }
+    }
+
+    fn schedule_retry(&self, delay: Duration) {
+        if let Some(rt) = self.0.upgrade() {
+            rt.schedule_retry(delay);
         }
     }
 
@@ -307,6 +325,7 @@ impl LibraryRuntime {
                     }),
                     ..MetadataWorker::default()
                 }),
+                library_gzip_cache: Mutex::new(None),
             }
         })
     }
@@ -345,6 +364,10 @@ impl LibraryRuntime {
 
     pub fn policy(&self) -> &DebouncePolicy {
         &self.policy
+    }
+
+    pub(crate) fn library_gzip_cache(&self) -> &Mutex<Option<super::util::CachedGzip>> {
+        &self.library_gzip_cache
     }
 
     /// The running community fetcher, if `catalog.enabled && catalog.enrich_community`
@@ -436,7 +459,7 @@ impl LibraryRuntime {
         let watcher = self.watcher.lock().take();
         if let Some(watcher) = watcher {
             // Dropping joins the backend thread.
-            let _ = tokio::task::spawn_blocking(move || drop(watcher)).await;
+            let _ = bunko_core::mem::spawn_blocking(move || drop(watcher)).await;
         }
         let fetcher = self.community.lock().take();
         if let Some(fetcher) = fetcher {
@@ -446,6 +469,7 @@ impl LibraryRuntime {
             let mut timers = self.timers.lock();
             timers.stopped = true;
             timers.full.cancel();
+            timers.retry.cancel();
             for (slot, _) in timers.series.values_mut() {
                 slot.cancel();
             }
@@ -455,11 +479,11 @@ impl LibraryRuntime {
             }
         }
         let service = self.service.clone();
-        let _ = tokio::task::spawn_blocking(move || service.stop()).await;
+        let _ = bunko_core::mem::spawn_blocking(move || service.stop()).await;
         self.worker.stop();
         let thread = self.worker.thread.lock().take();
         if let Some(thread) = thread {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            let _ = bunko_core::mem::spawn_blocking(move || thread.join()).await;
         }
         self.hooks_live.store(false, Ordering::SeqCst);
     }
@@ -512,6 +536,62 @@ impl LibraryRuntime {
             }
         });
         timers.full.task = Some(task.abort_handle());
+    }
+
+    /// A full pass in `delay` for what the disk refused, past the debounce's cap. The
+    /// sooner of two asked for stands; a full pass that starts before it fires replaces it
+    /// (and asks again when it is refused too).
+    pub fn schedule_retry(&self, delay: Duration) {
+        if self.held() {
+            return;
+        }
+        let (Some(handle), Some(rt)) = (self.handle(), self.arc()) else {
+            return;
+        };
+        // Asked for from the metadata thread: on the runtime's clock, not that thread's.
+        let at = {
+            let _in_runtime = handle.enter();
+            tokio::time::Instant::now() + delay
+        };
+        let mut timers = self.timers.lock();
+        if timers.stopped || timers.retry_at.is_some_and(|armed| armed <= at) {
+            return;
+        }
+        timers.retry.cancel();
+        timers.retry_at = Some(at);
+        timers.generation += 1;
+        let generation = timers.generation;
+        timers.retry.generation = generation;
+        let me = Arc::downgrade(&rt);
+        let task = handle.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            if let Some(rt) = me.upgrade() {
+                rt.fire_retry(generation);
+            }
+        });
+        timers.retry.task = Some(task.abort_handle());
+    }
+
+    fn fire_retry(&self, generation: u64) {
+        {
+            let mut timers = self.timers.lock();
+            if timers.stopped || timers.retry.generation != generation || timers.retry_at.is_none()
+            {
+                return;
+            }
+            // Queued before it is no longer armed, both under the timers' lock: whoever
+            // asks whether a pass is due sees it in one of the two. The lock order is
+            // timers, then queue, everywhere.
+            {
+                let mut queue = self.worker.queue.lock();
+                queue.retry = !queue.stopped;
+            }
+            #[cfg(test)]
+            tests::seam("dispatch");
+            timers.retry.task = None;
+            timers.retry_at = None;
+        }
+        self.wake_worker();
     }
 
     /// Debounced single-series recompile (`schedule_series_regeneration`), keyed by
@@ -587,6 +667,10 @@ impl LibraryRuntime {
             }
             add(&mut queue);
         }
+        self.wake_worker();
+    }
+
+    fn wake_worker(&self) {
         self.ensure_worker();
         self.worker.wake.notify_one();
     }
@@ -609,9 +693,27 @@ impl LibraryRuntime {
     fn run_work(&self, work: Work) {
         self.worker.passes.fetch_add(1, Ordering::SeqCst);
         match work {
-            Work::Full => {
-                tracing::info!("[METADATA] full pass fired");
-                match self.service.recompile_all() {
+            Work::Full { retry } => {
+                {
+                    // This pass tries everything again and asks for its own retry.
+                    let mut timers = self.timers.lock();
+                    timers.retry.cancel();
+                    timers.retry_at = None;
+                }
+                if retry {
+                    tracing::debug!("[METADATA] full pass fired (retry)");
+                } else {
+                    tracing::info!("[METADATA] full pass fired");
+                }
+                let result = if retry {
+                    self.service.retry_all()
+                } else {
+                    self.service.recompile_all()
+                };
+                match result {
+                    Ok(0) if retry => {
+                        tracing::debug!("[METADATA] full pass done (retry, changed=0)")
+                    }
                     Ok(changed) => tracing::info!("[METADATA] full pass done (changed={changed})"),
                     Err(error) => tracing::warn!(%error, "[METADATA] regeneration failed"),
                 }
@@ -655,33 +757,31 @@ impl LibraryRuntime {
     }
 
     /// Whether series `title`'s compiled metadata may still change from work already
-    /// asked for: its own recompile (or a full pass) is armed, queued or running. The
-    /// queue file v2's settle rule (§5.4): a finished job leaves the file only once
-    /// this is false, so a reader that sees it gone finds the new `series.json`.
+    /// asked for: its own recompile (or a full pass, a retry included) is armed, queued or
+    /// running. The queue file v2's settle rule (§5.4): a finished job leaves the file
+    /// only once this is false, so a reader that sees it gone finds the new `series.json`.
     pub fn series_regeneration_pending(&self, title: &str) -> bool {
         let key = normalize_volume_title_key(title);
-        let armed = {
-            let timers = self.timers.lock();
-            timers.full.task.is_some()
-                || timers
-                    .series
-                    .get(&key)
-                    .is_some_and(|(slot, _)| slot.task.is_some())
-        };
-        if armed {
-            return true;
-        }
+        // Both together: a pass that arms its retry and ends does so between two looks.
+        let timers = self.timers.lock();
+        let armed = timers.full.task.is_some()
+            || timers.retry.task.is_some()
+            || timers
+                .series
+                .get(&key)
+                .is_some_and(|(slot, _)| slot.task.is_some());
+        #[cfg(test)]
+        tests::seam("observe");
         let queue = self.worker.queue.lock();
-        queue.running || queue.full || queue.series.contains_key(&key)
+        armed || queue.running || queue.full || queue.retry || queue.series.contains_key(&key)
     }
 
-    /// Whether a timer (full or any series) is armed. For tests and diagnostics.
+    /// Whether a timer (full, retry or any series) is armed. For tests and diagnostics.
     pub fn has_pending_pass(&self) -> bool {
-        let armed = {
-            let timers = self.timers.lock();
-            timers.full.task.is_some()
-                || timers.series.values().any(|(slot, _)| slot.task.is_some())
-        };
+        let timers = self.timers.lock();
+        let armed = timers.full.task.is_some()
+            || timers.retry.task.is_some()
+            || timers.series.values().any(|(slot, _)| slot.task.is_some());
         armed || !self.worker.queue.lock().is_idle()
     }
 
@@ -739,7 +839,7 @@ impl LibraryRuntime {
         let is_cbz = |path: &Path| {
             path.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| bunko_library::pyunicode::lower(n).ends_with(".cbz"))
+                .is_some_and(bunko_library::sidecar::is_cbz_name)
         };
         match event {
             WatchEvent::Added {
@@ -813,7 +913,7 @@ impl LibraryRuntime {
         let service = self.service.clone();
         let title = series_title.to_owned();
         let actor = actor.map(str::to_owned);
-        match tokio::task::spawn_blocking(move || {
+        match bunko_core::mem::spawn_blocking(move || {
             service.apply_series_update(&title, &body, actor.as_deref())
         })
         .await
@@ -874,7 +974,10 @@ impl LibraryRuntime {
 fn metadata_loop(me: Weak<LibraryRuntime>, worker: Arc<MetadataWorker>) {
     while let Some(work) = worker.next_work() {
         let Some(rt) = me.upgrade() else { return };
-        rt.run_work(work);
+        // This thread lives as long as the library and waits between passes: what a
+        // pass freed (a large sidecar's parse) goes back with its heap
+        // (bunko_core::mem, ARCHITECTURE.md §4).
+        bunko_core::mem::released(|| rt.run_work(work));
     }
 }
 
@@ -932,5 +1035,124 @@ impl bunko_dav::DavHooks for LibraryRuntime {
         for path in paths {
             self.on_library_write(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Seam = Box<dyn Fn(&str)>;
+    thread_local!(static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) });
+
+    /// What a test does at `point` of the code, on the thread that got there. Once.
+    pub(super) fn seam(point: &str) {
+        let act = SEAM.with(|seam| seam.borrow_mut().take());
+        if let Some(act) = act {
+            act(point);
+        }
+    }
+
+    fn at_the_next_seam(act: impl Fn(&str) + 'static) {
+        SEAM.with(|seam| *seam.borrow_mut() = Some(Box::new(act)));
+    }
+
+    /// A runtime whose metadata thread takes no work: the test does its part.
+    fn runtime(dir: &Path) -> Arc<LibraryRuntime> {
+        let mut config = Config::default();
+        config.storage.base_path = dir.join("storage");
+        let layout = config.storage.layout();
+        layout.ensure_directories().unwrap();
+        let db = Arc::new(Database::open(layout.database()).unwrap());
+        let backend = Arc::new(crate::backend::DbAuthBackend::new(db.clone(), layout));
+        let core = Core::new(Arc::new(RwLock::new(config)), None, backend);
+        let mut deps = RuntimeDeps::new(core, db);
+        deps.watch = false;
+        let rt = LibraryRuntime::new(deps);
+        *rt.worker.thread.lock() = Some(std::thread::spawn(|| {}));
+        rt
+    }
+
+    /// A due retry becomes a queued pass: at no moment is it neither, whoever asks then,
+    /// and it stays pending until that pass is done.
+    #[tokio::test]
+    async fn a_firing_retry_is_never_out_of_sight() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        rt.schedule_retry(Duration::from_secs(3600));
+        assert!(rt.series_regeneration_pending("Any"));
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        at_the_next_seam({
+            let (rt, answers) = (rt.clone(), answers.clone());
+            move |point| {
+                assert_eq!(point, "dispatch");
+                let asker = std::thread::spawn({
+                    let rt = rt.clone();
+                    move || rt.series_regeneration_pending("Any")
+                });
+                // Nothing keeps it from looking now, so it does.
+                if rt.timers.try_lock().is_some() {
+                    assert!(asker.join().unwrap(), "asked at the hand-over");
+                } else {
+                    answers.lock().push(asker);
+                }
+            }
+        });
+        let generation = rt.timers.lock().retry.generation;
+        rt.fire_retry(generation);
+        for asker in answers.lock().drain(..) {
+            assert!(asker.join().unwrap(), "asked during the hand-over");
+        }
+        SEAM.with(|seam| assert!(seam.borrow().is_none(), "the seam was passed"));
+        assert!(rt.timers.lock().retry.task.is_none());
+
+        // The metadata thread takes it and runs it.
+        let work = rt.worker.next_work().unwrap();
+        assert!(matches!(work, Work::Full { retry: true }));
+        assert!(rt.series_regeneration_pending("Any"));
+        rt.run_work(work);
+        assert!(rt.series_regeneration_pending("Any"));
+        rt.worker.queue.lock().running = false;
+        assert!(!rt.series_regeneration_pending("Any"));
+    }
+
+    /// A pass that is refused arms the next retry and ends. Whoever looked at the timers
+    /// just before that does not find the thread idle after it.
+    #[tokio::test]
+    async fn a_retry_armed_by_the_ending_pass_is_never_out_of_sight() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        rt.worker.queue.lock().running = true;
+        let ends = |rt: &LibraryRuntime| {
+            rt.schedule_retry(Duration::from_secs(3600));
+            rt.worker.queue.lock().running = false;
+        };
+        let pass = Arc::new(Mutex::new(None));
+        at_the_next_seam({
+            let (rt, pass) = (rt.clone(), pass.clone());
+            let handle = Handle::current();
+            move |point| {
+                assert_eq!(point, "observe");
+                let free = rt.timers.try_lock().is_some();
+                let (rt, handle) = (rt.clone(), handle.clone());
+                let ending = std::thread::spawn(move || {
+                    let _in_runtime = handle.enter();
+                    ends(&rt);
+                });
+                // Nothing keeps it from ending between the two looks, so it does.
+                if free {
+                    ending.join().unwrap();
+                } else {
+                    *pass.lock() = Some(ending);
+                }
+            }
+        });
+        assert!(rt.series_regeneration_pending("Any"), "while it ended");
+        SEAM.with(|seam| assert!(seam.borrow().is_none(), "the seam was passed"));
+        if let Some(ending) = pass.lock().take() {
+            ending.join().unwrap();
+        }
+        assert!(rt.series_regeneration_pending("Any"), "after it ended");
     }
 }

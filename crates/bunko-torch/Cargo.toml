@@ -40,4 +40,9 @@ cc = { version = "1", optional = true }
 anyhow.workspace = true
 image.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
+
+# The leak test reads the C heap's own counters.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 

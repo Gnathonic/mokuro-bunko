@@ -162,6 +162,7 @@ impl T {
 
     fn cfg(&self) -> RemoteStoreConfig {
         let mut cfg = RemoteStoreConfig::new(&self.root, self.tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
@@ -1050,7 +1051,7 @@ fn identical_archives_move_a_loser_only_layer_in_under_the_winners_stem() {
     )));
 }
 
-/// Rule v1: with no `vol 1.5.cbz` listed, `vol 1.5.mokuro` is layer `5` of `vol 1`
+/// Rule 2: with no `vol 1.5.cbz` listed, `vol 1.5.mokuro` is layer `5` of `vol 1`
 /// (all-digit ids are layers when the listing says so), and moves in with it.
 #[test]
 fn a_digit_only_layer_id_groups_as_a_layer() {

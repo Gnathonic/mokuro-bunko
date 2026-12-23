@@ -9,13 +9,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use bunko_core::sidecar_names::{LayerClass, layer_class};
+use bunko_core::sidecar_names::{LayerClass, cbz_stem, layer_class, split_mokuro};
 use bunko_store::{Meta, fs};
 
 use crate::fsutil::{self, py_mtime, size_of};
 use crate::isodate;
 use crate::pyjson::{JsonObject, JsonValue};
-use crate::pyunicode;
 use crate::sidecar::split_layer_sidecar;
 
 pub const MANIFEST_VERSION: i64 = 1;
@@ -102,24 +101,17 @@ pub fn build_volume_manifest(
         let fold = bunko_core::sidecar_names::fold(&wanted);
         entries
             .keys()
-            .filter(|n| crate::sidecar::is_cbz_name(n))
-            .filter(|n| {
-                bunko_core::sidecar_names::fold(&format!("{}.cbz", &n[..n.len() - 4])) == fold
-            })
+            .filter(|n| cbz_stem(n).is_some() && bunko_core::sidecar_names::fold(n) == fold)
             .min()?
             .clone()
     };
     let archive_meta = file_meta(entries.get(&archive_name)?)?;
-    let stem = &archive_name[..archive_name.len() - 4];
+    let stem = cbz_stem(&archive_name)?;
     let prefix = format!("{stem}.");
-    let longer: Vec<&str> = entries
+    let longer: Vec<String> = entries
         .keys()
-        .filter(|name| {
-            pyunicode::casefold(name).ends_with(".cbz")
-                && name.starts_with(&prefix)
-                && **name != archive_name
-        })
-        .filter_map(|name| name.get(..name.len() - 4))
+        .filter(|name| name.starts_with(&prefix) && **name != archive_name)
+        .filter_map(|name| Some(format!("{}.", cbz_stem(name)?)))
         .collect();
 
     let mut plain_ocr: Option<&str> = None;
@@ -130,10 +122,7 @@ pub fn build_volume_manifest(
         if !name.starts_with(&prefix) || *name == archive_name {
             continue;
         }
-        if longer
-            .iter()
-            .any(|stem| name.starts_with(&format!("{stem}.")))
-        {
+        if longer.iter().any(|p| name.starts_with(p.as_str())) {
             continue;
         }
         match &name[prefix.len()..] {
@@ -172,31 +161,37 @@ pub fn build_volume_manifest(
     rest.sort_unstable();
     ordered.extend(rest);
 
-    // Rule v1 over the listing: the primary or cover in another spelling of the stem
-    // (`V.MOKURO`, `v.webp`) is the volume's too.
-    let mut names: Vec<&str> = entries.keys().map(String::as_str).collect();
-    names.sort_unstable();
-    let folder = bunko_core::sidecar_names::Folder::new(&names);
-    if plain_ocr.is_none() && gz_ocr.is_none() {
-        match folder.primary_of(&archive_name) {
-            Some(name) if name.to_ascii_lowercase().ends_with(".gz") => gz_ocr = Some(name),
-            Some(name) => plain_ocr = Some(name),
-            None => {}
+    // Rule 2 over the listing: the primary or cover in another spelling of the stem
+    // (`V.MOKURO`, `v.webp`) is the volume's too. Only build `Folder` when an exact hit
+    // did not already find both.
+    let need_ocr = plain_ocr.is_none() && gz_ocr.is_none();
+    let need_cover = cover.is_none();
+    if need_ocr || need_cover {
+        let mut names: Vec<&str> = entries.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let folder = bunko_core::sidecar_names::Folder::new(&names);
+        if need_ocr {
+            let primary = folder.primary_of(&archive_name);
+            match primary.and_then(split_mokuro) {
+                Some((_, true)) => gz_ocr = primary,
+                _ => plain_ocr = primary,
+            }
         }
-    }
-    if cover.is_none() {
-        cover = folder
-            .volume_files(&archive_name)
-            .into_iter()
-            .find(|(_, f)| matches!(f, bunko_core::sidecar_names::VolumeFile::Cover))
-            .map(|(name, _)| name);
+        if need_cover {
+            cover = folder
+                .volume_files(&archive_name)
+                .into_iter()
+                .find(|(_, f)| matches!(f, bunko_core::sidecar_names::VolumeFile::Cover))
+                .map(|(name, _)| name);
+        }
     }
     let ocr = with_meta(&entries, plain_ocr).or_else(|| with_meta(&entries, gz_ocr));
     let cover = with_meta(&entries, cover);
-    let series_file = names
-        .iter()
-        .copied()
-        .find(|n| bunko_core::names::is_fixed_name(n, crate::paths::SERIES_FILE_NAME))
+    let series_file = entries
+        .keys()
+        .map(String::as_str)
+        .filter(|n| bunko_core::names::is_fixed_name(n, crate::paths::SERIES_FILE_NAME))
+        .min()
         .and_then(|name| Some((name, file_meta(&entries[name])?)));
 
     let entry_or_null = |item: Option<(&str, Meta)>| match item {
@@ -311,6 +306,27 @@ mod tests {
             url("series_file")
         );
         assert!(build_volume_manifest(d, "Kingdom", "w", &[]).is_none());
+    }
+
+    /// An archive or a sidecar whose suffix only the fold shows is the volume's too
+    /// (sidecar names rule 2), and a gzipped one is told by its fold.
+    #[test]
+    fn suffixes_the_fold_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for name in ["V.cb\u{200B}z", "V.mokuro.g\u{200D}z", "V.x.cb\u{200B}z"] {
+            fs::write(d.join(name), b"{}").unwrap();
+        }
+        let m = build_volume_manifest(d, "S", "v", &[]).expect("found");
+        for (key, name) in [("archive", "V.cb\u{200B}z"), ("ocr", "V.mokuro.g\u{200D}z")] {
+            let Some(JsonValue::Object(entry)) = m.get(key) else {
+                panic!("{key}: {:?}", m.get(key));
+            };
+            assert_eq!(
+                entry.get("url").and_then(JsonValue::as_str),
+                Some(reader_file_url("S", name).as_str())
+            );
+        }
     }
 
     #[test]

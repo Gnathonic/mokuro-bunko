@@ -230,7 +230,41 @@ struct Shared {
     /// change).
     force: AtomicBool,
     wake: Notify,
-    client: reqwest::Client,
+    client: std::sync::OnceLock<reqwest::Client>,
+}
+
+fn build_geo_client() -> reqwest::Client {
+    // HTTPS only, redirects included: the database decides every visitor's
+    // country, so nobody on the path may swap it.
+    let builder = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() != "https" {
+                attempt.error("the download redirected away from HTTPS")
+            } else if attempt.previous().len() > MAX_REDIRECTS {
+                attempt.error("the download redirected too many times")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .user_agent(concat!(
+            "mokuro-bunko/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/Gnathonic/mokuro-bunko)"
+        ));
+    let builder = with_test_roots(builder);
+    // A client that cannot be built downloads nothing (every request fails),
+    // rather than falling back to one without the HTTPS rule.
+    builder.build().unwrap_or_else(|e| {
+        tracing::warn!("[ANALYTICS] the country database client cannot be made: {e}");
+        reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    })
 }
 
 /// The lookup and its downloader.
@@ -257,37 +291,6 @@ impl Geo {
             let cfg = core.config.read();
             (geo_on(&cfg.analytics), cfg.analytics.geo.url.clone())
         };
-        // HTTPS only, redirects included: the database decides every visitor's
-        // country, so nobody on the path may swap it.
-        let builder = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.url().scheme() != "https" {
-                    attempt.error("the download redirected away from HTTPS")
-                } else if attempt.previous().len() > MAX_REDIRECTS {
-                    attempt.error("the download redirected too many times")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .user_agent(concat!(
-                "mokuro-bunko/",
-                env!("CARGO_PKG_VERSION"),
-                " (+https://github.com/Gnathonic/mokuro-bunko)"
-            ));
-        let builder = with_test_roots(builder);
-        // A client that cannot be built downloads nothing (every request fails),
-        // rather than falling back to one without the HTTPS rule.
-        let client = builder.build().unwrap_or_else(|e| {
-            tracing::warn!("[ANALYTICS] the country database client cannot be made: {e}");
-            reqwest::Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default()
-        });
         Geo {
             core,
             shared: Arc::new(Shared {
@@ -300,9 +303,15 @@ impl Geo {
                 busy: AtomicBool::new(false),
                 force: AtomicBool::new(false),
                 wake: Notify::new(),
-                client,
+                client: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Cheap atomic check so the request hot path skips parsing `IpAddr` when geo is off.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.shared.enabled.load(Ordering::Relaxed)
     }
 
     /// `<storage base>/analytics/country.mmdb`.
@@ -664,7 +673,7 @@ async fn load_stored(shared: &Arc<Shared>, a: &Analytics) {
     }
     let path = db_path(a.core());
     let adb = a.db().clone();
-    let loaded = tokio::task::spawn_blocking(move || -> Result<Option<Opened>, String> {
+    let loaded = bunko_core::mem::spawn_blocking(move || -> Result<Option<Opened>, String> {
         if !bunko_store::fs::is_file(&path) {
             return Ok(None);
         }
@@ -800,7 +809,7 @@ async fn download(
             // The newest one out is the one held.
             return Ok(h.clone());
         }
-        match fetch(&shared.client, url).await? {
+        match fetch(shared.client.get_or_init(build_geo_client), url).await? {
             Fetch::Body(b) => {
                 got = Some((b, version.clone()));
                 break;
@@ -818,7 +827,7 @@ async fn download(
     };
     let path = db_path(a.core());
     let adb = a.db().clone();
-    let (reader, info) = tokio::task::spawn_blocking(move || -> Result<Opened, String> {
+    let (reader, info) = bunko_core::mem::spawn_blocking(move || -> Result<Opened, String> {
         let raw = decompress(body)?;
         // Verified before anything is written: a bad download keeps the old file.
         let check = Reader::from_source(&raw[..])

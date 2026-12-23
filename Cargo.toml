@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.8.0-beta.1"
+version = "0.8.0-beta.3"
 edition = "2024"
 rust-version = "1.89"
 license = "MPL-2.0"
@@ -47,9 +47,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-bcrypt = "0.17"
-rand = "0.9"
-sha2 = "0.10"
+bcrypt = "0.19"
+rand = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 base64 = "0.22"
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }
@@ -68,11 +68,11 @@ rcgen = "0.14"
 rust-embed = { version = "8", features = ["include-exclude"] }
 mime_guess = "2"
 percent-encoding = "2"
-quick-xml = "0.37"
+quick-xml = "0.42"
 natord = "1"
 uuid = { version = "1", features = ["v4"] }
 semver = "1"
-ndarray = "0.16"
+ndarray = "0.17"
 ort = { version = "=2.0.0-rc.13", default-features = false }
 tempfile = "3"
 
@@ -93,3 +93,12 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# The browser build of bunko-web (wasm32 cannot unwind; size over speed).
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "none"  # wasm-bindgen reads the custom sections

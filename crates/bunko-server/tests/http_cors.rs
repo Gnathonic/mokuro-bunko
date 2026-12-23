@@ -20,6 +20,7 @@ struct Env {
 }
 
 const READER: &str = "https://reader.mokuro.app";
+const BETA: &str = "https://mokuro-reader-tan.vercel.app";
 const DEV: &str = "http://localhost:5173";
 
 /// Every response header the reader's recorded requests say its code reads
@@ -205,6 +206,19 @@ async fn private_network_access_is_granted_when_asked() {
 }
 
 #[tokio::test]
+async fn beta_reader_can_connect_to_login_catalog_and_webdav() {
+    let env = Env::new(true);
+    for path in [
+        "/login/api/token",
+        "/catalog/api/manifest?series=Series&volume=Vol",
+        "/mokuro-reader/Series/Vol.cbz",
+    ] {
+        let (status, h) = env.preflight(path, BETA).await;
+        assert_allowed_preflight(status, &h, BETA);
+    }
+}
+
+#[tokio::test]
 async fn api_preflights_from_the_dev_server() {
     let env = Env::new(true);
     for path in [
@@ -231,6 +245,7 @@ async fn any_numeric_port_on_loopback_is_allowed() {
 async fn look_alike_origins_are_refused() {
     let env = Env::new(true);
     for origin in [
+        "https://another-app.vercel.app",
         "http://localhost:abc",
         "http://localhost.evil.example:5173",
         "https://evil.example",
@@ -396,9 +411,10 @@ async fn a_503_from_another_origin_exposes_its_retry_after() {
         )
         .unwrap();
     let storage = services.storage.clone().expect("a cloud library");
-    let steady = tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
-        .await
-        .unwrap();
+    let steady =
+        bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            .await
+            .unwrap();
     assert!(steady, "the first sync finishes");
     let env = Env {
         _dir: dir,

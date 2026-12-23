@@ -18,7 +18,11 @@ the reference is 0.5.3 (`4016476`, at `../ref-0.5.3`).
   and the Python OCR installer, `EngineProcess`/multiprocessing. Never reintroduce GPL
   code or models. libtorch remains, but only in the `bunko-torch` backend pack
   (cpu/cu130/rocm7.1) that `install-ocr` downloads and the binary loads at run time for
-  hayai-nova and paddle-manga; the main binary never links it.
+  hayai-nova and paddle-manga; the main binary never links it. It is never loaded in
+  the server process either, nor in `processor serve`: only their OCR worker
+  (`ocr-worker`) and the `install-ocr`, `doctor` and `models` commands load it (the admin
+  panel's doctor and models jobs and the background install run those commands as
+  child processes). The same holds for the OCR models and the GPU runtimes.
 - **Memory matters** (lite build must run in 1 GB): stream files, never read a whole
   archive or upload into memory, bound every cache, avoid per-request big allocations.
 - Edition 2024, MSRV 1.89. `cargo clippy` clean (`-D warnings` for your crate).
@@ -29,7 +33,10 @@ the reference is 0.5.3 (`4016476`, at `../ref-0.5.3`).
   a comment).
 - Logging via `tracing` (`info!`, `warn!`...). Never `println!` outside the CLI.
 - Blocking work (SQLite, fs walks, zip, image decode) is sync code; async callers wrap it
-  in `tokio::task::spawn_blocking`. Library crates other than `bunko-server`,
+  in `tokio::task::spawn_blocking`; in the server's crates (`bunko-dav`, `bunko-server`,
+  `bunko-store`, `bunko-remote`, `mokuro-bunko`) that is `bunko_core::mem::spawn_blocking`,
+  which releases the thread's heap afterwards (ARCHITECTURE.md §4; their `clippy.toml`
+  forbids tokio's own). Library crates other than `bunko-server`,
   `bunko-processor` and `bunko-update` should be sync (no tokio dependency) unless the
   crate doc says otherwise.
 - Time: store and compare the formats 0.5.2 writes, and check each column. Most columns
@@ -47,16 +54,38 @@ crate's** `Cargo.toml` with an explicit version; do not edit the root manifest (
 agents work in parallel — tell the orchestrator in your report instead). Licences must
 be MIT/Apache-2.0/BSD/ISC/Zlib/MPL-2.0/Unicode/IJG — no GPL/LGPL/AGPL.
 
-## Building in parallel
+## Building and testing
 
-Several agents build at once. Always use your own target dir to avoid lock contention:
+Each worker has its own worktree, and so its own build folder. Do not set a
+per-agent `CARGO_TARGET_DIR`.
 
-```
-CARGO_TARGET_DIR=target/agent-<crate> cargo test -p <crate>
-```
+- While editing, run what the change touches: `cargo xtask suite -p <crate>` (repeat
+  `-p` for more than one crate).
+- The whole suite is `cargo xtask suite`. The `pre-commit` hook runs it at commit.
+- `cargo xtask suite install` fetches the pinned runner (cargo-nextest) into
+  `target/tools`. `cargo xtask suite setup` turns the hook on in a clone.
 
-Never touch another crate's files except to read them. Do not commit; the orchestrator
-reviews and commits.
+The interface:
+
+- Four commands. `cargo xtask suite`: the whole suite (the workspace, the extra feature
+  runs, the doc tests). `cargo xtask suite install`: the pinned runner. `cargo xtask
+  suite setup [--enforce] [--wrapper <path>]`: turns the hook on in a clone; run it
+  outside any sandbox, it writes the clone's git configuration. `cargo xtask suite
+  hook`: what the hook runs.
+- The flags of a run. `-p <crate>` (repeatable) tests only those crates. `--enforce`
+  stops the run at 240 s of test time and fails a test at 60 s. `--report-only` reports
+  the limits without enforcing them. `--fresh` tests content that already passed again.
+- The mode, in this order: `--report-only`, `--enforce`, the `BUNKO_SUITE_ENFORCE`
+  environment variable, the clone's `bunko.suite.enforce` (git configuration);
+  report-only when none is set.
+- The wrapper: the clone's `bunko.suite.wrapper` (written by `setup --wrapper`), or
+  `BUNKO_SUITE_WRAPPER` for one command, which comes first. It is one executable path
+  (spaces allowed), not a command line, called as `<wrapper> <worktree> <command…>`: a
+  machine's own sandbox. Its value is local to a machine and never goes in the
+  repository.
+
+The time limits, the flags and the reasoning are in `docs/design/0.8.1-test-cycle.md`.
+The rules for contributors and agents are in `CLAUDE.md`.
 
 ## Tests and golden data
 

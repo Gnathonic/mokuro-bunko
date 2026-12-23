@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 pub use crate::file::{DirEntry, File, OpenOptions, ReadDir};
 use crate::meta::Meta;
-use crate::mount::{route, same_store, store_for};
-use crate::store::{Published, WriteIntent, crosses_devices};
+use crate::mount::{has_remote, route, same_store, store_for};
+use crate::store::{FoldedChild, Published, WriteIntent, crosses_devices};
 
 pub fn metadata(p: impl AsRef<Path>) -> io::Result<Meta> {
     let p = p.as_ref();
@@ -29,6 +29,16 @@ pub fn read_dir(p: impl AsRef<Path>) -> io::Result<ReadDir> {
         p,
         |s| s.read_dir(p),
         || std::fs::read_dir(p).map(ReadDir::Std),
+    )
+}
+
+/// Live folded-name lookup of one child under `parent` on the covering store, if supported.
+pub fn folded_child(parent: impl AsRef<Path>, fold: &str, top_reserved: bool) -> FoldedChild {
+    let p = parent.as_ref();
+    route(
+        p,
+        |s| s.folded_child(p, fold, top_reserved),
+        || FoldedChild::Fallback,
     )
 }
 
@@ -80,6 +90,9 @@ pub(crate) fn open_with(p: &Path, o: &OpenOptions) -> io::Result<File> {
 
 pub fn read(p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let p = p.as_ref();
+    if !has_remote() {
+        return std::fs::read(p);
+    }
     match store_for(p) {
         None => std::fs::read(p),
         Some(s) if !s.caps().remote => std::fs::read(p),
@@ -95,6 +108,9 @@ pub fn read(p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 
 pub fn read_to_string(p: impl AsRef<Path>) -> io::Result<String> {
     let p = p.as_ref();
+    if !has_remote() {
+        return std::fs::read_to_string(p);
+    }
     match store_for(p) {
         None => std::fs::read_to_string(p),
         Some(s) if !s.caps().remote => std::fs::read_to_string(p),
@@ -110,6 +126,9 @@ pub fn read_to_string(p: impl AsRef<Path>) -> io::Result<String> {
 /// (spec §3.4); nothing is ever published on drop.
 pub fn write(p: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
     let p = p.as_ref();
+    if !has_remote() {
+        return std::fs::write(p, data);
+    }
     match store_for(p) {
         None => std::fs::write(p, data),
         Some(s) if !s.caps().remote => std::fs::write(p, data),
@@ -158,6 +177,9 @@ pub fn remove_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
 /// case-insensitive disk) goes through a temporary name, see [`local_rename`].
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
+    if !has_remote() {
+        return local_rename(from, to);
+    }
     match (store_for(from), store_for(to)) {
         (None, None) => local_rename(from, to),
         (Some(a), Some(b)) if same_store(&a, &b) => a.rename(from, to),
@@ -256,6 +278,9 @@ fn temp_token() -> String {
 /// `std::fs::copy`, routed by the destination's store.
 pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
     let (from, to) = (from.as_ref(), to.as_ref());
+    if !has_remote() {
+        return std::fs::copy(from, to);
+    }
     match (store_for(from), store_for(to)) {
         (_, Some(s)) => s.copy(from, to),
         (None, None) => std::fs::copy(from, to),
@@ -275,8 +300,25 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 /// [`LibraryStore::writable`]: crate::LibraryStore::writable
 pub fn writable(p: impl AsRef<Path>) -> io::Result<()> {
     let p = p.as_ref();
+    if !has_remote() {
+        return Ok(());
+    }
     match store_for(p) {
         Some(s) => s.writable(p),
+        None => Ok(()),
+    }
+}
+
+/// [`LibraryStore::room_for`] of the store holding `p` (unmounted: `Ok`).
+///
+/// [`LibraryStore::room_for`]: crate::LibraryStore::room_for
+pub fn room_for(p: impl AsRef<Path>, len: u64) -> io::Result<()> {
+    let p = p.as_ref();
+    if !has_remote() {
+        return Ok(());
+    }
+    match store_for(p) {
+        Some(s) => s.room_for(p, len),
         None => Ok(()),
     }
 }
@@ -287,6 +329,9 @@ pub fn publish(
     w: &WriteIntent,
 ) -> io::Result<Published> {
     let (staged, dest) = (staged.as_ref(), dest.as_ref());
+    if !has_remote() {
+        return std::fs::rename(staged, dest).map(|_| Published::default());
+    }
     match store_for(dest) {
         Some(s) => s.publish(staged, dest, w),
         None => std::fs::rename(staged, dest).map(|_| Published::default()),

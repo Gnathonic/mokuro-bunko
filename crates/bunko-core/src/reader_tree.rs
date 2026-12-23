@@ -54,6 +54,13 @@ pub enum PerUser<'a> {
 /// alike ([`crate::names::fold_name`], `hiſtory` included). Every reserved name is
 /// lowercase ASCII, its own fold.
 fn root_name(name: &str) -> Option<&'static str> {
+    if name.is_ascii() {
+        return PER_USER_FILES
+            .iter()
+            .chain(PER_USER_DIRS.iter())
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .copied();
+    }
     let folded = crate::names::fold_name(name);
     PER_USER_FILES
         .iter()

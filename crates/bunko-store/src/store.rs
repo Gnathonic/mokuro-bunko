@@ -46,16 +46,6 @@ pub enum Health {
     LeaseHeld { by: String },
 }
 
-/// A remote store's own Bunko is still claiming the library (its lease, spec §9.2):
-/// its first sync, the settle wait after it wrote its marker, or confirming the claim.
-/// Deferred writes queue for the lease meanwhile; a Sync write is refused until this
-/// Bunko holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Claiming {
-    /// What is left of the settle wait, while it runs (`None`: not known yet).
-    pub left: Option<Duration>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capacity {
     pub total: u64,
@@ -173,6 +163,19 @@ pub struct WatchGuard(pub Box<dyn Send>);
 
 pub type WatchSink = Arc<dyn Fn(WatchEvent) + Send + Sync>;
 
+/// Result of a store's live folded-name query for one direct child of a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FoldedChild {
+    /// Definitively no entry (indexed or staged) in `parent` folds to `fold`.
+    Missing,
+    /// Definitively one ordinary entry (never a symlink) in `parent` folds to `fold`,
+    /// with its listed name and whether it is a directory.
+    Unique { name: String, is_dir: bool },
+    /// Unsupported, uncertain, colliding (2+ variants), symlinked, staged, or error:
+    /// caller must fall back to a full `read_dir` scan.
+    Fallback,
+}
+
 /// The storage seam. Synchronous: bunko-library is synchronous by design, and async
 /// callers already run filesystem work on the blocking pool.
 pub trait LibraryStore: Send + Sync + 'static {
@@ -222,6 +225,15 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn case_winner(&self, _parent: &Path, _fold: &str) -> Option<String> {
         None
     }
+    /// Live query for a single folded child name (`bunko_core::names::fold_name`) directly
+    /// under `parent`, skipping reserved per-user root names when `top_reserved` is true.
+    ///
+    /// Return [`FoldedChild::Missing`] or [`FoldedChild::Unique`] only when live index and
+    /// staging state definitively prove the answer (never for symlinks, collisions, or
+    /// uncertain/error states). Default: [`FoldedChild::Fallback`].
+    fn folded_child(&self, _parent: &Path, _fold: &str, _top_reserved: bool) -> FoldedChild {
+        FoldedChild::Fallback
+    }
     /// A case merge (spec §5.9) is open on `p` or a folder above it: the OCR scheduler
     /// claims nothing there and the upgrade census skips it until the merge ends.
     fn merge_busy(&self, _p: &Path) -> bool {
@@ -233,10 +245,24 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn writable(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
-    /// Is this Bunko still claiming the library ([`Claiming`])? Work that needs a Sync
-    /// write (a replace checked against the provider's current version) waits until
-    /// this is `None`; Deferred writes need not. Default: never.
-    fn claiming(&self) -> Option<Claiming> {
+    /// Is there room to take in a `len`-byte write at `p` now (a remote store's
+    /// free-space floor)? `Err` is the error its publish would fail with (507), so a
+    /// client that states its length hears it before it sends the body. Default: yes.
+    fn room_for(&self, _p: &Path, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
+    /// Is a remote store's own Bunko still claiming the library (its lease, spec §9.2):
+    /// its first sync, or the claim's marker write? Work that needs a Sync write (a
+    /// replace checked against the provider's current version) waits until this is
+    /// false; Deferred writes queue for the lease meanwhile. Default: never.
+    fn claiming(&self) -> bool {
+        false
+    }
+    /// Why a remote store that is reachable still wants no new OCR work claimed: its
+    /// outbox holds more than its hold (`storage-outbox-full`), or its disk is under
+    /// the free-space floor with nothing left to evict (`storage-disk-low`). Running
+    /// work finishes either way. Default: none.
+    fn claims_held(&self) -> Option<&'static str> {
         None
     }
     /// Someone uses this library now ([`Activity`]): a remote store whose provider is
@@ -349,8 +375,9 @@ pub fn is_unavailable(e: &io::Error) -> bool {
     )
 }
 
-/// The tag of a "this Bunko is still claiming the library lease" refusal (its own
-/// settle wait, §9.2), as opposed to `storage-lease` (another Bunko holds it).
+/// The tag of a "this Bunko is still claiming the library lease" refusal (its first
+/// sync, or the claim's marker write, §9.2), as opposed to `storage-lease` (another
+/// Bunko holds it).
 pub const LEASE_CLAIMING: &str = "storage-lease-claiming";
 
 /// The message of a store error without its class prefix (`unavailable: `), for a
@@ -385,9 +412,9 @@ pub enum ErrorClass {
     },
     /// Another Bunko holds the lease (bridge: 503, `storage-lease`).
     LeaseHeld,
-    /// This Bunko is still claiming (or confirming) its lease: its own first-claim
-    /// settle wait, or the first sync before it (bridge: 503 with `Retry-After` set to
-    /// what is left, `storage-lease-claiming`).
+    /// This Bunko is still claiming its lease: the claim's marker write, or the first
+    /// sync before it (bridge: 503 with a short `Retry-After`,
+    /// `storage-lease-claiming`).
     LeaseClaiming {
         retry_after: Option<std::time::Duration>,
     },
@@ -454,6 +481,30 @@ pub fn classify(e: &io::Error) -> ErrorClass {
         io::ErrorKind::NotConnected => ErrorClass::NeedsAuth,
         _ => ErrorClass::Other,
     }
+}
+
+/// The server's own disk has no room for a library store's write (its free-space
+/// floor, or a local write that failed for lack of room): a client hears "the
+/// server's disk is full", not that the library storage (the cloud account) is.
+#[derive(Debug)]
+pub struct LocalDiskFull(pub String);
+
+impl std::fmt::Display for LocalDiskFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LocalDiskFull {}
+
+/// A [`LocalDiskFull`] as a `StorageFull` error.
+pub fn local_disk_full(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, LocalDiskFull(msg.into()))
+}
+
+/// Whether `e` is a [`LocalDiskFull`].
+pub fn is_local_disk_full(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<LocalDiskFull>())
 }
 
 /// The error for an operation that spans two stores.

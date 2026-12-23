@@ -168,6 +168,95 @@ async fn a_hidden_archives_files_are_never_reached() {
     hidden_files_intact(&env, "S");
 }
 
+/// S2 proving test: a winning archive inserted between `PathCase::rewrite_request` and
+/// handler dispatch hides the already-rewritten target for GET, HEAD and PROPFIND (404,
+/// zero hidden bytes) and makes OPTIONS match its missing-resource answer exactly.
+#[tokio::test]
+async fn a_winning_archive_inserted_after_rewrite_hides_the_target() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("S")).unwrap();
+    std::fs::write(env.lib("S/v.cbz"), b"hidden-archive-bytes").unwrap();
+    std::fs::write(env.lib("S/v.mokuro"), b"hidden-ocr-bytes").unwrap();
+    std::fs::write(env.lib("S/v.webp"), b"hidden-cover-bytes").unwrap();
+
+    // Rewrite requests BEFORE the winning variant exists (like PathCase middleware).
+    let pc = bunko_dav::PathCase::new(bunko_dav::LibraryPathCanonicalizer::new(env.lib("")));
+    let rewrite = |method: &str, path: &str, headers: &[(&str, &str)]| {
+        let mut r = request(method, path, headers, b"");
+        let (mut parts, body) = r.into_parts();
+        pc.rewrite_request(&mut parts);
+        r = http::Request::from_parts(parts, body);
+        r
+    };
+
+    let targets = [
+        ("/mokuro-reader/S/v.cbz", "/mokuro-reader/S/v.cbz"),
+        ("/mokuro-reader/S/v.mokuro", "/mokuro-reader/S/v.mokuro"),
+        ("/mokuro-reader/s/V.MOKURO", "/mokuro-reader/S/v.mokuro"),
+        ("/mokuro-reader/S/v.webp", "/mokuro-reader/S/v.webp"),
+    ];
+    let mut pending = Vec::new();
+    for (raw, expected_rewritten) in targets {
+        for (method, hdrs) in [
+            ("GET", &[][..]),
+            ("HEAD", &[][..]),
+            ("PROPFIND", &[("depth", "0")][..]),
+            ("OPTIONS", &[][..]),
+        ] {
+            let r = rewrite(method, raw, hdrs);
+            assert_eq!(r.uri().path(), expected_rewritten, "{method} {raw}");
+            pending.push((method, raw, r));
+        }
+    }
+
+    // Barrier: insert a byte-smaller winning archive `V.cbz` shadowing `v.cbz` and its
+    // sidecars (`v.mokuro`, `v.webp`). Skip only on case-insensitive filesystems where
+    // `V.cbz` and `v.cbz` cannot coexist.
+    let two = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(env.lib("S/V.cbz"))
+        .map(|mut f| {
+            use std::io::Write;
+            let _ = f.write_all(b"winner");
+        })
+        .is_ok();
+    if !two {
+        return;
+    }
+
+    // Reference OPTIONS answer for a genuinely missing child of existing collection `S/`.
+    let missing_opts = env
+        .send_ctx(
+            env.ctx(Some("admin")),
+            request("OPTIONS", "/mokuro-reader/S/never-existed.cbz", &[], b""),
+        )
+        .await;
+
+    for (method, raw, req) in pending {
+        let resp = env.send_ctx(env.ctx(Some("admin")), req).await;
+        if method == "OPTIONS" {
+            assert_eq!(resp.code(), missing_opts.code(), "OPTIONS {raw}");
+            assert_eq!(
+                resp.header("allow"),
+                missing_opts.header("allow"),
+                "OPTIONS allow {raw}"
+            );
+            assert_eq!(
+                resp.header("accept-ranges"),
+                missing_opts.header("accept-ranges"),
+                "OPTIONS accept-ranges {raw}"
+            );
+        } else {
+            assert_eq!(resp.code(), 404, "{method} {raw}: {}", resp.text());
+            assert!(
+                !resp.text().contains("hidden-"),
+                "{method} {raw} leaked hidden bytes"
+            );
+        }
+    }
+}
+
 /// A folder holding a hidden entry is never deleted or replaced whole (DELETE, MOVE or
 /// COPY with `Overwrite: T`): 409, and every hidden file stays.
 #[tokio::test]

@@ -61,7 +61,8 @@ pub fn run(args: &ManifestArgs) -> Result<PathBuf> {
         .clone()
         .unwrap_or_else(|| args.dir.join("release.json"));
     std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
-    write_sha256sums(&args.dir, &manifest)?;
+    let extra = other_release_files(&args.dir, &version)?;
+    write_sha256sums(&args.dir, &manifest, &extra)?;
     for (target, flavors) in &manifest.artifacts {
         for (flavor, a) in flavors {
             eprintln!(
@@ -291,8 +292,28 @@ pub fn to_bytes(m: &Manifest) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `SHA256SUMS`: every file of the manifest (archives, the disk image, pack parts).
-fn write_sha256sums(dir: &Path, m: &Manifest) -> Result<()> {
+/// Release files that are not the updater's, so not in release.json but in
+/// `SHA256SUMS`: `(sha256, file name)`. The browser OCR package (`xtask web-pack`), when
+/// it is in `dir`, must be a well-formed package of this version.
+fn other_release_files(dir: &Path, version: &str) -> Result<Vec<(String, String)>> {
+    let name = names::web_package_name(version);
+    let path = dir.join(&name);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let source = crate::web_pack::check_archive(&path)?;
+    if source.bunko_version != version {
+        bail!(
+            "{name}: SOURCE.json says bunko {}, the release is {version}",
+            source.bunko_version
+        );
+    }
+    Ok(vec![(util::sha256_file(&path)?.0, name)])
+}
+
+/// `SHA256SUMS`: every file of the manifest (archives, the disk image, pack parts) and
+/// `extra` (`(sha256, file name)`).
+fn write_sha256sums(dir: &Path, m: &Manifest, extra: &[(String, String)]) -> Result<()> {
     let line = |sha: &str, url: &str| format!("{sha}  {}", url.rsplit('/').next().unwrap_or(url));
     let mut lines: Vec<String> = m
         .artifacts
@@ -306,6 +327,7 @@ fn write_sha256sums(dir: &Path, m: &Manifest) -> Result<()> {
                 .flat_map(|b| &b.parts)
                 .map(|p| line(&p.sha256, &p.url)),
         )
+        .chain(extra.iter().map(|(sha, name)| line(sha, name)))
         .collect();
     lines.sort();
     lines.dedup();
@@ -329,8 +351,8 @@ mod tests {
             ("mokuro-bunko-0.7.0-beta.3-linux-x64.tar.gz", b"x64"),
             ("mokuro-bunko-0.7.0-beta.3-windows.zip", b"win"),
             // The archive the disk image is made from: the image wins.
-            ("mokuro-bunko-0.7.0-beta.3-macos.tar.gz", b"mac-tgz"),
-            ("mokuro-bunko-0.7.0-beta.3-macos.dmg", b"dmg"),
+            ("mokuro-bunko-0.7.0-beta.3-macos-arm64.tar.gz", b"mac-tgz"),
+            ("mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg", b"dmg"),
             // Not this release's.
             (
                 "mokuro-bunko-0.7.0-beta.2-x86_64-unknown-linux-gnu-full.tar.gz",
@@ -367,21 +389,25 @@ mod tests {
         let mac = m.artifact("aarch64-apple-darwin", "full").unwrap();
         assert_eq!(
             mac.url,
-            "https://example.test/dl/mokuro-bunko-0.7.0-beta.3-macos.dmg"
+            "https://example.test/dl/mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg"
         );
         assert_eq!((mac.size, mac.binary.as_str()), (3, "mokuro-bunko"));
         let win = m.artifact("x86_64-pc-windows-msvc", "full").unwrap();
         assert_eq!(win.binary, "mokuro-bunko.exe");
         // SHA256SUMS: what the manifest names (not the archive behind the image).
-        std::fs::remove_file(dir.path().join("mokuro-bunko-0.7.0-beta.3-macos.tar.gz")).unwrap();
-        write_sha256sums(dir.path(), &m).unwrap();
+        std::fs::remove_file(
+            dir.path()
+                .join("mokuro-bunko-0.7.0-beta.3-macos-arm64.tar.gz"),
+        )
+        .unwrap();
+        write_sha256sums(dir.path(), &m, &[]).unwrap();
         let sums = std::fs::read_to_string(dir.path().join("SHA256SUMS")).unwrap();
         let names: Vec<&str> = sums
             .lines()
             .map(|l| l.split_once("  ").unwrap().1)
             .collect();
         assert_eq!(names.len(), 4, "{sums}");
-        assert!(names.contains(&"mokuro-bunko-0.7.0-beta.3-macos.dmg"));
+        assert!(names.contains(&"mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg"));
         assert_eq!(
             m.docker["full-cuda"],
             "ghcr.io/gnathonic/mokuro-bunko:0.7.0-beta.3-cuda"
@@ -389,6 +415,61 @@ mod tests {
         let bytes = to_bytes(&m).unwrap();
         let back: Manifest = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back, m);
+    }
+
+    /// The browser OCR package: in SHA256SUMS, not in release.json, and only a
+    /// package of this version.
+    #[test]
+    fn web_package_is_summed_not_manifested() {
+        use crate::web_pack::{Meta, package};
+        let dir = tempfile::tempdir().unwrap();
+        let v = "0.8.0-beta.2";
+        let dist = dir.path().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            dist.join("mokuro-bunko-0.8.0-beta.2-linux-x64.tar.gz"),
+            b"x64",
+        )
+        .unwrap();
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        crate::web_pack::tests::write_files(&stage);
+        let meta = |version: &str| Meta {
+            version: version.into(),
+            commit: "0".repeat(40),
+            rustc: "1.99.1".into(),
+            wasm_bindgen: "0.2.130".into(),
+        };
+        let web = package(&stage, &meta(v), &dist, 0).unwrap();
+        let args = ManifestArgs {
+            version: v.into(),
+            dir: dist.clone(),
+            base_url: None,
+            notes_url: None,
+            published_at: Some("2026-12-13T00:00:00Z".into()),
+            docker_repo: String::new(),
+            docker_flavors: vec![],
+            out: None,
+        };
+        let m = build_manifest(&args, v, "https://example.test/dl").unwrap();
+        assert!(!to_bytes(&m).unwrap().windows(9).any(|w| w == b"bunko-web"));
+        let extra = other_release_files(&dist, v).unwrap();
+        write_sha256sums(&dist, &m, &extra).unwrap();
+        let sums = std::fs::read_to_string(dist.join("SHA256SUMS")).unwrap();
+        let want = format!(
+            "{}  bunko-web-0.8.0-beta.2.tar.gz",
+            util::sha256_file(&web).unwrap().0
+        );
+        assert!(sums.lines().any(|l| l == want), "{sums}");
+        assert_eq!(sums.lines().count(), 2, "{sums}");
+        // another version's package under this version's name is refused
+        package(&stage, &meta("0.8.0-beta.1"), &dir.path().join("old"), 0).unwrap();
+        std::fs::copy(
+            dir.path().join("old/bunko-web-0.8.0-beta.1.tar.gz"),
+            dist.join("bunko-web-0.8.0-beta.2.tar.gz"),
+        )
+        .unwrap();
+        assert!(other_release_files(&dist, v).is_err());
     }
 
     #[test]

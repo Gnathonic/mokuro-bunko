@@ -40,7 +40,7 @@ pub mod owners;
 mod runtime;
 mod series_put;
 mod store;
-mod util;
+pub(crate) mod util;
 mod watcher;
 
 pub use adopt::{CorrectionSweep, adopt_unowned_corrections};
@@ -88,8 +88,9 @@ pub trait ArchiveEvents: Send + Sync {
 /// "status", "processed_pages", "total_pages", "updated_at", "jobs": [...]}`), which
 /// the OCR module implements. Called from blocking context.
 pub trait OcrStatusSource: Send + Sync {
-    /// The progress object, or `None` when nothing runs. `/catalog/api/ocr-status`
-    /// returns it verbatim when its `active` is truthy, else `{"active": false}`.
+    /// The progress object, or `None` when nothing runs. While its `active` is truthy,
+    /// `/catalog/api/ocr-status` answers with the fields of it that the catalog page
+    /// shows (`catalog::READING_STATUS_FIELDS`), else with `{"active": false}`.
     fn progress(&self) -> Option<Map<String, Value>>;
 
     /// Why `series/volume`'s OCR keeps failing, in words fit for anyone browsing the

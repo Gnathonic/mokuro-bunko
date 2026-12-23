@@ -1,14 +1,16 @@
 //! DBNet post-processing, the dense-page pass policy and tiling (`ppocr.py:504-866`,
 //! spec §3.2–§3.6). Everything here is pure; the network runs in [`super::PpOcr`].
 
-use super::contours::find_contours;
-use super::fillpoly::fill_poly;
+use std::sync::OnceLock;
+
+use super::contours::find_contours_from_prob;
+use super::fillpoly::{PolyEdge, fill_poly_with_scratch};
 use super::geometry::{
     Quad, bounds, convex_intersection_area, order_quad, polygon_area, quad_size, rect_to_quad,
     same_line, unclip_distance, union_quad,
 };
-use super::minrect::{bounding_rect, min_area_rect};
-use crate::image::{ImageView, resize_linear};
+use super::minrect::{MinRectScratch, bounding_rect, min_area_rect_with_scratch};
+use crate::image::{ImageView, resize_linear_rows};
 use crate::py;
 
 pub const DEFAULT_SIDE: u32 = 1120;
@@ -47,20 +49,45 @@ pub fn scaled_size(width: usize, height: usize, scale: f64) -> (usize, usize) {
     (w, h)
 }
 
-/// Resize + ImageNet-normalise (BGR order, RGB-named constants) into `[3, H, W]`.
-pub fn detector_tensor(bgr: ImageView<'_>, size: (usize, usize)) -> Vec<f32> {
-    let resized = resize_linear(bgr, size.0, size.1);
-    let plane = size.0 * size.1;
-    let mut x = vec![0.0f32; 3 * plane];
-    for (i, px) in resized.as_raw().as_chunks::<3>().0.iter().enumerate() {
-        for c in 0..3 {
-            x[c * plane + i] = (px[c] as f32 / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+fn imagenet_luts() -> &'static [[f32; 256]; 3] {
+    static LUTS: OnceLock<[[f32; 256]; 3]> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut t = [[0.0f32; 256]; 3];
+        for (c, row) in t.iter_mut().enumerate() {
+            for (v, slot) in row.iter_mut().enumerate() {
+                *slot = (v as f32 / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+            }
         }
-    }
+        t
+    })
+}
+
+/// Resize + ImageNet-normalise (BGR order, RGB-named constants) into `[3, H, W]`.
+/// Streams resized rows directly into the CHW tensor via 256-entry LUTs without
+/// allocating an intermediate full-size `BgrImage`.
+pub fn detector_tensor(bgr: ImageView<'_>, size: (usize, usize)) -> Vec<f32> {
+    let (w, h) = size;
+    let plane = w * h;
+    let mut x = vec![0.0f32; 3 * plane];
+    let luts = imagenet_luts();
+    let (p0, rest) = x.split_at_mut(plane);
+    let (p1, p2) = rest.split_at_mut(plane);
+    resize_linear_rows(bgr, w, h, |dy, row| {
+        let base = dy * w;
+        let d0 = &mut p0[base..base + w];
+        let d1 = &mut p1[base..base + w];
+        let d2 = &mut p2[base..base + w];
+        for (i, px) in row.as_chunks::<3>().0.iter().enumerate() {
+            d0[i] = luts[0][px[0] as usize];
+            d1[i] = luts[1][px[1] as usize];
+            d2[i] = luts[2][px[2] as usize];
+        }
+    });
     x
 }
 
 /// A probability map in detector pixels.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct ProbMap<'a> {
     pub width: usize,
     pub height: usize,
@@ -91,22 +118,63 @@ pub const PPOCR_DB: DbParams = DbParams {
 };
 
 /// DBNet map → `[(ordered quad, score)]` in map pixels, with PP-OCR's thresholds.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn db_postprocess(prob: &ProbMap<'_>) -> Vec<(Quad, f64)> {
     db_postprocess_with(prob, &PPOCR_DB)
 }
 
 /// DBNet map → `[(ordered quad, score)]` in map pixels.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn db_postprocess_with(prob: &ProbMap<'_>, p: &DbParams) -> Vec<(Quad, f64)> {
-    let mask: Vec<bool> = prob.data.iter().map(|&v| v > p.thresh).collect();
-    let contours = find_contours(&mask, prob.width, prob.height);
+    db_postprocess_strided(prob.data, prob.width, prob.width, prob.height, p)
+}
+
+/// DBNet map (row stride `stride`) → `[(ordered quad, score)]` in map pixels.
+pub(crate) fn db_postprocess_strided(
+    data: &[f32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    p: &DbParams,
+) -> Vec<(Quad, f64)> {
+    let contours = find_contours_from_prob(data, stride, width, height, p.thresh);
     let mut out = Vec::new();
+    let mut rect_scratch = MinRectScratch::default();
+    let mut mask_buf: Vec<u8> = Vec::new();
+    let mut shifted_buf: Vec<[i32; 2]> = Vec::new();
+    let mut edges_buf: Vec<PolyEdge> = Vec::new();
+    let min_area_bound = p.min_side * p.min_side;
     for contour in contours.iter().take(p.max_candidates) {
-        let r = min_area_rect(contour);
+        if contour.len() <= 2 {
+            // A 1- or 2-point contour has `min_area_rect` height 0 < min_side (when min_side > 0).
+            if p.min_side > 0.0 {
+                continue;
+            }
+        }
+        let bbox = bounding_rect(contour);
+        // Any rotated bounding box of `contour` has area <= AABB area `(bw - 1) * (bh - 1)`.
+        // If `w * h < min_side^2`, then `min(w, h) < min_side` is guaranteed.
+        if p.min_side > 0.0 {
+            let span_w = (bbox.2 - 1).max(0) as f64;
+            let span_h = (bbox.3 - 1).max(0) as f64;
+            if span_w * span_h < min_area_bound {
+                continue;
+            }
+        }
+        let r = min_area_rect_with_scratch(contour, &mut rect_scratch);
         let (w, h) = (r.w as f64, r.h as f64);
         if w.min(h) < p.min_side {
             continue;
         }
-        let score = contour_score(prob, contour);
+        let score = contour_score(
+            data,
+            stride,
+            contour,
+            bbox,
+            &mut mask_buf,
+            &mut shifted_buf,
+            &mut edges_buf,
+        );
         if score < p.box_thresh {
             continue;
         }
@@ -130,19 +198,32 @@ pub fn db_postprocess_with(prob: &ProbMap<'_>, p: &DbParams) -> Vec<(Quad, f64)>
 }
 
 /// Mean probability inside the filled contour polygon (`cv2.mean` with mask).
-fn contour_score(prob: &ProbMap<'_>, contour: &[[i32; 2]]) -> f64 {
-    let (x0, y0, bw, bh) = bounding_rect(contour);
+fn contour_score(
+    data: &[f32],
+    stride: usize,
+    contour: &[[i32; 2]],
+    (x0, y0, bw, bh): (i32, i32, i32, i32),
+    mask_buf: &mut Vec<u8>,
+    shifted_buf: &mut Vec<[i32; 2]>,
+    edges_buf: &mut Vec<PolyEdge>,
+) -> f64 {
     let (bw, bh) = (bw as usize, bh as usize);
-    let mut mask = vec![0u8; bw * bh];
-    let shifted: Vec<[i32; 2]> = contour.iter().map(|p| [p[0] - x0, p[1] - y0]).collect();
-    fill_poly(&mut mask, bw, bh, &shifted);
+    let len = bw * bh;
+    mask_buf.clear();
+    mask_buf.resize(len, 0);
+    shifted_buf.clear();
+    shifted_buf.extend(contour.iter().map(|p| [p[0] - x0, p[1] - y0]));
+    fill_poly_with_scratch(mask_buf, bw, bh, shifted_buf, edges_buf);
     let mut sum = 0.0f64;
     let mut n = 0usize;
+    let x0u = x0 as usize;
+    let y0u = y0 as usize;
     for y in 0..bh {
-        let row = (y0 as usize + y) * prob.width + x0 as usize;
-        for x in 0..bw {
-            if mask[y * bw + x] != 0 {
-                sum += prob.data[row + x] as f64;
+        let prob_row = &data[(y0u + y) * stride + x0u..(y0u + y) * stride + x0u + bw];
+        let mask_row = &mask_buf[y * bw..(y + 1) * bw];
+        for (&m, &p) in mask_row.iter().zip(prob_row) {
+            if m != 0 {
+                sum += p as f64;
                 n += 1;
             }
         }
@@ -313,13 +394,19 @@ pub fn merge_tile_lines(quads: &[Quad], scores: &[f64], tiles: &[usize]) -> Vec<
 fn drop_fragments(lines: Vec<(Quad, f64, Vec<usize>)>) -> Vec<(Quad, f64, Vec<usize>)> {
     const INSIDE: f64 = 0.6;
     let areas: Vec<f64> = lines.iter().map(|l| polygon_area(&l.0)).collect();
+    let bboxes: Vec<(f64, f64, f64, f64)> = lines.iter().map(|l| bounds(&l.0)).collect();
     let subset = |a: &[usize], b: &[usize]| a.iter().all(|x| b.contains(x));
     let mut keep = Vec::new();
     for i in 0..lines.len() {
         let mut fragment = false;
+        let bi = bboxes[i];
         for j in 0..lines.len() {
             if i == j || areas[j] <= areas[i] || areas[i] <= 0.0 || subset(&lines[j].2, &lines[i].2)
             {
+                continue;
+            }
+            let bj = bboxes[j];
+            if bi.2 <= bj.0 || bj.2 <= bi.0 || bi.3 <= bj.1 || bj.3 <= bi.1 {
                 continue;
             }
             let shared = convex_intersection_area(&lines[i].0, &lines[j].0);

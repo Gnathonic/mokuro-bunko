@@ -117,16 +117,17 @@ async function applyServerConfig() {
         if (!response.ok) return;
         const config = await response.json();
         const readers = config.serve_readers !== false;
-        document.getElementById('register-card').hidden = !readers || config.registration_enabled === false;
+        document.getElementById('stats-grid').closest('section').hidden = !readers;
+        if (readers) loadStats();
+        document.getElementById('register-card').hidden = !readers || !config.registration_enabled || !!window.mokuroAuth.token();
         document.getElementById('get-started').hidden = !readers;
         document.getElementById('how-it-works').hidden = !readers;
         document.getElementById('no-readers').hidden = readers;
-    } catch (_) { /* the full page stays */ }
+    } catch (_) { loadStats(); }
 }
 
 // Initialize when DOM is ready
 document.addEventListener('DOMContentLoaded', () => {
     updateNav();
-    loadStats();
     applyServerConfig();
 });

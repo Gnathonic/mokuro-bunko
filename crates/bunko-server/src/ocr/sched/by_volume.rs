@@ -171,7 +171,8 @@ impl Scheduler {
     /// Whether machine `pid` can run `row` now: connected with a lane, not paused, its
     /// downloads not held, the row not refused, stopped or backed off there. A row still
     /// waiting for its benchmark there counts as runnable: the machine benchmarks it,
-    /// then runs it.
+    /// then runs it. So does one that replaces its OCR worker (it has no lanes
+    /// meanwhile): it goes on with the volume once the new one is there.
     fn machine_runs_row(&mut self, pid: &str, gid: &str) -> bool {
         let Some(name) = self
             .machines
@@ -181,8 +182,9 @@ impl Scheduler {
         else {
             return false;
         };
-        if !self.lanes.iter().any(|l| l.pid == pid)
-            || self.machine_paused(pid)
+        let replacing = self.machine_replacing(pid);
+        if !(replacing || self.lanes.iter().any(|l| l.pid == pid))
+            || (self.machine_paused(pid) && !replacing)
             || self.breaker_open(pid)
         {
             return false;
@@ -461,8 +463,9 @@ impl Scheduler {
                     .iter()
                     .any(|(j, c)| j.rel == rel && c.pid == pid);
                 let key = profile_key(&name).to_string();
-                let waiting =
-                    self.held(&name) || self.autobench.inflight.iter().any(|(m, _)| *m == key);
+                let waiting = self.held(&name)
+                    || self.machine_replacing(&pid)
+                    || self.autobench.inflight.iter().any(|(m, _)| *m == key);
                 let mut more = false;
                 for j in &jobs {
                     if !self.can_run(&pid, j, &mut checks) {

@@ -18,6 +18,8 @@ const MAX_SNIFFS: usize = 512;
 /// The end record is 22 bytes plus a comment of at most 64 KiB; the zip64 locator sits
 /// 20 bytes before it.
 const TAIL: u64 = 22 + 0xFFFF + 20;
+/// The end record without a comment, and the zip64 locator before it.
+const SHORT_TAIL: u64 = 22 + 20;
 
 const EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
@@ -114,10 +116,22 @@ fn locate<R: Read + Seek>(r: &mut R) -> io::Result<(u64, u64, u64, u64)> {
     if len < 22 {
         return Err(bad("too short for a zip"));
     }
-    let tail_len = len.min(TAIL);
-    r.seek(SeekFrom::Start(len - tail_len))?;
-    let mut tail = vec![0u8; tail_len as usize];
+    // The end record is almost always the file's last 22 bytes: read those (and the
+    // zip64 locator before them) first, and the whole comment window only when they
+    // are not it. A cloud library caches an archive's end from its directory on, so
+    // the short read costs nothing there and the long one a provider read.
+    let short = len.min(SHORT_TAIL);
+    r.seek(SeekFrom::Start(len - short))?;
+    let mut tail = vec![0u8; short as usize];
     r.read_exact(&mut tail)?;
+    let at_end = tail.len() - 22;
+    if u32_at(&tail, at_end) != u64::from(EOCD_SIG) || u16_at(&tail, at_end + 20) != 0 {
+        let tail_len = len.min(TAIL);
+        r.seek(SeekFrom::Start(len - tail_len))?;
+        tail = vec![0u8; tail_len as usize];
+        r.read_exact(&mut tail)?;
+    }
+    let tail_len = tail.len() as u64;
     let eocd = (0..=tail.len() - 22)
         .rev()
         .find(|&i| u32_at(&tail, i) == u64::from(EOCD_SIG))
@@ -345,6 +359,48 @@ mod tests {
 
     fn count(bytes: Vec<u8>) -> io::Result<PageCount> {
         count_pages(&mut Cursor::new(bytes))
+    }
+
+    /// A reader that remembers the lowest offset read.
+    struct Lowest {
+        inner: Cursor<Vec<u8>>,
+        lowest: u64,
+    }
+
+    impl Read for Lowest {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.lowest = self.lowest.min(self.inner.position());
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for Lowest {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    /// The lowest offset `count_pages` reads of `z`, and its count.
+    fn lowest_read(z: Vec<u8>) -> (u64, u64) {
+        let mut r = Lowest {
+            inner: Cursor::new(z),
+            lowest: u64::MAX,
+        };
+        let n = count_pages(&mut r).unwrap().pages;
+        (r.lowest, n)
+    }
+
+    /// A cloud library caches an archive's end from its central directory on: an
+    /// archive without a comment is counted without reading before its directory.
+    #[test]
+    fn an_archive_without_a_comment_is_read_from_its_directory_on() {
+        let big = vec![7u8; 200_000];
+        let z = zip_of(&[
+            ("001.jpg", &big, CompressionMethod::Stored),
+            ("002.jpg", &big, CompressionMethod::Stored),
+        ]);
+        let cd = u32_at(&z, z.len() - 6);
+        assert_eq!(lowest_read(z), (cd, 2));
     }
 
     #[test]

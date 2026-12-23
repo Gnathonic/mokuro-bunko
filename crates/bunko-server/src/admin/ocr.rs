@@ -18,6 +18,64 @@ use bunko_core::Config;
 use bunko_core::engines::{self, Road};
 use bunko_core::generations::{self, Generation, GenerationError, ParsedGenerations};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+/// One machine's measured speed of each row, as the preset panel shows it: its
+/// benchmark where the profile accepts it, else its measured processing rate
+/// ([`crate::ocr::sched::run_order`]). `machine` is the
+/// processor's name, `local` for this server's own OCR. The scheduler's run order and
+/// the admin panel read the same list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MachineRates {
+    pub machine: String,
+    pub local: bool,
+    /// Not connected now: what its profile remembers.
+    pub remembered: bool,
+    pub rates: HashMap<String, RowRate>,
+}
+
+/// One row's measured speed on one machine, in pages a second, unrounded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowRate {
+    pub pages_per_second: f64,
+    pub basis: RateBasis,
+}
+
+/// [`OcrAdmin::run_order`]: the rates and the decision made from them, together.
+#[derive(Debug, Clone, Default)]
+pub struct RunOrderFacts {
+    pub rates: Vec<MachineRates>,
+    /// The runnable rows' ids in the order they run, and why (None: no scheduler).
+    pub decided: Option<(Vec<String>, bunko_core::presets::RunOrderReason)>,
+}
+
+/// Where a [`RowRate`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateBasis {
+    /// The machine's benchmark of the row, where its profile accepts it.
+    Benchmark,
+    /// The machine's measured processing rate of the row.
+    Processing,
+}
+
+impl RowRate {
+    pub fn benchmark(pages_per_second: f64) -> RowRate {
+        RowRate {
+            pages_per_second,
+            basis: RateBasis::Benchmark,
+        }
+    }
+    pub fn processing(pages_per_second: f64) -> RowRate {
+        RowRate {
+            pages_per_second,
+            basis: RateBasis::Processing,
+        }
+    }
+    /// A finite rate above 0: anything else is no measurement.
+    pub fn usable(&self) -> Option<f64> {
+        Some(self.pages_per_second).filter(|r| r.is_finite() && *r > 0.0)
+    }
+}
 
 /// An OCR endpoint's refusal: the status and the whole JSON body (`{"error", ...}`;
 /// generation errors also carry `row` and `field`).
@@ -125,6 +183,12 @@ pub trait OcrAdmin: Send + Sync + 'static {
     /// to push into" and the caller answers `restart_required: <changed>`.
     fn apply(&self, config: &Config) -> Option<Value>;
 
+    /// `ocr.preset` was saved and the rows were not changed: the scheduler decides only
+    /// its run order again. The default: nothing to tell.
+    fn preset_changed(&self, config: &Config) {
+        let _ = config;
+    }
+
     /// Called from a blocking thread after OCR on this machine was turned off (through
     /// [`Self::apply`]): wait, bounded, until it has stopped (its sessions ended, its
     /// engine freed, its scratch swept), so that its files may go.
@@ -168,6 +232,32 @@ pub trait OcrAdmin: Send + Sync + 'static {
 
     /// `PUT /api/settings/queue` saved: the queue page's state must move.
     fn queue_changed(&self) {}
+
+    /// The licence classes some machine of this library runs (the presets offer only
+    /// layers of these). The default knows no machine and restricts nothing.
+    fn license_classes(&self, config: &Config) -> Vec<engines::LicenseClass> {
+        let _ = config;
+        vec![
+            engines::LicenseClass::Permissive,
+            engines::LicenseClass::Gpl,
+            engines::LicenseClass::NonCommercial,
+        ]
+    }
+
+    /// The scheduler's run order as decided, from one request: each machine's measured
+    /// speed of the rows (the snapshot it was decided from), and the order and its
+    /// reason. The default: nothing measured, nothing decided.
+    fn run_order(&self, config: &Config) -> RunOrderFacts {
+        let _ = config;
+        RunOrderFacts::default()
+    }
+
+    /// The memory of each machine that runs OCR for this library, by the name the
+    /// panel gives it (`this computer`, a processor's name). The default: none known.
+    fn machine_memory(&self, config: &Config) -> Vec<(String, engines::MachineMemory)> {
+        let _ = config;
+        Vec::new()
+    }
 
     /// Any other `/api/ocr/...` path (`path` = the segments after `/api/`), so the OCR
     /// subsystem can add endpoints without touching the admin router. `None` → 404.
@@ -226,7 +316,7 @@ pub fn catalog(devices: Value) -> Value {
                 "own_detector": e.detector,
                 "patch_budget": e.patch_budget,
                 "precision": e.precision,
-                "precision_modes": if e.precision { engines::PRECISION_MODES.to_vec() } else { vec![] },
+                "precision_modes": engines::engine_modes(e.id),
                 "devices": if e.cpu_only() { json!(["cpu"]) } else { json!("any") },
                 "cpu_note": (!e.cpu_note.is_empty()).then_some(e.cpu_note),
             })
@@ -647,10 +737,17 @@ pub(super) mod http {
     }
 
     pub async fn list(s: &AdminState) -> Response {
-        with_ocr(s, |o, c| o.generations_payload(c))
-            .await
-            .map(ok)
-            .unwrap_or_else(|r| r)
+        with_ocr(s, |o, c| {
+            let mut body = match o.generations_payload(c) {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            crate::admin::presets::merge_payload(&mut body, o, c);
+            Value::Object(body)
+        })
+        .await
+        .map(ok)
+        .unwrap_or_else(|r| r)
     }
 
     pub async fn stats(s: &AdminState) -> Response {
@@ -677,7 +774,7 @@ pub(super) mod http {
         }
     }
 
-    /// `PUT /api/ocr/generations`: the whole list, in run order.
+    /// `PUT /api/ocr/generations`: the whole list, in its configured order.
     pub async fn replace(s: &AdminState, req: &ApiRequest) -> Response {
         let data = match &req.body {
             Ok(d) => d.clone(),
@@ -686,7 +783,7 @@ pub(super) mod http {
         let Some(rows) = data.get("generations").cloned() else {
             return json_response(
                 400,
-                &json!({"error": "generations is required (a list of rows, in run order)", "row": null, "field": null}),
+                &json!({"error": "generations is required (a list of rows, in their configured order)", "row": null, "field": null}),
             );
         };
         let s2 = s.clone();
@@ -729,7 +826,15 @@ pub(super) mod http {
             };
             let as_values = |g: &[bunko_core::generations::Generation]| g.iter().map(|r| r.to_value()).collect::<Vec<_>>();
             let changed = as_values(&parsed.rows) != as_values(&current.ocr.generations);
-            s2.core().config.write().ocr.generations = parsed.rows;
+            // A list edited by hand is no preset's any more (a pools edit leaves it be).
+            let hand = bunko_core::presets::hand_edited(&current.ocr.generations, &parsed.rows);
+            {
+                let mut cfg = s2.core().config.write();
+                cfg.ocr.generations = parsed.rows;
+                if hand {
+                    cfg.ocr.preset = bunko_core::presets::CUSTOM.to_string();
+                }
+            }
             if let Err(r) = save_config(&s2) {
                 return r;
             }
@@ -744,6 +849,7 @@ pub(super) mod http {
             merge(&mut body, ocr.generations_payload(&saved));
             merge(&mut body, outcome);
             body.insert("ocr_runtime".into(), ocr.runtime_status(&saved));
+            crate::admin::presets::merge_payload(&mut body, ocr.as_ref(), &saved);
             ok(Value::Object(body))
         })
         .await
@@ -888,7 +994,7 @@ mod tests {
             .filter(|e| e["reads_blocks"] == json!(true))
             .map(|e| e["id"].as_str().unwrap())
             .collect();
-        assert_eq!(readers, ["charspot-small", "nar-small"]);
+        assert_eq!(readers, ["paddle-manga", "charspot-small", "nar-small"]);
         // Each entry says what its weights are licensed as: the default stack is
         // permissive, the text-box recognizers are non-commercial, ctd's weights GPL.
         for e in &c["engines"].as_array().unwrap()[..3] {
@@ -898,9 +1004,10 @@ mod tests {
         for e in &c["engines"].as_array().unwrap()[3..] {
             assert_eq!(e["license"], json!("CC-BY-NC-SA-4.0"), "{e}");
             assert_eq!(e["license_class"], json!("non-commercial"), "{e}");
-            assert_eq!(e["devices"], json!(["cpu"]), "{e}");
-            assert_eq!(e["precision_modes"], json!([]), "{e}");
         }
+        // charspot-small and nar-small read on the CPU and on a GPU (the libtorch route).
+        assert_eq!(c["engines"][3]["devices"], json!("any"));
+        assert_eq!(c["engines"][4]["devices"], json!("any"));
         assert_eq!(c["detectors"][0]["license_class"], json!("permissive"));
         assert_eq!(c["detectors"][1]["license"], json!("GPL-3.0"));
         assert_eq!(c["detectors"][1]["license_class"], json!("gpl"));
@@ -908,6 +1015,81 @@ mod tests {
         assert_eq!(c["engines"][2]["devices"], json!(["cpu"]));
         assert_eq!(c["engines"][0]["devices"], json!("any"));
         assert_eq!(c["name_pattern"], json!(NAME_PATTERN));
+    }
+
+    #[test]
+    fn nar_offers_no_bf16_mode() {
+        let c = catalog(default_devices());
+        let nar = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "nar-small")
+            .unwrap();
+        assert_eq!(
+            nar["precision_modes"],
+            json!([
+                "auto-accuracy",
+                "auto-balanced",
+                "auto-speed",
+                "fp32",
+                "fp16"
+            ])
+        );
+        let cs = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "charspot-small")
+            .unwrap();
+        assert_eq!(cs["precision_modes"], json!([]));
+    }
+
+    /// nar-small may be put on any device (its libtorch GPU route), with no CPU note.
+    #[test]
+    fn the_catalog_offers_nar_small_any_device() {
+        let c = catalog(default_devices());
+        let nar = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "nar-small")
+            .unwrap();
+        assert_eq!(nar["devices"], json!("any"));
+        assert_eq!(nar["cpu_note"], Value::Null);
+    }
+
+    /// So may charspot-small (its libtorch GPU route), with no CPU note.
+    #[test]
+    fn the_catalog_offers_charspot_small_any_device() {
+        let c = catalog(default_devices());
+        let cs = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "charspot-small")
+            .unwrap();
+        assert_eq!(cs["devices"], json!("any"));
+        assert_eq!(cs["cpu_note"], Value::Null); // an empty note is dropped
+    }
+
+    /// AnimeText may be put on any device (its libtorch GPU route); the line detectors
+    /// stay on the CPU.
+    #[test]
+    fn animetext_may_take_any_device() {
+        let c = catalog(default_devices());
+        let devices = |id: &str| {
+            c["detectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["id"] == id)
+                .unwrap()["devices"]
+                .clone()
+        };
+        assert_eq!(devices("animetext-blocks"), json!("any"));
+        assert_eq!(devices("ppocr-manga"), json!(["cpu"]));
+        assert_eq!(devices("ctd-lines"), json!(["cpu"]));
     }
 
     #[test]

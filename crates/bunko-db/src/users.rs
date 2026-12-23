@@ -270,6 +270,21 @@ pub enum KeepAdmin {
     Allow,
 }
 
+/// See [`Database::count_users`].
+fn count_users(conn: &Connection, status: Option<UserStatus>) -> Result<u64> {
+    let (sql, status) = match status {
+        Some(st) => ("SELECT COUNT(*) FROM users WHERE status = ?", st),
+        None => (
+            "SELECT COUNT(*) FROM users WHERE status != ?",
+            UserStatus::Deleted,
+        ),
+    };
+    let n: i64 = conn
+        .prepare_cached(sql)?
+        .query_row([status.as_str()], |r| r.get(0))?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
 fn guard_last_admin(conn: &Connection, username: &str, keep: KeepAdmin) -> Result<()> {
     if keep == KeepAdmin::Keep && is_last_active_admin(conn, username)? {
         return Err(DbError::Conflict(LAST_ADMIN_MESSAGE.into()));
@@ -303,6 +318,34 @@ impl Database {
         let _bump = self.bump_users_version();
         let password_hash = self.new_account_hash(username, password)?;
         self.write(|conn| insert_user(conn, username, &password_hash, role, status, notes))
+    }
+
+    /// Create an account that waits for approval, unless `most` accounts wait already:
+    /// `Ok(None)` then. The count and the insert are one write transaction, so however many
+    /// sign up at once, through however many processes, no more than `most` wait.
+    pub fn create_waiting_user(
+        &self,
+        username: &str,
+        password: &str,
+        role: Role,
+        most: u64,
+    ) -> Result<Option<i64>> {
+        let _bump = self.bump_users_version();
+        let password_hash = self.new_account_hash(username, password)?;
+        self.write(|conn| {
+            if count_users(conn, Some(UserStatus::Pending))? >= most {
+                return Ok(None);
+            }
+            insert_user(
+                conn,
+                username,
+                &password_hash,
+                role,
+                UserStatus::Pending,
+                "",
+            )
+            .map(Some)
+        })
     }
 
     /// An account with no password (the admin of a server reachable from this computer
@@ -465,6 +508,12 @@ impl Database {
             .collect())
     }
 
+    /// How many accounts have `status` (`None`: all but the deleted ones). Counted by
+    /// SQLite: the pages anyone may open ask for it.
+    pub fn count_users(&self, status: Option<UserStatus>) -> Result<u64> {
+        self.read(|conn| count_users(conn, status))
+    }
+
     /// Set an account's role (any status, deleted included). Tokens are kept: they carry
     /// the account's current role. `false` if there is no such account.
     pub fn update_user_role(&self, username: &str, role: Role) -> Result<bool> {
@@ -594,6 +643,53 @@ impl Database {
 mod tests {
     use super::*;
     use crate::testutil::temp_db;
+
+    /// Whoever signs up at once, through however many processes, the queue holds no more
+    /// than it may, and an approval makes room for one.
+    #[test]
+    fn a_full_queue_takes_no_more_waiting_accounts() {
+        const MOST: u64 = 5;
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::DbOptions {
+            bcrypt_cost: 4,
+            ..crate::DbOptions::default()
+        };
+        let open = || Database::open_with(dir.path().join("m.db"), &options).unwrap();
+        let handles = [open(), open()];
+        // Shut until every thread is there. Whatever goes wrong in between, it opens.
+        let gate = std::sync::RwLock::new(());
+        let made = std::thread::scope(|scope| {
+            let shut = gate.write();
+            let threads: Vec<_> = (0..16)
+                .map(|i| {
+                    let (db, gate) = (&handles[i % 2], &gate);
+                    scope.spawn(move || {
+                        drop(gate.read());
+                        let name = format!("waiting{i}");
+                        db.create_waiting_user(&name, "password123", Role::Registered, MOST)
+                            .unwrap()
+                            .is_some()
+                    })
+                })
+                .collect();
+            drop(shut);
+            let made = threads.into_iter().map(|t| t.join().unwrap());
+            made.filter(|made| *made).count()
+        });
+        assert_eq!(made as u64, MOST);
+        let [db, other] = &handles;
+        let waiting = db.list_users(Some(UserStatus::Pending)).unwrap();
+        assert_eq!(waiting.len() as u64, MOST);
+        db.approve_user(&waiting[0].username).unwrap();
+        let sign_up = |name: &str| {
+            other
+                .create_waiting_user(name, "password123", Role::Registered, MOST)
+                .unwrap()
+        };
+        assert!(sign_up("late").is_some());
+        assert!(sign_up("later").is_none());
+        assert!(db.get_user("later").unwrap().is_none());
+    }
 
     /// Regression (review finding): the admin API could delete, disable or demote the only
     /// active admin, leaving nobody able to administer the server.

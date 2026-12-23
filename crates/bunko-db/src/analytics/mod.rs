@@ -31,6 +31,7 @@ pub mod host;
 pub mod library;
 mod maintain;
 pub mod reading;
+mod retain;
 pub mod summary;
 pub mod traffic;
 
@@ -38,7 +39,7 @@ pub use maintain::{MaintainStats, Retention};
 
 use crate::error::{DbError, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -139,6 +140,15 @@ impl std::fmt::Debug for AnalyticsDb {
     }
 }
 
+/// The keys of a batched lookup, each once (the order does not matter: the answers go
+/// into a map). A key repeated across two `IN (...)` chunks would get its rows twice.
+pub(crate) fn distinct<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut keys: Vec<&str> = keys.collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// The open write transaction [`AnalyticsDb::write`] hands its closure. Each area adds
 /// its upserts to it (`impl AnalyticsTx<'_>` in the area's module).
 pub struct AnalyticsTx<'a> {
@@ -151,6 +161,7 @@ fn open_connection(path: &Path) -> Result<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags)?;
+    conn.set_prepared_statement_cache_capacity(64);
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
     Ok(conn)
@@ -158,9 +169,15 @@ fn open_connection(path: &Path) -> Result<Connection> {
 
 impl AnalyticsDb {
     /// Open (creating if needed) `path`: WAL, `synchronous=NORMAL`, every area's DDL,
-    /// the salt, and the read pool.
+    /// the salt, and the read pool. Tries again for a few seconds when the `-shm`
+    /// file cannot be used yet, as the main database does.
     pub fn open(path: impl AsRef<Path>) -> Result<AnalyticsDb> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
+        crate::database::retry_open(path, || Self::open_once(path))
+    }
+
+    fn open_once(path: &Path) -> Result<AnalyticsDb> {
+        let path = path.to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
                 path: parent.to_path_buf(),
@@ -193,7 +210,8 @@ impl AnalyticsDb {
     }
 
     /// A database that lives in memory only (reads share the writer): the fallback when
-    /// the file cannot be opened, and tests.
+    /// the file cannot be opened, and tests. Its upkeep keeps dated rows for a day only
+    /// (`retain::prune_in_memory`).
     pub fn open_in_memory() -> Result<AnalyticsDb> {
         let writer = Connection::open_in_memory()?;
         let salt = init(&writer)?;
@@ -590,6 +608,24 @@ mod tests {
         // Idempotent: a second open keeps the salt and every row.
         let again = AnalyticsDb::open(&path).unwrap();
         assert_eq!(again.salt(), salt);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_waits_out_a_predecessor_that_is_still_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        drop(AnalyticsDb::open(&path).unwrap());
+        crate::database::tests::shm_in_the_way(&path);
+        let db = AnalyticsDb::open(&path).unwrap();
+        assert_eq!(crate::database::tests::waits(), 3);
+        // A retried open waits for locks as long as any other.
+        let busy = |c: &Connection| -> Result<i64> {
+            Ok(c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?)
+        };
+        assert_eq!(busy(&db.writer.lock()).unwrap(), 5000);
+        assert_eq!(db.read(busy).unwrap(), 5000);
+        db.meta_set("after", "1").unwrap();
     }
 
     #[test]

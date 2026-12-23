@@ -160,15 +160,20 @@ pub struct Rclone {
     pub log: PathBuf,
 }
 
+/// Where rclone's log says it serves: `… WebDav Server started on [http://<address>/]`.
+/// It has bound the address by then.
+fn listening(log: &str) -> Option<SocketAddr> {
+    let at = log.split_once("Server started on [http://")?.1;
+    at.split_once("/]")?.0.parse().ok()
+}
+
 impl Rclone {
-    /// Serve `root` on a free port. `origin`: the reader's origin, allowed by CORS.
+    /// Serve `root` on a port rclone picks as it binds it, and says in its log.
+    /// `origin`: the reader's origin, allowed by CORS.
     pub fn start(bin: &Path, root: &Path, dir: &Path, origin: Option<&str>) -> Result<Rclone> {
-        use rand::RngCore as _;
+        use rand::Rng as _;
         std::fs::create_dir_all(root)?;
         std::fs::create_dir_all(dir)?;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
         let mut bytes = [0u8; 18];
         rand::rng().fill_bytes(&mut bytes);
         let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
@@ -180,7 +185,9 @@ impl Rclone {
         cmd.arg("serve")
             .arg("webdav")
             .arg(root)
-            .args(["--addr", &format!("127.0.0.1:{port}")])
+            .args(["--addr", "127.0.0.1:0"])
+            // The level of the line `listening` reads, whatever RCLONE_LOG_LEVEL says.
+            .args(["--log-level", "NOTICE"])
             .args(["--user", "rig", "--pass", &password])
             .arg("--config")
             .arg(&conf);
@@ -196,7 +203,7 @@ impl Rclone {
             .with_context(|| format!("starting {}", bin.display()))?;
         let mut r = Rclone {
             child,
-            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             user: "rig".into(),
             password,
             root: root.to_path_buf(),
@@ -204,7 +211,8 @@ impl Rclone {
         };
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(30) {
-            if std::net::TcpStream::connect(r.addr).is_ok() {
+            if let Some(addr) = listening(&std::fs::read_to_string(&r.log).unwrap_or_default()) {
+                r.addr = addr;
                 return Ok(r);
             }
             if let Some(status) = r.child.try_wait()? {
@@ -215,7 +223,10 @@ impl Rclone {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        bail!("rclone did not listen in 30 s")
+        bail!(
+            "rclone did not say in 30 s that it listens\n{}",
+            std::fs::read_to_string(&r.log).unwrap_or_default()
+        )
     }
 
     pub fn url(&self) -> String {
@@ -312,6 +323,18 @@ mod tests {
             let err = check_version(bad).unwrap_err().to_string();
             assert!(err.contains("v1.75.2"), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn the_address_is_read_from_a_whole_line_of_the_log() {
+        let line = "2026/12/22 21:18:13 NOTICE: Local file system at /srv/rig: WebDav Server started on [http://127.0.0.1:45331/]\n";
+        assert_eq!(
+            listening(line),
+            Some(SocketAddr::from(([127, 0, 0, 1], 45331)))
+        );
+        // Read while it is being written, or not there yet.
+        assert_eq!(listening(line.split_once("31/]").unwrap().0), None);
+        assert_eq!(listening("NOTICE: Config file not found\n"), None);
     }
 
     fn h(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

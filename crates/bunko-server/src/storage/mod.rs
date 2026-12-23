@@ -34,6 +34,7 @@ mod control;
 pub mod disconnect;
 pub mod doctor;
 pub mod folder;
+pub mod folder_look;
 pub mod hooks;
 mod unconnected;
 
@@ -126,6 +127,11 @@ pub trait CloudStore: Send + Sync {
     /// The change feed's poll cadence now (§5.3).
     fn poll_cadence(&self) -> bunko_remote::PollCadence;
     fn cache_stats(&self) -> CacheStats;
+    /// `index.sqlite`: its size, unused part, upkeep.
+    fn index_stats(&self) -> bunko_remote::upkeep::IndexStats;
+    /// The store's disk: free space, the floor, ok / low / full, each part's bytes
+    /// against its budget.
+    fn disk_report(&self) -> bunko_remote::room::DiskReport;
     /// Block (a content-kind call: never from inside an async task) until the change
     /// feed is steady; false on timeout.
     fn wait_steady(&self, timeout: Duration) -> bool;
@@ -148,8 +154,12 @@ pub trait CloudStore: Send + Sync {
     fn release_lease(&self, timeout: Duration) -> io::Result<bool>;
     /// The lease's latest event (`None`: no lease runs yet).
     fn lease_event(&self) -> Option<bunko_remote::status::LeaseEvent>;
-    /// What is left of this Bunko's first-claim settle wait, while it runs (§9.2).
-    fn lease_claiming_left(&self) -> Option<Duration>;
+    /// The other Bunko whose expired marker this one's last claim replaced (§9.2).
+    fn lease_replaced(&self) -> Option<bunko_remote::status::Marker>;
+    /// The instance the admin left the library to ("Leave it to …"), if any.
+    fn lease_left_to(&self) -> Option<String>;
+    /// Remember (or forget) the instance the admin left the library to.
+    fn set_lease_left_to(&self, instance_id: Option<&str>) -> io::Result<()>;
     /// The lease's persisted state (our epoch, when it was last confirmed).
     fn lease_record(&self) -> Option<bunko_remote::status::LeaseRecord>;
     /// The admin's Take over (blocking).
@@ -182,6 +192,12 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn cache_stats(&self) -> CacheStats {
         RemoteStore::cache_stats(self)
+    }
+    fn index_stats(&self) -> bunko_remote::upkeep::IndexStats {
+        RemoteStore::index_stats(self)
+    }
+    fn disk_report(&self) -> bunko_remote::room::DiskReport {
+        RemoteStore::disk_report(self)
     }
     fn wait_steady(&self, timeout: Duration) -> bool {
         RemoteStore::wait_steady(self, timeout)
@@ -219,8 +235,14 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     fn lease_event(&self) -> Option<bunko_remote::status::LeaseEvent> {
         self.lease().map(|l| l.event())
     }
-    fn lease_claiming_left(&self) -> Option<Duration> {
-        self.lease().and_then(|l| l.claiming_left())
+    fn lease_replaced(&self) -> Option<bunko_remote::status::Marker> {
+        self.lease().and_then(|l| l.fence().replaced())
+    }
+    fn lease_left_to(&self) -> Option<String> {
+        RemoteStore::lease_left_to(self)
+    }
+    fn set_lease_left_to(&self, instance_id: Option<&str>) -> io::Result<()> {
+        RemoteStore::set_lease_left_to(self, instance_id)
     }
     fn lease_record(&self) -> Option<bunko_remote::status::LeaseRecord> {
         self.lease().map(|l| l.fence().record())
@@ -437,12 +459,16 @@ impl StoreHandle {
                 "blobs": c.blobs,
                 "blob_bytes": c.blob_bytes,
                 "zipdirs": c.zipdirs,
+                "zipdir_bytes": c.zipdir_bytes,
                 "blocks": c.blocks,
                 "block_bytes": c.block_bytes,
                 "spools": c.spools,
                 "spool_bytes": c.spool_bytes,
             })
         });
+        let index = self.store.as_ref().map(|s| index_json(&s.index_stats()));
+        let disk_report = self.store.as_ref().map(|s| s.disk_report());
+        let disk = disk_report.as_ref().map(disk_json);
         let poll = self.store.as_ref().map(|s| poll_json(&s.poll_cadence()));
         let outbox = self.store.as_ref().map(|s| outbox_json(&s.outbox()));
         let series_queue = self.store.as_ref().map(|s| s.series_queue_status());
@@ -480,15 +506,26 @@ impl StoreHandle {
         let lease = self.store.as_ref().map(|s| {
             lease_json(
                 s.lease_event(),
-                s.lease_claiming_left(),
                 s.lease_record(),
-                &s.instance_id(),
+                LeaseOurs {
+                    instance_id: &s.instance_id(),
+                    instance_name: &instance_name(),
+                    left_to: s.lease_left_to().as_deref(),
+                    replaced: s.lease_replaced().as_ref(),
+                },
             )
         });
-        // Why the held uploads wait, when it is the library as a whole that holds them.
+        // Why the held uploads wait, when it is the library as a whole that holds them,
+        // and whether the Uploads card needs the admin (`attention`).
         let outbox = match (outbox, &self.store, &submissions) {
             (Some(mut ob), Some(s), Some(sub)) => {
                 let held = ob["held"].as_u64().unwrap_or(0) > 0;
+                ob["attention"] = json!(outbox_needs_attention(
+                    conflicts.len(),
+                    ob["held"].as_u64().unwrap_or(0),
+                    ob["failed"].as_u64().unwrap_or(0),
+                    held_while_starting(self.adopted(), s.lease_event()),
+                ));
                 let why = held_because(
                     self.adopted(),
                     (
@@ -496,7 +533,6 @@ impl StoreHandle {
                         sub["total"].as_u64().unwrap_or(0),
                     ),
                     s.lease_event(),
-                    s.lease_claiming_left(),
                 );
                 if let (true, Some(why)) = (held, why) {
                     ob["held_because"] = json!(why);
@@ -505,7 +541,7 @@ impl StoreHandle {
             }
             (ob, _, _) => ob,
         };
-        let problems = storage_problems(self, &health, conflicts.len());
+        let problems = storage_problems(self, &health, conflicts.len(), disk_report.as_ref());
         json!({
             "backend": self.backend.as_str(),
             "provider": connect::provider_name(self.backend),
@@ -522,10 +558,13 @@ impl StoreHandle {
             "problem": self.problem,
             "health": health_json(&health),
             "engine": engine,
+            "adopted": self.adopted(),
             "sync": progress,
             "poll": poll,
             "synced_at": synced_at.map(unix_s),
             "cache": cache,
+            "index": index,
+            "disk": disk,
             "outbox": outbox,
             "conflicts": conflicts,
             "recent_merges": merges,
@@ -562,6 +601,16 @@ impl StoreHandle {
     pub fn take_over(&self) -> io::Result<()> {
         match &self.store {
             Some(s) => s.take_over(Duration::from_secs(60)),
+            None => Err(io::Error::other("the library is not connected")),
+        }
+    }
+
+    /// "Leave it to {name}": do not ask about that Bunko again while it holds the
+    /// library. This one still takes the library by itself once that one quits or its
+    /// marker runs out.
+    pub fn leave_lease_to(&self, instance_id: &str) -> io::Result<()> {
+        match &self.store {
+            Some(s) => s.set_lease_left_to(Some(instance_id)),
             None => Err(io::Error::other("the library is not connected")),
         }
     }
@@ -612,7 +661,6 @@ fn held_because(
     adopted: bool,
     (waiting, total): (u64, u64),
     lease: Option<bunko_remote::status::LeaseEvent>,
-    claiming_left: Option<Duration>,
 ) -> Option<String> {
     use bunko_remote::status::LeaseEvent;
     if !adopted {
@@ -627,16 +675,9 @@ fn held_because(
              starts once the library's first sync is done."
                 .into(),
         ),
-        Some(LeaseEvent::Claiming) => Some(match claiming_left {
-            Some(left) => format!(
-                "This Bunko is claiming the library (about {} left): nothing is written to \
-                 it until then.",
-                bunko_remote::status::about(left)
-            ),
-            None => {
-                "This Bunko is claiming the library: nothing is written to it until then.".into()
-            }
-        }),
+        Some(LeaseEvent::Claiming) => {
+            Some("This Bunko is claiming the library: nothing is written to it until then.".into())
+        }
         Some(LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. }) => {
             Some("Another Bunko manages this library: nothing is written to it from here.".into())
         }
@@ -647,12 +688,51 @@ fn held_because(
     }
 }
 
-/// The lease as the Storage panel shows it (holder, epoch, last seen).
+/// Uploads held while this Bunko first reads the library and claims it: they wait as
+/// they should (every upload does until then), nothing the admin has to do.
+fn held_while_starting(adopted: bool, lease: Option<bunko_remote::status::LeaseEvent>) -> bool {
+    use bunko_remote::status::LeaseEvent;
+    !adopted || matches!(lease, None | Some(LeaseEvent::Claiming))
+}
+
+/// Whether the Library tab's "Uploads, caches and conflicts" card needs the admin: a
+/// conflict, a failed upload, or a held one that is not only waiting for the library's
+/// first claim (`starting`, [`held_while_starting`]).
+fn outbox_needs_attention(conflicts: usize, held: u64, failed: u64, starting: bool) -> bool {
+    conflicts > 0 || failed > 0 || (held > 0 && !starting)
+}
+
+/// What the lease card needs to know about this Bunko besides the lease event.
+struct LeaseOurs<'a> {
+    instance_id: &'a str,
+    /// This computer's name, as this Bunko writes it into its marker.
+    instance_name: &'a str,
+    /// The instance the admin left the library to ("Leave it to …"): not asked again.
+    left_to: Option<&'a str>,
+    /// The other Bunko whose expired marker this one's last claim replaced.
+    replaced: Option<&'a bunko_remote::status::Marker>,
+}
+
+/// Who the other Bunko seems to be, for the question's wording: `own-copy` (this
+/// install's id with a run it never recorded: a restored backup or a copied data
+/// folder), `earlier-install` (this computer's name: a reinstall), or `other`.
+fn other_kind(m: &bunko_remote::status::Marker, ours: &LeaseOurs) -> &'static str {
+    if m.instance_id == ours.instance_id {
+        "own-copy"
+    } else if !m.instance_name.is_empty() && m.instance_name == ours.instance_name {
+        "earlier-install"
+    } else {
+        "other"
+    }
+}
+
+/// The lease as the Storage panel shows it (holder, epoch, last seen). While another
+/// Bunko holds it, `ask` says whether to ask the admin which one should look after the
+/// library (false once they left it to that one), and `kind` how to word it.
 fn lease_json(
     ev: Option<bunko_remote::status::LeaseEvent>,
-    claiming_left: Option<Duration>,
     record: Option<bunko_remote::status::LeaseRecord>,
-    ours: &str,
+    ours: LeaseOurs,
 ) -> Value {
     use bunko_remote::status::LeaseEvent;
     let holder = |m: &bunko_remote::status::Marker| {
@@ -661,34 +741,34 @@ fn lease_json(
             "name": m.instance_name,
             "epoch": m.epoch,
             "last_seen": m.heartbeat_at,
+            "claimed_at": m.claimed_at,
             "version": m.bunko_version,
-            "ours": m.instance_id == ours,
+            "ours": m.instance_id == ours.instance_id,
         })
+    };
+    let other = |state: &str, m: &bunko_remote::status::Marker| {
+        json!({"state": state, "can_take_over": true, "holder": holder(m),
+            "kind": other_kind(m, &ours),
+            "ask": ours.left_to != Some(m.instance_id.as_str())})
     };
     match ev {
         None => json!({"state": "not-started", "can_take_over": false}),
-        // This Bunko's own first-claim settle wait (§9.2 step 1.2): how long is left,
-        // as the bridge's 503 says it (and its Retry-After).
-        Some(LeaseEvent::Claiming) => match claiming_left {
-            Some(left) => json!({"state": "claiming", "can_take_over": false,
-                "claiming_left_s": left.as_secs().max(1),
-                "detail": format!("This Bunko is still claiming the library: about {} left",
-                    bunko_remote::status::about(left))}),
-            None => json!({"state": "claiming", "can_take_over": false}),
-        },
+        // The first sync is done and this Bunko is writing its marker.
+        Some(LeaseEvent::Claiming) => json!({"state": "claiming", "can_take_over": false}),
         // Held: our own marker's epoch, and when the lease was last confirmed (claim
-        // or heartbeat).
+        // or heartbeat); the Bunko whose expired marker the claim replaced, if any.
         Some(LeaseEvent::Acquired) => json!({"state": "held", "can_take_over": false,
-            "holder": {"instance_id": ours, "ours": true,
+            "holder": {"instance_id": ours.instance_id, "ours": true,
                 "epoch": record.as_ref().map(|r| r.lease_epoch),
                 "last_seen": record.and_then(|r| r.lease_ok_at)
-                    .map(bunko_remote::status::format_iso_ms)}}),
-        Some(LeaseEvent::Standby { holder: m }) => {
-            json!({"state": "standby", "can_take_over": true, "holder": holder(&m)})
-        }
-        Some(LeaseEvent::Lost { holder: m }) => {
-            json!({"state": "lost", "can_take_over": true, "holder": holder(&m)})
-        }
+                    .map(bunko_remote::status::format_iso_ms)},
+            "took_over_from": ours.replaced.map(|m| json!({
+                "name": m.instance_name, "instance_id": m.instance_id,
+                "last_seen": m.heartbeat_at}))}),
+        Some(LeaseEvent::Standby { holder: m }) => other("standby", &m),
+        // Another Bunko took the library over: it stays theirs while their marker is
+        // fresh (this one never claims it back by itself).
+        Some(LeaseEvent::Lost { holder: m }) => other("lost", &m),
         Some(LeaseEvent::HeartbeatFailed { error }) => {
             json!({"state": "heartbeat-failed", "can_take_over": false, "error": error})
         }
@@ -748,6 +828,135 @@ pub fn health_json(h: &Health) -> Value {
         Health::Suspect => json!({"state": "suspect"}),
         Health::LeaseHeld { by } => json!({"state": "lease-held", "by": by}),
     }
+}
+
+/// `n` bytes for a sentence (KiB, MiB, GiB).
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut x = n as f64;
+    let mut u = 0;
+    while x >= 1024.0 && u + 1 < UNITS.len() {
+        x /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{x:.1} {}", UNITS[u])
+    }
+}
+
+/// The disk budgets `lib` sets, bytes (`None`: the store sizes it to its disk).
+pub(crate) fn explicit_budgets(
+    lib: &bunko_core::config::LibraryConfig,
+) -> bunko_remote::room::Explicit {
+    bunko_remote::room::Explicit {
+        cache: lib.cache_mb.map(|m| u64::from(m) << 20),
+        spool: lib.spool_gb.map(|g| u64::from(g) << 30),
+        outbox_hold: lib.outbox_hold_mb.map(|m| u64::from(m) << 20),
+        outbox_max: lib.outbox_max_gb.map(|g| u64::from(g) << 30),
+    }
+}
+
+/// What a disk that cannot be read means for the store, from the sizing in force
+/// (`sized_to`: the disk size the budgets were sized to at start).
+pub(crate) fn unknown_disk_text(sized_to: Option<u64>) -> String {
+    match sized_to {
+        Some(t) => format!(
+            "the library budgets stay as they were sized at start (to a {} disk) and no free space is kept until it can be read again",
+            human_bytes(t)
+        ),
+        None => "the library budgets not set in the config are their former defaults and no free space is kept".to_string(),
+    }
+}
+
+/// The store's disk in the status: the filesystem's size and free bytes, the floor
+/// Bunko keeps free (`null`: none while the disk cannot be read), `state` (`ok`,
+/// `low`: under the floor, `full`: a write failed for lack of room, `unknown`) and
+/// each part's bytes against its budget (`null`: none of its own).
+pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
+    use bunko_remote::room::{DiskState, Listed, Part};
+    let part = |p: &Part| json!({"bytes": p.bytes, "budget_bytes": p.budget});
+    // No figure when the folder cannot be listed; when some of it cannot be read, the
+    // figure is of the rest, and says so.
+    let mut outbox = part(&d.outbox);
+    if d.outbox_listed == Listed::Unreadable {
+        outbox["bytes"] = Value::Null;
+    }
+    outbox["listed"] = json!(d.outbox_listed.as_str());
+    // What the budget limits: `bytes` is of every file, uploaded and refused ones too.
+    outbox["waiting_bytes"] = json!(d.outbox_waiting);
+    let detail = match d.state {
+        DiskState::Ok => None,
+        DiskState::Low => Some(format!(
+            "Less than {} is free on the disk that holds Bunko's data. Before it writes, Bunko deletes cached archives, then cached small files; what still does not fit is served without caching, new OCR work waits and uploads are refused until there is room.",
+            human_bytes(d.floor.unwrap_or_default())
+        )),
+        DiskState::Full => Some(
+            "The disk that holds Bunko's data is full: it serves the library without caching and refuses uploads until there is room."
+                .to_string(),
+        ),
+        DiskState::Unknown => Some(format!(
+            "The size and free space of the disk that holds Bunko's data cannot be read: {}.",
+            unknown_disk_text(d.sized_to)
+        )),
+    };
+    json!({
+        "total_bytes": d.total,
+        "free_bytes": d.available,
+        "floor_bytes": d.floor,
+        "sized_to_bytes": d.sized_to,
+        "state": d.state.as_str(),
+        "detail": detail,
+        "parts": {
+            "blobs": part(&d.blobs),
+            "spool": part(&d.spool),
+            "directories": part(&d.zipdir),
+            "index_file": part(&d.index_file),
+            "outbox": outbox,
+        },
+        "outbox_hold_bytes": d.outbox_hold,
+    })
+}
+
+/// `index.sqlite` in the status: its size, the part of it a compaction gives back,
+/// and the upkeep's state (`detail`: what the admin reads when the file is larger than
+/// its contents).
+fn index_json(i: &bunko_remote::upkeep::IndexStats) -> Value {
+    use bunko_remote::upkeep::IndexUpkeep as U;
+    let (state, need) = match i.upkeep {
+        U::Done => ("done", None),
+        U::Trimming => ("trimming", None),
+        U::WaitingForRoom { need } => ("waiting-for-room", Some(need)),
+        U::Retrying => ("retrying", None),
+        U::CheckpointPending => ("checkpoint-pending", None),
+    };
+    let detail = match i.upkeep {
+        U::WaitingForRoom { need } => Some(format!(
+            "The library index file is {} larger than its contents; it shrinks once {} are free on its disk.",
+            human_bytes(i.reclaimable_bytes),
+            human_bytes(need)
+        )),
+        U::Trimming => {
+            Some("Archive directories cached by an older version are being trimmed.".to_string())
+        }
+        U::Retrying => Some(
+            "Trimming or compacting the library index could not finish (the disk may be full); it is tried again in a few minutes."
+                .to_string(),
+        ),
+        U::CheckpointPending => Some(
+            "The library index is rewritten; its file shrinks when a reader lets go of it."
+                .to_string(),
+        ),
+        U::Done => None,
+    };
+    json!({
+        "file_bytes": i.file_bytes,
+        "reclaimable_bytes": i.reclaimable_bytes,
+        "upkeep": state,
+        "need_free_bytes": need,
+        "detail": detail,
+    })
 }
 
 /// How often the change feed asks the provider for changes, and why (§5.3):
@@ -855,8 +1064,12 @@ pub fn open_library_store(
         let root = dir.join("library");
         let (active, idle) = poll_intervals(lib);
         let mut rc = RemoteStoreConfig::new(root.clone(), dir, lib.folder.clone());
-        rc.cache_bytes = u64::from(lib.cache_mb) << 20;
-        rc.spool_bytes = u64::from(lib.spool_gb) << 30;
+        // Not set: the store sizes them to its disk.
+        let e = explicit_budgets(lib);
+        rc.cache_bytes = e.cache;
+        rc.spool_bytes = e.spool;
+        rc.outbox_hold_bytes = e.outbox_hold;
+        rc.outbox_max_bytes = e.outbox_max;
         rc.quiet = Duration::from_secs(u64::from(lib.quiet_s));
         rc.poll_active = active;
         rc.poll_idle = idle;
@@ -864,9 +1077,18 @@ pub fn open_library_store(
         rc.instance_name = instance_name();
         rc.bunko_version = bunko_core::VERSION.to_string();
         rc.per_user_files = bunko_core::reader_tree::advertised();
+        // This computer's other store folders (another pairing or folder path of the
+        // same library): the markers they wrote are this computer's, not another
+        // Bunko's.
+        rc.also_ours = connect::other_stores(&cloud, &cloud.join(id));
         rc.dedup = lib.dedup;
         // Each series' OCR queue file and the marker's queue block (queue file v2 §6.10).
         rc.status_files = lib.status_files;
+        // A unit test's store never reads the real disk (its tune may set another).
+        #[cfg(test)]
+        {
+            rc.disk = bunko_remote::disk::DiskProbe::roomy();
+        }
         test_cloud::StoreTune::current().apply(&mut rc);
         #[cfg(feature = "testing")]
         test_cloud::apply_tune(&layout.base, &mut rc);
@@ -1032,6 +1254,8 @@ pub fn open_library_store(
         #[cfg(feature = "testing")]
         Plan::Fake { id, fake, tune } => {
             let (root, mut rc) = open_remote(&id);
+            // No test depends on the real disk: a roomy one unless its tune sets one.
+            rc.disk = bunko_remote::disk::DiskProbe::roomy();
             if let Some(tune) = tune {
                 tune(&mut rc);
             }
@@ -1118,6 +1342,11 @@ fn plan(lib: &LibraryConfig, layout: &StorageLayout) -> io::Result<Plan> {
 }
 
 fn plan_inner(lib: &LibraryConfig, layout: &StorageLayout) -> io::Result<Plan> {
+    if lib.disconnected {
+        return Ok(Plan::Unconnected(
+            "Choose a library in the setup wizard.".into(),
+        ));
+    }
     let cloud = layout.cloud_dir();
     match lib.backend {
         LibraryBackend::Local => Err(io::Error::other("not a cloud library")),
@@ -1387,32 +1616,123 @@ impl bunko_remote::token_dyn::TokenSourceDyn for DynToken {
 mod tests {
     use super::*;
 
+    /// An unreadable disk keeps no floor and shows none; the text follows the sizing
+    /// in force: as sized at start when the disk could be read then, else the former
+    /// defaults.
+    #[test]
+    fn an_unreadable_disk_says_which_budgets_are_in_force() {
+        use bunko_remote::room::{DiskReport, DiskState, Part};
+        let part = Part {
+            bytes: 0,
+            budget: Some(1),
+        };
+        let report = |sized_to| DiskReport {
+            total: None,
+            available: None,
+            floor: None,
+            sized_to,
+            state: DiskState::Unknown,
+            blobs: part,
+            spool: part,
+            zipdir: part,
+            index_file: part,
+            outbox: part,
+            outbox_listed: bunko_remote::room::Listed::Full,
+            outbox_waiting: 0,
+            outbox_hold: 0,
+        };
+        let later = disk_json(&report(Some(10_000_000_000)));
+        assert!(later["floor_bytes"].is_null(), "{later}");
+        let detail = later["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("sized at start (to a 9.3 GiB disk)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("former defaults"), "{detail}");
+        let never = disk_json(&report(None));
+        assert!(
+            never["detail"]
+                .as_str()
+                .unwrap()
+                .contains("former defaults"),
+            "{never}"
+        );
+    }
+
+    /// An outbox folder that cannot be listed has no figure, and one read in part says so:
+    /// neither is shown as empty.
+    #[test]
+    fn an_outbox_that_cannot_be_read_is_not_shown_as_empty() {
+        use bunko_remote::room::{DiskReport, DiskState, Listed, Part};
+        let part = Part {
+            bytes: 7,
+            budget: Some(10),
+        };
+        let report = |listed| DiskReport {
+            total: Some(100),
+            available: Some(50),
+            floor: Some(1),
+            sized_to: None,
+            state: DiskState::Ok,
+            blobs: part,
+            spool: part,
+            zipdir: part,
+            index_file: part,
+            outbox: part,
+            outbox_listed: listed,
+            outbox_waiting: 3,
+            outbox_hold: 0,
+        };
+        let outbox = |listed| disk_json(&report(listed))["parts"]["outbox"].clone();
+        assert_eq!(
+            outbox(Listed::Full),
+            json!({"bytes": 7, "budget_bytes": 10, "listed": "full", "waiting_bytes": 3})
+        );
+        assert_eq!(outbox(Listed::Partial)["listed"], "partial");
+        assert_eq!(outbox(Listed::Partial)["bytes"], 7);
+        assert!(outbox(Listed::Unreadable)["bytes"].is_null());
+        assert_eq!(outbox(Listed::Unreadable)["waiting_bytes"], 3);
+    }
+
     /// Regression: the Storage panel's Lease showed Epoch and Last seen as "-" while
     /// this Bunko held the lease: they came only from another holder's marker.
     #[test]
     fn held_uploads_say_what_they_wait_for() {
         use bunko_remote::status::LeaseEvent;
-        let why = |adopted, lease, left| super::held_because(adopted, (78, 133), lease, left);
+        let why = |adopted, lease| super::held_because(adopted, (78, 133), lease);
         assert!(
-            why(false, None, None)
+            why(false, None)
                 .unwrap()
                 .contains("78 of 133 still to read")
         );
-        assert!(
-            why(true, None, None)
-                .unwrap()
-                .contains("first sync is done")
+        assert!(why(true, None).unwrap().contains("first sync is done"));
+        assert_eq!(
+            why(true, Some(LeaseEvent::Claiming)).unwrap(),
+            "This Bunko is claiming the library: nothing is written to it until then."
         );
-        assert!(
-            why(
-                true,
-                Some(LeaseEvent::Claiming),
-                Some(Duration::from_secs(360))
-            )
-            .unwrap()
-            .contains("claiming the library (about 6 min left)")
-        );
-        assert_eq!(why(true, Some(LeaseEvent::Acquired), None), None);
+        assert_eq!(why(true, Some(LeaseEvent::Acquired)), None);
+    }
+
+    /// A fresh library's uploads wait while Bunko reads and claims it: no "Needs
+    /// attention" then. A failed upload, a conflict, or an upload still held once the
+    /// library is Bunko's (or another Bunko's) does.
+    #[test]
+    fn held_uploads_need_attention_only_after_the_first_claim() {
+        use bunko_remote::status::LeaseEvent;
+        let starting = |adopted, lease| super::held_while_starting(adopted, lease);
+        assert!(starting(false, None));
+        assert!(starting(true, None));
+        assert!(starting(true, Some(LeaseEvent::Claiming)));
+        assert!(!starting(true, Some(LeaseEvent::Acquired)));
+        assert!(!starting(true, Some(LeaseEvent::Released)));
+        let needs = super::outbox_needs_attention;
+        // Claiming, uploads held: normal.
+        assert!(!needs(0, 3, 0, true));
+        assert!(!needs(0, 0, 0, false));
+        // Held after the claim, failed, or a conflict: the admin looks.
+        assert!(needs(0, 3, 0, false));
+        assert!(needs(0, 0, 1, true));
+        assert!(needs(1, 0, 0, true));
     }
 
     #[test]
@@ -1424,7 +1744,13 @@ mod tests {
             lease_ok_at: Some(1_792_303_136_123),
             ..LeaseRecord::default()
         };
-        let v = lease_json(Some(LeaseEvent::Acquired), None, Some(record), "me");
+        let ours = || LeaseOurs {
+            instance_id: "me",
+            instance_name: "desk",
+            left_to: None,
+            replaced: None,
+        };
+        let v = lease_json(Some(LeaseEvent::Acquired), Some(record), ours());
         assert_eq!(v["state"], "held");
         assert_eq!(
             v["holder"],
@@ -1432,9 +1758,112 @@ mod tests {
                 "last_seen": "2026-10-18T05:58:56.123Z"})
         );
         // No record yet: nothing to show, but the panel's fields are there.
-        let v = lease_json(Some(LeaseEvent::Acquired), None, None, "me");
+        let v = lease_json(Some(LeaseEvent::Acquired), None, ours());
         assert_eq!(v["holder"]["epoch"], Value::Null);
         assert_eq!(v["holder"]["last_seen"], Value::Null);
+        assert_eq!(v["took_over_from"], Value::Null);
+    }
+
+    fn marker(id: &str, name: &str) -> bunko_remote::status::Marker {
+        let mut m = bunko_remote::status::Marker::parse(
+            br#"{"kind":"mokuro-bunko","instance_id":"x","epoch":4}"#,
+        )
+        .unwrap();
+        m.instance_id = id.into();
+        m.instance_name = name.into();
+        m.heartbeat_at = "2026-10-18T05:58:56.123Z".into();
+        m
+    }
+
+    /// Another Bunko's fresh marker: the card asks which one looks after the library,
+    /// worded by who the other one seems to be, until the admin leaves it to that one.
+    #[test]
+    fn another_bunkos_lease_asks_and_says_who_it_seems_to_be() {
+        use bunko_remote::status::LeaseEvent;
+        let ours = |left_to| LeaseOurs {
+            instance_id: "me",
+            instance_name: "desk",
+            left_to,
+            replaced: None,
+        };
+        let standby = |m| {
+            Some(LeaseEvent::Standby {
+                holder: Box::new(m),
+            })
+        };
+        let v = lease_json(standby(marker("them", "laptop")), None, ours(None));
+        assert_eq!(v["state"], "standby");
+        assert_eq!(v["kind"], "other");
+        assert_eq!(v["ask"], true);
+        assert_eq!(v["can_take_over"], true);
+        assert_eq!(v["holder"]["name"], "laptop");
+        assert_eq!(v["holder"]["last_seen"], "2026-10-18T05:58:56.123Z");
+        let v = lease_json(standby(marker("old", "desk")), None, ours(None));
+        assert_eq!(v["kind"], "earlier-install");
+        let v = lease_json(standby(marker("me", "desk")), None, ours(None));
+        assert_eq!(v["kind"], "own-copy");
+        // Left to that one: no question; another holder is asked about again.
+        let v = lease_json(standby(marker("them", "laptop")), None, ours(Some("them")));
+        assert_eq!(v["ask"], false);
+        let v = lease_json(standby(marker("else", "attic")), None, ours(Some("them")));
+        assert_eq!(v["ask"], true);
+        // Taken over: the same card, as `lost`.
+        let lost = Some(LeaseEvent::Lost {
+            holder: Box::new(marker("them", "laptop")),
+        });
+        let v = lease_json(lost, None, ours(None));
+        assert_eq!(
+            (v["state"].as_str(), v["ask"].as_bool()),
+            (Some("lost"), Some(true))
+        );
+    }
+
+    /// Another writer's marker text reaches the card cleaned: no control characters,
+    /// a short name.
+    #[test]
+    fn a_hostile_marker_name_reaches_the_card_clean() {
+        use bunko_remote::status::LeaseEvent;
+        let raw = serde_json::json!({"kind": "mokuro-bunko", "instance_id": "them", "epoch": 2,
+            "instance_name": format!("bad\nname\r{}", "y".repeat(10_000)),
+            "heartbeat_at": "2026-10-18T05:58:56Z\n[fake log line]"});
+        let m = bunko_remote::status::Marker::parse(raw.to_string().as_bytes()).unwrap();
+        let ours = LeaseOurs {
+            instance_id: "me",
+            instance_name: "desk",
+            left_to: None,
+            replaced: None,
+        };
+        let v = lease_json(
+            Some(LeaseEvent::Standby {
+                holder: Box::new(m),
+            }),
+            None,
+            ours,
+        );
+        let name = v["holder"]["name"].as_str().unwrap();
+        assert!(
+            name.starts_with("badname") && name.chars().count() <= 64,
+            "{name}"
+        );
+        for s in [name, v["holder"]["last_seen"].as_str().unwrap()] {
+            assert!(!s.chars().any(char::is_control), "{s:?}");
+        }
+    }
+
+    /// A claim over another Bunko's expired marker says whose it was.
+    #[test]
+    fn a_held_lease_says_whose_expired_marker_it_replaced() {
+        use bunko_remote::status::LeaseEvent;
+        let m = marker("them", "laptop");
+        let ours = LeaseOurs {
+            instance_id: "me",
+            instance_name: "desk",
+            left_to: None,
+            replaced: Some(&m),
+        };
+        let v = lease_json(Some(LeaseEvent::Acquired), None, ours);
+        assert_eq!(v["took_over_from"]["name"], "laptop");
+        assert_eq!(v["took_over_from"]["last_seen"], "2026-10-18T05:58:56.123Z");
     }
 
     #[test]

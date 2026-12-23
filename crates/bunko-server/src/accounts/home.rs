@@ -9,7 +9,6 @@ use axum::extract::{Path, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use bunko_db::UserStatus;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,14 +73,6 @@ async fn file(Path(file): Path<String>) -> Response {
     serve_page_json_errors("home", &file, "File not found", Some("no-cache"))
 }
 
-fn count_users(d: &AccountsDeps) -> bunko_db::Result<u64> {
-    Ok(d.db
-        .list_users(None)?
-        .iter()
-        .filter(|u| u.status != UserStatus::Deleted)
-        .count() as u64)
-}
-
 fn epoch_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -92,7 +83,7 @@ fn epoch_seconds() -> u64 {
 /// `GET /api/stats`: never fails; a broken source counts as 0.
 async fn stats(State(d): State<AccountsDeps>) -> Response {
     let counts = blocking(move || {
-        let users = count_users(&d).unwrap_or_else(|e| {
+        let users = d.db.count_users(None).unwrap_or_else(|e| {
             warn!("stats: user count failed: {e}");
             0
         });
@@ -124,7 +115,7 @@ async fn health(State(d): State<AccountsDeps>) -> Response {
     let uptime = d.core.started_at.elapsed().as_secs();
     let body = blocking(move || {
         let mut healthy = true;
-        let (db_status, total_users) = match count_users(&d) {
+        let (db_status, total_users) = match d.db.count_users(None) {
             Ok(n) => ("ok", json!(n)),
             Err(e) => {
                 warn!("health: user count failed: {e}");

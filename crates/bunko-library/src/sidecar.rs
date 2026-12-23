@@ -2,6 +2,7 @@
 //! layers `<stem>.<layer>.mokuro[.gz]`, covers and markers
 //! (`ocr/generations.py` helpers and `metadata/compiler.py::_load_sidecar`).
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,9 @@ use bunko_store::fs;
 use sha2::{Digest, Sha256};
 
 use crate::pyjson::{self, JsonObject, JsonValue};
+pub use crate::sidecar_stream::{
+    CompiledPages, CompiledSidecar, compile_sidecar, compile_sidecar_capped,
+};
 
 /// Archive extensions a volume can have (`VOLUME_ARCHIVE_EXTENSIONS`). Only `.cbz`
 /// anchors sidecars (rule 2, [`sidecar_names`]).
@@ -18,13 +22,19 @@ pub const VOLUME_ARCHIVE_EXTENSIONS: &[&str] = &sidecar_names::ARCHIVE_EXTENSION
 /// Suffixes of the files that belong to a volume besides layers.
 pub const VOLUME_SIDE_SUFFIXES: &[&str] = &[".mokuro", ".mokuro.gz", ".webp", ".nocover"];
 
-/// A volume archive's file name: ends `.cbz` in any case (`Vol 1.CBZ` is one too).
-/// Everything that recognises archives (covers, the catalog index, OCR, uploads) asks
+/// A volume archive's file name: its fold ends `.cbz` (`Vol 1.CBZ` is one too;
+/// [`sidecar_names::cbz_stem`] gives the stem). Everything that recognises archives (covers, the catalog index, OCR, uploads) asks
 /// this; 0.5's directory walks (`rglob("*.cbz")`) were case-sensitive by accident while
 /// its other checks lowered the name first.
 pub fn is_cbz_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".cbz")
+    sidecar_names::cbz_stem(name).is_some()
+}
+
+/// Is `path` read through gzip: its name's fold ends `.gz`?
+pub(crate) fn is_gz(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| sidecar_names::strip_suffix_folded(name, ".gz").is_some())
 }
 
 /// `pathlib.PurePath.suffix` (3.12) of a file name.
@@ -74,11 +84,93 @@ fn listed_own_file(cbz_path: &Path, suffix: &str) -> Option<PathBuf> {
 /// any spelling, rule 2 giving it to this archive), `None` otherwise: whether such a
 /// file exists, decided from the listing alone.
 pub fn listed_file_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<PathBuf> {
-    listed_sibling_in(cbz_path, suffix, listed).filter(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| listed.files.iter().any(|f| f == n))
+    listed_file_in_with(cbz_path, suffix, listed, None)
+}
+
+/// [`listed_file_in`] reusing a precomputed [`ListedContext`] across lookups in the
+/// same listing. Falls back to the unindexed path if `ctx` belongs to a different
+/// listing or for an unlisted archive name.
+pub fn listed_file_in_with(
+    cbz_path: &Path,
+    suffix: &str,
+    listed: &Listed,
+    ctx: Option<&ListedContext<'_>>,
+) -> Option<PathBuf> {
+    let valid_ctx = ctx.filter(|c| std::ptr::eq(c.listed, listed));
+    listed_sibling_in_with(cbz_path, suffix, listed, valid_ctx).filter(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            if let Some(ctx) = valid_ctx {
+                ctx.files_set.contains(n)
+            } else {
+                listed.files.binary_search_by(|f| f.as_str().cmp(n)).is_ok()
+                    || listed.files.iter().any(|f| f == n)
+            }
+        })
     })
+}
+
+/// Per-listing index shared across repeated [`listed_sibling_in_with`] and
+/// [`listed_file_in_with`] lookups in one folder, avoiding per-volume whole-folder
+/// scans and ownership rebuilds while preserving exact [`listed_sibling_in`] semantics.
+pub struct ListedContext<'a> {
+    listed: &'a Listed,
+    folder: sidecar_names::Folder<'a>,
+    files_set: HashSet<&'a str>,
+    files_by_fold: HashMap<String, Vec<&'a str>>,
+    dir_folds: HashSet<String>,
+}
+
+impl<'a> ListedContext<'a> {
+    /// Index `listed` once for repeated sibling/cover lookups in that folder.
+    pub fn new(listed: &'a Listed) -> Self {
+        let names: Vec<&'a str> = listed.files.iter().map(String::as_str).collect();
+        let folder = sidecar_names::Folder::new(&names);
+        let mut files_set = HashSet::with_capacity(listed.files.len());
+        let mut files_by_fold: HashMap<String, Vec<&'a str>> =
+            HashMap::with_capacity(listed.files.len());
+        for name in &listed.files {
+            let s = name.as_str();
+            files_set.insert(s);
+            files_by_fold
+                .entry(sidecar_names::fold(s))
+                .or_default()
+                .push(s);
+        }
+        let dir_folds = listed.dirs.iter().map(|d| sidecar_names::fold(d)).collect();
+        Self {
+            listed,
+            folder,
+            files_set,
+            files_by_fold,
+            dir_folds,
+        }
+    }
+
+    /// The rule-2 [`sidecar_names::Folder`] constructed from this listing's files.
+    pub fn folder(&self) -> &sidecar_names::Folder<'a> {
+        &self.folder
+    }
+
+    /// Whether `name` is a file case-loser in `listed.files` (matching
+    /// [`crate::fsutil::case_losers`] over `listed.files`, querying the live store
+    /// winner whenever a fold collision exists).
+    fn is_file_loser(&self, directory: &Path, name: &str) -> bool {
+        if !self.files_set.contains(name) {
+            return false;
+        }
+        let folded = sidecar_names::fold(name);
+        let Some(group) = self.files_by_fold.get(&folded) else {
+            return false;
+        };
+        if group.len() < 2 {
+            return false;
+        }
+        let winner = bunko_store::store_for(directory)
+            .and_then(|s| s.case_winner(directory, &folded))
+            .filter(|w| group.contains(&w.as_str()))
+            .or_else(|| group.iter().min().map(|n| (*n).to_owned()));
+        winner.as_deref() != Some(name)
+    }
 }
 
 /// One listing of a folder: the names of its files, sorted (what rule 2 and a
@@ -189,47 +281,79 @@ pub fn sibling_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<Path
 ///
 /// [`Folder::volume_files`]: sidecar_names::Folder::volume_files
 pub fn listed_sibling_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<PathBuf> {
+    listed_sibling_in_with(cbz_path, suffix, listed, None)
+}
+
+/// [`listed_sibling_in`] reusing an optional [`ListedContext`] built from `listed`.
+pub fn listed_sibling_in_with(
+    cbz_path: &Path,
+    suffix: &str,
+    listed: &Listed,
+    ctx: Option<&ListedContext<'_>>,
+) -> Option<PathBuf> {
+    let ctx = ctx.filter(|c| std::ptr::eq(c.listed, listed));
     let names = &listed.files;
     let name = cbz_path.file_name()?.to_str()?;
     let directory = cbz_path.parent().unwrap_or_else(|| Path::new(""));
     let stem = py_stem(name);
     let wanted = format!("{stem}{suffix}");
-    let losers = crate::fsutil::case_losers(directory, names.iter().map(String::as_str));
-    if losers.contains(name) {
+    let is_loser = match ctx {
+        Some(ctx) => ctx.is_file_loser(directory, name),
+        None => {
+            crate::fsutil::case_losers(directory, names.iter().map(String::as_str)).contains(name)
+        }
+    };
+    if is_loser {
         return None;
     }
     let fold = sidecar_names::fold(&wanted);
-    if listed
-        .dirs
-        .iter()
-        .any(|d| *d == wanted || sidecar_names::fold(d) == fold)
-    {
+    let dir_taken = match ctx {
+        Some(ctx) => ctx.dir_folds.contains(&fold),
+        None => listed
+            .dirs
+            .iter()
+            .any(|d| *d == wanted || sidecar_names::fold(d) == fold),
+    };
+    if dir_taken {
         return None;
     }
-    let candidates: Vec<&String> = names
-        .iter()
-        .filter(|n| **n == wanted || sidecar_names::fold(n) == fold)
-        .collect();
+    let owned_candidates;
+    let candidates: &[&str] = match ctx {
+        Some(ctx) => ctx.files_by_fold.get(&fold).map_or(&[], Vec::as_slice),
+        None => {
+            owned_candidates = names
+                .iter()
+                .map(String::as_str)
+                .filter(|n| *n == wanted || sidecar_names::fold(n) == fold)
+                .collect::<Vec<_>>();
+            &owned_candidates
+        }
+    };
     if candidates.is_empty() {
         return Some(directory.join(wanted));
     }
-    // Rule 2 over the whole listing (the archive itself counted even when a caller
-    // asks for one that is not listed yet).
-    let mut listing: Vec<&str> = names.iter().map(String::as_str).collect();
-    if !listing.contains(&name) {
-        listing.push(name);
-    }
-    let folder = sidecar_names::Folder::new(&listing);
-    let own: Vec<&str> = folder
-        .volume_files(name)
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
-    let ours: Vec<String> = candidates
-        .into_iter()
-        .filter(|c| own.contains(&c.as_str()))
-        .cloned()
-        .collect();
+    let ours: Vec<String> = if let Some(ctx) = ctx.filter(|c| c.files_set.contains(name)) {
+        let own = ctx.folder.volume_files(name);
+        candidates
+            .iter()
+            .filter(|&&c| own.iter().any(|(n, _)| *n == c))
+            .map(|&c| c.to_owned())
+            .collect()
+    } else {
+        // Rule 2 over the whole listing (the archive itself counted even when a caller
+        // asks for one that is not listed yet).
+        let mut listing: Vec<&str> = names.iter().map(String::as_str).collect();
+        if !listing.contains(&name) {
+            listing.push(name);
+        }
+        let folder = sidecar_names::Folder::new(&listing);
+        let own = folder.volume_files(name);
+        candidates
+            .iter()
+            .filter(|&&c| own.iter().any(|(n, _)| *n == c))
+            .map(|&c| c.to_owned())
+            .collect()
+    };
     crate::fsutil::pick_winner(directory, &fold, ours).map(|c| directory.join(c))
 }
 
@@ -481,11 +605,7 @@ pub fn read_sidecar_bytes(path: &Path) -> io::Result<Vec<u8>> {
 /// [`read_sidecar_bytes`] with an explicit cap (tests, callers with a tighter budget).
 pub fn read_sidecar_bytes_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     let raw = read_capped(path, cap)?;
-    let gz = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| crate::pyunicode::lower(name).ends_with(".gz"));
-    if gz {
+    if is_gz(path) {
         gunzip_python(&raw, cap)
     } else {
         Ok(raw)
@@ -520,12 +640,8 @@ pub fn starts_with_bom(path: &Path) -> bool {
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
-    let gz = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| crate::pyunicode::lower(name).ends_with(".gz"));
     let mut head = [0u8; 3];
-    let read = if gz {
+    let read = if is_gz(path) {
         flate2::read::GzDecoder::new(file).read_exact(&mut head)
     } else {
         file.take(3).read_exact(&mut head)
@@ -535,7 +651,7 @@ pub fn starts_with_bom(path: &Path) -> bool {
 
 /// `mokuro_sha256` of a sidecar if it parses as a JSON object.
 pub fn sidecar_sha256(path: &Path) -> Option<String> {
-    load_sidecar(path).sha256
+    compile_sidecar(path).map(|compiled| compiled.sha256)
 }
 
 #[cfg(test)]
@@ -555,6 +671,26 @@ mod tests {
         assert_eq!(split_layer_sidecar("Vol 1.mokuro"), None);
         assert_eq!(split_layer_sidecar("Vol 1.Bad.mokuro"), None);
         assert_eq!(split_layer_sidecar(".x.mokuro"), None);
+    }
+
+    /// A suffix is read on the one fold (rule 2): `V.cb\u{200B}z` is an archive, and
+    /// the bytes of `V.mokuro.g\u{200D}z` are gunzipped.
+    #[test]
+    fn suffixes_are_read_on_the_fold() {
+        assert!(is_cbz_name("V.CBZ") && is_cbz_name("V.cb\u{200B}z"));
+        assert!(!is_cbz_name("V.cb7") && !is_cbz_name("Vcbz"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("V.mokuro.g\u{200D}z");
+        let raw = "\u{feff}{\"version\":\"0.2.1\",\"pages\":[]}".as_bytes();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut gz, raw).unwrap();
+        fs::write(&path, gz.finish().unwrap()).unwrap();
+        assert_eq!(read_sidecar_bytes(&path).unwrap(), raw);
+        assert!(starts_with_bom(&path));
+        assert_eq!(
+            sidecar_sha256(&path),
+            Some(hex::encode(Sha256::digest(raw)))
+        );
     }
 
     #[test]
@@ -577,7 +713,7 @@ mod tests {
             .collect()
     }
 
-    /// Rule v1 over the listing: the primary is found in any spelling, the exact stem
+    /// Rule 2 over the listing: the primary is found in any spelling, the exact stem
     /// first, then `.mokuro` before `.mokuro.gz`, and the listed name comes back. Only
     /// one spelling of each name is ever written, so every host lists the same thing
     /// (listings only a case-sensitive store can hold are bunko-core's vectors).
@@ -764,7 +900,7 @@ mod tests {
         ));
     }
 
-    /// Rule v1: a leading BOM is tolerated on read and the hash still covers the
+    /// Rule 2: a leading BOM is tolerated on read and the hash still covers the
     /// stored bytes, BOM included (what the reader hashes).
     #[test]
     fn a_bom_sidecar_loads_and_hashes_its_raw_bytes() {
@@ -865,5 +1001,215 @@ mod tests {
         // A sidecar under the cap still loads.
         fs::write(&plain, b"{\"pages\": []}").unwrap();
         assert!(load_sidecar(&plain).data.is_some());
+    }
+
+    struct WinnerStore {
+        inner: bunko_store::LocalStore,
+        winners: std::sync::Mutex<HashMap<String, String>>,
+    }
+
+    impl bunko_store::LibraryStore for WinnerStore {
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn caps(&self) -> bunko_store::Caps {
+            self.inner.caps()
+        }
+        fn metadata(&self, p: &Path) -> io::Result<bunko_store::Meta> {
+            self.inner.metadata(p)
+        }
+        fn symlink_metadata(&self, p: &Path) -> io::Result<bunko_store::Meta> {
+            self.inner.symlink_metadata(p)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<bunko_store::ReadDir> {
+            self.inner.read_dir(p)
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+        fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+            self.inner.read_link(p)
+        }
+        fn open(&self, p: &Path) -> io::Result<bunko_store::fs::File> {
+            self.inner.open(p)
+        }
+        fn local_path(
+            &self,
+            p: &Path,
+            expect: Option<&bunko_store::Version>,
+        ) -> io::Result<bunko_store::LocalPath> {
+            self.inner.local_path(p, expect)
+        }
+        fn open_with(
+            &self,
+            p: &Path,
+            o: &bunko_store::fs::OpenOptions,
+        ) -> io::Result<bunko_store::fs::File> {
+            self.inner.open_with(p, o)
+        }
+        fn publish(
+            &self,
+            staged: &Path,
+            dest: &Path,
+            w: &bunko_store::WriteIntent,
+        ) -> io::Result<bunko_store::Published> {
+            self.inner.publish(staged, dest, w)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn copy(&self, from: &Path, to: &Path) -> io::Result<u64> {
+            self.inner.copy(from, to)
+        }
+        fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.inner.remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> io::Result<()> {
+            self.inner.remove_dir(p)
+        }
+        fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+            self.inner.remove_dir_all(p)
+        }
+        fn create_dir(&self, p: &Path) -> io::Result<()> {
+            self.inner.create_dir(p)
+        }
+        fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+            self.inner.create_dir_all(p)
+        }
+        fn watch(&self, sink: bunko_store::WatchSink) -> io::Result<bunko_store::WatchGuard> {
+            self.inner.watch(sink)
+        }
+        fn case_winner(&self, _parent: &Path, fold: &str) -> Option<String> {
+            self.winners.lock().unwrap().get(fold).cloned()
+        }
+    }
+
+    /// S19 differential test: `listed_file_in_with` and `listed_sibling_in_with` match
+    /// `listed_file_in` and `listed_sibling_in` across mixed suffixes, competing stems,
+    /// shadowed archives, directory conflicts, fold-disputed names, missing covers,
+    /// unlisted archive names, unsorted listings, mismatched contexts, and non-minimal
+    /// mutable store winners.
+    #[test]
+    fn listed_context_matches_unindexed_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let store = std::sync::Arc::new(WinnerStore {
+            inner: bunko_store::LocalStore::new(d),
+            winners: std::sync::Mutex::new(HashMap::new()),
+        });
+        let _mount = bunko_store::mount(store.clone());
+
+        let listed = Listed {
+            // Deliberately unsorted as well to verify membership parity.
+            files: vec![
+                "v1.cbz".into(),
+                "V1.cbz".into(),
+                "v1.webp".into(),
+                "V1.WEBP".into(),
+                "V1.mokuro".into(),
+                "Vol 2.cbz".into(),
+                "vol 2.WEBP".into(),
+                "Vol 3.cbz".into(),
+                "Vol 4.cbz".into(),
+                "VOL 4.cbz".into(),
+                "vol 4.webp".into(),
+                "Straße 1.cbz".into(),
+                "STRASSE 1.webp".into(),
+                "Vol5.cbz".into(),
+                "Vol5\u{FE0F}.webp".into(),
+                "Vol 6.cbz".into(),
+                "Vol 6.5.zip".into(),
+                "Vol 6.5.mokuro".into(),
+                "Kelvin.cbz".into(),
+                "Kelvin.mo\u{212A}uro".into(),
+                "DirHit.cbz".into(),
+                "dirhit.webp".into(),
+                "NoCover.cbz".into(),
+                "Plain.txt".into(),
+                "Dup.cbz".into(),
+                "Dup.cbz".into(),
+                "Dup.webp".into(),
+            ],
+            dirs: vec!["DIRHIT.WEBP".into(), "Vol 3.NOCOVER".into()],
+        };
+        let other_listed = Listed::files(vec!["Other.cbz".into(), "Other.webp".into()]);
+        let ctx = ListedContext::new(&listed);
+        let wrong_ctx = ListedContext::new(&other_listed);
+
+        let probes = [
+            "V1.cbz",
+            "v1.cbz",
+            "Vol 2.cbz",
+            "Vol 3.cbz",
+            "Vol 4.cbz",
+            "VOL 4.cbz",
+            "Straße 1.cbz",
+            "Vol5.cbz",
+            "Vol 6.cbz",
+            "Vol 6.5.cbz", // unlisted archive competing with Vol 6.5.zip
+            "Unlisted.cbz",
+            "VOL 2.cbz", // unlisted spelling colliding with Vol 2.cbz
+            "Kelvin.cbz",
+            "DirHit.cbz",
+            "NoCover.cbz",
+            "Plain.txt",
+            "Dup.cbz",
+        ];
+        let suffixes = [
+            ".webp",
+            ".WEBP",
+            ".mokuro",
+            ".mokuro.gz",
+            ".nocover",
+            ".txt",
+        ];
+
+        let winner_configs: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            // Non-minimal store winners: lowercase sorts after uppercase in bytes.
+            vec![("v1.cbz", "v1.cbz"), ("v1.webp", "v1.webp")],
+            // Mutate winners while reusing the same `ctx`.
+            vec![
+                ("v1.cbz", "V1.cbz"),
+                ("v1.webp", "v1.webp"),
+                ("vol 4.cbz", "Vol 4.cbz"),
+            ],
+            // Winner name not present in group falls back to byte-min.
+            vec![("v1.cbz", "missing.cbz"), ("v1.webp", "missing.webp")],
+        ];
+
+        for cfg in winner_configs {
+            {
+                let mut map = store.winners.lock().unwrap();
+                map.clear();
+                for (k, v) in cfg {
+                    map.insert(k.to_string(), v.to_string());
+                }
+            }
+            for archive in probes {
+                let path = d.join(archive);
+                for suffix in suffixes {
+                    let expected_sib = listed_sibling_in(&path, suffix, &listed);
+                    let got_sib = listed_sibling_in_with(&path, suffix, &listed, Some(&ctx));
+                    assert_eq!(
+                        got_sib, expected_sib,
+                        "sibling mismatch for {archive} {suffix}"
+                    );
+                    let got_sib_wrong =
+                        listed_sibling_in_with(&path, suffix, &listed, Some(&wrong_ctx));
+                    assert_eq!(got_sib_wrong, expected_sib);
+
+                    let expected_file = listed_file_in(&path, suffix, &listed);
+                    let got_file = listed_file_in_with(&path, suffix, &listed, Some(&ctx));
+                    assert_eq!(
+                        got_file, expected_file,
+                        "file mismatch for {archive} {suffix}"
+                    );
+                    let got_file_wrong =
+                        listed_file_in_with(&path, suffix, &listed, Some(&wrong_ctx));
+                    assert_eq!(got_file_wrong, expected_file);
+                }
+            }
+        }
     }
 }

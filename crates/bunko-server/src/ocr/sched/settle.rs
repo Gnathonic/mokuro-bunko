@@ -91,8 +91,10 @@ impl Scheduler {
             }
             if let Some(record) = congestion {
                 let ids: Vec<String> = self.settings.rows.iter().map(|r| r.id.clone()).collect();
-                if let Err(e) = self.congestion.record(&row.id, record, Some(&ids)) {
-                    tracing::warn!("could not record congestion: {e}");
+                match self.congestion.record(&row.id, record, Some(&ids)) {
+                    // This server's measured rate moved: the run order is decided again.
+                    Ok(_) => self.run_order_changed(),
+                    Err(e) => tracing::warn!("could not record congestion: {e}"),
                 }
             }
         } else if returned {
@@ -160,17 +162,17 @@ impl Scheduler {
         self.save_failures();
     }
 
-    /// An admin's "retry": drop the failure records of `rel` (every row's, any case) or
+    /// An admin's "retry": drop the failure records of `rel` (every row's, any spelling) or
     /// of every volume, so they are offered again at once, parked or not. Returns how
     /// many volumes it cleared.
     pub fn retry_failed(&mut self, rel: Option<&str>) -> usize {
-        let wanted = rel.map(bunko_library::pyunicode::casefold);
+        let wanted = rel.map(bunko_core::names::fold_name);
         let keys: Vec<String> = self
             .failures
             .keys()
             .filter(|key| {
                 let Some(want) = &wanted else { return true };
-                let k = bunko_library::pyunicode::casefold(key);
+                let k = bunko_core::names::fold_name(key);
                 k == *want || k.starts_with(&format!("{want}@"))
             })
             .cloned()

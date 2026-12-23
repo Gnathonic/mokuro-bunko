@@ -108,7 +108,7 @@ impl RefreshingToken {
     ) -> Result<T, BErr> {
         let creds = self.creds.clone();
         let id = self.store_id.clone();
-        tokio::task::spawn_blocking(move || f(&creds, &id))
+        bunko_core::mem::spawn_blocking(move || f(&creds, &id))
             .await
             .map_err(|e| BErr::Fatal(format!("credentials task: {e}")))?
             .map_err(cred_err)

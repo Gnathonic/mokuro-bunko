@@ -110,6 +110,21 @@ async fn a_damaged_zip_then_the_same_damage_again() {
     assert_eq!(elsewhere["retry"], true);
 }
 
+/// An archive whose suffix only the fold shows is an archive: replacing it checks the
+/// upload like any other.
+#[tokio::test]
+async fn a_damaged_zip_over_an_archive_whose_suffix_the_fold_shows() {
+    let env = env();
+    let listed = env.lib("S/V9.cb\u{200B}z");
+    std::fs::create_dir_all(env.lib("S")).unwrap();
+    std::fs::write(&listed, cbz_bytes(1)).unwrap();
+    let target = "/mokuro-reader/S/V9.cb%E2%80%8Bz";
+    let r = put(&env, target, &damaged_cbz(), &[]).await;
+    assert_eq!(r.code(), 422, "{}", r.text());
+    assert_eq!(r.json()["reason"], "archive-damaged");
+    assert_eq!(std::fs::read(&listed).unwrap(), cbz_bytes(1));
+}
+
 #[tokio::test]
 async fn a_zip_cut_short_with_no_length_and_not_a_zip() {
     let env = env();
@@ -503,6 +518,33 @@ fn path_write_locks_are_shared_with_other_writers() {
     assert!(dav.write_locks().try_lock(&env.lib("S/V1.cbz")).is_some());
 }
 
+/// A PUT through a series folder that is a symlink takes the lock other writers take on
+/// the resolved file: while one of them holds it, the PUT is refused and the file stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_put_through_a_symlinked_folder_meets_the_resolved_lock() {
+    let env = env();
+    std::fs::write(env.lib("S/notes.txt"), b"original").unwrap();
+    std::os::unix::fs::symlink(env.lib("S"), env.lib("Linked")).unwrap();
+    let resolved = std::fs::canonicalize(env.lib("S")).unwrap().join("new.txt");
+    let guard = env.dav.write_locks().try_lock(&resolved).unwrap();
+    let r = put(&env, "/mokuro-reader/Linked/new.txt", b"other", &[]).await;
+    assert_eq!(r.code(), 423, "new: {}", r.text());
+    drop(guard);
+    let guard = env
+        .dav
+        .write_locks()
+        .try_lock(&env.lib("S/notes.txt"))
+        .unwrap();
+    let r = put(&env, "/mokuro-reader/Linked/notes.txt", b"other", &[]).await;
+    assert_eq!(r.code(), 423, "{}", r.text());
+    assert_eq!(std::fs::read(env.lib("S/notes.txt")).unwrap(), b"original");
+    drop(guard);
+    let r = put(&env, "/mokuro-reader/Linked/notes.txt", b"other", &[]).await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    assert_eq!(std::fs::read(env.lib("S/notes.txt")).unwrap(), b"other");
+}
+
 /// Two history PUTs of one account to different files each measured the tree before the
 /// other landed, so together they overran the account's cap. The second now waits for
 /// the first and is measured after it; another account is not held up.
@@ -574,4 +616,138 @@ async fn concurrent_history_puts_of_one_account_stay_within_its_cap() {
     assert_eq!(r.json()["reason"], "quota-exceeded");
     assert!(!dev.join("b").exists());
     assert_eq!(std::fs::read(dev.join("a")).unwrap(), vec![b'a'; 100]);
+}
+
+/// S13 proving test: PUT follow-up and post-hook ETag computation keep independent
+/// failure boundaries (hook replacement, hook panic, and post-hook stat failure),
+/// preserve Reader verdict/digest/manifest headers, and invoke hooks exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_follow_up_and_etag_failure_isolation() {
+    use base64::Engine as _;
+    use bunko_dav::{DavContext, DavHooks, PutFollowUp};
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    enum HookAction {
+        Normal,
+        RewriteFile,
+        Panic,
+        DeleteFile,
+    }
+
+    struct FaultHooks {
+        action: HookAction,
+        calls: AtomicUsize,
+    }
+
+    impl DavHooks for FaultHooks {
+        fn put_follow_up(&self, dest: &Path, _series: &str, _volume: &str) -> Option<PutFollowUp> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.action {
+                HookAction::Normal => {}
+                HookAction::RewriteFile => {
+                    let mut bytes = std::fs::read(dest).unwrap();
+                    bytes.extend_from_slice(&[b'!'; 123]);
+                    std::fs::write(dest, &bytes).unwrap();
+                }
+                HookAction::Panic => panic!("simulated hook failure"),
+                HookAction::DeleteFile => {
+                    std::fs::remove_file(dest).unwrap();
+                }
+            }
+            Some(PutFollowUp {
+                manifest: "/catalog/api/manifest?series=S&volume=v".into(),
+                recheck_after: 5,
+            })
+        }
+    }
+
+    let env = env();
+    let body = cbz_bytes(5);
+    let digest = format!(
+        "sha-256=:{}:",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&body))
+    );
+
+    let run = |name: &'static str, action: HookAction| {
+        let env = &env;
+        let body = body.clone();
+        let digest = digest.clone();
+        async move {
+            let hooks = Arc::new(FaultHooks {
+                action,
+                calls: AtomicUsize::new(0),
+            });
+            let ctx = DavContext::user(
+                "admin",
+                bunko_core::Role::Admin,
+                hooks.clone() as Arc<dyn DavHooks>,
+            );
+            let req = request(
+                "PUT",
+                &format!("/mokuro-reader/S/{name}"),
+                &[("content-digest", &digest)],
+                &body,
+            );
+            let r = env.send_ctx(ctx, req).await;
+            assert_eq!(
+                hooks.calls.load(Ordering::SeqCst),
+                1,
+                "{name}: hook must run exactly once"
+            );
+            r
+        }
+    };
+
+    // 1. Normal: ETag + upload + size + digest + manifest + recheck_after.
+    let r = run("normal.cbz", HookAction::Normal).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    let expected_etag =
+        bunko_dav::strong_file_etag(&bunko_store::fs::metadata(env.lib("S/normal.cbz")).unwrap());
+    assert_eq!(r.header("etag"), Some(expected_etag.as_str()));
+    assert_eq!(r.header("x-mokuro-upload"), Some("verified"));
+    assert_eq!(
+        r.header("x-mokuro-size"),
+        Some(body.len().to_string().as_str())
+    );
+    assert_eq!(r.header("x-mokuro-digest-verified"), Some("sha-256"));
+    assert_eq!(
+        r.header("x-mokuro-manifest"),
+        Some("/catalog/api/manifest?series=S&volume=v")
+    );
+    assert_eq!(r.header("x-mokuro-recheck-after"), Some("5"));
+
+    // 2. Hook replaces file on disk: ETag reflects post-hook file.
+    let r = run("rewritten.cbz", HookAction::RewriteFile).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    let post_meta = bunko_store::fs::metadata(env.lib("S/rewritten.cbz")).unwrap();
+    assert_eq!(post_meta.len(), (body.len() + 123) as u64);
+    let post_etag = bunko_dav::strong_file_etag(&post_meta);
+    assert_eq!(r.header("etag"), Some(post_etag.as_str()));
+    assert_eq!(
+        r.header("x-mokuro-manifest"),
+        Some("/catalog/api/manifest?series=S&volume=v")
+    );
+
+    // 3. Hook panics: committed write still answers 201 WITH ETag and upload headers, no manifest.
+    let r = run("panicked.cbz", HookAction::Panic).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    let expected_etag =
+        bunko_dav::strong_file_etag(&bunko_store::fs::metadata(env.lib("S/panicked.cbz")).unwrap());
+    assert_eq!(r.header("etag"), Some(expected_etag.as_str()));
+    assert_eq!(r.header("x-mokuro-upload"), Some("verified"));
+    assert_eq!(r.header("x-mokuro-digest-verified"), Some("sha-256"));
+    assert_eq!(r.header("x-mokuro-manifest"), None);
+
+    // 4. Stat fails (hook deleted dest): still answers 201 WITH manifest headers, no ETag.
+    let r = run("deleted.cbz", HookAction::DeleteFile).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    assert_eq!(r.header("etag"), None);
+    assert_eq!(r.header("x-mokuro-upload"), Some("verified"));
+    assert_eq!(
+        r.header("x-mokuro-manifest"),
+        Some("/catalog/api/manifest?series=S&volume=v")
+    );
+    assert_eq!(r.header("x-mokuro-recheck-after"), Some("5"));
 }

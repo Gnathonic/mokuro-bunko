@@ -5,30 +5,9 @@
 #![cfg(feature = "testing")]
 
 mod common;
-use common::Env;
+use common::{Env, Running};
 use std::io::Write;
-use std::net::TcpListener;
-use std::path::Path;
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
-
-/// A child process killed when the test ends, pass or fail.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// A volume of `pages` small images.
 fn cbz(pages: usize) -> Vec<u8> {
@@ -54,69 +33,47 @@ fn add_user(env: &Env, name: &str, role: &str) {
         .success();
 }
 
-fn log_of(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
-}
-
 #[test]
 fn a_fake_processor_ocrs_a_queued_volume_and_the_server_seals_it() {
     let env = Env::new();
-    let port = free_port();
-    env.write_config(&format!(
-        "server:\n  host: \"127.0.0.1\"\n  port: {port}\n\
+    env.write_config(
+        "server:\n  host: \"127.0.0.1\"\n  port: 0\n\
          ocr:\n  local_processing: false\n  autobench: false\n  poll_interval: 1\n\
-         registration:\n  mode: disabled\n"
-    ));
+         registration:\n  mode: disabled\n",
+    );
     add_user(&env, "admin", "admin");
     add_user(&env, "fake", "processor");
     let series = env.storage().join("library").join("Series A");
     std::fs::create_dir_all(&series).unwrap();
     std::fs::write(series.join("Vol 1.cbz"), cbz(2)).unwrap();
 
-    let server_log = env.root().join("serve.log");
-    let log = std::fs::File::create(&server_log).unwrap();
-    let mut server = Running(
-        env.std_cmd()
-            .arg("serve")
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let fake_log = env.root().join("fake.log");
-    let log = std::fs::File::create(&fake_log).unwrap();
-    let mut fake = Running(
-        env.std_cmd()
-            .args([
-                "processor-fake",
-                "--url",
-                &format!("http://127.0.0.1:{port}"),
-            ])
-            .args(["--username", "fake", "--password", "password123"])
-            .arg("--storage")
-            .arg(env.root().join("processor"))
-            .args(["--engine-revision", "2"])
-            .args(["--page-text", "偽の文字"])
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve");
+    let (mut server, port) = common::serve(cmd, env.root().join("serve.log"));
+    let mut cmd = env.std_cmd();
+    cmd.args([
+        "processor-fake",
+        "--url",
+        &format!("http://127.0.0.1:{port}"),
+    ])
+    .args(["--username", "fake", "--password", "password123"])
+    .arg("--storage")
+    .arg(env.root().join("processor"))
+    .args(["--engine-revision", "2"])
+    .args(["--page-text", "偽の文字"]);
+    let mut fake = Running::spawn(cmd, env.root().join("fake.log"));
 
     let sidecar = series.join("Vol 1.mokuro");
     let start = Instant::now();
     while !sidecar.exists() {
         let exited = [&mut server, &mut fake]
             .into_iter()
-            .find_map(|c| c.0.try_wait().unwrap());
+            .find_map(|c| c.child.try_wait().unwrap());
+        // Inside nextest's 60 s; the logs are printed by `Running` when this fails.
         assert!(
-            exited.is_none() && start.elapsed() < Duration::from_secs(120),
-            "no sidecar ({exited:?} after {:?})\n--- server\n{}\n--- processor-fake\n{}",
+            exited.is_none() && start.elapsed() < Duration::from_secs(45),
+            "no sidecar ({exited:?} after {:?})",
             start.elapsed(),
-            log_of(&server_log),
-            log_of(&fake_log)
         );
         std::thread::sleep(Duration::from_millis(100));
     }

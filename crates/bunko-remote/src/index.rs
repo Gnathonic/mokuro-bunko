@@ -72,7 +72,6 @@ CREATE INDEX IF NOT EXISTS node_eid ON node(eid);
 CREATE TABLE IF NOT EXISTS tombstone(pid TEXT PRIMARY KEY, path TEXT, is_dir INTEGER, removed_at INTEGER, applied INTEGER);
 CREATE TABLE IF NOT EXISTS blob(sha256 TEXT PRIMARY KEY, size INTEGER, last_access INTEGER);
 CREATE TABLE IF NOT EXISTS cached(pid TEXT, cver TEXT, sha256 TEXT, PRIMARY KEY(pid, cver));
-CREATE TABLE IF NOT EXISTS zipdir(pid TEXT, cver TEXT, eocd_off INTEGER, cd BLOB, PRIMARY KEY(pid, cver));
 CREATE TABLE IF NOT EXISTS spool(pid TEXT, cver TEXT, file TEXT, size INTEGER, filled INTEGER, verified INTEGER,
   pins INTEGER, last_access INTEGER, PRIMARY KEY(pid, cver));
 CREATE TABLE IF NOT EXISTS api_log(at INTEGER, class TEXT, status INTEGER, ms INTEGER, units INTEGER, bytes INTEGER);
@@ -270,6 +269,8 @@ pub struct Index {
     /// Folders created during this full sync: their children's arrival is not a
     /// change, so their listed mtime stands.
     fresh: RefCell<HashSet<i64>>,
+    /// A test's injected "no space" ([`IndexFault`]).
+    fault: Option<IndexFault>,
 }
 
 const ENTRY_COLS: &str = "e.eid, e.parent_eid, e.name, e.kind, e.size, e.mtime_ns, e.cver, e.own, \
@@ -326,20 +327,77 @@ fn soft<T>(r: rusqlite::Result<T>, what: &str) -> Option<T> {
     r.map_err(|e| tracing::warn!("index {what}: {e}")).ok()
 }
 
+/// The archive directories ([`crate::cache::ZipDirCache`]): `dir` holds `len` bytes
+/// stored as `codec` says (0: as they are, 1: deflate), `last_access` their LRU
+/// stamp. It replaces the `zipdir` table of older versions, which the published
+/// 0.8.0-beta.2 reads as the file's last bytes: compressed bytes never go there.
+/// Its rows are moved here by the index upkeep ([`crate::upkeep`]).
+const ARCHIVE_DIR_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS archive_dir(pid TEXT NOT NULL, cver TEXT NOT NULL, eocd_off INTEGER NOT NULL,
+  codec INTEGER NOT NULL, len INTEGER NOT NULL, dir BLOB NOT NULL,
+  last_access INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(pid, cver));
+";
+
+/// Whether the database holds a table named `name`.
+pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .exists([name])
+}
+
+/// A test's injected "no space" in the index: called with `"store folders"` (before
+/// the store's folders are made), `"index open"` (before the file is opened),
+/// `"index schema"` (the schema change at open) and `"clear pending"`; `true` fails
+/// it for lack of room.
+#[derive(Clone)]
+pub struct IndexFault(pub std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for IndexFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IndexFault")
+    }
+}
+
 impl Index {
     /// Open (or create) the index at `path`, in WAL mode.
     pub fn open(path: &Path) -> rusqlite::Result<Index> {
+        Self::open_with(path, None)
+    }
+
+    /// [`Index::open`] with a test's injected fault for its schema change.
+    pub fn open_with(path: &Path, fault: Option<&IndexFault>) -> rusqlite::Result<Index> {
+        if fault.is_some_and(|f| (f.0)("index open")) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full (injected)".into()),
+            ));
+        }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_size_limit", crate::cache::JOURNAL_LIMIT)?;
         conn.execute_batch(SCHEMA)?;
+        // The archive directories' table, on an index from before it.
+        if !has_table(&conn, "archive_dir")? {
+            if fault.is_some_and(|f| (f.0)("index schema")) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    Some("database or disk is full (injected)".into()),
+                ));
+            }
+            conn.execute_batch(ARCHIVE_DIR_SCHEMA)?;
+        }
+        // Its eviction order, also when an open stopped between the two.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS archive_dir_lru ON archive_dir(last_access)",
+        )?;
         let idx = Index {
             conn,
             generation: Cell::new(0),
             granularity_ns: Cell::new(DEFAULT_GRANULARITY_NS),
             full_sync: Cell::new(false),
             fresh: RefCell::new(HashSet::new()),
+            fault: fault.cloned(),
         };
         if let Some(g) = idx.meta_get("generation").and_then(|v| v.parse().ok()) {
             idx.generation.set(g);
@@ -675,6 +733,56 @@ impl Index {
         let mut v = self.entries(&sql, params![parent_eid, fold], "variants");
         v.sort_by(|a, b| (a.created_ms, &a.winner_pid).cmp(&(b.created_ms, &b.winner_pid)));
         v
+    }
+
+    /// The `eid` of the directory at `rel`, or `None` when missing, not a directory, or
+    /// on a query error. Avoids `ENTRY_COLS` subqueries when only the folder id is needed.
+    pub fn dir_eid(&self, rel: &RelPath) -> Option<i64> {
+        let mut eid = ROOT_EID;
+        let mut kind = KIND_DIR;
+        for seg in &rel.0 {
+            if !is_safe_segment(seg) {
+                return None;
+            }
+            let row: (i64, i64) = self
+                .conn
+                .prepare_cached("SELECT eid, kind FROM entry WHERE parent_eid = ?1 AND name = ?2")
+                .ok()?
+                .query_row(params![eid, seg], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .ok()??;
+            eid = row.0;
+            kind = row.1;
+        }
+        (kind == KIND_DIR).then_some(eid)
+    }
+
+    /// Up to `limit` direct children of `parent_eid` whose stored `fold` equals `fold`,
+    /// returned as `(name, is_dir, has_pending)` using the `entry_fold` index. `None` on
+    /// SQLite error. Rows with `pending_op IS NOT NULL` are included (never filtered out in
+    /// SQL) so callers cannot mistake a pending entry for absent or non-colliding.
+    pub fn folded_children_limited(
+        &self,
+        parent_eid: i64,
+        fold: &str,
+        limit: usize,
+    ) -> Option<Vec<(String, bool, bool)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT name, kind, pending_op IS NOT NULL FROM entry WHERE parent_eid = ?1 AND fold = ?2 LIMIT ?3",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![parent_eid, fold, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? == KIND_DIR,
+                    r.get::<_, bool>(2)?,
+                ))
+            })
+            .ok()?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().ok()
     }
 
     /// Every file one folder below the root whose name folds to `fold` (every spelling),
@@ -1130,6 +1238,12 @@ impl Index {
 
     /// Drop the marker of op `op`; a local-only entry it held goes (`Removed`).
     pub fn clear_pending(&self, op: &str) -> rusqlite::Result<Vec<IndexChange>> {
+        if self.fault.as_ref().is_some_and(|f| (f.0)("clear pending")) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full (injected)".into()),
+            ));
+        }
         self.savepoint(|c| {
             let eids: Vec<i64> = c
                 .prepare_cached("SELECT eid FROM entry WHERE pending_op = ?1")?

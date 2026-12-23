@@ -138,7 +138,7 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     }
     if PathCase::may_rewrite(&parts) {
         let dav = app.dav.clone();
-        parts = tokio::task::spawn_blocking(move || {
+        parts = bunko_core::mem::spawn_blocking(move || {
             dav.path_case().rewrite_request(&mut parts);
             parts
         })
@@ -1671,6 +1671,7 @@ fn a_status_write_through_the_store_is_one_put_and_keeps_the_servers_version() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cloud/s/library");
     let mut cfg = RemoteStoreConfig::new(&root, tmp.path().join("cloud/s"), "mokuro-reader");
+    cfg.disk = bunko_remote::disk::DiskProbe::roomy();
     cfg.poll_active = Duration::from_secs(3600);
     cfg.poll_idle = Duration::from_secs(3600);
     cfg.lease = false;

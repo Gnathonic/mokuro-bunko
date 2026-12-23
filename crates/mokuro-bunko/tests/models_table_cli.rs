@@ -4,7 +4,8 @@
 //! weights), an engine not in use says what enabling it would download (manifest
 //! sizes), and the total is the folder's size with every file counted once. `models
 //! list` prints the same plan. Runs `serve` over a fake GPU backend pack (an sm_80
-//! card; skipped, with a note, when there is no `rustc`).
+//! card; skipped, with a note, when there is no `rustc`); the plan with the backend open
+//! is the one this server's OCR worker made at its start.
 #![cfg(all(feature = "ocr", target_os = "linux"))]
 
 mod common;
@@ -12,26 +13,9 @@ mod support_ocr;
 
 use bunko_ocr::models::Manifest;
 use serde_json::Value;
-use std::net::TcpListener;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use support_ocr::{fake_pack, put, put_id, put_unpacked};
-
-struct Killed(std::process::Child);
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// Bytes under `dir`, as `du --apparent-size` counts them.
 fn du(dir: &Path) -> u64 {
@@ -65,10 +49,9 @@ fn size(bytes: u64) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn engines_and_models_count_the_compiled_packages_and_add_up_to_the_folder() {
     let env = common::Env::new();
-    let port = free_port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {{id: g-1, name: hayai-nova, engine: hayai-nova, primary: true, enabled: true, precision: bf16}}\n"
-    ));
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {id: g-1, name: hayai-nova, engine: hayai-nova, primary: true, enabled: true, precision: bf16}\n",
+    );
     if !fake_pack(&env.storage(), true) {
         return;
     }
@@ -127,21 +110,14 @@ async fn engines_and_models_count_the_compiled_packages_and_add_up_to_the_folder
     let stale = "torch/hayai-nova/fp32/weights-vision.safetensors";
     put(&models, &manifest.get(stale).unwrap().path, sz(stale));
 
-    let log = env.root().join("serve.log");
-    let file = std::fs::File::create(&log).unwrap();
-    let child = env
-        .std_cmd()
-        .arg("serve")
-        .env("MOKURO_OCR_AUTO_INSTALL", "false")
-        .stdout(file.try_clone().unwrap())
-        .stderr(file)
-        .spawn()
-        .unwrap();
-    let _server = Killed(child);
-    let show = || std::fs::read_to_string(&log).unwrap_or_default();
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve").env("MOKURO_OCR_AUTO_INSTALL", "false");
+    let (server, port) = common::serve(cmd, env.root().join("serve.log"));
+    let show = || server.log();
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
-    let end = Instant::now() + Duration::from_secs(90);
+    // Inside nextest's 60 s, so a failure prints the log before the runner cuts it off.
+    let end = Instant::now() + Duration::from_secs(45);
     let token = loop {
         let r = client
             .post(format!("{base}/login/api/token"))
@@ -161,15 +137,28 @@ async fn engines_and_models_count_the_compiled_packages_and_add_up_to_the_folder
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
-    let machine: Value = client
-        .get(format!("{base}/_admin/api/machine"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // The compiled packages are planned by this server's OCR worker, which opens the
+    // backend: the overview has them once the worker has said hello (`as_of`).
+    let machine: Value = loop {
+        let v: Value = client
+            .get(format!("{base}/_admin/api/machine"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["as_of"].is_number() {
+            break v;
+        }
+        assert!(
+            Instant::now() < end,
+            "the OCR worker did not start:\n{}",
+            show()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     let m = &machine["models"];
     let engine = |name: &str| -> &Value {
         m["engines"]

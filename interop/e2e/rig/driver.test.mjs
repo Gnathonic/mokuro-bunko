@@ -1,6 +1,4 @@
-// The driver's two lookups of a volume that is not installed (`open`, `pendingOcr`),
-// asked again once when the reader answers that it has no such volume:
-// `node --test e2e/rig/` in interop/.
+// The driver hands each call to the reader once: `node --test e2e/rig/` in interop/.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { driver } from './driver.mjs';
@@ -25,34 +23,26 @@ function fakePage(answers) {
     };
 }
 
-for (const method of ['open', 'pendingOcr']) {
-    test(`${method}: a volume made a row between the lookup's two reads is found when asked again`, async () => {
-        const page = fakePage([notOnDevice(), { id: ID }]);
-        assert.deepEqual(await driver(page)[method](ID), { id: ID });
-        assert.deepEqual(page.calls, [
-            [method, [ID]],
-            [method, [ID]],
-        ]);
-    });
-
-    test(`${method}: a volume that is not there says so, after two lookups and no more`, async () => {
-        const page = fakePage([notOnDevice(), notOnDevice(), { id: ID }]);
-        await assert.rejects(driver(page)[method](ID), new RegExp(`No volume ${ID} on this device`));
-        assert.equal(page.calls.length, 2);
-    });
-
-    test(`${method}: any other failure is the spec's at once`, async () => {
-        const page = fakePage([new Error('Vol 1 was not installed by its download'), { id: ID }]);
-        await assert.rejects(driver(page)[method](ID), /was not installed by its download/);
-        assert.equal(page.calls.length, 1);
-    });
-}
-
-test('a method that changes something is never asked twice', async () => {
-    const writers = ['setPage', 'renameVolume', 'deleteVolume', 'editFirstBlock', 'publishCurated', 'selectLayer'];
-    for (const method of writers) {
+test('a call the reader refuses is the spec\'s at once: no method is asked twice', async () => {
+    const methods = [
+        'open',
+        'pendingOcr',
+        'setPage',
+        'renameVolume',
+        'deleteVolume',
+        'editFirstBlock',
+        'publishCurated',
+        'selectLayer',
+    ];
+    for (const method of methods) {
         const page = fakePage([notOnDevice(), 'done']);
         await assert.rejects(driver(page)[method](ID), /on this device/);
-        assert.equal(page.calls.length, 1, method);
+        assert.deepEqual(page.calls, [[method, [ID]]], method);
     }
+});
+
+test('an answer is handed back as the reader gave it', async () => {
+    const page = fakePage([{ id: ID }]);
+    assert.deepEqual(await driver(page).open(ID), { id: ID });
+    assert.deepEqual(page.calls, [['open', [ID]]]);
 });

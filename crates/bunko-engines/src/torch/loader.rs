@@ -7,9 +7,12 @@ use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 
 use bunko_torch::abi::{
-    self, BT_ABI_VERSION, BT_OK, BtCrop, DevicesReport, InitConfig, LoadInfo, LoadOptions,
-    PACK_JSON, PackManifest,
+    self, BT_ABI_VERSION, BT_OK, BtCrop, CharsRead, DetectBlocksFn, DetectOut, DevicesReport,
+    InitConfig, LiveObjects, LiveObjectsFn, LoadInfo, LoadOptions, PACK_JSON, PackManifest,
+    ReadCharsFn,
 };
+
+use super::lasting;
 
 /// Why a pack could not be used.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +70,12 @@ struct Api {
     read: ReadFn,
     free: FreeFn,
     free_str: FreeStrFn,
+    /// `bt_read_chars`, optional: packs before 0.8 lack it.
+    read_chars: Option<ReadCharsFn>,
+    /// `bt_detect_blocks`, optional: packs before 0.8 lack it.
+    detect_blocks: Option<DetectBlocksFn>,
+    /// `bt_live_objects`, optional: packs before 0.8.0-beta.4 lack it.
+    live_objects: Option<LiveObjectsFn>,
 }
 
 /// An opened backend pack.
@@ -80,6 +89,8 @@ pub struct Pack {
     /// (ROCm: an unusable temporary folder); [`Pack::devices`] reports them.
     pub warnings: Vec<String>,
     api: Api,
+    /// [`Pack::prepare_cudnn`]'s outcome, decided once per process.
+    cudnn: std::sync::OnceLock<Result<(), String>>,
     // Never dlclose'd: see the module docs.
     _lib: ManuallyDrop<libloading::Library>,
 }
@@ -210,11 +221,158 @@ fn take(api_free: FreeStrFn, p: *mut c_char) -> Option<String> {
     Some(s)
 }
 
+/// The crops as the C ABI takes them. The pack reads width*height*3 bytes behind each
+/// pointer, so a crop whose slice holds another count is refused here (an empty crop,
+/// of no width or no height, reads none).
+fn bt_crops(crops: &[(&[u8], u32, u32)]) -> Result<Vec<BtCrop>, String> {
+    crops
+        .iter()
+        .enumerate()
+        .map(|(i, &(data, w, h))| {
+            let want = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(3));
+            if w > 0 && h > 0 && want != Some(data.len()) {
+                return Err(format!("crop {i} has {} bytes for {w}x{h}", data.len()));
+            }
+            Ok(BtCrop {
+                data: data.as_ptr(),
+                width: w,
+                height: h,
+            })
+        })
+        .collect()
+}
+
 fn cstring(s: &str, what: &str) -> Result<CString, String> {
     CString::new(s).map_err(|_| format!("{what} contains a NUL byte"))
 }
 
+/// cuDNN's component libraries, which its dispatcher (`libcudnn.so.9`, `cudnn64_9.dll`)
+/// loads by name on its first call, in dependency order (graph first). A CUDA graph with
+/// convolutions (the block detector, the text-box models) makes it load them; when one
+/// is missing the dispatcher ends the process, which nothing can catch.
+pub fn cudnn_components(windows: bool) -> Vec<String> {
+    const NAMES: [&str; 7] = [
+        "graph",
+        "ops",
+        "cnn",
+        "adv",
+        "heuristic",
+        "engines_precompiled",
+        "engines_runtime_compiled",
+    ];
+    NAMES
+        .iter()
+        .map(|c| {
+            if windows {
+                format!("cudnn_{c}64_9.dll")
+            } else {
+                format!("libcudnn_{c}.so.9")
+            }
+        })
+        .collect()
+}
+
+/// Other pack libraries cuDNN's components load by bare name at run time (Windows):
+/// preloaded with them when the pack has them, so those loads find them too.
+#[cfg(windows)]
+const CUDNN_WINDOWS_RUNTIME: &[&str] = &[
+    "cublasLt64_13.dll",
+    "nvrtc64_130_0.dll",
+    "nvrtc-builtins64_130.dll",
+];
+
+/// The cuDNN component libraries missing from `lib_dir`.
+pub fn missing_cudnn(lib_dir: &Path, windows: bool) -> Vec<String> {
+    cudnn_components(windows)
+        .into_iter()
+        .filter(|f| !lib_dir.join(f).is_file())
+        .collect()
+}
+
+/// Whether a pack of `variant` with libraries in `lib_dir` can give cuDNN its
+/// components: always for a pack that is not CUDA's, else when none is missing.
+pub fn check_cudnn(variant: &str, lib_dir: &Path, windows: bool) -> Result<(), String> {
+    if !variant.starts_with("cu") {
+        return Ok(());
+    }
+    let missing = missing_cudnn(lib_dir, windows);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the backend pack lacks cuDNN's {} (in {}), which this model needs on the GPU; run 'mokuro-bunko install-ocr --force'",
+        missing.join(", "),
+        lib_dir.display()
+    ))
+}
+
 impl Pack {
+    /// Makes cuDNN usable before a graph that may call it goes onto an NVIDIA GPU (the
+    /// block detector, the text-box models); decided once per process, and an error
+    /// is that GPU route's load error (its caller falls back to the CPU).
+    ///
+    /// - Every pack: its `lib/` must hold all of cuDNN's component libraries
+    ///   ([`cudnn_components`]): a damaged or development pack without them would end
+    ///   the process at the first convolution.
+    /// - Windows: the dispatcher loads them with a bare-name `LoadLibrary`, which
+    ///   searches neither the pack's `lib/` (made known with `AddDllDirectory`, which
+    ///   only `LOAD_LIBRARY_SEARCH_*` loads use) nor, without PATH, anything else that
+    ///   holds them. So they are loaded here first, by full path: Windows resolves a
+    ///   bare-name load to a module of that name that is already loaded, whatever its
+    ///   directory (the "Dynamic-Link Library Search Order" rule PyTorch relies on when
+    ///   it preloads its `lib` folder). The process's search order stays as it was.
+    /// - Linux: nothing to load: the dispatcher's RUNPATH is `$ORIGIN`, and its
+    ///   `dlopen()` searches the caller's RUNPATH, the pack's flat `lib/`.
+    ///
+    /// Not a CUDA pack: nothing to do.
+    pub fn prepare_cudnn(&self) -> Result<(), String> {
+        self.cudnn
+            .get_or_init(|| {
+                if !self.manifest.variant.starts_with("cu") {
+                    return Ok(());
+                }
+                let lib_dir = self.dir.join(&self.manifest.lib_dir);
+                check_cudnn(&self.manifest.variant, &lib_dir, cfg!(windows))?;
+                #[cfg(windows)]
+                {
+                    use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library};
+                    let mut names = cudnn_components(true);
+                    names.extend(
+                        CUDNN_WINDOWS_RUNTIME
+                            .iter()
+                            .filter(|f| lib_dir.join(f).is_file())
+                            .map(|f| f.to_string()),
+                    );
+                    for f in &names {
+                        let p = lib_dir.join(f);
+                        // SAFETY: NVIDIA's cuDNN/CUDA libraries from the pack; the
+                        // altered search path resolves their imports next to them.
+                        let lib =
+                            unsafe { Library::load_with_flags(&p, LOAD_WITH_ALTERED_SEARCH_PATH) }
+                                .map_err(|e| {
+                                    let m = abi::error_chain(&e);
+                                    format!(
+                                        "cannot load {}: {}",
+                                        p.display(),
+                                        abi::explain_load_error(&m).unwrap_or(m)
+                                    )
+                                })?;
+                        // Kept for the life of the process, as the pack's libtorch is.
+                        std::mem::forget(lib);
+                    }
+                    tracing::info!(
+                        "cuDNN: preloaded {} from {}",
+                        names.join(", "),
+                        lib_dir.display()
+                    );
+                }
+                Ok(())
+            })
+            .clone()
+    }
+
     /// Opens the pack in `dir`: manifest, library, ABI check, `bt_init`.
     pub fn open(dir: &Path, cpu_only: bool) -> Result<Pack, PackLoadError> {
         let manifest = read_manifest(dir)?;
@@ -276,6 +434,17 @@ impl Pack {
                 free_str: std::mem::transmute::<*const c_void, FreeStrFn>(sym(
                     abi::symbols::FREE_STR,
                 )?),
+                // Optional: absent, the pack reads no text boxes on the GPU.
+                read_chars: sym(abi::symbols::READ_CHARS)
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, ReadCharsFn>(p)),
+                // Optional: absent, the pack detects no blocks on the GPU.
+                detect_blocks: sym(abi::symbols::DETECT_BLOCKS)
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, DetectBlocksFn>(p)),
+                live_objects: sym(abi::symbols::LIVE_OBJECTS)
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, LiveObjectsFn>(p)),
             }
         };
         let gpu_archs = manifest.requires.gpu_archs.clone();
@@ -285,6 +454,7 @@ impl Pack {
             env: rocm.set,
             warnings,
             api,
+            cudnn: std::sync::OnceLock::new(),
             _lib: ManuallyDrop::new(lib),
         };
         let cfg = InitConfig {
@@ -302,6 +472,18 @@ impl Pack {
             return Err(PackLoadError::Init(msg));
         }
         Ok(pack)
+    }
+
+    /// Whether the pack's library exports `bt_read_chars` (a 0.8 pack): the text-box
+    /// engines run on it only then.
+    pub fn reads_chars(&self) -> bool {
+        self.api.read_chars.is_some()
+    }
+
+    /// Whether the pack's library exports `bt_detect_blocks` (a 0.8 pack): the block
+    /// detector runs on it only then.
+    pub fn detects_blocks(&self) -> bool {
+        self.api.detect_blocks.is_some()
     }
 
     /// An optional entry point of the pack's library (beyond the ABI's).
@@ -334,6 +516,23 @@ impl Pack {
         Ok(report)
     }
 
+    /// `bt_live_objects`: what the engines loaded now hold in the pack; all 0 when none
+    /// is. `None` for a pack before 0.8.0-beta.4, which does not count.
+    pub fn live_objects(&self) -> Option<Result<LiveObjects, String>> {
+        let live_objects = self.api.live_objects?;
+        let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: out pointers.
+        let status = unsafe { live_objects(&mut out, &mut err) };
+        let out = take(self.api.free_str, out);
+        let err = take(self.api.free_str, err);
+        Some(if status == BT_OK {
+            serde_json::from_str(&out.unwrap_or_default())
+                .map_err(|e| format!("bt_live_objects: {e}"))
+        } else {
+            Err(err.unwrap_or_else(|| format!("bt_live_objects: status {status}")))
+        })
+    }
+
     /// `bt_load`: a handle owned by the returned [`Loaded`].
     pub fn load(
         &self,
@@ -349,34 +548,45 @@ impl Pack {
         let dev_c = cstring(device, "device")?;
         let opts = serde_json::to_string(opts).map_err(|e| e.to_string())?;
         let opts_c = cstring(&opts, "options")?;
-        let mut err = std::ptr::null_mut();
-        // SAFETY: valid NUL-terminated strings that outlive the call.
-        let h = unsafe {
-            (self.api.load)(
-                engine_c.as_ptr(),
-                dir_c.as_ptr(),
-                prec_c.as_ptr(),
-                dev_c.as_ptr(),
-                opts_c.as_ptr(),
-                &mut err,
-            )
+        let lasting = lasting::needed(&self.manifest.variant, device);
+        let load = || {
+            let mut err = std::ptr::null_mut();
+            // SAFETY: valid NUL-terminated strings that outlive the call.
+            let h = unsafe {
+                (self.api.load)(
+                    engine_c.as_ptr(),
+                    dir_c.as_ptr(),
+                    prec_c.as_ptr(),
+                    dev_c.as_ptr(),
+                    opts_c.as_ptr(),
+                    &mut err,
+                )
+            };
+            let err = take(self.api.free_str, err);
+            // A handle may go from thread to thread (`Loaded` is `Send`), a pointer may not.
+            (h.expose_provenance(), err)
         };
-        let err = take(self.api.free_str, err);
+        let (h, err) = if lasting { lasting::run(load) } else { load() };
+        let h: *mut c_void = std::ptr::with_exposed_provenance_mut(h);
         if h.is_null() {
             return Err(err.unwrap_or_else(|| "bt_load failed".into()));
         }
         let loaded = Loaded {
             api: self.api,
             handle: h,
+            lasting,
         };
         Ok(loaded)
     }
 }
 
-/// A loaded recognizer handle (freed on drop).
+/// A loaded engine handle: a recognizer, a text-box engine or the block detector (freed
+/// on drop).
 pub struct Loaded {
     api: Api,
     handle: *mut c_void,
+    /// Its calls run on [`lasting`] threads ([`lasting::needed`]).
+    lasting: bool,
 }
 
 // SAFETY: the ABI makes a handle usable from any thread, concurrently for `bt_read`;
@@ -392,6 +602,11 @@ impl Drop for Loaded {
 }
 
 impl Loaded {
+    /// A call that runs the model, on a [`lasting`] thread where it needs one.
+    fn call<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        if self.lasting { lasting::run(f) } else { f() }
+    }
+
     pub fn info(&self) -> Result<LoadInfo, String> {
         let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: live handle, out pointers.
@@ -410,22 +625,23 @@ impl Loaded {
         crops: &[(&[u8], u32, u32)],
         caps: Option<&[u32]>,
     ) -> Result<Vec<String>, String> {
+        self.call(|| self.read_here(crops, caps))
+    }
+
+    fn read_here(
+        &self,
+        crops: &[(&[u8], u32, u32)],
+        caps: Option<&[u32]>,
+    ) -> Result<Vec<String>, String> {
         if let Some(c) = caps
             && c.len() != crops.len()
         {
             return Err(format!("{} caps for {} crops", c.len(), crops.len()));
         }
-        let raw: Vec<BtCrop> = crops
-            .iter()
-            .map(|(data, w, h)| BtCrop {
-                data: data.as_ptr(),
-                width: *w,
-                height: *h,
-            })
-            .collect();
+        let raw = bt_crops(crops)?;
         let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: `raw` and `caps` hold `crops.len()` entries and outlive the call; each
-        // crop's bytes are width*height*3 (checked by the caller's Rgb).
+        // crop's bytes are width*height*3 (checked by `bt_crops`).
         let status = unsafe {
             (self.api.read)(
                 self.handle,
@@ -451,5 +667,123 @@ impl Loaded {
             ));
         }
         Ok(texts)
+    }
+
+    /// `bt_read_chars`: each crop's text (and, for an engine that has them, its
+    /// characters' boxes). `crops` are `(rgb bytes, width, height)`; an empty crop reads
+    /// `""` in its place.
+    pub fn read_chars(&self, crops: &[(&[u8], u32, u32)]) -> Result<Vec<CharsRead>, String> {
+        self.call(|| self.read_chars_here(crops))
+    }
+
+    fn read_chars_here(&self, crops: &[(&[u8], u32, u32)]) -> Result<Vec<CharsRead>, String> {
+        let Some(read_chars) = self.api.read_chars else {
+            return Err("the OCR backend pack predates GPU text-box reading".into());
+        };
+        let raw = bt_crops(crops)?;
+        let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: `raw` holds `crops.len()` entries and outlives the call; each crop's
+        // bytes are width*height*3 (checked by `bt_crops`).
+        let status =
+            unsafe { read_chars(self.handle, raw.as_ptr(), raw.len(), &mut out, &mut err) };
+        let out = take(self.api.free_str, out);
+        let err = take(self.api.free_str, err);
+        if status != BT_OK {
+            return Err(err.unwrap_or_else(|| format!("bt_read_chars: status {status}")));
+        }
+        let read: Vec<CharsRead> = serde_json::from_str(&out.unwrap_or_default())
+            .map_err(|e| format!("bt_read_chars: {e}"))?;
+        // A pack that answers another count would put texts against the wrong blocks.
+        if read.len() != crops.len() {
+            return Err(format!(
+                "bt_read_chars returned {} results for {} crops",
+                read.len(),
+                crops.len()
+            ));
+        }
+        Ok(read)
+    }
+
+    /// `bt_detect_blocks`: each canvas's raw candidates scored `min_score` or more.
+    /// `canvases` are `(rgb bytes, width, height)`, letterboxed pages whose sides are
+    /// positive multiples of 32, at most 640 (the library refuses any other).
+    pub fn detect_blocks(
+        &self,
+        canvases: &[(&[u8], u32, u32)],
+        min_score: f32,
+    ) -> Result<Vec<DetectOut>, String> {
+        self.call(|| self.detect_blocks_here(canvases, min_score))
+    }
+
+    fn detect_blocks_here(
+        &self,
+        canvases: &[(&[u8], u32, u32)],
+        min_score: f32,
+    ) -> Result<Vec<DetectOut>, String> {
+        let Some(detect_blocks) = self.api.detect_blocks else {
+            return Err("the OCR backend pack predates GPU block detection".into());
+        };
+        // The pack reads width*height*3 bytes of each canvas, as of a crop.
+        let raw = bt_crops(canvases).map_err(|e| e.replacen("crop", "canvas", 1))?;
+        let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: `raw` holds `canvases.len()` entries and outlives the call; each
+        // canvas's bytes are width*height*3 (checked by `bt_crops`).
+        let status = unsafe {
+            detect_blocks(
+                self.handle,
+                raw.as_ptr(),
+                raw.len(),
+                min_score,
+                &mut out,
+                &mut err,
+            )
+        };
+        let out = take(self.api.free_str, out);
+        let err = take(self.api.free_str, err);
+        if status != BT_OK {
+            return Err(err.unwrap_or_else(|| format!("bt_detect_blocks: status {status}")));
+        }
+        let found: Vec<DetectOut> = serde_json::from_str(&out.unwrap_or_default())
+            .map_err(|e| format!("bt_detect_blocks: {e}"))?;
+        // A pack that answers another count would put blocks on the wrong pages.
+        if found.len() != canvases.len() {
+            return Err(format!(
+                "bt_detect_blocks returned {} results for {} canvases",
+                found.len(),
+                canvases.len()
+            ));
+        }
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CUDA pack without cuDNN's components is refused for the routes that need
+    /// them (the caller then reads on the CPU) instead of reaching the dispatcher,
+    /// which would end the process; other packs need none.
+    #[test]
+    fn a_cuda_pack_without_cudnn_components_is_refused() {
+        for windows in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let names = cudnn_components(windows);
+            assert_eq!(names.len(), 7);
+            assert!(check_cudnn("cpu", dir.path(), windows).is_ok());
+            assert!(check_cudnn("rocm7.1", dir.path(), windows).is_ok());
+            let e = check_cudnn("cu130", dir.path(), windows).unwrap_err();
+            assert!(e.contains(&names[0]) && e.contains("install-ocr"), "{e}");
+            for n in &names[1..] {
+                std::fs::write(dir.path().join(n), b"x").unwrap();
+            }
+            assert_eq!(missing_cudnn(dir.path(), windows), vec![names[0].clone()]);
+            let e = check_cudnn("cu130", dir.path(), windows).unwrap_err();
+            assert!(e.contains(&names[0]) && !e.contains(&names[1]), "{e}");
+            std::fs::write(dir.path().join(&names[0]), b"x").unwrap();
+            assert!(check_cudnn("cu130", dir.path(), windows).is_ok());
+        }
+        assert_eq!(cudnn_components(true)[0], "cudnn_graph64_9.dll");
+        assert_eq!(cudnn_components(false)[0], "libcudnn_graph.so.9");
     }
 }

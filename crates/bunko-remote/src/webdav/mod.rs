@@ -224,8 +224,10 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// A transport failure, without the request's address (the URL can name a private
+/// server, and the string ends up in logs and in the admin UI).
 fn net_err(e: reqwest::Error) -> BErr {
-    BErr::Transient(format!("network: {e}"))
+    BErr::Transient(format!("network: {}", e.without_url()))
 }
 
 fn retry_after(resp: &Response) -> Option<Duration> {
@@ -352,7 +354,7 @@ fn sanitize_op(op: &str) -> String {
 fn body_stream(resp: Response, skip: u64, take: Option<u64>) -> RemoteBody {
     let s = resp
         .bytes_stream()
-        .map(|r| r.map_err(std::io::Error::other));
+        .map(|r| r.map_err(|e| std::io::Error::other(e.without_url())));
     if skip == 0 && take.is_none() {
         return Box::pin(s);
     }
@@ -692,7 +694,7 @@ impl WebDavBackend {
         let t = server_time(&resp);
         let stream = resp
             .bytes_stream()
-            .map(|r| r.map_err(std::io::Error::other));
+            .map(|r| r.map_err(|e| std::io::Error::other(e.without_url())));
         let reader = tokio_util::io::StreamReader::new(Box::pin(stream));
         xml::parse_multistatus(reader, on).await.map_err(|e| {
             if e.cut_short {
@@ -961,7 +963,7 @@ impl WebDavBackend {
             return;
         }
         let path = self.state_dir.join(SNAPSHOT_FILE);
-        let loaded = tokio::task::spawn_blocking(move || {
+        let loaded = bunko_core::mem::spawn_blocking(move || {
             let data = std::fs::read(&path).ok()?;
             serde_json::from_slice::<SnapFile>(&data).ok()
         })
@@ -974,7 +976,7 @@ impl WebDavBackend {
     async fn save_snap(&self, snap: &SnapFile) -> Result<(), BErr> {
         let dir = self.state_dir.clone();
         let data = serde_json::to_vec(snap).map_err(|e| BErr::Fatal(e.to_string()))?;
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        bunko_core::mem::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
             let tmp = dir.join(format!("{SNAPSHOT_FILE}.tmp"));
             std::fs::write(&tmp, &data)?;
@@ -1546,6 +1548,24 @@ fn redact_userinfo(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transport_errors_carry_no_address() {
+        let e = reqwest::Client::new()
+            .get("http://127.0.0.1:1/secret-session?token=abc")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.url().is_some(), "the test needs an error with an address");
+        let text = match net_err(e) {
+            BErr::Transient(m) => m,
+            other => panic!("not transient: {other:?}"),
+        };
+        for leak in ["secret-session", "token=abc", "127.0.0.1", "/secret"] {
+            assert!(!text.contains(leak), "{text}");
+        }
+    }
 
     fn backend(url: &str, folder: &str) -> WebDavBackend {
         let mut base = Vec::new();

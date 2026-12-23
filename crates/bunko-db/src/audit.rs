@@ -389,6 +389,17 @@ impl Database {
     /// One page of audit events, newest first, every filter applied in SQL. Keyset paging
     /// by `(created_at, id)`: events logged between page loads never shift a later page.
     pub fn query_audit_events(&self, q: &AuditQuery) -> Result<AuditPage> {
+        let (page, _) = self.query_audit_events_with_facets(q, false)?;
+        Ok(page)
+    }
+
+    /// Like [`Database::query_audit_events`], optionally loading [`AuditFacets`] in the
+    /// same read connection checkout (one snapshot instead of two on a first page).
+    pub fn query_audit_events_with_facets(
+        &self,
+        q: &AuditQuery,
+        with_facets: bool,
+    ) -> Result<(AuditPage, Option<AuditFacets>)> {
         let size = q.limit.clamp(1, AUDIT_PAGE_MAX);
         let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn ToSql>> = Vec::new();
@@ -487,7 +498,7 @@ impl Database {
             )
         };
         let limit = size + 1;
-        let (mut rows, total) = self.read(|conn| {
+        let (mut rows, total, facets) = self.read(|conn| {
             let mut bound: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
             bound.push(&limit);
             let rows = conn
@@ -503,7 +514,12 @@ impl Database {
                         .query_row(params_from_iter(bound), |r| r.get(0))?,
                 )
             };
-            Ok((rows, total))
+            let facets = if with_facets {
+                Some(audit_facets_on(conn)?)
+            } else {
+                None
+            };
+            Ok((rows, total, facets))
         })?;
         let more = rows.len() as i64 > size;
         rows.truncate(size as usize);
@@ -511,38 +527,20 @@ impl Database {
             Some(last) if more => Some(audit_cursor(&last.created_at, last.id)),
             _ => None,
         };
-        Ok(AuditPage {
-            events: rows,
-            next_cursor,
-            total,
-        })
+        Ok((
+            AuditPage {
+                events: rows,
+                next_cursor,
+                total,
+            },
+            facets,
+        ))
     }
 
     /// Distinct actors, actions and target types in the log, ascending (BINARY), read by
     /// a loose index scan (one seek per distinct value).
     pub fn audit_facets(&self) -> Result<AuditFacets> {
-        self.read(|conn| {
-            let column_values = |column: &str| -> Result<Vec<String>> {
-                let sql = format!(
-                    "WITH RECURSIVE seen(value) AS (\
-                     SELECT MIN({column}) FROM audit_logs \
-                     UNION ALL \
-                     SELECT (SELECT MIN({column}) FROM audit_logs WHERE {column} > seen.value) \
-                     FROM seen WHERE seen.value IS NOT NULL\
-                     ) SELECT value FROM seen WHERE value IS NOT NULL"
-                );
-                let values = conn
-                    .prepare_cached(&sql)?
-                    .query_map([], |r| crate::series::opt_text(r, 0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(values.into_iter().flatten().collect())
-            };
-            Ok(AuditFacets {
-                actors: column_values("actor_username")?,
-                actions: column_values("action")?,
-                target_types: column_values("target_type")?,
-            })
-        })
+        self.read(audit_facets_on)
     }
 
     /// Test hook: pretend the last prune happened `ago` (or never, with `None`).
@@ -551,6 +549,29 @@ impl Database {
         *self.last_audit_prune.lock() =
             ago.map(|d| Instant::now().checked_sub(d).unwrap_or_else(Instant::now));
     }
+}
+
+fn audit_facets_on(conn: &Connection) -> Result<AuditFacets> {
+    let column_values = |column: &str| -> Result<Vec<String>> {
+        let sql = format!(
+            "WITH RECURSIVE seen(value) AS (\
+             SELECT MIN({column}) FROM audit_logs \
+             UNION ALL \
+             SELECT (SELECT MIN({column}) FROM audit_logs WHERE {column} > seen.value) \
+             FROM seen WHERE seen.value IS NOT NULL\
+             ) SELECT value FROM seen WHERE value IS NOT NULL"
+        );
+        let values = conn
+            .prepare_cached(&sql)?
+            .query_map([], |r| crate::series::opt_text(r, 0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(values.into_iter().flatten().collect())
+    };
+    Ok(AuditFacets {
+        actors: column_values("actor_username")?,
+        actions: column_values("action")?,
+        target_types: column_values("target_type")?,
+    })
 }
 
 fn placeholders(n: usize) -> String {

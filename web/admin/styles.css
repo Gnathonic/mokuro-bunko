@@ -101,7 +101,7 @@
 .audit-col--time { width: 11rem; }
 .audit-col--actor { width: 9rem; }
 .audit-col--action { width: 11rem; }
-.audit-col--target { width: 30%; }
+.audit-col--target { width: 23%; }
 
 .audit-more {
     display: flex;
@@ -581,49 +581,7 @@
     }
 }
 
-/* ============================================
-   SETTINGS: rail + stacked sections
-   One column of truth: sections read top to bottom, labels sit beside
-   their controls, paths and tables get the full width.
-   ============================================ */
-
-.settings-layout {
-    display: grid;
-    grid-template-columns: 11rem minmax(0, 56rem);
-    gap: 2.5rem;
-    align-items: start;
-}
-
-.settings-rail {
-    position: sticky;
-    top: 4.5rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.125rem;
-    padding-top: 0.25rem;
-}
-
-.settings-rail a {
-    color: var(--text-secondary);
-    text-decoration: none;
-    font-size: 0.875rem;
-    padding: 0.4rem 0.75rem;
-    border-left: 2px solid transparent;
-    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-}
-
-.settings-rail a:hover,
-.settings-rail a:focus-visible {
-    color: var(--text-primary);
-    background: var(--bg-secondary);
-    outline: none;
-}
-
-.settings-rail a.is-current {
-    color: var(--text-primary);
-    border-left-color: var(--accent-primary);
-}
-
+/* Settings pages */
 .settings-body {
     min-width: 0;
 }
@@ -799,16 +757,13 @@
     font-size: 0.8125rem;
 }
 
-/* Reference tables (the measured-pipelines bench block) */
-.bench__table,
+/* Processor and worker tables */
 .pools__table {
     width: 100%;
     border-collapse: collapse;
     font-size: 0.8125rem;
 }
 
-.bench__table th,
-.bench__table td,
 .pools__table th,
 .pools__table td {
     padding: 0.55rem 0.6rem;
@@ -817,15 +772,12 @@
     text-align: left;
 }
 
-.bench__table th,
 .pools__table th {
     color: var(--text-secondary);
     font-weight: 500;
     white-space: nowrap;
 }
 
-.bench__table td.num,
-.bench__table th.num,
 .pools__table td.num,
 .pools__table th.num {
     text-align: right;
@@ -901,53 +853,7 @@
     color: var(--accent-secondary);
 }
 
-/* Bench details */
-.bench {
-    margin-top: 1.25rem;
-    border-top: 1px dashed var(--border-subtle);
-    padding-top: 0.75rem;
-}
-
-.bench summary {
-    cursor: pointer;
-    color: var(--accent-primary);
-    font-size: 0.875rem;
-}
-
-.bench .form-hint {
-    max-width: 70ch;
-}
-
-.bench__table td:nth-child(2) {
-    min-width: 16rem;
-}
-
 @media (max-width: 900px) {
-    .settings-layout {
-        grid-template-columns: minmax(0, 1fr);
-        gap: 1rem;
-    }
-
-    .settings-rail {
-        position: static;
-        flex-direction: row;
-        overflow-x: auto;
-        gap: 0.25rem;
-        padding-bottom: 0.5rem;
-        border-bottom: 1px solid var(--border-subtle);
-    }
-
-    .settings-rail a {
-        border-left: 0;
-        border-bottom: 2px solid transparent;
-        border-radius: 0;
-        white-space: nowrap;
-    }
-
-    .settings-rail a.is-current {
-        border-bottom-color: var(--accent-primary);
-    }
-
     .field {
         grid-template-columns: minmax(0, 1fr);
         gap: 0.35rem;
@@ -1679,6 +1585,12 @@ details[open] > .bench-res__summary::before {
     margin-bottom: 0;
 }
 
+/* A first estimate: a rough rate, never a result (no Apply). */
+.bench-res--estimate {
+    margin-bottom: 0;
+    color: var(--text-secondary);
+}
+
 .bench-res__machines {
     list-style: none;
     margin: 0;
@@ -2289,6 +2201,7 @@ details[open] > .bench-res__summary::before {
 
 /* The running version, quiet, at the foot of every tab */
 .admin-version {
+    grid-column: 1 / -1;
     padding: 1.5rem 0 1rem;
     text-align: center;
     font-size: 0.75rem;
@@ -2327,15 +2240,590 @@ details[open] > .bench-res__summary::before {
 #storage-problems .alert { margin-bottom: 0.75rem; }
 
 /* Classes such as .btn set display, which beats the hidden attribute. */
-#storage-tab [hidden] { display: none !important; }
+#overview-tab [hidden] { display: none !important; }
 
 /* Storage → Local folder: the path, Browse… and the folder browser (this computer only). */
-.fs-row { display: flex; gap: 0.5rem; }
-.fs-row .form-input { flex: 1; min-width: 0; }
-.fs-picker { margin-top: 0.75rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 0.5rem; }
-.fs-picker__path { font-size: 0.8125rem; color: var(--text-secondary); word-break: break-all; margin: 0 0 0.5rem; }
-.fs-picker__list { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; }
-.fs-picker__item { width: 100%; text-align: left; background: none; border: 0; color: var(--text-primary); padding: 0.35rem 0.5rem; cursor: pointer; font-size: 0.875rem; border-radius: var(--radius-sm, 4px); }
-.fs-picker__item:hover, .fs-picker__item:focus-visible { background: var(--bg-hover); }
-.fs-picker__empty { padding: 0.35rem 0.5rem; font-size: 0.875rem; color: var(--text-muted); }
-.fs-picker__actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 0.5rem; }
+
+/* Until /status says whether this Bunko hosts readers, no tab shows: the panel
+   never flashes the nine tabs of a hosting install on one that hosts none. */
+.admin-container[data-mode="pending"] .tabs,
+.admin-container[data-mode="pending"] .admin-main {
+    visibility: hidden;
+}
+
+/* `hidden` hides, whatever display a class gives (.field is a grid, .card a block):
+   the OCR and Queue sections move between these tabs with the panel's mode. */
+#settings-tab [hidden], #status-tab [hidden] { display: none !important; }
+
+.ocr-preset-mount:empty {
+    display: none;
+}
+
+/* ---- OCR presets (presets.js) ---- */
+.presets {
+    margin: 0.25rem 0 1.25rem;
+}
+
+.presets__title {
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin: 0 0 0.25rem;
+}
+
+.presets .preset-timing {
+    margin: .65rem 0 1rem;
+}
+
+.presets__cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+    gap: 0.5rem;
+}
+
+.preset-cost {
+    margin-top: .3rem;
+    color: var(--text-primary);
+    font-weight: 600;
+    font-size: .9rem;
+}
+
+.preset-cost--none {
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+
+.preset-details { margin-top: .75rem; }
+.preset-details summary { cursor: pointer; }
+.preset-details section { margin: .8rem 0; }
+
+.preset-card {
+    height: 100%;
+}
+
+.preset-card--off {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.preset-card__layers {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    margin-top: 0.3rem;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    min-width: 0;
+}
+
+/* A layer of a preset card: name and rate on one line, licence badges under them. */
+.preset-layer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 0.5rem;
+    row-gap: 0.1rem;
+    align-items: baseline;
+    min-width: 0;
+}
+
+.preset-layer__name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.preset-layer__rate {
+    justify-self: end;
+    white-space: nowrap;
+}
+
+.preset-layer__chips {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+
+.preset-layer .chip {
+    font-size: 0.625rem;
+    padding: 0 0.35rem;
+}
+
+.preset-layer__rate,
+.preset-dim {
+    color: var(--text-muted);
+    font-family: var(--font-sans, inherit);
+    font-size: 0.75rem;
+}
+
+.preset-card__why {
+    display: block;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+/* The saved settings changed in another tab: beside Save models. */
+.gen-conflict {
+    margin: 0.5rem 0 0;
+    font-size: 0.8125rem;
+    color: var(--warning);
+}
+
+.gen-conflict[hidden] {
+    display: none;
+}
+
+.preset-warn {
+    display: block;
+    font-size: 0.75rem;
+    color: var(--warning);
+}
+
+.preset-warn::before {
+    content: "Memory: ";
+    font-weight: 600;
+}
+
+.chip--nc {
+    background: var(--accent-secondary-muted);
+    color: var(--accent-secondary);
+}
+
+.presets__panel:not(:empty) {
+    margin-top: 0.75rem;
+}
+
+.preset-preview {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.75rem 0.9rem;
+    max-width: 56rem;
+}
+
+.preset-preview__h {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin: 0.6rem 0 0.2rem;
+}
+
+.preset-preview__list,
+.preset-status__list {
+    margin: 0;
+    padding-left: 1.25rem;
+    font-size: 0.8125rem;
+    color: var(--text-primary);
+}
+
+.preset-preview__list li,
+.preset-status__list li {
+    margin: 0.15rem 0;
+}
+
+.preset-preview__primary {
+    margin: 0.4rem 0;
+}
+
+.preset-preview__primary p {
+    margin: 0 0 0.4rem;
+}
+
+.preset-preview .gen-actions {
+    margin-top: 0.6rem;
+}
+
+.preset-status__list { padding: 0; }
+.preset-status__item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-block: .85rem;
+    border-top: 1px solid var(--border-default);
+    overflow-wrap: anywhere;
+    align-items: center;
+    gap: 0.2rem 0.75rem;
+}
+
+.preset-status__name { font-size: 1rem; font-weight: 600; }
+.preset-status__list .preset-status__item { font-size: .92rem; }
+.preset-status__state, .preset-status__item .preset-rate { grid-column: 1; }
+.preset-status__bench { grid-column: 2; grid-row: 1 / 4; max-width: 16rem; }
+.preset-status > summary { padding: 0; }
+.preset-status > p { margin: .75rem 0; }
+@media (max-width: 640px) {
+    .preset-status__item { grid-template-columns: minmax(0, 1fr); }
+    .preset-status__bench { grid-column: 1; grid-row: auto; max-width: none; margin-top: .5rem; }
+}
+
+.preset-status__state {
+    color: var(--text-secondary);
+    min-width: 7rem;
+}
+
+.preset-rate {
+    font-variant-numeric: tabular-nums;
+}
+
+.preset-status__bench {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.5rem;
+}
+
+.preset-bench {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+}
+
+.preset-bench__note {
+    flex-basis: 100%;
+    max-width: 60ch;
+}
+
+.preset-status__item .preset-warn {
+    flex-basis: 100%;
+}
+
+.gen__rate {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    margin: 0.15rem 0 0;
+}
+
+.bench-run__phase {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    max-width: 70ch;
+    margin: 0.2rem 0 0;
+}
+
+/* The generations editor: Custom, folded away while a preset is active. */
+.gen-custom {
+    margin: 0.5rem 0 0.75rem;
+}
+
+.gen-custom__summary {
+    cursor: pointer;
+    color: var(--accent-primary);
+    font-size: 0.875rem;
+    margin-bottom: 0.5rem;
+}
+
+/* Add generation: the recipes. */
+.gen-add {
+    position: relative;
+    display: inline-block;
+}
+
+.gen-add__menu {
+    position: absolute;
+    z-index: 20;
+    top: calc(100% + 0.25rem);
+    left: 0;
+    width: min(28rem, 80vw);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-elevated, var(--bg-secondary));
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    padding: 0.25rem;
+}
+
+.gen-add__menu[hidden] {
+    display: none;
+}
+
+.gen-add__item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-radius: var(--radius-sm);
+    padding: 0.45rem 0.6rem;
+    color: var(--text-primary);
+    cursor: pointer;
+    font: inherit;
+}
+
+.gen-add__item:hover:not([disabled]),
+.gen-add__item:focus-visible {
+    background: var(--bg-hover);
+}
+
+.gen-add__item[disabled] {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.gen-add__label {
+    font-size: 0.875rem;
+    font-weight: 600;
+}
+
+.gen-add__blurb {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
+/* Without readers, rarely needed blocks fold away; with readers every fold is open
+   and its summary hidden, so that layout reads as it did. */
+.own-fold__summary {
+    cursor: pointer;
+    color: var(--accent-primary);
+    font-size: 0.875rem;
+    margin: 0.5rem 0;
+}
+
+.admin-container[data-mode="hosting"] .own-fold > .own-fold__summary {
+    display: none;
+}
+
+.card-fold__summary {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+}
+
+.card-fold__summary .settings-section__title {
+    margin: 0;
+}
+
+.card-fold[open] > .card-fold__summary {
+    margin-bottom: 0.75rem;
+}
+
+.admin-container[data-mode="hosting"] .card-fold__summary {
+    list-style: none;
+    pointer-events: none;
+}
+
+.admin-container[data-mode="hosting"] .card-fold__summary::-webkit-details-marker {
+    display: none;
+}
+
+.fold-badge {
+    font-size: 0.6875rem;
+    padding: 0.1rem 0.45rem;
+    border-radius: 9999px;
+    background: var(--accent-secondary-muted);
+    color: var(--warning);
+}
+
+.admin-container .form-hint, .admin-container .choice__desc { color: #bdc8c6; font-size: .92rem; line-height: 1.5; }
+.fold-tech > summary { cursor: pointer; color: #91dacb; font-weight: 600; padding-block: .65rem; }
+.fold-tech:has(#st-store-row[hidden]) { display: none; }
+.library-activity {
+    padding: 1rem 1.2rem;
+    margin-block: .75rem 1rem;
+    background: var(--accent-primary-muted);
+    border-radius: var(--radius-md);
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+}
+.admin-container .tabs .tab:not(.active) { color: var(--text-secondary); }
+.library-activity strong { color: #98e4d2; font-size: 1.1rem; }
+.activity-recent { color: #bdc8c6; font-size: .92rem; }
+.activity-progress { width: 100%; accent-color: #82d8c3; }
+.admin-container .status-card[hidden] { display: none; }
+
+#settings-tab .settings-section { border: 0; padding: 0; min-width: 0; }
+#settings-tab .settings-section__header h3 { font-size: 1.35rem; }
+#settings-tab .settings-section__header p { max-width: 70ch; font-size: .95rem; line-height: 1.5; }
+#settings-tab .settings-section__footer { flex-wrap: wrap; padding: 1rem 0; }
+.settings-subtitle { margin: 1rem 0 0; padding: 1.25rem 0 .4rem; border-top: 1px solid var(--border-default); }
+#settings-processors .processors-box { margin-top: .75rem; }
+#settings-tab .field { border-top-style: solid; }
+#settings-tab .field__label { font-weight: 600; }
+#settings-tab .presets__cards { gap: .75rem; }
+#settings-tab .preset-details, .preset-status, #gen-custom {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: .85rem 1rem;
+}
+#settings-tab .preset-details > summary, #gen-custom > summary { color: #98e4d2; font-weight: 600; }
+
+/* Library workspace */
+.admin-container {
+    --bg-secondary: #212929;
+    --bg-tertiary: #2a3333;
+    --bg-hover: #303e3d;
+    --border-default: #41504e;
+    --border-subtle: #34403f;
+    --text-secondary: #bdcac8;
+    display: grid;
+    grid-template-columns: 14rem minmax(0, 1fr);
+    gap: clamp(1.5rem, 3vw, 3rem);
+    max-width: 1280px;
+    align-items: start;
+    padding-block: 2rem;
+}
+body { background: #171c1d; }
+.admin-container [hidden], .admin-container .filtered, [data-mode="own"] .hosted-only,
+.admin-container .menu-picker { display: none !important; }
+.admin-container:has(.tabs[hidden]), .admin-container:has(.admin-main > .card) { display: block; }
+.admin-main { margin: 0; min-width: 0; }
+.admin-container .tabs {
+    position: sticky;
+    top: 4.75rem;
+    max-height: calc(100dvh - 5.5rem);
+    display: block;
+    overflow: auto;
+    scrollbar-width: thin;
+    padding: .3rem .65rem .7rem .25rem;
+    margin: 0;
+    border: none;
+}
+.menu-group h2 {
+    margin: 1.25rem 0 .4rem .75rem;
+    font-size: .73rem;
+    text-transform: uppercase;
+    letter-spacing: .11em;
+    color: #9daead;
+}
+#menu-search { padding: .65rem .8rem; background: #202727; }
+#menu-empty { padding: 1rem .5rem; color: var(--text-secondary); }
+.admin-container .tab {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: .7rem;
+    border: none;
+    border-radius: .55rem;
+    margin: 0;
+    padding: .63rem .75rem;
+    font-size: .94rem;
+    text-align: left;
+    white-space: normal;
+}
+.admin-container .tab:hover, .task-links button:hover { background: var(--bg-hover); }
+.admin-container .tab.active { background: #20453f; color: #a5f3dd; font-weight: 600; }
+.admin-container :is(button, summary, a):focus-visible { outline: 2px solid #9be9cf; outline-offset: 1px; }
+.admin-main .toolbar { margin: 0 0 1rem; gap: .75rem; flex-wrap: wrap; }
+.admin-main .toolbar__title, #settings-tab .settings-section__header h3 {
+    font-size: clamp(1.5rem, 2.6vw, 1.9rem);
+    line-height: 1.25;
+    letter-spacing: -.025em;
+    font-weight: 650;
+}
+.page-guide, #settings-tab .settings-section__header p {
+    color: var(--text-secondary);
+    line-height: 1.55;
+    margin: .5rem 0 1.5rem;
+    max-width: 68ch;
+    font-size: 1rem;
+}
+.overview {
+    background: linear-gradient(115deg, #1e3a39, #20302f);
+    border: 1px solid #385b54;
+    border-radius: 1rem;
+    padding: clamp(1.1rem, 3vw, 2rem);
+    display: flow-root;
+}
+.books { float: right; width: 22%; margin: .75rem 0 1rem 1rem; }
+.overview h3 { font-size: 1.15rem; margin: 0; }
+.overview .library-activity { background: transparent; padding: 0; }
+.overview .activity-progress { max-width: 65%; }
+.task-links { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0 1.5rem; }
+.task-links button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    flex: 1 1 12rem;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-default);
+    padding: 1rem;
+    border-radius: .7rem;
+    color: var(--text-primary);
+    font: inherit;
+    font-weight: 500;
+    font-size: .94rem;
+    text-align: left;
+    cursor: pointer;
+}
+.task-links button::after { content: '→'; color: #8cddc7; }
+.inline-link { border: 0; font: inherit; background: none; color: #98e4d2; cursor: pointer; text-decoration: underline; }
+#machine-ocr .check {
+    background: var(--bg-tertiary);
+    padding: 1rem;
+    border-radius: .6rem;
+    margin: 1rem 0 .65rem;
+}
+.admin-container input[type=checkbox] { accent-color: #7fd8ba; width: 1.1rem; height: 1.1rem; flex-shrink: 0; }
+.admin-main .card { border-radius: .85rem; padding: clamp(1rem, 2vw, 1.5rem); }
+.admin-main .card h3 { font-size: 1.1rem; }
+.admin-main .list-search { max-width: 28rem; margin-bottom: 1rem; }
+.admin-main .remove-action { color: #ffaea8; }
+.admin-main .table :is(td, th) { overflow-wrap: anywhere; }
+#processors-add ol { padding-left: 1.35rem; }
+#processors-add li { margin-bottom: .55rem; overflow-wrap: anywhere; }
+#settings-tab .field { padding: 1.2rem 0; }
+#settings-tab .field__label { font-size: 1rem; }
+#settings-tab .settings-section__footer { justify-content: flex-start; }
+#settings-tab .form-select { max-width: 100%; }
+#settings-tab .settings-section:not(#settings-ocr, #settings-processors) > .field {
+    padding-inline: 1.2rem;
+    background: var(--bg-secondary);
+}
+#settings-tab .field:first-of-type { border-radius: .75rem .75rem 0 0; }
+#settings-tab .settings-section__footer {
+    background: var(--bg-secondary);
+    border-radius: 0 0 .75rem .75rem;
+    padding: 1rem 1.2rem;
+    margin: 0 0 1.25rem;
+}
+@media (max-width: 900px) {
+    .admin-container { display: block; padding: 1rem; }
+    .admin-container .tabs { position: static; margin: 0 0 1.3rem; padding: 0; overflow: visible; }
+    .admin-container .menu-list { display: none; }
+    .admin-container .menu-picker {
+        display: flex !important;
+        align-items: center;
+        gap: 1rem;
+        white-space: nowrap;
+        color: var(--text-secondary);
+    }
+    .menu-picker select { min-width: 0; font-size: 1rem; color: #a5f3dd; }
+    .task-links { gap: .5rem; }
+    .task-links button { padding: .75rem 1rem; }
+    .admin-main .form-input, .admin-main .form-select { font-size: 1rem; }
+    #settings-tab .settings-section:not(#settings-ocr, #settings-processors) > .field { padding: 1rem; }
+}
+@media (max-width: 1100px) {
+    #audit-table colgroup { display: none; }
+    :is(#users-table, #invites-table, #audit-table) { display: block; min-width: 0; }
+    :is(#users-table, #invites-table, #audit-table) thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+    :is(#users-table, #invites-table, #audit-table) tbody { display: block; }
+    :is(#users-table, #invites-table, #audit-table) tr { display: block; padding: .75rem; border-bottom: 1px solid var(--border-default); }
+    :is(#users-table, #invites-table, #audit-table) td { display: flex; padding: .35rem; border: 0; white-space: normal; }
+    :is(#users-table, #invites-table, #audit-table) td[data-label]::before { content: attr(data-label); flex: 0 0 6rem; color: var(--text-secondary); }
+}
+
+.admin-main a:not(.btn) { color: #9ee5d3; }
+.admin-container input::placeholder { color: #a1afae; opacity: 1; }
+.admin-container input[type=radio] { accent-color: #7fd8ba; }
+.admin-container .btn--sm, .modal .btn { min-height: 2.3rem; font-size: .9rem; }
+.admin-container .kv, .admin-container .table td { font-size: .93rem; }
+#settings-tab .settings-section__header + .field:not([hidden]),
+#queue-visibility[hidden] + .field, #settings-tab .settings-subtitle + .field {
+    border-radius: .75rem .75rem 0 0;
+    border-top: 0;
+}
+.modal-overlay { padding: 1rem; background: #090f10c9; }
+.modal-overlay .modal { max-width: 29rem; background: #212929; border-color: #41504e; }
+.modal-overlay .modal__title { font-size: 1.35rem; }
+.modal-overlay .form-hint { color: #bdcac8; font-size: .92rem; line-height: 1.5; }
+.modal-overlay .modal__footer { flex-wrap: wrap; }
+@media (max-width: 600px) {
+    .admin-container .btn, .modal .btn { min-height: 2.75rem; }
+    .admin-container .actions .btn { flex: 1 1 42%; width: auto; }
+    .admin-container .actions .btn--primary { flex-basis: 100%; order: -1; }
+}

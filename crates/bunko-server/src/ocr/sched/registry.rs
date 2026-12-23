@@ -337,6 +337,7 @@ impl Scheduler {
 
     /// `POST /_processor/register` (spec remote-processors §5.2, protocol v3).
     pub fn register(&mut self, input: RegisterInput) -> RegisterOutcome {
+        self.run_order_changed();
         let refuse = |status: u16, error: String| RegisterOutcome::Refused {
             status,
             body: json!({"error": error}),
@@ -506,6 +507,15 @@ impl Scheduler {
             update: None,
         };
         self.public_names.assign(&name, public_name.as_deref());
+        // A processor back as another machine (an upgrade, another card) has its failed
+        // automatic benchmarks asked for again at once; one back unchanged waits out
+        // their backoff.
+        let before = self.profiles.load(&name);
+        if before.get("host") != Some(&host_value) || before.get("catalog") != Some(&catalog_value)
+        {
+            let profile = crate::ocr::profiles::profile_key(&name).to_string();
+            self.autobench.failed.retain(|(p, _), _| *p != profile);
+        }
         self.profiles
             .set_identity(&name, &host_value, &catalog_value);
         self.machines.insert(pid.clone(), machine);
@@ -526,10 +536,15 @@ impl Scheduler {
             "Processor {name} registered ({pid}){}{}{}",
             match &pause {
                 Some(a) if a.is_installing() => {
-                    "; it is still installing its OCR backend (no work until that is done)"
+                    "; it is still installing its OCR backend (no work until that is done)".into()
                 }
-                Some(_) => "; it is paused by its owner",
-                None => "",
+                Some(a) => match a.no_ocr_reason() {
+                    Some(why) => {
+                        format!("; its OCR does not start (no work until it does): {why}")
+                    }
+                    None => "; it is paused by its owner".into(),
+                },
+                None => String::new(),
             },
             match &version_mismatch {
                 Some(v) if v.library_newer() => format!(
@@ -559,14 +574,18 @@ impl Scheduler {
         })
     }
 
-    /// The engines (with their precision modes) of the enabled generations, once each:
-    /// what a registering processor downloads models for.
+    /// The engines (with their precision modes and any detector other than the default)
+    /// of the enabled generations, once each: what a registering processor downloads
+    /// models for.
     fn wanted_engines(&self) -> Vec<bunko_proto::EngineWant> {
         let mut out: Vec<bunko_proto::EngineWant> = Vec::new();
         for g in self.settings.rows.iter().filter(|g| g.runnable()) {
+            let detector = g.effective_detector();
             let want = bunko_proto::EngineWant {
                 engine: g.engine.clone(),
                 precision: g.precision.clone(),
+                detector: (detector != bunko_core::engines::DEFAULT_DETECTOR)
+                    .then(|| detector.to_string()),
             };
             if !out.contains(&want) {
                 out.push(want);
@@ -582,6 +601,7 @@ impl Scheduler {
         username: &str,
         ops: mpsc::UnboundedSender<Op>,
     ) -> Result<(), super::SocketRefusal> {
+        self.run_order_changed();
         let Some(m) = self.machines.get(pid) else {
             return Err(SocketRefusal {
                 status: 404,
@@ -635,6 +655,7 @@ impl Scheduler {
     /// With local processing off (turned off while it was starting) it is not taken:
     /// dropping its link ends it.
     pub fn local_up(&mut self, ops: mpsc::UnboundedSender<Op>, catalog: Catalog, host: HostInfo) {
+        self.run_order_changed();
         if !self.settings.local_processing {
             self.log(
                 "This server's OCR came up after local processing was turned off: stopped again",
@@ -771,6 +792,7 @@ impl Scheduler {
     /// claim of that machine not being installed goes back unrecorded and is offered
     /// again this scan; its sessions end blaming nobody; its breaker goes.
     pub fn drop_processor(&mut self, pid: &str, reason: &str) {
+        self.run_order_changed();
         let Some(machine) = self.machines.shift_remove(pid) else {
             return;
         };
@@ -959,6 +981,7 @@ impl Scheduler {
 
     /// A `catalog` event: what the processor can run changed (models downloaded).
     pub fn catalog_changed(&mut self, pid: &str, catalog: Catalog) {
+        self.run_order_changed();
         let name;
         let value = serde_json::to_value(&catalog).unwrap_or(json!({}));
         if let Some(m) = self.machines.get_mut(pid) {

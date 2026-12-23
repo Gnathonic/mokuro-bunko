@@ -40,6 +40,23 @@ fn basic(user: &str) -> String {
     )
 }
 
+/// The tables are keyed by the wall clock's hour and UTC day, and a test's rows are
+/// read back as if all its requests had one key. Starting within `HOUR_MARGIN_S` of
+/// the next hour (every UTC midnight is one) waits for it to pass, so the whole test
+/// runs inside one hour and one day. The slowest test takes a few seconds under load.
+fn start_inside_one_hour() {
+    const HOUR_MARGIN_S: u64 = 15;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let into_hour = std::time::Duration::from_secs(now.as_secs() % 3600)
+        + std::time::Duration::from_nanos(u64::from(now.subsec_nanos()));
+    let hour = std::time::Duration::from_secs(3600);
+    if into_hour + std::time::Duration::from_secs(HOUR_MARGIN_S) >= hour {
+        std::thread::sleep(hour - into_hour + std::time::Duration::from_millis(200));
+    }
+}
+
 fn volume_bytes() -> Vec<u8> {
     (0..SIZE).map(|i| (i % 251) as u8).collect()
 }
@@ -55,6 +72,7 @@ impl Env {
 
     /// `prepare` runs on the storage folder before the server opens it.
     fn prepared(edit: impl FnOnce(&mut Config), prepare: impl FnOnce(&std::path::Path)) -> Env {
+        start_inside_one_hour();
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("storage");
         std::fs::create_dir_all(storage.join("library/series")).unwrap();
@@ -68,6 +86,9 @@ impl Env {
         let config_path = dir.path().join("config.yaml");
         let opts = ServeOptions::default();
         let services = Services::new(config, Some(config_path), &opts).unwrap();
+        // As `serve` does: without the scheduler an archive PUT waits out a 1 s deadline
+        // and the settings page the OCR admin's 10 s one.
+        services.ocr.start(services.stop.child_token());
         for (name, role) in [
             ("reader", Role::Registered),
             ("uploader", Role::Uploader),
@@ -1716,60 +1737,51 @@ async fn a_damaged_file_is_moved_aside_and_a_new_one_made() {
     );
 }
 
-/// A damaged file moved aside holds raw IPs and the salt: the upkeep deletes it (and
-/// its `-wal` and `-shm`) once it was moved aside `retention.ip_days` (30) ago, and
-/// touches nothing else.
+/// Nothing beside the database is the upkeep's to delete, whatever it is called and
+/// however old it is: a file moved aside may be the owner's, and stays until they delete it.
 #[tokio::test]
-async fn moved_aside_files_go_after_the_ip_retention() {
+async fn files_moved_aside_are_never_deleted() {
     let now = bunko_server::analytics::now_s();
-    let (old, young) = (now - 31 * 86400, now - 29 * 86400);
-    let gone = [
+    let old = now - 400 * 86400;
+    let names = [
         format!("analytics.sqlite.broken-{old}"),
         format!("analytics.sqlite.broken-{old}-wal"),
         format!("analytics.sqlite.broken-{old}-shm"),
         format!("analytics.sqlite.broken-{old}-1"),
         format!("analytics.sqlite.broken-{old}-1-wal"),
-    ];
-    let kept = [
-        format!("analytics.sqlite.broken-{young}"),
-        format!("analytics.sqlite.broken-{young}-shm"),
+        // Names no move gives.
         format!("analytics.sqlite.broken-{old}.txt"),
         format!("analytics.sqlite.broken-{old}-x"),
+        format!("analytics.sqlite.broken-{old}-01"),
+        "analytics.sqlite.broken-5".to_string(),
         format!("mokuro.db.broken-{old}"),
     ];
+    // At the database's path: something that is no database.
+    let mine = b"not a database at all\n".repeat(500);
     let env = Env::prepared(
-        |_| {},
+        |c| c.analytics.retention.ip_days = 1,
         |storage| {
-            for n in gone.iter().chain(&kept) {
-                std::fs::write(storage.join(n), b"raw IPs").unwrap();
+            for n in &names {
+                std::fs::write(storage.join(n), format!("bytes of {n}")).unwrap();
             }
+            std::fs::write(storage.join("analytics.sqlite"), &mine).unwrap();
         },
     );
-    env.services.analytics.maintain_at(now).await.unwrap();
-    for n in &gone {
-        assert!(!env.storage.join(n).exists(), "{n} is deleted");
+    let analytics = &env.services.analytics;
+    assert!(analytics.db().path().is_some(), "a new file is in use");
+    for days in [0, 2, 40, 800] {
+        analytics.maintain_at(now + days * 86400).await.unwrap();
     }
-    for n in &kept {
-        assert!(env.storage.join(n).exists(), "{n} is kept");
+    for n in &names {
+        let bytes = std::fs::read(env.storage.join(n)).unwrap();
+        assert_eq!(bytes, format!("bytes of {n}").into_bytes(), "{n}");
     }
-    assert!(env.storage.join("analytics.sqlite").exists());
-    // The younger one goes once it is as old.
-    env.services
-        .analytics
-        .maintain_at(now + 2 * 86400)
-        .await
-        .unwrap();
-    assert!(
-        !env.storage
-            .join(format!("analytics.sqlite.broken-{young}"))
-            .exists()
-    );
-    assert!(
-        !env.storage
-            .join(format!("analytics.sqlite.broken-{young}-shm"))
-            .exists()
-    );
-    assert!(env.storage.join("analytics.sqlite").exists());
+    let moved: Vec<_> = bunko_server::analytics::moved_aside(&env.storage.join("mokuro.db"))
+        .into_iter()
+        .filter(|m| std::fs::read(&m.path).unwrap() == mine)
+        .collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(*moved[0].size.as_ref().unwrap(), mine.len() as u64);
 }
 
 /// A settings change whose save fails changes nothing: the config, the settings view

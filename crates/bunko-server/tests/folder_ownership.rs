@@ -89,6 +89,8 @@ impl Env {
         config.ocr.local_processing = false;
         let opts = ServeOptions::default();
         let services = Services::new(config, None, &opts).unwrap();
+        // As `serve` does: without the scheduler every archive PUT waits out a 1 s deadline.
+        services.ocr.start(services.stop.child_token());
         for (name, role) in [
             ("alice", Role::Uploader),
             ("bob", Role::Uploader),
@@ -130,8 +132,11 @@ impl Env {
             .method(method)
             .uri(uri)
             .header("host", "localhost:8080")
-            .header("authorization", basic(user))
             .header("content-length", body.len().to_string());
+        // No account: an anonymous request.
+        if !user.is_empty() {
+            b = b.header("authorization", basic(user));
+        }
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
@@ -827,4 +832,159 @@ async fn control_files_are_recognised_in_every_spelling_the_fold_joins() {
         assert!(doc.get("fake").is_none(), "GET {name:?}: {doc}");
         assert!(doc.get("volumes").is_some(), "GET {name:?}: {doc}");
     }
+}
+
+/// A library's marker file is Bunko's own: a request that reads it, in any folder and any
+/// spelling the filename fold joins, a COPY or MOVE from it and an OPTIONS get what a
+/// file that is not there gets, for every account, and no listing shows it. A write of it
+/// is refused, and the stored file stays as it is.
+#[tokio::test]
+async fn the_marker_file_answers_like_a_file_that_is_not_there() {
+    let marker = br#"{"kind":"mokuro-bunko","version":1}"#;
+    let spellings = [
+        ".mokuro-bunko.json",
+        ".MOKURO-BUNKO.JSON",
+        ".Mokuro-Bunko.j\u{17F}on",
+        ".mokuro-bunko\u{200B}.json",
+        "%2Emokuro%2Dbunko.json",
+        "./.mokuro-bunko.json",
+    ];
+    let copy = ".mokuro-bunko.sync-conflict-20260101-101010-ABCDEFG.json";
+    // The folder it is in, the names on disk (one file where the disk folds case) and
+    // the names asked for.
+    let cases: [(&str, &[&str], &[&str]); 5] = [
+        ("", &[".mokuro-bunko.json"], &spellings),
+        ("", &[".MOKURO-BUNKO.JSON"], &spellings),
+        (
+            "",
+            &[".mokuro-bunko.json", ".Mokuro-Bunko.json"],
+            &spellings,
+        ),
+        ("Old/mokuro-reader/", &[".mokuro-bunko.json"], &spellings),
+        ("", &[copy], &[copy]),
+    ];
+    for (folder, stored, asked) in cases {
+        let env = Env::new();
+        std::fs::create_dir_all(env.lib("S")).unwrap();
+        std::fs::write(env.lib("S/V.cbz"), cbz(1)).unwrap();
+        std::fs::create_dir_all(env.lib(folder)).unwrap();
+        std::fs::write(env.lib(&format!("{folder}other.json")), b"{}").unwrap();
+        for name in stored {
+            std::fs::write(env.lib(&format!("{folder}{name}")), marker).unwrap();
+        }
+        let there = names(&env.lib(folder));
+        let onto = [(
+            "destination",
+            "http://localhost:8080/mokuro-reader/new.json",
+        )];
+        let requests: [(&str, &[(&str, &str)]); 9] = [
+            ("GET", &[]),
+            ("GET", &[("range", "bytes=0-3")]),
+            ("HEAD", &[]),
+            ("PROPFIND", &[("depth", "0")]),
+            ("PROPFIND", &[("depth", "1")]),
+            ("PROPFIND", &[]),
+            ("OPTIONS", &[]),
+            ("COPY", &onto),
+            ("MOVE", &onto),
+        ];
+        for user in ["", "reader", "bob", "editor"] {
+            for name in asked {
+                for (method, headers) in requests {
+                    let ask = |name: String| {
+                        let env = &env;
+                        async move {
+                            let path = format!("/mokuro-reader/{folder}{name}");
+                            env.send(user, method, &path, headers, Vec::new()).await
+                        }
+                    };
+                    let got = ask(name.to_string()).await;
+                    // The same request for a name nothing has.
+                    let none = ask(name.replace("unko", "unk0").replace("UNKO", "UNK0")).await;
+                    let what = format!("{user:?} {method} {folder}{name:?} ({stored:?} stored)");
+                    assert_eq!(got.status, none.status, "{what}: {}", got.text());
+                    assert_eq!(
+                        got.text(),
+                        none.text().replace("unk0", "unko").replace("UNK0", "UNKO"),
+                        "{what}"
+                    );
+                    if matches!(method, "GET" | "HEAD" | "PROPFIND") {
+                        assert_eq!(got.status, 404, "{what}");
+                    }
+                }
+            }
+            for path in ["/", "/mokuro-reader", &format!("/mokuro-reader/{folder}")] {
+                for depth in ["0", "1", "infinity"] {
+                    let r = env
+                        .send(user, "PROPFIND", path, &[("depth", depth)], Vec::new())
+                        .await;
+                    assert_eq!(r.status, 207, "{user:?} {path} {depth}: {}", r.text());
+                    let listing = r.text().to_lowercase();
+                    assert!(
+                        !listing.contains(".mokuro-bunko"),
+                        "{user:?} {path} {listing}"
+                    );
+                    if depth == "infinity" {
+                        assert!(listing.contains("other.json"), "{listing}");
+                    }
+                }
+            }
+        }
+        for method in ["PUT", "DELETE", "MKCOL", "PROPPATCH", "LOCK"] {
+            for user in ["bob", "editor"] {
+                let path = format!("/mokuro-reader/{folder}{}", asked[0]);
+                let r = env.send(user, method, &path, &[], Vec::new()).await;
+                assert_eq!(r.status, 403, "{user} {method} {path}: {}", r.text());
+            }
+        }
+        assert_eq!(names(&env.lib(folder)), there);
+        for name in stored {
+            let kept = std::fs::read(env.lib(&format!("{folder}{name}"))).unwrap();
+            assert_eq!(kept, marker);
+        }
+    }
+}
+
+/// A folder with a marker file in it is copied, moved and deleted like any other, and the
+/// file is found in none of the places.
+#[tokio::test]
+async fn a_folder_with_a_marker_file_in_it_is_copied_moved_and_deleted() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("Old")).unwrap();
+    std::fs::write(env.lib("Old/other.json"), b"{}").unwrap();
+    std::fs::write(env.lib("Old/.mokuro-bunko.json"), b"{}").unwrap();
+    for (method, to) in [("COPY", "Copy"), ("MOVE", "Moved")] {
+        let to = format!("http://localhost:8080/mokuro-reader/{to}");
+        let headers = [("destination", to.as_str())];
+        let r = env
+            .send("editor", method, "/mokuro-reader/Old", &headers, Vec::new())
+            .await;
+        assert_eq!(r.status, 201, "{method}: {}", r.text());
+    }
+    assert_eq!(names(&env.lib("")), ["Copy", "Moved"]);
+    let r = env
+        .send(
+            "editor",
+            "PROPFIND",
+            "/mokuro-reader/",
+            &[("depth", "infinity")],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(
+        r.text().matches("other.json</D:href>").count(),
+        2,
+        "{}",
+        r.text()
+    );
+    assert!(!r.text().contains(".mokuro-bunko"), "{}", r.text());
+    for folder in ["Copy", "Moved"] {
+        let path = format!("/mokuro-reader/{folder}/.mokuro-bunko.json");
+        let r = env.send("editor", "GET", &path, &[], Vec::new()).await;
+        assert_eq!(r.status, 404, "{path}: {}", r.text());
+        let path = format!("/mokuro-reader/{folder}");
+        let r = env.send("editor", "DELETE", &path, &[], Vec::new()).await;
+        assert_eq!(r.status, 204, "{path}: {}", r.text());
+    }
+    assert!(names(&env.lib("")).is_empty());
 }

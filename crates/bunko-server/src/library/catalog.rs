@@ -7,6 +7,7 @@
 //! router. The volume manifest is the exception: it is always served, gated like a
 //! `GET` of the volume's `.cbz` ([`router`]).
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use axum::Router;
@@ -15,6 +16,7 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::get;
+use bunko_core::names::fold_name;
 use bunko_library::compat::normalize_volume_title_key;
 use bunko_library::manifest::{build_volume_manifest, damage_by_volume_title, with_ocr_sha256};
 use bunko_library::pyjson::{self, DumpOptions, JsonValue};
@@ -43,8 +45,13 @@ pub async fn catalog_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let raw_path = req.uri().path();
+    // Fast path: non-catalog requests without percent-encoding skip unquote allocation.
+    if !raw_path.starts_with("/catalog") && !raw_path.contains('%') {
+        return next.run(req).await;
+    }
     // PATH_INFO: the percent-decoded path.
-    let path = unquote(req.uri().path());
+    let path = unquote(raw_path);
     let method = req.method().clone();
     if !path.starts_with("/catalog") || (path == MANIFEST_PATH && method == Method::GET) {
         return next.run(req).await;
@@ -53,7 +60,7 @@ pub async fn catalog_middleware(
         return next.run(req).await;
     }
     if path == "/catalog" || path == "/catalog/" {
-        return serve_static("index.html");
+        return serve_static("index.html", req.headers());
     }
     if let Some(rest) = path.strip_prefix("/catalog/api/") {
         let rest = rest.to_owned();
@@ -67,13 +74,13 @@ pub async fn catalog_middleware(
         .await;
     }
     if let Some(file) = path.strip_prefix("/catalog/") {
-        return serve_static(file);
+        return serve_static(file, req.headers());
     }
     next.run(req).await
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    tokio::task::spawn_blocking(f).await.ok()
+    bunko_core::mem::spawn_blocking(f).await.ok()
 }
 
 fn internal_error() -> Response {
@@ -94,8 +101,9 @@ async fn handle_api(
         "/catalog/api/library" => {
             let headers = headers.clone();
             blocking(move || {
-                let body = list_library(&deps);
-                json_bytes(200, body.into_bytes(), Some(&headers), &[])
+                let (body, degraded) = list_library(&deps);
+                let cache = (!degraded).then_some(deps.runtime.library_gzip_cache());
+                util::json_bytes_cached_gzip(200, body.into_bytes(), Some(&headers), &[], cache)
             })
             .await
             .unwrap_or_else(internal_error)
@@ -105,7 +113,7 @@ async fn handle_api(
             json(200, &json!({ "reader_url": reader_url }))
         }
         "/catalog/api/ocr-status" => blocking(move || match active_progress(&deps) {
-            Some(progress) => json(200, &Value::Object(progress)),
+            Some(progress) => json(200, &reading_status(&progress)),
             None => json(200, &json!({ "active": false })),
         })
         .await
@@ -146,42 +154,51 @@ async fn handle_api(
 // /catalog/api/library
 // ---------------------------------------------------------------------------
 
+struct DisplayExtra {
+    titles: Map<String, Value>,
+    tag: Option<String>,
+}
+
 /// `_display_facts_by_series_key`: `titles` (non-empty object) and `tag` (non-blank)
-/// per series key.
-fn display_facts(deps: &LibraryDeps) -> std::collections::HashMap<String, Map<String, Value>> {
-    let rows = match deps.db.list_series_facts() {
+/// per series key. Returns `(map, degraded)` where `degraded` is true if the query failed.
+fn display_facts(deps: &LibraryDeps) -> (std::collections::HashMap<String, DisplayExtra>, bool) {
+    let rows = match deps.db.list_series_display_facts() {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "catalog: series facts unavailable");
-            return Default::default();
+            return (Default::default(), true);
         }
     };
-    let mut out = std::collections::HashMap::new();
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
-        let mut entry = Map::new();
-        if !row.titles.is_empty() {
-            entry.insert("titles".into(), Value::Object(row.titles));
-        }
-        if let Some(tag) = row.tag.filter(|t| !bunko_db::pyfmt::strip(t).is_empty()) {
-            entry.insert("tag".into(), Value::String(tag));
-        }
-        if !entry.is_empty() {
-            out.insert(row.series_key, entry);
+        let tag = row.tag.filter(|t| !bunko_db::pyfmt::strip(t).is_empty());
+        if !row.titles.is_empty() || tag.is_some() {
+            out.insert(
+                row.series_key,
+                DisplayExtra {
+                    titles: row.titles,
+                    tag,
+                },
+            );
         }
     }
-    out
+    (out, false)
 }
 
-fn community_by_key(deps: &LibraryDeps) -> std::collections::HashMap<String, Value> {
+fn community_by_key(
+    deps: &LibraryDeps,
+) -> (
+    std::collections::HashMap<String, bunko_db::CommunityDetails>,
+    bool,
+) {
     match deps.db.list_community_details() {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| {
-                let score = row.score.map_or(Value::Null, Value::from);
-                (row.series_key, json!({"score": score, "tags": row.tags, "genres": row.genres, "source": row.source}))
-            })
-            .collect(),
-        Err(_) => Default::default(),
+        Ok(rows) => (
+            rows.into_iter()
+                .map(|row| (row.series_key.clone(), row))
+                .collect(),
+            false,
+        ),
+        Err(_) => (Default::default(), true),
     }
 }
 
@@ -196,83 +213,169 @@ fn popular_ranks(deps: &LibraryDeps, names: &[&str]) -> Option<Vec<Option<u32>>>
     Some(crate::analytics::popular::ranks(&popular.counts(), names))
 }
 
-/// Add `popular_rank` to the series that have one.
-fn add_ranks(series: &mut [Value], ranks: Option<Vec<Option<u32>>>) {
-    let Some(ranks) = ranks else { return };
-    for (info, rank) in series.iter_mut().zip(ranks) {
-        if let (Value::Object(info), Some(rank)) = (info, rank) {
-            info.insert("popular_rank".into(), Value::from(rank));
-        }
+fn write_json_opt_str(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(s) => bunko_db::pyfmt::write_str(out, s, true),
+        None => out.push_str("null"),
     }
+}
+
+fn write_json_f64(out: &mut String, value: f64) {
+    if value.is_finite() {
+        bunko_db::pyfmt::write_float(out, value);
+    } else {
+        out.push_str("null");
+    }
+}
+
+fn write_json_map(out: &mut String, map: &Map<String, Value>) {
+    let style = bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII;
+    out.push('{');
+    for (i, (key, item)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_separator);
+        }
+        bunko_db::pyfmt::write_str(out, key, style.ensure_ascii);
+        out.push_str(style.key_separator);
+        bunko_db::pyfmt::write_value(out, item, style);
+    }
+    out.push('}');
+}
+
+fn write_json_array(out: &mut String, items: &[Value]) {
+    let style = bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII;
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_separator);
+        }
+        bunko_db::pyfmt::write_value(out, item, style);
+    }
+    out.push(']');
+}
+
+fn write_display_extra(out: &mut String, extra: &DisplayExtra) {
+    if !extra.titles.is_empty() {
+        out.push_str(", \"titles\": ");
+        write_json_map(out, &extra.titles);
+    }
+    if let Some(tag) = &extra.tag {
+        out.push_str(", \"tag\": ");
+        bunko_db::pyfmt::write_str(out, tag, true);
+    }
+}
+
+fn write_community(out: &mut String, details: &bunko_db::CommunityDetails) {
+    out.push_str(", \"community\": {\"score\": ");
+    match details.score {
+        Some(score) => write_json_f64(out, score),
+        None => out.push_str("null"),
+    }
+    out.push_str(", \"tags\": ");
+    write_json_array(out, &details.tags);
+    out.push_str(", \"genres\": ");
+    write_json_array(out, &details.genres);
+    out.push_str(", \"source\": ");
+    bunko_db::pyfmt::write_str(out, &details.source, true);
+    out.push('}');
 }
 
 /// `_list_library`: the root view's one slim payload (Python `json.dumps` text), with
 /// each series' `popular_rank` (1 = the most downloaded over the last 30 days) when
-/// analytics has one for it.
-fn list_library(deps: &LibraryDeps) -> String {
-    let facts = display_facts(deps);
-    let rows = deps.db.list_catalog_series().unwrap_or_else(|error| {
-        tracing::warn!(%error, "catalog: catalog_folders unavailable; listing from the index");
-        Vec::new()
-    });
-    let mut series: Vec<Value> = Vec::new();
+/// analytics has one for it. Returns `(json, degraded)` where `degraded` is true on any
+/// database read failure or when falling back to the live index.
+///
+/// Written directly into one pre-sized buffer rather than through a `Vec<serde_json::Value>`
+/// of `Map`s: for a 1,100-series library that cuts per-request transient allocations from
+/// several MiB down to the rows and the output string itself, byte-identical to
+/// `pyfmt::dumps(..., JsonStyle::DEFAULT_ASCII)`.
+fn list_library(deps: &LibraryDeps) -> (String, bool) {
+    let (facts, facts_degraded) = display_facts(deps);
+    let (rows, rows_degraded) = match deps.db.list_catalog_series() {
+        Ok(rows) => (rows, false),
+        Err(error) => {
+            tracing::warn!(%error, "catalog: catalog_folders unavailable; listing from the index");
+            (Vec::new(), true)
+        }
+    };
     if !rows.is_empty() {
-        let community = community_by_key(deps);
+        let (community, community_degraded) = community_by_key(deps);
         let ranks = {
             let names: Vec<&str> = rows.iter().map(|r| r.folder_name.as_str()).collect();
             popular_ranks(deps, &names)
         };
-        for row in rows {
-            let mut info = Map::new();
-            info.insert("name".into(), Value::String(row.folder_name.clone()));
-            info.insert("path".into(), Value::String(row.folder_name));
-            info.insert(
-                "cover".into(),
-                row.cover_path.map_or(Value::Null, Value::String),
-            );
-            info.insert("volume_count".into(), Value::from(row.volume_count));
-            info.insert(
-                "latest_volume_modified".into(),
-                Value::from(row.latest_volume_modified),
-            );
-            info.insert("total_pages".into(), Value::from(row.total_pages));
-            info.insert("total_chars".into(), Value::from(row.total_chars));
-            info.insert("missing_pages".into(), Value::from(row.missing_pages));
-            info.insert("damaged_volumes".into(), Value::from(row.damaged_volumes));
-            if let Some(extra) = facts.get(&row.series_key) {
-                info.extend(extra.clone());
-            }
-            if let Some(details) = community.get(&row.series_key) {
-                info.insert("community".into(), details.clone());
-            }
-            series.push(Value::Object(info));
-        }
-        add_ranks(&mut series, ranks);
+        let body = format_catalog_rows(&rows, &facts, &community, ranks.as_deref());
+        (body, facts_degraded || rows_degraded || community_degraded)
     } else {
         // First boot, before the startup pass filled the table: never blank.
         let snapshot = deps.runtime.index().get_snapshot();
         let names: Vec<&str> = snapshot.series.iter().map(|e| e.name.as_str()).collect();
         let ranks = popular_ranks(deps, &names);
-        for entry in &snapshot.series {
-            let mut info = Map::new();
-            info.insert("name".into(), Value::String(entry.name.clone()));
-            info.insert("path".into(), Value::String(entry.name.clone()));
-            info.insert(
-                "cover".into(),
-                entry.cover.clone().map_or(Value::Null, Value::String),
-            );
-            info.insert("volume_count".into(), Value::from(entry.volumes.len()));
-            if let Some(extra) = facts.get(&normalize_volume_title_key(&entry.name)) {
-                info.extend(extra.clone());
+        let mut out = String::with_capacity(snapshot.series.len() * 128 + 32);
+        out.push_str("{\"series\": [");
+        for (i, entry) in snapshot.series.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
             }
-            series.push(Value::Object(info));
+            out.push_str("{\"name\": ");
+            bunko_db::pyfmt::write_str(&mut out, &entry.name, true);
+            out.push_str(", \"path\": ");
+            bunko_db::pyfmt::write_str(&mut out, &entry.name, true);
+            out.push_str(", \"cover\": ");
+            write_json_opt_str(&mut out, entry.cover.as_deref());
+            let _ = write!(out, ", \"volume_count\": {}", entry.volumes.len());
+            if let Some(extra) = facts.get(&normalize_volume_title_key(&entry.name)) {
+                write_display_extra(&mut out, extra);
+            }
+            if let Some(rank) = ranks.as_ref().and_then(|r| r.get(i).copied().flatten()) {
+                let _ = write!(out, ", \"popular_rank\": {rank}");
+            }
+            out.push('}');
         }
-        add_ranks(&mut series, ranks);
+        out.push_str("]}");
+        (out, true)
     }
-    bunko_db::pyfmt::dumps(
-        &json!({ "series": series }),
-        bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII,
-    )
+}
+
+fn format_catalog_rows(
+    rows: &[bunko_db::CatalogSeries],
+    facts: &std::collections::HashMap<String, DisplayExtra>,
+    community: &std::collections::HashMap<String, bunko_db::CommunityDetails>,
+    ranks: Option<&[Option<u32>]>,
+) -> String {
+    let mut out = String::with_capacity(rows.len() * 256 + 32);
+    out.push_str("{\"series\": [");
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("{\"name\": ");
+        bunko_db::pyfmt::write_str(&mut out, &row.folder_name, true);
+        out.push_str(", \"path\": ");
+        bunko_db::pyfmt::write_str(&mut out, &row.folder_name, true);
+        out.push_str(", \"cover\": ");
+        write_json_opt_str(&mut out, row.cover_path.as_deref());
+        let _ = write!(out, ", \"volume_count\": {}", row.volume_count);
+        out.push_str(", \"latest_volume_modified\": ");
+        write_json_f64(&mut out, row.latest_volume_modified);
+        let _ = write!(
+            out,
+            ", \"total_pages\": {}, \"total_chars\": {}, \"missing_pages\": {}, \"damaged_volumes\": {}",
+            row.total_pages, row.total_chars, row.missing_pages, row.damaged_volumes
+        );
+        if let Some(extra) = facts.get(&row.series_key) {
+            write_display_extra(&mut out, extra);
+        }
+        if let Some(details) = community.get(&row.series_key) {
+            write_community(&mut out, details);
+        }
+        if let Some(rank) = ranks.and_then(|r| r.get(i).copied().flatten()) {
+            let _ = write!(out, ", \"popular_rank\": {rank}");
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -288,25 +391,46 @@ fn active_progress(deps: &LibraryDeps) -> Option<Map<String, Value>> {
         .then_some(progress)
 }
 
-/// `_active_ocr_job`: the running job whose `relative_cbz` is this volume (casefolded).
-fn active_job<'a>(
-    progress: Option<&'a Map<String, Value>>,
-    series: &str,
-    volume: &str,
-) -> Option<&'a Map<String, Value>> {
-    let progress = progress?;
-    let expected = pyunicode::casefold(&format!("{series}/{volume}.cbz"));
-    let candidates: Vec<&Map<String, Value>> = match progress.get("jobs").and_then(Value::as_array)
-    {
+/// What `/catalog/api/ocr-status` answers while something runs: the fields
+/// `web/catalog/catalog.js` reads, and nothing else. A field the page starts to use is
+/// added here.
+const READING_STATUS_FIELDS: [&str; 6] = [
+    "active",
+    "series",
+    "volume",
+    "percent",
+    "eta_seconds",
+    "updated_at",
+];
+
+/// [`READING_STATUS_FIELDS`] of the progress document; one it does not have is left out.
+fn reading_status(progress: &Map<String, Value>) -> Value {
+    READING_STATUS_FIELDS
+        .iter()
+        .filter_map(|&k| Some((k.to_owned(), progress.get(k)?.clone())))
+        .collect::<Map<_, _>>()
+        .into()
+}
+
+/// Pre-index running jobs by folded `relative_cbz` ([`fold_name`]) so `get_series` does
+/// O(J + V) lookups instead of O(J * V) folds per volume.
+fn active_jobs_by_rel(
+    progress: Option<&Map<String, Value>>,
+) -> std::collections::HashMap<String, &Map<String, Value>> {
+    let mut map = std::collections::HashMap::new();
+    let Some(progress) = progress else {
+        return map;
+    };
+    let iter_jobs: Vec<&Map<String, Value>> = match progress.get("jobs").and_then(Value::as_array) {
         Some(jobs) if !jobs.is_empty() => jobs.iter().filter_map(Value::as_object).collect(),
         _ => vec![progress],
     };
-    candidates.into_iter().find(|entry| {
-        entry
-            .get("relative_cbz")
-            .and_then(Value::as_str)
-            .is_some_and(|rel| pyunicode::casefold(rel) == expected)
-    })
+    for entry in iter_jobs {
+        if let Some(rel) = entry.get("relative_cbz").and_then(Value::as_str) {
+            map.entry(fold_name(rel)).or_insert(entry);
+        }
+    }
+    map
 }
 
 fn volume_progress(job: &Map<String, Value>) -> Value {
@@ -374,53 +498,64 @@ fn get_series(deps: &LibraryDeps, name: &str) -> Response {
     if resolves_under_per_user_name(&series_dir, &base) {
         return json_error(404, "Series not found");
     }
-    let Some(series) = deps.runtime.index().series(name) else {
+    let Some(response) = deps.runtime.index().with_series(name, |series| {
+        let progress = active_progress(deps);
+        let active_jobs = active_jobs_by_rel(progress.as_ref());
+        let series_folded = (!active_jobs.is_empty()).then(|| fold_name(name));
+        let damage = damage_by_volume_title(&series_dir);
+        let mut volumes: Vec<Value> = Vec::with_capacity(series.volumes.len());
+        let mut series_cover = Value::Null;
+        for volume in &series.volumes {
+            let mut info = Map::new();
+            let cover = volume.cover.clone().map_or(Value::Null, Value::String);
+            if series_cover.is_null() && !cover.is_null() {
+                series_cover = cover.clone();
+            }
+            info.insert("name".into(), Value::String(volume.name.clone()));
+            info.insert("cover".into(), cover);
+            let active = series_folded.as_deref().and_then(|sf| {
+                let mut key = String::with_capacity(sf.len() + 1 + volume.name.len() + 4);
+                key.push_str(sf);
+                key.push('/');
+                key.push_str(&fold_name(&volume.name));
+                key.push_str(".cbz");
+                active_jobs.get(&key).copied()
+            });
+            let owed = volume.has_cbz && !volume.has_mokuro && !volume.has_mokuro_gz;
+            // Owed and failing (a live failure record): "OCR failed", with the failure's
+            // public text, instead of pending. The keys appear only then, so every other
+            // entry keeps the 0.5.2 shape.
+            let failure = (owed && active.is_none())
+                .then(|| {
+                    deps.ocr_status
+                        .as_ref()
+                        .and_then(|s| s.volume_failure(name, &volume.name))
+                })
+                .flatten();
+            info.insert("ocr_pending".into(), Value::Bool(owed && failure.is_none()));
+            info.insert("ocr_active".into(), Value::Bool(active.is_some()));
+            if let Some(text) = failure {
+                info.insert("ocr_failed".into(), Value::Bool(true));
+                info.insert("ocr_failure".into(), Value::String(text));
+            }
+            if let Some(job) = active {
+                info.insert("ocr_pending".into(), Value::Bool(false));
+                info.insert("ocr_progress".into(), volume_progress(job));
+            }
+            if let Some((pages, missing)) = damage.get(&volume.name) {
+                info.insert("page_count".into(), Value::from(*pages));
+                info.insert("missing_pages".into(), Value::from(*missing));
+            }
+            volumes.push(Value::Object(info));
+        }
+        json(
+            200,
+            &json!({ "name": name, "cover": series_cover, "volumes": volumes }),
+        )
+    }) else {
         return json_error(404, "Series not found");
     };
-    let progress = active_progress(deps);
-    let damage = damage_by_volume_title(&series_dir);
-    let mut volumes: Vec<Value> = Vec::with_capacity(series.volumes.len());
-    let mut series_cover = Value::Null;
-    for volume in &series.volumes {
-        let mut info = Map::new();
-        let cover = volume.cover.clone().map_or(Value::Null, Value::String);
-        if series_cover.is_null() && !cover.is_null() {
-            series_cover = cover.clone();
-        }
-        info.insert("name".into(), Value::String(volume.name.clone()));
-        info.insert("cover".into(), cover);
-        let active = active_job(progress.as_ref(), name, &volume.name);
-        let owed = volume.has_cbz && !volume.has_mokuro && !volume.has_mokuro_gz;
-        // Owed and failing (a live failure record): "OCR failed", with the failure's
-        // public text, instead of pending. The keys appear only then, so every other
-        // entry keeps the 0.5.2 shape.
-        let failure = (owed && active.is_none())
-            .then(|| {
-                deps.ocr_status
-                    .as_ref()
-                    .and_then(|s| s.volume_failure(name, &volume.name))
-            })
-            .flatten();
-        info.insert("ocr_pending".into(), Value::Bool(owed && failure.is_none()));
-        info.insert("ocr_active".into(), Value::Bool(active.is_some()));
-        if let Some(text) = failure {
-            info.insert("ocr_failed".into(), Value::Bool(true));
-            info.insert("ocr_failure".into(), Value::String(text));
-        }
-        if let Some(job) = active {
-            info.insert("ocr_pending".into(), Value::Bool(false));
-            info.insert("ocr_progress".into(), volume_progress(job));
-        }
-        if let Some((pages, missing)) = damage.get(&volume.name) {
-            info.insert("page_count".into(), Value::from(*pages));
-            info.insert("missing_pages".into(), Value::from(*missing));
-        }
-        volumes.push(Value::Object(info));
-    }
-    json(
-        200,
-        &json!({ "name": name, "cover": series_cover, "volumes": volumes }),
-    )
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +698,9 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
     };
     // A remote cover streams from the store; its length is the opened version's.
     let body = match handle {
-        bunko_store::afs::File::Tokio(f) => Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+        bunko_store::afs::File::Tokio(f) => {
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f, 64 * 1024))
+        }
         remote => {
             let Ok(meta) = remote.metadata().await else {
                 return util::text(500, "Error");
@@ -589,22 +726,9 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
 // Static files
 // ---------------------------------------------------------------------------
 
-fn static_type(name: &str) -> &'static str {
-    match pyunicode::lower(bunko_library::sidecar::py_suffix(name)).as_str() {
-        ".html" => "text/html; charset=utf-8",
-        ".js" => "application/javascript; charset=utf-8",
-        ".css" => "text/css; charset=utf-8",
-        ".json" => "application/json",
-        ".png" => "image/png",
-        ".jpg" | ".jpeg" => "image/jpeg",
-        ".webp" => "image/webp",
-        _ => "application/octet-stream",
-    }
-}
-
 /// `_serve_static`: `web/catalog/<file>`, unknown files fall back to `index.html` (the
 /// SPA), a path escaping the directory is 403.
-fn serve_static(file: &str) -> Response {
+fn serve_static(file: &str, req_headers: &HeaderMap) -> Response {
     let file = if file.is_empty() || file == "/" {
         "index.html"
     } else {
@@ -626,24 +750,13 @@ fn serve_static(file: &str) -> Response {
         }
     }
     let wanted = parts.join("/");
-    let (name, asset) = match crate::http::static_files::asset("catalog", &wanted) {
-        Some(asset) => (wanted.as_str(), asset),
-        None => match crate::http::static_files::asset("catalog", "index.html") {
-            Some(asset) => ("index.html", asset),
-            None => return util::text(404, "Not found"),
-        },
+    let name = if crate::http::static_files::asset("catalog", &wanted).is_some() {
+        wanted.as_str()
+    } else {
+        "index.html"
     };
-    let body = asset.data.into_owned();
-    let length = body.len();
-    let mut resp = Response::new(Body::from(body));
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(static_type(name)),
-    );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    resp
+    crate::http::static_files::serve_for("catalog", name, Some("no-cache"), Some(req_headers))
+        .unwrap_or_else(|| util::text(404, "Not found"))
 }
 
 // ---------------------------------------------------------------------------
@@ -774,4 +887,128 @@ fn build_manifest(deps: &LibraryDeps, series: &str, volume: &str, headers: &Head
         Some(headers),
         &[("cache-control", "no-store")],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A running job is found by the name the library files it under, however either
+    /// spells it: the one filename fold.
+    #[test]
+    fn running_jobs_are_keyed_by_the_filename_fold() {
+        let progress = json!({"jobs": [{"relative_cbz": "Straße/Cafe\u{301} ı.CBZ"}]});
+        let jobs = active_jobs_by_rel(progress.as_object());
+        assert!(jobs.contains_key(&fold_name("STRASSE/Café I.cbz")));
+    }
+
+    #[test]
+    fn direct_catalog_library_json_is_byte_identical_to_serde_value_tree() {
+        let rows = vec![
+            bunko_db::CatalogSeries {
+                series_key: "alpha".into(),
+                folder_name: "Alpha \"Series\" \\1".into(),
+                cover_path: Some("Alpha/v01.webp".into()),
+                volume_count: 12,
+                latest_volume_modified: 1_790_878_208.5,
+                total_pages: 2400,
+                total_chars: 180_000,
+                missing_pages: 0,
+                damaged_volumes: 0,
+            },
+            bunko_db::CatalogSeries {
+                series_key: "jp".into(),
+                folder_name: "日本語シリーズ".into(),
+                cover_path: None,
+                volume_count: 1,
+                latest_volume_modified: 0.0,
+                total_pages: 100,
+                total_chars: 5000,
+                missing_pages: 2,
+                damaged_volumes: 1,
+            },
+        ];
+        let mut facts = std::collections::HashMap::new();
+        let mut titles = Map::new();
+        titles.insert("en".into(), Value::String("Japanese Series".into()));
+        titles.insert("ja".into(), Value::String("日本語".into()));
+        facts.insert(
+            "jp".to_string(),
+            DisplayExtra {
+                titles: titles.clone(),
+                tag: Some("manga".into()),
+            },
+        );
+        let mut community = std::collections::HashMap::new();
+        community.insert(
+            "alpha".to_string(),
+            bunko_db::CommunityDetails {
+                series_key: "alpha".into(),
+                score: Some(8.75),
+                tags: vec![Value::String("Action".into())],
+                genres: vec![Value::String("Adventure".into())],
+                source: "anilist".into(),
+                fetched_at: "2026-01-01".into(),
+            },
+        );
+        community.insert(
+            "jp".to_string(),
+            bunko_db::CommunityDetails {
+                series_key: "jp".into(),
+                score: None,
+                tags: vec![],
+                genres: vec![Value::String("Slice of Life".into())],
+                source: "mal".into(),
+                fetched_at: "2026-01-01".into(),
+            },
+        );
+        let ranks = vec![Some(1u32), None];
+
+        let got = format_catalog_rows(&rows, &facts, &community, Some(&ranks));
+
+        // Reference: the original Value/Map builder + pyfmt::dumps(DEFAULT_ASCII).
+        let mut series: Vec<Value> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let mut info = Map::new();
+            info.insert("name".into(), Value::String(row.folder_name.clone()));
+            info.insert("path".into(), Value::String(row.folder_name.clone()));
+            info.insert(
+                "cover".into(),
+                row.cover_path.clone().map_or(Value::Null, Value::String),
+            );
+            info.insert("volume_count".into(), Value::from(row.volume_count));
+            info.insert(
+                "latest_volume_modified".into(),
+                Value::from(row.latest_volume_modified),
+            );
+            info.insert("total_pages".into(), Value::from(row.total_pages));
+            info.insert("total_chars".into(), Value::from(row.total_chars));
+            info.insert("missing_pages".into(), Value::from(row.missing_pages));
+            info.insert("damaged_volumes".into(), Value::from(row.damaged_volumes));
+            if let Some(extra) = facts.get(&row.series_key) {
+                if !extra.titles.is_empty() {
+                    info.insert("titles".into(), Value::Object(extra.titles.clone()));
+                }
+                if let Some(tag) = &extra.tag {
+                    info.insert("tag".into(), Value::String(tag.clone()));
+                }
+            }
+            if let Some(d) = community.get(&row.series_key) {
+                let score = d.score.map_or(Value::Null, Value::from);
+                info.insert(
+                    "community".into(),
+                    json!({"score": score, "tags": d.tags, "genres": d.genres, "source": d.source}),
+                );
+            }
+            if let Some(rank) = ranks[i] {
+                info.insert("popular_rank".into(), Value::from(rank));
+            }
+            series.push(Value::Object(info));
+        }
+        let want = bunko_db::pyfmt::dumps(
+            &json!({ "series": series }),
+            bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII,
+        );
+        assert_eq!(got, want);
+    }
 }

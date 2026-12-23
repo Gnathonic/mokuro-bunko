@@ -372,6 +372,7 @@ fn store(fake: FakeBackend, tune: impl FnOnce(&mut RemoteStoreConfig)) -> S {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("cloud/s/library");
     let mut cfg = RemoteStoreConfig::new(&root, tmp.path().join("cloud/s"), FOLDER);
+    cfg.disk = bunko_remote::disk::DiskProbe::roomy();
     cfg.poll_active = Duration::from_secs(3600);
     cfg.poll_idle = Duration::from_secs(3600);
     cfg.lease = false;
@@ -493,8 +494,8 @@ fn a_full_provider_keeps_deferred_writes_in_the_outbox_and_recovers() {
 #[test]
 fn the_outbox_limits_hold_claims_and_refuse_deferred_writes() {
     let s = store(FakeBackend::drive_like(), |c| {
-        c.outbox_hold_bytes = 10;
-        c.outbox_max_bytes = 30;
+        c.outbox_hold_bytes = Some(10);
+        c.outbox_max_bytes = Some(30);
     });
     let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
@@ -514,6 +515,81 @@ fn the_outbox_limits_hold_claims_and_refuse_deferred_writes() {
     gate.store(true, std::sync::atomic::Ordering::Release);
     assert!(s.store.wait_outbox_idle(Duration::from_secs(20)));
     assert!(s.store.accepting_claims());
+}
+
+/// An upload fails while the state database refuses to save the op's retry time (a
+/// full disk refuses that write): the delay still holds in memory, so the worker does
+/// not send it again at once; it sends it once the delay is over.
+#[test]
+fn a_retry_time_that_cannot_be_saved_still_delays_the_retry() {
+    let s = store(FakeBackend::drive_like(), |c| {
+        c.retry_base = Duration::from_millis(1500);
+    });
+    // A second connection: the store's own sees the trigger too.
+    let db = rusqlite::Connection::open(s._tmp.path().join("cloud/s/state.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_retry_time BEFORE INSERT ON outbox WHEN NEW.last_error IS NOT NULL \
+         BEGIN SELECT RAISE(ABORT, 'no room for the retry time'); END",
+    )
+    .unwrap();
+    s.fake.reset_calls();
+    s.fake
+        .fail_next(FakeOp::Upload, BErr::Transient("try later".into()));
+    let w = WriteIntent::new(Mode::CreateNew, Origin::Thumbs, Durability::Deferred);
+    fs::publish(s.local("a", b"cover"), s.abs("S/a.webp"), &w).unwrap();
+    let t0 = std::time::Instant::now();
+    while s.fake.calls(FakeOp::Upload) < 1 {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the first try");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        s.fake.calls(FakeOp::Upload),
+        1,
+        "not sent again before its delay is over"
+    );
+    db.execute_batch("DROP TRIGGER no_retry_time").unwrap();
+    assert!(s.store.wait_outbox_idle(Duration::from_secs(20)));
+    assert_eq!(s.fake.calls(FakeOp::Upload), 2, "sent once more");
+    assert!(s.fake.node_at(&format!("{FOLDER}/S/a.webp")).is_some());
+}
+
+/// Renaming a file whose upload still waits in the outbox, when the index has no room
+/// to clear its pending mark: `StorageFull` (507 to a client, not 500), the file stays
+/// where it was, and the same rename works once there is room.
+#[test]
+fn a_pending_rename_without_room_in_the_index_is_storage_full_and_works_later() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let full = Arc::new(AtomicBool::new(false));
+    let f = full.clone();
+    let s = store(FakeBackend::drive_like(), |c| {
+        c.index_fault = Some(bunko_remote::index::IndexFault(Arc::new(move |what| {
+            what == "clear pending" && f.load(SeqCst)
+        })));
+    });
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = gate.clone();
+    s.store.set_lease_gate(Arc::new(move || g.load(SeqCst)));
+    let w = WriteIntent::new(Mode::CreateNew, Origin::Thumbs, Durability::Deferred);
+    fs::publish(s.local("a", b"cover"), s.abs("S/a.webp"), &w).unwrap();
+    full.store(true, SeqCst);
+    let e = fs::rename(s.abs("S/a.webp"), s.abs("S/b.webp")).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    assert_eq!(fs::read(s.abs("S/a.webp")).unwrap(), b"cover");
+    assert!(
+        fs::metadata(s.abs("S/b.webp")).is_err(),
+        "nothing at the new name"
+    );
+    full.store(false, SeqCst);
+    fs::rename(s.abs("S/a.webp"), s.abs("S/b.webp")).unwrap();
+    gate.store(true, SeqCst);
+    assert!(s.store.wait_outbox_idle(Duration::from_secs(20)));
+    let b = s
+        .fake
+        .node_at(&format!("{FOLDER}/S/b.webp"))
+        .expect("sent to the new name");
+    assert_eq!(s.fake.content(&b.pid).unwrap(), b"cover");
+    assert!(s.fake.node_at(&format!("{FOLDER}/S/a.webp")).is_none());
 }
 
 #[test]

@@ -57,44 +57,14 @@ fn help_prints_the_help() {
 /// No arguments, headless, a library set up: it serves, in the foreground.
 #[test]
 fn no_arguments_headless_runs_the_configured_library() {
-    use std::io::{Read, Write};
     let env = Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nocr:\n  local_processing: false\n  autobench: false\n"
-    ));
-    let out_path = env.root().join("noargs.out");
-    let mut child = env
-        .std_cmd()
-        .env("MOKURO_DESKTOP", "0")
-        .stdout(std::fs::File::create(&out_path).unwrap())
-        .stderr(std::fs::File::create(env.root().join("noargs.err")).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut up = false;
-    while std::time::Instant::now() < deadline && !up {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!(
-                "exited ({status}): {}",
-                std::fs::read_to_string(&out_path).unwrap_or_default()
-            );
-        }
-        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = s.write_all(b"GET /api/health HTTP/1.0\r\nHost: x\r\n\r\n");
-            let mut answer = String::new();
-            let _ = s.read_to_string(&mut answer);
-            up = answer.starts_with("HTTP/1.");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(up, "the configured library was not served");
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nocr:\n  local_processing: false\n  autobench: false\n",
+    );
+    let mut cmd = env.std_cmd();
+    cmd.env("MOKURO_DESKTOP", "0");
+    // Fails, with its log, unless the configured library answers.
+    common::serve(cmd, env.root().join("noargs.log"));
 }
 
 #[test]
@@ -152,6 +122,78 @@ fn install_ocr_lists_and_checks_its_sources() {
         );
 }
 
+/// `ocr.install_from` (or `MOKURO_OCR_INSTALL_FROM`) makes every install without
+/// `--from` take the backend pack from that folder, as `--from` does: the folder's
+/// archive is unpacked (never the release), with the same warning when no signed
+/// release.json lies beside it. A folder without the archive fails and names it.
+#[cfg(all(feature = "ocr", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_install_source_setting_replaces_the_release() {
+    let folder = tempfile::tempdir().unwrap();
+    // Not a real archive: the install stops at unpacking, after taking it from there.
+    let version = env!("CARGO_PKG_VERSION");
+    std::fs::write(
+        folder.path().join(format!(
+            "mokuro-bunko-backend-{version}-linux-x64-cpu.tar.zst"
+        )),
+        b"not a pack",
+    )
+    .unwrap();
+    let run = |env: &Env, var: Option<&std::path::Path>| {
+        let mut cmd = env.std_cmd();
+        cmd.args(["install-ocr", "--variant", "cpu", "--no-models", "--dir"])
+            .arg(env.root().join("backends"))
+            // Anything reaching for the release would fail here, and say so.
+            .env("MOKURO_BACKEND_MANIFEST", "http://127.0.0.1:9/release.json");
+        if let Some(dir) = var {
+            cmd.env("MOKURO_OCR_INSTALL_FROM", dir);
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "a pack that is no archive");
+        (common::stdout(&out), common::stderr(&out))
+    };
+    // The config key.
+    let env = Env::new();
+    env.write_config(&format!(
+        "ocr:\n  install_from: {}\n",
+        folder.path().display()
+    ));
+    let (stdout, stderr) = run(&env, None);
+    assert!(
+        stdout.contains(&format!(
+            "Installing the backend pack from {}",
+            folder.path().display()
+        )),
+        "{stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("Warning: no signed release.json in"),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains("Release manifest:"), "{stdout}");
+    // The variable, over a config that names nothing.
+    let env = Env::new();
+    env.write_config("");
+    let (stdout, stderr) = run(&env, Some(folder.path()));
+    assert!(
+        stdout.contains("Warning: no signed release.json in"),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains("Release manifest:"), "{stdout}");
+    // A folder without this release's archive: the install fails and says what is missing.
+    let empty = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    env.write_config("");
+    let (stdout, stderr) = run(&env, Some(empty.path()));
+    assert!(
+        stderr.contains(&format!(
+            "linux-x64-cpu.tar.zst in {}",
+            empty.path().display()
+        )),
+        "{stdout}{stderr}"
+    );
+}
+
 #[cfg(not(feature = "ocr"))]
 #[test]
 fn install_ocr_on_lite_says_so() {
@@ -204,52 +246,16 @@ fn serve_applies_flags_then_hands_over() {
 /// the console at startup: by the config loader and again by the server's log.
 #[test]
 fn serve_says_each_config_warning_once() {
-    use std::io::{Read, Write};
     let env = Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nocr:\n  local_processing: false\n  autobench: false\n  generations:\n    - {{name: mokuro, engine: mokuro, primary: true, enabled: true}}\n    - {{name: hayai, engine: hayai-nova, detector: ctd, primary: false, enabled: true}}\n"
-    ));
-    let out_path = env.root().join("serve.out");
-    let err_path = env.root().join("serve.err");
-    let mut child = env
-        .std_cmd()
-        .arg("serve")
-        .stdout(std::fs::File::create(&out_path).unwrap())
-        .stderr(std::fs::File::create(&err_path).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut up = false;
-    while std::time::Instant::now() < deadline && !up {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!(
-                "serve exited ({status}): {}{}",
-                std::fs::read_to_string(&out_path).unwrap_or_default(),
-                std::fs::read_to_string(&err_path).unwrap_or_default()
-            );
-        }
-        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = s.write_all(b"GET /api/health HTTP/1.0\r\nHost: x\r\n\r\n");
-            let mut answer = String::new();
-            let _ = s.read_to_string(&mut answer);
-            up = answer.starts_with("HTTP/1.");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let _ = child.kill();
-    let _ = child.wait();
-    let console = format!(
-        "{}{}",
-        std::fs::read_to_string(&out_path).unwrap(),
-        std::fs::read_to_string(&err_path).unwrap()
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nocr:\n  local_processing: false\n  autobench: false\n  generations:\n    - {name: mokuro, engine: mokuro, primary: true, enabled: true}\n    - {name: hayai, engine: hayai-nova, detector: ctd, primary: false, enabled: true}\n",
     );
-    assert!(up, "the server never answered: {console}");
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve");
+    let (server, _) = common::serve(cmd, env.root().join("serve.log"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(server);
+    let console = std::fs::read_to_string(env.root().join("serve.log")).unwrap();
     for warning in [
         "The row is kept but no longer runs",
         "this row now reads with the ppocr-manga detector",
@@ -522,6 +528,54 @@ fn portable_copy_keeps_its_data_next_to_it() {
         !portable.contains(&*local.display().to_string()),
         "{portable}"
     );
+    // ONNX Runtime, which `doctor` loads, is unpacked there too (the full build).
+    let doctor = |extra: &[(&str, &std::path::Path)]| {
+        let mut c = std::process::Command::new(&exe);
+        c.arg("doctor")
+            .env_clear()
+            .env("LOCALAPPDATA", &local)
+            .env("USERPROFILE", env.root())
+            .env("NO_COLOR", "1");
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            c.env("SystemRoot", root);
+        }
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        let out = common::stdout(&c.output().unwrap());
+        assert!(
+            out.lines()
+                .any(|l| l.contains("ONNX Runtime") && l.contains("providers:")),
+            "{out}"
+        );
+    };
+    if cfg!(all(feature = "ocr", target_arch = "x86_64")) {
+        let unpacked = data.join("runtime").join("onnxruntime");
+        let in_profile = local.join("mokuro-bunko").join("onnxruntime");
+        doctor(&[]);
+        assert!(unpacked.is_dir());
+        assert!(!in_profile.exists());
+        let mine = env.root().join("mine");
+        doctor(&[("MOKURO_RUNTIME_CACHE", &mine)]);
+        assert!(mine.join("onnxruntime").is_dir());
+        // The copy's folder takes no new files (unpacked by an administrator) and its
+        // state is elsewhere: the library goes to the profile, as for an installed copy.
+        std::fs::remove_dir_all(&unpacked).unwrap();
+        let denied = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/deny", "*S-1-1-0:(OI)(CI)(WD,AD)", "/T", "/Q"])
+            .output()
+            .unwrap();
+        assert!(denied.status.success(), "{}", common::stderr(&denied));
+        assert!(std::fs::write(data.join("runtime").join("x"), "x").is_err());
+        let state = env.root().join("state");
+        doctor(&[
+            ("MOKURO_STORAGE", &state),
+            ("MOKURO_CONFIG", &state.join("config.yaml")),
+        ]);
+        assert!(in_profile.is_dir());
+        assert!(!unpacked.exists());
+    }
     let elsewhere = env.root().join("elsewhere");
     let pinned = path(&[("MOKURO_STORAGE", &elsewhere)]);
     assert!(

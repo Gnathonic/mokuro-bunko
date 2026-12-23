@@ -10,7 +10,7 @@ rust-version.workspace = true
 default = ["webdav", "gdrive", "onedrive", "mega", "oauth", "folder"]
 # The local folder driver (`folder::FolderBackend`): a library in a folder on this
 # computer, treated like a cloud provider.
-folder = ["dep:notify", "dep:fs4", "dep:libc", "dep:windows-sys"]
+folder = ["dep:notify", "dep:libc", "dep:windows-sys"]
 # The Google Drive driver (`gdrive::GDriveBackend`).
 gdrive = ["dep:reqwest", "dep:time", "dep:httpdate"]
 # The OneDrive (Microsoft Graph v1.0) driver (`onedrive::OneDriveBackend`).
@@ -44,7 +44,7 @@ oauth = [
 [dependencies]
 # Sidecar names rule 2 and the one fold (`merge.rs`, `names.rs`) and the configuration
 # OAuth reads.
-bunko-core.workspace = true
+bunko-core = { workspace = true, features = ["tokio"] }
 bunko-store.workspace = true
 # The queue file v2's format, work clock, dirty test and budget (the store sink,
 # `series_queue.rs`).
@@ -58,6 +58,8 @@ thiserror.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 hex.workspace = true
+# Archive directories are kept deflated in the index (`cache.rs`).
+flate2 = "1"
 serde.workspace = true
 serde_json.workspace = true
 unicode-normalization = "0.1"
@@ -72,12 +74,13 @@ rand = { workspace = true, optional = true }
 # MIT/Apache-2.0; seals credentials.json when MOKURO_SECRETS_KEY is set (D12).
 chacha20poly1305 = { version = "0.10", optional = true }
 # Verifies provider md5 hashes of downloads (§5.5, §5.6).
-md-5 = "0.10"
+md-5 = "0.11"
 bunko-mega = { path = "../bunko-mega", optional = true }
 zeroize = { version = "1", optional = true }
-# folder: the watcher that wakes the change feed, and the folder's free space.
+# folder: the watcher that wakes the change feed.
 notify = { workspace = true, optional = true }
-fs4 = { version = "1", default-features = false, optional = true }
+# The size and free space of a store's filesystem (and a folder library's).
+fs4 = { version = "1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # folder: renameat2 / renamex_np (rename without replacing), errno values.
@@ -101,6 +104,8 @@ bunko-dav.workspace = true
 axum.workspace = true
 http.workspace = true
 time.workspace = true
+# The archive-directory unit test reads the plans of the statements it traces.
+rusqlite = { workspace = true, features = ["trace"] }
 # tests/read_path.rs: real zips, parsed by the library's own reader.
 zip.workspace = true
 bunko-library.workspace = true

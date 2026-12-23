@@ -303,7 +303,9 @@ pub fn store_dir_checked(cloud_dir: &Path, id: &str) -> io::Result<PathBuf> {
 
 /// At startup, before any store opens: remove the directories Disconnect marked,
 /// keeping an `.upgrade-originals/` folder (and so its directory) when one is there.
-/// Only store directories ([`store_dir_checked`]) are considered.
+/// Only store directories ([`store_dir_checked`]) are considered. The mark goes last:
+/// a sweep that cannot remove everything (a file still open, a folder it may not
+/// change) leaves the directory marked, and the next start tries again.
 pub fn sweep_disconnected(cloud_dir: &Path) {
     let Ok(rd) = bunko_store::fs::read_dir(cloud_dir) else {
         return;
@@ -318,12 +320,21 @@ pub fn sweep_disconnected(cloud_dir: &Path) {
         if !bunko_store::fs::is_file(dir.join(DISCONNECTED_MARK)) {
             continue;
         }
-        let keep = dir.join(".upgrade-originals");
-        let result = if bunko_store::fs::is_dir(&keep) {
-            remove_all_but(&dir, ".upgrade-originals")
+        let keep_originals = bunko_store::fs::is_dir(dir.join(".upgrade-originals"));
+        let spare: &[&str] = if keep_originals {
+            &[DISCONNECTED_MARK, ".upgrade-originals"]
         } else {
-            bunko_store::fs::remove_dir_all(&dir)
+            &[DISCONNECTED_MARK]
         };
+        let result = remove_all_but(&dir, spare)
+            .and_then(|()| bunko_store::fs::remove_file(dir.join(DISCONNECTED_MARK)))
+            .and_then(|()| {
+                if keep_originals {
+                    Ok(())
+                } else {
+                    bunko_store::fs::remove_dir(&dir)
+                }
+            });
         match result {
             Ok(()) => tracing::info!(
                 "[STORAGE] Removed the disconnected store directory {}",
@@ -337,10 +348,11 @@ pub fn sweep_disconnected(cloud_dir: &Path) {
     }
 }
 
-/// Remove every entry of `dir` but `keep`. A symlink is removed itself, never followed.
-fn remove_all_but(dir: &Path, keep: &str) -> io::Result<()> {
+/// Remove every entry of `dir` but those named in `keep`. A symlink is removed itself,
+/// never followed.
+fn remove_all_but(dir: &Path, keep: &[&str]) -> io::Result<()> {
     for e in bunko_store::fs::read_dir(dir)?.flatten() {
-        if e.file_name() == keep {
+        if keep.iter().any(|k| e.file_name() == *k) {
             continue;
         }
         let p = e.path();
@@ -762,6 +774,37 @@ mod tests {
         assert!(bunko_store::fs::is_dir(cloud.join(link)));
         // An id that is not a store id marks nothing.
         assert!(mark_disconnected(&cloud, "../precious").is_err());
+    }
+
+    /// A sweep that cannot remove everything keeps the mark, so the next start sweeps
+    /// again (before, the mark could go first and the rest stay for good).
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // permissions: no bunko_store::fs wrapper
+    fn a_sweep_that_fails_keeps_the_mark() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        // Root removes what permissions forbid: nothing to show then.
+        if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+            return;
+        }
+        let cloud = dir.path().join("cloud");
+        let id = "0123456789abcdef";
+        let store = cloud.join(id);
+        bunko_store::fs::create_dir_all(store.join("outbox")).unwrap();
+        bunko_store::fs::write(store.join("outbox/op-1"), b"x").unwrap();
+        bunko_store::fs::write(store.join("state.sqlite"), b"x").unwrap();
+        bunko_store::fs::write(store.join(DISCONNECTED_MARK), b"x").unwrap();
+        // `outbox/` cannot be emptied: the sweep fails there.
+        let locked = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(store.join("outbox"), locked).unwrap();
+        sweep_disconnected(&cloud);
+        assert!(bunko_store::fs::is_file(store.join(DISCONNECTED_MARK)));
+        let open = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(store.join("outbox"), open).unwrap();
+        // The next sweep finishes the job.
+        sweep_disconnected(&cloud);
+        assert!(!bunko_store::fs::exists(&store));
     }
 
     #[cfg(unix)]

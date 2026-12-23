@@ -609,9 +609,10 @@ async fn a_cloud_library_is_scanned_from_the_index_without_a_download() {
         .create_user("boss", "pass1234", Role::Admin, UserStatus::Active, "")
         .unwrap();
     let storage = services.storage.clone().expect("a cloud library");
-    let steady = tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
-        .await
-        .unwrap();
+    let steady =
+        bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            .await
+            .unwrap();
     assert!(steady);
     let store = services
         .storage

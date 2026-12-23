@@ -28,8 +28,9 @@ mod util;
 pub use account::format_reading_time;
 pub use home::{HealthSource, LibraryCounts, is_browser_request, root_middleware, root_response};
 pub use setup::{
-    ATTEMPTS_PER_IP, LEGACY_TOKEN_FILE, REMOTE_NEEDS_CODE, ROTATE_AFTER, SESSION_COOKIE,
-    SETUP_CODE_HEADER, SetupFlag, normalize_code, remove_legacy_token,
+    ATTEMPTS_PER_IP, DRAFT_FILE, LEGACY_TOKEN_FILE, PURPOSE_FILE, REMOTE_NEEDS_CODE, ROTATE_AFTER,
+    SESSION_COOKIE, SETUP_CODE_HEADER, SetupEnv, SetupFlag, normalize_code, remove_legacy_token,
+    store_purpose, stored_purpose, take_admin_password_env,
 };
 
 use crate::core::Core;
@@ -77,6 +78,9 @@ pub struct AccountsDeps {
     pub restart: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Where the library lives: the setup wizard's Connect and Check (0.8 §11).
     pub storage: Option<Arc<crate::storage::StorageControl>>,
+    /// What the process environment fixes for the setup ([`SetupEnv::from_process`]
+    /// in the server; empty here).
+    pub setup_env: SetupEnv,
 }
 
 impl AccountsDeps {
@@ -95,6 +99,7 @@ impl AccountsDeps {
             dyndns: None,
             restart: None,
             storage,
+            setup_env: SetupEnv::default(),
         }
     }
 }
@@ -103,6 +108,13 @@ impl FromRef<AccountsDeps> for Core {
     fn from_ref(d: &AccountsDeps) -> Core {
         d.core.clone()
     }
+}
+
+/// The setup wizard's routes alone: what the desktop app's pages serve of this module
+/// (`crate::app::app_pages`). Its owner signs in through the control channel, so no
+/// login, account or registration route.
+pub fn app_router(deps: AccountsDeps) -> Router {
+    setup::routes().with_state(deps)
 }
 
 /// Every route of this module except `GET /` (see the module docs).

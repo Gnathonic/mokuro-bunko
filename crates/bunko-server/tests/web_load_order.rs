@@ -122,3 +122,54 @@ fn page_state_reads_nothing_declared_after_it() {
     assert!(checked > 0, "no script with a `state` literal was checked");
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
+
+/// What lets a `setInterval` stay, on its own line, with the reason after it.
+const INTERVAL_OK: &str = "// interval ok: ";
+
+/// Lines that call `setInterval` (however the call is spaced) without saying why.
+fn bare_intervals(text: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (at, name) in text.match_indices("setInterval") {
+        if !text[at + name.len()..].trim_start().starts_with('(') {
+            continue;
+        }
+        let line = text[at..].lines().next().unwrap_or_default();
+        if !line.contains(INTERVAL_OK) {
+            found.push(text[..at].matches('\n').count() + 1);
+        }
+    }
+    found
+}
+
+/// A bare `setInterval` asks again whether or not the last answer came, also in a
+/// hidden tab and also when the server is gone: a page left open piles up requests.
+/// `mokuroPoll` (`web/_static/poll.js`) does none of that.
+#[test]
+fn pages_poll_with_the_shared_helper() {
+    assert_eq!(
+        bare_intervals(
+            "setInterval(a, 1);\nwindow.setInterval (b, 1);\nsetInterval\n  (c, 1);\n\
+             x('http://localhost'); setInterval(d, 1);\nsetInterval(e, 1); // interval ok: repaint only\n\
+             // never a setInterval here\n"
+        ),
+        [1, 2, 3, 5]
+    );
+    let mut found = Vec::new();
+    for name in WebAssets::iter() {
+        if !name.ends_with(".js") && !name.ends_with(".html") {
+            continue;
+        }
+        let Some(file) = WebAssets::get(&name) else {
+            continue;
+        };
+        for line in bare_intervals(&String::from_utf8_lossy(&file.data)) {
+            found.push(format!("web/{name}:{line}"));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "poll with mokuroPoll (web/_static/poll.js), or say on the line why not \
+         (`{INTERVAL_OK}<reason>`):\n{}",
+        found.join("\n")
+    );
+}

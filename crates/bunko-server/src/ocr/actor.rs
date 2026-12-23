@@ -23,7 +23,7 @@ const BOARD_EVERY: Duration = Duration::from_millis(250);
 pub type RunningJobs = Arc<RwLock<Arc<Vec<Map<String, Value>>>>>;
 
 /// The failing volumes ([`Scheduler::failing_volumes`]) as last published (each tick),
-/// for the catalog's "OCR failed" badge: casefolded relative path → public text.
+/// for the catalog's "OCR failed" badge: folded relative path → public text.
 pub type FailingVolumes = Arc<RwLock<Arc<std::collections::HashMap<String, String>>>>;
 
 /// What every owed volume is still owed ([`Scheduler::owed_board`]): the rows, without
@@ -128,7 +128,7 @@ pub fn run(
             }
             Ok(msg) => {
                 let started = Instant::now();
-                let name = format!("{msg:?}");
+                let name = msg.kind_name();
                 sched.handle(msg);
                 let took = started.elapsed();
                 if took > Duration::from_millis(500) {
@@ -150,7 +150,7 @@ pub fn run(
             let due = owed_at.is_none_or(|(g, at)| {
                 (g != generation && at.elapsed() >= OWED_EVERY) || at.elapsed() >= OWED_AT_LEAST
             });
-            if due {
+            if due && !sched.waiting_for_library {
                 // Taken before the board is built, settled after it is published: a
                 // manifest that finds an arrival settled finds it on the board.
                 let settled = std::mem::take(&mut sched.settled_arrivals);

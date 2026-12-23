@@ -159,12 +159,12 @@ impl Value {
         out
     }
 
-    fn write_to(&self, out: &mut String, sep: Separators) {
+    pub(crate) fn write_to(&self, out: &mut String, sep: Separators) {
         match self {
             Value::Null => out.push_str("null"),
             Value::Bool(true) => out.push_str("true"),
             Value::Bool(false) => out.push_str("false"),
-            Value::Int(i) => out.push_str(&i.to_string()),
+            Value::Int(i) => write_i64(out, *i),
             Value::BigInt(s) => out.push_str(s),
             Value::Float(f) => out.push_str(&float_json(*f)),
             Value::Str(s) => write_string(out, s),
@@ -189,6 +189,47 @@ impl Value {
                     v.write_to(out, sep);
                 }
                 out.push('}');
+            }
+        }
+    }
+
+    pub(crate) fn write_io<W: std::io::Write>(
+        &self,
+        out: &mut W,
+        sep: Separators,
+    ) -> std::io::Result<()> {
+        match self {
+            Value::Null => out.write_all(b"null"),
+            Value::Bool(true) => out.write_all(b"true"),
+            Value::Bool(false) => out.write_all(b"false"),
+            Value::Int(i) => write_i64_io(out, *i),
+            Value::BigInt(s) => out.write_all(s.as_bytes()),
+            Value::Float(f) => out.write_all(float_json(*f).as_bytes()),
+            Value::Str(s) => write_string_io(out, s),
+            Value::Array(items) => {
+                out.write_all(b"[")?;
+                let item_sep = sep.item().as_bytes();
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.write_all(item_sep)?;
+                    }
+                    item.write_io(out, sep)?;
+                }
+                out.write_all(b"]")
+            }
+            Value::Object(items) => {
+                out.write_all(b"{")?;
+                let item_sep = sep.item().as_bytes();
+                let key_sep = sep.key().as_bytes();
+                for (i, (k, v)) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.write_all(item_sep)?;
+                    }
+                    write_string_io(out, k)?;
+                    out.write_all(key_sep)?;
+                    v.write_io(out, sep)?;
+                }
+                out.write_all(b"}")
             }
         }
     }
@@ -259,24 +300,157 @@ fn float_json(f: f64) -> String {
     }
 }
 
+/// Format an `i64` into a stack buffer with zero heap allocation.
+#[inline]
+pub(crate) fn format_i64_buf(v: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = v < 0;
+    let mut n = v.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits and optional `'-'`.
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+#[inline]
+pub(crate) fn write_i64(out: &mut String, v: i64) {
+    let mut buf = [0u8; 24];
+    out.push_str(format_i64_buf(v, &mut buf));
+}
+
+#[inline]
+pub(crate) fn write_i64_io<W: std::io::Write>(out: &mut W, v: i64) -> std::io::Result<()> {
+    let mut buf = [0u8; 24];
+    out.write_all(format_i64_buf(v, &mut buf).as_bytes())
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
 /// `json.encoder.py_encode_basestring` (ensure_ascii=False): `"`, `\` and the
 /// C0 controls are escaped, nothing else (not `/`, not U+2028).
 pub(crate) fn write_string(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if i > start {
+                out.push_str(&s[start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                c => {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(c >> 4) as usize],
+                        HEX[(c & 0x0f) as usize],
+                    ];
+                    // SAFETY: ASCII escape bytes.
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&esc) });
+                }
+            }
+            start = i + 1;
         }
     }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
     out.push('"');
+}
+
+pub(crate) fn write_string_io<W: std::io::Write>(out: &mut W, s: &str) -> std::io::Result<()> {
+    out.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if i > start {
+                out.write_all(&bytes[start..i])?;
+            }
+            match b {
+                b'"' => out.write_all(b"\\\"")?,
+                b'\\' => out.write_all(b"\\\\")?,
+                b'\n' => out.write_all(b"\\n")?,
+                b'\r' => out.write_all(b"\\r")?,
+                b'\t' => out.write_all(b"\\t")?,
+                0x08 => out.write_all(b"\\b")?,
+                0x0c => out.write_all(b"\\f")?,
+                c => {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(c >> 4) as usize],
+                        HEX[(c & 0x0f) as usize],
+                    ];
+                    out.write_all(&esc)?;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.write_all(&bytes[start..])?;
+    }
+    out.write_all(b"\"")
+}
+
+pub(crate) fn write_string_bytes(s: &str, sink: &mut impl FnMut(&[u8])) {
+    sink(b"\"");
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if i > start {
+                sink(&bytes[start..i]);
+            }
+            match b {
+                b'"' => sink(b"\\\""),
+                b'\\' => sink(b"\\\\"),
+                b'\n' => sink(b"\\n"),
+                b'\r' => sink(b"\\r"),
+                b'\t' => sink(b"\\t"),
+                0x08 => sink(b"\\b"),
+                0x0c => sink(b"\\f"),
+                c => {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(c >> 4) as usize],
+                        HEX[(c & 0x0f) as usize],
+                    ];
+                    sink(&esc);
+                }
+            }
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        sink(&bytes[start..]);
+    }
+    sink(b"\"");
 }
 
 /// Objects and arrays nested deeper than this are refused, as by bunko-library's pyjson

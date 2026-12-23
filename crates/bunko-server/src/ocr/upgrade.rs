@@ -633,7 +633,7 @@ impl Upgrade {
     }
 
     fn bare_rel(rel: &str) -> String {
-        format!("{}.mokuro", &rel[..rel.len() - 4])
+        format!("{}.mokuro", sidecar_names::cbz_stem(rel).unwrap_or(rel))
     }
 
     /// The volume's layer sidecars (plain `.mokuro`), sorted, as the directory lists them
@@ -1756,5 +1756,22 @@ mod tests {
                 Some("gcv".into())
             ]
         );
+    }
+
+    /// Review Focus 5 (O2): precision is provenance, never identity. A nar-small sidecar
+    /// read at fp16 (a row switched to fp16, or an `auto-accuracy` row on a GPU) is as
+    /// current as one read at fp32: nothing is re-read.
+    #[test]
+    fn fp16_is_provenance_not_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        for p in ["fp32", "fp16"] {
+            let f = tmp.path().join(format!("{p}.mokuro"));
+            std::fs::write(&f, format!(r#"{{"version":"0.2.1","ocr_engine":{{"id":"nar-small","revision":2,"detector":"animetext-blocks","precision":"{p}"}},"pages":[]}}"#)).unwrap();
+            let r = classify(&f, None);
+            assert!(
+                r.is_current(&("nar-small".into(), "animetext-blocks".into(), None), 2),
+                "{p}"
+            );
+        }
     }
 }

@@ -121,8 +121,12 @@ fn virtual_to_physical(
 
 impl AuthBackend for DbAuthBackend {
     fn resolve_token(&self, token: &str) -> Option<AuthUser> {
-        match self.db.resolve_auth_token(token) {
-            Ok(u) => u.map(to_auth),
+        self.resolve_token_detail(token).map(|(u, _)| u)
+    }
+
+    fn resolve_token_detail(&self, token: &str) -> Option<(AuthUser, bool)> {
+        match self.db.resolve_auth_token_detail(token) {
+            Ok(u) => u.map(|(u, passwordless)| (to_auth(u), passwordless)),
             Err(e) => {
                 warn!("token lookup failed: {e}");
                 None

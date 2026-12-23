@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bunko_layout::json::Value;
-use bunko_layout::sidecar::{MOKURO_FORMAT_VERSION, OcrEngine, Page, VolumeHeader, build_volume};
+use bunko_layout::sidecar::{
+    MOKURO_FORMAT_VERSION, OcrEngine, Page, VolumeHeader, write_volume_sidecar,
+};
 use bunko_ocr::pages::ArchivePages;
 use bunko_processor::{
     CancelToken, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta, VolumeOutcome,
@@ -93,11 +94,10 @@ pub struct EngineRunner {
     pipeline: Arc<Pipeline<Work>>,
     router: Mutex<Option<std::thread::JoinHandle<()>>>,
     feed: Turnstile,
-    broken: Mutex<Option<String>>,
     /// How wide a benchmark may make each stage (`plan::width_ceilings`).
     ceilings: BTreeMap<String, u32>,
-    // Keeps the models alive as long as the session.
-    _engines: Arc<Engines>,
+    /// The session's models (kept alive as long as the session).
+    engines: Arc<Engines>,
 }
 
 impl EngineRunner {
@@ -154,18 +154,25 @@ impl EngineRunner {
                 })
                 .map_err(|e| format!("could not start the pipeline sink: {e}"))?
         };
+        // Release any model-loading scratch pages before the first volume starts.
+        crate::runtime::trim_heap();
         Ok(EngineRunner {
             info,
             pipeline,
             router: Mutex::new(Some(router)),
             feed: Turnstile::default(),
-            broken: Mutex::new(None),
             ceilings,
-            _engines: engines,
+            engines,
         })
     }
 
-    fn sidecar(&self, meta: &VolumeMeta, pages: &[(String, Page)]) -> Value {
+    /// Why the session cannot read any more ([`bunko_vlm::Recognizer::broken`]): a Vulkan read
+    /// failed. Every volume then ends with [`RunError::Fatal`], nothing published.
+    fn broken(&self) -> Option<String> {
+        self.engines.recognizer.as_ref().and_then(|r| r.broken())
+    }
+
+    fn header(&self, meta: &VolumeMeta) -> VolumeHeader {
         let pick = |v: &str| {
             if v.trim().is_empty() {
                 meta.stem.clone()
@@ -191,15 +198,14 @@ impl EngineRunner {
             .into_iter()
             .map(|p| (p.role.into(), p.name.into(), p.version.into()))
             .collect();
-        let header = VolumeHeader {
+        VolumeHeader {
             version: MOKURO_FORMAT_VERSION.to_string(),
             title: pick(&meta.title),
             title_uuid: uuid(&meta.title_uuid),
             volume: pick(&meta.volume),
             volume_uuid: uuid(&meta.volume_uuid),
             ocr_engine: Some(engine.to_value()),
-        };
-        build_volume(&header, pages)
+        }
     }
 }
 
@@ -241,7 +247,7 @@ impl VolumeRunner for EngineRunner {
         progress: &dyn Fn(PageProgress),
         cancel: &CancelToken,
     ) -> Result<VolumeOutcome, RunError> {
-        if let Some(e) = self.broken.lock().clone() {
+        if let Some(e) = self.broken() {
             return Err(RunError::Fatal(e));
         }
         let ticket = self.feed.ticket();
@@ -329,7 +335,8 @@ impl EngineRunner {
                 }
                 self.feed.done(ticket);
             });
-            let result = sink(&vol, &rx, &pages, progress, cancel, &fed, &feeder);
+            let broken = || self.broken();
+            let result = sink(&vol, &rx, &pages, progress, cancel, &fed, &feeder, &broken);
             if result.is_err() {
                 vol.cancelled.store(true, Ordering::SeqCst);
             }
@@ -340,11 +347,12 @@ impl EngineRunner {
         if results.is_empty() {
             return Err(RunError::Volume("every page failed".into()));
         }
-        let volume = self.sidecar(meta, &results);
-        bunko_layout::sidecar::write_sidecar(out, &volume)
+        write_volume_sidecar(out, &self.header(meta), &results)
             .map_err(|e| RunError::Volume(e.to_string()))?;
-        // The volume's buffers are gone: give the C heap's free pages back.
+        // The volume's buffers are gone: give the C heap's free pages back, and this
+        // thread's allocator cache.
         crate::runtime::trim_heap();
+        bunko_core::mem::release_thread_cache();
         let stats = self.pipeline.report().since(mark.lock().as_ref());
         Ok(VolumeOutcome {
             pages: results.len() as u32,
@@ -355,7 +363,9 @@ impl EngineRunner {
 }
 
 /// Collect a volume's pages from the pipeline in page order until every page is back
-/// (or the volume is cancelled, or the pipeline stopped feeding it).
+/// (or the volume is cancelled, or the pipeline stopped feeding it). A page that failed
+/// while the recognizer is `broken` ends the volume with [`RunError::Fatal`]: no blank
+/// page stands in for text a failed GPU could not read.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sink(
     vol: &Arc<VolumeCtx>,
@@ -365,6 +375,7 @@ fn sink(
     cancel: &CancelToken,
     fed: &AtomicU64,
     feeder: &std::thread::ScopedJoinHandle<'_, ()>,
+    broken: &dyn Fn() -> Option<String>,
 ) -> Result<(Vec<(String, Page)>, u32), RunError> {
     let total = pages.len();
     let mut held: HashMap<usize, Finished> = HashMap::new();
@@ -418,6 +429,7 @@ fn sink(
             }
         }
         while let Some(f) = held.remove(&next) {
+            let mut page_failed = false;
             match f.outcome {
                 Ok(page) => {
                     debug!(
@@ -432,7 +444,12 @@ fn sink(
                     results.push((f.rel, page));
                 }
                 Err(failure) => {
+                    if let Some(why) = broken() {
+                        error!(claim = %vol.claim, "page {}: {}", f.rel, failure.error);
+                        return Err(RunError::Fatal(why));
+                    }
                     failed += 1;
+                    page_failed = true;
                     error!(claim = %vol.claim, "page {}: {}", f.rel, failure.error);
                     if let Some((w, h)) = failure.size {
                         results.push((f.rel, Page::blank(w, h)));
@@ -441,9 +458,11 @@ fn sink(
             }
             page_started = Instant::now();
             next += 1;
-            progress(PageProgress::Page {
-                done: next as u32,
-                total: total as u32,
+            let (done, total) = (next as u32, total as u32);
+            progress(if page_failed {
+                PageProgress::PageFailed { done, total }
+            } else {
+                PageProgress::Page { done, total }
             });
         }
     }
@@ -501,7 +520,7 @@ mod tests {
                     cancel.cancel();
                 }
             });
-            sink(&vol, &rx, &pages, &|_| {}, &cancel, &fed, &feeder)
+            sink(&vol, &rx, &pages, &|_| {}, &cancel, &fed, &feeder, &|| None)
         })
     }
 
@@ -523,5 +542,59 @@ mod tests {
             }
             other => panic!("{:?}", other.err()),
         }
+    }
+
+    /// A volume whose pages come back with page `bad` failed (the recognizer's read
+    /// failed there), the recognizer `broken` or not.
+    fn a_page_failed(
+        bad: usize,
+        broken: Option<&str>,
+    ) -> Result<(Vec<(String, Page)>, u32), RunError> {
+        let (tx, rx) = std::sync::mpsc::channel::<Finished>();
+        let vol = Arc::new(VolumeCtx {
+            claim: "c1".into(),
+            cancelled: AtomicBool::new(false),
+            results: Mutex::new(tx.clone()),
+        });
+        let pages: Vec<String> = (1..=3).map(|n| format!("00{n}.png")).collect();
+        for (index, rel) in pages.iter().enumerate() {
+            let outcome = if index == bad {
+                Err(crate::page::Failure {
+                    error: "recognizer: ncnn: VK_ERROR_DEVICE_LOST".into(),
+                    size: Some((100, 200)),
+                })
+            } else {
+                Ok(Page::blank(100, 200))
+            };
+            tx.send(Finished {
+                index,
+                rel: rel.clone(),
+                outcome,
+            })
+            .unwrap();
+        }
+        let cancel = CancelToken::new();
+        let fed = AtomicU64::new(pages.len() as u64);
+        let broken = || broken.map(str::to_string);
+        std::thread::scope(|scope| {
+            let feeder = scope.spawn(|| {});
+            sink(&vol, &rx, &pages, &|_| {}, &cancel, &fed, &feeder, &broken)
+        })
+    }
+
+    /// Review C1: a page the broken Vulkan recognizer could not read ends the volume
+    /// with `Fatal` (the session's end: nothing is written, the volume is offered again),
+    /// on the first page as on a later one, never a blank page standing in for its text.
+    /// A page that failed for another reason still becomes a blank page.
+    #[test]
+    fn a_page_a_broken_recognizer_could_not_read_ends_the_session() {
+        for bad in [0, 1] {
+            match a_page_failed(bad, Some("ncnn failed while reading")) {
+                Err(RunError::Fatal(e)) => assert_eq!(e, "ncnn failed while reading"),
+                other => panic!("page {bad}: {:?}", other.map(|(r, f)| (r.len(), f))),
+            }
+        }
+        let (results, failed) = a_page_failed(1, None).unwrap();
+        assert_eq!((results.len(), failed), (3, 1));
     }
 }

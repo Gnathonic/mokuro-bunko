@@ -124,10 +124,15 @@ struct Inner {
     update: Mutex<(Option<UpdateView>, Vec<Problem>)>,
     /// The background OCR install's state and the problem its failure raised.
     install: Mutex<(Option<OcrInstall>, Vec<Problem>)>,
+    /// A processor's OCR does not start.
+    no_ocr: Mutex<Option<Problem>>,
     install_trigger: Mutex<Option<InstallTrigger>>,
     urls: Mutex<Urls>,
     load: Mutex<Option<Arc<dyn LoadProbe>>>,
     stop: Mutex<Option<CancellationToken>>,
+    /// Set by a stop that is a Quit (`POST /control/stop` `{"release": true}`), before
+    /// `stop` is cancelled: the instance hands its library over on the way out.
+    release: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 /// The handle every part of an instance shares (cheap to clone).
@@ -173,6 +178,7 @@ impl Control {
                 dashboard: "/app/dashboard".into(),
                 library: None,
                 logs_dir: Some(config.storage.join("logs").display().to_string()),
+                admin: None,
             }),
             config,
             changes,
@@ -186,9 +192,11 @@ impl Control {
             problems: Mutex::new(Vec::new()),
             update: Mutex::new((None, Vec::new())),
             install: Mutex::new((None, Vec::new())),
+            no_ocr: Mutex::new(None),
             install_trigger: Mutex::new(None),
             load: Mutex::new(None),
             stop: Mutex::new(None),
+            release: Mutex::new(None),
         }))
     }
 
@@ -310,6 +318,16 @@ impl Control {
         }
     }
 
+    /// A processor's OCR does not start (None: it does), listed with the other problems.
+    pub fn set_no_ocr(&self, problem: Option<Problem>) {
+        let mut p = self.0.no_ocr.lock();
+        if *p != problem {
+            *p = problem;
+            drop(p);
+            self.0.changes.bump();
+        }
+    }
+
     /// The background OCR install (`status.install`) and the problems it raises (a
     /// failure: listed after the doctor's, so the tray shows "!").
     pub fn set_install(&self, view: Option<OcrInstall>, problems: Vec<Problem>) {
@@ -357,6 +375,20 @@ impl Control {
         self.0.changes.bump();
     }
 
+    /// Where a library server's pages are now: its web address (`urls.library`; None
+    /// while it has no network port) and the desktop app's admin pages on this listener
+    /// (`urls.admin`; None: they are the web address's). A change is an event.
+    pub fn set_pages(&self, library: Option<&str>, admin: Option<&str>) {
+        let mut u = self.0.urls.lock();
+        if u.library.as_deref() == library && u.admin.as_deref() == admin {
+            return;
+        }
+        u.library = library.map(str::to_string);
+        u.admin = admin.map(str::to_string);
+        drop(u);
+        self.0.changes.bump();
+    }
+
     pub fn set_load_probe(&self, probe: Arc<dyn LoadProbe>) {
         *self.0.load.lock() = Some(probe);
     }
@@ -364,6 +396,12 @@ impl Control {
     /// What `POST /control/stop` cancels (only honoured when managed).
     pub fn set_stop(&self, stop: CancellationToken) {
         *self.0.stop.lock() = Some(stop);
+    }
+
+    /// What a Quit sets before it cancels `stop` ([`Control::stop`] with `release`):
+    /// the server then writes `released` into a cloud library's marker on the way out.
+    pub fn set_release_on_quit(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        *self.0.release.lock() = Some(flag);
     }
 
     // --- what the API does ------------------------------------------------------------
@@ -431,6 +469,7 @@ impl Control {
                 let mut p = self.0.problems.lock().clone();
                 p.extend(self.0.update.lock().1.iter().cloned());
                 p.extend(self.0.install.lock().1.iter().cloned());
+                p.extend(self.0.no_ocr.lock().iter().cloned());
                 p
             },
             urls: self.0.urls.lock().clone(),
@@ -472,13 +511,21 @@ impl Control {
     }
 
     /// `POST /control/stop`: only an instance the tray started stops this way.
-    pub fn stop(&self) -> Result<(), ControlError> {
+    /// `release`: the tray's Quit (not a restart for an update): the instance hands
+    /// its library over to another Bunko on the way out.
+    pub fn stop(&self, release: bool) -> Result<(), ControlError> {
         if !self.0.config.managed {
             return Err(ControlError::NotManaged);
         }
         match self.0.stop.lock().as_ref() {
             Some(t) => {
-                tracing::info!("Stopping: asked by the tray (POST /control/stop)");
+                if release && let Some(flag) = self.0.release.lock().as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tracing::info!(
+                    "Stopping: asked by the tray (POST /control/stop{})",
+                    if release { ", Quit" } else { "" }
+                );
                 t.cancel();
                 Ok(())
             }

@@ -64,7 +64,7 @@ pub fn control_status_url(file: &bunko_control::ControlFile) -> String {
 
 /// `status.library.storage` of the running instance (`None`: it reports none, e.g. a
 /// processor or an older version). Errors never carry the token.
-fn ask_control(file: &bunko_control::ControlFile) -> Result<Option<Value>, String> {
+pub(crate) fn ask_control(file: &bunko_control::ControlFile) -> Result<Option<Value>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -223,7 +223,7 @@ pub fn describe(v: &Value, source: &str) -> Vec<String> {
     }
     let lease = &v["lease"];
     if let Some(state) = text(&lease["state"]) {
-        // This Bunko's own claim (with the time left), or the other Bunko's name.
+        // A detail when there is one, else the other Bunko's name.
         let line = match (text(&lease["detail"]), text(&lease["holder"]["name"])) {
             (Some(d), _) => format!("Lease:   {state}: {d}"),
             (None, Some(by)) if lease["holder"]["ours"] != true => {
@@ -245,8 +245,79 @@ pub fn describe(v: &Value, source: &str) -> Vec<String> {
             bytes(n("spool_bytes"))
         ));
     }
+    let i = &v["index"];
+    if i.is_object() {
+        let n = |k: &str| i[k].as_u64().unwrap_or(0);
+        let mut line = format!("Index:   {} file", bytes(n("file_bytes")));
+        if n("reclaimable_bytes") > 0 {
+            line.push_str(&format!(", {} of it unused", bytes(n("reclaimable_bytes"))));
+        }
+        if let Some(d) = text(&i["detail"]) {
+            line.push_str(&format!(": {d}"));
+        }
+        out.push(line);
+    }
+    if let Some(line) = disk_line(&v["disk"]) {
+        out.push(line);
+    }
     out.push(format!("(from the {source})"));
     out
+}
+
+/// The status's `disk`: free space against the floor, its state, and each part
+/// against its budget.
+fn disk_line(d: &Value) -> Option<String> {
+    if !d.is_object() {
+        return None;
+    }
+    let n = |v: &Value| v.as_u64();
+    let free = match (n(&d["free_bytes"]), n(&d["total_bytes"])) {
+        (Some(f), Some(t)) => format!("{} free of {}", bytes(f), bytes(t)),
+        _ => "free space unknown".to_string(),
+    };
+    let part = |k: &str, label: &str| {
+        let p = &d["parts"][k];
+        // The outbox's budget limits the writes that wait, not every file there. A server
+        // from before the two were told apart gives the waiting ones as `bytes`.
+        let waiting = n(&p["waiting_bytes"]);
+        let size = bytes(waiting.or(n(&p["bytes"]))?);
+        let mut out = match n(&p["budget_bytes"]) {
+            Some(b) => format!("{label} {size} of {}", bytes(b)),
+            None => format!("{label} {size}"),
+        };
+        if waiting.is_some() {
+            let files = match (n(&p["bytes"]), p["listed"].as_str()) {
+                (Some(b), Some("partial")) => format!("at least {}", bytes(b)),
+                (Some(b), _) => bytes(b),
+                (None, _) => "unknown".to_string(),
+            };
+            out.push_str(&format!(", all outbox files {files}"));
+        }
+        Some(out)
+    };
+    let parts: Vec<String> = [
+        ("blobs", "small files"),
+        ("spool", "archives"),
+        ("directories", "archive directories"),
+        ("index_file", "index"),
+        ("outbox", "waiting uploads"),
+    ]
+    .iter()
+    .filter_map(|(k, l)| part(k, l))
+    .collect();
+    // No floor figure while the disk cannot be read: none is kept.
+    let kept = n(&d["floor_bytes"]).map_or("no free space kept".to_string(), |f| {
+        format!("{} kept free", bytes(f))
+    });
+    let mut line = format!(
+        "Disk:    {} ({free}, {kept}); {}",
+        text(&d["state"]).unwrap_or_else(|| "unknown".into()),
+        parts.join(", ")
+    );
+    if let Some(detail) = text(&d["detail"]) {
+        line.push_str(&format!(": {detail}"));
+    }
+    Some(line)
 }
 
 // ---- library connect / disconnect (0.8 §7) -----------------------------------------
@@ -570,7 +641,7 @@ where
     Fut: std::future::Future<Output = Result<bool, Fail>>,
 {
     loop {
-        let line = tokio::task::spawn_blocking(|| {
+        let line = bunko_core::mem::spawn_blocking(|| {
             crate::prompt::text_opts("Paste the address here", None, false)
         })
         .await
@@ -1266,6 +1337,54 @@ mod tests {
         assert!(!all.contains("password"));
     }
 
+    /// An index file larger than its contents says so, and when it shrinks.
+    #[test]
+    fn the_disk_reads_as_a_line() {
+        let mut d = json!({
+            "total_bytes": 10_737_418_240u64, "free_bytes": 268_435_456u64,
+            "floor_bytes": 536_870_912u64, "state": "low",
+            "detail": "Less than 512.0 MiB is free.",
+            "parts": {
+                "blobs": {"bytes": 0, "budget_bytes": 536_870_912u64},
+                "spool": {"bytes": 1_073_741_824u64, "budget_bytes": 1_610_612_736u64},
+                "directories": {"bytes": 1_048_576u64, "budget_bytes": 214_748_364u64},
+                "index_file": {"bytes": 4_194_304u64, "budget_bytes": null},
+                "outbox": {"bytes": 0, "budget_bytes": 1_610_612_736u64},
+            },
+        });
+        assert_eq!(
+            disk_line(&d).unwrap(),
+            "Disk:    low (256.0 MiB free of 10.0 GiB, 512.0 MiB kept free); small files 0 B of 512.0 MiB, archives 1.0 GiB of 1.5 GiB, archive directories 1.0 MiB of 204.8 MiB, index 4.0 MiB, waiting uploads 0 B of 1.5 GiB: Less than 512.0 MiB is free."
+        );
+        // The limit stands beside the writes it limits; every file there is its own number,
+        // which says when the folder was read in part or not at all.
+        for (size, listed, reads) in [
+            (json!(9_663_676_416u64), "full", "9.0 GiB"),
+            (json!(1024), "partial", "at least 1.0 KiB"),
+            (Value::Null, "unreadable", "unknown"),
+        ] {
+            d["parts"]["outbox"] = json!({"bytes": size, "budget_bytes": 1_610_612_736u64,
+                "listed": listed, "waiting_bytes": 2048});
+            let line = disk_line(&d).unwrap();
+            let want = format!("waiting uploads 2.0 KiB of 1.5 GiB, all outbox files {reads}: ");
+            assert!(line.contains(&want), "{line}");
+        }
+        assert_eq!(disk_line(&Value::Null), None);
+    }
+
+    #[test]
+    fn an_oversized_index_reads_as_a_line() {
+        let v = json!({"backend": "gdrive", "folder": "mokuro-reader", "store_id": "x",
+            "index": {"file_bytes": 1_610_612_736u64, "reclaimable_bytes": 1_590_689_792u64,
+                "upkeep": "waiting-for-room", "need_free_bytes": 130_023_424u64,
+                "detail": "The library index file is 1.5 GiB larger than its contents; it shrinks once 124.0 MiB are free on its disk."}});
+        let lines = describe(&v, "running server");
+        assert!(
+            lines.contains(&"Index:   1.5 GiB file, 1.5 GiB of it unused: The library index file is 1.5 GiB larger than its contents; it shrinks once 124.0 MiB are free on its disk.".to_string()),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn live_blocks_read_as_lines() {
         let v = json!({
@@ -1289,16 +1408,10 @@ mod tests {
                 "(from the running server)",
             ]
         );
-        // This Bunko's first claim: what the bridge's 503 says, with the time left.
+        // This Bunko writing its marker: the state alone (no wait to count down).
         let mut v = v;
-        v["lease"] = json!({"state": "claiming", "can_take_over": false, "claiming_left_s": 540,
-            "detail": "This Bunko is still claiming the library: about 9 min left"});
-        assert!(
-            describe(&v, "running server").contains(
-                &"Lease:   claiming: This Bunko is still claiming the library: about 9 min left"
-                    .to_string()
-            )
-        );
+        v["lease"] = json!({"state": "claiming", "can_take_over": false});
+        assert!(describe(&v, "running server").contains(&"Lease:   claiming".to_string()));
         v["lease"] = json!({"state": "standby", "can_take_over": true,
             "holder": {"name": "nas", "ours": false}});
         assert!(
@@ -1864,6 +1977,7 @@ mod tests {
                 .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
                 .unwrap();
             let port = l.local_addr().unwrap().port();
+            #[allow(clippy::disallowed_methods)] // a test's own client
             rt.spawn(async move { axum::serve(l, app).await.unwrap() });
             port
         };

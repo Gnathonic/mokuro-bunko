@@ -379,7 +379,9 @@ impl Window {
             {
                 ip.principals.push(p.clone());
             }
-            if let Some(ua) = &r.user_agent {
+            if let Some(ua) = &r.user_agent
+                && ip.user_agent.as_deref() != Some(ua.as_str())
+            {
                 // The address's last agent: only its growth is charged, and with no room
                 // left the one it has stays.
                 let had = ip
@@ -590,10 +592,13 @@ impl super::Inner {
             protocol: r.class.protocol,
             path: &r.path,
         });
-        let country =
+        let country = if self.geo.is_enabled() {
             r.ip.parse::<IpAddr>()
                 .ok()
-                .and_then(|ip| self.geo.country(&ip));
+                .and_then(|ip| self.geo.country(&ip))
+        } else {
+            None
+        };
         self.collector.fold(&r, client, country);
         // A preflight is nobody's: no crawl signal either.
         if let Some(principal) = r.principal.as_ref()

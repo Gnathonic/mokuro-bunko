@@ -175,3 +175,78 @@ test("a session whose opening named nothing leaves its content writes unnamed, n
     assert.deepEqual(await writes.names(), []);
     assert.deepEqual(writes.unnamed(), ['PUT /graph/upload/626b/s9']);
 });
+
+const CS = `${SIM}/mega/cs`;
+const BLOB = 'Zm9vYmFy-attr-1';
+/** A `p` that puts one node whose attribute blob is `blob`. */
+const put = (blob) => [{ a: 'p', t: 'N0000737', n: [{ h: 'tok', t: 0, a: blob, k: 'key' }] }];
+const tree = [{ id: 'N0000745', name: 'Vol 1.cbz' }];
+
+test('a MEGA upload names its node by the handle in the answer', async () => {
+    const { page, rig } = fakeBrowser('mega', tree);
+    const writes = recordReaderWrites(page, rig);
+    page.emit(
+        'requestfinished',
+        request('POST', CS, { body: put(BLOB), answer: { status: 200, json: [{ f: [{ h: 'N0000745', a: BLOB }] }] } }),
+    );
+    assert.deepEqual(await writes.names(), ['Vol 1.cbz']);
+    assert.deepEqual(writes.unnamed(), []);
+});
+
+test("a MEGA upload whose answer is gone is named by the `sc` packet that announced its node", async () => {
+    const { page, rig } = fakeBrowser('mega', tree);
+    const writes = recordReaderWrites(page, rig);
+    // The Worker was ended before the body was asked for.
+    page.emit('requestfinished', request('POST', CS, { body: put(BLOB), answer: { status: 200 } }));
+    page.emit(
+        'requestfinished',
+        request('POST', `${SIM}/mega/sc?sn=x`, {
+            answer: { status: 200, json: { a: [{ a: 't', t: { f: [{ h: 'N0000745', p: 'N0000737', a: BLOB, s: 1086 }] } }] } },
+        }),
+    );
+    assert.deepEqual(await writes.names(), ['Vol 1.cbz']);
+    assert.deepEqual(writes.unnamed(), []);
+});
+
+test('a MEGA upload whose answer is gone is named by an `f` fetch that lists its node', async () => {
+    const { page, rig } = fakeBrowser('mega', tree);
+    const writes = recordReaderWrites(page, rig);
+    page.emit('requestfinished', request('POST', CS, { body: put(BLOB), answer: { status: 200 } }));
+    page.emit(
+        'requestfinished',
+        request('POST', CS, {
+            body: [{ a: 'f', c: 1 }],
+            answer: { status: 200, json: [{ f: [{ h: 'N0000737', p: 'N0000001', a: 'other' }, { h: 'N0000745', p: 'N0000737', a: BLOB }] }] },
+        }),
+    );
+    assert.deepEqual(await writes.names(), ['Vol 1.cbz']);
+    assert.deepEqual(writes.unnamed(), []);
+});
+
+test('a MEGA node announced before its upload finished is still found', async () => {
+    const { page, rig } = fakeBrowser('mega', tree);
+    const writes = recordReaderWrites(page, rig);
+    page.emit(
+        'requestfinished',
+        request('POST', `${SIM}/mega/sc?sn=x`, {
+            answer: { status: 200, json: { a: [{ a: 't', t: { f: [{ h: 'N0000745', a: BLOB }] } }] } },
+        }),
+    );
+    page.emit('requestfinished', request('POST', CS, { body: put(BLOB), answer: { status: 200 } }));
+    assert.deepEqual(await writes.names(), ['Vol 1.cbz']);
+    assert.deepEqual(writes.unnamed(), []);
+});
+
+test('a MEGA upload whose answer is gone and whose blob is never announced stays unnamed', async () => {
+    const { page, rig } = fakeBrowser('mega', tree);
+    const writes = recordReaderWrites(page, rig);
+    page.emit('requestfinished', request('POST', CS, { body: put(BLOB), answer: { status: 200 } }));
+    page.emit(
+        'requestfinished',
+        request('POST', `${SIM}/mega/sc?sn=x`, {
+            answer: { status: 200, json: { a: [{ a: 't', t: { f: [{ h: 'N0000745', a: 'another blob' }] } }] } },
+        }),
+    );
+    assert.deepEqual(await writes.names(), []);
+    assert.deepEqual(writes.unnamed(), ['POST /mega/cs']);
+});

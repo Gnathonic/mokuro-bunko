@@ -146,6 +146,8 @@ fn env() -> Env {
     std::fs::create_dir_all(config.storage.layout().library()).unwrap();
     let opts = ServeOptions::default();
     let services = Services::new(config, None, &opts).unwrap();
+    // As `serve` does: without the scheduler `/api/health` waits out a 2 s deadline.
+    services.ocr.start(services.stop.child_token());
     // An admin, so `/` is the home page rather than the setup redirect.
     services
         .db

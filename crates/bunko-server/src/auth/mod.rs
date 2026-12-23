@@ -36,6 +36,13 @@ pub struct Identity {
     /// files are the cloud root's own. Decided per request from the live config, after
     /// authentication; never true for anonymous.
     pub owns_cloud_root: bool,
+    /// Signed in by a bearer token whose account has no password: honoured only while
+    /// Bunko is closed to others (`crate::accounts::local::closed_to_others`), which
+    /// [`crate::core::RequestCtx`] checks per request.
+    pub passwordless: bool,
+    /// The desktop app's owner, through its private control channel
+    /// ([`crate::accounts::local::InApp`]): an admin with no account.
+    pub in_app: bool,
 }
 
 impl Identity {
@@ -70,6 +77,10 @@ pub struct OwnerUnknown;
 pub trait AuthBackend: Send + Sync {
     /// Live user for a bearer token (disabled/deleted/expired → None).
     fn resolve_token(&self, token: &str) -> Option<AuthUser>;
+    /// [`resolve_token`](Self::resolve_token), and whether the account has no password.
+    fn resolve_token_detail(&self, token: &str) -> Option<(AuthUser, bool)> {
+        self.resolve_token(token).map(|u| (u, false))
+    }
     /// Password check for an active user.
     fn check_password(&self, username: &str, password: &str) -> Option<AuthUser>;
     /// A recently verified `(username, password)` pair, answered without bcrypt or the
@@ -176,9 +187,10 @@ pub fn authenticate(
         return Identity::default();
     };
     if let Some(token) = value.strip_prefix("Bearer ") {
-        return match backend.resolve_token(token.trim()) {
-            Some(user) => Identity {
+        return match backend.resolve_token_detail(token.trim()) {
+            Some((user, passwordless)) => Identity {
                 user: Some(user),
+                passwordless,
                 ..Default::default()
             },
             None => Identity {
@@ -201,7 +213,7 @@ pub fn authenticate(
                     ..Default::default()
                 };
             }
-            let key = format!("{client_ip}:{username}");
+            let key = crate::http::limiter::login_key(client_ip, &username);
             if let Err(retry) = limiter.allow_blocking(&key) {
                 return Identity {
                     error: Some(format!("Too many failed attempts. Retry in {retry}s")),
@@ -777,7 +789,7 @@ fn authorize_layer(
         return Some(progress_write(id).and_then(|()| {
             if moving && dest != Some(LayerClass::Personal) {
                 Err(Denied::new(403, BETWEEN))
-            } else if m == "PUT" && sidecar_names::strip_suffix_ci(path, ".gz").is_some() {
+            } else if m == "PUT" && sidecar_names::strip_suffix_folded(path, ".gz").is_some() {
                 Err(Denied::new(
                     403,
                     "Permission denied: corrections are saved as plain .mokuro",
@@ -2478,14 +2490,19 @@ mod tests {
         }
         // Reads are the resolver's business.
         assert_eq!(ask("GET", edit, None, None), Ok(()));
-        // Plain `.mokuro` only.
-        assert_eq!(
-            ask("PUT", "/mokuro-reader/S/W.edit.mokuro.gz", None, reg),
-            Err((
-                403,
-                "Permission denied: corrections are saved as plain .mokuro".into()
-            ))
-        );
+        // Plain `.mokuro` only, however the suffix is spelled.
+        for path in [
+            "/mokuro-reader/S/W.edit.mokuro.gz",
+            "/mokuro-reader/S/W.edit.mokuro.g\u{200D}z",
+        ] {
+            assert_eq!(
+                ask("PUT", path, None, reg),
+                Err((
+                    403,
+                    "Permission denied: corrections are saved as plain .mokuro".into()
+                ))
+            );
+        }
         // Ids are read folded (sidecar names rule 2): `EDIT` is the correction.
         assert_eq!(
             ask("PUT", "/mokuro-reader/S/W.EDIT.mokuro", None, reg),

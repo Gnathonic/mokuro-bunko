@@ -131,6 +131,19 @@ pub struct RowProfile {
     pub runs: Map<String, Value>,
     /// A benchmark is stored but stale (the pair is unmeasured there).
     pub stale_bench: bool,
+    /// The row's settings here were decided by an automatic full search
+    /// (`pools_autobench` present): its stored pools, or none when the row's own
+    /// settings won.
+    pub autobench: bool,
+    /// What that search was (the `pools_autobench` object): `evidence`, `lanes` and
+    /// `at` (epoch seconds). Empty for settings written before it was recorded.
+    pub auto_search: Map<String, Value>,
+    /// A search asked again ended unverified: `{evidence, version}` it was asked under
+    /// ([`crate::ocr::sched`]'s search again).
+    pub evidence_asked: Option<Value>,
+    /// A refresh of the automatic settings is not asked for before this (epoch
+    /// seconds).
+    pub refresh_not_before: Option<f64>,
 }
 
 impl RowProfile {
@@ -176,6 +189,50 @@ pub fn machine_pools(stored: &Map<String, Value>, own: &Value) -> Map<String, Va
     out
 }
 
+/// The machine's pools for a row whose stored tables an automatic full search wrote
+/// (marked): key by key, the row's own entries win over the automatic ones, so nothing
+/// set on the row is hidden on any machine. When the row sets a device for a stage and
+/// the automatic table does not state that same device for it (another one, or none),
+/// the automatic widths and queue sizes may have been found for another placement:
+/// none of them is used, and the row's own tables and the derived plan apply. The
+/// automatic device choices for other stages still do.
+pub fn machine_pools_marked(stored: &Map<String, Value>, own: &Value) -> Map<String, Value> {
+    let table = |m: Option<&Value>| m.and_then(Value::as_object).cloned().unwrap_or_default();
+    let stored_devices = table(stored.get("stage_device"));
+    let own_devices = table(own.get("stage_device"));
+    let concrete = |v: &Value| v.as_str().is_some_and(|d| !d.is_empty() && d != POOL_AUTO);
+    let moved = own_devices
+        .iter()
+        .any(|(k, v)| concrete(v) && stored_devices.get(k) != Some(v));
+    let mut out = Map::new();
+    for key in POOL_TABLES {
+        let mut merged = if moved && key != "stage_device" {
+            Map::new()
+        } else {
+            table(stored.get(key))
+        };
+        for (k, v) in table(own.get(key)) {
+            merged.insert(k, v);
+        }
+        out.insert(key.to_string(), Value::Object(merged));
+    }
+    out
+}
+
+/// What the admin page shows as a machine's own tables for a marked profile: each
+/// stored table as it is in force ([`machine_pools_marked`]); a table it does not hold
+/// stays out (the row's own applies there, as the page shows it).
+pub fn marked_tables_in_force(stored: &Map<String, Value>, own: &Value) -> Map<String, Value> {
+    let merged = machine_pools_marked(stored, own);
+    stored
+        .iter()
+        .map(|(k, v)| match merged.get(k) {
+            Some(m) if v.as_object().is_some_and(|t| !t.is_empty()) => (k.clone(), m.clone()),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect()
+}
+
 /// `runner_pools`: `"auto"` widths and capacities are left out (derived there).
 pub fn runner_pools(pools: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
@@ -197,12 +254,15 @@ pub fn runner_pools(pools: &Map<String, Value>) -> Map<String, Value> {
 #[derive(Clone, Debug)]
 pub struct Profiles {
     pub dir: PathBuf,
+    /// Profiles read by this store and its clones (what a test counts).
+    pub reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Profiles {
     pub fn new(storage: &Path) -> Profiles {
         Profiles {
             dir: storage.join(PROFILES_DIRNAME),
+            reads: Default::default(),
         }
     }
 
@@ -224,6 +284,8 @@ impl Profiles {
     }
 
     pub fn load(&self, name: &str) -> Map<String, Value> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self::read(&self.path(name))
     }
 
@@ -318,6 +380,14 @@ impl Profiles {
                 .cloned()
                 .unwrap_or_default(),
             stale_bench: stale,
+            autobench: entry.contains_key("pools_autobench"),
+            auto_search: entry
+                .get("pools_autobench")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+            evidence_asked: entry.get("evidence_asked").cloned(),
+            refresh_not_before: entry.get("refresh_not_before").and_then(Value::as_f64),
         })
     }
 
@@ -331,6 +401,8 @@ impl Profiles {
         let mut paths: Vec<PathBuf> = rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            // This server's own profile is never a processor: not even read.
+            .filter(|p| p.file_name().is_none_or(|f| f != LOCAL_PROFILE_FILENAME))
             .collect();
         paths.sort();
         let mut out = Vec::new();
@@ -442,9 +514,37 @@ impl Profiles {
         keep_existing: bool,
         autobench: bool,
     ) {
+        let search = autobench.then(Map::new);
+        self.set_pools_marked(
+            name,
+            generation_id,
+            pools,
+            recipe,
+            keep_existing,
+            search.as_ref(),
+        );
+    }
+
+    /// [`Self::set_pools`] with what marks them: `autobench` the record of the
+    /// automatic full search that decided them (kept as `pools_autobench`), None for
+    /// pools somebody set.
+    pub fn set_pools_marked(
+        &self,
+        name: &str,
+        generation_id: &str,
+        pools: &Map<String, Value>,
+        recipe: Option<&(String, String, Option<u32>)>,
+        keep_existing: bool,
+        autobench: Option<&Map<String, Value>>,
+    ) {
         self.update(name, true, |p| {
             let row = Self::row_entry(p, generation_id, recipe);
-            if keep_existing && holds_pools(row.get("pools")) {
+            // Kept: pools somebody set. An automatic search's own (marked) settings are
+            // what a newer automatic search replaces.
+            if keep_existing
+                && holds_pools(row.get("pools"))
+                && !row.contains_key("pools_autobench")
+            {
                 return;
             }
             let pools: Map<String, Value> = pools
@@ -453,10 +553,54 @@ impl Profiles {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             row.insert("pools".into(), Value::Object(pools));
-            if autobench {
-                row.insert("pools_autobench".into(), json!({}));
+            if let Some(search) = autobench {
+                row.insert("pools_autobench".into(), Value::Object(search.clone()));
             } else {
                 row.remove("pools_autobench");
+            }
+        });
+    }
+
+    /// An automatic search found the row's own settings best: the pools an earlier
+    /// automatic search wrote (marked) go, and the row's settings are recorded as
+    /// decided by `search`. Pools somebody set stay, and nothing is recorded over them.
+    pub fn clear_auto_pools(
+        &self,
+        name: &str,
+        generation_id: &str,
+        recipe: Option<&(String, String, Option<u32>)>,
+        search: &Map<String, Value>,
+    ) {
+        self.update(name, true, |p| {
+            let row = Self::row_entry(p, generation_id, recipe);
+            if holds_pools(row.get("pools")) && !row.contains_key("pools_autobench") {
+                return;
+            }
+            row.remove("pools");
+            row.insert("pools_autobench".into(), Value::Object(search.clone()));
+        });
+    }
+
+    /// One bookkeeping value (`evidence_asked`, `refresh_not_before`) of the row entry
+    /// an automatic search decided: written only into an existing entry that still
+    /// carries the marker and still has `recipe`. Never creates or resets an entry.
+    pub fn set_marked_row_value(
+        &self,
+        name: &str,
+        generation_id: &str,
+        recipe: &(String, String, Option<u32>),
+        key: &str,
+        value: Value,
+    ) {
+        let wanted = recipe_value(recipe);
+        self.update(name, false, |p| {
+            let entry = p
+                .get_mut("rows")
+                .and_then(|r| r.get_mut(generation_id))
+                .and_then(Value::as_object_mut)
+                .filter(|e| e.contains_key("pools_autobench") && e.get("recipe") == Some(&wanted));
+            if let Some(entry) = entry {
+                entry.insert(key.into(), value);
             }
         });
     }
@@ -471,6 +615,9 @@ impl Profiles {
         self.update(name, true, |p| {
             let row = Self::row_entry(p, generation_id, recipe);
             row.insert("bench".into(), Value::Object(bench.clone()));
+            // A new result answers what the old one's searches again asked.
+            row.remove("evidence_asked");
+            row.remove("refresh_not_before");
         });
     }
 
@@ -647,6 +794,89 @@ pub fn ascii_escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bookkeeping value goes only into an existing marked entry of the same recipe:
+    /// it never creates, resets or touches somebody's entry.
+    #[test]
+    fn a_marked_row_value_never_creates_or_resets_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Profiles::new(dir.path());
+        let old = (
+            "hayai-nova".to_string(),
+            "ppocr-manga".to_string(),
+            Some(512),
+        );
+        let new = (
+            "paddle-manga".to_string(),
+            "ppocr-manga".to_string(),
+            Some(512),
+        );
+        let mut pools = Map::new();
+        pools.insert("stage_workers".into(), json!({"detect": 3}));
+        let mark = |p: &Profiles, recipe| {
+            p.set_marked_row_value("box", "g-1", recipe, "evidence_asked", json!({"x": 1}))
+        };
+        // No file, no entry: nothing is created.
+        mark(&p, &old);
+        assert!(p.row("box", "g-1", Some(&old)).is_none());
+        // Somebody's table for the new recipe: the old recipe's answer leaves it.
+        p.set_pools("box", "g-1", &pools, Some(&new), false, false);
+        mark(&p, &old);
+        let got = p.row("box", "g-1", Some(&new)).unwrap();
+        assert_eq!(got.pools["stage_workers"], json!({"detect": 3}));
+        assert!(got.evidence_asked.is_none());
+        // Unmarked, same recipe: untouched too.
+        mark(&p, &new);
+        assert!(
+            p.row("box", "g-1", Some(&new))
+                .unwrap()
+                .evidence_asked
+                .is_none()
+        );
+        // Marked, same recipe: written.
+        p.set_pools("box", "g-1", &pools, Some(&new), false, true);
+        mark(&p, &new);
+        assert!(
+            p.row("box", "g-1", Some(&new))
+                .unwrap()
+                .evidence_asked
+                .is_some()
+        );
+    }
+
+    /// The admin page shows a marked table as it is in force: the row's own entries over
+    /// it key by key; tables the machine does not hold stay as stored.
+    #[test]
+    fn marked_tables_show_the_rows_own_entries_over_them() {
+        let stored = json!({"stage_workers": {"detect": 2, "post": 2}, "queue_capacity": {}, "stage_device": {"engine": "cpu"}});
+        let own = json!({"stage_workers": {"detect": 3}, "queue_capacity": {"post": 8}, "stage_device": {}});
+        let shown = marked_tables_in_force(stored.as_object().unwrap(), &own);
+        assert_eq!(shown["stage_workers"], json!({"detect": 3, "post": 2}));
+        assert_eq!(shown["queue_capacity"], json!({}));
+        assert_eq!(shown["stage_device"], json!({"engine": "cpu"}));
+    }
+
+    /// A profile rewritten outside this process with the same length and mtime reads as
+    /// written: reads go to the file, not a cache keyed by its stamp.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_profile_rewritten_with_the_same_stamp_reads_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Profiles::new(dir.path());
+        std::fs::create_dir_all(dir.path().join(PROFILES_DIRNAME)).unwrap();
+        let file = p.path("box");
+        std::fs::write(&file, br#"{"a": 1}"#).unwrap();
+        let when = std::fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(p.load("box")["a"], 1);
+        std::fs::write(&file, br#"{"a": 2}"#).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        assert_eq!(p.load("box")["a"], 2);
+    }
 
     #[test]
     fn filenames() {

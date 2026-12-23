@@ -96,7 +96,7 @@ mod tests {
         assert_eq!(primary_sidecar_stem("V.cbz"), None);
     }
 
-    /// Rule v1's sweep: a folded stem is the archive's only while no archive here
+    /// Rule 2's sweep: a folded stem is the archive's only while no archive here
     /// has that exact spelling (a case-sensitive store can hold both).
     #[test]
     fn folded_stems_only_without_an_exact_archive() {
@@ -116,7 +116,7 @@ mod tests {
         assert!(got.contains(&"VOL 01.MOKURO".to_string()));
 
         // Archives that differ only in case: a listing only a case-sensitive store can
-        // hold. Rule v1 is a function of the listing, so it is checked on the listing
+        // hold. Rule 2 is a function of the listing, so it is checked on the listing
         // itself, the same on every host.
         let listing = [
             "Vol 01.cbz",

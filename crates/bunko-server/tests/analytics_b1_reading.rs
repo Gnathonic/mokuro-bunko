@@ -1162,47 +1162,65 @@ async fn the_started_worker_reads_a_file_after_its_debounce() {
     assert_eq!(env.reads().len(), 1);
 }
 
+/// Wait until `f` holds (30 s at most).
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !f() {
+        assert!(started.elapsed() < Duration::from_secs(30), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// The worker keeps taking events while it reads a batch of files, so the queue's
 /// 1024 slots are a burst size, not a budget per batch; files it never reads (goals,
-/// profiles) take no slot at all.
+/// profiles) take no slot at all. How soon the worker gets to run is the machine's
+/// affair: each burst here waits for the queue to be empty, never for a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_queue_drains_while_files_are_read_and_ignored_files_take_no_slot() {
     use bunko_dav::DavTarget;
     use bunko_server::analytics::reading::{FileWritten, QUEUE};
     let env = Env::new();
-    let a = &env.services.analytics;
-    a.reading().set_debounce(Duration::from_millis(20));
+    let reading = env.services.analytics.reading();
     let stop = tokio_util::sync::CancellationToken::new();
-    a.start(stop.clone());
-    let ev = |user: String, rel: &str| FileWritten {
-        username: user,
-        target: DavTarget::Progress,
-        rel: rel.to_string(),
-        method: "PUT",
-        at_ms: 0,
+    env.services.analytics.start(stop.clone());
+    let write = |user: usize, rel: &str| {
+        reading.on_file_written(FileWritten {
+            username: format!("u{user}"),
+            target: DavTarget::Progress,
+            rel: rel.to_string(),
+            method: "PUT",
+            at_ms: 0,
+        });
     };
-    // A batch the worker is stuck reading (a slow disk).
-    let slow = a.reading().hold_work().await;
-    a.reading()
-        .on_file_written(ev("u0".into(), "positions.json"));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let n = QUEUE * 3;
-    for i in 0..n {
-        a.reading()
-            .on_file_written(ev(format!("u{}", i + 1), "positions.json"));
-        a.reading()
-            .on_file_written(ev(format!("u{}", i + 1), "goals.json"));
-        if i % 64 == 0 {
-            // Requests arrive over time, not all in one instant.
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    // A batch the worker is stuck reading (a slow disk): u0's file waits its debounce,
+    // a second write without one makes it due, and the worker takes it.
+    let slow = reading.hold_work().await;
+    write(0, "positions.json");
+    eventually("u0's file waits", || reading.stats().pending == 1).await;
+    reading.set_debounce(Duration::ZERO);
+    write(0, "positions.json");
+    eventually("u0's file is in a batch", || reading.stats().pending == 0).await;
+    // Three times the queue's size goes through while that batch is read, each burst as
+    // large as the queue.
+    const BURSTS: usize = 3;
+    for burst in 0..BURSTS {
+        for i in 1..=QUEUE {
+            write(burst * QUEUE + i, "positions.json");
+            write(burst * QUEUE + i, "goals.json");
         }
+        eventually("the queue is empty", || reading.queue_depth() == 0).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (queued, dropped) = (a.reading().queued(), a.reading().dropped());
+    let n = (BURSTS * QUEUE) as u64;
+    let (queued, dropped) = (reading.queued(), reading.dropped());
+    assert_eq!(dropped, 0, "queued {queued}");
+    assert_eq!(queued, 2 + n, "goals.json never takes a slot");
+    // All of it came while the one batch was read.
+    eventually("every file waits for the next batch", || {
+        reading.stats().pending == n
+    })
+    .await;
     drop(slow);
     stop.cancel();
-    assert_eq!(dropped, 0, "queued {queued}");
-    assert_eq!(queued, 1 + n as u64, "goals.json never takes a slot");
 }
 
 /// A positions.json written just before a shutdown (an update restart) is read by the

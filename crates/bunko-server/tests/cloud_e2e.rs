@@ -74,22 +74,26 @@ impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
     fn start(
         &self,
         results_dir: &std::path::Path,
-    ) -> Result<bunko_server::ocr::LocalChannels, String> {
-        use bunko_processor::PagePipeline;
-        let info = self.0.describe();
-        let mut link = bunko_processor::LocalProcessor::spawn(
-            Arc::new(self.0.clone()),
-            bunko_processor::LocalConfig {
-                results_dir: results_dir.to_path_buf(),
-            },
-        );
-        let finished = link.take_finished();
-        Ok(bunko_server::ocr::LocalChannels {
-            ops: link.ops,
-            events: link.events,
-            catalog: info.catalog,
-            host: info.host,
-            finished,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        let fake = self.0.clone();
+        let results_dir = results_dir.to_path_buf();
+        Box::pin(async move {
+            use bunko_processor::PagePipeline;
+            let info = fake.describe();
+            let mut link = bunko_processor::LocalProcessor::spawn(
+                Arc::new(fake),
+                bunko_processor::LocalConfig { results_dir },
+            );
+            let finished = link.take_finished();
+            Ok(bunko_server::ocr::LocalChannels {
+                ops: link.ops,
+                events: link.events,
+                catalog: info.catalog,
+                host: info.host,
+                finished,
+                changed: None,
+            })
         })
     }
 }
@@ -202,7 +206,7 @@ async fn copies(fake: &FakeBackend, dir: &str, name: &str) -> usize {
 
 async fn idle(store: &Arc<bunko_remote::RemoteStore<FakeBackend>>) {
     let s = store.clone();
-    let idle = tokio::task::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
+    let idle = bunko_core::mem::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
         .await
         .unwrap();
     assert!(idle, "the outbox drains: {:?}", store.outbox());
@@ -440,7 +444,7 @@ async fn the_metadata_passes_wait_for_first_adoption() {
     let server = Server::start(&base, &fake, Some(quick), |_| {}).await;
     let store = server.store();
     let s = store.clone();
-    let steady = tokio::task::spawn_blocking(move || s.wait_steady(Duration::from_secs(30)))
+    let steady = bunko_core::mem::spawn_blocking(move || s.wait_steady(Duration::from_secs(30)))
         .await
         .unwrap();
     assert!(steady);
@@ -626,7 +630,7 @@ async fn ocr_running_turns_the_cloud_feed_to_its_active_interval() {
     assert!(c.active && !c.push, "{c:?}");
     assert_eq!(c.every, Duration::from_secs(30), "Drive's active interval");
     let storage = server.services.storage.clone().unwrap();
-    let st = tokio::task::spawn_blocking(move || storage.status_json())
+    let st = bunko_core::mem::spawn_blocking(move || storage.status_json())
         .await
         .unwrap();
     assert_eq!(st["poll"]["every_s"], 30, "{st}");

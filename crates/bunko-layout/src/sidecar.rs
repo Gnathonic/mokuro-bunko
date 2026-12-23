@@ -31,8 +31,15 @@ pub const RECOGNIZER_REPOS: [(&str, &str); 5] = [
 /// engine's number only when its output changes (new weights or export, a layout
 /// change): with upgrades on, every older sealed file of that engine is OCR'd again,
 /// and processors announcing an older revision are offered none of its work.
-pub const ENGINE_REVISIONS: [(&str, u32); 3] =
-    [("hayai-nova", 2), ("paddle-manga", 2), ("ppocr-manga", 2)];
+///
+/// nar-small 2: the model of its repo's `r16` branch (0.8 pre-releases read with the
+/// first release).
+pub const ENGINE_REVISIONS: [(&str, u32); 4] = [
+    ("hayai-nova", 2),
+    ("paddle-manga", 2),
+    ("ppocr-manga", 2),
+    ("nar-small", 2),
+];
 
 /// `engine`'s current output revision; 1 for an engine not in [`ENGINE_REVISIONS`].
 /// An absent `ocr_engine.revision` reads as 1 (what 0.7 wrote): current for an engine
@@ -430,6 +437,122 @@ pub fn write_sidecar(path: &Path, volume: &Value) -> Result<(), SidecarError> {
     write_atomic(path, &volume.dumps(Separators::Default))
 }
 
+/// Stream a volume sidecar directly from `(&VolumeHeader, &[(String, Page)])` to
+/// `<path>.tmp` and rename atomically — byte-identical to
+/// `write_sidecar(path, &build_volume(header, pages))`, without building an
+/// intermediate `Value` AST or whole-file `String`.
+pub fn write_volume_sidecar(
+    path: &Path,
+    header: &VolumeHeader,
+    pages: &[(String, Page)],
+) -> Result<(), SidecarError> {
+    use crate::json::{write_i64_io, write_string_io};
+    let io = |source| SidecarError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
+    let file = fs::File::create(&tmp).map_err(io)?;
+    let mut w = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let written = (|| -> std::io::Result<()> {
+        w.write_all(b"{\"version\": ")?;
+        write_string_io(&mut w, &header.version)?;
+        w.write_all(b", \"title\": ")?;
+        write_string_io(&mut w, &header.title)?;
+        w.write_all(b", \"title_uuid\": ")?;
+        write_string_io(&mut w, &header.title_uuid)?;
+        w.write_all(b", \"volume\": ")?;
+        write_string_io(&mut w, &header.volume)?;
+        w.write_all(b", \"volume_uuid\": ")?;
+        write_string_io(&mut w, &header.volume_uuid)?;
+        if let Some(engine) = &header.ocr_engine {
+            w.write_all(b", \"ocr_engine\": ")?;
+            engine.write_io(&mut w, Separators::Default)?;
+        }
+        w.write_all(b", \"pages\": [")?;
+        for (pi, (img_path, page)) in pages.iter().enumerate() {
+            if pi > 0 {
+                w.write_all(b", ")?;
+            }
+            w.write_all(b"{\"version\": ")?;
+            write_string_io(&mut w, &page.version)?;
+            w.write_all(b", \"img_width\": ")?;
+            write_i64_io(&mut w, page.img_width)?;
+            w.write_all(b", \"img_height\": ")?;
+            write_i64_io(&mut w, page.img_height)?;
+            w.write_all(b", \"blocks\": [")?;
+            for (bi, block) in page.blocks.iter().enumerate() {
+                if bi > 0 {
+                    w.write_all(b", ")?;
+                }
+                w.write_all(b"{\"box\": [")?;
+                for (k, &v) in block.bbox.iter().enumerate() {
+                    if k > 0 {
+                        w.write_all(b", ")?;
+                    }
+                    write_i64_io(&mut w, v)?;
+                }
+                w.write_all(b"], \"vertical\": ")?;
+                w.write_all(if block.vertical { b"true" } else { b"false" })?;
+                w.write_all(b", \"font_size\": ")?;
+                write_i64_io(&mut w, block.font_size)?;
+                w.write_all(b", \"lines\": [")?;
+                for (li, line) in block.lines.iter().enumerate() {
+                    if li > 0 {
+                        w.write_all(b", ")?;
+                    }
+                    write_string_io(&mut w, line)?;
+                }
+                w.write_all(b"], \"lines_coords\": [")?;
+                for (qi, quad) in block.lines_coords.iter().enumerate() {
+                    if qi > 0 {
+                        w.write_all(b", ")?;
+                    }
+                    w.write_all(b"[")?;
+                    for (ci, pt) in quad.iter().enumerate() {
+                        if ci > 0 {
+                            w.write_all(b", ")?;
+                        }
+                        w.write_all(b"[")?;
+                        write_i64_io(&mut w, pt[0])?;
+                        w.write_all(b", ")?;
+                        write_i64_io(&mut w, pt[1])?;
+                        w.write_all(b"]")?;
+                    }
+                    w.write_all(b"]")?;
+                }
+                w.write_all(b"]}")?;
+            }
+            w.write_all(b"], \"img_path\": ")?;
+            if img_path.contains('\\') {
+                write_string_io(&mut w, &img_path.replace('\\', "/"))?;
+            } else {
+                write_string_io(&mut w, img_path)?;
+            }
+            w.write_all(b"}")?;
+        }
+        w.write_all(b"]}")?;
+        w.flush()
+    })();
+    drop(w);
+    // A failed write or rename takes its partial `<path>.tmp` with it.
+    match written.and_then(|()| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(io(e))
+        }
+    }
+}
+
 /// The stamp a non-primary generation's sidecar gets (`_stamp_ocr_engine`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerStamp {
@@ -577,6 +700,67 @@ pub fn deterministic_uuid(value: &str) -> String {
 mod tests {
     use super::*;
 
+    fn streamed_sample() -> (VolumeHeader, Vec<(String, Page)>) {
+        let header = VolumeHeader {
+            version: "0.2.4".into(),
+            title: "T \"q\" \\ \u{1F600} \u{7}".into(),
+            title_uuid: "u-1".into(),
+            volume: "第1巻\n".into(),
+            volume_uuid: "u-2".into(),
+            ocr_engine: Some(Value::Object(vec![
+                ("id".into(), Value::Str("x".into())),
+                ("revision".into(), Value::Int(3)),
+                ("score".into(), Value::Float(0.1)),
+            ])),
+        };
+        let block = |n: i64| Block {
+            bbox: [n, -n, i64::MAX, i64::MIN],
+            vertical: n % 2 == 0,
+            font_size: n,
+            lines: vec!["あ\u{3000}い".into(), String::new(), "\u{0}\t\"".into()],
+            lines_coords: vec![[[1, 2], [3, 4], [5, 6], [-7, 8]]; n as usize],
+        };
+        let page = |n: i64| Page {
+            version: "0.2.4".into(),
+            img_width: 100 * n,
+            img_height: -n,
+            blocks: (0..n).map(block).collect(),
+        };
+        let pages = vec![
+            ("a\\b\\001.jpg".to_string(), page(0)),
+            ("c/002.png".to_string(), page(3)),
+            ("ü.webp".to_string(), page(1)),
+        ];
+        (header, pages)
+    }
+
+    #[test]
+    fn the_streamed_sidecar_is_the_built_one_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut header, pages) = streamed_sample();
+        for engine in [header.ocr_engine.clone(), None] {
+            header.ocr_engine = engine;
+            for pages in [&pages[..], &[]] {
+                let (a, b) = (dir.path().join("a.mokuro"), dir.path().join("b.mokuro"));
+                write_sidecar(&a, &build_volume(&header, pages)).unwrap();
+                write_volume_sidecar(&b, &header, pages).unwrap();
+                assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_streamed_write_leaves_no_tmp_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (header, pages) = streamed_sample();
+        // The target is a non-empty folder: the write succeeds, the rename fails.
+        let path = dir.path().join("v.mokuro");
+        fs::create_dir_all(path.join("x")).unwrap();
+        assert!(write_volume_sidecar(&path, &header, &pages).is_err());
+        assert!(!dir.path().join("v.mokuro.tmp").exists());
+        assert!(path.join("x").is_dir());
+    }
+
     #[test]
     fn uuid5_of_dns_namespace() {
         // python: str(uuid.uuid5(uuid.NAMESPACE_DNS, "python.org"))
@@ -676,6 +860,9 @@ mod tests {
         assert_eq!(block.get("revision"), Some(&Value::Int(i64::from(current))));
         // 0.8's line detector (PP-OCR manga v0.3) made every engine's output new.
         assert!(ENGINE_REVISIONS.iter().all(|(_, r)| *r >= 2));
+        // nar-small's r16 model replaced the one 0.8 pre-releases read with.
+        assert_eq!(engine_revision("nar-small"), 2);
+        assert_eq!(engine_revision("charspot-small"), 1);
         assert_eq!(
             engine_revision("no-such-engine"),
             1,

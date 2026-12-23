@@ -1,8 +1,10 @@
 # The build half of a release, shared by release.yml (a `v*` tag) and release-check.yml
 # (a dry run on any branch): tests, the four downloads (Windows zip, macOS disk image,
-# Linux x64, Linux arm64 server) and the macOS archive older updaters take, the OCR
-# backend packs and (opt-in) the Android APK, each uploaded as a workflow artifact
-# (`dist-*`, `pack-*`, `android-apk`), and the static x64 server the lite Docker image
+# Linux x64, Linux arm64 server) and the macOS archive older updaters take, Bunko's
+# window (mokuro-bunko-window, in the three desktop downloads), the OCR
+# backend packs, the browser OCR package Mokuro Reader is built from
+# (bunko-web-<ver>.tar.gz) and (opt-in) the Android APK, each uploaded as a workflow
+# artifact (`dist-*`, `pack-*`, `android-apk`), and the static x64 server the lite Docker image
 # is made from (`docker-*`: not a release file). It signs, publishes and pushes nothing, uses no
 # secret except the optional Android keystore and the optional Google client secrets the
 # binaries embed (BUNKO_GOOGLE_*_SECRET, compiled in by bunko-remote's auth::clients; a
@@ -74,7 +76,12 @@ jobs:
         with:
           toolchain: "1.99.1" # not stable: see the note in ci.yml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+      # The whole suite, the extra feature runs and the doc tests, as at a commit
+      # (docs/design/0.8.1-test-cycle.md). Report-only here: the time is printed, not enforced.
+      - run: cargo run --locked -p xtask -- suite --report-only --fresh
 
   build:
     name: build ${{ matrix.name }}
@@ -94,10 +101,13 @@ jobs:
           # full is the `build-linux-full` job (manylinux_2_28). No lite Windows/macOS
           # download, no Intel macOS build (owner, 0.7.0-beta.3).
           # Windows: mokuro-bunko-<ver>-windows.zip (mokuro-bunko.exe, the app, + mokuro-bunko-cli.exe).
-          - { name: windows, os: windows-latest, target: x86_64-pc-windows-msvc, flavor: full, artifact: dist }
-          # macOS: the disk image mokuro-bunko-<ver>-macos.dmg (what people, install.sh and
-          # the updater take), made from the archive xtask dist writes (not uploaded).
-          - { name: macos, os: macos-latest, target: aarch64-apple-darwin, flavor: full, artifact: dist }
+          # window: Bunko's window (mokuro-bunko-window, docs/rust-port/GUI.md §8) beside
+          # the program; WebView2 and WKWebView need nothing installed to build.
+          - { name: windows, os: windows-latest, target: x86_64-pc-windows-msvc, flavor: full, artifact: dist, window: true }
+          # macOS: the disk image mokuro-bunko-<ver>-macos-arm64.dmg (what people,
+          # install.sh and the updater take), made from the archive xtask dist writes (not
+          # uploaded).
+          - { name: macos, os: macos-latest, target: aarch64-apple-darwin, flavor: full, artifact: dist, window: true }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -106,6 +116,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       FLAVOR: ${{ matrix.flavor }}
       ZIG: ${{ matrix.zig }}
+      WINDOW: ${{ matrix.window }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,6 +139,7 @@ jobs:
           set -eux
           args=(--locked --target "$TARGET" --flavor "$FLAVOR" --out dist)
           if [ "$ZIG" = "true" ]; then args+=(--zig); fi
+          if [ "$WINDOW" = "true" ]; then args+=(--window); fi
           cargo run -p xtask --locked -- dist "${args[@]}"
           ls -l dist
       # The disk image: "Mokuro Bunko.app" (main program mokuro-bunko: opening it runs
@@ -143,8 +155,8 @@ jobs:
           set -eux
           python3 -m venv "$RUNNER_TEMP/dmgbuild"
           "$RUNNER_TEMP/dmgbuild/bin/pip" install -q --disable-pip-version-check "dmgbuild==$DMGBUILD_VERSION"
-          archive="dist/mokuro-bunko-$VERSION-macos.tar.gz"
-          dmg="dist/mokuro-bunko-$VERSION-macos.dmg"
+          archive="dist/mokuro-bunko-$VERSION-macos-arm64.tar.gz"
+          dmg="dist/mokuro-bunko-$VERSION-macos-arm64.dmg"
           # hdiutil on hosted runners sometimes fails with "Resource busy": retry.
           for attempt in 1 2 3; do
             if DMGBUILD="$RUNNER_TEMP/dmgbuild/bin/dmgbuild" packaging/macos/make-dmg.sh "$archive" "$dmg"; then
@@ -161,6 +173,12 @@ jobs:
           ls -la "$mnt" "$mnt/Mokuro Bunko.app/Contents/MacOS"
           test -x "$mnt/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko"
           test ! -e "$mnt/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko-tray"
+          # Bunko's window beside the program, sealed with it.
+          test -x "$mnt/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko-window"
+          "$mnt/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko-window" --version
+          # No address, no window: the "wrong address" code, at once.
+          set +e; "$mnt/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko-window" < /dev/null; code=$?; set -e
+          test "$code" = 2
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$mnt/Mokuro Bunko.app/Contents/Info.plist")" = mokuro-bunko
           codesign --verify --deep --strict --verbose=2 "$mnt/Mokuro Bunko.app"
           test "$(readlink "$mnt/Applications")" = /Applications
@@ -181,7 +199,7 @@ jobs:
           $x = Join-Path $env:RUNNER_TEMP "z"; Expand-Archive $zip.FullName -DestinationPath $x -Force
           $top = Get-ChildItem $x -Directory | Select-Object -First 1
           Get-ChildItem -Recurse $top.FullName | Select-Object FullName, Length | Format-Table -AutoSize
-          foreach ($f in "mokuro-bunko.exe", "mokuro-bunko-cli.exe", "run.bat", "doctor.bat", "_env.cmd", "mokuro-bunko.ico") {
+          foreach ($f in "mokuro-bunko.exe", "mokuro-bunko-cli.exe", "mokuro-bunko-window.exe", "run.bat", "doctor.bat", "_env.cmd", "mokuro-bunko.ico") {
             if (-not (Test-Path (Join-Path $top.FullName $f))) { throw "the zip has no $f" }
           }
           if (Test-Path (Join-Path $top.FullName "mokuro-bunko-tray.exe")) { throw "a separate tray is still in the zip" }
@@ -191,6 +209,21 @@ jobs:
           if ($gui -ne 2 -or $cli -ne 3) { throw "expected GUI (2) and console (3)" }
           & (Join-Path $top.FullName "mokuro-bunko-cli.exe") --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Bunko's window: no console window either; it answers --version (piped, so
+          # PowerShell waits for a GUI program) and says the WebView2 runtime is there
+          # (a sign-in address it may show would open a window: not on a runner).
+          $win = Join-Path $top.FullName "mokuro-bunko-window.exe"
+          if ((Subsystem $win) -ne 2) { throw "mokuro-bunko-window.exe is not a GUI program" }
+          $v = & $win --version | Out-String
+          Write-Host "window: $v"
+          if ($LASTEXITCODE -ne 0 -or $v -notmatch "mokuro-bunko-window") { throw "mokuro-bunko-window --version failed" }
+          # Piped on to Out-Null: PowerShell waits for a GUI program, and sets its exit code, only then.
+          "" | & $win | Out-Null
+          if ($LASTEXITCODE -ne 2) { throw "mokuro-bunko-window without an address exited $LASTEXITCODE, not 2" }
+          # That 2 was the expected answer: it must not become the step's own exit code.
+          $global:LASTEXITCODE = 0
+          $wv = Get-ItemProperty -ErrorAction SilentlyContinue "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+          Write-Host "WebView2 runtime on the runner: $($wv.pv)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}-${{ matrix.name }}
@@ -207,23 +240,152 @@ jobs:
   # 1.28's static libraries need GCC 13's libstdc++ (GLIBCXX_3.4.31); gcc-toolset links
   # those parts statically (libstdc++_nonshared.a). packaging/manylinux/build.sh is the
   # same recipe for local builds.
+  #
+  # Bunko's window (mokuro-bunko-window) is not built there: manylinux_2_28 has only
+  # WebKitGTK's 4.0 API and wry needs 4.1. The `build-linux-window` job builds it on
+  # Ubuntu 22.04 (glibc 2.35, WebKitGTK 4.1 from the distribution) and this job adds it
+  # to the archive (--window-bin). Where WebKitGTK 4.1 is missing it does not start and
+  # the tray opens the pages in the browser.
   build-linux-full:
+    needs: build-linux-window
     runs-on: ubuntu-latest
     container: quay.io/pypa/manylinux_2_28_x86_64
     env:
       CARGO_HOME: /github/home/.cargo
       RUSTUP_HOME: /github/home/.rustup
       OUT: dist
+      WINDOW_BIN: window/mokuro-bunko-window
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: window-linux-x64
+          path: window
       - name: build (xtask dist, then show the glibc/GLIBCXX versions the binary needs)
-        run: packaging/manylinux/build.sh full
+        run: |
+          chmod +x "$WINDOW_BIN"
+          packaging/manylinux/build.sh full
+          # The archive has the window beside the program.
+          tar -tzf dist/mokuro-bunko-*-linux-x64.tar.gz | grep -E '^[^/]+/mokuro-bunko-window$'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux-x64
           path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  # The shipped Linux full binary (and so the full Docker image, which runs it) starts
+  # and loads ONNX Runtime on a baseline x86-64 CPU: QEMU's qemu64 model refuses every
+  # instruction newer than SSE3 (docs/rust-port/PACKAGING.md, "ONNX Runtime on x86_64").
+  old-cpu-linux:
+    needs: build-linux-full
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-x64
+          path: dist
+      # Against Debian's baseline libraries: the runner's own may be built for a newer
+      # CPU (scripts/old-cpu-check.sh).
+      - name: --version and doctor under QEMU -cpu qemu64
+        env:
+          QEMU_IMAGE: debian:trixie-slim
+        run: |
+          set -eux
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user
+          readelf -n /lib/x86_64-linux-gnu/libc.so.6 | grep -i 'isa needed' || true
+          mkdir -p "$RUNNER_TEMP/x"
+          tar -xzf dist/mokuro-bunko-*-linux-x64.tar.gz -C "$RUNNER_TEMP/x"
+          scripts/old-cpu-check.sh "$(echo "$RUNNER_TEMP"/x/mokuro-bunko-*/mokuro-bunko)"
+
+  # Bunko's window for Linux x86_64 (docs/rust-port/GUI.md §8): wry on WebKitGTK 4.1,
+  # built on the oldest Ubuntu runner that has WebKitGTK 4.1 (22.04: glibc 2.35), so it
+  # runs on Ubuntu 22.04+, Debian 12+, Fedora 36+ and other distributions with glibc >=
+  # 2.35 and libwebkit2gtk-4.1. It is linked to the system's WebKitGTK and GTK (LGPL,
+  # not shipped). Only the full desktop archive gets it (build-linux-full); the server,
+  # lite and Docker artifacts do not.
+  build-linux-window:
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+      - name: WebKitGTK 4.1 development files
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libwebkit2gtk-4.1-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-window
+      - name: build and check
+        run: |
+          set -eux
+          cargo test --locked -p bunko-window --features webview
+          cargo build --release --locked -p bunko-window --features webview --target "$TARGET"
+          bin="target/$TARGET/release/mokuro-bunko-window"
+          "$bin" --version
+          # No display: "no web view" (3) at once, so the tray falls back to the browser.
+          set +e
+          echo "http://127.0.0.1:9/app/" | env -u DISPLAY -u WAYLAND_DISPLAY "$bin"
+          code=$?
+          set -e
+          test "$code" = 3
+          # What it needs from the system.
+          objdump -T "$bin" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1
+          ldd "$bin" | grep -E 'webkit2gtk|javascriptcore|gtk-3|soup'
+          mkdir -p window && cp "$bin" window/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: window-linux-x64
+          path: window/mokuro-bunko-window
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  # The browser OCR package (crates/bunko-web, `xtask web-pack`, as ci.yml's `web` job
+  # builds it): bunko-web-<ver>.tar.gz, the build input of Mokuro Reader's in-browser
+  # OCR. A release file in SHA256SUMS, not in release.json (nothing installs it), and
+  # not a row of the notes' table.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: web
+      - name: xtask web-pack
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eux
+          cargo run -p xtask --locked -- web-pack --out dist
+          cargo run -q -p xtask --locked -- web-pack --check "dist/bunko-web-$VERSION.tar.gz" > source.json
+          cat source.json
+          test "$(jq -r .bunko_version source.json)" = "$VERSION"
+          test "$(jq -r .bunko_commit source.json)" = "$(git rev-parse HEAD)"
+          tar -xzf "dist/bunko-web-$VERSION.tar.gz" -C "$RUNNER_TEMP"
+          node crates/bunko-web/tests/smoke.mjs "$RUNNER_TEMP/bunko-web"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-bunko-web
+          path: dist/bunko-web-*.tar.gz
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
 
@@ -273,6 +435,15 @@ jobs:
         shell: pwsh
         run: |
           $clang = (Get-Command clang-cl).Source
+          # The runner's MSVC STL names the oldest Clang it accepts (14.52: Clang 22,
+          # error STL1000) and the image's LLVM can lag behind it. Take the current
+          # LLVM then; it installs over the image's, in the same folder.
+          $major = [int]((& $clang --version | Select-Object -First 1) -replace '^.*version (\d+)\..*$', '$1')
+          if ($major -lt 22) {
+            choco upgrade llvm -y --no-progress
+            if ($LASTEXITCODE) { throw "LLVM upgrade failed" }
+            $clang = (Get-Command clang-cl).Source
+          }
           & $clang --version | Select-Object -First 1
           $w = "$env:RUNNER_TEMP\clwrap"; New-Item -ItemType Directory -Force $w | Out-Null
           @"
@@ -346,8 +517,8 @@ jobs:
           compression-level: 0
           retention-days: ${{ inputs.retention-days }}
 
-  # The Vulkan backend pack (docs/rust-port/VULKAN.md): ncnn + ONNX Runtime WebGPU for
-  # the GPUs no libtorch pack covers and as benchmark candidates on every GPU. Linux in
+  # The Vulkan backend pack (docs/rust-port/VULKAN.md): ncnn Vulkan for the GPUs no
+  # libtorch pack covers. Linux in
   # the manylinux_2_28 container (same glibc floor as the binary); Windows natively
   # (MSVC; ncnn built with Ninja). Artifacts pack-<platform>-vulkan join the release
   # like the libtorch packs.

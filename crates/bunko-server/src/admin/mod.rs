@@ -17,6 +17,8 @@ mod accounts;
 mod audit;
 mod machine;
 pub mod ocr;
+mod presets;
+mod reading_data;
 mod settings;
 mod status;
 mod storage;
@@ -31,7 +33,7 @@ use axum::body::Body;
 use axum::extract::{FromRef, FromRequestParts, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use bunko_core::Role;
+use bunko_core::{BodyStalled, Role};
 use bunko_db::Database;
 use http::{HeaderValue, Method, StatusCode, header};
 use serde_json::{Map, Value, json};
@@ -40,6 +42,7 @@ use std::sync::Arc;
 pub use machine::CHOOSABLE_BACKENDS;
 pub use ocr::{NoOcr, OcrAdmin};
 pub use status::storage_block;
+pub use storage::web_address;
 pub use update::{AutoDeps, Quiet, UpdateService, UpdateSource};
 
 /// Max JSON body (0.5.2 `MAX_JSON_BODY_BYTES`).
@@ -55,6 +58,8 @@ pub type Restart = Arc<dyn Fn() + Send + Sync>;
 /// What the admin module needs.
 pub struct AdminDeps {
     pub core: Core,
+    /// The live resolver and path locks for conversions to hosted mode.
+    pub dav: bunko_dav::Dav,
     pub db: Arc<Database>,
     /// The OCR half of the panel ([`NoOcr`] when this process runs no OCR).
     pub ocr: Arc<dyn OcrAdmin>,
@@ -185,7 +190,7 @@ pub(crate) fn internal(what: &str, e: impl std::fmt::Display) -> Response {
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Response> {
-    tokio::task::spawn_blocking(f)
+    bunko_core::mem::spawn_blocking(f)
         .await
         .map_err(|e| internal("worker failed", e))
 }
@@ -220,29 +225,33 @@ impl ApiRequest {
     }
 }
 
-async fn read_body(headers: &http::HeaderMap, body: Body) -> Result<Map<String, Value>, String> {
-    const TOO_LARGE: &str = "Request body too large";
+/// [`ApiRequest::body`]; `None` for one that stopped arriving.
+async fn read_body(
+    headers: &http::HeaderMap,
+    body: Body,
+) -> Option<Result<Map<String, Value>, String>> {
+    let too_large = || Some(Err("Request body too large".into()));
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     if declared == Some(0) {
-        return Ok(Map::new());
+        return Some(Ok(Map::new()));
     }
     if declared.is_some_and(|n| n > MAX_JSON_BODY_BYTES as u64) {
-        return Err(TOO_LARGE.into());
+        return too_large();
     }
-    let bytes = axum::body::to_bytes(body, MAX_JSON_BODY_BYTES)
-        .await
-        .map_err(|_| TOO_LARGE.to_string())?;
-    if bytes.is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
+    let bytes = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
+        Ok(bytes) if bytes.is_empty() => return Some(Ok(Map::new())),
+        Ok(bytes) => bytes,
+        Err(e) if BodyStalled::caused(&e) => return None,
+        Err(_) => return too_large(),
+    };
+    Some(match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(m)) => Ok(m),
         // 0.5.2 accepted a non-object and crashed later (500); spec §18.1 says 400.
         _ => Err("Invalid JSON body".into()),
-    }
+    })
 }
 
 /// Percent-decode one path segment (WSGI hands 0.5.2 a decoded `PATH_INFO`).
@@ -314,16 +323,13 @@ async fn entry(State(state): State<AdminState>, req: Request) -> Response {
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let this_machine = crate::accounts::local::request_on_this_machine(
-        parts
-            .extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|c| c.0.ip()),
-        &ctx.client_ip,
-        &parts.headers,
-    );
+    let this_machine = crate::accounts::local::request_on_this_machine(&parts, &ctx.client_ip);
     let body = if method == Method::POST || method == Method::PUT {
-        read_body(&parts.headers, body).await
+        match read_body(&parts.headers, body).await {
+            Some(body) => body,
+            // No handler sees it: some take a body they cannot read for an empty one.
+            None => return error(408, "The request did not arrive in time"),
+        }
     } else {
         Ok(Map::new())
     };
@@ -370,6 +376,8 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["audit"] if get => audit::list(s, &req).await,
 
         ["settings"] if get => settings::get(s).await,
+        ["settings", "network"] if get => ok(storage::network_options(s, &req)),
+        ["settings", "network"] if put => storage::network(s, &req).await,
         ["settings", "registration"] if put => settings::registration(s, &req).await,
         ["settings", "cors"] if put => settings::cors(s, &req).await,
         ["settings", "catalog"] if put => settings::catalog(s, &req).await,
@@ -382,6 +390,7 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["ocr", "generations"] if get => ocr::http::list(s).await,
         ["ocr", "generations"] if put => ocr::http::replace(s, &req).await,
         ["ocr", "generations", "derive"] if post => ocr::http::derive(s, &req).await,
+        ["ocr", "generations", "preset"] if post => presets::apply(s, &req).await,
         ["ocr", "devices", "refresh"] if post => ocr::http::refresh_devices(s).await,
         ["ocr", "generations", middle @ .., "pools"] if put && !middle.is_empty() => {
             ocr::http::pools(s, &req, &decode_segment(&middle.join("/"))).await
@@ -391,40 +400,58 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         }
         ["ocr", ..] => ocr::http::other(s, &req, &seg).await,
 
-        ["status"] if get => status::status(s).await,
+        ["status"] if get => status::status(s, &req).await,
         ["processors"] if get => ocr::http::processors(s).await,
 
         ["tunnel", "status"] if get => status::tunnel_status(s),
-        ["tunnel", "start"] if post => status::tunnel_start(s),
+        ["tunnel", "start"] if post => match opening(s, &req, "A Cloudflare tunnel").await {
+            Ok(()) => status::tunnel_start(s),
+            Err(r) => r,
+        },
         ["tunnel", "stop"] if post => status::tunnel_stop(s).await,
 
         ["dyndns", "status"] if get => status::dyndns_status(s),
-        ["dyndns", "start"] if post => status::dyndns_start(s),
+        ["dyndns", "start"] if post => match opening(s, &req, "Dynamic DNS").await {
+            Ok(()) => status::dyndns_start(s),
+            Err(r) => r,
+        },
         ["dyndns", "stop"] if post => status::dyndns_stop(s),
         ["dyndns", "test"] if post => status::dyndns_test(s).await,
 
-        ["machine"] if get => machine::overview(s).await,
+        ["machine"] if get => machine::overview(s, &req).await,
+        ["machine", "processor", op @ ("test" | "setup")] if post => {
+            machine::processor(s, &req, *op == "setup").await
+        }
         ["machine", "ocr"] if put => machine::ocr(s, &req).await,
         ["machine", "install"] if post => machine::install(s, &req).await,
+        ["machine", "install"] if get => machine::install_status(s).await,
+        ["machine", "utilization"] if get => machine::utilization(s).await,
+        ["machine", "open-library"] if post => machine::open_library(s, &req).await,
+        ["machine", "autostart"] if get || put => machine::autostart(s, &req).await,
         ["machine", "remove"] if post => machine::remove(s, &req).await,
         ["machine", "jobs"] if post => machine::start_job(s, &req).await,
         ["machine", "jobs", id] if get => machine::job(s, &req, id).await,
         ["machine", "logs"] if get => machine::logs(s, &req).await,
 
         ["storage"] if get => storage::get(s).await,
-        ["storage", "connect"] if post => storage::connect(s, &req).await,
+        ["storage", "connect"] if post => storage::connect(s, &req, false).await,
+        ["storage", "connect", "preview"] if post => storage::connect(s, &req, true).await,
+        ["storage", "connect", "apply"] if post => storage::apply_preview(s, &req).await,
         ["storage", "connect"] if get => storage::connect_status(s),
-        ["storage", "connect", "cancel"] if post => storage::connect_cancel(s),
+        ["storage", "connect", "cancel"] if post => storage::connect_cancel(s, &req),
         ["storage", "connect", "account"] if post => storage::connect_account(s, &req).await,
         ["storage", "connect", "paste"] if post => storage::connect_paste(s, &req).await,
         ["storage", "connect", "create"] if post => storage::connect_create(s).await,
         ["storage", "disconnect"] if post => storage::disconnect(s, &req).await,
+        ["storage", "change-provider"] if post => storage::change_provider(s, &req).await,
         ["storage", "local"] if post => storage::local(s).await,
         ["storage", "lease", "take-over"] if post => storage::take_over(s, &req).await,
+        ["storage", "lease", "leave"] if post => storage::leave_lease(s, &req).await,
         ["storage", "conflicts", id, "resolve"] if post => {
             storage::resolve_conflict(s, &req, id).await
         }
         ["storage", "readers"] if put => storage::readers(s, &req).await,
+        ["storage", "folder"] if get => storage::folder(s, &req).await,
         ["fs"] if get => storage::fs(&req).await,
 
         ["analytics", rest @ ..] => match &s.deps.analytics {
@@ -463,6 +490,50 @@ fn text(status: u16, body: &'static str) -> Response {
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     resp
+}
+
+/// A change that lets others reach Bunko (`what`: readers, registration, a tunnel,
+/// Dynamic DNS). Refused (409 `password_required`) while the acting admin has no
+/// password: a passwordless admin sets one first, and the desktop app's owner, who has
+/// no account, lets readers connect first (that makes the admin account, with a
+/// password). Otherwise the sign-ins of every other admin without a password end now
+/// (they would stop working at the next request anyway: `accounts::local`).
+pub(crate) async fn opening(s: &AdminState, req: &ApiRequest, what: &str) -> Result<(), Response> {
+    let refuse =
+        |msg: String| json_response(409, &json!({"error": msg, "password_required": true}));
+    if req.ctx.identity.in_app {
+        return Err(refuse(format!(
+            "{what} lets others reach Bunko: choose Host a shared library in the setup wizard to set an admin password first"
+        )));
+    }
+    let actor = req.actor();
+    let db = s.db();
+    let passwordless = blocking(move || crate::accounts::local::passwordless_admins(&db))
+        .await?
+        .map_err(|e| internal("password check", e))?;
+    if let Some(actor) = actor
+        && passwordless.contains(&actor)
+    {
+        return Err(refuse(format!(
+            "Set a password first: {what} lets others reach Bunko, and {actor} has none"
+        )));
+    }
+    if !passwordless.is_empty() {
+        let db = s.db();
+        let revoked = blocking(move || {
+            passwordless
+                .iter()
+                .map(|u| db.revoke_user_auth_tokens(u).unwrap_or(0))
+                .sum::<usize>()
+        })
+        .await?;
+        if revoked > 0 {
+            tracing::warn!(
+                "{revoked} sign-in(s) of an admin without a password were revoked: {what} lets others reach Bunko"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Persist the live config after an admin edit, then re-apply the parts other modules

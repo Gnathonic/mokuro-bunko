@@ -15,7 +15,7 @@ A self-hosted manga library server with WebDAV, built-in OCR processing, and mul
 - Can hand OCR to a stronger computer: a remote processor logs in to the library and works the queue, and each volume goes to whichever machine will finish it first
 - Manages users with role-based permissions (anonymous browse, registered, uploader, editor, inviter, admin)
 - Provides a web catalog for browsing the library (display-title language options, sorting, genre filters and ratings fetched from AniList/MAL for linked series, no API key required) plus an admin panel for user, config and OCR management
-- Checks for new releases (signed) and shows them in the admin panel; self-managed installs update in one click, Docker and package installs get a notice (see [Updates](#updates))
+- Checks for new releases (signed) and shows them in the admin panel; self-managed installs update themselves by default (or in one click), Docker and package installs get a notice (see [Updates](#updates))
 - Asks search engines and crawlers to stay out (`X-Robots-Tag: noindex` on every response, deny-all `robots.txt`)
 
 See [CHANGELOG.md](CHANGELOG.md) for release history and [ROADMAP.md](ROADMAP.md) for what comes next (0.9 streaming, 1.0 books).
@@ -54,9 +54,9 @@ The full build runs OCR on most GPUs: the OCR recognizers run on **libtorch**, w
 
 ## Quick start
 
-Run `mokuro-bunko`. On a desktop it starts the app: a tray icon, and the first time a chooser in your browser (a library server here, or a processor for a library elsewhere). Headless (a server, SSH) it runs what is set up, or the terminal setup when nothing is. `mokuro-bunko --help` lists the commands. On Windows, use `mokuro-bunko-cli` in a terminal.
+Run `mokuro-bunko`. On a desktop it starts the app: a tray icon, and the first time Bunko's own window asks what this Bunko is for: add OCR to your Mokuro Reader library, host a library for readers, or be a processor for a library elsewhere (the browser shows the same pages where the window cannot open). Headless (a server, SSH) it runs what is set up, or the terminal setup when nothing is. `mokuro-bunko --help` lists the commands. On Windows, use `mokuro-bunko-cli` in a terminal.
 
-The first browser visit to a new server (`http://localhost:8080`) walks you through creating the admin account; `mokuro-bunko setup` does the same in the console. From a browser on another machine (Docker, a NAS) the setup page asks for the one-time **setup code** the server prints in its log at startup (`First run: create the admin account at http://…/setup (setup code: XXXXX-XXXXX)`).
+The first browser visit to a new server (`http://localhost:8080`) opens its setup page, which first asks what this Bunko is for. **Add OCR to my Mokuro Reader library** is the short one: Bunko works on the library where Mokuro Reader keeps it (Google Drive, OneDrive, MEGA, a WebDAV server or a folder), readers keep reading from there, and on the server's own computer it needs no account (Bunko then listens on this computer only). **Host a library for readers** walks you through the admin account, who may join and remote access; `mokuro-bunko setup` does that in the console. On the setup page both end with OCR: pick a preset (Default is preselected; each says its licences and what it downloads), and the wizard installs the backend and the models then and there, part by part, and checks that the engines start, so a finished wizard reads new volumes without a visit to the admin panel. From a browser on another machine (Docker, a NAS) the setup page asks for the one-time **setup code** the server prints in its log at startup (`First run: create the admin account at http://…/setup (setup code: XXXXX-XXXXX)`).
 
 ### Linux
 
@@ -64,11 +64,11 @@ The first browser visit to a new server (`http://localhost:8080`) walks you thro
 
 ### Windows
 
-Unzip the release anywhere and double-click **`mokuro-bunko.exe`**: a tray icon appears by the clock and the first time a chooser opens in your browser. In a terminal use `mokuro-bunko-cli`; `run.bat` runs the server in a console window instead, `doctor.bat` diagnoses problems. Config, library, logs and OCR models stay in a `data\` folder next to it (portable mode). `install.ps1` installs into `%LOCALAPPDATA%\mokuro-bunko\app` instead, with Start-menu shortcuts (`-Startup` for the tray at logon; parameters at the top of [`scripts/install.ps1`](scripts/install.ps1)), and keeps your data in `%LOCALAPPDATA%\mokuro-bunko`. For an NVIDIA GPU see [docs/setup-windows-nvidia-ocr.md](docs/setup-windows-nvidia-ocr.md).
+Unzip the release anywhere and double-click **`mokuro-bunko.exe`**: a tray icon appears by the clock and the first time Bunko's own window opens its setup. In a terminal use `mokuro-bunko-cli`; `run.bat` runs the server in a console window instead, `doctor.bat` diagnoses problems. Config, library, logs and OCR models stay in a `data\` folder next to it (portable mode). `install.ps1` installs into `%LOCALAPPDATA%\mokuro-bunko\app` instead, with Start-menu shortcuts (`-Startup` for the tray at logon; parameters at the top of [`scripts/install.ps1`](scripts/install.ps1)), and keeps your data in `%LOCALAPPDATA%\mokuro-bunko`. For an NVIDIA GPU see [docs/setup-windows-nvidia-ocr.md](docs/setup-windows-nvidia-ocr.md).
 
 ### macOS
 
-Open the disk image and drag **Mokuro Bunko** to Applications (Apple silicon). Opening it puts an icon in the menu bar and the first time opens a chooser in your browser. The app is not notarized: if macOS says it cannot be opened, right-click it and choose Open once (macOS 15 and later: try once, then System Settings → Privacy & Security → Open Anyway); if it says the app is damaged, run `xattr -dr com.apple.quarantine "/Applications/Mokuro Bunko.app"`. The command line is `/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko`. Intel Macs have no build: use the Docker image.
+For Macs with Apple silicon only. Open the disk image and drag **Mokuro Bunko** to Applications. Opening it puts an icon in the menu bar and the first time opens its setup in Bunko's own window. The app is not notarized: if macOS says it cannot be opened, right-click it and choose Open once (macOS 15 and later: try once, then System Settings → Privacy & Security → Open Anyway); if it says the app is damaged, run `xattr -dr com.apple.quarantine "/Applications/Mokuro Bunko.app"`. The command line is `/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko`. Intel Macs have no build: use the Docker image.
 
 ### Docker
 
@@ -92,7 +92,7 @@ docker logs mokuro-bunko      # First run: … /setup (setup code: XXXXX-XXXXX);
 
 The server answers within seconds. **First admin**: open `http://<host>:8080/setup` and enter the one-time setup code from the log (needed even from a browser on the Docker host: the container does not see it as localhost).
 
-**OCR backend**: downloaded in the background while the server already serves (on a first run, once the setup is finished): ~80 MB for the CPU, ~2 GB for NVIDIA (~350 MB from the release, the rest NVIDIA's CUDA libraries from PyPI), ~3 GB for AMD, then the models of the enabled engines. The log and the admin panel (This server, and Settings → OCR → Processors) show the progress; local OCR starts by itself when it is done; a failed download is shown there with a Retry button (and retried by itself after 5, 15 and 60 minutes, unless the cause needs fixing first, such as disk space or the NVIDIA driver). Later starts reuse it, and so does an update while the backend is unchanged (the packs of 0.7.4 to 0.8 are the same); an update that changes it downloads the new pack in the background (~80 MB for the CPU, ~350 MB for NVIDIA as unchanged CUDA libraries are taken from the old pack, ~3 GB for AMD) and removes the old one; the models are kept. Starting the container with a different GPU (or setting `MOKURO_OCR_BACKEND` to a GPU it now sees) installs that GPU's backend the same way.
+**OCR backend**: downloaded in the background while the server already serves (on a first run, once the setup is finished): ~80 MB for the CPU, ~2 GB for NVIDIA (~350 MB from the release, the rest NVIDIA's CUDA libraries from PyPI), ~3 GB for AMD, then the models of the enabled engines. The log and the admin panel (OCR hardware and Processors) show the progress; local OCR starts by itself when it is done; a failed download is shown there with a Retry button (and retried by itself after 5, 15 and 60 minutes, unless the cause needs fixing first, such as disk space or the NVIDIA driver). Later starts reuse it, and so does an update while the backend is unchanged (a release loads only the packs it expects: 0.8.0 loads no 0.7.x pack and installs its own before OCR uses the backend); an update that changes it downloads the new pack in the background (~80 MB for the CPU, ~350 MB for NVIDIA as unchanged CUDA libraries are taken from the old pack, ~3 GB for AMD) and removes the old one; the models are kept. Starting the container with a different GPU (or setting `MOKURO_OCR_BACKEND` to a GPU it now sees) installs that GPU's backend the same way.
 
 **NVIDIA GPU**: the host needs an NVIDIA driver **580 or newer** (CUDA 13), the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and a Turing (GTX 16xx / RTX 20xx) or newer GPU. Check with `docker run --rm --gpus all ghcr.io/gnathonic/mokuro-bunko:latest install-ocr --list` (it prints the driver and GPU it sees, and the pack it would install).
 
@@ -110,7 +110,7 @@ docker run -d --name mokuro-bunko --device /dev/kfd --device /dev/dri -p 8080:80
 
 The server keeps the groups that own those devices when it switches to `PUID:PGID`; with `docker run --user`, add them yourself (`--group-add`).
 
-**Compose**: [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (CPU, with commented NVIDIA and AMD lines), [`deploy/docker-compose.unraid-cuda.yml`](deploy/docker-compose.unraid-cuda.yml) (NVIDIA, `gpus: all`), [`deploy/docker-compose.lite.yml`](deploy/docker-compose.lite.yml), [`deploy/docker-compose.processor.yml`](deploy/docker-compose.processor.yml) (a GPU processor for a library elsewhere): `docker compose -f deploy/docker-compose.yml up -d`.
+**Compose**: [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (CPU, with commented NVIDIA and AMD lines), [`deploy/docker-compose.unraid-cuda.yml`](deploy/docker-compose.unraid-cuda.yml) (NVIDIA, `gpus: all`), [`deploy/docker-compose.lite.yml`](deploy/docker-compose.lite.yml), [`deploy/docker-compose.processor.yml`](deploy/docker-compose.processor.yml) (a GPU processor for a library elsewhere). Upgrading from an older `docker-compose.yml` or `docker-compose.lite.yml`? Keep your `MOKURO_REGISTRATION_MODE` line, or sign-up closes, even if `config.yaml` says `self`. Start: `docker compose -f deploy/docker-compose.yml up -d`.
 
 **Unraid**: add the template [`deploy/unraid/mokuro-bunko.xml`](deploy/unraid/mokuro-bunko.xml) (`--runtime=nvidia` for an NVIDIA GPU with the Nvidia-Driver plugin, driver ≥ 580; for AMD replace it with `--device=/dev/kfd --device=/dev/dri`; PUID 99 / PGID 100, `/data` and `/config` under `/mnt/user/appdata/mokuro-bunko/`) or [`mokuro-bunko-lite.xml`](deploy/unraid/mokuro-bunko-lite.xml). The templates update themselves from `main` and default to the `latest` / `latest-lite` image; the first admin is created at `/setup` with the setup code from the container's log.
 
@@ -146,9 +146,27 @@ See [Building from source](#building-from-source).
 
 ## Desktop app
 
-A library server is set up and run from its own web pages, the same on a desktop, from another computer and in Docker: the first-run page `/setup` (admin account, who may join, remote access, OCR on this machine) and the admin panel, whose **This server** tab covers the OCR backend, models, diagnostics and the log.
+In the desktop app, a library server the app makes shows its setup and admin pages through the app (signed in by it) and opens no network port until it hosts readers: then it makes the admin account with a password and the admin page moves to the web. Otherwise a library server is set up and run from its own web pages, the same from another computer and in Docker: the first-run page `/setup` (OCR for a Mokuro Reader library, or a hosted library with its admin account, who may join and remote access; then an OCR preset and its install) and the admin panel.
 
-On a desktop, `mokuro-bunko` starts the tray (or `mokuro-bunko tray`). With nothing set up it opens a chooser in your browser: **Library server** (the tray starts the server and opens its `/setup`) or **Processor** (pair this machine with a library elsewhere; its status and settings pages stay on this machine, `127.0.0.1` with a one-time sign-in link). The tray shows what runs, pauses OCR (after this volume, now, for an hour, until morning), opens the admin panel, the processor and the library, and has **Start at login**. On Linux it is a StatusNotifierItem: it shows in panels that host StatusNotifierItem/AppIndicator icons (KDE Plasma, Xfce, LXQt, Cinnamon, MATE, Budgie; GNOME needs the AppIndicator extension), not in trays that only support legacy XEmbed (i3bar, stalonetray); it needs no GTK or AppIndicator library.
+**Settings → Setup wizard** lets an administrator review an existing setup. You can also choose **Run setup again** on Overview. Follow the setup screens with your current choices selected. Review changes before saving. On the library computer, the full build can also pair a processor with another server while your library keeps running. Scan interval and processing order are in Queue settings. Saving applies only changed settings. If you choose another library, Bunko opens the connection form for a separate confirmation. It keeps the original library in place.
+
+**Overview** shows the current folder or cloud service, sync status and OCR activity. Use **OCR models** to choose readings, **Queue & scans** to schedule work or retry failed volumes, **OCR hardware** for installation and diagnostics, and **Processors** to check connected machines. **Status & updates** shows the installed version.
+
+To convert a personal library for hosting, choose **Settings → Setup wizard → Host a shared library**. Bunko asks you to set an admin password if you need one. Once you start hosting, you can manage accounts, invitations and registration in Settings. **Connectivity** controls access from other devices.
+
+Only an administrator can change the library mode. When you convert a personal library for hosting, Bunko moves your progress, history and settings into your admin account. If an incoming file differs from its copy in your admin folder, Bunko replaces that entire folder with the incoming files. Other users’ folders and the library’s books, OCR results and corrections stay in place.
+
+On a desktop, `mokuro-bunko` starts the tray and opens setup on the first run.
+Choose **Add OCR to my manga**, **Host a shared library** or **Help another computer with OCR**.
+**Start Bunko at login** follows your current tray preference. You can change it
+from the tray menu at any time.
+
+For a personal library, **Open OCR queue** shows live progress and waiting volumes.
+**Open settings** takes you to the library overview. After you start hosting,
+the tray offers **Open admin panel** and **Open library**.
+The queue link for personal libraries works independently of hosted queue visibility.
+
+On Linux it is a StatusNotifierItem: it shows in panels that host StatusNotifierItem/AppIndicator icons (KDE Plasma, Xfce, LXQt, Cinnamon, MATE, Budgie; GNOME needs the AppIndicator extension), not in trays that only support legacy XEmbed (i3bar, stalonetray); it needs no GTK or AppIndicator library.
 
 Windows 11 puts a new tray icon in the hidden-icons overflow (the **^** by the clock) at first: drag it onto the taskbar, or turn **Mokuro Bunko** on under Settings → Personalization → Taskbar → Other system tray icons. Every CLI command and flag has a home in the app: [docs/rust-port/GUI-COVERAGE.md](docs/rust-port/GUI-COVERAGE.md) maps each to its page, tray item or admin panel tab (or marks it CLI-only). The tray's OCR pause and **Start at login** have no CLI command (`mokuro-bunko processor service` starts a processor at login).
 
@@ -169,9 +187,11 @@ Copy [`config.example.yaml`](config.example.yaml) for a documented starting poin
 | `storage.library.folder_roots` | `[]` | The folders a browser on another computer may connect a library folder in (config file or `MOKURO_LIBRARY_FOLDER_ROOTS` only) |
 | `registration.mode` | `self` | `disabled`, `self`, `invite`, or `approval` |
 | `ocr.backend` | `auto` | `auto`, `cuda`, `rocm`, `cpu`, or `skip` (no OCR on this machine) |
-| `ocr.generations` | one `hayai-nova` row | The OCR recipes every volume gets a layer from, in run order |
+| `ocr.generations` | one `hayai-nova` row | The OCR recipes every volume gets a layer from, in configured order (a preset runs its layers fastest first once each is measured) |
+| `ocr.preset` | `default` | The saved recipe ID for Essential (`cpu-pair`), Comprehensive (`compare`), Everything (`handwriting`) or Custom (`custom`). Older IDs still load. |
 | `ocr.local_processing` | `true` | `false` leaves all OCR to remote processors |
 | `update.check` | `true` | Look for new releases in the background |
+| `update.auto` | `true` | Install a newer release by itself at a quiet moment (self-managed installs only); `false` to update by hand |
 | `catalog.enabled` | `false` | Web-based library browser |
 
 Most keys can also be set from the environment (`MOKURO_<SECTION>_<KEY>`, e.g. `MOKURO_OCR_BACKEND`; not `cors.allowed_origins`, the `database.*` keys, `ocr.upgrade.*` or `update.public_key`, which only the config file sets), plus the shortcuts `MOKURO_HOST`, `MOKURO_PORT`, `MOKURO_STORAGE` and `MOKURO_CONFIG`. The full reference is [docs/configuration.md](docs/configuration.md).
@@ -180,7 +200,7 @@ Most keys can also be set from the environment (`MOKURO_<SECTION>_<KEY>`, e.g. `
 
 New in 0.8. The library can be the `mokuro-reader` folder of a cloud account instead of a folder on Bunko's disk: **Google Drive**, **OneDrive**, **MEGA** or any **WebDAV** server. Bunko finds the volumes Mokuro Reader put there, runs OCR, and writes the OCR files, covers and the reader's metadata back next to them. Mokuro Reader keeps connecting to the cloud storage as it does today, so Bunko needs no address on the internet and does not have to run while you read. It can still serve readers itself, from the cloud library as from a local one.
 
-Choose the storage in the setup wizard or in the admin panel's Storage tab, or from a terminal:
+Choose the storage in the setup wizard or in the admin panel's Library overview, or from a terminal:
 
 ```
 mokuro-bunko library connect gdrive|onedrive|mega|webdav
@@ -211,7 +231,7 @@ mokuro-bunko library connect folder --path /srv/manga [--create]
 mokuro-bunko library disconnect     # leaves every file in the folder where it is
 ```
 
-- The setup wizard and the admin panel's Storage tab take the path. **Browse…** lists folders only in a browser on the server's own machine; anywhere else, type the path as the server sees it.
+- The setup wizard and the admin panel's Library overview take the path. **Browse…** lists folders only in a browser on the server's own machine; anywhere else, type the path as the server sees it.
 - From a browser on another computer, only a folder at or under `storage.library.folder_roots` (set in `config.yaml` or `MOKURO_LIBRARY_FOLDER_ROOTS`, none by default) can be chosen. System folders, Bunko's own folders and a folder holding them are refused for everyone ([Which folders](docs/configuration.md#which-folders)).
 - Switching to another folder (or back to This computer) is a different library: the old folder stays as it is.
 - Bunko's removals go to a hidden `.mokuro-bunko-trash` folder inside the library, kept 30 days, which the reader does not list.
@@ -226,24 +246,24 @@ mokuro-bunko library disconnect     # leaves every file in the folder where it i
     - PGID=1000
     - MOKURO_LIBRARY_BACKEND=folder
     - MOKURO_LIBRARY_PATH=/library
-    - MOKURO_LIBRARY_FOLDER_ROOTS=/library   # lets the wizard and Storage tab choose it
+    - MOKURO_LIBRARY_FOLDER_ROOTS=/library   # lets the wizard and Library overview choose it
   ```
 
   On Docker Desktop (Mac, Windows), changes made outside the container can take up to `storage.library.poll.idle_s` (5 minutes) to show.
 
 ## OCR
 
-The recognizers hayai-nova and paddle-manga run on [libtorch](https://pytorch.org/) — the same torch 0.5.2 used, without Python — and everything else on [ONNX Runtime](https://onnxruntime.ai/) on the CPU. The default engine, the default detector and the first three engines below are Apache-2.0:
+The recognizers hayai-nova and paddle-manga run on [libtorch](https://pytorch.org/) — the same torch 0.5.2 used, without Python — and so do nar-small, charspot-small and the AnimeText block detector on an NVIDIA or AMD card; everything else runs on [ONNX Runtime](https://onnxruntime.ai/) on the CPU. The default engine, the default detector and the first three engines below are Apache-2.0:
 
 | Engine | What it is |
 |---|---|
 | `hayai-nova` (default) | [hayai-ocr v2.5 Nova](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.5-nova): reads each text line, strong on display lettering and sound effects. |
-| `paddle-manga` | [PaddleOCR-VL 1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) with a [manga LoRA](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora): the most accurate and the slowest, about 2 GB of model files (3.6 GB in fp32). It runs on the CPU too, at about 40 s a page on 16 threads: there hayai-nova is the engine of choice. |
+| `paddle-manga` | [PaddleOCR-VL 1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) with a [manga LoRA](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora): a slower option for difficult text and handwriting, about 2 GB of model files (3.6 GB in fp32). It runs on the CPU too, but much more slowly: there prefer hayai-nova for everyday reading and add paddle-manga for difficult pages. |
 | `ppocr-manga` | [PP-OCRv6 manga](https://huggingface.co/Kellenok/PP-OCRv6_manga) line detector and CTC recognizer on the CPU: small, reads scanned novel pages too. Its detector also feeds the other engines. |
-| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small): finds and classifies every character of a text block, no decoder. Small and fast on the CPU. Weights CC BY-NC-SA 4.0 (non-commercial). |
-| `nar-small` | [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small): writes a text block in one pass, on the CPU. Weights CC BY-NC-SA 4.0 (non-commercial). |
+| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small): finds and classifies every character of a text block, no decoder. Small and fast on the CPU; also reads on an NVIDIA or AMD card with the libtorch backend pack (the same text on both). Weights CC BY-NC-SA 4.0 (non-commercial). |
+| `nar-small` | [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small), its `r16` model: writes a text block in one pass, on the CPU or on an NVIDIA or AMD card with the libtorch backend pack (the same text on both). It works particularly well with `animetext-blocks`. Weights CC BY-NC-SA 4.0 (non-commercial). |
 
-Besides the default `ppocr-manga` detector there are `ctd-lines`, the lines of [comic-text-detector](https://github.com/dmMaze/comic-text-detector), and `animetext-blocks`, [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo), which boxes whole text blocks for `charspot-small` and `nar-small` to read at once. The weights of both are GPL-3.0.
+Besides the default `ppocr-manga` detector there are `ctd-lines`, the lines of [comic-text-detector](https://github.com/dmMaze/comic-text-detector), and `animetext-blocks`, [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo), which boxes whole text blocks for `charspot-small`, `nar-small` and `paddle-manga`. The five-model handwriting preset uses Paddle with AnimeText for a second look at difficult writing. The weights of both are GPL-3.0.
 
 The models that are not Apache-2.0 are opt-in: nothing of them is downloaded until a generation uses one, and the admin panel shows the licence beside the name. They are in the release builds; a build made with `xtask dist --permissive-models` (without the `gpl-models` and `nc-models` features) neither offers nor downloads them. See [OCR engines](docs/configuration.md#ocr-engines).
 
@@ -253,15 +273,15 @@ The 0.5 `mokuro` engine and the `ctd`, `animetext` and `rtdetr` detectors of 0.5
 
 | Pack | For | Download | On disk |
 |---|---|---|---|
-| `cu130` | NVIDIA GPUs, Turing or newer, driver ≥ 580 (Linux, Windows) | ~350 MB from the release + ~1.6 GB of NVIDIA CUDA libraries from NVIDIA's packages on PyPI | 2.5 GB |
+| `cu130` | NVIDIA GPUs, Turing or newer, driver ≥ 580 (Linux, Windows) | ~350 MB from the release + ~1.6 GB of NVIDIA CUDA libraries from NVIDIA's packages on PyPI | 3.2 GB (Windows: 2.5 GB) |
 | `rocm7.1` | AMD Radeon RX 6000 (gfx1030; RX 6600/6700 too: `HSA_OVERRIDE_GFX_VERSION=10.3.0` is set automatically), RX 7000, RX 9000 (Linux) | ~3 GB | 6.8 GB |
 | `cpu` | everything else (Linux x86_64, Windows, macOS on Apple silicon) | ~80 MB | 0.4 GB |
 
-On the CPU, OCR runs in fp32 like 0.5.2 (bf16 is an opt-in on CPUs with AVX512-BF16). Every file is checked against the signed release manifest. `install-ocr` picks the pack `ocr.backend` asks for on this hardware (`auto`: the GPU it finds; `cpu`: the CPU even with a GPU; `cuda`/`rocm`: that GPU, or the CPU with a hint when there is none). `install-ocr --list` shows what it detected, `--variant` picks a pack by hand, `--from <dir>` installs from downloaded files (air-gapped hosts). The Docker image carries no pack and installs it the same way. ROCm needs a few system libraries (`libnuma`, including the unversioned `libnuma.so`; Debian/Ubuntu: `libnuma-dev`, Arch: `numactl`) — `install-ocr` and `doctor` name what is missing.
+On the CPU, OCR runs in fp32 like 0.5.2 (bf16 is an opt-in on CPUs with AVX512-BF16). Every file is checked against the signed release manifest. `install-ocr` picks the pack `ocr.backend` asks for on this hardware (`auto`: the GPU it finds; `cpu`: the CPU even with a GPU; `cuda`/`rocm`: that GPU, or the CPU with a hint when there is none). `install-ocr --list` shows what it detected, `--variant` picks a pack by hand, `--from <dir>` installs from downloaded files (air-gapped hosts), and `ocr.install_from` / `MOKURO_OCR_INSTALL_FROM` makes every install do so. The Docker image carries no pack and installs it the same way. ROCm needs a few system libraries (`libnuma`, including the unversioned `libnuma.so`; Debian/Ubuntu: `libnuma-dev`, Arch: `numactl`) — `install-ocr` and `doctor` name what is missing.
 
 **Models** (the compiled hayai-nova / paddle-manga packages for your GPU, and the PP-OCR files) are downloaded on first use into `<storage>/models/` and verified by sha256, so the first OCR run needs internet access and some disk (about 0.5 GB for hayai-nova, a few GB for paddle-manga). `install-ocr` fetches them up front; `mokuro-bunko models list|download|verify` manages them; `MOKURO_MODELS_DIR` points at a directory of files for air-gapped hosts.
 
-The server scans the library in the background and OCRs every volume that is missing a sidecar. Results (`.mokuro` overlay files and `.webp` thumbnails) are placed alongside the source volumes. What runs is a list of **OCR generations** (`ocr.generations`, editable in the admin panel): each is a named recipe (engine, text detector, reading resolution, and how it uses the hardware) that writes its own layer, `<Volume>.mokuro` for the primary one and `<Volume>.<name>.mokuro` for the others, in the order you list them. Each row can be benchmarked and tuned on your own pages from the admin panel. Existing OCR from older versions is kept and can optionally be replaced (`ocr.upgrade`, off by default).
+The server scans the library in the background and OCRs every volume that is missing a sidecar. Results (`.mokuro` overlay files and `.webp` thumbnails) are placed alongside the source volumes. What runs is a list of **OCR generations** (`ocr.generations`, editable in the admin panel): each is a named recipe (engine, text detector, reading resolution, and how it uses the hardware) that writes its own layer, `<Volume>.mokuro` for the primary one and `<Volume>.<name>.mokuro` for the others. If one model gets a word wrong, switch readings in Mokuro Reader. The [OCR presets](docs/configuration.md#presets-ready-made-sets-of-layers) start with **Essential** (CharSpot and PP-OCR) on CPU and GPU. **Comprehensive** adds NAR-small and Hayai Nova. **Everything** adds Paddle with AnimeText for difficult handwriting. **Custom** keeps your current models for individual editing. Each row can be benchmarked and tuned on your own pages from the admin panel. Once every model of a preset has a measured speed, the models run fastest first, by the speeds the admin panel's presets section shows (a machine's benchmark when it has one, its recent processing speed otherwise; a machine that is offline still counts with its last known speed), so a faster additional layer can finish before a volume's main file; the order then stays until a model is about a tenth faster than the one just ahead of it, when all of them are sorted by speed again. Custom runs them in the order you list them. File names and the reader's layer order always follow your list. Existing OCR from older versions is kept and can optionally be replaced (`ocr.upgrade`, off by default).
 
 Failures are visible: volumes that fail OCR appear on the Queue page (`/queue`) with a reason and retry count, and the server log is `<storage>/logs/server.log`. Failed volumes are retried with exponential backoff. How OCR scheduling works is described in [docs/ocr-internals.md](docs/ocr-internals.md).
 
@@ -285,7 +305,7 @@ The server checks `releases/latest` for a signed `release.json` every 12 hours (
 | Tarball, `install.sh` as a user, Windows zip or `install.ps1` | One click: downloads the archive, checks the ed25519 signature of the manifest and the sha256, swaps the executable and restarts. |
 | `install.sh` as root (system unit), Docker, distro packages | Notice only: re-run `install.sh`, or pull the new image. |
 
-From a terminal: `mokuro-bunko update check` and `mokuro-bunko update apply [--yes] [--restart]`. On a processor machine `update apply` replaces the binary, but `--restart` starts a library server, so restart the processor yourself (its service); `processor.auto_update: true` in processor.yaml makes a processor follow its library's version. Turn the background check off with `update.check: false`.
+From a terminal: `mokuro-bunko update check` and `mokuro-bunko update apply [--yes] [--restart]`. On a processor machine `update apply` replaces the binary, but `--restart` starts a library server, so restart the processor yourself (its service); Automatic updates are on by default: a self-managed install installs a newer release by itself when nothing is running, then restarts (Docker and package installs never do). Turn them off with `update.auto: false` (or the Updates card's box); a processor follows its library's version unless `processor.auto_update: false` is in processor.yaml. Turn the background check off with `update.check: false`.
 
 ## User roles
 
@@ -321,7 +341,7 @@ mokuro-bunko models         # list, download [--engine E], verify   (full build)
 mokuro-bunko processor      # serve, setup, status, service         (full build)
 mokuro-bunko healthcheck    # probe /api/health, for container HEALTHCHECKs
 mokuro-bunko install-ocr    # install the OCR backend pack for this GPU/CPU + the models (full build)
-mokuro-bunko gui            # the desktop app's local pages: the chooser, a processor's pairing, settings and status
+mokuro-bunko gui            # the desktop app's local pages: the first screen, a processor's pairing, settings and status
 mokuro-bunko tray           # the tray icon (what `mokuro-bunko` with no arguments runs on a desktop; full build)
 ```
 
@@ -342,7 +362,7 @@ mokuro-bunko install-ocr --from dist --variant cpu              # install it (sa
 
 Google Drive's built-in sign-in needs the Google client secrets, which are not in the repository: the release builds compile them in from `BUNKO_GOOGLE_RELEASE_DESKTOP_SECRET`, `BUNKO_GOOGLE_RELEASE_DEVICE_SECRET`, `BUNKO_GOOGLE_BETA_DESKTOP_SECRET` and `BUNKO_GOOGLE_BETA_DEVICE_SECRET`. A build without them works the same except that it signs in to Google Drive only with your own client (`storage.library.oauth.google`, see [docs/configuration.md](docs/configuration.md)).
 
-Cargo features of `mokuro-bunko`: `ocr` (on by default: ONNX Runtime on the CPU, the libtorch pack loader, local OCR and the `processor` command) and `tray` (on by default: the desktop tray). The ONNX Runtime binaries are fetched at build time; libtorch only by `xtask torch-pack` (the binary never links it). The ONNX Runtime GPU execution providers `cuda`, `webgpu`, `directml`, `coreml` remain as features but no release ships them (CI checks only `cuda` and `webgpu`). Release archives, backend packs, the manifest and signatures are built with `cargo run -p xtask -- <command>`; Docker images with `docker build -f deploy/docker/Dockerfile[.lite] .` (see [docs/rust-port/PACKAGING.md](docs/rust-port/PACKAGING.md)); the design is in [docs/rust-port/ARCHITECTURE.md](docs/rust-port/ARCHITECTURE.md).
+Cargo features of `mokuro-bunko`: `ocr` (on by default: ONNX Runtime on the CPU, the libtorch pack loader, local OCR and the `processor` command) and `tray` (on by default: the desktop tray). The ONNX Runtime binaries are fetched at build time; libtorch only by `xtask torch-pack` (the binary never links it). The ONNX Runtime GPU execution providers `cuda`, `directml`, `coreml` remain as features but no release ships them (CI checks only `cuda`). Release archives, backend packs, the manifest and signatures are built with `cargo run -p xtask -- <command>`; Docker images with `docker build -f deploy/docker/Dockerfile[.lite] .` (see [docs/rust-port/PACKAGING.md](docs/rust-port/PACKAGING.md)); the design is in [docs/rust-port/ARCHITECTURE.md](docs/rust-port/ARCHITECTURE.md).
 
 ```bash
 cargo test --workspace      # run tests

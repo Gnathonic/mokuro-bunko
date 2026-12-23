@@ -235,7 +235,7 @@ fn read_archive(q: &Queued, now: i64) -> Option<ArchivePages> {
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
-    tokio::task::spawn_blocking(f)
+    bunko_core::mem::spawn_blocking(f)
         .await
         .map_err(|e| anyhow::anyhow!("library scan worker: {e}"))
 }

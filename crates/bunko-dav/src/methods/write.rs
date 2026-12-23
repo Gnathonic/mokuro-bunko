@@ -666,7 +666,7 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
         }
         // Stored under the one spelling a PUT takes: a plain `.mokuro` (critique C18).
         if dest_kind == FileKind::Personal {
-            if sidecar_names::strip_suffix_ci(&dest_name, ".gz").is_some() {
+            if sidecar_names::strip_suffix_folded(&dest_name, ".gz").is_some() {
                 return Err(DavError::new(
                     StatusCode::FORBIDDEN,
                     "Corrections are saved as plain .mokuro files.",

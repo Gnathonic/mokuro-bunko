@@ -181,6 +181,33 @@ async fn stray_per_user_file_in_the_library_is_not_listed() {
 }
 
 #[tokio::test]
+async fn a_bad_propfind_body_is_judged_after_the_path() {
+    let env = Env::new();
+    for depth in ["0", "1", "infinity"] {
+        let r = env
+            .req(
+                None,
+                "PROPFIND",
+                "/mokuro-reader/nope",
+                &[("depth", depth)],
+                b"<not xml",
+            )
+            .await;
+        assert_eq!(r.code(), 404, "depth {depth}: {}", r.text());
+    }
+    let r = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/series",
+            &[("depth", "1")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(r.code(), 400, "{}", r.text());
+}
+
+#[tokio::test]
 async fn propfind_nested_inbox_and_bad_depth() {
     let env = Env::new();
     let r = env
@@ -302,6 +329,196 @@ async fn propfind_named_and_propname() {
             .await
             .code(),
         400
+    );
+}
+
+/// S3 + S4 proving test: mixed-case invalid Depth keeps its lowercased 400 diagnostic
+/// before path lookup, and single-resource PROPFIND (depth 0 on any resource, or any
+/// depth on a file) preserves allprop, propname, Reader probes, locks, dead properties,
+/// preconditions and recursive progress-history walks.
+#[tokio::test]
+async fn propfind_single_resource_and_depth_header_parity() {
+    let env = Env::new();
+
+    // S3: mixed-case invalid Depth on a missing path answers 400 with lowercased value.
+    let bad = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/nope",
+            &[("depth", "MiXeD")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(bad.code(), 400);
+    assert!(
+        bad.text().contains("Invalid Depth header: 'mixed'."),
+        "{}",
+        bad.text()
+    );
+
+    // S4: lock a file (its countdown is left out of the comparisons) and set a custom
+    // dead property on it.
+    let steady = |xml: &str| {
+        let tail = |s: &str| {
+            s.trim_start_matches(|c: char| c.is_ascii_digit())
+                .to_string()
+        };
+        let mut parts = xml.split("<D:timeout>Second-");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |out, part| out + "<D:timeout>" + &tail(part))
+    };
+    let lock_body = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let locked = env
+        .req(
+            Some("admin"),
+            "LOCK",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("depth", "0"), ("timeout", "Infinite")],
+            lock_body,
+        )
+        .await;
+    assert_eq!(locked.code(), 200, "{}", locked.text());
+    let text = locked.text();
+    let left = text.split("<D:timeout>Second-").nth(1);
+    let left = left.and_then(|s| s.split('<').next()?.parse::<u32>().ok());
+    // A week, less what the test took.
+    assert!(
+        left.is_some_and(|s| (604_000..=604_800).contains(&s)),
+        "{text}"
+    );
+    let token = locked.header("lock-token").expect("lock-token").to_string();
+
+    let proppatch = br#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:test"><D:set><D:prop><x:note>hello</x:note></D:prop></D:set></D:propertyupdate>"#;
+    let patched = env
+        .req(
+            Some("admin"),
+            "PROPPATCH",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("if", &format!("({token})"))],
+            proppatch,
+        )
+        .await;
+    assert_eq!(patched.code(), 207, "{}", patched.text());
+
+    let reader_probe = br#"<D:propfind xmlns:D="DAV:"><D:prop><D:current-user-privilege-set/><D:resourcetype/><D:getetag/></D:prop></D:propfind>"#;
+    let locked_and_dead = br#"<D:propfind xmlns:D="DAV:" xmlns:x="urn:test"><D:prop><D:lockdiscovery/><D:supportedlock/><x:note/><x:missing/></D:prop></D:propfind>"#;
+    let propname = br#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
+    let wide_named = {
+        let mut s = String::from(r#"<D:propfind xmlns:D="DAV:"><D:prop>"#);
+        for i in 0..20 {
+            s.push_str(&format!("<D:extra{i}/>"));
+        }
+        s.push_str("</D:prop></D:propfind>");
+        s.into_bytes()
+    };
+
+    // Every depth on a file must produce byte-identical responses for every mode.
+    for (label, body) in [
+        ("allprop", b"".as_slice()),
+        ("propname", propname.as_slice()),
+        ("reader_probe", reader_probe.as_slice()),
+        ("locked_and_dead", locked_and_dead.as_slice()),
+        ("wide_named", wide_named.as_slice()),
+    ] {
+        let d0 = env
+            .req(
+                Some("admin"),
+                "PROPFIND",
+                "/mokuro-reader/series/vol1.cbz",
+                &[("depth", "0")],
+                body,
+            )
+            .await;
+        assert_eq!(d0.code(), 207, "{label}");
+        assert_eq!(
+            d0.header("content-type"),
+            Some("application/xml; charset=utf-8")
+        );
+        for depth_hdr in [Some("1"), Some("infinity"), Some("InFiNiTy"), None] {
+            let hdrs: Vec<(&str, &str)> = depth_hdr.map(|d| ("depth", d)).into_iter().collect();
+            let r = env
+                .req(
+                    Some("admin"),
+                    "PROPFIND",
+                    "/mokuro-reader/series/vol1.cbz",
+                    &hdrs,
+                    body,
+                )
+                .await;
+            assert_eq!(r.code(), 207, "{label} {depth_hdr:?}");
+            assert_eq!(
+                steady(&r.text()),
+                steady(&d0.text()),
+                "{label} {depth_hdr:?}"
+            );
+        }
+        if label == "locked_and_dead" {
+            let t = d0.text();
+            let bare_token = token.trim_matches(|c| c == '<' || c == '>');
+            assert!(t.contains(bare_token), "missing lock token: {t}");
+            assert!(
+                t.contains("<ns0:note xmlns:ns0=\"urn:test\">hello</ns0:note>"),
+                "{t}"
+            );
+            assert!(t.contains("<ns0:missing xmlns:ns0=\"urn:test\" />"), "{t}");
+        }
+        if label == "reader_probe" {
+            let t = d0.text();
+            assert!(t.contains("<D:resourcetype />"), "{t}");
+            assert!(t.contains("<D:getetag>"), "{t}");
+            assert!(t.contains("<D:current-user-privilege-set />"), "{t}");
+        }
+    }
+
+    // Virtual root and physical folder at Depth: 0.
+    for path in ["/", "/mokuro-reader", "/mokuro-reader/series"] {
+        let r = env
+            .req(
+                Some("admin"),
+                "PROPFIND",
+                path,
+                &[("depth", "0")],
+                reader_probe,
+            )
+            .await;
+        assert_eq!(r.code(), 207, "{path}");
+        assert!(
+            r.text().contains("<D:collection />"),
+            "{path}: {}",
+            r.text()
+        );
+    }
+
+    // Failed If: precondition stays 412 before body parsing.
+    let pre = env
+        .req(
+            Some("admin"),
+            "PROPFIND",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("depth", "0"), ("if-match", "\"wrong-etag\"")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(pre.code(), 412);
+
+    // Progress collection with Depth: infinity still walks recursively (not truncated to depth 0).
+    put_history(&env, "reader", b"hist-data").await;
+    let hist = env
+        .req(
+            Some("reader"),
+            "PROPFIND",
+            "/mokuro-reader/history",
+            &[("depth", "infinity")],
+            b"",
+        )
+        .await;
+    assert_eq!(hist.code(), 207);
+    assert!(
+        hist.text()
+            .contains("/mokuro-reader/history/dev-1/2026-10.events"),
+        "{}",
+        hist.text()
     );
 }
 
@@ -946,6 +1163,118 @@ async fn ranges() {
         )
         .await;
     assert_eq!(r.code(), 206);
+}
+
+/// S9 proving test: local GETs and ranges stay lazy (no reads before body polling),
+/// preserve truncation-after-headers short EOF, exact 200/206/HEAD/304/416/accel
+/// responses across 0, 1, 65,536 and 65,537 byte sizes and ranges.
+#[tokio::test]
+async fn small_local_gets_and_ranges_stay_lazy_and_exact() {
+    use http_body_util::BodyExt;
+
+    let env = Env::new();
+    let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(env.lib("big.bin"), &big).unwrap();
+    std::fs::write(env.lib("empty.bin"), b"").unwrap();
+    std::fs::write(env.lib("one.bin"), b"A").unwrap();
+    std::fs::write(env.lib("exact64k.bin"), &big[..65_536]).unwrap();
+    std::fs::write(env.lib("over64k.bin"), &big[..65_537]).unwrap();
+
+    // Full GETs at 0, 1, 65,536, and 65,537 bytes.
+    for (name, expected) in [
+        ("empty.bin", &[][..]),
+        ("one.bin", &b"A"[..]),
+        ("exact64k.bin", &big[..65_536]),
+        ("over64k.bin", &big[..65_537]),
+    ] {
+        let path = format!("/mokuro-reader/{name}");
+        let r = env.req(None, "GET", &path, &[], b"").await;
+        assert_eq!(r.code(), 200, "{name}");
+        assert_eq!(
+            r.header("content-length"),
+            Some(expected.len().to_string().as_str())
+        );
+        assert_eq!(r.body.as_slice(), expected, "{name}");
+
+        let h = env.req(None, "HEAD", &path, &[], b"").await;
+        assert_eq!(h.code(), 200, "HEAD {name}");
+        assert_eq!(
+            h.header("content-length"),
+            Some(expected.len().to_string().as_str())
+        );
+        assert!(h.body.is_empty(), "HEAD {name}");
+        assert_eq!(h.header("etag"), r.header("etag"), "HEAD {name}");
+    }
+
+    // Ranges of 1, 65,536, and 65,537 bytes on big.bin.
+    for (start, len) in [(10usize, 1usize), (100, 65_536), (100, 65_537)] {
+        let end = start + len - 1;
+        let range = format!("bytes={start}-{end}");
+        let r = env
+            .req(
+                None,
+                "GET",
+                "/mokuro-reader/big.bin",
+                &[("range", &range)],
+                b"",
+            )
+            .await;
+        assert_eq!(r.code(), 206, "{range}");
+        assert_eq!(r.header("content-length"), Some(len.to_string().as_str()));
+        assert_eq!(
+            r.header("content-range"),
+            Some(format!("bytes {start}-{end}/{}", big.len()).as_str())
+        );
+        assert_eq!(r.body.as_slice(), &big[start..=end], "{range}");
+    }
+
+    // Truncation after headers are committed proves no bytes were read before body polling.
+    for (name, size, range) in [
+        ("trunc1.bin", 1usize, None),
+        ("trunc64k.bin", 65_536, None),
+        ("trunc64k1.bin", 65_537, None),
+        ("trunc_r1.bin", 100_000, Some("bytes=10-10")),
+        ("trunc_r64k.bin", 100_000, Some("bytes=10-65545")),
+        ("trunc_r64k1.bin", 100_000, Some("bytes=10-65546")),
+    ] {
+        let phys = env.lib(name);
+        std::fs::write(&phys, vec![b'Z'; size]).unwrap();
+        let hdrs: Vec<(&str, &str)> = range.map(|r| ("range", r)).into_iter().collect();
+        let req = request("GET", &format!("/mokuro-reader/{name}"), &hdrs, b"");
+        let resp = env.dav.handle(req, env.ctx(None)).await;
+        assert_eq!(
+            resp.status(),
+            if range.is_some() { 206 } else { 200 },
+            "{name}"
+        );
+        // Truncate the open inode BEFORE polling the body stream.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&phys)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            bytes.is_empty(),
+            "{name}: body was read before polling ({} bytes returned after truncate)",
+            bytes.len()
+        );
+    }
+
+    // nginx accel stays untouched on a small file.
+    let mut ctx = env.ctx(None);
+    ctx.nginx_accel = true;
+    let acc = env
+        .send_ctx(ctx, request("GET", "/mokuro-reader/one.bin", &[], b""))
+        .await;
+    assert_eq!(acc.code(), 200);
+    assert_eq!(
+        acc.header("x-accel-redirect"),
+        Some("/internal-library/one.bin")
+    );
+    assert_eq!(acc.header("content-length"), Some("0"));
+    assert!(acc.body.is_empty());
 }
 
 #[tokio::test]

@@ -88,7 +88,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use bunko_core::sidecar_names::{self, LayerClass, SidecarClass, strip_suffix_ci as strip_ci};
+use bunko_core::sidecar_names::{self, LayerClass, SidecarClass, strip_suffix_folded};
 use bunko_store::{Durability, Health, LibraryStore, Mode, Origin, WatchEvent};
 use parking_lot::{Condvar, Mutex};
 use rusqlite::{OptionalExtension, params};
@@ -732,7 +732,8 @@ fn archive_stems<'a>(names: impl Iterator<Item = &'a str>) -> HashSet<String> {
 
 /// `(stem, suffix, part)` of a file name, given the folder's archive stems.
 fn split_name(name: &str, stems: &HashSet<String>) -> (String, String, Part) {
-    if let Some(s) = strip_ci(name, ".cbz").or_else(|| strip_ci(name, ".zip")) {
+    if let Some(s) = strip_suffix_folded(name, ".cbz").or_else(|| strip_suffix_folded(name, ".zip"))
+    {
         return (s.to_string(), name[s.len()..].to_string(), Part::Archive);
     }
     if let Some((base, _)) = sidecar_names::split_mokuro(name) {
@@ -746,7 +747,7 @@ fn split_name(name: &str, stems: &HashSet<String>) -> (String, String, Part) {
         }
         return (base.to_string(), name[base.len()..].to_string(), Part::Main);
     }
-    if let Some(s) = strip_ci(name, ".webp") {
+    if let Some(s) = strip_suffix_folded(name, ".webp") {
         return (s.to_string(), name[s.len()..].to_string(), Part::Cover);
     }
     (name.to_string(), String::new(), Part::Other)
@@ -2778,6 +2779,7 @@ impl<B: Backend> RemoteStore<B> {
                     } else {
                         let _ = self.core.state.ledger_trash(old_pid);
                     }
+                    self.core.feed.own_write(old_pid, false);
                     let idx = self.core.index.lock();
                     let r = idx.begin().and_then(|tx| {
                         idx.remove(&tx, old_pid)?;
@@ -2910,5 +2912,27 @@ impl<B: Backend> RemoteStore<B> {
             }
         }
         self.trash_node(gid, op, &pid, None, false, true, hooks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Suffixes are read on the one fold: a volume's archive and cover pair with their
+    /// other spellings whichever characters spell them.
+    #[test]
+    fn suffixes_are_read_on_the_fold() {
+        let stems = archive_stems(["V.cb\u{200B}z"].into_iter());
+        for (name, suffix, part) in [
+            ("v.CBZ", ".CBZ", Part::Archive),
+            ("V.cb\u{200B}z", ".cb\u{200B}z", Part::Archive),
+            ("V.WEBP", ".WEBP", Part::Cover),
+            ("V.web\u{200D}p", ".web\u{200D}p", Part::Cover),
+        ] {
+            let (stem, got, got_part) = split_name(name, &stems);
+            assert_eq!((fold(&stem).as_str(), got.as_str()), ("v", suffix));
+            assert!(got_part == part, "{name:?}");
+        }
     }
 }

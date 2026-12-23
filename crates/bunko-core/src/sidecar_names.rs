@@ -44,9 +44,10 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use crate::generations::is_layer_id;
-use crate::names::folded;
+use crate::names::{folded, is_default_ignorable};
 
 pub mod legacy;
 
@@ -98,72 +99,39 @@ impl Suffix {
     }
 }
 
-/// A name and its fold, cut at the same dots.
-#[derive(Debug, Clone)]
-struct Folded<'a> {
-    raw: &'a str,
-    fold: Cow<'a, str>,
+/// `name` before `suffix` (as folded: lowercase, starting with a dot) when `name`'s fold
+/// ends with it (R2). The fold splits at every dot (`F(a.b) = F(a).F(b)`), so only the
+/// tail from the same dot is read, and an ASCII one is compared without folding it.
+fn cut<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let dots = suffix.bytes().filter(|b| *b == b'.').count();
+    let (at, _) = name.rmatch_indices('.').nth(dots.checked_sub(1)?)?;
+    let tail = &name[at..];
+    let ends = if tail.is_ascii() {
+        tail.eq_ignore_ascii_case(suffix)
+    } else {
+        folded(tail) == suffix
+    };
+    ends.then(|| &name[..at])
 }
 
-impl<'a> Folded<'a> {
-    fn new(raw: &'a str) -> Self {
-        Folded {
-            raw,
-            fold: folded(raw),
-        }
-    }
-
-    /// The name and its fold before their `n`-th dot from the end (1: the last).
-    fn before_dot_from_end(&self, n: usize) -> Option<(&'a str, &str)> {
-        let n = n.checked_sub(1)?;
-        let raw = self.raw.rmatch_indices('.').nth(n)?.0;
-        let fold = self.fold.rmatch_indices('.').nth(n)?.0;
-        Some((&self.raw[..raw], &self.fold[..fold]))
-    }
-
-    /// The name and its fold with `suffix` (as folded: lowercase, its dots included)
-    /// cut off, when the fold ends with it.
-    fn strip(&self, suffix: &str) -> Option<(&'a str, &str)> {
-        if !self.fold.ends_with(suffix) {
-            return None;
-        }
-        self.before_dot_from_end(suffix.matches('.').count())
-    }
-
-    /// `part`, a slice of the fold, borrowing the name when the name is its own fold.
-    fn fold_part(&self, part: &str) -> Cow<'a, str> {
-        match &self.fold {
-            Cow::Borrowed(whole) => {
-                let start = part.as_ptr() as usize - whole.as_ptr() as usize;
-                Cow::Borrowed(&whole[start..start + part.len()])
-            }
-            Cow::Owned(_) => Cow::Owned(part.to_string()),
-        }
-    }
-
-    /// `(raw base, folded base, gz)` of a `.mokuro[.gz]` name.
-    fn mokuro(&self) -> Option<(&'a str, &str, bool)> {
-        if let Some((raw, fold)) = self.strip(".mokuro.gz") {
-            return Some((raw, fold, true));
-        }
-        self.strip(".mokuro").map(|(raw, fold)| (raw, fold, false))
-    }
+/// Is the fold of `s` empty: no code point the fold keeps?
+fn folds_to_nothing(s: &str) -> bool {
+    s.chars().all(is_default_ignorable)
 }
 
-/// `(raw stem, folded stem, folded id)` of a base `<stem>.<id>`, split on its LAST dot,
-/// when the folded id is a layer id and the folded stem is not empty.
-fn split_base<'b, 'f>(raw: &'b str, fold: &'f str) -> Option<(&'b str, &'f str, &'f str)> {
-    let (fold_stem, id) = fold.rsplit_once('.')?;
-    let (raw_stem, _) = raw.rsplit_once('.')?;
-    (!fold_stem.is_empty() && is_layer_id(id)).then_some((raw_stem, fold_stem, id))
+/// `(stem, folded id)` of a base `<stem>.<id>`, split on its LAST dot, when the folded id
+/// is a layer id and the folded stem is not empty. The stem as written.
+fn split_base(base: &str) -> Option<(&str, Cow<'_, str>)> {
+    let (stem, id) = base.rsplit_once('.')?;
+    let id = folded(id);
+    (is_layer_id(&id) && !folds_to_nothing(stem)).then_some((stem, id))
 }
 
 /// The volume-file suffix `name` ends in once folded (R2), or none.
 pub fn suffix_of(name: &str) -> Option<Suffix> {
-    let fold = folded(name);
     Suffix::ALL
         .into_iter()
-        .find(|suffix| fold.ends_with(suffix.as_str()))
+        .find(|suffix| cut(name, suffix.as_str()).is_some())
 }
 
 /// The names among `names` that another listed name shadows: in each group of two or
@@ -225,20 +193,22 @@ pub fn strip_suffix_ci<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
 /// `.zip`) when `name`'s fold ends with it (R2), cut at the same dot:
 /// `V.cb\u{200B}z` is `V` + `.cbz`.
 pub fn strip_suffix_folded<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
-    let suffix = suffix.to_ascii_lowercase();
-    Folded::new(name).strip(&suffix).map(|(raw, _)| raw)
+    cut(name, &folded(suffix))
 }
 
 /// `Vol 1` for `Vol 1.cbz` (any spelling the fold reads as `.cbz`); `None` for any
 /// other name.
 pub fn cbz_stem(name: &str) -> Option<&str> {
-    Folded::new(name).strip(".cbz").map(|(raw, _)| raw)
+    cut(name, ".cbz")
 }
 
 /// `(base, gz)` of `<base>.mokuro` / `<base>.mokuro.gz` (on the fold), the base as
 /// written.
 pub fn split_mokuro(name: &str) -> Option<(&str, bool)> {
-    Folded::new(name).mokuro().map(|(raw, _, gz)| (raw, gz))
+    if let Some(base) = cut(name, ".mokuro.gz") {
+        return Some((base, true));
+    }
+    cut(name, ".mokuro").map(|base| (base, false))
 }
 
 /// `(stem, id, gz)` of `<stem>.<id>.mokuro[.gz]`, split on the LAST dot: the stem as
@@ -246,10 +216,9 @@ pub fn split_mokuro(name: &str) -> Option<(&str, bool)> {
 /// Listing-free: says nothing about whether `<stem>` is a volume, nor whether the
 /// whole name is a decimal volume's primary — [`classify`] decides that.
 pub fn split_layer(name: &str) -> Option<(&str, Cow<'_, str>, bool)> {
-    let name = Folded::new(name);
-    let (raw, fold, gz) = name.mokuro()?;
-    let (stem, _, id) = split_base(raw, fold)?;
-    Some((stem, name.fold_part(id), gz))
+    let (base, gz) = split_mokuro(name)?;
+    let (stem, id) = split_base(base)?;
+    Some((stem, id, gz))
 }
 
 /// What a listed `.mokuro` is. `stem` is spelled as in the name, not as the archive;
@@ -273,41 +242,27 @@ pub enum SidecarClass<'a> {
 pub fn volume_stems<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
     names
         .into_iter()
-        .filter_map(|name| {
-            Folded::new(name)
-                .strip(".cbz")
-                .map(|(_, fold)| fold.to_string())
-        })
+        .filter_map(cbz_stem)
+        .map(|stem| folded(stem).into_owned())
         .collect()
-}
-
-/// Rule 2 for one `.mokuro` reading: `(raw stem, folded stem, folded id, gz)`, the id
-/// `None` for a primary.
-fn reading<'n, 'a>(
-    name: &'n Folded<'a>,
-    folded_cbz_stems: &HashSet<String>,
-) -> Option<(&'a str, &'n str, Option<&'n str>, bool)> {
-    let (raw, fold, gz) = name.mokuro()?;
-    if folded_cbz_stems.contains(fold) {
-        return Some((raw, fold, None, gz));
-    }
-    let (raw_stem, fold_stem, id) = split_base(raw, fold)?;
-    folded_cbz_stems
-        .contains(fold_stem)
-        .then_some((raw_stem, fold_stem, Some(id), gz))
 }
 
 /// Rule 2 for one name, given the folder's [`volume_stems`].
 pub fn classify<'a>(name: &'a str, folded_cbz_stems: &HashSet<String>) -> SidecarClass<'a> {
-    let name = Folded::new(name);
-    match reading(&name, folded_cbz_stems) {
-        Some((stem, _, None, gz)) => SidecarClass::Primary { stem, gz },
-        Some((stem, _, Some(id), gz)) => SidecarClass::Layer {
-            stem,
-            id: name.fold_part(id),
-            gz,
-        },
-        None => SidecarClass::Orphan,
+    classify_by(name, |stem| folded_cbz_stems.contains(stem))
+}
+
+/// [`classify`], `is_stem` saying whether a folded stem is a listed `.cbz` archive's.
+fn classify_by<'a>(name: &'a str, is_stem: impl Fn(&str) -> bool) -> SidecarClass<'a> {
+    let Some((base, gz)) = split_mokuro(name) else {
+        return SidecarClass::Orphan;
+    };
+    if is_stem(&folded(base)) {
+        return SidecarClass::Primary { stem: base, gz };
+    }
+    match split_base(base) {
+        Some((stem, id)) if is_stem(&folded(stem)) => SidecarClass::Layer { stem, id, gz },
+        _ => SidecarClass::Orphan,
     }
 }
 
@@ -379,53 +334,126 @@ pub enum VolumeFile<'a> {
 }
 
 /// A folder listing prepared once for every archive in it (a compile pass, the OCR
-/// walk and the catalog index ask about each volume of a folder): every name folded
-/// once, the archive stems, and the folded stems its `.mokuro` names could belong to,
-/// so an archive none of them folds to is answered without walking the listing.
+/// walk and the catalog index ask about each volume of a folder): the archive stems,
+/// and the folded stems its `.mokuro` names could belong to, so an archive none of them
+/// folds to is answered without folding the listing again.
 pub struct Folder<'a> {
-    names: Vec<Folded<'a>>,
-    /// The folded stems of every archive of [`ARCHIVE_EXTENSIONS`], with how many
-    /// spellings fold to each.
-    stem_spellings: HashMap<String, usize>,
-    /// The listed `.cbz` archives: `(name, raw stem, folded stem)`.
-    cbz: Vec<(&'a str, &'a str, String)>,
+    names: Vec<&'a str>,
+    /// Stems of every archive of [`ARCHIVE_EXTENSIONS`], as written.
+    archive_stems: Vec<&'a str>,
     /// Folded bases of the `.mokuro[.gz]` names, and of their layer readings' stems.
     sidecar_folds: HashSet<String>,
+    /// The folded archive stems, with how many spellings fold to each: made on first
+    /// use, so a folder without sidecars folds no archive name.
+    spellings: OnceLock<HashMap<String, usize>>,
+    /// The listed `.cbz` archives by folded stem, in listing order.
+    cbz: OnceLock<HashMap<String, Vec<Archive<'a>>>>,
+    /// The listed volume files by the folded stem they read as ([`Folder::readings`]),
+    /// in listing order: made on first use, so asking about every archive of a folder
+    /// walks its listing once.
+    files: OnceLock<HashMap<String, Vec<Reading<'a>>>>,
 }
+
+/// A listed `.cbz` archive: its name and its stem, as written.
+type Archive<'a> = (&'a str, &'a str);
+
+/// A listed volume file: its name, the stem it reads as (as written), and what it is of
+/// that stem's archive.
+type Reading<'a> = (&'a str, &'a str, VolumeFile<'a>);
 
 impl<'a> Folder<'a> {
     pub fn new(names: &[&'a str]) -> Self {
-        let names: Vec<Folded<'a>> = names.iter().map(|n| Folded::new(n)).collect();
-        let mut exact = HashSet::new();
-        let mut stem_spellings: HashMap<String, usize> = HashMap::new();
-        let mut cbz = Vec::new();
+        let mut archive_stems = Vec::new();
         let mut sidecar_folds = HashSet::new();
-        for name in &names {
-            if let Some((raw, fold)) = ARCHIVE_EXTENSIONS.iter().find_map(|ext| name.strip(ext)) {
-                if exact.insert(raw) {
-                    *stem_spellings.entry(fold.to_string()).or_default() += 1;
-                }
-                if let Some((_, fold)) = name.strip(".cbz") {
-                    cbz.push((name.raw, raw, fold.to_string()));
-                }
-            } else if let Some((raw, fold, _)) = name.mokuro() {
-                sidecar_folds.insert(fold.to_string());
-                if let Some((_, stem, _)) = split_base(raw, fold) {
-                    sidecar_folds.insert(stem.to_string());
+        for &name in names {
+            if let Some(stem) = ARCHIVE_EXTENSIONS.iter().find_map(|ext| cut(name, ext)) {
+                archive_stems.push(stem);
+            } else if let Some((base, _)) = split_mokuro(name) {
+                sidecar_folds.insert(fold(base));
+                if let Some((stem, _)) = split_base(base) {
+                    sidecar_folds.insert(fold(stem));
                 }
             }
         }
         Folder {
-            names,
-            stem_spellings,
-            cbz,
+            names: names.to_vec(),
+            archive_stems,
             sidecar_folds,
+            spellings: OnceLock::new(),
+            cbz: OnceLock::new(),
+            files: OnceLock::new(),
         }
+    }
+
+    fn spellings(&self) -> &HashMap<String, usize> {
+        self.spellings.get_or_init(|| {
+            let exact: HashSet<&str> = self.archive_stems.iter().copied().collect();
+            let mut spellings: HashMap<String, usize> = HashMap::with_capacity(exact.len());
+            for stem in exact {
+                *spellings.entry(fold(stem)).or_default() += 1;
+            }
+            spellings
+        })
+    }
+
+    fn cbz(&self) -> &HashMap<String, Vec<Archive<'a>>> {
+        self.cbz.get_or_init(|| {
+            let mut cbz: HashMap<String, Vec<Archive<'a>>> = HashMap::new();
+            for &name in &self.names {
+                if let Some(stem) = cbz_stem(name) {
+                    cbz.entry(fold(stem)).or_default().push((name, stem));
+                }
+            }
+            cbz
+        })
+    }
+
+    fn files(&self) -> &HashMap<String, Vec<Reading<'a>>> {
+        self.files.get_or_init(|| {
+            let mut files: HashMap<String, Vec<Reading<'a>>> = HashMap::new();
+            for &name in &self.names {
+                for (stem, file) in self.readings(name) {
+                    files
+                        .entry(fold(stem))
+                        .or_default()
+                        .push((name, stem, file));
+                }
+            }
+            files
+        })
+    }
+
+    /// What a name can be to a sweep, each with the stem it reads as (as written): the
+    /// file of its base, and for a `.mokuro` whose base is no listed archive's stem (of
+    /// any of the [`ARCHIVE_EXTENSIONS`]) the layer of its layer reading's stem. The two
+    /// stems never fold alike, so an archive is given a name once.
+    fn readings<'n>(&self, name: &'n str) -> impl Iterator<Item = (&'n str, VolumeFile<'n>)> {
+        let own = if let Some((base, gz)) = split_mokuro(name) {
+            Some((base, VolumeFile::Primary { gz }))
+        } else if let Some(base) = cut(name, ".webp") {
+            Some((base, VolumeFile::Cover))
+        } else {
+            cut(name, ".nocover").map(|base| (base, VolumeFile::NoCover))
+        };
+        let layer = match &own {
+            Some((base, VolumeFile::Primary { gz })) => split_base(base)
+                .filter(|_| !self.spellings().contains_key(&*folded(base)))
+                .map(|(stem, id)| (stem, VolumeFile::Layer { id, gz: *gz })),
+            _ => None,
+        };
+        own.into_iter().chain(layer)
+    }
+
+    /// Does a file that reads as `stem` go with the archive of the stem `anchor`, the two
+    /// folding alike to `fold`: spelled exactly like it, or the archive the only one here
+    /// of that folded stem (R6)?
+    fn goes_with(&self, stem: &str, anchor: &str, fold: &str) -> bool {
+        stem == anchor || self.spellings().get(fold).is_none_or(|&n| n <= 1)
     }
 
     /// The folded stems of the listed `.cbz` archives ([`volume_stems`]).
     pub fn volume_stems(&self) -> HashSet<String> {
-        self.cbz.iter().map(|(_, _, fold)| fold.clone()).collect()
+        self.cbz().keys().cloned().collect()
     }
 
     /// The listed files that belong to the archive `cbz_name`: its primary, cover,
@@ -440,54 +468,23 @@ impl<'a> Folder<'a> {
     ///   (`Vol 01.5.mokuro` beside `Vol 01.5.zip` classifies as layer `5`, but a sweep
     ///   leaves it).
     pub fn volume_files(&self, cbz_name: &str) -> Vec<(&'a str, VolumeFile<'a>)> {
-        let anchor = Folded::new(cbz_name);
-        let Some(anchor) = anchor.strip(".cbz") else {
+        let Some(anchor) = cbz_stem(cbz_name) else {
             return Vec::new();
         };
-        self.names
-            .iter()
-            .filter_map(|name| self.file_of(anchor, name).map(|file| (name.raw, file)))
+        let fold = folded(anchor);
+        self.files()
+            .get(&*fold)
+            .into_iter()
+            .flatten()
+            .filter(|(_, stem, _)| self.goes_with(stem, anchor, &fold))
+            .map(|(name, _, file)| (*name, file.clone()))
             .collect()
-    }
-
-    /// What `name` is of the archive whose stem is `anchor` (`(raw, folded)`), when it is
-    /// one of its files (R6: by its fold only when that archive is the one here of its
-    /// folded stem).
-    fn file_of(&self, anchor: (&str, &str), name: &Folded<'a>) -> Option<VolumeFile<'a>> {
-        let (anchor_raw, anchor_fold) = anchor;
-        let alone = self.stem_spellings.get(anchor_fold).is_none_or(|&n| n <= 1);
-        let owns = |raw: &str, fold: &str| fold == anchor_fold && (raw == anchor_raw || alone);
-        let (raw, fold, file) = if let Some((raw, fold, gz)) = name.mokuro() {
-            (raw, fold, VolumeFile::Primary { gz })
-        } else if let Some((raw, fold)) = name.strip(".webp") {
-            (raw, fold, VolumeFile::Cover)
-        } else if let Some((raw, fold)) = name.strip(".nocover") {
-            (raw, fold, VolumeFile::NoCover)
-        } else {
-            return None;
-        };
-        if owns(raw, fold) {
-            return Some(file);
-        }
-        let VolumeFile::Primary { gz } = file else {
-            return None;
-        };
-        if self.stem_spellings.contains_key(fold) {
-            return None;
-        }
-        let (raw_stem, fold_stem, id) = split_base(raw, fold)?;
-        owns(raw_stem, fold_stem).then(|| VolumeFile::Layer {
-            id: name.fold_part(id),
-            gz,
-        })
     }
 
     /// No `.mokuro` here can be `cbz_name`'s, in any spelling: checked without walking
     /// the listing.
     fn no_sidecars_for(&self, cbz_name: &str) -> bool {
-        Folded::new(cbz_name)
-            .strip(".cbz")
-            .is_none_or(|(_, fold)| !self.sidecar_folds.contains(fold))
+        cbz_stem(cbz_name).is_none_or(|anchor| !self.sidecar_folds.contains(&*folded(anchor)))
     }
 
     /// The primary sidecar of `cbz_name`: an exact stem before a folded one,
@@ -528,27 +525,21 @@ impl<'a> Folder<'a> {
             .map(|(_, name)| name)
     }
 
-    /// The listed `.cbz` archives whose folded stem is `fold_stem`, with their raw stems.
-    fn cbz_of(&self, fold_stem: &str) -> Vec<(&'a str, &'a str)> {
-        self.cbz
-            .iter()
-            .filter(|(_, _, fold)| fold == fold_stem)
-            .map(|(name, raw, _)| (*name, *raw))
-            .collect()
+    /// The listed `.cbz` archives whose folded stem is `stem`'s.
+    fn cbz_of(&self, stem: &str) -> &[Archive<'a>] {
+        self.cbz().get(&*folded(stem)).map_or(&[], Vec::as_slice)
     }
 
-    /// The stem a listed volume file `name` reads as, `(raw, folded)`: a `.mokuro`'s
-    /// primary or layer stem (R3-R5), or a cover's or no-cover marker's base when it
-    /// folds like a volume stem.
-    fn owner_stem<'n>(&self, name: &'n Folded<'a>) -> Option<(&'a str, &'n str)> {
-        let stems: HashSet<String> = self.volume_stems();
-        if let Some((raw, fold, _, _)) = reading(name, &stems) {
-            return Some((raw, fold));
+    /// The stem a volume file `name` reads as: a `.mokuro`'s primary or layer stem
+    /// (R3-R5), or a cover's or no-cover marker's base when it folds like a volume stem.
+    fn owner_stem<'n>(&self, name: &'n str) -> Option<&'n str> {
+        match classify_by(name, |stem| self.cbz().contains_key(stem)) {
+            SidecarClass::Primary { stem, .. } | SidecarClass::Layer { stem, .. } => Some(stem),
+            SidecarClass::Orphan => [".webp", ".nocover"]
+                .into_iter()
+                .find_map(|suffix| cut(name, suffix))
+                .filter(|stem| !self.cbz_of(stem).is_empty()),
         }
-        [".webp", ".nocover"]
-            .into_iter()
-            .find_map(|suffix| name.strip(suffix))
-            .filter(|(_, fold)| stems.contains(*fold))
     }
 
     /// The archive a volume file `name` (a `.mokuro`, layer, cover, no-cover marker) is
@@ -557,13 +548,11 @@ impl<'a> Folder<'a> {
     /// spelling. Bunko's own readers go by the store's case winner where a store names
     /// one ([`crate::fold_groups`]); this is the rule a client applies alone.
     pub fn display_archive(&self, name: &str) -> Option<&'a str> {
-        let name = Folded::new(name);
-        let (raw, fold) = self.owner_stem(&name)?;
-        let found = self.cbz_of(fold);
+        let stem = self.owner_stem(name)?;
+        let found = self.cbz_of(stem);
         found
             .iter()
-            .find(|(_, stem)| *stem == raw)
-            .or_else(|| (found.len() == 1).then(|| &found[0]))
+            .find(|(_, raw)| *raw == stem)
             .or_else(|| found.iter().min())
             .map(|(archive, _)| *archive)
     }
@@ -572,11 +561,18 @@ impl<'a> Folder<'a> {
     /// not (R6): the first listed `.cbz` [`Folder::volume_files`] gives it to, exact
     /// spellings only in a fold group; `None` when no archive's sweep takes it.
     pub fn sweep_archive(&self, name: &str) -> Option<&'a str> {
-        let name = Folded::new(name);
-        self.cbz
-            .iter()
-            .find(|(_, raw, fold)| self.file_of((raw, fold), &name).is_some())
-            .map(|(archive, _, _)| *archive)
+        let readings: Vec<(&str, String)> = self
+            .readings(name)
+            .map(|(stem, _)| (stem, fold(stem)))
+            .collect();
+        self.names.iter().copied().find(|archive| {
+            cbz_stem(archive).is_some_and(|anchor| {
+                let anchor_fold = folded(anchor);
+                readings.iter().any(|(stem, fold)| {
+                    *fold == anchor_fold && self.goes_with(stem, anchor, &anchor_fold)
+                })
+            })
+        })
     }
 }
 
@@ -609,21 +605,15 @@ fn is_nested_id(id: &str) -> bool {
 }
 
 /// Every stem `name` is nested under, `<stem>.<id>.<rest>` with a nested id
-/// ([`is_nested_id`]), shortest first: `(raw, folded)`.
-fn nested_stems<'n, 'a>(name: &'n Folded<'a>) -> Vec<(&'a str, &'n str)> {
-    let fold: &'n str = &name.fold;
-    let dots: Vec<usize> = fold.match_indices('.').map(|(i, _)| i).collect();
-    let raw_dots: Vec<usize> = name.raw.match_indices('.').map(|(i, _)| i).collect();
+/// ([`is_nested_id`]) and neither end folding to nothing, shortest first.
+fn nested_stems(name: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    for (k, &i) in dots.iter().enumerate() {
-        if i == 0 {
-            continue;
-        }
-        let Some(&next) = dots.get(k + 1) else {
+    for (i, _) in name.match_indices('.') {
+        let Some((id, tail)) = name[i + 1..].split_once('.') else {
             break;
         };
-        if next + 1 < fold.len() && is_nested_id(&fold[i + 1..next]) {
-            out.push((&name.raw[..raw_dots[k]], &fold[..i]));
+        if is_nested_id(id) && !folds_to_nothing(&name[..i]) && !folds_to_nothing(tail) {
+            out.push(&name[..i]);
         }
     }
     out
@@ -652,57 +642,52 @@ fn nested_stems<'n, 'a>(name: &'n Folded<'a>) -> Vec<(&'a str, &'n str)> {
 /// as `q.edit.edit.cbz` is.
 pub fn governing_archives<'a>(name: &str, names: &[&'a str]) -> Vec<&'a str> {
     let folder = Folder::new(names);
-    if folder.cbz.is_empty() {
+    if folder.cbz().is_empty() {
         return Vec::new();
     }
-    let name = Folded::new(name);
-    let mut candidates: Vec<(&str, &str)> = Vec::new();
+    let mut candidates: Vec<&str> = Vec::new();
     if let Some(stem) = Suffix::ALL
         .into_iter()
-        .find_map(|suffix| name.strip(suffix.as_str()))
+        .find_map(|suffix| cut(name, suffix.as_str()))
     {
         candidates.push(stem);
     }
     // Rule 2's own reading of a `.mokuro` name (C7: `Vol 01.5.mokuro` is layer `5`).
-    if let Some((raw, fold, _, _)) = reading(&name, &folder.volume_stems()) {
-        candidates.push((raw, fold));
+    match classify_by(name, |stem| folder.cbz().contains_key(stem)) {
+        SidecarClass::Primary { stem, .. } | SidecarClass::Layer { stem, .. } => {
+            candidates.push(stem)
+        }
+        SidecarClass::Orphan => {}
     }
-    candidates.extend(nested_stems(&name));
-    candidates.sort_by_key(|(_, fold)| std::cmp::Reverse(fold.len()));
+    candidates.extend(nested_stems(name));
+    // Every candidate is `name` cut at one of its dots: the longest is the nearest.
+    candidates.sort_by_key(|stem| std::cmp::Reverse(stem.len()));
     let Some((mut stem, mut found)) = candidates
         .into_iter()
-        .map(|c| (c, folder.cbz_of(c.1)))
+        .map(|c| (c, folder.cbz_of(c)))
         .find(|(_, found)| !found.is_empty())
     else {
         return Vec::new();
     };
     while let Some(up) = hidden_layer_of(stem) {
-        let above = folder.cbz_of(up.1);
+        let above = folder.cbz_of(up);
         if above.is_empty() {
             break;
         }
         (stem, found) = (up, above);
     }
-    match found.iter().find(|(_, raw)| *raw == stem.0) {
+    match found.iter().find(|(_, raw)| *raw == stem) {
         Some((exact, _)) => vec![*exact],
-        None => found.into_iter().map(|(n, _)| n).collect(),
+        None => found.iter().map(|(n, _)| *n).collect(),
     }
 }
 
-/// `s` when an archive stem (`(raw, folded)`) is `<s>.<id>` with `<id>` (folded) a layer
-/// id of a reserved class: the archive whose primary would be `s`'s layer `<id>`.
-fn hidden_layer_of<'r, 'f>(stem: (&'r str, &'f str)) -> Option<(&'r str, &'f str)> {
-    let (fold, _) = hidden_layer_class(stem.1)?;
-    let (raw, _) = stem.0.rsplit_once('.')?;
-    Some((raw, fold))
-}
-
-/// [`hidden_layer_of`] of a folded stem, with the reserved class of the layer the
-/// archive would hide.
-fn hidden_layer_class(fold_stem: &str) -> Option<(&str, LayerClass)> {
-    let (s, id) = fold_stem.rsplit_once('.')?;
-    let class = layer_class(id);
-    (!s.is_empty() && is_layer_id(id) && class != LayerClass::Other).then_some((s, class))
+/// `s` when an archive stem is `<s>.<id>` with `<id>` (folded) a layer id of a reserved
+/// class: the archive whose primary would be `s`'s layer `<id>`.
+fn hidden_layer_of(stem: &str) -> Option<&str> {
+    split_base(stem)
+        .filter(|(_, id)| layer_class(id) != LayerClass::Other)
+        .map(|(s, _)| s)
 }
 
 /// Would a NEW archive `name` hide a layer of a listed volume? `V.edit.cbz` beside
@@ -712,10 +697,9 @@ fn hidden_layer_class(fold_stem: &str) -> Option<(&str, LayerClass)> {
 /// `<id>` a layer id of a reserved class, and an archive of `<s>` is listed. Only
 /// `.cbz` names define stems (R2).
 pub fn hides_reserved_layer(name: &str, names: &[&str]) -> bool {
-    let name = Folded::new(name);
-    name.strip(".cbz")
-        .and_then(|(_, fold)| hidden_layer_class(fold))
-        .is_some_and(|(s, _)| volume_stems(names.iter().copied()).contains(s))
+    cbz_stem(name)
+        .and_then(hidden_layer_of)
+        .is_some_and(|s| volume_stems(names.iter().copied()).contains(&*folded(s)))
 }
 
 /// The reserved layer class (personal `edit`/`edit-<n>`, `curated`, `curated-<n>`) the

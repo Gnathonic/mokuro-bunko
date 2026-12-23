@@ -210,3 +210,13 @@ async fn local_files_stream_too() {
     let f = afs::File::open(&p).await.unwrap();
     assert_eq!(collect(f.into_stream(3, 4)).await.unwrap(), b"3456");
 }
+
+#[tokio::test]
+async fn afs_writable_matches_fs_writable_without_remote() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("x");
+    assert_eq!(
+        afs::writable(&p).await.is_ok(),
+        bunko_store::fs::writable(&p).is_ok()
+    );
+}

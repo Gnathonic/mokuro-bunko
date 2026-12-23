@@ -13,9 +13,13 @@
 
 mod availability;
 mod bench;
+pub mod bench_verify;
 mod by_volume;
 mod claim;
+mod quick;
 mod registry;
+pub mod run_order;
+pub mod search_again;
 mod session;
 mod settle;
 mod status;
@@ -24,6 +28,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use bunko_core::StorageLayout;
 use bunko_core::config::UpgradeConfig;
@@ -45,9 +50,13 @@ use super::profiles::Profiles;
 use super::types::{Job, LibraryFacts, PathLocks};
 
 pub use availability::availability_of;
-pub use bench::{BENCH_PARK_SECONDS, BenchRequest, BenchState, Parked, cpu_label, physical_cores};
+pub use bench::{
+    BENCH_BUDGET_SECONDS, BENCH_PARK_SECONDS, BENCH_SLACK_SECONDS, BenchRequest, BenchState,
+    Parked, cpu_label, physical_cores,
+};
 pub use by_volume::{OWNER_PATIENCE_SECONDS, VolumeOwner};
 pub use claim::{SUFFIX_BATCH, catalog_can_run, supported_for};
+pub use quick::{QUICK_MEASURE_LIMIT_SECONDS, QuickEnd, QuickState};
 pub use registry::{
     FailedLogin, Machine, PublicNames, RegisterInput, RegisterOutcome, SocketRefusal, TransferStats,
 };
@@ -88,6 +97,9 @@ pub struct Settings {
     /// one lane runs every job of a volume it can, back to back, from one copy of its
     /// archive.
     pub by_volume: bool,
+    /// `ocr.preset` as saved: what [`run_order`] reads to decide whether the rows may
+    /// run fastest first (a named preset the list still holds) or as configured.
+    pub preset: String,
 }
 
 /// Where helper-thread work runs.
@@ -128,6 +140,8 @@ pub type Query = Box<dyn FnOnce(&mut Scheduler) + Send>;
 pub enum Msg {
     /// The 1 s timer.
     Tick,
+    /// A complete cloud listing is now available.
+    LibraryReady,
     /// A full library walk finished (`epoch` guards against a settings change during it).
     Walked {
         epoch: u64,
@@ -242,10 +256,11 @@ pub enum Msg {
     Stop,
 }
 
-impl std::fmt::Debug for Msg {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
+impl Msg {
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match self {
             Msg::Tick => "Tick",
+            Msg::LibraryReady => "LibraryReady",
             Msg::Walked { .. } => "Walked",
             Msg::WalkedPart { .. } => "WalkedPart",
             Msg::DirectUpgraded { .. } => "DirectUpgraded",
@@ -270,8 +285,13 @@ impl std::fmt::Debug for Msg {
             Msg::Apply { .. } => "Apply",
             Msg::Query(_) => "Query",
             Msg::Stop => "Stop",
-        };
-        f.write_str(name)
+        }
+    }
+}
+
+impl std::fmt::Debug for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind_name())
     }
 }
 
@@ -328,9 +348,48 @@ impl std::fmt::Debug for SpoolHold {
 #[derive(Default, Debug)]
 pub struct AutobenchState {
     pub asked: HashSet<(String, String)>,
-    pub failed: HashSet<(String, String)>,
+    /// The pairs whose last automatic benchmark failed or was not kept: asked again
+    /// once their backoff has passed ([`AutobenchRetry`]).
+    pub failed: HashMap<(String, String), AutobenchRetry>,
     pub inflight: HashSet<(String, String)>,
     pub wanted: Vec<(String, String)>,
+    /// The quick first estimates, per pair ([`QuickState`]): in memory only.
+    pub quick: HashMap<(String, String), QuickState>,
+    /// Volumes each machine (by profile key) finished in this process: one finished
+    /// since its estimate, and the full search is asked for.
+    pub volumes_done: HashMap<String, u64>,
+    /// When each idle machine (by profile key) was last looked at for a refresh
+    /// ([`search_again`]), on the monotonic clock.
+    pub refresh_checked: HashMap<String, f64>,
+    /// The pairs whose refresh was asked for and is not settled yet ([`search_again`]):
+    /// the full search is owed for them meanwhile.
+    pub refresh: HashSet<(String, String)>,
+    /// What each pair's machine was when its automatic benchmark was asked for: its
+    /// lanes and processor version. A completed ask counts as asked only while the
+    /// machine is still that (a lane change owes a new search, [`search_again`]).
+    pub asked_for: HashMap<(String, String), (Option<u64>, String)>,
+}
+
+/// The first wait before an automatic benchmark that failed (or whose result was not
+/// kept) is asked for again; it doubles with each failure in a row, up to
+/// [`AUTOBENCH_RETRY_MAX_SECONDS`].
+pub const AUTOBENCH_RETRY_SECONDS: f64 = 600.0;
+pub const AUTOBENCH_RETRY_MAX_SECONDS: f64 = 6.0 * 3600.0;
+
+/// A pair's failed automatic benchmarks in a row, and when it may be asked again (the
+/// scheduler's monotonic clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutobenchRetry {
+    pub failures: u32,
+    pub not_before: f64,
+}
+
+impl AutobenchRetry {
+    /// The wait after `failures` in a row: 10 minutes, doubling, at most 6 hours.
+    pub fn backoff(failures: u32) -> f64 {
+        let doublings = failures.saturating_sub(1).min(16);
+        (AUTOBENCH_RETRY_SECONDS * f64::from(1u32 << doublings)).min(AUTOBENCH_RETRY_MAX_SECONDS)
+    }
 }
 
 /// The cached pending list and the queue generation it was computed at.
@@ -339,6 +398,8 @@ pub type PendingCache = Option<(u64, Arc<Vec<Map<String, Value>>>)>;
 pub struct Scheduler {
     pub deps: SchedDeps,
     pub settings: Settings,
+    /// The order the rows run in and the rates it was decided from ([`run_order`]).
+    pub run_order: run_order::RunOrder,
     pub rates: Arc<RateModel>,
     pub profiles: Profiles,
     pub congestion: CongestionHistory,
@@ -346,7 +407,9 @@ pub struct Scheduler {
     pub failures: Map<String, Value>,
     pub owed: OwedIndex,
     pub walk_epoch: u64,
+    walk_cancel: CancellationToken,
     pub walking: bool,
+    pub waiting_for_library: bool,
     /// The paced direct-replace job is running.
     pub direct_running: bool,
     /// The paced `_n` sweep is running.
@@ -402,6 +465,10 @@ pub struct Scheduler {
     pub claim_seq: u64,
     pub autobench: AutobenchState,
     pub bench: BenchState,
+    /// The window every trial a kept benchmark result rests on must span
+    /// ([`bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS`]); tests that run a real
+    /// processor on short windows lower it.
+    pub bench_min_window: f64,
     pub internal: VecDeque<Msg>,
     pub stopping: bool,
     pub pending_cache: PendingCache,
@@ -451,6 +518,13 @@ pub struct Scheduler {
 /// How many lately finished volumes the scheduler keeps ([`Scheduler::recent_finished`]).
 pub const RECENT_FINISHED_MAX: usize = 4096;
 
+/// How long an ended session is remembered for its late events
+/// ([`Scheduler::ended_sessions`]), in seconds. A processor's late `volume_done` or
+/// result upload comes within seconds of the end; an hour is plenty.
+pub const ENDED_SESSIONS_KEEP: f64 = 3600.0;
+/// At most this many ended sessions are remembered, the newest kept.
+pub const ENDED_SESSIONS_MAX: usize = 4096;
+
 impl Scheduler {
     pub fn new(deps: SchedDeps, settings: Settings) -> Scheduler {
         let storage = deps.layout.base.clone();
@@ -467,7 +541,8 @@ impl Scheduler {
         let failure_store = FailureStore::new(&storage);
         let failures = failure_store.load();
         let started_at = deps.clock.time();
-        Scheduler {
+        let mut s = Scheduler {
+            run_order: run_order::RunOrder::default(),
             profiles: Profiles::new(&storage),
             congestion: CongestionHistory::new(&storage),
             failure_store,
@@ -476,7 +551,9 @@ impl Scheduler {
             settings,
             owed: OwedIndex::default(),
             walk_epoch: 0,
+            walk_cancel: CancellationToken::new(),
             walking: false,
+            waiting_for_library: false,
             direct_running: false,
             orphan_sweeping: false,
             orphans_unproven: 0,
@@ -516,6 +593,7 @@ impl Scheduler {
             claim_seq: 0,
             autobench: AutobenchState::default(),
             bench: BenchState::default(),
+            bench_min_window: bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS,
             internal: VecDeque::new(),
             stopping: false,
             pending_cache: None,
@@ -535,7 +613,9 @@ impl Scheduler {
             recent_finished: IndexMap::new(),
             local_scratch: HashSet::new(),
             deps,
-        }
+        };
+        s.settle_run_order();
+        s
     }
 
     // --- clocks and small helpers ----------------------------------------------------------
@@ -636,6 +716,8 @@ impl Scheduler {
             while let Some(next) = self.internal.pop_front() {
                 self.dispatch(next);
             }
+            // One decision per message, before any lane takes work.
+            self.settle_run_order();
             self.pump();
             if self.internal.is_empty() {
                 break;
@@ -658,6 +740,13 @@ impl Scheduler {
     fn dispatch(&mut self, msg: Msg) {
         match msg {
             Msg::Tick => self.tick(),
+            Msg::LibraryReady => {
+                if self.waiting_for_library && !self.stopping {
+                    self.waiting_for_library = false;
+                    self.bump_page();
+                    self.start_walk();
+                }
+            }
             Msg::Walked { epoch, index } => self.walked(epoch, index),
             Msg::WalkedPart { epoch, part } => self.walked_part(epoch, part),
             Msg::DirectUpgraded { done, failed } => self.direct_upgraded(done, failed),
@@ -719,6 +808,7 @@ impl Scheduler {
             return;
         }
         self.check_sessions();
+        self.prune_ended_sessions();
         self.check_storage_hold();
         self.check_upgrade_hold();
         self.note_ocr_activity();
@@ -733,6 +823,26 @@ impl Scheduler {
             if lane.waiting_for_faster {
                 lane.idle_at = None;
             }
+        }
+    }
+
+    /// Forget ended sessions older than [`ENDED_SESSIONS_KEEP`], then the oldest past
+    /// [`ENDED_SESSIONS_MAX`]: each end inserts one, and nothing else ever removed them.
+    fn prune_ended_sessions(&mut self) {
+        let cutoff = self.now() - ENDED_SESSIONS_KEEP;
+        self.ended_sessions.retain(|_, at| *at >= cutoff);
+        let over = self.ended_sessions.len().saturating_sub(ENDED_SESSIONS_MAX);
+        if over == 0 {
+            return;
+        }
+        let mut ages: Vec<(f64, String)> = self
+            .ended_sessions
+            .iter()
+            .map(|(sid, at)| (*at, sid.clone()))
+            .collect();
+        ages.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, sid) in ages.into_iter().take(over) {
+            self.ended_sessions.remove(&sid);
         }
     }
 
@@ -758,7 +868,14 @@ impl Scheduler {
         let was = std::mem::replace(&mut self.storage_held, now);
         match now {
             Some(reason) => self.log(format!(
-                "OCR holds new work: the library storage is unavailable ({reason})"
+                "OCR holds new work: {} ({reason})",
+                match reason {
+                    "storage-outbox-full" =>
+                        "too many results are still waiting to be uploaded to the library storage",
+                    "storage-disk-low" =>
+                        "the disk under the library's local store is short of free space",
+                    _ => "the library storage is unavailable",
+                }
             )),
             None => {
                 self.log(format!(
@@ -808,10 +925,14 @@ impl Scheduler {
 
     /// Start a full walk on a helper thread (single-flight).
     pub fn start_walk(&mut self) {
-        if self.walking {
+        if self.waiting_for_library || self.walking {
             return;
         }
         self.walking = true;
+        self.owed.checked = 0;
+        self.owed.total = 0;
+        self.walk_cancel = CancellationToken::new();
+        let cancel = self.walk_cancel.clone();
         let epoch = self.walk_epoch;
         let library = self.library();
         let rows = self.settings.rows.clone();
@@ -833,7 +954,7 @@ impl Scheduler {
         // and only from a settled index: an unsettled one may not list them yet).
         let prune = self.deps.upgrade.clone().filter(|_| self.store_settled());
         self.run_background(Box::new(move || {
-            let index = super::owed::walk_in_parts(
+            let index = super::owed::walk_with_progress(
                 &library,
                 &rows,
                 facts.as_ref(),
@@ -841,14 +962,19 @@ impl Scheduler {
                     .as_deref()
                     .map(|p| p as &dyn super::owed::UpgradeProbe),
                 &known,
-                super::owed::WALK_PART_EVERY,
-                &mut |part| {
-                    if let Some(tx) = &parts {
-                        let _ = tx.send(Msg::WalkedPart { epoch, part });
-                    }
+                super::owed::WalkProgress {
+                    every: super::owed::WALK_PART_EVERY,
+                    cancel: cancel.clone(),
+                    part: &mut |part| {
+                        if let Some(tx) = &parts {
+                            let _ = tx.send(Msg::WalkedPart { epoch, part });
+                        }
+                    },
                 },
             );
-            if let Some(up) = prune {
+            if !cancel.is_cancelled()
+                && let Some(up) = prune
+            {
                 up.sidecar_facts()
                     .prune_every(super::sidecar_facts::PRUNE_EVERY);
             }
@@ -862,6 +988,15 @@ impl Scheduler {
     /// waiting for all of it.
     fn walked_part(&mut self, epoch: u64, part: OwedIndex) {
         if !self.walking || epoch != self.walk_epoch {
+            return;
+        }
+        let work = !part.volumes.is_empty();
+        self.owed.checked = part.checked;
+        self.owed.total = part.total;
+        if !work {
+            if self.walks == 0 {
+                self.bump_page();
+            }
             return;
         }
         for (rel, mut v) in part.volumes {
@@ -884,7 +1019,7 @@ impl Scheduler {
     fn walked(&mut self, epoch: u64, index: OwedIndex) {
         self.walking = false;
         if epoch != self.walk_epoch {
-            // Settings moved during the walk: walk again with the new rows.
+            // A cancelled walk is partial. Only the new settings can publish it.
             self.start_walk();
             return;
         }
@@ -1036,7 +1171,7 @@ impl Scheduler {
 
     /// The OCR loop's "scan": unless every machine is held or nothing can run.
     pub fn maybe_start_scan(&mut self) {
-        if self.scan_active || self.stopping {
+        if self.waiting_for_library || self.scan_active || self.stopping {
             return;
         }
         if self.processing_hold().is_some() {
@@ -1049,7 +1184,7 @@ impl Scheduler {
             return;
         }
         self.hold_logged = false;
-        if self.every_machine_held() {
+        if self.machines_held(true) {
             return;
         }
         self.start_scan();
@@ -1071,12 +1206,15 @@ impl Scheduler {
             self.stopped.clear();
             self.strikes.clear();
             self.autobench.asked.clear();
+            self.autobench.asked_for.clear();
         }
         self.bump();
+        // The scan is said in the order it runs in: decided now if anything moved it.
+        self.settle_run_order();
         let jobs = self.candidates(&HashSet::new(), true);
         if !jobs.is_empty() {
             let volumes: HashSet<&str> = jobs.iter().map(|j| &*j.rel).collect();
-            let order: Vec<String> = self.enabled_rows().iter().map(|r| r.name.clone()).collect();
+            let order: Vec<String> = self.run_rows().iter().map(|r| r.name.clone()).collect();
             let how = if self.settings.by_volume {
                 "volume by volume, each through its generations in run order"
             } else {
@@ -1131,7 +1269,12 @@ impl Scheduler {
             return;
         }
         self.prune_volume_owners();
+        // A machine's first volume since its quick estimate makes its full search due:
+        // asked for before its lanes are topped up, so it waits for what is out and no
+        // new work starts meanwhile (the idle trigger is looked at again below).
+        self.quick_follow_up();
         self.drain_autobench_requests();
+        self.bench_start_waiting();
         let lane_ids: Vec<u64> = self.lanes.iter().map(|l| l.id).collect();
         for id in lane_ids {
             let Some(lane) = self.lanes.iter().find(|l| l.id == id).cloned() else {
@@ -1166,13 +1309,17 @@ impl Scheduler {
                 }
             }
         }
+        self.quick_follow_up();
         self.drain_autobench_requests();
+        // Last: a refresh only asks for an idle machine with nothing else owed.
+        self.refresh_follow_up();
         self.start_suffix_reads();
         self.maybe_end_scan();
     }
 
     fn stop(&mut self) {
         self.stopping = true;
+        self.walk_cancel.cancel();
         self.forget_volume_owners();
         // Everything in flight goes back untouched: a shutdown is nobody's failure.
         let sids: Vec<String> = self.sessions.keys().cloned().collect();
@@ -1206,7 +1353,11 @@ impl Scheduler {
             self.hold_volumes_in_flight();
         }
         self.autobench.asked.clear();
+        self.autobench.asked_for.clear();
         self.autobench.failed.clear();
+        self.quick_settings_changed();
+        self.decide_run_order_afresh();
+        self.settle_run_order();
         self.bump();
         self.bump_page();
         // Cancel what a removed / disabled / recipe-changed row is running.
@@ -1235,9 +1386,10 @@ impl Scheduler {
             tracing::warn!("could not prune the congestion history: {e}");
         }
         self.walk_epoch += 1;
+        self.walk_cancel.cancel();
         self.prune_failures();
         self.start_walk();
-        let order: Vec<String> = self.enabled_rows().iter().map(|r| r.name.clone()).collect();
+        let order: Vec<String> = self.run_rows().iter().map(|r| r.name.clone()).collect();
         self.log(format!(
             "OCR settings applied (work taken {}; generations, in run order: {})",
             if self.settings.by_volume {

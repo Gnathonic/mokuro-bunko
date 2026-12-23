@@ -6,7 +6,7 @@ const API_BASE = '_admin/api';
 let users = [];
 let invites = [];
 let auditEvents = [];
-let statusRefreshTimer = null;
+let statusRefreshPoll = null;
 let corsOrigins = [];
 
 // DOM Elements
@@ -44,67 +44,317 @@ function trimToInvitesOnly() {
 }
 
 // Initialize
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
     if (!window.mokuroAuth.token()) {
         window.location.href = 'login?next=' + encodeURIComponent('_admin' + window.location.hash);
         return;
     }
     const isInviter = getSessionRole() === 'inviter';
     if (isInviter) {
+        document.querySelector('.tabs').hidden = true;
         trimToInvitesOnly();
     }
     initTabs();
     initModals();
     initForms();
-    if (!isInviter) {
-        loadUsers();
-        loadVersion();
+    if (isInviter) {
+        loadInvites();
+        revealPanel();
+        return;
     }
-    loadInvites();
+    // Resolve the mode before revealing the menu.
+    await loadPanelMode();
+    applyPanelMode();
     // A refresh on the Audit tab comes back to it, filters and all; the desktop
-    // app links straight to a tab (#settings, #connectivity, ...).
-    const hashTab = (window.location.hash || '').slice(1).split('?')[0];
-    if (!isInviter && /^[a-z]+$/.test(hashTab)) {
-        const tab = document.querySelector(".tab[data-tab='" + hashTab + "']");
-        if (tab) tab.click();
-    }
+    // app links straight to a tab (#overview, #server, #settings, ...).
+    openTab(tabForHash((window.location.hash || '').slice(1).split('?')[0]));
+    revealPanel();
 });
 
-// Tab switching
+// ============================================
+// Panel mode: does this Bunko host readers?
+//
+// Keep the forms mounted while navigating between settings.
+const SETTINGS_VIEWS = {
+    settings: 'access', cors: 'cors', catalog: 'catalog',
+    ocr: 'ocr', queue: 'queue', processors: 'processors',
+};
+const OWN_TABS = ['overview', 'setup', 'ocr', 'queue', 'processors', 'server', 'status'];
+const HOSTING_TABS = [...OWN_TABS, 'users', 'invites', 'audit', 'settings', 'catalog', 'cors', 'analytics', 'connectivity'];
+const TAB_ALIASES = { sharing: 'connectivity', library: 'overview', storage: 'overview', access: 'settings' };
+
+let panelMode = null;
+let hostingDataLoaded = false;
+
+function hostsReaders() {
+    return !panelMode || panelMode.serve_readers !== false;
+}
+
+// What the panel calls the machine Bunko runs on: "this server" while it hosts
+// readers, "this computer" without them (the This computer tab's name).
+function thisMachine(capital) {
+    const name = hostsReaders() ? 'this server' : 'this computer';
+    return capital ? name.charAt(0).toUpperCase() + name.slice(1) : name;
+}
+
+async function loadPanelMode() {
+    try {
+        const st = await apiGet('/status');
+        panelMode = st.panel || null;
+        showVersion(st);
+    } catch (_) {
+        // Storage will reconcile the mode once it responds.
+        panelMode = { serve_readers: false, in_app: !!window.mokuroAuth.inApp };
+    }
+}
+
+// Keep the menu in sync if another admin changes the library mode.
+function setPanelMode(serveReaders, changes) {
+    panelMode = Object.assign({}, panelMode || {}, changes || {}, { serve_readers: !!serveReaders });
+    applyPanelMode();
+    window.renderMokuroHeaderNav('admin');
+    const active = document.querySelector('.tab.active');
+    if (!active || active.hidden) openTab(tabForHash(''));
+}
+
+function applyPanelMode() {
+    const hosting = hostsReaders();
+    const shown = hosting ? HOSTING_TABS : OWN_TABS;
+    const container = document.querySelector('.admin-container');
+    if (container.dataset.mode !== 'pending') container.dataset.mode = hosting ? 'hosting' : 'own';
+    const picker = document.getElementById('menu-picker');
+    picker.replaceChildren();
+    document.querySelectorAll('.menu-group').forEach(group => {
+        const choices = document.createElement('optgroup');
+        choices.label = group.querySelector('h2').textContent;
+        group.querySelectorAll('.tab').forEach(tab => {
+            tab.hidden = !shown.includes(tab.dataset.tab);
+            if (!tab.hidden) {
+                const option = new Option(tab.textContent.trim(), tab.dataset.tab);
+                option.selected = tab.classList.contains('active');
+                choices.append(option);
+            }
+        });
+        if (choices.childElementCount) picker.append(choices);
+    });
+    filterMenu();
+    document.querySelectorAll('[data-label-own]').forEach((el) => {
+        el.textContent = hosting ? el.dataset.labelHosting : el.dataset.labelOwn;
+    });
+    // Not hosting: what only readers or a hosted server need stays out of sight.
+    // The backend line repeats This computer's; the Users count is readers'.
+    document.title = (hosting ? 'Admin settings' : 'Settings') + ' - Mokuro Bunko';
+    document.getElementById('queue-visibility').hidden = !hosting;
+    document.getElementById('ocr-env-field').hidden = !hosting;
+    document.getElementById('status-users-card').hidden = !hosting;
+    document.getElementById('status-host').closest('.status-card').hidden = !hosting;
+    // How to add a processor: in the desktop app there is no network port until
+    // readers connect. Other servers can create the processor account here.
+    const inApp = !!(panelMode && panelMode.in_app);
+    document.getElementById('processors-add').hidden = inApp;
+    document.getElementById('processor-address').textContent = STORAGE_LOOPBACK
+        ? 'Use this computer’s network address on the other device. A localhost address only works on this computer.'
+        : 'Library address · ' + location.origin;
+    document.getElementById('processors-add-app').hidden = hosting || !inApp;
+    // Without readers, what is rarely needed folds away (closed when the mode is
+    // entered; storage.js opens a Library card that needs attention). With
+    // readers every fold is open and its summary hidden: the page is as it was.
+    document.querySelectorAll('details.own-fold').forEach((d) => {
+        if (hosting) d.open = true;
+        else if (d.dataset.foldMode !== 'own') d.open = false;
+        d.dataset.foldMode = hosting ? 'hosting' : 'own';
+    });
+    if (hosting && !hostingDataLoaded) {
+        hostingDataLoaded = true;
+        loadUsers();
+        loadInvites();
+    }
+}
+
+function revealPanel() {
+    const container = document.querySelector('.admin-container');
+    container.dataset.mode = getSessionRole() === 'inviter' ? 'hosting' : (hostsReaders() ? 'hosting' : 'own');
+}
+
+function tabForHash(name) {
+    const hosting = hostsReaders();
+    const key = name.replace(/^settings-/, '');
+    let id = TAB_ALIASES[key] || key;
+    if (!hosting && id === 'settings') id = 'ocr';
+    const shown = hosting ? HOSTING_TABS : OWN_TABS;
+    return shown.includes(id) ? id : shown[0];
+}
+
+function openTab(id) {
+    const tab = document.querySelector(".tab[data-tab='" + id + "']");
+    if (tab && !tab.hidden) tab.click();
+}
+
+// Use the queue for live work and generation statistics for the archive count.
+// /status counts series directories, including empty ones.
+let activityTimer;
+let lastActivity = '';
+let activityRevision = 0;
+let utilizationPoll = null;
+function followActivity(tab) {
+    clearTimeout(activityTimer);
+    if (utilizationPoll) utilizationPoll.stop();
+    utilizationPoll = null;
+    const revision = ++activityRevision;
+    const section = { overview: 'library', ocr: 'ocr', server: 'computer' }[tab];
+    if (!section) return;
+    const panel = document.getElementById(section + '-activity');
+    const summary = panel.querySelector('.activity-summary');
+    const progress = panel.querySelector('progress');
+    const job = panel.querySelector('.activity-job');
+    const recent = panel.querySelector('.activity-recent');
+    async function loadUtilization(signal) {
+        try {
+            const data = await apiGet('/machine/utilization', signal);
+            const readings = [];
+            if (Number.isFinite(data.cpu_cores_busy)) readings.push(data.cpu_cores_busy.toFixed(1) + ' CPU cores busy');
+            if (Number.isFinite(data.gpu_busy_percent)) readings.push('GPU ' + Math.round(data.gpu_busy_percent) + '% busy');
+            summary.textContent = readings.join(' · ');
+            if (readings.length) panel.hidden = false;
+        } catch (_) {
+            return false; // Not all builds report hardware utilization.
+        }
+    }
+    async function tick() {
+        if (!document.hidden) {
+            try {
+                const res = await fetch('queue/api/status', { headers: getAuthHeaders(), cache: 'no-store' });
+                if (!res.ok) throw new Error('Queue unavailable');
+                const q = await res.json();
+                if (revision !== activityRevision) return;
+                const jobs = (q.machines || []).flatMap((m) => m.jobs || []);
+                const count = q.pending_count ?? (q.pending || []).length;
+                const running = jobs[0];
+                progress.hidden = !running || !Number.isFinite(running.percent);
+                if (!progress.hidden) progress.value = running.percent;
+                if (running) {
+                    const name = [running.series, running.volume].filter(Boolean).join(' · ');
+                    if (name) lastActivity = name;
+                    job.textContent = 'Recognizing text' + (name ? ' in ' + name : '')
+                        + (progress.hidden ? '' : ' · ' + Math.round(running.percent) + '%');
+                } else {
+                    job.textContent = q.processing_hold ? 'OCR paused' : q.paused_for_benchmark
+                        ? 'Measuring recognition speed…' : count ? 'Waiting for a processor' : 'No active OCR jobs';
+                }
+                job.textContent += ' · ' + count + ' waiting' + (q.failed_count ? ' · ' + q.failed_count + ' failed' : '');
+                recent.textContent = !running && lastActivity ? 'Last seen in the queue · ' + lastActivity : '';
+                panel.hidden = false;
+            } catch (_) {
+                if (revision !== activityRevision) return;
+                job.textContent = 'Couldn’t refresh the OCR queue. Retrying…';
+                recent.textContent = '';
+                panel.hidden = false;
+                progress.hidden = true;
+            }
+        }
+        if (revision === activityRevision) activityTimer = setTimeout(tick, 5000);
+    }
+    tick();
+    if (section === 'computer') utilizationPoll = mokuroPoll(loadUtilization, { every: 5000, first: 0 });
+    if (section === 'library') {
+        summary.textContent = '';
+        apiGet('/ocr/generations/stats').then((data) => {
+            if (revision !== activityRevision) return;
+            const row = Object.values(data.generations || {}).find((r) => Number.isInteger(r.volumes_total));
+            if (!row || data.stats_pending) return;
+            const n = row.volumes_total;
+            summary.textContent = n ? n + (n === 1 ? ' volume' : ' volumes') : 'No volumes yet. Add a series folder containing a CBZ file.';
+            panel.hidden = false;
+        }).catch(() => { /* Queue status remains available independently. */ });
+    }
+}
+
+function filterMenu() {
+    const query = document.getElementById('menu-search').value.trim().toLowerCase();
+    let matches = 0;
+    document.querySelectorAll('.menu-group').forEach(group => {
+        const title = group.querySelector('h2').textContent;
+        group.querySelectorAll('.tab').forEach(tab => {
+            const terms = [title, tab.textContent.trim(), tab.dataset.keywords].join(' ').toLowerCase();
+            tab.classList.toggle('filtered', !terms.includes(query));
+        });
+        group.hidden = !group.querySelector('.tab:not([hidden]):not(.filtered)');
+        if (!group.hidden) matches++;
+    });
+    document.getElementById('menu-empty').hidden = matches > 0;
+}
+
+function explainOrder() {
+    const order = document.getElementById('settings-ocr-queue-order').value;
+    document.getElementById('order-guide').textContent = {
+        auto: 'On MEGA, Bunko groups jobs by volume to save transfer quota. Elsewhere it runs one model across the library at a time.',
+        generation: 'Run one model across the library before starting the next. Each model downloads the archive separately from cloud storage.',
+        volume: 'Run all models on one volume before moving to the next. Each participating computer downloads the archive once.',
+    }[order] || '';
+}
+
 function initTabs() {
+    const picker = document.getElementById('menu-picker');
+    const search = document.getElementById('menu-search');
+    search.addEventListener('input', filterMenu);
+    search.addEventListener('keydown', event => {
+        if (event.key === 'Enter') document.querySelector('.tab:not([hidden]):not(.filtered)')?.click();
+    });
+    picker.addEventListener('change', () => openTab(picker.value));
+    document.querySelectorAll('[data-go]').forEach(button => {
+        button.addEventListener('click', () => openTab(button.dataset.go));
+    });
+    document.getElementById('users-search').addEventListener('input', renderUsers);
+    document.getElementById('invites-search').addEventListener('input', renderInvites);
+    document.getElementById('settings-ocr-queue-order').addEventListener('change', explainOrder);
     document.querySelectorAll('.tab').forEach(tab => {
         tab.addEventListener('click', () => {
             const tabId = tab.dataset.tab;
+            if (tabId === 'setup') {
+                const link = new URL('setup?reconfigure=1', document.baseURI);
+                if (location.hash === '#setup') location.replace(link);
+                else location.assign(link);
+                return;
+            }
 
-            // Update tab buttons
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            tab.classList.add('active');
-
-            // Update tab content
+            const settings = document.getElementById('settings-tab');
+            const wasSettings = settings.classList.contains('active');
+            const isSettings = Object.hasOwn(SETTINGS_VIEWS, tabId);
+            picker.value = tabId;
+            search.value = '';
+            filterMenu();
+            window.scrollTo(0, 0);
+            document.querySelectorAll('.tab').forEach(t => {
+                t.classList.toggle('active', t === tab);
+                if (t === tab) t.setAttribute('aria-current', 'page');
+                else t.removeAttribute('aria-current');
+            });
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-            document.getElementById(`${tabId}-tab`).classList.add('active');
+            const panel = isSettings ? settings : document.getElementById(tabId + '-tab');
+            panel.classList.add('active');
 
-            // Lazy-load tab data
-            if (tabId === 'settings') {
-                loadSettings();
-                initSettingsRail();
-                startProcessorPolling();
+            if (isSettings) {
+                if (!wasSettings) {
+                    loadSettings();
+                    startProcessorPolling();
+                }
+                showSettingsSection('settings-' + SETTINGS_VIEWS[tabId]);
             } else {
+                followActivity(tabId);
                 stopProcessorPolling();
+                if (tabId !== 'audit') history.replaceState(null, '', location.pathname + location.search + '#' + tabId);
             }
             if (tabId === 'audit') {
                 loadAudit();
             } else if ((window.location.hash || '').startsWith('#audit')) {
                 try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) { /* ignore */ }
             }
-            if (tabId === 'storage') {
-                loadStorage();
+            if (tabId === 'overview') {
                 startStoragePolling();
             } else if (typeof stopStoragePolling === 'function') {
                 stopStoragePolling();
             }
             if (tabId === 'status') {
-                loadStatus();
                 loadUpdate(false);
                 startStatusRefresh();
             } else {
@@ -116,6 +366,7 @@ function initTabs() {
                 window.bunkoAnalytics.close();
             }
             if (tabId === 'connectivity') {
+                refreshNetwork();
                 loadTunnelStatus();
                 loadDynDNSStatus();
             }
@@ -129,39 +380,48 @@ function initTabs() {
     });
 }
 
-// Settings rail: highlight the section in view, smooth-scroll on click
-let settingsRailReady = false;
-function initSettingsRail() {
-    if (settingsRailReady) return;
-    settingsRailReady = true;
-    const links = Array.from(document.querySelectorAll('.settings-rail a'));
-    const sections = links
-        .map(a => document.querySelector(a.getAttribute('href')))
-        .filter(Boolean);
-    const setCurrent = (id) => links.forEach(a => a.classList.toggle('is-current', a.getAttribute('href') === '#' + id));
-    links.forEach(a => a.addEventListener('click', (e) => {
-        const target = document.querySelector(a.getAttribute('href'));
-        if (!target) return;
-        e.preventDefault();
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        setCurrent(target.id);
-    }));
-    if ('IntersectionObserver' in window) {
-        const observer = new IntersectionObserver((entries) => {
-            const visible = entries.filter(en => en.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-            if (visible.length) setCurrent(visible[0].target.id);
-        }, { rootMargin: '-20% 0px -60% 0px' });
-        sections.forEach(s => observer.observe(s));
-    }
-    if (sections.length) setCurrent(sections[0].id);
+// Switch views without reloading forms, so edits survive section changes.
+function showSettingsSection(id) {
+    const sections = Array.from(document.querySelectorAll('#settings-tab .settings-body > section'));
+    const current = sections.find(section => section.id === id) || sections[0];
+    sections.forEach(section => { section.hidden = section !== current; });
+    const name = current.id.slice('settings-'.length);
+    followActivity(name);
+    history.replaceState(null, '', location.pathname + location.search + '#' + (hostsReaders() ? current.id : name));
 }
 
 // Modal handling
+const roleDescriptions = {
+    registered: 'Read books and save personal reading progress.',
+    uploader: 'Read and upload books. Manage their own uploads and series.',
+    editor: 'Upload, edit and delete files throughout the library.',
+    inviter: 'Edit and delete library files, and manage invitations.',
+    admin: 'Manage all accounts, library files and server settings.',
+    processor: 'Read archives and run OCR jobs on another computer.',
+};
+
+function explainRole(select) {
+    document.getElementById(select.id + '-guide').textContent = roleDescriptions[select.value] || '';
+}
+
 function initModals() {
+    document.querySelectorAll('#settings-reg-role, .modal select[name="role"]').forEach(select => {
+        const hint = document.createElement('p');
+        hint.id = select.id + '-guide';
+        hint.className = 'form-hint';
+        select.setAttribute('aria-describedby', hint.id);
+        select.after(hint);
+        select.addEventListener('change', () => explainRole(select));
+        explainRole(select);
+    });
+    document.addEventListener('keydown', event => {
+        const modal = document.querySelector('.modal-overlay.open');
+        if (modal && event.key === 'Escape') closeModal(modal.id);
+    });
     // Close modal buttons
     document.querySelectorAll('[data-close-modal]').forEach(btn => {
         btn.addEventListener('click', () => {
-            btn.closest('.modal-overlay').classList.remove('open');
+            closeModal(btn.closest('.modal-overlay').id);
         });
     });
 
@@ -169,7 +429,7 @@ function initModals() {
     document.querySelectorAll('.modal-overlay').forEach(modal => {
         modal.addEventListener('click', (e) => {
             if (e.target === modal) {
-                modal.classList.remove('open');
+                closeModal(modal.id);
             }
         });
     });
@@ -185,6 +445,12 @@ function initModals() {
         openModal('generate-invite-modal');
     });
 
+    document.getElementById('create-processor').addEventListener('click', () => {
+        document.getElementById('add-user-form').reset();
+        document.getElementById('new-role').value = 'processor';
+        openModal('add-user-modal');
+    });
+
     // Copy invite code button
     document.getElementById('copy-invite-btn').addEventListener('click', () => {
         const input = document.getElementById('invite-code-value');
@@ -195,11 +461,25 @@ function initModals() {
 }
 
 function openModal(id) {
-    document.getElementById(id).classList.add('open');
+    const overlay = document.getElementById(id);
+    overlay.returnFocus = document.activeElement;
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', overlay.querySelector('.modal__title').textContent);
+    overlay.querySelectorAll('select[name="role"]').forEach(explainRole);
+    overlay.classList.add('open');
+    document.querySelector('.admin-container').inert = true;
+    document.querySelector('.mokuro-header').inert = true;
+    const field = overlay.querySelector('input:not([type="hidden"]), select, textarea, .modal__footer button');
+    field?.focus();
 }
 
 function closeModal(id) {
-    document.getElementById(id).classList.remove('open');
+    const overlay = document.getElementById(id);
+    overlay.classList.remove('open');
+    document.querySelector('.admin-container').inert = false;
+    document.querySelector('.mokuro-header').inert = false;
+    overlay.returnFocus?.focus();
 }
 
 // Form handling
@@ -211,7 +491,7 @@ function initForms() {
         const data = {
             username: form.username.value,
             password: form.password.value,
-            role: form.role.value,
+            role: form.elements.namedItem('role').value,
         };
 
         try {
@@ -229,7 +509,7 @@ function initForms() {
         e.preventDefault();
         const form = e.target;
         const data = {
-            role: form.role.value,
+            role: form.elements.namedItem('role').value,
             expires: form.expires.value,
         };
 
@@ -336,9 +616,21 @@ function apiError(response, data) {
     return error;
 }
 
-async function apiGet(path) {
+// `signal`: a poll's (_static/poll.js). Once it is aborted this throws `signal.why`, also
+// when the answer's body was already on its way: nothing is painted from it.
+async function apiGet(path, signal) {
+    try {
+        const data = await apiRead(path, signal);
+        if (!signal || !signal.aborted) return data;
+    } catch (e) {
+        if (!signal || !signal.aborted) throw e;
+    }
+    throw signal.why;
+}
+
+async function apiRead(path, signal) {
     const response = await fetch(API_BASE + path, {
-        headers: { ...getAuthHeaders() },
+        headers: { ...getAuthHeaders() }, signal,
     });
     if (!response.ok) {
         // A server that does not have this endpoint at all may answer with
@@ -400,7 +692,7 @@ async function apiDelete(path) {
 async function loadUsers() {
     try {
         const data = await apiGet('/users');
-        users = data.users;
+        users = data.users || [];
         renderUsers();
     } catch (err) {
         usersBody.innerHTML = `<tr><td colspan="6" class="loading">Error: ${err.message}</td></tr>`;
@@ -409,17 +701,24 @@ async function loadUsers() {
 
 function renderUsers() {
     if (users.length === 0) {
-        usersBody.innerHTML = '<tr><td colspan="6" class="loading">No users found</td></tr>';
+        usersBody.innerHTML = '<tr><td colspan="6" class="loading">No accounts yet. Choose Add account to create one.</td></tr>';
         return;
     }
 
-    usersBody.innerHTML = users.map(user => `
+    const query = document.getElementById('users-search').value.toLowerCase().trim();
+    const results = users.filter(row => [row.username, row.role, row.status, row.notes]
+        .some(value => String(value || '').toLowerCase().includes(query)));
+    if (!results.length) {
+        usersBody.innerHTML = '<tr><td colspan="6" class="loading">No matches. Try a different search.</td></tr>';
+        return;
+    }
+    usersBody.innerHTML = results.map(user => `
         <tr>
-            <td>${escapeHtml(user.username)}</td>
-            <td>${escapeHtml(user.role)}</td>
-            <td><span class="badge ${getBadgeClass(user.status)}">${user.status}</span></td>
-            <td>${user.notes ? escapeHtml(truncate(user.notes, 60)) : '-'}</td>
-            <td>${formatDate(user.created_at)}</td>
+            <td data-label="Name">${escapeHtml(user.username)}</td>
+            <td data-label="Role">${escapeHtml(user.role)}</td>
+            <td data-label="Status"><span class="badge ${getBadgeClass(user.status)}">${user.status}</span></td>
+            <td data-label="Notes">${user.notes ? escapeHtml(truncate(user.notes, 60)) : '-'}</td>
+            <td data-label="Created">${formatDate(user.created_at)}</td>
             <td class="actions">
                 ${user.status !== 'deleted' ? `
                     <button class="btn btn--secondary btn--sm" onclick="showChangeRole('${escapeHtml(user.username)}', '${escapeHtml(user.role)}')">
@@ -438,7 +737,7 @@ function renderUsers() {
                             Disable
                         </button>
                     ` : ''}
-                    <button class="btn btn--danger btn--sm" onclick="confirmDeleteUser('${escapeHtml(user.username)}')">
+                    <button class="btn btn--ghost btn--sm remove-action" onclick="confirmDeleteUser('${escapeHtml(user.username)}')">
                         Delete
                     </button>
                 ` : `
@@ -455,7 +754,7 @@ function renderUsers() {
 async function loadInvites() {
     try {
         const data = await apiGet('/invites');
-        invites = data.invites;
+        invites = data.invites || [];
         renderInvites();
     } catch (err) {
         invitesBody.innerHTML = `<tr><td colspan="7" class="loading">Error: ${err.message}</td></tr>`;
@@ -464,25 +763,32 @@ async function loadInvites() {
 
 function renderInvites() {
     if (invites.length === 0) {
-        invitesBody.innerHTML = '<tr><td colspan="7" class="loading">No invites found</td></tr>';
+        invitesBody.innerHTML = '<tr><td colspan="7" class="loading">No invitations yet. Generate a code to invite someone.</td></tr>';
         return;
     }
 
-    invitesBody.innerHTML = invites.map(invite => `
+    const query = document.getElementById('invites-search').value.toLowerCase().trim();
+    const results = invites.filter(row => [row.code, row.role, row.status, row.used_by, row.invited_by]
+        .some(value => String(value || '').toLowerCase().includes(query)));
+    if (!results.length) {
+        invitesBody.innerHTML = '<tr><td colspan="7" class="loading">No matches. Try a different search.</td></tr>';
+        return;
+    }
+    invitesBody.innerHTML = results.map(invite => `
         <tr>
-            <td><code class="code">${escapeHtml(invite.code)}</code></td>
-            <td>${escapeHtml(invite.role)}</td>
-            <td><span class="badge ${getBadgeClass(invite.status)}">${invite.status}</span></td>
-            <td>${formatDate(invite.expires_at)}</td>
-            <td>${invite.used_by ? escapeHtml(invite.used_by) : '-'}</td>
-            <td>${invite.invited_by ? escapeHtml(invite.invited_by) : '-'}</td>
+            <td data-label="Code"><code class="code">${escapeHtml(invite.code)}</code></td>
+            <td data-label="Role">${escapeHtml(invite.role)}</td>
+            <td data-label="Status"><span class="badge ${getBadgeClass(invite.status)}">${invite.status}</span></td>
+            <td data-label="Expires">${formatDate(invite.expires_at)}</td>
+            <td data-label="Used by">${invite.used_by ? escapeHtml(invite.used_by) : '-'}</td>
+            <td data-label="Invited by">${invite.invited_by ? escapeHtml(invite.invited_by) : '-'}</td>
             <td class="actions">
                 ${invite.status === 'valid' ? `
-                    <button class="btn btn--secondary btn--sm" onclick="copyInviteCode('${escapeHtml(invite.code)}')">
+                    <button class="btn btn--primary btn--sm" onclick="copyInviteCode('${escapeHtml(invite.code)}')">
                         Copy
                     </button>
                 ` : ''}
-                <button class="btn btn--danger btn--sm" onclick="confirmDeleteInvite('${escapeHtml(invite.code)}')">
+                <button class="btn btn--ghost btn--sm remove-action" onclick="confirmDeleteInvite('${escapeHtml(invite.code)}')">
                     Delete
                 </button>
             </td>
@@ -576,7 +882,7 @@ function confirmDeleteInvite(code) {
 // ============================================
 
 const PROCESSOR_POLL_MS = 15000;
-let processorPollTimer = null;
+let processorPoll = null;
 // The per-machine throughput the Processors card last got: the generation
 // cards' History reads its pages a minute from here too.
 let procSpeed = [];
@@ -600,16 +906,17 @@ function renderProcessors(data) {
     body.innerHTML = processorRowsHtml(rows, procSpeed);
     // The cards' History lines add these numbers up: refreshed in place.
     if (genRows.length) benchRefreshAll();
+    // The machines' work changed: a slot whose pools were saved is read again.
+    benchWatchAll();
     const remote = rows.filter((p) => !p.local).length;
     const last = data.last_disconnect;
     if (remote === 0 && !data.local_processing) {
-        hint.textContent = 'This server does no OCR of its own; the queue holds until a processor logs in.';
+        hint.textContent = thisMachine(true) + ' has local OCR turned off. Jobs will wait until a processor connects.';
     } else if (remote === 0) {
-        hint.textContent = 'This server does its own OCR. Run `mokuro-bunko processor serve` on another ' +
-            'machine, logged in with an account whose role is Processor, to add one.';
+        hint.textContent = thisMachine(true) + ' runs OCR locally.';
     } else {
         hint.textContent = remote + ' processor' + (remote === 1 ? '' : 's') + ' connected' +
-            (data.local_processing ? ', beside this server\'s own hardware.' : '.');
+            (data.local_processing ? ', beside ' + thisMachine() + '\'s own hardware.' : '.');
     }
     renderLocalInstall(data.local_install);
     const held = data.processing_hold;
@@ -618,11 +925,11 @@ function renderProcessors(data) {
         hold.textContent = 'No processor connected since ' + processorClock(held.since, false) +
             (held.last ? ' — last: ' + held.last.name + ', disconnected ' +
                 processorClock(held.last.disconnected_at, false) : '') +
-            '. The queue is holding.';
+            '. The queue is waiting for a processor.';
     } else if (remote === 0 && !data.local_processing && last) {
         hold.hidden = false;
         hold.textContent = 'No processor connected — last: ' + last.name + ', disconnected ' +
-            processorClock(last.at, false) + '. The queue is holding.';
+            processorClock(last.at, false) + '. The queue is waiting for a processor.';
     } else {
         hold.hidden = true;
         hold.textContent = '';
@@ -680,7 +987,7 @@ function renderLocalInstall(install) {
     const stuck = install.state === 'failed' || install.state === 'missing';
     box.hidden = false;
     box.classList.toggle('gen-banner--info', !stuck);
-    box.innerHTML = '<strong>This server:</strong> ' + escapeHtml(installSummary(install)) +
+    box.innerHTML = '<strong>' + thisMachine(true) + ':</strong> ' + escapeHtml(installSummary(install)) +
         (install.action && stuck ? '<div class="form-hint">' + escapeHtml(install.action) + '</div>' : '') +
         (stuck ? ' <button type="button" class="btn btn--small" id="processors-install-retry">' +
             (install.state === 'missing' ? 'Install' : 'Retry') + '</button>' : '');
@@ -704,6 +1011,17 @@ function processorPause(pause) {
         return '<div class="processor-transfer processor-transfer--paused" title="' +
             escapeHtml('it is installing its OCR backend and takes no work until that is done') + '">' +
             escapeHtml(installSummary(pause.install || { state: 'running' })) + '</div>';
+    }
+    if (pause.reason === 'no-ocr') {
+        const why = pause.install && pause.install.message;
+        return '<div class="processor-transfer processor-transfer--paused" title="' +
+            escapeHtml('it goes on trying, and takes no work until its OCR starts') + '">' +
+            escapeHtml('OCR does not start' + (why ? ': ' + why : '')) + '</div>';
+    }
+    if (pause.reason === 'replacing') {
+        return '<div class="processor-transfer" title="' +
+            escapeHtml('its OCR worker used a lot of memory or has run for long: it finishes what it is reading, then a new one goes on') + '">' +
+            'Replacing OCR worker</div>';
     }
     const until = typeof pause.until === 'string' ? Date.parse(pause.until) : NaN;
     const when = isFinite(until)
@@ -768,7 +1086,19 @@ function processorCannotStart(rows) {
 // Pages a minute, as the Processors card shows them.
 function processorPpm(value) {
     if (typeof value !== 'number' || !isFinite(value) || value <= 0) return '—';
-    return value >= 10 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, '');
+    return rateNumberText(value);
+}
+
+// A rate's number, as bunko_core::presets::number_text writes it: whole from 10
+// up, one decimal from 1 up, two significant digits below, so a slow rate never
+// reads as 0 ("1.5", "0.4", "0.042"). Every rate on this page is pages a minute.
+function rateNumberText(value) {
+    if (typeof value !== 'number' || !isFinite(value) || value <= 0) return '0';
+    let text;
+    if (value >= 10) text = String(Math.round(value));
+    else if (value >= 1) text = (Math.round(value * 10) / 10).toFixed(1);
+    else text = value.toFixed(Math.max(1, 1 - Math.floor(Math.log10(value))));
+    return text.indexOf('.') >= 0 ? text.replace(/0+$/, '').replace(/\.$/, '') : text;
 }
 
 // "just now", "12 min ago", "2 h ago", "6 d ago": short enough for a table
@@ -815,7 +1145,9 @@ function processorHardware(host) {
 // its numbers); `machine` its entry in the speed list (null when it has none).
 function processorRowHtml(p, machine) {
     const local = p ? !!p.local : !!machine.local;
-    const name = p ? p.name : (local ? 'this server' : machine.name);
+    const name = p ? p.name : (local ? thisMachine() : machine.name);
+    // The row of the machine Bunko runs on reads as the panel names it.
+    const shown = local ? thisMachine() : name;
     const online = p ? true : !!machine.connected;
     // The GPU is in the hardware column, so the name is the bare name
     // rather than the "tower (RTX 4090)" label. What a connected processor
@@ -829,10 +1161,10 @@ function processorRowHtml(p, machine) {
     return (
         '<tr data-processor="' + escapeHtml(name) + '"' + (online ? '' : ' class="processors-row--offline"') + '>' +
         '<td class="processors-machine">' +
-        '<span class="processors-machine__name">' + escapeHtml(name) + '</span>' +
+        '<span class="processors-machine__name">' + escapeHtml(shown) + '</span>' +
         (online ? '' : ' <span class="processors-machine__offline">offline</span>') +
         (installing ? ' <span class="processors-machine__installing">installing</span>' : '') +
-        (p && p.pause && p.pause.paused && p.pause.reason !== 'installing' ? ' <span class="processors-machine__paused">paused</span>' : '') +
+        (p && p.pause && p.pause.paused && !['installing', 'replacing'].includes(p.pause.reason) ? ' <span class="processors-machine__paused">paused</span>' : '') +
         (p && !local
             ? '<div class="processors-machine__since" title="' +
               escapeHtml('connected ' + processorClock(p.connected_since, true)) + '">connected</div>'
@@ -870,26 +1202,24 @@ function processorRatesHtml(machine) {
     }).join('') + '</ul>';
 }
 
-async function loadProcessors() {
+async function loadProcessors(signal) {
     try {
-        renderProcessors(await apiGet('/processors'));
+        renderProcessors(await apiGet('/processors', signal));
     } catch (_) {
         // A server that predates processors has no such endpoint: the card
         // simply stays empty.
+        return false;
     }
 }
 
 function startProcessorPolling() {
     stopProcessorPolling();
-    loadProcessors();
-    processorPollTimer = window.setInterval(loadProcessors, PROCESSOR_POLL_MS);
+    processorPoll = mokuroPoll(loadProcessors, { every: PROCESSOR_POLL_MS, first: 0 });
 }
 
 function stopProcessorPolling() {
-    if (processorPollTimer !== null) {
-        window.clearInterval(processorPollTimer);
-        processorPollTimer = null;
-    }
+    if (processorPoll) processorPoll.stop();
+    processorPoll = null;
 }
 
 // ============================================
@@ -902,11 +1232,13 @@ async function loadSettings() {
         // Registration
         document.getElementById('settings-reg-mode').value = data.registration?.mode || 'self';
         document.getElementById('settings-reg-role').value = data.registration?.default_role || 'registered';
+        explainRole(document.getElementById('settings-reg-role'));
         const allowAnonBrowse =
             data.registration?.allow_anonymous_browse ?? !(data.registration?.require_login ?? false);
         const allowAnonDownload =
             data.registration?.allow_anonymous_download ?? !(data.registration?.require_login ?? false);
-        document.getElementById('settings-anon-webdav').checked = !!(allowAnonBrowse && allowAnonDownload);
+        document.getElementById('settings-anon-browse').checked = allowAnonBrowse;
+        document.getElementById('settings-anon-download').checked = allowAnonDownload;
         // CORS
         document.getElementById('settings-cors-enabled').checked = data.cors?.enabled ?? true;
         corsOrigins = data.cors?.allowed_origins || [];
@@ -942,8 +1274,6 @@ function renderOcrRuntimeStatus(runtime, ocrConfig) {
     setKvValue('ocr-engines-env', ocrEnginesEnvText(runtime), !!runtime.engines_env_path);
     const active = ocrActiveNames(runtime);
     setKvValue('ocr-active-engines', active.text, active.mono);
-    document.getElementById('ocr-cli-hint').innerHTML = codeSpansHtml(
-        runtime.cli_hint || 'To change the backend, restart the server with --ocr set to auto, cuda, rocm, cpu or skip.');
     document.getElementById('ocr-driver-hint').innerHTML = codeSpansHtml(runtime.driver_hint || '');
 }
 
@@ -1049,7 +1379,7 @@ function getReaderUrl() {
     const selected = document.querySelector('input[name="reader-url"]:checked');
     if (!selected) return 'https://reader.mokuro.app';
     if (selected.value === 'custom') {
-        return document.getElementById('reader-url-custom-input').value.trim() || 'https://reader.mokuro.app';
+        return document.getElementById('reader-url-custom-input').value.trim();
     }
     return selected.value;
 }
@@ -1057,6 +1387,9 @@ function getReaderUrl() {
 // Toggle custom URL input visibility
 document.addEventListener('DOMContentLoaded', () => {
     initGenerations();
+    document.getElementById('cors-new-origin').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && !event.isComposing) addCorsOrigin();
+    });
     document.querySelectorAll('input[name="reader-url"]').forEach(radio => {
         radio.addEventListener('change', () => {
             const customInput = document.getElementById('reader-url-custom-input');
@@ -1067,14 +1400,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function saveRegistrationSettings() {
     try {
-        const allowAnonymousWebdav = document.getElementById('settings-anon-webdav').checked;
         await apiPut('/settings/registration', {
             mode: document.getElementById('settings-reg-mode').value,
             default_role: document.getElementById('settings-reg-role').value,
-            allow_anonymous_browse: allowAnonymousWebdav,
-            allow_anonymous_download: allowAnonymousWebdav,
+            allow_anonymous_browse: document.getElementById('settings-anon-browse').checked,
+            allow_anonymous_download: document.getElementById('settings-anon-download').checked,
         });
-        showToast('Registration settings saved', 'success');
+        showToast('Access settings saved', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }
@@ -1096,8 +1428,8 @@ function addCorsOrigin() {
     if (origin && !corsOrigins.includes(origin)) {
         corsOrigins.push(origin);
         renderCorsOrigins();
-        input.value = '';
     }
+    input.value = '';
 }
 
 function removeCorsOrigin(index) {
@@ -1107,17 +1439,23 @@ function removeCorsOrigin(index) {
 
 async function saveCorsSettings() {
     try {
+        addCorsOrigin();
         await apiPut('/settings/cors', {
             enabled: document.getElementById('settings-cors-enabled').checked,
             allowed_origins: corsOrigins,
         });
-        showToast('CORS settings saved', 'success');
+        showToast('Browser access saved', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }
 }
 
 async function saveCatalogSettings() {
+    const reader = document.getElementById('reader-url-custom-input');
+    if (document.getElementById('reader-url-custom').checked) {
+        reader.value = reader.value.trim();
+        if (!reader.reportValidity()) return;
+    }
     try {
         await apiPut('/settings/catalog', {
             enabled: document.getElementById('settings-catalog-enabled').checked,
@@ -1134,17 +1472,23 @@ async function saveCatalogSettings() {
 // to now (Automatic depends on the library's storage).
 function showQueueOrder(ocr) {
     document.getElementById('settings-ocr-queue-order').value = ocr.queue_order || 'auto';
-    const now = ocr.queue_order_effective === 'volume' ? 'by volume' : 'by generation';
-    document.getElementById('settings-ocr-queue-order-now').textContent = 'The queue takes work ' + now + ' now.';
+    explainOrder();
+    const current = document.getElementById('settings-ocr-queue-order-now');
+    current.textContent = {
+        volume: 'Currently processing all models per volume.',
+        generation: 'Currently processing one model at a time.',
+    }[ocr.queue_order_effective] || '';
 }
 
 // The queue order and the scan interval are what `PUT /settings/ocr` carries;
 // engines, detector and patch budget moved into the generation rows above.
 async function saveOcrSettings() {
+    const interval = document.getElementById('settings-ocr-interval');
+    if (!interval.reportValidity()) return;
     try {
         const result = await apiPut('/settings/ocr', {
             queue_order: document.getElementById('settings-ocr-queue-order').value,
-            poll_interval: parseInt(document.getElementById('settings-ocr-interval').value, 10),
+            poll_interval: interval.valueAsNumber,
         });
         if (result?.ocr) showQueueOrder(result.ocr);
         showToast(liveApplyMessage(result, 'Queue settings saved'), result?.restart_required ? 'warning' : 'success');
@@ -1171,11 +1515,13 @@ function liveApplyMessage(result, saved) {
 
 async function saveQueueSettings() {
     try {
-        await apiPut('/settings/queue', {
-            show_in_nav: document.getElementById('settings-queue-show-nav').checked,
-            public_access: document.getElementById('settings-queue-public').checked,
-            display: document.getElementById('settings-queue-display').value,
-        });
+        const changes = { display: document.getElementById('settings-queue-display').value };
+        if (hostsReaders()) {
+            changes.show_in_nav = document.getElementById('settings-queue-show-nav').checked;
+            changes.public_access = document.getElementById('settings-queue-public').checked;
+        }
+        await apiPut('/settings/queue', changes);
+        if (hostsReaders()) window.renderMokuroHeaderNav('admin');
         showToast('Queue settings saved', 'success');
     } catch (err) {
         showToast(err.message, 'error');
@@ -1186,8 +1532,10 @@ async function saveQueueSettings() {
 // OCR generations
 //
 // A generation is one sidecar file per volume: a name, an engine, a detector,
-// and the pool widths the staged runner uses to produce it. The list IS the
-// run order, so reordering is a first-class edit and not a display option.
+// and the pool widths the staged runner uses to produce it. In Custom the list
+// IS the run order, so reordering is a first-class edit and not a display
+// option (a preset runs its models fastest first once each is measured; the
+// list, its files and the reader keep this order either way).
 //
 // Interaction model follows the CORS origins list above: a module-level array,
 // a render() that writes innerHTML, mutating helpers, one Save that PUTs the
@@ -1197,7 +1545,6 @@ async function saveQueueSettings() {
 
 const GEN_NAME_PATTERN_FALLBACK = '^[a-z0-9][a-z0-9-]{0,31}$';
 const GEN_NAME_MAX = 32;
-const GEN_SAMPLE_VOLUME = 'Volume 01';
 
 // Why a generation steps over a volume, in the words the Queue page uses for
 // the same volumes: it is one fact with one fix, and it is not an error.
@@ -1244,7 +1591,9 @@ function initGenerations() {
     // reader's hands.
     list.addEventListener('toggle', onGenToggle, true);
     document.addEventListener('visibilitychange', onBenchVisibility);
-    document.getElementById('gen-add-btn').addEventListener('click', addGeneration);
+    // The Add button offers ready recipes (presets.js) as well as an empty row.
+    document.getElementById('gen-add-btn').addEventListener('click', () =>
+        (typeof genAddMenuToggle === 'function' ? genAddMenuToggle() : addGeneration()));
     // Failed volumes: drop their failure records so they are tried again now (a volume
     // with no decodable page or a damaged archive otherwise waits for a new archive or
     // release).
@@ -1323,14 +1672,45 @@ async function saveUpgrade() {
     }
 }
 
+// Every request of this tab that reads or writes the saved list (a load, Save, a
+// preset applied, a processor's pools saved) takes the next number; an answer that
+// arrives after a later one started is dropped, so a slow reply never puts back an
+// older list. `genEpoch` moves when any of them starts or finishes and `genInFlight`
+// counts the ones still out: the presets' background refresh (presetsRefresh) drops
+// any answer one of them overtook, and asks nothing while one is out.
+let genLoadSeq = 0;
+let genEpoch = 0;
+let genInFlight = 0;
+// A benchmark's "Apply these settings" waiting for the server's confirmation: the
+// refresh asks nothing meanwhile and drops an answer that arrives then (its own
+// guard: it supersedes no load, Save or Apply). The confirmation finds its row again
+// by id, so a list taken whole around it is no harm either.
+let genBenchApplying = 0;
+
+function genRequestStart() {
+    genInFlight += 1;
+    genEpoch += 1;
+    return ++genLoadSeq;
+}
+
+function genRequestEnd() {
+    genInFlight -= 1;
+    genEpoch += 1;
+}
+
 async function loadGenerations() {
+    const seq = genRequestStart();
     try {
         const data = await apiGet('/ocr/generations');
+        if (seq !== genLoadSeq) return;
         genLoadError = null;
         adoptGenerations(data);
     } catch (err) {
+        if (seq !== genLoadSeq) return;
         genLoadError = err.message;
         renderGenerations();
+    } finally {
+        genRequestEnd();
     }
 }
 
@@ -1358,6 +1738,10 @@ function adoptGenerations(data) {
         }
     });
     genRows = (data.generations || []).map((g) => genRowFromServer(g, open, machines));
+    const writer = genRows.find(row => row.enabled && row.primary && !row.retired);
+    document.getElementById('upgrade-model').textContent = writer ? 'results from ' + writer.name : 'updated OCR results';
+    if (!data.preset_catalog) document.getElementById('gen-custom').open = true;
+    if (typeof presetsAdopt === 'function') presetsAdopt(data);
     // A name that already equals what engine+detector would derive keeps
     // following them; anything else is the user's and is left alone.
     genRows.forEach((row) => { row.nameEdited = row.name !== genDefaultName(row); });
@@ -1379,21 +1763,28 @@ function adoptGenerations(data) {
 let genStatsTimer = null;
 // True while the rows' volume counts are still being worked out.
 let genStatsPending = false;
+// Moves whenever a generations answer brings volume counts: a stats answer asked
+// before then is older than what is shown, and is dropped.
+let genCountsSeq = 0;
 
 // Fill in the rows' volume counts (done / total / skipped / by machine) once
 // the server has them. Only those fields are touched, so nothing being
 // edited is disturbed; asks again every few seconds while they are pending.
-async function loadGenerationStats(attempt) {
+// `background`: asked by the presets' refresh, which only shows: the status lines are
+// redrawn, not the editor.
+async function loadGenerationStats(attempt, background) {
     clearTimeout(genStatsTimer);
     const tries = attempt || 0;
+    const seq = genCountsSeq;
     let data;
     try {
         data = await apiGet('/ocr/generations/stats');
     } catch (err) {
         return;
     }
+    if (seq !== genCountsSeq) return;
     if (data.stats_pending) {
-        if (tries < 60) genStatsTimer = setTimeout(() => loadGenerationStats(tries + 1), 3000);
+        if (tries < 60) genStatsTimer = setTimeout(() => loadGenerationStats(tries + 1, background), 3000);
         return;
     }
     genStatsPending = false;
@@ -1406,7 +1797,9 @@ async function loadGenerationStats(attempt) {
         row.volumesSkipped = typeof stats.volumes_skipped === 'number' ? stats.volumes_skipped : 0;
         row.volumesByMachine = Object.assign({}, stats.volumes_by_machine);
     });
-    renderGenerations();
+    if (typeof presetsCounts === 'function') presetsCounts(byId);
+    if (background && typeof presetsRenderStatus === 'function') presetsRenderStatus();
+    else renderGenerations();
 }
 
 function genRowFromServer(g, openById, machineById) {
@@ -1490,6 +1883,21 @@ function genRowFromServer(g, openById, machineById) {
 // there is more than one machine to choose from, and only on a saved row (a
 // processor's pools are filed under the row's id).
 const GEN_ALL = 'all';
+const GEN_MACHINES_CHANGED = 'The machines changed since this list was loaded. Reload to benchmark.';
+// The targets each such refusal was about, by its note's slot.
+const genBenchGone = {};
+
+// A refusal whose machines are all listed again is withdrawn. Whether any was.
+function genBenchGoneRecheck() {
+    let cleared = false;
+    Object.keys(genBenchGone).forEach((slot) => {
+        if (presetsUnlisted(genBenchGone[slot]).length) return;
+        if (genBenchNote[slot] === GEN_MACHINES_CHANGED) delete genBenchNote[slot];
+        delete genBenchGone[slot];
+        cleared = true;
+    });
+    return cleared;
+}
 
 function genHasMachineChoice(row) {
     return genProcessors.length > 0 && !!(row && row.id);
@@ -1527,7 +1935,7 @@ function genAllMachines() {
 }
 
 function genMachineLabel(name) {
-    if (name === 'local') return 'this server';
+    if (name === 'local') return thisMachine();
     const found = genProcessors.find((p) => p.name === name);
     return found ? (found.label || found.name) : name;
 }
@@ -1705,8 +2113,8 @@ function genResolutionText(row, machine) {
         const picked = trials.filter((t) => t.precision === entry.precision);
         const others = trials.filter((t) => t.precision !== entry.precision)
             .sort((a, b) => b.pages_per_second - a.pages_per_second);
-        const rates = picked.concat(others).map((t) => String(Number(t.pages_per_second.toFixed(2))));
-        return entry.precision + ' (benchmark: ' + rates.join(' vs ') + ' p/s)';
+        const rates = picked.concat(others).map((t) => rateNumberText(t.pages_per_second * 60));
+        return entry.precision + ' (benchmark: ' + rates.join(' vs ') + ' pages/min)';
     }
     return 'runs ' + entry.precision + ' here';
 }
@@ -1751,7 +2159,7 @@ function genDefaultName(row) {
 // and uniqueness across ALL rows whether enabled or not.
 function genRowError(row) {
     const name = row.name.trim();
-    if (!name) return { field: 'name', message: 'Give this generation a name — it is the file name postfix.' };
+    if (!name) return { field: 'name', message: 'Give this model a name for its OCR file.' };
     if (!genNameRegExp().test(name)) {
         return {
             field: 'name',
@@ -1768,23 +2176,11 @@ function genRowError(row) {
     }
     const clash = genRows.findIndex((other) => other !== row && other.name.trim() === name);
     if (clash !== -1) {
-        return { field: 'name', message: 'Generation ' + (clash + 1) + ' already uses this name. Every file name postfix must be unique.' };
+        return { field: 'name', message: 'Model ' + (clash + 1) + ' already uses this name. Each model needs a unique name.' };
     }
     if (!row.engine) return { field: 'engine', message: 'Choose an engine.' };
     if (!genDetectorLocked(row) && !row.detector) return { field: 'detector', message: 'Choose a detector.' };
     return null;
-}
-
-// The one rule that is about the list rather than a row.
-function genListError() {
-    const enabled = genRows.filter((row) => row.enabled);
-    if (!enabled.length) return null;
-    const primaries = enabled.filter((row) => row.primary);
-    if (primaries.length === 1) return null;
-    if (!primaries.length) {
-        return 'No enabled generation is primary. Mark one — without it no volume gets the bare ' + GEN_SAMPLE_VOLUME + '.mokuro that readers open by default.';
-    }
-    return 'Only one enabled generation can be primary.';
 }
 
 // ---- rendering ----------------------------------------------------------
@@ -1792,27 +2188,24 @@ function genListError() {
 function renderGenerations(focus) {
     const list = document.getElementById('gen-list');
     if (!list) return;
-    const banner = document.getElementById('gen-banner');
     const empty = document.getElementById('gen-empty');
 
     if (genLoadError) {
         list.innerHTML = '';
         empty.hidden = false;
-        empty.textContent = 'Could not load generations: ' + genLoadError;
-        banner.hidden = true;
+        document.getElementById('gen-custom').open = true;
+        empty.textContent = 'Could not load models: ' + genLoadError;
         document.getElementById('gen-save-btn').disabled = true;
         return;
     }
 
     list.innerHTML = genRows.map(genRowHtml).join('');
+    if (typeof presetsRenderStatus === 'function') presetsRenderStatus();
     empty.hidden = genRows.length > 0;
-    empty.textContent = 'No generations yet. Add one — until you do, no volume is read.';
+    empty.textContent = 'Add a model to start recognizing text.';
 
-    const listError = genListError();
-    banner.hidden = !listError;
-    banner.textContent = listError || '';
 
-    const invalid = genRows.some((row) => genRowError(row)) || !!listError;
+    const invalid = genRows.some((row) => genRowError(row));
     const dirty = genIsDirty();
     document.getElementById('gen-save-btn').disabled = invalid;
     document.getElementById('gen-revert-btn').disabled = !dirty;
@@ -1837,7 +2230,7 @@ function genRowHtml(row, index) {
     if (shown) classes.push('gen--invalid');
     const locked = genDetectorLocked(row);
     const effective = genEffectiveDetector(row);
-    const label = row.name.trim() || 'generation ' + (index + 1);
+    const label = row.name.trim() || 'model ' + (index + 1);
 
     return (
         '<li class="' + classes.join(' ') + '" data-idx="' + index + '">' +
@@ -1849,9 +2242,6 @@ function genRowHtml(row, index) {
         '</span>' +
         '<label class="check gen__check"><input type="checkbox" data-act="enabled" data-idx="' + index + '"' +
         (row.enabled ? ' checked' : '') + '> Enabled</label>' +
-        '<label class="check gen__check" title="The primary generation writes the bare ' + GEN_SAMPLE_VOLUME + '.mokuro that readers open by default.">' +
-        '<input type="radio" name="gen-primary" data-act="primary" data-idx="' + index + '"' +
-        (row.primary ? ' checked' : '') + (row.enabled ? '' : ' disabled') + '> Primary</label>' +
         '<span class="gen__spacer"></span>' +
         genRemoveHtml(row, index) +
         '</div>' +
@@ -1873,6 +2263,7 @@ function genRowHtml(row, index) {
         genMachineRowHtml(row, index) +
         genNameRowHtml(row, index, shown) +
         genHistoryHtml(row, index) +
+        (typeof presetsRowRateHtml === 'function' ? presetsRowRateHtml(row) : '') +
         genBenchHtml(row, index) +
         genTuningHtml(row, index) +
         '</li>'
@@ -1881,8 +2272,8 @@ function genRowHtml(row, index) {
 
 // What the order means, on the arrows that change it: the one-line intro
 // above the list leaves it to them.
-const GEN_ORDER_TIP = 'Generations run in list order: every volume gets the top row before any gets the next, ' +
-    'and the top row runs at full priority, the rest behind it.';
+const GEN_ORDER_TIP = 'In Custom, generations run in list order: among the jobs a machine can run, the top row\'s come first ' +
+    '(in volume order, within each volume), the rest behind it. Moving a row makes the list Custom.';
 
 function genIconButton(act, index, glyph, label, disabled, tip) {
     return (
@@ -1897,7 +2288,7 @@ function genIconButton(act, index, glyph, label, disabled, tip) {
 function genRemoveHtml(row, index) {
     if (genConfirmRemove !== index) {
         return '<button type="button" class="btn btn--danger btn--sm" data-act="remove" data-idx="' + index +
-            '" aria-label="Remove ' + escapeHtml(row.name.trim() || 'generation ' + (index + 1)) + '">Remove</button>';
+            '" aria-label="Remove ' + escapeHtml(row.name.trim() || 'model ' + (index + 1)) + '">Remove</button>';
     }
     return (
         '<span class="gen__confirm" role="group" aria-label="Confirm removal">' +
@@ -2278,12 +2669,12 @@ function genMachineRowHtml(row, index) {
 function genMachineFieldHtml(row, index) {
     if (!genHasMachineChoice(row)) return '';
     const chosen = genMachine(row);
-    const options = [{ name: GEN_ALL, label: 'All machines' }, { name: 'local', label: 'this server' }].concat(
+    const options = [{ name: GEN_ALL, label: 'All machines' }, { name: 'local', label: thisMachine() }].concat(
         genProcessors.map((p) => ({ name: p.name, label: p.label || p.name }))
     );
     const id = 'gen-machine-' + index;
     const desc = 'Whose numbers this card shows and whose pools it edits. All machines adds every ' +
-        'machine\'s numbers up, and benchmarks every machine that can run this generation.';
+        'machine\'s numbers up, and benchmarks every machine that can run this model.';
     return (
         '<div class="gen__field gen__field--machine">' +
         genLabelHtml(id, 'Machine', desc) +
@@ -2299,7 +2690,7 @@ function genMachineFieldHtml(row, index) {
 // the select's accessible description.
 const GEN_PRECISION_RULES =
     'One mode for this generation, on every machine. ' +
-    'Auto: accuracy (the default) picks what tested most accurate for each engine, and never fp16. ' +
+    'Auto: accuracy (the default) uses the tested format for each engine. On supported GPUs nar-small uses fp16 even in this mode. ' +
     'Auto: balanced gives up a little accuracy for a lot of speed; Auto: speed takes the fastest format ' +
     'each card runs well. For those two, each machine benchmarks this generation automatically before its ' +
     'first volume, and again when the mode changes, and keeps the fastest (within 5%, the more accurate ' +
@@ -2378,13 +2769,13 @@ function genLocalNoteHtml(row) {
     } else if (row.localBench) {
         // A benchmark with no pools stored: an automatic one that found the
         // derived sizes best, or one run by hand (it never sets pools; its
-        // result above offers Apply). Either way it is not measured again.
-        bits.push('Not configured by hand: this server runs the derived sizes (already measured, so it is not benchmarked again).');
+        // result above offers Apply).
+        bits.push('Not configured by hand: this server runs the derived sizes (already measured).');
     } else {
-        bits.push('Not configured by hand: this server benchmarks it before it runs it.');
+        bits.push('Not configured by hand: this server benchmarks it by itself when it first runs it.');
     }
     const pps = row.localBench && row.localBench.pages_per_second;
-    if (typeof pps === 'number') bits.push('Benchmark: ' + pps.toFixed(1) + ' pages a second.');
+    if (typeof pps === 'number' && pps > 0) bits.push('Benchmark: ' + benchRatePerMinute(pps) + '.');
     bits.push('Set any value to configure it yourself.');
     return '<p class="pools__machine-note pools__machine-note--local">' +
         escapeHtml(bits.join(' ')) + '</p>';
@@ -2407,8 +2798,7 @@ function genMachineNoteHtml(row, name) {
     }
     if (runs && runs.volumes) {
         bits.push(genCount(runs.volumes, 'volume') + ' read there, ' +
-            (typeof runs.pages_per_second === 'number' ? runs.pages_per_second.toFixed(1) : '?') +
-            ' pages a second on average.');
+            (benchRatePerMinute(runs.pages_per_second) || '? pages/min') + ' on average.');
     }
     return '<p class="pools__machine-note">' + escapeHtml(bits.join(' ')) + '</p>';
 }
@@ -2418,6 +2808,7 @@ function genMachineNoteHtml(row, name) {
 function genBenchChangedNothing(row, name) {
     const result = benchResultFor(benchKeyFor(row), name);
     if (!result || result.tunable === false || !result.best) return false;
+    if (benchUnproven(result)) return false;
     if (benchShortWindow(result.best)) return false;
     return result.best.same_as_spec === true || !benchHasPools(result.best);
 }
@@ -2436,15 +2827,15 @@ function genPoolsHtml(row, index) {
     // The Machine select is on the card now, above everything it switches.
     const selector = '';
     if (row.stagesStale) {
-        return '<div class="pools pools--empty">' + selector + '<p>Working out this generation’s stages…</p></div>';
+        return '<div class="pools pools--empty">' + selector + '<p>Working out this model’s stages…</p></div>';
     }
     const stages = genActiveStages(row);
     if (stages === null) {
         return '<div class="pools pools--empty">' + selector +
-            '<p>Working out this generation’s stages on ' + escapeHtml(genMachineLabel(machine)) + '…</p></div>';
+            '<p>Working out this model’s stages on ' + escapeHtml(genMachineLabel(machine)) + '…</p></div>';
     }
     if (!stages.length) {
-        return '<div class="pools pools--empty">' + selector + '<p>The server has not reported stages for this generation yet.</p></div>';
+        return '<div class="pools pools--empty">' + selector + '<p>The server has not reported stages for this model yet.</p></div>';
     }
     const rows = stages.map((stage) => genPoolRowHtml(row, index, stage)).join('');
     const saveForMachine = machine === 'local' ? '' :
@@ -2714,22 +3105,8 @@ function onGenChange(event) {
         genRefreshValidation();
     } else if (act === 'enabled') {
         spot.row.enabled = target.checked;
-        if (!spot.row.enabled && spot.row.primary) genMovePrimaryOff(spot.row);
         renderGenerations('[data-act="enabled"][data-idx="' + spot.index + '"]');
-    } else if (act === 'primary') {
-        genRows.forEach((other) => { other.primary = other === spot.row; });
-        renderGenerations('[data-act="primary"][data-idx="' + spot.index + '"]');
     }
-}
-
-// Disabling the primary row would leave the list with no bare .mokuro, so the
-// flag moves to the first row still enabled and says where it went.
-function genMovePrimaryOff(row) {
-    const heir = genRows.find((other) => other !== row && other.enabled);
-    if (!heir) return;
-    row.primary = false;
-    heir.primary = true;
-    showToast('Primary moved to ' + (heir.name.trim() || 'generation ' + (genRows.indexOf(heir) + 1)), 'info');
 }
 
 // The stage keys belong to the server: after an engine or detector change we
@@ -2842,10 +3219,6 @@ function onGenClick(event) {
         benchForget(benchKeyFor(row));
         genRows.splice(index, 1);
         genConfirmRemove = -1;
-        if (!genRows.some((other) => other.primary && other.enabled)) {
-            const heir = genRows.find((other) => other.enabled);
-            if (heir) heir.primary = true;
-        }
         renderGenerations();
         document.getElementById('gen-add-btn').focus();
     } else if (act === 'reset-name') {
@@ -2855,18 +3228,23 @@ function onGenClick(event) {
     }
 }
 
-function addGeneration() {
+// `template` ({engine, detector}, from the Add menu's recipes) fills the new row;
+// without one it is today's empty row.
+function addGeneration(template) {
     // A new row defaults to an engine of the ENGINES environment: a composed
     // one, whose detector is a choice. The mokuro engines live in their own
     // environment and find their own text, so they are a deliberate pick.
-    const engine = genCatalog.engines.find((e) => !e.monolithic && !e.own_environment)
+    const wanted = template && template.engine ? genEngine(template.engine) : null;
+    const engine = wanted || genCatalog.engines.find((e) => !e.monolithic && !e.own_environment)
         || genCatalog.engines[0];
-    const detector = genOwnsDetection(engine) ? null : (genCatalog.detectors[0] || null);
+    const pick = template && template.detector
+        ? genCatalog.detectors.find((d) => d.id === template.detector) : null;
+    const detector = genOwnsDetection(engine) ? null : (pick || genCatalog.detectors[0] || null);
     const row = {
         id: null,
         key: 'g' + (++genSeq),
         name: '',
-        primary: !genRows.some((other) => other.primary && other.enabled),
+        primary: false,
         enabled: true,
         engine: engine ? engine.id : '',
         detector: detector ? detector.id : null,
@@ -2925,12 +3303,8 @@ function genRefreshValidation() {
             else input.removeAttribute('aria-invalid');
         }
     });
-    const banner = document.getElementById('gen-banner');
-    const listError = genListError();
-    banner.hidden = !listError;
-    banner.textContent = listError || '';
     const dirty = genIsDirty();
-    document.getElementById('gen-save-btn').disabled = genRows.some((row) => genRowError(row)) || !!listError;
+    document.getElementById('gen-save-btn').disabled = genRows.some((row) => genRowError(row));
     document.getElementById('gen-revert-btn').disabled = !dirty;
     document.getElementById('gen-dirty').hidden = !dirty;
     // A benchmark measures the row exactly as shown, so an edit to anything
@@ -2944,11 +3318,15 @@ function genRefreshValidation() {
 // The stored fields only, in list order. `id` is left out of a new row for the
 // server to mint; `detector` is null where the engine brings its own.
 function genPutRows() {
+    // Older readers need one unsuffixed .mokuro. Keep its writer stable across
+    // reordering and temporary edits. Only choose a replacement when saving.
+    const enabled = genRows.filter(row => row.enabled && !row.retired);
+    const writer = enabled.find(row => row.primary) || enabled[0];
     return genRows.map((row) => {
         const body = Object.assign({}, genRowSpec(row));
         if (row.id) body.id = row.id;
         body.name = row.name.trim();
-        body.primary = !!row.primary;
+        body.primary = row === writer;
         body.enabled = !!row.enabled;
         return body;
     });
@@ -3014,6 +3392,34 @@ function genIsDirty() {
     return JSON.stringify(genPutRows()) !== genSavedJson;
 }
 
+// A processor's pools edited and not saved yet (they are saved with their own button,
+// never with the list, so genIsDirty does not see them).
+function genProcessorDraftsDirty() {
+    const tables = (pools) => genStableJson({
+        stage_workers: genCleanPool((pools && pools.stage_workers) || {}),
+        queue_capacity: genCleanPool((pools && pools.queue_capacity) || {}),
+        stage_device: genCleanDevices((pools && pools.stage_device) || {}),
+    });
+    return genRows.some((row) => Object.keys(row.machinePools || {}).some((name) =>
+        tables(row.machinePools[name]) !== tables(poolsFor(row, name))));
+}
+
+// The list as saved when this tab last took it whole, for a saved model's actions:
+// its recipe as it was saved (null for a row not saved).
+function genSavedSpec(id) {
+    if (!genSavedJson || !id) return null;
+    return JSON.parse(genSavedJson).find((r) => r.id === id) || null;
+}
+
+// Whether the editor's row `id` would measure another recipe than the saved one.
+function genRecipeEdited(id) {
+    const saved = genSavedSpec(id);
+    const now = genPutRows().find((r) => r.id === id);
+    if (!saved || !now) return true;
+    return ['engine', 'detector', 'patch_budget', 'precision'].some((key) =>
+        genStableJson(saved[key] === undefined ? null : saved[key]) !== genStableJson(now[key] === undefined ? null : now[key]));
+}
+
 async function savePoolsFor(generationId, processorName, pools) {
     if (processorName === 'local') return saveGenerations();
     return apiPut('/ocr/generations/' + encodeURIComponent(generationId) + '/pools', {
@@ -3042,6 +3448,7 @@ async function saveMachinePools(index) {
         });
         return out;
     };
+    genRequestStart();
     try {
         const body = {
             stage_workers: said(genCleanPool, 'stage_workers'),
@@ -3051,24 +3458,38 @@ async function saveMachinePools(index) {
         const saved = await savePoolsFor(row.id, machine, body);
         row.processorPools[machine] = saved.pools || {};
         row.machinePools[machine] = genClonePools(saved.pools);
+        if (typeof presetsSavedPools === 'function') presetsSavedPools(row.id, machine, saved.pools || {});
         showToast('Pools saved for ' + genMachineLabel(machine) + '; its next session uses them', 'success');
+        benchWatchPools(row, machine, saved.bench_finished);
         renderGenerations();
     } catch (err) {
         showToast(err.message, 'error');
+    } finally {
+        genRequestEnd();
     }
 }
 
 function revertGenerations() {
     genServerError = null;
+    // An explicit Revert also leaves the preset preview (an Apply this load overtakes
+    // would otherwise leave it open, and the refresh paused behind it): the picker
+    // shows the active preset again, whether or not the load succeeds.
+    if (typeof presetState !== 'undefined') {
+        presetState.selected = presetState.active;
+        presetState.preview = null;
+        presetState.previewError = null;
+        presetsRender();
+    }
     loadGenerations();
 }
 
 async function saveGenerations() {
     const note = document.getElementById('gen-save-note');
+    const seq = genRequestStart();
     try {
         const result = await apiPut('/ocr/generations', { generations: genPutRows() });
-        adoptGenerations(result);
-        const message = liveApplyMessage(result, 'Generations saved');
+        if (seq === genLoadSeq) adoptGenerations(result);
+        const message = liveApplyMessage(result, 'OCR models saved');
         note.textContent = message + '.';
         note.hidden = false;
         showToast(message, result?.restart_required ? 'warning' : 'success');
@@ -3086,6 +3507,8 @@ async function saveGenerations() {
             }
         }
         showToast(err.message, 'error');
+    } finally {
+        genRequestEnd();
     }
 }
 
@@ -3107,6 +3530,10 @@ async function saveGenerations() {
 // ============================================
 
 const BENCH_POLL_MS = 2000;
+// A slot with a first estimate out (its full search still owed, queued or
+// running) is followed at a slower pace until the full result replaces it.
+const BENCH_ESTIMATE_POLL_MS = 10000;
+const BENCH_LOST = 'Lost track of the benchmark: ';
 const BENCH_VOLUME_PAGES = 200;
 // ADDENDUM 9. A rate read over a window shorter than this was not read over
 // enough of the machine to mean anything, and the server never decided
@@ -3124,7 +3551,11 @@ const BENCH_SHORT_WINDOW_SECONDS = 10;
 let genBenchLast = {};    // the last FINISHED result seen for this slot (from the list, or live)
 let genBenchLive = {};    // whatever the bench endpoint last said for this slot, any state
 let genBenchNote = {};    // a message about this slot's button (a refusal, a lost connection)
+let genBenchEstimate = {}; // the slot's quick first estimate (`quick_estimate`): never a result
 let genBenchTimers = {};  // the poll in flight for a slot
+let genBenchWatch = {};   // a slot whose pools were saved, followed until its new tuning has run (`benchWatchPools`)
+let genBenchSeq = {};     // a slot's newest read (`benchRead`): an answer to an older one is out of date
+let genBenchBusy = {};    // a slot whose newest read is on its way
 let genBenchOpen = {};    // has the reader folded this key's result away
 let genTrialsOpen = {};   // ... and its trials table
 let genDraftBenchIds = {}; // row.key -> the draft bench id minted for it
@@ -3211,7 +3642,7 @@ function adoptBenchSummaries(generations) {
     // A key that belongs to no current row -- a saved row that was removed,
     // or a draft row that was removed or saved (and so traded its draft key
     // for a real id) -- takes its benchmark tracking with it.
-    [genBenchLast, genBenchLive, genBenchNote].forEach((map) => {
+    [genBenchLast, genBenchLive, genBenchNote, genBenchWatch, genBenchBusy].forEach((map) => {
         Object.keys(map).forEach((slot) => { if (!present[benchSlotKey(slot)]) delete map[slot]; });
     });
     [genBenchOpen, genTrialsOpen].forEach((map) => {
@@ -3311,7 +3742,7 @@ function benchStop(slot) {
 // server; nothing here is left polling for it.
 function benchForget(key) {
     benchSlotsOf(key, genBenchTimers).forEach(benchStop);
-    [genBenchLive, genBenchLast, genBenchNote].forEach((map) => {
+    [genBenchLive, genBenchLast, genBenchNote, genBenchEstimate, genBenchWatch, genBenchBusy].forEach((map) => {
         benchSlotsOf(key, map).forEach((slot) => { delete map[slot]; });
     });
     delete genBenchOpen[key];
@@ -3320,33 +3751,71 @@ function benchForget(key) {
 
 function benchSchedule(slot) {
     benchStop(slot);
-    if (!benchIsActive(genBenchLive[slot])) return;
+    const active = benchIsActive(genBenchLive[slot]);
+    if (!active && !genBenchEstimate[slot]) return;
     if (document.hidden) return;
-    genBenchTimers[slot] = setTimeout(() => benchPoll(slot), BENCH_POLL_MS);
+    genBenchTimers[slot] = setTimeout(() => benchPoll(slot), active ? BENCH_POLL_MS : BENCH_ESTIMATE_POLL_MS);
+}
+
+// One read of a slot. Reads can overlap (a timer's, a pool save's, a
+// refresh's): only the newest one started answers for the slot, so an
+// answer taken before a save can never put back what the save retired.
+// Resolves to {data} or {err}, or null when a newer read has started.
+async function benchRead(slot) {
+    const seq = (genBenchSeq[slot] || 0) + 1;
+    genBenchSeq[slot] = seq;
+    genBenchBusy[slot] = true;
+    let got;
+    try {
+        got = { data: await apiGet(benchPath(benchSlotKey(slot), benchSlotMachine(slot))) };
+    } catch (err) {
+        got = { err };
+    }
+    if (genBenchSeq[slot] !== seq) return null;
+    delete genBenchBusy[slot];
+    return got;
 }
 
 async function benchPoll(slot) {
     delete genBenchTimers[slot];
     const key = benchSlotKey(slot);
     if (!genRows.some((row) => benchKeyFor(row) === key)) return;
-    try {
-        benchAdopt(slot, await apiGet(benchPath(key, benchSlotMachine(slot))));
-    } catch (err) {
+    const got = await benchRead(slot);
+    // A newer read answers for the slot, and follows it on.
+    if (!got) return;
+    if ('err' in got) {
+        const err = got.err;
         // A key this server no longer knows (a draft's result is memory-only
         // and does not survive a restart) reads as idle, quietly -- not as a
-        // benchmark that was lost.
+        // benchmark that was lost; nor is there an estimate of it any more.
         delete genBenchLive[slot];
-        if (!err || err.status !== 404) {
-            genBenchNote[slot] = 'Lost track of the benchmark: ' + err.message;
-        }
+        const missing = !!err && err.status === 404;
+        if (missing) delete genBenchEstimate[slot];
+        else genBenchNote[slot] = BENCH_LOST + ((err && err.message) || 'no answer');
         benchRefreshAll();
+        // A first estimate still shown is followed on: a read that failed (the
+        // server restarting, the network) is tried again at the slow pace.
+        if (!missing && genBenchEstimate[slot] && !document.hidden) {
+            genBenchTimers[slot] = setTimeout(() => benchPoll(slot), BENCH_ESTIMATE_POLL_MS);
+        }
         return;
+    }
+    benchAdopt(slot, got.data);
+    // Read again: a "lost track" note from a failed read is out of date.
+    if (String(genBenchNote[slot] || '').indexOf(BENCH_LOST) === 0) {
+        delete genBenchNote[slot];
+        benchRefreshAll();
     }
     benchSchedule(slot);
 }
 
 function benchAdopt(slot, data) {
     if (!data || typeof data !== 'object') return;
+    // The first estimate travels beside the slot's state, whatever that is.
+    if ('quick_estimate' in data) {
+        if (data.quick_estimate) genBenchEstimate[slot] = data.quick_estimate;
+        else delete genBenchEstimate[slot];
+    }
     if (data.state === 'idle') delete genBenchLive[slot];
     else genBenchLive[slot] = data;
     // Filed under the machine that measured it, which is the slot's own.
@@ -3355,7 +3824,54 @@ function benchAdopt(slot, data) {
     // queued", "lost track of it") was standing in for -- the progress UI
     // takes over and the note would only repeat itself beside it.
     if (data.state === 'queued' || data.state === 'running') delete genBenchNote[slot];
+    benchWatchSeen(slot, data);
     benchRefreshAll();
+}
+
+// Saving a machine's pools retires the slot's first estimate (the server hides
+// it at once: it was of the old settings) and can owe a new one and a full
+// search, which start only when that machine next claims a volume -- perhaps
+// after a read has found the slot idle and stopped following it. So the slot is
+// watched: read now, and again whenever the machines' work is refreshed, until
+// a finished run other than the one the slot had at the save is seen. The save
+// says which that was (`finished`: its start, null for none), whatever a read
+// shows meanwhile; a server that does not say it leaves it to the first read.
+// The read now replaces any read or timer from before the save.
+function benchWatchPools(row, machine, finished) {
+    const slot = benchSlot(benchKeyFor(row), machine);
+    delete genBenchEstimate[slot];
+    genBenchWatch[slot] = finished === undefined ? {} : { before: finished || null };
+    benchStop(slot);
+    benchRefreshAll();
+    benchWatchProbe(slot, true);
+}
+
+// Without the save's word, the first read after it notes the finished run the
+// slot already had, if any. A finished run that is not that one ends the watch.
+function benchWatchSeen(slot, data) {
+    const watch = genBenchWatch[slot];
+    if (!watch) return;
+    const run = data.state === 'done' ? (data.started_at || '') : null;
+    if (!('before' in watch)) watch.before = run;
+    else if (run !== null && run !== watch.before) delete genBenchWatch[slot];
+}
+
+// A watched slot with no read on its way or due is read now (`now`: whatever
+// is on its way, the save's own read).
+function benchWatchProbe(slot, now) {
+    if (genBenchUnsupported || !genBenchWatch[slot]) return;
+    if (!now && (genBenchTimers[slot] || genBenchBusy[slot])) return;
+    const key = benchSlotKey(slot);
+    if (!genRows.some((row) => benchKeyFor(row) === key)) return;
+    benchRead(slot).then((got) => {
+        if (!got || 'err' in got) return;
+        benchAdopt(slot, got.data);
+        benchSchedule(slot);
+    });
+}
+
+function benchWatchAll() {
+    Object.keys(genBenchWatch).forEach((slot) => benchWatchProbe(slot));
 }
 
 // Asks every row's key whether it has a benchmark going. This is what makes
@@ -3373,10 +3889,14 @@ function benchProbeRow(row) {
     const key = benchKeyFor(row);
     benchViewMachines(row).forEach((machine) => {
         const slot = benchSlot(key, machine);
-        apiGet(benchPath(key, machine)).then((data) => {
-            benchAdopt(slot, data);
-            benchSchedule(slot);
-        }).catch((err) => {
+        benchRead(slot).then((got) => {
+            if (!got) return;
+            if (!('err' in got)) {
+                benchAdopt(slot, got.data);
+                benchSchedule(slot);
+                return;
+            }
+            const err = got.err;
             if (!err || err.status !== 404) return;
             // A draft key legitimately 404s until it is ever posted; that is
             // not "this server has no benchmarks". Only a REAL id 404ing
@@ -3395,9 +3915,9 @@ function onBenchVisibility() {
         Object.keys(genBenchTimers).forEach(benchStop);
         return;
     }
-    Object.keys(genBenchLive).forEach((slot) => {
-        if (benchIsActive(genBenchLive[slot])) benchPoll(slot);
-    });
+    const slots = new Set(Object.keys(genBenchLive).filter((slot) => benchIsActive(genBenchLive[slot])));
+    Object.keys(genBenchEstimate).forEach((slot) => slots.add(slot));
+    slots.forEach((slot) => benchPoll(slot));
 }
 
 // ---- actions ------------------------------------------------------------
@@ -3410,12 +3930,22 @@ async function startBench(index) {
     // On the machine the card shows (spec section 5): this server's own
     // hardware or one connected processor -- or, in the All view, every
     // machine that can run the row, each in its own machine's line.
-    const machines = (all ? benchEligibleMachines(row) : [genPoolMachine(row)])
-        .filter((machine) => !benchIsActive(genBenchLive[benchSlot(key, machine)]));
+    const targets = all ? benchEligibleMachines(row) : [genPoolMachine(row)];
     delete genBenchNote[benchSlot(key, GEN_ALL)];
+    // A machine the server no longer lists is never asked (the list here is older than
+    // the server's last answer): reload first.
+    const gone = typeof presetsUnlisted === 'function' ? presetsUnlisted(targets) : [];
+    if (gone.length) {
+        const noteSlot = benchSlot(key, all ? GEN_ALL : targets[0]);
+        genBenchNote[noteSlot] = GEN_MACHINES_CHANGED;
+        genBenchGone[noteSlot] = targets;
+        benchRefreshAll();
+        return;
+    }
+    const machines = targets.filter((machine) => !benchIsActive(genBenchLive[benchSlot(key, machine)]));
     if (!machines.length) {
         if (all) {
-            genBenchNote[benchSlot(key, GEN_ALL)] = 'No connected machine can run this generation.';
+            genBenchNote[benchSlot(key, GEN_ALL)] = 'No connected machine can run this model.';
             benchRefreshAll();
         }
         return;
@@ -3467,6 +3997,9 @@ async function cancelBench(index) {
         benchStop(slot);
         try {
             benchAdopt(slot, await apiDelete(benchPath(key, machine)));
+            // Followed on as a read would be: a cancelled estimate leaves its
+            // outcome and the full search still to come.
+            benchSchedule(slot);
         } catch (err) {
             genBenchNote[slot] = 'Could not cancel: ' + err.message;
             benchRefreshAll();
@@ -3479,18 +4012,66 @@ async function cancelBench(index) {
 // This does NOT save -- the settings only take effect once the list is
 // saved, same as any other edit (ADDENDUM 5: "Apply never saves by itself
 // any more").
-function applyBench(index) {
-    const row = genRows[index];
+async function applyBench(index) {
+    let row = genRows[index];
     if (!row) return;
-    const result = benchResult(row);
-    const best = result && result.best;
-    if (!best) return;
+    const shown = benchResult(row);
+    if (!shown || !shown.best) return;
     // A processor's widths belong to THAT machine and nowhere else: while it
     // is not connected there is no table of its to put them in, and the
     // row's own -- the config default, and this server's pools -- is never
     // the fallback (the button is not offered then either).
-    if (!benchCanApply(result)) return;
-    const measured = benchMeasuredOn(result);
+    if (!benchCanApply(shown) || !benchRecipeMatches(shown, row)) return;
+    // What is applied is what the server confirms NOW for this very run --
+    // never a decision this page made earlier (the recipe, the machine or its
+    // hardware may have changed since) -- of the row as it is edited now.
+    const key = benchKeyFor(row);
+    const measured = benchMeasuredOn(shown);
+    const slot = benchSlot(key, measured);
+    const asked = row;
+    let result;
+    genBenchApplying += 1;
+    try {
+        result = await apiGet(benchPath(key, measured));
+    } catch (err) {
+        genBenchNote[slot] = 'Could not confirm these settings: ' + err.message;
+        benchRefreshAll();
+        return;
+    } finally {
+        genBenchApplying -= 1;
+    }
+    // The list may have been loaded again meanwhile: the row as it is now, by id (a
+    // row not saved yet only while it is still the same row), its recipe checked again.
+    row = asked.id ? genRows.find((r) => r.id === asked.id) : (genRows.indexOf(asked) >= 0 ? asked : null);
+    if (!row) {
+        genBenchNote[slot] = 'Not applied: the model is no longer in the list.';
+        benchRefreshAll();
+        return;
+    }
+    if (!benchSameRun(result, shown) || !benchCanApply(result) || !benchRecipeMatches(result, row)) {
+        // What the server says now replaces what this page showed, in both places
+        // a result is shown from: the old approval (and its button) goes. With no
+        // result in its place (idle, queued, running, failed, cancelled), the run
+        // shown stays shown, unapproved; a newer one a poll brought meanwhile stays.
+        const why = (result && result.cannot_apply) ||
+            'the result changed, or does not match this row as it is now';
+        const live = genBenchLive[slot];
+        const last = genBenchLast[slot];
+        if (result && result.state === 'done') {
+            genBenchLast[slot] = result;
+            if (live && live.state === 'done') genBenchLive[slot] = result;
+        } else {
+            if (benchSameRun(live, shown)) delete genBenchLive[slot];
+            if (benchSameRun(last, shown)) {
+                genBenchLast[slot] = Object.assign({}, last, { can_apply: false, cannot_apply: why });
+            }
+        }
+        genBenchNote[slot] = 'Not applied: ' + why + '.';
+        benchRefreshAll();
+        return;
+    }
+    delete genBenchNote[slot];
+    const best = result.best;
     const applied = {
         stage_workers: Object.assign({}, best.stage_workers),
         queue_capacity: Object.assign({}, best.queue_capacity),
@@ -3564,6 +4145,8 @@ function onGenToggle(event) {
 // the list: that would take the caret out of whatever field is being typed
 // in, and re-run the derived-name machinery for no reason.
 function benchRefreshAll() {
+    // The preset picker's layer list shows the same benchmarks.
+    if (typeof presetsRenderStatus === 'function') presetsRenderStatus();
     const list = document.getElementById('gen-list');
     if (!list) return;
     // Cancel is the one thing in here worth keeping hold of, and a poll every
@@ -3621,6 +4204,7 @@ function genBenchHtml(row, index) {
             : benchStartHtml(row, index)) +
         benchNoteHtml(row) +
         (active ? '' : benchOutcomeHtml(row)) +
+        (all ? '' : benchEstimateHtml(row)) +
         benchResultHtml(row, index) +
         '</div>'
     );
@@ -3704,30 +4288,35 @@ function benchOutcomeLine(live, where) {
     return '';
 }
 
+// Why an automatic search runs again for a result it had (`search_reason`, the
+// server's `search_again`); empty for a first benchmark.
+function benchSearchReason(live) {
+    switch (live && live.search_reason) {
+        case 'lanes': return ' (its lanes changed since its last search)';
+        case 'evidence': return ' (its last search was made by an older benchmark)';
+        case 'refresh': return ' (its last search is over 30 days old)';
+        default: return '';
+    }
+}
+
 // What THIS row's own bench is doing: pausing the OCR queue, waiting its
 // turn behind others, walking trials, or done. `live.position` is the FIFO
 // place ADDENDUM 6 defines: 0 = running, 1 = next, 2 = the one after, ...
 function benchProgressHtml(live, index) {
     const progress = live.progress || null;
-    let head;
     // The worker's own benchmark of a machine it has not measured yet: said,
     // so a Cancel here is a decision and not an accident.
-    const auto = live.autobench
-        ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
-        : '';
-    if (live.state === 'queued') {
-        head = 'Queued — ' + benchOrdinal(live.position || 1) + ' in line';
-    } else if (live.waiting_for_queue) {
-        head = 'Pausing the OCR queue…';
-    } else if (progress && typeof progress.trial === 'number') {
-        head = 'Trial ' + progress.trial + ' of ' + (progress.max_trials || '?') +
-            ' — ' + benchWidths(progress.stage_workers);
-    } else {
-        head = 'Running…';
-    }
-    head = auto + head;
+    const auto = benchIsQuick(live)
+        ? 'First estimate on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
+        : live.autobench
+            ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) +
+                benchSearchReason(live) + ' — '
+            : '';
+    const where = benchPhase(live);
+    const head = auto + where.head;
 
     const parts = [];
+    if (where.time) parts.push(where.time);
     if (progress && typeof progress.pages === 'number' && progress.pages > 0) {
         parts.push(benchThousands(progress.pages_done || 0) + ' of ' + benchThousands(progress.pages) + ' pages'
             // A trial runs the sample again until the window is long enough
@@ -3735,8 +4324,8 @@ function benchProgressHtml(live, index) {
             + (typeof progress.pass_index === 'number' && progress.pass_index > 1
                 ? ', pass ' + progress.pass_index : ''));
     }
-    const rate = benchRatePerSecond(progress && progress.pages_per_second);
-    if (rate) parts.push(rate);
+    const rate = (progress && progress.rate_text) || benchRatePerMinute(progress && progress.pages_per_second);
+    if (rate) parts.push(rate + ' so far');
     const windowSoFar = progress && typeof progress.window_seconds === 'number'
         ? benchDuration(progress.window_seconds) : null;
     if (windowSoFar) parts.push(windowSoFar + ' window');
@@ -3757,8 +4346,107 @@ function benchProgressHtml(live, index) {
             : '<div class="bench-run__track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">' +
               '<span class="bench-run__fill" style="width:' + pct + '%"></span></div>') +
         (parts.length ? '<p class="bench-run__nums">' + escapeHtml(parts.join(' · ')) + '</p>' : '') +
+        (where.note ? '<p class="bench-run__phase">' + escapeHtml(where.note) + '</p>' : '') +
         '</div>'
     );
+}
+
+// Where a running benchmark is, in plain words, and how long it has been there
+// (`phase`, `phase_seconds`, `quiet_seconds` from the server): a slow one -- a
+// model download, a card's first run choosing its kernels, a page a minute on
+// an old CPU -- must never look hung. {head, time, note}.
+function benchPhase(live) {
+    const progress = live.progress || null;
+    const clock = (s) => benchDuration(typeof s === 'number' ? s : 0) || '0 s';
+    const phase = live.phase || (live.state === 'queued' ? 'queued' : (progress ? 'measuring' : 'loading'));
+    if (live.state === 'queued' || phase === 'queued') {
+        return {
+            head: 'Queued — ' + benchOrdinal(live.position || 1) + ' in line',
+            time: 'waiting ' + clock(live.phase_seconds),
+            note: live.waiting_for_machine ? 'It waits for its machine to come back.'
+                : 'It starts when the benchmarks ahead of it on this machine finish.',
+        };
+    }
+    if (live.waiting_for_queue) return { head: 'Pausing the OCR queue…', time: clock(live.phase_seconds), note: '' };
+    if (phase === 'sampling') {
+        return { head: 'Picking sample pages from your library…', time: clock(live.phase_seconds) + ' so far', note: '' };
+    }
+    if (phase === 'loading') {
+        return {
+            head: 'Getting the model ready…',
+            time: clock(live.phase_seconds) + ' so far',
+            note: 'The machine downloads the model if it does not have it yet, loads it and reads a few warm-up ' +
+                'pages. The first run on a graphics card can take several minutes while it picks its kernels, ' +
+                'and on an old CPU a single page can take a minute or more.',
+        };
+    }
+    if (benchIsQuick(live)) {
+        return {
+            head: 'Measuring',
+            time: 'measuring for ' + clock(live.phase_seconds),
+            note: 'One short measurement at the settings this machine runs with now. Its volumes start ' +
+                'right after it, and full tuning follows after the first one.',
+        };
+    }
+    const trial = progress && typeof progress.trial === 'number' && progress.trial > 0
+        ? 'Trial ' + progress.trial + ' of ' + (progress.max_trials || '?')
+        : 'Measuring';
+    const widths = progress && progress.stage_workers && Object.keys(progress.stage_workers).length
+        ? ' — ' + benchWidths(progress.stage_workers) : '';
+    const quiet = typeof live.quiet_seconds === 'number' && live.quiet_seconds >= 20
+        ? ' · last progress ' + clock(live.quiet_seconds) + ' ago' : '';
+    const pagesDone = progress && typeof progress.pages_done === 'number' ? progress.pages_done : 0;
+    return {
+        head: trial + widths,
+        time: 'measuring for ' + clock(live.phase_seconds) + quiet,
+        note: pagesDone ? '' : 'Reading the first pages of this trial; on a slow machine a page can take a minute or more.',
+    };
+}
+
+// A quick first estimate rather than the full search (`mode`).
+function benchIsQuick(live) {
+    return !!live && live.mode === 'quick';
+}
+
+// The slot's first estimate, said as what it is: a rough rate from one short
+// measurement, never a result (nothing to apply), or plainly that OCR starts
+// and its speed is known after the first volume. Replaced by the full result.
+function benchEstimateText(estimate, machine) {
+    if (!estimate || estimate.state === 'measuring') return '';
+    const on = ' on ' + genMachineLabel(machine);
+    const after = estimate.full_search === 'running' || estimate.full_search === 'queued'
+        ? 'Full tuning is under way.'
+        : estimate.full_search === 'waiting'
+            ? 'Full tuning will be tried again later.'
+            : 'Full tuning follows after the first volume.';
+    if (estimate.state === 'estimate' && typeof estimate.pages_per_minute === 'number' && estimate.pages_per_minute > 0) {
+        const over = typeof estimate.pages_measured === 'number' && typeof estimate.window_seconds === 'number'
+            ? ' (' + benchThousands(estimate.pages_measured) + ' pages over ' + benchDuration(estimate.window_seconds) + ')'
+            : '';
+        return 'First estimate' + on + ': about ' + genPpmText(estimate.pages_per_minute) + ' pages a minute' + over + '. ' + after;
+    }
+    return 'No first estimate' + on + '; OCR runs at its current settings. ' + after;
+}
+
+// The All view's word on one machine's first estimate, beside "not
+// benchmarked": the rough rate or that there was none, and where full tuning is.
+function benchEstimateAside(estimate) {
+    if (!estimate || (estimate.state !== 'estimate' && estimate.state !== 'none')) return '';
+    const after = estimate.full_search === 'running' || estimate.full_search === 'queued'
+        ? 'full tuning under way'
+        : estimate.full_search === 'waiting'
+            ? 'full tuning to be tried again'
+            : 'full tuning after the first volume';
+    if (estimate.state === 'estimate' && estimate.pages_per_minute > 0) {
+        return ' (first estimate about ' + genPpmText(estimate.pages_per_minute) + ' pages/min; ' + after + ')';
+    }
+    return ' (no first estimate; ' + after + ')';
+}
+
+function benchEstimateHtml(row) {
+    const machine = genPoolMachine(row);
+    const text = benchEstimateText(genBenchEstimate[benchSlot(benchKeyFor(row), machine)], machine);
+    return text ? '<p class="bench-res bench-res--estimate">' + escapeHtml(text) + '</p>' : '';
 }
 
 // The All view's run: one line saying how many machines are being
@@ -3787,13 +4475,12 @@ function benchProgressAllHtml(row, index) {
 // One machine's part of an All run, in a few words.
 function benchShortState(live) {
     if (live.state === 'done') return 'done';
-    if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line';
-    if (live.waiting_for_queue) return 'pausing its OCR queue';
-    const progress = live.progress || null;
-    if (progress && typeof progress.trial === 'number') {
-        return 'trial ' + progress.trial + ' of ' + (progress.max_trials || '?');
-    }
-    return 'running';
+    // An automatic search asked again says why, as the one-machine view does.
+    const why = live.autobench ? benchSearchReason(live) : '';
+    if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line' + why;
+    const where = benchPhase(live);
+    if (benchIsQuick(live)) return 'measuring a first estimate (' + where.time + ')';
+    return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')' + why;
 }
 
 function benchHeadlineRate(result) {
@@ -3811,16 +4498,19 @@ function benchResultHtml(row, index) {
     // A run whose window was too short produced no usable rate, and that is
     // a result worth showing: it says what to do about it (more pages), and
     // hiding it would leave the row looking as though nothing had run.
-    if (!result || (!headline && !benchShortWindow(best))) return benchNoResultHtml(row);
+    if (!result || (!headline && !benchShortWindow(best) && !benchUnproven(result))) return benchNoResultHtml(row);
 
-    const applied = result.tunable === false || benchAlreadyApplied(row, best, result.processor);
-    const tuned = result.tunable !== false && benchHasPools(best) &&
+    const unproven = benchUnproven(result);
+    const applied = !unproven && (result.tunable === false || benchPrecisionOnly(result) ||
+        benchAlreadyApplied(row, best, result.processor));
+    const tuned = !unproven && result.tunable !== false && benchHasPools(best) &&
         typeof best.speedup === 'number' && best.speedup > 1.005;
 
-    const perPage = benchSecondsPerPage(result);
+    const perDay = unproven ? null : benchVolumesPerDay(rate);
     const sub = [];
-    if (perPage) sub.push(perPage);
-    sub.push(tuned ? 'with the tuned settings below' : 'as measured');
+    if (perDay) sub.push(perDay);
+    sub.push(unproven ? benchUnprovenLabel(result)
+        : (benchPrecisionOnly(result) ? 'precision measured' : (tuned ? 'with the tuned settings below' : 'as measured')));
     const busy = benchBusyText(best);
     if (busy) sub.push(busy);
 
@@ -3849,7 +4539,11 @@ function benchResultHtml(row, index) {
 function benchSummaryText(result) {
     const best = result.best || {};
     const bits = [];
-    if (benchShortWindow(best)) {
+    if (benchUnproven(result)) {
+        bits.push(benchUnprovenLabel(result));
+    } else if (benchPrecisionOnly(result)) {
+        bits.push('precision ' + (result.precision || 'measured'));
+    } else if (benchShortWindow(best)) {
         bits.push('window too short to tune on');
     } else if (result.tunable !== false) {
         bits.push('best: ' + benchBestLabel(best));
@@ -3875,7 +4569,8 @@ function benchNoResultHtml(row) {
 // machine (its profile, or the Processors card's Benchmark number).
 function benchMachineRate(row, machine) {
     const result = benchResultFor(benchKeyFor(row), machine);
-    const pps = result ? benchHeadlineRate(result) : null;
+    // A search that did not finish (or could not be checked) is no machine's rate.
+    const pps = result && !benchUnproven(result) ? benchHeadlineRate(result) : null;
     if (pps) return { ppm: pps * 60, at: result.finished_at || result.started_at || null };
     const flat = machine === 'local' ? row.localBench : row.processorBench[machine];
     if (flat && typeof flat.pages_per_second === 'number' && flat.pages_per_second > 0) {
@@ -3895,16 +4590,32 @@ function benchAllResultHtml(row) {
     const key = benchKeyFor(row);
     const machines = genAllMachines().map((machine) => ({ machine: machine, rate: benchMachineRate(row, machine) }));
     const measured = machines.filter((entry) => entry.rate);
-    if (!measured.length) {
+    const ended = (state) => machines.some((entry) => {
+        const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
+        return estimate && estimate.state === state;
+    });
+    const estimated = ended('estimate');
+    // A first estimate that gave none is an outcome too: the machine list says so.
+    if (!measured.length && !estimated && !ended('none')) {
         return '<p class="bench-res bench-res--none"><span class="bench-res__none">Benchmark results — none yet</span></p>';
     }
+    // Estimates are never added up: with none measured there is no total.
     const total = measured.reduce((sum, entry) => sum + entry.rate.ppm, 0);
-    const line = 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
-        (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
-        genCount(machines.length, 'machine');
+    const line = measured.length
+        ? 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
+            (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
+            genCount(machines.length, 'machine')
+        : estimated
+            ? 'Benchmark results — none yet; first estimates only'
+            : 'Benchmark results — none yet; no first estimate';
     const items = machines.map((entry) => {
         const label = '<span class="bench-res__machine">' + escapeHtml(genMachineLabel(entry.machine)) + '</span> ';
-        if (!entry.rate) return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked</li>';
+        if (!entry.rate) {
+            // An estimate is no benchmark: said beside the machine, never added up.
+            const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
+            return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked' +
+                escapeHtml(benchEstimateAside(estimate)) + '</li>';
+        }
         const when = entry.rate.at && !isNaN(Date.parse(entry.rate.at))
             ? ' · ' + agoShort(Date.parse(entry.rate.at) / 1000) : '';
         return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + '<strong>' +
@@ -4108,17 +4819,28 @@ function benchHostHtml(result) {
 
 // The tuning story: what was tried, what each trial showed, what was kept.
 function benchStoryHtml(result, row, index, applied) {
+    // What the result is comes first: an unfinished, unchecked or superseded run
+    // says so, whatever kind of run it was.
+    if (benchPrecisionOnly(result) || benchUnproven(result)) {
+        return '<p class="bench-res__conclusion">' + escapeHtml(benchConclusion(result, applied)) + '</p>';
+    }
     if (result.tunable === false) {
         return '<p class="bench-res__conclusion">This engine reads a volume in one pass, so it has no pools to tune — this is simply how fast it is here.</p>';
     }
     const best = result.best || {};
     const trials = Array.isArray(result.trials) ? result.trials : [];
-    const worthApplying = benchHasPools(best) && !applied;
-    const canApply = worthApplying && benchCanApply(result);
-    const gone = worthApplying && !canApply
-        ? '<p class="bench-res__gone" role="note">Measured on ' + escapeHtml(benchMeasuredOn(result)) +
-          ', which is not connected: these settings are that machine’s, and can be applied to its pools once it is back.</p>'
-        : '';
+    const worthApplying = !benchUnproven(result) && benchHasPools(best) && !applied;
+    const sameRecipe = benchRecipeMatches(result, row);
+    const canApply = worthApplying && benchCanApply(result) && sameRecipe;
+    const connected = benchMachineConnected(result);
+    let gone = '';
+    if (worthApplying && !canApply) {
+        gone = '<p class="bench-res__gone" role="note">' + escapeHtml(!connected
+            ? 'Measured on ' + benchMeasuredOn(result) + ', which is not connected: these settings are that machine’s, and can be applied to its pools once it is back.'
+            : !sameRecipe
+                ? 'These settings were measured for another engine, detector, patch budget or mode than this row has now, so they are not offered here.'
+                : 'These settings cannot be applied: ' + (result.cannot_apply || 'the server did not confirm them') + '.') + '</p>';
+    }
 
     return (
         (trials.length ? benchTrialsHtml(result, trials, row) : '') +
@@ -4126,7 +4848,7 @@ function benchStoryHtml(result, row, index, applied) {
         gone +
         (canApply
             ? '<div class="bench-res__apply"><button type="button" class="btn btn--primary btn--sm" data-act="bench-apply" data-idx="' + index + '">Apply these settings</button>' +
-              '<span class="bench-res__apply-why">Sets this generation’s pools to ' + escapeHtml(benchBestLabel(best)) +
+              '<span class="bench-res__apply-why">Sets this model’s pools to ' + escapeHtml(benchBestLabel(best)) +
               ' in the editor below — applied to this row, save the list to use it.</span></div>'
             : '')
     );
@@ -4136,7 +4858,7 @@ function benchTrialsHtml(result, trials, row) {
     const key = benchKeyFor(row);
     const open = genTrialsOpen[key];
     const rows = trials.map((trial) => {
-        const rate = benchRatePerSecond(trial.pages_per_second) || '—';
+        const rate = benchRatePerMinute(trial.pages_per_second) || '—';
         const verdict = trial.verdict || (trial.bottleneck ? trial.bottleneck + ' was busiest' : 'no stage singled out');
         const short = benchShortWindow(trial);
         // A step is only ever "reverted" on its own merits; one the window
@@ -4181,6 +4903,22 @@ function benchTrialWindow(trial) {
 }
 
 function benchConclusion(result, applied) {
+    if (benchUnproven(result)) {
+        const status = benchStatus(result);
+        if (status === 'superseded') {
+            return 'This result was not kept: ' + (result.superseded || 'the row or the machine changed while it ran') +
+                '. These are the numbers it measured; none of its settings can be applied, even if the row or the machine goes back to what it measured.';
+        }
+        const why = benchUnprovenReason(result);
+        return (status === 'incomplete'
+            ? 'The search did not finish' + (why ? ' (' + why + ')' : '') + ': these are the numbers it measured, and none of its settings can be applied.'
+            : 'This result could not be checked' + (why ? ' (' + why + ')' : '') + ', so none of its settings can be applied.') +
+            ' Benchmark again to tune this row.';
+    }
+    if (benchPrecisionOnly(result)) {
+        return 'This benchmark chose the precision only' + (result.precision ? ' (' + result.precision + ')' : '') +
+            ', at the pools this machine is set to, so it has no pool settings to apply.';
+    }
     const best = result.best || {};
     if (benchShortWindow(best)) {
         return 'The pages came out in too short a window to compare settings — nothing was ' +
@@ -4218,12 +4956,88 @@ function benchMeasuredOn(result) {
     return result && result.processor && result.processor !== 'local' ? result.processor : 'local';
 }
 
-// A result may be applied to the machine that measured it, and only while
-// that machine has a table on this page: this server always, a processor
-// while it is connected.
+// A result may be applied only when the server says so (`can_apply`: its
+// search finished and every setting in it was proven by a recorded trial, of
+// the row's recipe as it is now, on the hardware the machine has now), to the
+// machine that measured it, and only while that machine has a table on this
+// page: this server always, a processor while it is connected.
 function benchCanApply(result) {
+    return !!result && result.can_apply === true && benchMachineConnected(result);
+}
+
+function benchMachineConnected(result) {
     const measured = benchMeasuredOn(result);
     return measured === 'local' || genProcessors.some((p) => p.name === measured);
+}
+
+// A finished benchmark whose search did not finish, whose evidence the server
+// could not check, or that was superseded before it finished: shown as
+// measured, never applied, never a rate (nor part of the All view's total).
+function benchUnproven(result) {
+    return !!result && result.state === 'done' && !benchVerified(result);
+}
+
+// What a finished result is, as the server says it (`status`): `verified`,
+// `incomplete`, `unverified` or `superseded`. A result without one (an older
+// server) is taken as no better than unverified.
+function benchStatus(result) {
+    if (!result || result.state !== 'done') return null;
+    if (typeof result.status === 'string') return result.status;
+    return result.outcome === 'incomplete' ? 'incomplete' : 'unverified';
+}
+
+// Complete, and checked by the server's current rules: what an older release
+// stored, a result the server did not accept, or one it did not keep is not.
+function benchVerified(result) {
+    return benchStatus(result) === 'verified';
+}
+
+// A benchmark that measured the precision only, at the machine's pools as
+// they are: no pool table of it is a setting to apply.
+function benchPrecisionOnly(result) {
+    return !!result && result.precision_only === true;
+}
+
+// The same run as the one on screen: one start, one finish.
+function benchSameRun(a, b) {
+    return !!a && !!b && a.state === 'done' && a.started_at === b.started_at && a.finished_at === b.finished_at;
+}
+
+// Whether a result measured the recipe the row has in the editor NOW
+// (engine, detector, patch budget and mode; its pools are what Apply sets),
+// unsaved edits included.
+function benchRecipeMatches(result, row) {
+    if (!result || !result.spec) return false;
+    const recipe = (spec) => {
+        const out = genSpecWithMode(spec);
+        const shape = { engine: out.engine };
+        if (!genDetectorLocked(shape)) shape.detector = out.detector || null;
+        if (genUsesPatchBudget(shape)) shape.patch_budget = typeof out.patch_budget === 'number' ? out.patch_budget : null;
+        if (out.precision) shape.precision = out.precision;
+        return shape;
+    };
+    return genSpecsEqual(recipe(result.spec), recipe(genSpecFor(row, benchMeasuredOn(result))));
+}
+
+function benchUnprovenLabel(result) {
+    const status = benchStatus(result);
+    if (status === 'superseded') return 'not kept: measured for a recipe or machine that changed';
+    return status === 'incomplete' ? 'search did not finish' : 'not verified';
+}
+
+// The server's reason in words a person reads.
+function benchUnprovenReason(result) {
+    const words = {
+        deadline: 'it ran out of time',
+        short_window: 'a trial was too short to decide on',
+        failed_pages: 'a page failed during a trial',
+        no_rate: 'a trial measured no rate',
+        measurement_failed: 'a trial failed after it loaded',
+        unverified: 'the machine did not say what it ran',
+        not_reached: 'it stopped early',
+    };
+    const reason = result.reason || '';
+    return words[reason] || reason;
 }
 
 function benchHasPools(best) {
@@ -4314,29 +5128,23 @@ function benchThousands(n) {
     return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-// Pages a minute is the unit a library is planned in; pages a second is the
-// unit a trial is compared in. Both, in their own place.
+// Every rate is pages a minute, slow or fast, so they read at a glance; a trial's
+// too (its rate was measured in pages a second).
 function benchRatePerMinute(pagesPerSecond) {
     if (typeof pagesPerSecond !== 'number' || !isFinite(pagesPerSecond) || pagesPerSecond <= 0) return null;
-    const perMinute = pagesPerSecond * 60;
-    const shown = perMinute >= 10 ? Math.round(perMinute) : Math.round(perMinute * 10) / 10;
-    return shown + ' pages/min';
+    return rateNumberText(pagesPerSecond * 60) + ' pages/min';
 }
 
-function benchRatePerSecond(pagesPerSecond) {
+// "about 11 volumes a day" (200-page volumes, around the clock), as the server's
+// `layer_rates` say it.
+function benchVolumesPerDay(pagesPerSecond) {
     if (typeof pagesPerSecond !== 'number' || !isFinite(pagesPerSecond) || pagesPerSecond <= 0) return null;
-    return (Math.round(pagesPerSecond * 100) / 100).toFixed(2) + ' pages/s';
-}
-
-function benchSecondsPerPage(result) {
-    const best = result.best || {};
-    let spp = typeof best.seconds_per_page === 'number' ? best.seconds_per_page : null;
-    if (spp === null && typeof best.pages_per_second === 'number' && best.pages_per_second > 0) {
-        spp = 1 / best.pages_per_second;
+    const perDay = pagesPerSecond * 86400 / BENCH_VOLUME_PAGES;
+    if (perDay >= 1) {
+        const n = rateNumberText(perDay);
+        return 'about ' + n + (n === '1' ? ' volume' : ' volumes') + ' a day';
     }
-    if (spp === null || !isFinite(spp) || spp <= 0) return null;
-    if (spp < 10) return (Math.round(spp * 100) / 100).toFixed(2) + ' s per page';
-    return benchDuration(spp) + ' per page';
+    return 'about one volume every ' + Math.max(2, Math.round(1 / perDay)) + ' days';
 }
 
 function benchSpeedup(x) {
@@ -4364,9 +5172,9 @@ function benchWidths(map, devices) {
 // Status Tab
 // ============================================
 
-async function loadStatus() {
+async function loadStatus(signal) {
     try {
-        const data = await apiGet('/status');
+        const data = await apiGet('/status', signal);
         document.getElementById('status-uptime').textContent = formatUptime(data.uptime);
         document.getElementById('status-host').textContent = `${data.host}:${data.port}`;
         document.getElementById('status-users').textContent = data.user_count;
@@ -4381,13 +5189,34 @@ async function loadStatus() {
             document.getElementById('status-disk-total').textContent = formatBytes(data.disk_total) + ' total';
         }
     } catch (err) {
-        showToast('Failed to load status: ' + err.message, 'error');
+        // Down for an update's restart: the Updates card says so.
+        if (!updateSeen.restarting && err.name !== 'AbortError') showToast('Failed to load status: ' + err.message, 'error');
+        return false;
     }
 }
 
 // Updates: the server checks for releases itself (every 12 h when update.check is
 // on); "Check now" asks again. A server without the endpoint (404) hides the card.
+// While the Status tab is open the card is read again (every 30 s, every 3 s while an
+// update is under way), so an automatic update shows as it goes, and the restart that
+// ends one shows as a restart, not as an error.
+const UPDATE_POLL_MS = 30000;
+const UPDATE_POLL_BUSY_MS = 3000;
+let updateTimer = null;
+// What the card last showed: the version this server runs, the newest release, and
+// the update under way (its target version), if any. `installed`: the version this
+// tab installed on a server that cannot restart itself (it waits for its owner).
+let updateSeen = { current: null, latest: null, underWay: null, restarting: false, installed: null };
+
 async function loadUpdate(refresh) {
+    try {
+        await readUpdate(refresh);
+    } finally {
+        if (statusRefreshPoll) scheduleUpdatePoll();
+    }
+}
+
+async function readUpdate(refresh) {
     const card = document.getElementById('update-card');
     let data;
     try {
@@ -4395,11 +5224,29 @@ async function loadUpdate(refresh) {
     } catch (err) {
         if (err.status === 404) {
             card.hidden = true;
+        } else if (updateSeen.underWay !== null && serverUnreachable(err)) {
+            // The update restarts the server: it answers again on the new version.
+            updateSeen.restarting = true;
+            showUpdateProgress(updateRestartingLine(updateSeen.underWay));
         } else {
             showToast('Update check failed: ' + err.message, 'error');
         }
         return;
     }
+    if (updateSeen.restarting && updateSeen.current && data.current !== updateSeen.current) {
+        // Back on the new version: load the page again for its new scripts.
+        window.location.reload();
+        return;
+    }
+    if (updateSeen.restarting && data.applying) {
+        // Installed, the restart not begun yet (it follows the answer by a moment).
+        card.hidden = false;
+        showUpdateProgress(updateRestartingLine(updateSeen.underWay));
+        return;
+    }
+    updateSeen.restarting = false;
+    updateSeen.current = data.current;
+    updateSeen.latest = data.latest || null;
     card.hidden = false;
     let summary = 'Running ' + data.current + '. ';
     if (data.error) {
@@ -4420,9 +5267,13 @@ async function loadUpdate(refresh) {
     const manual = data.auto_supported === false ? (data.manual_update || '') : '';
     hint.textContent = data.available && !data.can_apply && !manual ? (data.cannot_apply_reason || '') : '';
     hint.hidden = !hint.textContent;
+    // An update under way (automatic, or asked for here or in another tab) replaces
+    // the button with how far it is.
+    const progress = updateProgressLine(data);
+    updateSeen.underWay = progress ? (updateTarget(data) || '') : null;
     const apply = document.getElementById('update-apply-btn');
     // .btn sets display, which beats the hidden attribute.
-    apply.style.display = data.available && data.can_apply ? '' : 'none';
+    apply.style.display = data.available && data.can_apply && !progress ? '' : 'none';
     apply.disabled = !!data.applying;
     const notes = document.getElementById('update-notes');
     notes.style.display = data.notes_url ? '' : 'none';
@@ -4435,10 +5286,7 @@ async function loadUpdate(refresh) {
     const manualLine = document.getElementById('update-manual');
     manualLine.textContent = manual;
     manualLine.hidden = !manual;
-    const line = updateAutoLine(data.auto_state);
-    const state = document.getElementById('update-auto-state');
-    state.textContent = line;
-    state.hidden = !line;
+    showUpdateProgress(progress || updateAutoLine(data.auto_state));
     const problems = document.getElementById('update-problems');
     problems.replaceChildren();
     for (const p of data.problems || []) {
@@ -4449,15 +5297,65 @@ async function loadUpdate(refresh) {
     }
 }
 
-// One line for the automatic update's state (null: nothing to say).
+// The state line under the summary (null: hidden).
+function showUpdateProgress(line) {
+    const state = document.getElementById('update-auto-state');
+    state.textContent = line || '';
+    state.hidden = !line;
+    if (line && updateSeen.underWay !== null) {
+        document.getElementById('update-apply-btn').style.display = 'none';
+    }
+}
+
+// No answer at all (the server is down for its restart), or a proxy in front of it
+// saying so.
+function serverUnreachable(err) {
+    return !err.status || err.status === 502 || err.status === 503 || err.status === 504;
+}
+
+// The version an update under way installs.
+function updateTarget(data) {
+    const s = data.auto_state;
+    return (s && s.version) || data.latest || '';
+}
+
+function updateRestartingLine(version) {
+    return 'Updating' + (version ? ' to ' + version : '') +
+        ': restarting the server. This page picks up again when it is back.';
+}
+
+// The line for an update under way, or null when none is.
+function updateProgressLine(data) {
+    const s = data.auto_state;
+    const phase = s && data.applying ? s.state : null;
+    const to = 'Updating' + (updateTarget(data) ? ' to ' + updateTarget(data) : '');
+    switch (phase) {
+        case 'waiting': {
+            // The server says what it waits for ("waiting for 2 OCR volume(s) in flight
+            // (this server)"), or only that it waits.
+            const m = /^waiting for (.+)$/.exec((s.message || '').trim());
+            return to + ': waiting for ' + (m ? m[1] + ' to finish' : 'the running volumes and uploads to finish') +
+                '. New OCR work is on hold until then.';
+        }
+        case 'downloading': case 'installing':
+            return to + ': downloading and installing. This can take a few minutes; the server restarts when it is done.';
+        case 'restarting':
+            return updateRestartingLine(updateTarget(data));
+    }
+    if (data.applying) {
+        if (updateSeen.installed) return 'Installed ' + updateSeen.installed + '. Restart the server to finish.';
+        // "Update and restart", in this tab or another one.
+        return to + ': downloading and installing. This can take a few minutes; the server restarts when it is done.';
+    }
+    return null;
+}
+
+// One line for the automatic update's state when none is under way (null: nothing
+// to say).
 function updateAutoLine(s) {
     if (!s) return null;
     const version = s.version ? ' ' + s.version : '';
     switch (s.state) {
-        case 'waiting':
-            return 'Waiting: ' + (s.message || 'for a quiet moment (running volumes and uploads finish first)');
-        case 'downloading': case 'installing': case 'restarting':
-            return 'Updating to' + version + '\u2026' + (s.message ? ' ' + s.message : '');
         case 'updated':
             return 'Updated to' + version + (s.from ? ' (from ' + s.from + ')' : '');
         case 'failed':
@@ -4485,27 +5383,69 @@ async function applyUpdate() {
     if (!confirm('Download and install the update, then restart the server?')) return;
     const apply = document.getElementById('update-apply-btn');
     apply.disabled = true;
+    // The install takes a while (the release is a few GB with its OCR backend): the
+    // card says so meanwhile, and its polling follows the server's own account.
+    updateSeen.underWay = updateSeen.latest || '';
+    showUpdateProgress(updateProgressLine({ applying: true, latest: updateSeen.underWay }));
+    scheduleUpdatePoll();
     try {
         const result = await apiPost('/update/apply', {});
         showToast('Installed ' + result.version + (result.restarting
             ? '; the server is restarting.' : '. Restart the server to finish.'), 'success');
-        if (result.restarting) setTimeout(() => window.location.reload(), 8000);
+        if (result.restarting) {
+            updateSeen.underWay = result.version || '';
+            updateSeen.restarting = true;
+            showUpdateProgress(updateRestartingLine(updateSeen.underWay));
+        } else {
+            updateSeen.installed = result.version || '';
+            loadUpdate(false);
+        }
     } catch (err) {
-        showToast('Update failed: ' + err.message, 'error');
+        if (err.status === 409 && err.payload && err.payload.applying) {
+            // An automatic update (or a click in another tab) got there first.
+            showToast('The update is already being installed.', 'info');
+        } else if (serverUnreachable(err)) {
+            // The answer was lost (a proxy gave up on the long request): the server's
+            // status says how the update went.
+            showToast('Lost contact with the server; showing how the update stands.', 'info');
+        } else {
+            // The server's own words often begin "The update failed: ...".
+            showToast(/^the update failed/i.test(err.message) ? err.message
+                : 'Update failed: ' + err.message, 'error');
+            updateSeen.underWay = null;
+        }
         apply.disabled = false;
+        loadUpdate(false);
+    }
+}
+
+// The card's next read: soon while an update is under way, else at the usual pace.
+function scheduleUpdatePoll() {
+    if (updateTimer) clearTimeout(updateTimer);
+    const busy = updateSeen.underWay !== null || updateSeen.restarting;
+    updateTimer = setTimeout(() => {
+        updateTimer = null;
+        loadUpdate(false);
+    }, busy ? UPDATE_POLL_BUSY_MS : UPDATE_POLL_MS);
+}
+
+function stopUpdatePoll() {
+    if (updateTimer) {
+        clearTimeout(updateTimer);
+        updateTimer = null;
     }
 }
 
 function startStatusRefresh() {
     stopStatusRefresh();
-    statusRefreshTimer = setInterval(loadStatus, 30000);
+    statusRefreshPoll = mokuroPoll(loadStatus, { every: 30000, first: 0, maxEvery: 30000 });
+    scheduleUpdatePoll();
 }
 
 function stopStatusRefresh() {
-    if (statusRefreshTimer) {
-        clearInterval(statusRefreshTimer);
-        statusRefreshTimer = null;
-    }
+    if (statusRefreshPoll) statusRefreshPoll.stop();
+    statusRefreshPoll = null;
+    stopUpdatePoll();
 }
 
 function formatBytes(bytes) {
@@ -4632,6 +5572,9 @@ async function loadDynDNSStatus() {
         // Also load DynDNS settings from main settings
         const settings = await apiGet('/settings');
         if (settings.dyndns) {
+            const startup = document.getElementById('dyndns-enabled');
+            startup.checked = !!settings.dyndns.enabled;
+            startup.disabled = false;
             document.getElementById('dyndns-provider').value = settings.dyndns.provider || 'duckdns';
             document.getElementById('dyndns-domain').value = settings.dyndns.domain || '';
             document.getElementById('dyndns-update-url').value = settings.dyndns.update_url || '';
@@ -4828,7 +5771,7 @@ function auditRowHtml(event) {
     const target = event.target_path || event.target_username || '';
     return `
         <tr data-id="${event.id}">
-            <td>${formatDate(event.created_at ? event.created_at.replace(' ', 'T') + 'Z' : '')}</td>
+            <td data-label="Details" data-label="Target" data-label="Action" data-label="Actor" data-label="Time">${formatDate(event.created_at ? event.created_at.replace(' ', 'T') + 'Z' : '')}</td>
             <td>${event.actor_username ? escapeHtml(event.actor_username) : '-'}</td>
             <td>${escapeHtml(event.action)}</td>
             <td>${target ? escapeHtml(target) : '-'}</td>
@@ -4868,6 +5811,8 @@ async function saveDynDNSSettings() {
         update_url: document.getElementById('dyndns-update-url').value,
         interval: parseInt(document.getElementById('dyndns-interval').value, 10),
     };
+    const startup = document.getElementById('dyndns-enabled');
+    if (!startup.disabled) data.enabled = startup.checked;
     // Only send token if user typed something
     if (tokenInput.value) {
         data.token = tokenInput.value;
@@ -4989,9 +5934,11 @@ function stopMachinePolling() {
 
 function machineGpus(hw) {
     const g = [];
-    if (hw.nvidia_gpus && hw.nvidia_gpus.length) g.push('NVIDIA ' + hw.nvidia_gpus.join(', '));
+    // A name that starts with its vendor ("NVIDIA GeForce …") is not prefixed again.
+    const withVendor = (v, names) => names.map((n) => (String(n).toLowerCase().startsWith(v.toLowerCase() + ' ') ? n : v + ' ' + n)).join(', ');
+    if (hw.nvidia_gpus && hw.nvidia_gpus.length) g.push(withVendor('NVIDIA', hw.nvidia_gpus));
     else if (hw.nvidia_driver) g.push('NVIDIA (driver ' + hw.nvidia_driver + ')');
-    if (hw.amd_gfx && hw.amd_gfx.length) g.push('AMD ' + hw.amd_gfx.join(', '));
+    if (hw.amd_gfx && hw.amd_gfx.length) g.push(withVendor('AMD', hw.amd_gfx));
     if (hw.vulkan_gpus && hw.vulkan_gpus.length) g.push(hw.vulkan_gpus.join(', '));
     return g.join('; ');
 }
@@ -5030,6 +5977,7 @@ function renderMachine(m) {
     const models = document.getElementById('machine-models');
     if (!m.ocr_build) {
         ocr.querySelectorAll('.check, .machine-backend, .connectivity-section__actions, #machine-install').forEach((el) => { el.hidden = true; });
+        document.getElementById('machine-readiness').textContent = 'External processors only';
         document.getElementById('machine-hw').textContent = '-';
         document.getElementById('machine-pack').textContent = 'This build runs no OCR of its own: processors read the volumes.';
         models.hidden = true;
@@ -5043,27 +5991,31 @@ function renderMachine(m) {
     document.getElementById('machine-hw').textContent = (g || 'No GPU found') +
         (hw.container ? ' (in a container: only the GPUs passed in count)' : '');
 
-    // Backend: what is in use, what is installed, what is missing.
+    // Backend: what is in use, what is installed, what is missing. A pack is in use
+    // while this server's OCR worker runs (it starts when there is OCR to do).
     const b = m.backend || {};
     const parts = [];
     // "rocm7.1 for 0.7.0-beta.4": a pack belongs to one release.
     const packSize = (p) => formatBytes(p.size) + ' on disk' + (p.external_size
-        ? ', of which ' + formatBytes(p.external_size) + " came from NVIDIA's CUDA wheels" : '') +
-        (p.removing ? ', removed when the server next starts' : '');
-    const loadedPack = b.loaded && (m.packs || []).find((p) => p.in_use);
+        ? ', of which ' + formatBytes(p.external_size) + " came from NVIDIA's CUDA wheels" : '');
+    const loadedPack = b.loaded && (m.packs || []).find((p) => p.in_use && p.variant === b.loaded.variant);
     if (b.loaded) {
         parts.push('In use: ' + b.loaded.variant + ' for ' + b.loaded.version +
             (loadedPack ? ' (' + packSize(loadedPack) + ')' : ''));
     }
     (m.packs || []).forEach((p) => {
-        if (b.loaded && p.in_use) return;
+        if (p === loadedPack) return;
         parts.push(p.variant + ' for ' + p.version + ' (' + packSize(p) +
-            (p.complete ? '' : ', incomplete') + ')');
+            (p.complete ? '' : ', incomplete') + (p.in_use ? ', in use' : '') + ')');
     });
     if (b.need && b.need.state === 'install') parts.push('Missing: the ' + b.need.variant + ' pack');
     if (b.need && b.need.state === 'off') parts.push('OCR here is off');
     if (b.need && b.need.extra) parts.push('Not installed: the optional ' + b.need.extra.variant + ' pack (' + b.need.extra.text + ')');
     if (!parts.length) parts.push(b.need ? b.need.text : '-');
+    document.getElementById('machine-readiness').textContent = !local.checked ? 'Off'
+        : m.install?.state === 'running' ? 'Installing' : m.install?.state === 'failed'
+            ? 'Installation failed' : b.loaded ? 'Running'
+        : b.need && b.need.state === 'install' ? 'Installation required' : 'Enabled';
     document.getElementById('machine-pack').textContent = parts.join(' · ');
     renderMachineVulkan(m.vulkan);
 
@@ -5089,9 +6041,8 @@ function renderMachine(m) {
     document.getElementById('machine-install-btn').textContent =
         m.install && m.install.state === 'failed' ? 'Retry' : 'Install';
     document.getElementById('machine-reinstall-btn').hidden = running || !(m.packs || []).some((p) => p.removable);
-    // A pack already set to go at the next start offers no second Remove.
     document.getElementById('machine-remove-btn').hidden = running ||
-        !(m.packs || []).some((p) => p.removable && !p.removing);
+        !(m.packs || []).some((p) => p.removable);
     if (running) startMachineInstallPolling();
 
     // Engines and models: what each engine needs on this machine (the models-v1 files
@@ -5110,17 +6061,34 @@ function renderMachine(m) {
         ? '<tr><td>Total</td><td></td><td></td><td>' + formatBytes(t.disk || 0) +
             '</td><td>' + escapeHtml(mm.total_text || '') + '</td></tr>'
         : '';
-    document.getElementById('machine-models-dir').textContent = mm.downloads === false
-        ? 'Downloads are off here (MOKURO_MODELS_DOWNLOAD).' : '';
-    const inUse = (m.packs || []).find((p) => p.in_use) || (m.packs || [])[0];
+    // The models are planned as of now; the compiled packages' devices and the GPU
+    // runtimes are what this server's OCR worker found when it last started (`as_of`:
+    // seconds ago; null before its first start, or once its packs were removed).
+    const asOf = typeof m.as_of === 'number'
+        ? 'Compiled packages and GPU runtimes as this server\'s OCR worker found them when it last started (' +
+            agoShort(Date.now() / 1000 - m.as_of) + ').'
+        : '';
+    // How the last worker ended (`worker_last_exit`: {code, signal, ended, reason} or
+    // null): nothing is said of one that left as told; one that ended by itself
+    // crashed; one this server killed says why.
+    const ended = m.worker_last_exit || null;
+    const status = ended && (ended.signal != null ? 'signal ' + ended.signal
+        : ended.code != null ? 'exit code ' + ended.code : 'exit status unknown');
+    const crashed = !ended || ended.ended === 'left' ? ''
+        : ended.ended === 'killed'
+            ? 'This server stopped its last OCR worker (' + (ended.reason || status) + ').'
+            : 'The last OCR worker stopped unexpectedly (' + status + ').';
+    document.getElementById('machine-models-dir').textContent = [mm.downloads === false
+        ? 'Downloads are off here (MOKURO_MODELS_DOWNLOAD).' : '', asOf, crashed].filter(Boolean).join(' ');
+    const inUse = loadedPack || (m.packs || []).find((p) => p.in_use) || (m.packs || [])[0];
     document.getElementById('machine-models-backend').textContent = inUse
         ? 'Not counted here: the OCR backend (libtorch and its GPU libraries, ' + formatBytes(inUse.size) +
             ') is on the OCR backend card.'
         : 'Not counted here: the OCR backend (libtorch and its GPU libraries), on the OCR backend card.';
 }
 
-// The Vulkan runtimes per GPU: benchmark candidates, or skipped and why
-// (docs/rust-port/VULKAN.md). The benchmark's numbers and winner are on the
+// The Vulkan runtime per GPU on a machine no libtorch pack covers: candidates, or skipped
+// and why (docs/rust-port/VULKAN.md). The benchmark's numbers and winner are on the
 // generations' precision view (`fp32@ncnn` trials).
 function renderMachineVulkan(v) {
     const row = document.getElementById('machine-vulkan-row');
@@ -5132,9 +6100,11 @@ function renderMachineVulkan(v) {
     }
     row.hidden = false;
     const head = document.createElement('div');
-    head.textContent = v.mode === 'pinned'
-        ? 'ocr.backend is vulkan: ' + (v.order || []).join(', ') + ' in that order, no benchmark.'
-        : 'Benchmark candidates beside libtorch (order ' + (v.order || []).join(', ') + ').';
+    head.textContent = !(v.devices || []).length
+        ? 'No GPU is using Vulkan.'
+        : v.mode === 'pinned'
+            ? 'ocr.backend is vulkan: ncnn on every GPU the pack serves.'
+            : 'ncnn on this machine\'s GPUs: no libtorch pack covers any of them.';
     const items = (v.devices || []).map((d) => {
         const div = document.createElement('div');
         const title = document.createElement('strong');
@@ -5173,7 +6143,7 @@ function renderMachineInstall(i) {
 
 function startMachineInstallPolling() {
     if (machinePollTimer) return;
-    machinePollTimer = setInterval(async () => {
+    machinePollTimer = setInterval(async () => { // interval ok: follows an install to its end
         try {
             const r = await apiGet('/ocr/install');
             renderMachineInstall(r.install);
@@ -5218,7 +6188,7 @@ async function saveMachineOcr(backendToo) {
     try {
         const r = await apiPut('/machine/ocr', body);
         const res = r.result || {};
-        machineRestarting = !!res.restarting || /restarts/.test(res.message || '');
+        machineRestarting = !!res.restarting;
         showToast(res.message || res.reason || 'Saved', 'success');
         if (res.restarting) { waitForRestart(); return; }
         loadMachine();
@@ -5287,7 +6257,7 @@ async function machineJob(kind) {
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     if (machineJobTimer) clearInterval(machineJobTimer);
     if (job.state !== 'running') return;
-    machineJobTimer = setInterval(async () => {
+    machineJobTimer = setInterval(async () => { // interval ok: a job's output, read in the background too
         try {
             const j = await apiGet('/machine/jobs/' + job.id + '?from=' + next);
             if (j.output && j.output.length) {
@@ -5317,13 +6287,11 @@ async function loadMachineLog() {
     }
 }
 
-// The running version, at the foot of the panel.
-async function loadVersion() {
-    try {
-        const st = await apiGet('/status');
-        if (!st.version) return;
-        const el = document.getElementById('admin-version');
-        el.textContent = 'Mokuro Bunko ' + st.version;
-        el.hidden = false;
-    } catch (_) { /* no footer */ }
+// The running version, at the foot of the panel (from the `/status` that
+// loadPanelMode reads).
+function showVersion(st) {
+    if (!st || !st.version) return;
+    const el = document.getElementById('admin-version');
+    el.textContent = 'Mokuro Bunko ' + st.version;
+    el.hidden = false;
 }

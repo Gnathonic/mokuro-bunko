@@ -34,6 +34,7 @@
   var $failedList = $("failed-list");
   var $runOrder = $("run-order");
   var $runOrderList = $("run-order-list");
+  var $runOrderWhy = $("run-order-why");
   var $processingHold = $("processing-hold");
   var $processingHoldText = $("processing-hold-text");
   var $heldRows = $("held-rows");
@@ -87,10 +88,7 @@
   // shown the raw errors and hardware names, and only the server can decide
   // who that is.
   function getStatusHeaders() {
-    var headers = {};
-    var token = getSessionAuth();
-    if (token) headers.Authorization = "Bearer " + token;
-    return headers;
+    return window.mokuroAuth ? window.mokuroAuth.headers() : {};
   }
 
   // --- formatting -------------------------------------------------------
@@ -299,6 +297,8 @@
   // the last update, so a stalled engine shows as stalled. With reduced
   // motion there is no extrapolation at all.
 
+  // Only lanes on the page: render() drops those it took off it. Not tick(), which a
+  // hidden page skips while it goes on rendering.
   var live = [];
 
   function track(node, job) {
@@ -405,7 +405,6 @@
 
   function tick() {
     if (document.hidden) return;
-    live = live.filter(function (node) { return node.isConnected; });
     live.forEach(paint);
   }
 
@@ -846,9 +845,8 @@
   // most layers they can be reading at once), whatever the server has to
   // report this second. Between two volumes it reports nothing for their
   // layer -- a volume still starting has delivered no pages -- so a layer a
-  // machine is still holding keeps its last known line, and in the row it
-  // had. A row with nothing to say says so with a dash.
-  var speedRows = [];
+  // machine is still holding keeps its last known line. The lines come in
+  // the order the layers run. A row with nothing to say says so with a dash.
   var speedKnown = {};
 
   function renderSpeed(data) {
@@ -873,17 +871,16 @@
       lines = 0;
     }
     speedKnown = known;
-    var rows = [];
-    for (var i = 0; i < lines; i++) {
-      var had = speedRows[i];
-      rows.push(had != null && had in known ? had : null);
-    }
-    Object.keys(known).forEach(function (name) {
-      if (rows.indexOf(name) >= 0) return;
-      var free = rows.indexOf(null);
-      if (free >= 0) rows[free] = name;
+    // The lines are filled in the order the layers run (`generations`), a layer the
+    // list does not name after them; the number of lines stays.
+    var order = (data.generations || []).map(function (gen) { return gen.name || ""; });
+    var named = Object.keys(known).sort(function (a, b) {
+      var i = order.indexOf(a);
+      var j = order.indexOf(b);
+      return (i < 0 ? order.length : i) - (j < 0 ? order.length : j);
     });
-    speedRows = rows;
+    var rows = [];
+    for (var i = 0; i < lines; i++) rows.push(i < named.length ? named[i] : null);
     reconcile(
       $speedList,
       rows.map(function (name) { return name == null ? null : known[name]; }),
@@ -918,7 +915,7 @@
     setText(
       $processingHoldText,
       "No processor connected since " + clockTime(hold.since) + last +
-      ". The queue is holding until one logs in."
+      ". Processing will resume when a processor connects."
     );
     setHidden($processingHold, false);
   }
@@ -941,8 +938,16 @@
     setHidden($heldRows, lines.length === 0);
   }
 
-  // The configured generations, in the order the worker runs them.
-  function renderRunOrder(generations) {
+  // Why the generations run in the order they do (`run_order` of the status):
+  // `measured` once every model of the preset has a measured speed.
+  function runOrderWhy(why) {
+    if (why === "measured") return "by measured speed";
+    if (why === "waiting") return "as configured until every model has a measured speed, then fastest first";
+    return "as configured";
+  }
+
+  // The generations, in the order the worker runs them, and why.
+  function renderRunOrder(generations, why) {
     var names = (generations || [])
       .map(function (gen) { return gen.name || ""; })
       .filter(Boolean);
@@ -961,6 +966,7 @@
       $runOrderList.dataset.html = html;
       $runOrderList.innerHTML = html;
     }
+    setText($runOrderWhy, names.length > 1 ? "(" + runOrderWhy(why) + ")" : "");
   }
 
   // --- pending -------------------------------------------------------------
@@ -1060,10 +1066,10 @@
     var count = typeof data.pending_count === "number" ? data.pending_count : list.length;
     var compact = level === "minimal";
     setText($pendingOcrCount, String(count));
-    setHidden($pendingOcrEmpty, list.length > 0);
+    setHidden($pendingOcrEmpty, list.length > 0 || !!data.initial_scan);
     setHidden($pendingOcrList, !list.length);
     setHidden($pendingOcrOrder, compact || !list.length);
-    setText($pendingOcrOrder, pendingOrderSentence(data.generations || [], data.queue_order));
+    setText($pendingOcrOrder, pendingOrderSentence(data.generations || [], data.queue_order, data.run_order));
     $pendingOcrList.classList.toggle("pending-compact", compact);
     reconcile(
       $pendingOcrList,
@@ -1080,20 +1086,23 @@
   function renderQueueDone(doneAt) {
     var at = localClock(doneAt);
     setHidden($queueDone, !at);
-    setText($queueDone, at ? "everything done by " + at : "");
+    setText($queueDone, at ? "Estimated finish " + at : "");
   }
 
-  function pendingOrderSentence(generations, order) {
+  function pendingOrderSentence(generations, order, why) {
+    var how = why === "measured" ? "by measured speed (sorted again once one is about a tenth faster than the one just ahead)"
+      : why === "waiting" ? "in their configured order until every one has a measured speed"
+      : "in their configured order";
     if (order === "volume") {
       return (
-        "Next job first. Each volume runs on one machine, its jobs back to back" +
-        (generations.length > 1 ? " through its generations in their configured order" : "") +
+        "Next job first. Each volume usually runs on one machine, its jobs back to back" +
+        (generations.length > 1 ? " through its generations " + how : "") +
         "; volumes start in the order their first job would come, series taking turns, each in reading order."
       );
     }
     return (
       "Next job first." +
-      (generations.length > 1 ? " Generations run in their configured order;" : "") +
+      (generations.length > 1 ? " Among the jobs a machine can run, generations come " + how + ";" : "") +
       " series take turns, each in reading order."
     );
   }
@@ -1380,7 +1389,9 @@
 
   // --- one payload -------------------------------------------------------------
 
+  var initialScan = null;
   function render(data) {
+    initialScan = data.initial_scan || null;
     var newLevel = data.level || "normal";
     if (newLevel !== level) {
       // A level change re-draws from nothing: the shapes differ. It is the
@@ -1394,8 +1405,9 @@
     }
     setHidden($backendLine, !data.backend);
     setText($backend, backendLabel(data.backend) + (data.backend_installing ? " (installing)" : ""));
-    renderRunOrder(data.generations);
+    renderRunOrder(data.generations, data.run_order);
     renderMachines(data);
+    live = live.filter(function (node) { return node.isConnected; });
     renderHeldRows(data.held_rows);
     renderSpeed(data);
     renderPending(data);
@@ -1427,7 +1439,7 @@
     fetch("queue/api/status", { headers: headers, cache: "no-store" })
       .then(function (r) {
         if (r.status === 401) {
-          window.location.href = "login";
+          window.location.href = "login?next=queue";
           return null;
         }
         // The stored login no longer works (a changed password, a removed
@@ -1435,6 +1447,7 @@
         // so. Drop it, so the next poll does not send it again.
         if (r.headers.get("X-Queue-Auth") === "failed") forgetStoredLogin();
         if (r.status === 304) return null;
+        if (r.status === 503) throw new Error("unavailable");
         if (!r.ok) throw new Error("status " + r.status);
         etag = r.headers.get("ETag");
         return r.json();
@@ -1442,8 +1455,21 @@
       .then(function (data) {
         failures = 0;
         if (data) render(data);
+        var message = $("queue-message");
+        message.hidden = !initialScan;
+        if (initialScan) {
+          setText(message, initialScan.stage === "listing"
+            ? "Listing the library. OCR will start automatically once the file list is ready."
+            : "Checking for missing OCR" + (initialScan.total
+              ? " · " + initialScan.done.toLocaleString() + " of " + initialScan.total.toLocaleString() + " volumes"
+              : "…"));
+        }
       })
-      .catch(function () {
+      .catch(function (err) {
+        $("queue-message").hidden = false;
+        $("queue-message").textContent = err.message === "unavailable"
+          ? "OCR is not running. Bunko will check again automatically."
+          : "Couldn’t refresh the queue. Retrying automatically.";
         failures += 1;
       })
       .then(schedule);
@@ -1454,7 +1480,7 @@
   });
 
   function init() {
-    setInterval(tick, TICK_MS);
+    setInterval(tick, TICK_MS); // interval ok: repaint only
     fetch("queue/api/config")
       .then(function (r) { return r.json(); })
       .then(function (cfg) {
@@ -1463,7 +1489,7 @@
       })
       .then(function () {
         if (!queueConfig.public_access && !getSessionAuth()) {
-          window.location.href = "login";
+          window.location.href = "login?next=queue";
           return;
         }
         poll();

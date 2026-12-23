@@ -1,18 +1,26 @@
-//! How released Mokuro Reader (1.10.0 and earlier, "R0") reads sidecar names, for
-//! doctor's reports only. Nothing here decides anything: Bunko reads, writes, governs
-//! and sweeps every name by rule 2 ([`super`]).
+//! How released Mokuro Reader reads sidecar names, for doctor's reports only. Nothing
+//! here decides anything: Bunko reads, writes, governs and sweeps every name by rule 2
+//! ([`super`]).
 //!
-//! R0 is `classifyMokuroSidecar` as v1.10.0 ships it: `.cbz`, `.mokuro` and
+//! Both released rules are `classifyMokuroSidecar` as shipped: `.cbz`, `.mokuro` and
 //! `.mokuro.gz` are matched on the name's Unicode lowercase and cut off the name by
-//! length; stems are compared lowercased, without NFC; a layer id is the lowercased last
-//! segment of the base, matched against `^[a-z0-9-]{1,32}$`. Lowercase joins less than
-//! fold v2 (every pair it joins, the fold joins), so R0 attributes a subset of what
-//! rule 2 does, with one exception: archives `A` and `B` where `B`'s stem folds like
-//! `A`'s stem plus `.<id>` but does not lowercase like it (an NFD `Cafe\u{301}.fix.cbz`
-//! beside `Café.cbz`): R0 shows `Café.fix.mokuro` as `A`'s layer `fix`, rule 2 as `B`'s
-//! primary ([`DiffKind::Misread`]). Every other difference is a file rule 2 attributes
-//! and R0 does not see at all ([`DiffKind::Unseen`]: `STRASSE.mokuro` beside
+//! length, and a layer id is the last segment of the base, matched against
+//! `^[a-z0-9-]{1,32}$`. They differ in two things ([`Released`]):
+//!
+//! - 1.10.0 and earlier ("R0") compare stems lowercased, without NFC, and lowercase the
+//!   id;
+//! - 1.11 and 1.12 (sidecar names rule 1) compare stems NFC, then lowercased, and take
+//!   the id as written (`V.EDIT.mokuro` is no volume's file).
+//!
+//! Each joins less than fold v2 (every pair they join, the fold joins), so they attribute
+//! a subset of what rule 2 does, with one exception: archives `A` and `B` where `B`'s
+//! stem folds like `A`'s stem plus `.<id>` but does not compare like it (`STRASSE.fix.cbz`
+//! beside `Straße.cbz`): they show `Straße.fix.mokuro` as `A`'s layer `fix`, rule 2 as
+//! `B`'s primary ([`DiffKind::Misread`]). Every other difference is a file rule 2
+//! attributes and they do not see at all ([`DiffKind::Unseen`]: `STRASSE.mokuro` beside
 //! `Straße.cbz`).
+
+use unicode_normalization::UnicodeNormalization;
 
 use super::{Folder, SidecarClass, classify, fold};
 
@@ -56,7 +64,7 @@ fn cut_utf16(raw: &str, units: usize) -> Option<&str> {
     (left == 0).then_some("")
 }
 
-fn r0_mokuro(name: &str) -> Option<(&str, bool)> {
+fn released_mokuro(name: &str) -> Option<(&str, bool)> {
     let lower = name.to_lowercase();
     if lower.ends_with(".mokuro.gz") {
         return cut_utf16(name, 10).map(|base| (base, true));
@@ -67,7 +75,7 @@ fn r0_mokuro(name: &str) -> Option<(&str, bool)> {
     None
 }
 
-fn r0_cbz_stem(name: &str) -> Option<&str> {
+fn released_cbz_stem(name: &str) -> Option<&str> {
     if name.to_lowercase().ends_with(".cbz") {
         cut_utf16(name, 4)
     } else {
@@ -75,49 +83,80 @@ fn r0_cbz_stem(name: &str) -> Option<&str> {
     }
 }
 
-fn is_r0_layer_id(id: &str) -> bool {
+fn is_released_layer_id(id: &str) -> bool {
     (1..=32).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// How Mokuro Reader 1.10.0 reads the `.mokuro` name `name` in a folder whose listed
-/// files are `names`. R0 pairs by lowercased stem alone; where several listed archives
-/// lowercase alike, the one spelled exactly like the stem, else the smallest, stands
-/// for them.
-pub fn r0_classify<'a>(name: &str, names: &[&'a str]) -> Reading<'a> {
-    let archives: Vec<(&'a str, &'a str, String)> = names
-        .iter()
-        .filter_map(|&n| r0_cbz_stem(n).map(|stem| (n, stem, stem.to_lowercase())))
-        .collect();
-    let pick = |stem: &str| -> Option<&'a str> {
-        let lower = stem.to_lowercase();
-        let found: Vec<&(&'a str, &'a str, String)> =
-            archives.iter().filter(|(_, _, l)| *l == lower).collect();
-        found
+/// The name rule a released Mokuro Reader pairs files by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    /// 1.10.0 and earlier.
+    R0,
+    /// 1.11 and 1.12: sidecar names rule 1.
+    Rule1,
+}
+
+/// The listed archives as a released reader compares them: name, stem, compared stem.
+type Archives<'a> = Vec<(&'a str, &'a str, String)>;
+
+impl Released {
+    /// A stem as this reader compares it.
+    fn compared(self, stem: &str) -> String {
+        match self {
+            Released::R0 => stem.to_lowercase(),
+            Released::Rule1 => stem.nfc().collect::<String>().to_lowercase(),
+        }
+    }
+
+    fn archives<'a>(self, names: &[&'a str]) -> Archives<'a> {
+        names
             .iter()
-            .find(|(_, raw, _)| *raw == stem)
-            .or_else(|| found.iter().min())
-            .map(|(archive, _, _)| *archive)
-    };
-    let Some((base, _)) = r0_mokuro(name) else {
-        return Reading::Orphan;
-    };
-    if let Some(archive) = pick(base) {
-        return Reading::Primary { archive };
+            .filter_map(|&n| released_cbz_stem(n).map(|stem| (n, stem, self.compared(stem))))
+            .collect()
     }
-    let Some(dot) = base.rfind('.').filter(|&dot| dot > 0) else {
-        return Reading::Orphan;
-    };
-    let id = base[dot + 1..].to_lowercase();
-    if !is_r0_layer_id(&id) {
-        return Reading::Orphan;
+
+    /// How this reader reads the `.mokuro` name `name` beside `archives`. Where several
+    /// of them compare alike, the one spelled exactly like the stem, else the smallest,
+    /// stands for them.
+    fn reads<'a>(self, name: &str, archives: &Archives<'a>) -> Reading<'a> {
+        let pick = |stem: &str| -> Option<&'a str> {
+            let wanted = self.compared(stem);
+            let found = || archives.iter().filter(|(_, _, c)| *c == wanted);
+            found()
+                .find(|(_, raw, _)| *raw == stem)
+                .or_else(|| found().min())
+                .map(|(archive, _, _)| *archive)
+        };
+        let Some((base, _)) = released_mokuro(name) else {
+            return Reading::Orphan;
+        };
+        if let Some(archive) = pick(base) {
+            return Reading::Primary { archive };
+        }
+        let Some(dot) = base.rfind('.').filter(|&dot| dot > 0) else {
+            return Reading::Orphan;
+        };
+        let id = match self {
+            Released::R0 => base[dot + 1..].to_lowercase(),
+            Released::Rule1 => base[dot + 1..].to_string(),
+        };
+        if !is_released_layer_id(&id) {
+            return Reading::Orphan;
+        }
+        match pick(&base[..dot]) {
+            Some(archive) => Reading::Layer { archive, id },
+            None => Reading::Orphan,
+        }
     }
-    match pick(&base[..dot]) {
-        Some(archive) => Reading::Layer { archive, id },
-        None => Reading::Orphan,
-    }
+}
+
+/// How a released reader reads the `.mokuro` name `name` in a folder whose listed files
+/// are `names`.
+pub fn released_reading<'a>(rule: Released, name: &str, names: &[&'a str]) -> Reading<'a> {
+    rule.reads(name, &rule.archives(names))
 }
 
 /// How rule 2 reads the `.mokuro` name `name` of `folder`, the archive as it is shown
@@ -141,11 +180,11 @@ pub fn rule2_reading<'a>(name: &str, folder: &Folder<'a>) -> Reading<'a> {
 /// How a released reader's view of a name differs from rule 2's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffKind {
-    /// Rule 2 attributes the file; R0 calls it an orphan. Harmless: R0 just does not
-    /// show it (respelling the file as its archive is spelled makes it visible).
+    /// Rule 2 attributes the file; the reader calls it an orphan. Harmless: it just does
+    /// not show it (respelling the file as its archive is spelled makes it visible).
     Unseen,
-    /// R0 shows the file as a layer of one archive, rule 2 as the primary of another
-    /// (a crafted or hand-made nested archive). Renaming that archive clears it.
+    /// The reader shows the file as a layer of one archive, rule 2 as the primary of
+    /// another (a crafted or hand-made nested archive). Renaming that archive clears it.
     Misread,
 }
 
@@ -154,12 +193,14 @@ pub enum DiffKind {
 pub struct LegacyDiff<'a> {
     pub name: &'a str,
     pub rule2: Reading<'a>,
-    pub r0: Reading<'a>,
+    pub released: Reading<'a>,
+    /// The releases that read it so (`1.12 and earlier`).
+    pub readers: &'static str,
 }
 
 impl LegacyDiff<'_> {
     pub fn kind(&self) -> DiffKind {
-        if self.r0 == Reading::Orphan {
+        if self.released == Reading::Orphan {
             DiffKind::Unseen
         } else {
             DiffKind::Misread
@@ -167,57 +208,101 @@ impl LegacyDiff<'_> {
     }
 }
 
-/// Every listed `.mokuro` of a folder whose listed files are `names` that Mokuro Reader
-/// 1.10.0 reads otherwise than rule 2, in listing order (doctor: "Released readers read
-/// these differently").
-pub fn r0_differences<'a>(names: &[&'a str]) -> Vec<LegacyDiff<'a>> {
+/// Every listed `.mokuro` of a folder whose listed files are `names` that a released
+/// Mokuro Reader reads otherwise than rule 2, in listing order, once for all of them or
+/// once for each way they read it (doctor: "Released readers read these differently").
+pub fn released_differences<'a>(names: &[&'a str]) -> Vec<LegacyDiff<'a>> {
     let folder = Folder::new(names);
-    names
-        .iter()
-        .filter(|n| r0_mokuro(n).is_some() || super::split_mokuro(n).is_some())
-        .filter_map(|&name| {
-            let rule2 = rule2_reading(name, &folder);
-            let r0 = r0_classify(name, names);
-            (!rule2.agrees(&r0)).then_some(LegacyDiff { name, rule2, r0 })
-        })
-        .collect()
+    let (r0, rule1) = (Released::R0, Released::Rule1);
+    let (r0_archives, rule1_archives) = (r0.archives(names), rule1.archives(names));
+    let mut out = Vec::new();
+    for &name in names {
+        if released_mokuro(name).is_none() && super::split_mokuro(name).is_none() {
+            continue;
+        }
+        let rule2 = rule2_reading(name, &folder);
+        let by_r0 = r0.reads(name, &r0_archives);
+        let by_rule1 = rule1.reads(name, &rule1_archives);
+        let read = if by_r0 == by_rule1 {
+            vec![(by_r0, "1.12 and earlier")]
+        } else {
+            vec![(by_rule1, "1.11 and 1.12"), (by_r0, "1.10 and earlier")]
+        };
+        for (released, readers) in read {
+            if !rule2.agrees(&released) {
+                out.push(LegacyDiff {
+                    name,
+                    rule2: rule2.clone(),
+                    released,
+                    readers,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn r0<'a>(name: &str, names: &[&'a str]) -> Reading<'a> {
+        released_reading(Released::R0, name, names)
+    }
+
+    /// Mokuro Reader 1.11 and 1.12: stems NFC then lowercased, ids as written.
+    #[test]
+    fn rule_1_reads_as_released_readers_do() {
+        let read = |name, names| released_reading(Released::Rule1, name, names);
+        let v: &[&str] = &["V.cbz"];
+        let layer = |id: &str| Reading::Layer {
+            archive: "V.cbz",
+            id: id.into(),
+        };
+        assert_eq!(read("v.MOKURO", v), Reading::Primary { archive: "V.cbz" });
+        assert_eq!(read("v.gcv.mokuro.gz", v), layer("gcv"));
+        assert_eq!(read("V.5.mokuro", v), layer("5"));
+        assert_eq!(read("V.GCV.mokuro", v), Reading::Orphan);
+        assert_eq!(
+            read("Cafe\u{301}.mokuro", &["Caf\u{e9}.cbz"]),
+            Reading::Primary {
+                archive: "Caf\u{e9}.cbz"
+            }
+        );
+        assert_eq!(
+            read("STRASSE.mokuro", &["Stra\u{df}e.cbz"]),
+            Reading::Orphan
+        );
+    }
+
     #[test]
     fn r0_reads_as_released_readers_do() {
         let v = ["Vol 1.cbz"];
         assert_eq!(
-            r0_classify("Vol 1.MOKURO", &v),
+            r0("Vol 1.MOKURO", &v),
             Reading::Primary {
                 archive: "Vol 1.cbz"
             }
         );
         // 1.10.0 lowercases ids, as rule 2 folds them.
         assert_eq!(
-            r0_classify("Vol 1.EDIT.mokuro", &v),
+            r0("Vol 1.EDIT.mokuro", &v),
             Reading::Layer {
                 archive: "Vol 1.cbz",
                 id: "edit".into()
             }
         );
-        assert_eq!(r0_classify("Vol 1.Bad_Id.mokuro", &v), Reading::Orphan);
-        assert_eq!(r0_classify(".x.mokuro", &[".cbz"]), Reading::Orphan);
+        assert_eq!(r0("Vol 1.Bad_Id.mokuro", &v), Reading::Orphan);
+        assert_eq!(r0(".x.mokuro", &[".cbz"]), Reading::Orphan);
         // No NFC, no full case folding.
+        assert_eq!(r0("STRASSE.mokuro", &["Stra\u{df}e.cbz"]), Reading::Orphan);
         assert_eq!(
-            r0_classify("STRASSE.mokuro", &["Stra\u{df}e.cbz"]),
-            Reading::Orphan
-        );
-        assert_eq!(
-            r0_classify("Cafe\u{301}.mokuro", &["Caf\u{e9}.cbz"]),
+            r0("Cafe\u{301}.mokuro", &["Caf\u{e9}.cbz"]),
             Reading::Orphan
         );
         // A suffix only its Unicode lowercase shows (a Kelvin sign) is still one.
         assert_eq!(
-            r0_classify("V.mo\u{212A}uro", &["V.cbz"]),
+            r0("V.mo\u{212A}uro", &["V.cbz"]),
             Reading::Primary { archive: "V.cbz" }
         );
     }
@@ -233,13 +318,17 @@ mod tests {
             "V.mokuro",
             "V.EDIT.mokuro",
         ];
-        let diffs = r0_differences(&listing);
-        let got: Vec<(&str, DiffKind)> = diffs.iter().map(|d| (d.name, d.kind())).collect();
+        let diffs = released_differences(&listing);
+        let got: Vec<(&str, DiffKind, &str)> = diffs
+            .iter()
+            .map(|d| (d.name, d.kind(), d.readers))
+            .collect();
         assert_eq!(
             got,
             [
-                ("STRASSE.mokuro", DiffKind::Unseen),
-                ("Cafe\u{301}.mokuro", DiffKind::Unseen),
+                ("STRASSE.mokuro", DiffKind::Unseen, "1.12 and earlier"),
+                ("Cafe\u{301}.mokuro", DiffKind::Unseen, "1.10 and earlier"),
+                ("V.EDIT.mokuro", DiffKind::Unseen, "1.11 and 1.12"),
             ]
         );
         // A crafted nested archive: 1.10.0 shows its main as the other's layer.
@@ -248,11 +337,14 @@ mod tests {
             "Cafe\u{301}.fix.cbz",
             "Caf\u{e9}.fix.mokuro",
         ];
-        let diffs = r0_differences(&listing);
+        let diffs = released_differences(&listing);
         assert_eq!(diffs.len(), 1);
-        assert_eq!(diffs[0].kind(), DiffKind::Misread);
         assert_eq!(
-            diffs[0].r0,
+            (diffs[0].kind(), diffs[0].readers),
+            (DiffKind::Misread, "1.10 and earlier")
+        );
+        assert_eq!(
+            diffs[0].released,
             Reading::Layer {
                 archive: "Caf\u{e9}.cbz",
                 id: "fix".into()
@@ -266,9 +358,9 @@ mod tests {
         );
     }
 
-    /// Whenever R0 attributes a file to an archive, rule 2 attributes it to the same
+    /// Whenever a released reader attributes a file to an archive, rule 2 attributes it to the same
     /// archive (or its fold group), but for the documented nested pair, which
-    /// [`r0_differences`] reports as misread.
+    /// [`released_differences`] reports as misread.
     #[test]
     fn rule_2_attributes_everything_released_readers_do() {
         let stems = [
@@ -298,36 +390,38 @@ mod tests {
             for b in &archives[i..] {
                 for file in &files {
                     let listing = [a.as_str(), b.as_str(), file.as_str()];
-                    let r0 = r0_classify(file, &listing);
-                    if r0 == Reading::Orphan {
-                        continue;
+                    for rule in [Released::R0, Released::Rule1] {
+                        let released = released_reading(rule, file, &listing);
+                        if released == Reading::Orphan {
+                            continue;
+                        }
+                        checked += 1;
+                        let rule2 = rule2_reading(file, &Folder::new(&listing));
+                        if rule2.agrees(&released) {
+                            continue;
+                        }
+                        let (Reading::Layer { archive, id }, Reading::Primary { archive: nested }) =
+                            (&released, &rule2)
+                        else {
+                            panic!("{file:?} in {listing:?}: {rule:?} {released:?}, {rule2:?}");
+                        };
+                        // `B`'s stem folds like `A`'s plus the id, and like the file's
+                        // base, but does not compare like the file's base.
+                        let base = super::super::cbz_stem(archive).unwrap();
+                        let nested = super::super::cbz_stem(nested).unwrap();
+                        let (file_base, _) = released_mokuro(file).unwrap();
+                        assert_eq!(fold(nested), format!("{}.{id}", fold(base)));
+                        assert_eq!(fold(nested), fold(file_base));
+                        assert_ne!(rule.compared(nested), rule.compared(file_base));
+                        assert!(released_differences(&listing).iter().any(|d| {
+                            d.name == file
+                                && d.kind() == DiffKind::Misread
+                                && d.released == released
+                        }));
                     }
-                    checked += 1;
-                    let rule2 = rule2_reading(file, &Folder::new(&listing));
-                    if rule2.agrees(&r0) {
-                        continue;
-                    }
-                    let (Reading::Layer { archive, id }, Reading::Primary { archive: nested }) =
-                        (&r0, &rule2)
-                    else {
-                        panic!("{file:?} in {listing:?}: R0 {r0:?}, rule 2 {rule2:?}");
-                    };
-                    // `B`'s stem folds like `A`'s plus the id, and like the file's base,
-                    // but does not lowercase like the file's base.
-                    let base = super::super::cbz_stem(archive).unwrap();
-                    let nested = super::super::cbz_stem(nested).unwrap();
-                    let (file_base, _) = r0_mokuro(file).unwrap();
-                    assert_eq!(fold(nested), format!("{}.{id}", fold(base)));
-                    assert_eq!(fold(nested), fold(file_base));
-                    assert_ne!(nested.to_lowercase(), file_base.to_lowercase());
-                    assert!(
-                        r0_differences(&listing)
-                            .iter()
-                            .any(|d| d.name == file && d.kind() == DiffKind::Misread)
-                    );
                 }
             }
         }
-        assert!(checked > 1000, "{checked}");
+        assert!(checked > 2000, "{checked}");
     }
 }

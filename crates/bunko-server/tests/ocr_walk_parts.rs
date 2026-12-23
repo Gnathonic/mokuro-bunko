@@ -74,3 +74,22 @@ fn a_part_of_an_outdated_walk_is_dropped() {
     });
     assert!(h.s.owed.volumes.is_empty());
 }
+
+#[test]
+fn waiting_for_a_listing_answers_status_then_starts_ocr_without_a_poll() {
+    let mut h = harness(vec![primary()]);
+    h.s.waiting_for_library = true;
+    h.at(0.0);
+    h.add("A/V1.cbz", 2);
+    let mut processor = h.connect("box", 1);
+    h.s.handle(Msg::Tick);
+    assert_eq!(h.s.raw_status()["initial_scan"]["stage"], "listing");
+    assert_eq!(h.s.walks, 0);
+    assert!(volumes(&processor.drain()).is_empty());
+    h.s.handle(Msg::LibraryReady);
+    assert_eq!(h.s.walks, 1);
+    assert!(!h.s.raw_status().contains_key("initial_scan"));
+    assert_eq!(volumes(&processor.drain()).len(), 1);
+    h.s.handle(Msg::LibraryReady);
+    assert_eq!(h.s.walks, 1);
+}

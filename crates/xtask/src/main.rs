@@ -5,6 +5,7 @@
 //! cargo run -p xtask -- manifest --version 0.7.0 --dir dist
 //! cargo run -p xtask -- sign dist/release.json --key ~/.config/mokuro-bunko-release/signing.key
 //! cargo run -p xtask -- verify dist/release.json --dir dist
+//! cargo run -p xtask -- web-pack --out dist
 //! ```
 
 mod archive;
@@ -16,11 +17,13 @@ mod manifest;
 mod names;
 mod notes;
 mod sign;
+mod suite;
 mod torch_pack;
 mod torch_specs;
 mod util;
 mod vcredist;
 mod vulkan_pack;
+mod web_pack;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -55,10 +58,15 @@ enum Cmd {
     /// Build an OCR backend pack (libtorch runtime + libbunko_torch + pack.json) as a
     /// `.tar.zst` for `install-ocr` and the Docker images.
     TorchPack(torch_pack::TorchPackArgs),
-    /// Build the Vulkan backend pack (ncnn + ONNX Runtime WebGPU, docs/rust-port/VULKAN.md).
+    /// Build the Vulkan backend pack (ncnn, docs/rust-port/VULKAN.md).
     VulkanPack(vulkan_pack::VulkanPackArgs),
+    /// Build the browser OCR package Mokuro Reader vendors (crates/bunko-web):
+    /// `bunko-web-<ver>.tar.gz`.
+    WebPack(web_pack::WebPackArgs),
     /// The cross-party test rig: performance and interop suites against a real server.
     Interop(interop::InteropArgs),
+    /// Run the test suite against its time limits (`suite install`, `suite setup`).
+    Suite(suite::SuiteArgs),
 }
 
 #[derive(clap::Args)]
@@ -78,6 +86,9 @@ struct LicensesArgs {
     /// Without the restricted-licence models (as `dist --permissive-models`).
     #[arg(long)]
     permissive_models: bool,
+    /// With Bunko's window, `mokuro-bunko-window` (as `dist --window`).
+    #[arg(long)]
+    window: bool,
 }
 
 fn main() -> Result<()> {
@@ -92,7 +103,9 @@ fn main() -> Result<()> {
         Cmd::DockerContext(a) => docker::run(&a),
         Cmd::TorchPack(a) => torch_pack::run(&a).map(drop),
         Cmd::VulkanPack(a) => vulkan_pack::run(&a).map(drop),
+        Cmd::WebPack(a) => web_pack::run(&a).map(drop),
         Cmd::Interop(a) => interop::run(&a),
+        Cmd::Suite(a) => suite::run(&a),
     }
 }
 
@@ -106,7 +119,7 @@ fn licenses_cmd(a: &LicensesArgs) -> Result<()> {
     build.no_tray = a.no_tray;
     build.permissive_models = a.permissive_models;
     let version = util::workspace_version(&root)?;
-    let report = licenses::collect(&root, &build, &version, &[])?;
+    let report = licenses::collect(&root, &build, &version, &[], a.window)?;
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     for c in &report.components {
         *counts.entry(c.license.as_str()).or_default() += 1;

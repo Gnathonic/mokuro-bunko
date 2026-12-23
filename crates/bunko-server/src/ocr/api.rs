@@ -16,6 +16,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_
 use axum::extract::{FromRef, Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
+use bunko_core::BodyStalled;
 use bunko_proto::{
     ACCOUNT_RECHECK_SECONDS, Event, HEADER_RESULT_NAME, HEADER_RESULT_SHA256, HEARTBEAT_SECONDS,
     MAX_REGISTER_BODY_BYTES, MAX_RESULT_BYTES, Op, SILENCE_SECONDS, valid_id,
@@ -107,7 +108,7 @@ fn processor_of(ocr: &OcrControl, ctx: &RequestCtx) -> Result<String, Response> 
 async fn stamp_of_account(ocr: &OcrControl, username: &str) -> Option<String> {
     let db = ocr.db()?.clone();
     let u = username.to_string();
-    tokio::task::spawn_blocking(move || db.processor_account_stamp(&u).ok().flatten())
+    bunko_core::mem::spawn_blocking(move || db.processor_account_stamp(&u).ok().flatten())
         .await
         .ok()
         .flatten()
@@ -135,6 +136,7 @@ async fn register(State(ocr): State<OcrControl>, ctx: RequestCtx, req: Request) 
     }
     let body = match axum::body::to_bytes(req.into_body(), MAX_REGISTER_BODY_BYTES).await {
         Ok(b) => b,
+        Err(e) if BodyStalled::caused(&e) => return error(408, "the registration stalled"),
         Err(_) => return error(400, "registration body too large"),
     };
     if body.is_empty() {
@@ -174,8 +176,9 @@ async fn register(State(ocr): State<OcrControl>, ctx: RequestCtx, req: Request) 
 /// the socket, as for its registration, because a library busy with a large queue
 /// answers late; [`OcrControl::ask`]'s 30 s would refuse it first, and a refused
 /// processor registers again, which only adds to the scheduler's queue. Just under 90 s,
-/// so the refusal still reaches a processor that waits that long.
-const SOCKET_PRECHECK_WAIT: Duration = Duration::from_secs(85);
+/// so the refusal still reaches a processor that waits that long. The default of
+/// [`super::Waits::socket_precheck`].
+pub const SOCKET_PRECHECK_WAIT: Duration = Duration::from_secs(85);
 
 /// What the socket needs to know before upgrading.
 enum Precheck {
@@ -196,8 +199,10 @@ async fn socket(
     };
     let user2 = username.clone();
     let pid2 = pid.clone();
+    // SOCKET_PRECHECK_WAIT unless a test shortened it.
+    let wait = ocr.waits().socket_precheck;
     let check = ocr
-        .ask_with_deadline(SOCKET_PRECHECK_WAIT, move |s| match s.machines.get(&pid2) {
+        .ask_with_deadline(wait, move |s| match s.machines.get(&pid2) {
             None => Precheck::Refused(404, "No such processor"),
             Some(m) if m.local || m.username.as_deref() != Some(user2.as_str()) => {
                 Precheck::Refused(403, "Not your processor")
@@ -544,6 +549,11 @@ async fn result_upload(
             Ok(c) => c,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&part).await;
+                // The listener's own limit is as long as the one above, and may be the
+                // first seen: the same answer, which the processor tries again after.
+                if BodyStalled::caused(&e) {
+                    return error(408, "the upload stalled");
+                }
                 return error(400, format!("the upload was cut short: {e}"));
             }
         };

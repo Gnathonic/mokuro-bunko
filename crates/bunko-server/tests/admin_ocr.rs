@@ -41,7 +41,11 @@ async fn no_ocr_generations_payload_and_catalog() {
             "catalog",
             "processors",
             "local_processing",
-            "autobench"
+            "autobench",
+            "preset",
+            "preset_catalog",
+            "layer_rates",
+            "run_order"
         ]
     );
     assert_eq!(body["local_processing"], false);
@@ -258,7 +262,7 @@ async fn generations_put_validates_saves_and_round_trips() {
         .await;
     assert_eq!(
         r.json(),
-        json!({"error": "generations is required (a list of rows, in run order)", "row": null, "field": null})
+        json!({"error": "generations is required (a list of rows, in their configured order)", "row": null, "field": null})
     );
     let r = h
         .raw(

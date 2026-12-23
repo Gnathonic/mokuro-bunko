@@ -426,7 +426,7 @@ impl Reading {
             let a2 = a.clone();
             let (u, r) = (username.clone(), rel.clone());
             let started = Instant::now();
-            let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = bunko_core::mem::spawn_blocking(move || {
                 read_file(&a2, &u, &r, at_ms, crate::analytics::now_ms())
             })
             .await

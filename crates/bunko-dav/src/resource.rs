@@ -11,6 +11,10 @@ use bunko_core::sidecar_names::{self, SidecarClass};
 use crate::paths::{self, READER_ROOT, Target};
 use crate::personal::{self, PersonalFile};
 
+/// Largest unix second representable as a 4-digit-year HTTP date
+/// (`Fri, 31 Dec 9999 23:59:59 GMT`).
+pub const MAX_HTTP_DATE_SECS: i64 = 253_402_300_799;
+
 /// A stat snapshot: everything the properties and validators need.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stat {
@@ -37,9 +41,13 @@ impl Stat {
         }
     }
 
-    /// Python's float `st_mtime` (`sec + nsec * 1e-9`).
+    /// Python's float `st_mtime` (`sec + nsec * 1e-9`), clamped at [`MAX_HTTP_DATE_SECS`]
+    /// so far-future mtimes (and `9999-12-31 23:59:59` plus a fraction that rounds into
+    /// year 10000) produce the same clamped instant for ETag and
+    /// `getlastmodified` / `Last-Modified`.
     pub fn mtime_f64(&self) -> f64 {
-        self.mtime_secs as f64 + self.mtime_nanos as f64 * 1e-9
+        let raw = self.mtime_secs as f64 + self.mtime_nanos as f64 * 1e-9;
+        raw.min(MAX_HTTP_DATE_SECS as f64)
     }
 
     /// `int(st_mtime)`, the second WsgiDAV compares HTTP dates against.
@@ -72,15 +80,21 @@ pub fn strong_file_etag(meta: &Meta) -> String {
 fn split_time(t: Option<SystemTime>) -> (i64, u32) {
     match t {
         Some(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Ok(d) => (
+                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                d.subsec_nanos(),
+            ),
             Err(e) => {
                 // Before 1970: Python's float is still sec + frac.
                 let d = e.duration();
-                let secs = -(d.as_secs() as i64);
+                let secs = i64::try_from(d.as_secs())
+                    .ok()
+                    .and_then(i64::checked_neg)
+                    .unwrap_or(i64::MIN);
                 if d.subsec_nanos() == 0 {
                     (secs, 0)
                 } else {
-                    (secs - 1, 1_000_000_000 - d.subsec_nanos())
+                    (secs.saturating_sub(1), 1_000_000_000 - d.subsec_nanos())
                 }
             }
         },
@@ -88,30 +102,69 @@ fn split_time(t: Option<SystemTime>) -> (i64, u32) {
     }
 }
 
+const HTTP_WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const HTTP_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Append RFC 1123 GMT (`Thu, 01 Oct 2026 18:10:08 GMT`) of a unix second directly to `out`.
+///
+/// Timestamps before the Unix epoch clamp to `Thu, 01 Jan 1970 00:00:00 GMT` and timestamps
+/// past year 9999 clamp to `Fri, 31 Dec 9999 23:59:59 GMT` ([`MAX_HTTP_DATE_SECS`]).
+pub fn push_http_date(out: &mut String, secs: i64) {
+    use std::fmt::Write as _;
+    let clamped = secs.clamp(0, MAX_HTTP_DATE_SECS);
+    match time::OffsetDateTime::from_unix_timestamp(clamped) {
+        Ok(t) => {
+            let wd = HTTP_WEEKDAYS[t.weekday().number_days_from_monday() as usize];
+            let mon = HTTP_MONTHS[(u8::from(t.month()) - 1) as usize];
+            let _ = write!(
+                out,
+                "{wd}, {:02} {mon} {:04} {:02}:{:02}:{:02} GMT",
+                t.day(),
+                t.year(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            );
+        }
+        Err(_) => out.push_str("Fri, 31 Dec 9999 23:59:59 GMT"),
+    }
+}
+
 /// RFC 1123 GMT (`Thu, 01 Oct 2026 18:10:08 GMT`) of a unix second.
 pub fn http_date(secs: i64) -> String {
-    let t = if secs >= 0 {
-        UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
-    } else {
-        UNIX_EPOCH
-    };
-    httpdate::fmt_http_date(t)
+    let mut out = String::with_capacity(29);
+    push_http_date(&mut out, secs);
+    out
+}
+
+/// Append `%Y-%m-%dT%H:%M:%SZ` UTC directly to `out`.
+pub fn push_rfc3339(out: &mut String, secs: i64) {
+    use std::fmt::Write as _;
+    match time::OffsetDateTime::from_unix_timestamp(secs) {
+        Ok(t) => {
+            let _ = write!(
+                out,
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                t.year(),
+                u8::from(t.month()),
+                t.day(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            );
+        }
+        Err(_) => out.push_str("1970-01-01T00:00:00Z"),
+    }
 }
 
 /// `%Y-%m-%dT%H:%M:%SZ` UTC (WsgiDAV `get_rfc3339_time`).
+#[cfg(test)]
 pub fn rfc3339(secs: i64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(secs) {
-        Ok(t) => format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            t.year(),
-            u8::from(t.month()),
-            t.day(),
-            t.hour(),
-            t.minute(),
-            t.second()
-        ),
-        Err(_) => "1970-01-01T00:00:00Z".to_string(),
-    }
+    let mut out = String::with_capacity(20);
+    push_rfc3339(&mut out, secs);
+    out
 }
 
 pub fn now_secs() -> i64 {
@@ -123,21 +176,27 @@ pub fn now_secs() -> i64 {
 
 /// Content type of a file by name (0.5.2 `get_content_type`).
 pub fn content_type(name: &str) -> &'static str {
-    let lower = name.to_lowercase();
-    if lower.ends_with(".json.gz") || lower.ends_with(".mokuro.gz") {
-        return "application/gzip";
-    }
-    match paths::py_suffix(&lower) {
-        ".cbz" => "application/vnd.comicbook+zip",
-        ".cbr" => "application/vnd.comicbook-rar",
-        ".zip" => "application/zip",
-        ".gz" => "application/gzip",
-        ".json" => "application/json",
-        ".jpg" | ".jpeg" => "image/jpeg",
-        ".png" => "image/png",
-        ".gif" => "image/gif",
-        ".webp" => "image/webp",
-        _ => "application/octet-stream",
+    let suffix = paths::py_suffix(name);
+    if suffix.eq_ignore_ascii_case(".cbz") {
+        "application/vnd.comicbook+zip"
+    } else if suffix.eq_ignore_ascii_case(".cbr") {
+        "application/vnd.comicbook-rar"
+    } else if suffix.eq_ignore_ascii_case(".zip") {
+        "application/zip"
+    } else if suffix.eq_ignore_ascii_case(".gz") {
+        "application/gzip"
+    } else if suffix.eq_ignore_ascii_case(".json") {
+        "application/json"
+    } else if suffix.eq_ignore_ascii_case(".jpg") || suffix.eq_ignore_ascii_case(".jpeg") {
+        "image/jpeg"
+    } else if suffix.eq_ignore_ascii_case(".png") {
+        "image/png"
+    } else if suffix.eq_ignore_ascii_case(".gif") {
+        "image/gif"
+    } else if suffix.eq_ignore_ascii_case(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -312,14 +371,39 @@ impl Roots {
         if base == self.library {
             return canonical.to_string();
         }
-        let Some((entries, _)) = crate::path_case::listed_groups(base, false) else {
-            return canonical.to_string();
+        self.per_user_name_and_listed(base, canonical).0
+    }
+
+    /// Resolve `canonical` under a non-library `base` in a SINGLE `read_dir` scan,
+    /// returning `(chosen_name, exists_in_listing)`.
+    fn per_user_name_and_listed(&self, base: &Path, canonical: &str) -> (String, bool) {
+        let Ok(entries) = fs::read_dir(base) else {
+            return (canonical.to_string(), false);
         };
-        if entries.iter().any(|(n, _)| n == canonical) {
-            return canonical.to_string();
+        let target = bunko_core::names::FoldKey::new(canonical);
+        let mut variants: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == canonical {
+                return (name, true);
+            }
+            if bunko_core::names::FoldKey::new(&name) == target {
+                variants.push(name);
+            }
         }
-        crate::path_case::on_disk_name(base, canonical, false)
-            .unwrap_or_else(|| canonical.to_string())
+        if variants.is_empty() {
+            return (canonical.to_string(), false);
+        }
+        if variants.len() == 1 {
+            return (variants.swap_remove(0), true);
+        }
+        // Multiple case-variants: pick the store's winner via `on_disk_name`.
+        match crate::path_case::on_disk_name(base, canonical, false) {
+            Some(chosen) => (chosen, true),
+            None => (canonical.to_string(), false),
+        }
     }
 
     /// Is the per-user path `phys` (below `caller`'s base) listed exactly as spelled:
@@ -342,11 +426,12 @@ impl Roots {
             return false;
         };
         let canonical = canonical.trim_matches('/');
-        if self.per_user_name(&base, canonical) != first
-            || !crate::path_case::listed_groups(&base, false)
-                .is_some_and(|(entries, _)| entries.iter().any(|(n, _)| n == first))
-        {
+        let (chosen, exists) = self.per_user_name_and_listed(&base, canonical);
+        if !exists || chosen != first {
             return false;
+        }
+        if rest.is_empty() {
+            return true;
         }
         crate::path_case::reachable_as_spelled(&base.join(first), rest, false)
     }
@@ -367,10 +452,50 @@ impl Roots {
             Target::Root | Target::ReaderRoot => Some(Resource::Virtual { path: norm }),
             Target::Progress(rel) => {
                 let caller = caller?;
-                let phys = self.user_path(caller, &rel)?;
-                if !self.per_user_listed(caller, &phys) {
-                    return None;
-                }
+                let base = self.user_base(caller)?;
+                let phys = match reader_tree::per_user(&rel)? {
+                    PerUser::File(name) => {
+                        if base == self.library {
+                            let p = base.join(name);
+                            if !crate::path_case::reachable_as_spelled(&base, name, false) {
+                                return None;
+                            }
+                            p
+                        } else {
+                            let (chosen, exists) = self.per_user_name_and_listed(&base, name);
+                            if !exists {
+                                return None;
+                            }
+                            base.join(chosen)
+                        }
+                    }
+                    PerUser::Dir(dir) => {
+                        let (chosen, exists) = if base == self.library {
+                            (
+                                dir.to_string(),
+                                crate::path_case::reachable_as_spelled(&base, dir, false),
+                            )
+                        } else {
+                            self.per_user_name_and_listed(&base, dir)
+                        };
+                        if !exists {
+                            return None;
+                        }
+                        let resolved = paths::resolve_under(&base, &chosen)?;
+                        if !resolved.starts_with(base.join(&chosen)) {
+                            return None;
+                        }
+                        resolved
+                    }
+                    PerUser::InDir { dir, rest } => {
+                        let phys = self.user_path(caller, &rel)?;
+                        if !self.per_user_listed(caller, &phys) {
+                            return None;
+                        }
+                        let _ = (dir, rest);
+                        phys
+                    }
+                };
                 let meta = fs::metadata(&phys).ok()?;
                 Some(Self::resource(
                     norm,
@@ -394,7 +519,7 @@ impl Roots {
                     ));
                 }
                 let phys = self.library_member(&self.library, &rel)?;
-                if !self.listed_as_spelled(&phys) {
+                if self.is_marker(&phys) || !self.listed_as_spelled(&phys) {
                     return None;
                 }
                 let meta = fs::metadata(&phys).ok()?;
@@ -420,6 +545,16 @@ impl Roots {
             Some(rel) => crate::path_case::reachable_as_spelled(&self.library, &rel, true),
             None => true,
         }
+    }
+
+    /// Is `phys` a library's marker file ([`bunko_core::names::is_marker_name`]), at the
+    /// library root or in a folder that was a library itself? No request finds it and no
+    /// listing shows it.
+    fn is_marker(&self, phys: &Path) -> bool {
+        phys.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(bunko_core::names::is_marker_name)
+            && phys.starts_with(&self.library)
     }
 
     /// The library path `rel` as a personal correction (D27): its name reads as an
@@ -682,41 +817,52 @@ impl Roots {
         mut hidden: Option<&mut Vec<Resource>>,
     ) -> Vec<Resource> {
         let listed = self.list_dir(dir, vpath, reader_root, FileKind::Library);
-        // Files only: a folder named like an archive defines no stem (rule 2), as
-        // `personal::names_in` reads it for GET and auth.
-        let names: Vec<String> = listed
-            .iter()
-            .filter(|r| !r.is_collection())
-            .map(|r| paths::uri_name(r.path()).to_string())
-            .collect();
-        let stems = personal::stems_of(&names);
-        let owner = caller.is_some_and(|c| c.owns_cloud_root);
-        let mut out = Vec::with_capacity(listed.len());
-        for res in listed {
-            let name = paths::uri_name(res.path());
-            if res.is_collection() || personal::personal_name(name).is_none() {
-                out.push(res);
-                continue;
-            }
-            match sidecar_names::classify(name, &stems) {
-                SidecarClass::Primary { .. } => out.push(res),
-                SidecarClass::Layer { .. } => {
-                    let res = res.with_kind(FileKind::Personal);
-                    if owner {
-                        out.push(res);
-                    } else if let Some(h) = hidden.as_deref_mut() {
-                        h.push(res);
-                    }
+        let any_personal = listed.iter().any(|r| {
+            !r.is_collection() && personal::personal_name(paths::uri_name(r.path())).is_some()
+        });
+        let mut out = if !any_personal {
+            listed
+        } else {
+            // Files only: a folder named like an archive defines no stem (rule 2), as
+            // `personal::names_in` reads it for GET and auth.
+            let names: Vec<String> = listed
+                .iter()
+                .filter(|r| !r.is_collection())
+                .map(|r| paths::uri_name(r.path()).to_string())
+                .collect();
+            let stems = personal::stems_of(&names);
+            let owner = caller.is_some_and(|c| c.owns_cloud_root);
+            let mut out = Vec::with_capacity(listed.len());
+            for res in listed {
+                let name = paths::uri_name(res.path());
+                if res.is_collection() || personal::personal_name(name).is_none() {
+                    out.push(res);
+                    continue;
                 }
-                // Beside no archive: nobody's to see.
-                SidecarClass::Orphan => {}
+                match sidecar_names::classify(name, &stems) {
+                    SidecarClass::Primary { .. } => out.push(res),
+                    SidecarClass::Layer { .. } => {
+                        let res = res.with_kind(FileKind::Personal);
+                        if owner {
+                            out.push(res);
+                        } else if let Some(h) = hidden.as_deref_mut() {
+                            h.push(res);
+                        }
+                    }
+                    // Beside no archive: nobody's to see.
+                    SidecarClass::Orphan => {}
+                }
             }
-        }
+            out
+        };
         if let Some(caller) = caller.filter(|c| !c.owns_cloud_root)
             && let Some(folder_rel) = self.library_rel(dir)
         {
-            out.extend(self.overlays_in(caller, &folder_rel, vpath, dir));
-            out.sort_by(|a, b| a.path().cmp(b.path()));
+            let overlays = self.overlays_in(caller, &folder_rel, vpath, dir);
+            if !overlays.is_empty() {
+                out.extend(overlays);
+                out.sort_by(|a, b| a.path().cmp(b.path()));
+            }
         }
         out
     }
@@ -854,29 +1000,45 @@ impl Roots {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
-        let entries: Vec<_> = entries.flatten().collect();
-        // Another spelling of a listed name (only a case-sensitive disk or a remote
-        // store holds one) is shadowed, and so are the files rule 2 gives to a
-        // shadowed archive: no request reaches them, so they are not listed.
-        let names: Vec<(String, bool)> = entries
-            .iter()
-            .filter_map(|e| {
-                let name = e.file_name().to_str()?.to_string();
-                Some((name, e.file_type().is_ok_and(|t| t.is_dir())))
-            })
-            .filter(|(n, _)| !(reader_root && reader_tree::is_per_user_root_name(n)))
-            .collect();
-        let shadowed = crate::path_case::hidden(dir, &names);
-        let mut out: Vec<Resource> = Vec::new();
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let mut raw: Vec<(String, bool, bool, bool, bunko_store::DirEntry)> = Vec::new();
+        for entry in entries.flatten() {
+            let os_name = entry.file_name();
+            let (name, utf8) = match os_name.into_string() {
+                Ok(s) => (s, true),
+                Err(os) => (os.to_string_lossy().into_owned(), false),
+            };
             // The per-user names at the library root (in any spelling) are never the
             // library's: a stray copy, or the cloud-root owner's own files, which no one
             // else may see.
             if reader_root && reader_tree::is_per_user_root_name(&name) {
                 continue;
             }
-            if shadowed.contains(&name) {
+            let ft = entry.file_type().ok();
+            let is_dir = ft.is_some_and(|t| t.is_dir());
+            let is_symlink = ft.is_none_or(|t| t.is_symlink());
+            raw.push((name, utf8, is_dir, is_symlink, entry));
+        }
+        // Another spelling of a listed name (only a case-sensitive disk or a remote
+        // store holds one) is shadowed, and so are the files rule 2 gives to a
+        // shadowed archive: no request reaches them, so they are not listed.
+        let shadowed = if bunko_core::names::has_fold_collision(
+            raw.iter()
+                .filter(|(_, utf8, _, _, _)| *utf8)
+                .map(|(n, _, _, _, _)| n.as_str()),
+        ) {
+            let names: Vec<(String, bool)> = raw
+                .iter()
+                .filter(|(_, utf8, _, _, _)| *utf8)
+                .map(|(n, _, d, _, _)| (n.clone(), *d))
+                .collect();
+            crate::path_case::hidden(dir, &names)
+        } else {
+            std::collections::HashSet::new()
+        };
+        let base_trimmed = vpath.trim_end_matches('/');
+        let mut out: Vec<Resource> = Vec::with_capacity(raw.len());
+        for (name, _, is_dir, is_symlink, entry) in raw {
+            if !shadowed.is_empty() && shadowed.contains(&name) {
                 continue;
             }
             if paths::is_staging_name(&name) {
@@ -886,18 +1048,36 @@ impl Roots {
             // listed: Bunko serves it from memory to a GET, and no client walks it.
             if kind == FileKind::Library
                 && !reader_root
+                && !is_dir
                 && bunko_core::names::is_fixed_name(&name, bunko_core::names::SERIES_QUEUE_FILE)
-                && !entry.file_type().is_ok_and(|t| t.is_dir())
             {
                 continue;
             }
             let phys = entry.path();
+            if self.is_marker(&phys) {
+                continue;
+            }
             // Follow symlinks for the stat, as 0.5.2's DirEntry did; a dangling link is
-            // skipped (0.5.2 listed it with no properties).
-            let Ok(meta) = fs::metadata(&phys) else {
+            // skipped (0.5.2 listed it with no properties). Otherwise the entry's own
+            // metadata saves a lookup (a remote store's listing carries it; on Unix it
+            // is the same `fstatat` a path stat does). Not on Windows: there it is the
+            // copy in the parent folder's index, which NTFS updates lazily, so a folder
+            // listed that way keeps its old mtime (and version) after a write inside it.
+            let meta = if is_symlink
+                || (cfg!(windows) && matches!(entry, bunko_store::DirEntry::Std(_)))
+            {
+                fs::metadata(&phys)
+            } else {
+                entry.metadata()
+            };
+            let Ok(meta) = meta else {
                 continue;
             };
-            let child = paths::join_uri(vpath, &name);
+            let trimmed_name = name.trim_start_matches('/');
+            let mut child = String::with_capacity(base_trimmed.len() + 1 + trimmed_name.len());
+            child.push_str(base_trimmed);
+            child.push('/');
+            child.push_str(trimmed_name);
             out.push(Self::resource(child, phys, Stat::from_meta(&meta), kind));
         }
         out.sort_by(|a, b| a.path().cmp(b.path()));
@@ -971,6 +1151,122 @@ mod tests {
         assert_eq!(s.folder_etag(), "1790878208.881310");
         assert_eq!(http_date(1790878208), "Thu, 01 Oct 2026 18:10:08 GMT");
         assert_eq!(rfc3339(1790878208), "2026-10-01T18:10:08Z");
+        for secs in [
+            -100,
+            0,
+            86_400,
+            951_782_400,   // 2000-02-29
+            1_709_164_800, // 2024-02-29
+            1_790_878_208,
+            4_102_444_799, // 2099-12-31 23:59:59
+        ] {
+            let expected = httpdate::fmt_http_date(if secs >= 0 {
+                UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+            } else {
+                UNIX_EPOCH
+            });
+            assert_eq!(http_date(secs), expected, "secs={secs}");
+        }
+    }
+
+    #[test]
+    fn far_future_mtimes_clamp_consistently_across_etag_and_http_date() {
+        let max_date = "Fri, 31 Dec 9999 23:59:59 GMT";
+        let max_etag_prefix = format!("{:.6}", MAX_HTTP_DATE_SECS as f64);
+        assert_eq!(max_etag_prefix, "253402300799.000000");
+
+        // 9999-12-31 23:59:58.9 stays below the clamp.
+        let before = Stat {
+            size: 42,
+            mtime_secs: MAX_HTTP_DATE_SECS - 1,
+            mtime_nanos: 900_000_000,
+            ctime_secs: MAX_HTTP_DATE_SECS - 1,
+            is_dir: false,
+        };
+        assert_eq!(before.mtime_int(), MAX_HTTP_DATE_SECS - 1);
+        assert_eq!(before.last_modified_http(), "Fri, 31 Dec 9999 23:59:58 GMT");
+        assert!(before.mtime_f64() < MAX_HTTP_DATE_SECS as f64);
+        assert_eq!(
+            before.folder_etag(),
+            format!("{:.6}", (MAX_HTTP_DATE_SECS - 1) as f64 + 0.9)
+        );
+        assert_eq!(
+            before.file_etag(),
+            format!("{:.6}-42", (MAX_HTTP_DATE_SECS - 1) as f64 + 0.9)
+        );
+
+        // 9999-12-31 23:59:59.0, 23:59:59.9, 23:59:59.999999999, year 10000, and extremes
+        // all clamp to the exact same instant across mtime_int, http_date, ETag and
+        // PROPFIND XML.
+        let clamped_cases = [
+            (MAX_HTTP_DATE_SECS, 0, 0u64),
+            (MAX_HTTP_DATE_SECS, 900_000_000, 123u64),
+            (MAX_HTTP_DATE_SECS, 999_999_999, u64::MAX),
+            (MAX_HTTP_DATE_SECS + 1, 0, 1u64),
+            (MAX_HTTP_DATE_SECS + 1, 500_000_000, 99u64),
+            (i64::MAX, 0, u64::MAX),
+            (i64::MAX, 999_999_999, 7u64),
+        ];
+        let ctx = crate::propfind::PropCtx {
+            caller: None,
+            locks: None,
+            dead: None,
+            hidden_personal: None,
+        };
+        for (secs, nanos, size) in clamped_cases {
+            let stat = Stat {
+                size,
+                mtime_secs: secs,
+                mtime_nanos: nanos,
+                ctime_secs: 0,
+                is_dir: false,
+            };
+            assert_eq!(stat.mtime_int(), MAX_HTTP_DATE_SECS, "({secs}, {nanos})");
+            assert_eq!(stat.last_modified_http(), max_date, "({secs}, {nanos})");
+            assert_eq!(stat.folder_etag(), max_etag_prefix, "({secs}, {nanos})");
+            assert_eq!(
+                stat.file_etag(),
+                format!("{max_etag_prefix}-{size}"),
+                "({secs}, {nanos})"
+            );
+            let res = Resource::File {
+                path: "/mokuro-reader/S/v.cbz".into(),
+                phys: PathBuf::from("/lib/S/v.cbz"),
+                stat,
+                kind: FileKind::Library,
+            };
+            assert_eq!(res.last_modified(), MAX_HTTP_DATE_SECS);
+            assert_eq!(res.etag().as_deref(), Some(stat.file_etag().as_str()));
+            let mut xml = String::new();
+            crate::propfind::write_response(&mut xml, &res, &crate::propfind::Mode::AllProp, &ctx);
+            assert!(
+                xml.contains(&format!(
+                    "<D:getlastmodified>{max_date}</D:getlastmodified>"
+                )),
+                "({secs}, {nanos}): {xml}"
+            );
+            assert!(
+                xml.contains(&format!("<D:getetag>{max_etag_prefix}-{size}</D:getetag>")),
+                "({secs}, {nanos}): {xml}"
+            );
+        }
+
+        // http_date extremes: negative clamps to epoch, past-9999 clamps to max_date.
+        assert_eq!(http_date(i64::MIN), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(-1), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(MAX_HTTP_DATE_SECS), max_date);
+        assert_eq!(http_date(MAX_HTTP_DATE_SECS + 1), max_date);
+        assert_eq!(http_date(i64::MAX), max_date);
+
+        // split_time with extreme SystemTimes stays monotonic (never wraps negative).
+        if let Some(far) = UNIX_EPOCH.checked_add(std::time::Duration::from_secs(i64::MAX as u64)) {
+            let (s, _) = split_time(Some(far));
+            assert_eq!(s, i64::MAX);
+        }
+        if let Some(far_past) = UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(100)) {
+            let (s, n) = split_time(Some(far_past));
+            assert_eq!((s, n), (-100, 0));
+        }
     }
 
     #[test]
@@ -1122,3 +1418,7 @@ mod tests {
         assert_eq!(content_type(".nocover"), "application/octet-stream");
     }
 }
+
+#[cfg(test)]
+#[path = "resource_diff.rs"]
+mod diff;

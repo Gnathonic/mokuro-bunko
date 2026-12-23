@@ -22,7 +22,7 @@
 
 use crate::core::Core;
 use bunko_core::config::CorsConfig;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -212,14 +212,14 @@ impl AgentCache {
 /// the CORS defaults), so a settings change applies to the next request.
 pub struct Clients {
     core: Core,
-    agents: Mutex<AgentCache>,
+    agents: RwLock<AgentCache>,
 }
 
 impl Clients {
     pub fn new(core: Core) -> Clients {
         Clients {
             core,
-            agents: Mutex::new(AgentCache::default()),
+            agents: RwLock::new(AgentCache::default()),
         }
     }
 
@@ -238,11 +238,14 @@ impl Clients {
         let Some(ua) = ua.map(str::trim).filter(|u| !u.is_empty()) else {
             return parse_agent(None);
         };
-        if let Some(a) = self.agents.lock().get(ua) {
+        if let Some(a) = self.agents.read().current.get(ua).copied() {
+            return a;
+        }
+        if let Some(a) = self.agents.write().get(ua) {
             return a;
         }
         let a = parse_agent(Some(ua));
-        self.agents.lock().put(ua, a);
+        self.agents.write().put(ua, a);
         a
     }
 
@@ -531,7 +534,7 @@ pub mod api {
     use crate::analytics::api::{ApiQuery, RangeSpec, answer, protocol_label, query, time_series};
     use crate::analytics::classify::PROTOCOL_DAV;
     use axum::response::Response;
-    use bunko_db::analytics::clients::{ClientDim, MixRow};
+    use bunko_db::analytics::clients::MixRow;
     use bunko_db::analytics::traffic::{Granularity, Span};
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -597,44 +600,19 @@ pub mod api {
         let body = query("analytics clients", move || {
             let (d0, d1) = range.days();
             let mix = db.client_mix(d0, d1)?;
-            let p = |dim, protocol| -> bunko_db::Result<HashMap<String, u64>> {
-                Ok(db
-                    .client_principal_counts(d0, d1, dim, protocol)?
-                    .into_iter()
-                    .collect())
-            };
+            let counts = db.client_principal_counts_all(d0, d1, PROTOCOL_DAV)?;
             let dav: Vec<MixRow> = mix
                 .iter()
                 .filter(|r| r.protocol == PROTOCOL_DAV)
                 .cloned()
                 .collect();
-            let apps = rows_by(&mix, "app", |r| &r.app, &p(ClientDim::App, None)?);
-            let clients = rows_by(&mix, "client", |r| &r.client, &p(ClientDim::Client, None)?);
-            let browsers = rows_by(
-                &mix,
-                "browser",
-                |r| &r.browser,
-                &p(ClientDim::Browser, None)?,
-            );
-            let oses = rows_by(&mix, "os", |r| &r.os, &p(ClientDim::Os, None)?);
-            let protocols = rows_by(
-                &mix,
-                "protocol",
-                |r| &r.protocol,
-                &p(ClientDim::Protocol, None)?,
-            );
-            let dav_clients = rows_by(
-                &dav,
-                "client",
-                |r| &r.client,
-                &p(ClientDim::Client, Some(PROTOCOL_DAV))?,
-            );
-            let dav_apps = rows_by(
-                &dav,
-                "app",
-                |r| &r.app,
-                &p(ClientDim::App, Some(PROTOCOL_DAV))?,
-            );
+            let apps = rows_by(&mix, "app", |r| &r.app, &counts.apps);
+            let clients = rows_by(&mix, "client", |r| &r.client, &counts.clients);
+            let browsers = rows_by(&mix, "browser", |r| &r.browser, &counts.browsers);
+            let oses = rows_by(&mix, "os", |r| &r.os, &counts.oses);
+            let protocols = rows_by(&mix, "protocol", |r| &r.protocol, &counts.protocols);
+            let dav_clients = rows_by(&dav, "client", |r| &r.client, &counts.dav_clients);
+            let dav_apps = rows_by(&dav, "app", |r| &r.app, &counts.dav_apps);
             let origins: Vec<Value> = db
                 .top_origins(d0, d1, ORIGINS_LIMIT)?
                 .into_iter()
@@ -1071,10 +1049,14 @@ mod tests {
         for ua in uas {
             cache.put(ua, parse_agent(Some(ua)));
         }
-        let lock = Mutex::new(cache);
+        let lock = RwLock::new(cache);
         let t = std::time::Instant::now();
         for i in 0..n {
-            std::hint::black_box(lock.lock().get(std::hint::black_box(uas[i % uas.len()])));
+            std::hint::black_box(
+                lock.read()
+                    .current
+                    .get(std::hint::black_box(uas[i % uas.len()])),
+            );
         }
         let cached = t.elapsed().as_nanos() as f64 / n as f64;
         println!("parse_agent {parse:.0} ns/call (uncached), cache hit {cached:.0} ns/call");

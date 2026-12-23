@@ -197,12 +197,24 @@ pub struct Page {
 }
 
 /// An upload session (create response and status).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadSession {
     pub upload_url: Option<String>,
     #[serde(default)]
     pub next_expected_ranges: Vec<String>,
+}
+
+impl std::fmt::Debug for UploadSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadSession")
+            .field(
+                "upload_url",
+                &self.upload_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("next_expected_ranges", &self.next_expected_ranges)
+            .finish()
+    }
 }
 
 impl UploadSession {

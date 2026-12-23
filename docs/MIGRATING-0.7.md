@@ -21,8 +21,8 @@ exist, and how OCR processors talk to the library.
   `mokuro-bunko install-ocr`, as with 0.5.2). The Linux full build is x86_64 only
   and runs on glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+).
   **arm64 Linux gets the lite build only** for now (0.5.2's pip install ran OCR there):
-  OCR for an arm64 library comes from a processor on an x86_64 (or Windows/macOS)
-  machine.
+  OCR for an arm64 library comes from a processor on x86_64 Linux, Windows or a Mac
+  with Apple silicon.
   See the [README](../README.md#editions).
 
 ## What carries over unchanged
@@ -189,8 +189,9 @@ in `/config`). Differences:
   `/data/backends` (a download of ~80 MB for the CPU, ~2 GB for NVIDIA, ~3 GB for
   AMD; 0.4 / 2.5 / 6.8 GB on disk) and the enabled engines' models into
   `/data/models`, instead of 0.5.2's pip-installed torch environments. Later starts
-  reuse them, and so does a new image version while the backend is unchanged (0.7.1
-  to 0.8 share one); a version that changes it downloads its pack in the background
+  reuse them, and so does a new image version while the backend is unchanged (the
+  0.7.x releases from 0.7.4 on share one; 0.8.0 does not load it and installs its own
+  before OCR uses the backend); a version that changes it downloads its pack in the background
   and removes the old one, keeping the models. There is no `nvidia/cuda` base any more (the
   CUDA libraries come with the pack), but an NVIDIA GPU still needs the driver (≥ 580)
   and the container toolkit on the host. **AMD GPUs now work in Docker**:
@@ -217,8 +218,9 @@ There is no Python package any more. Install from a release archive,
 `scripts/install.sh`, `scripts/install.ps1`, the Windows portable zip, a
 Docker image, or build from source (see the [README](../README.md)).
 Self-managed installs (an unpacked tarball, `install.sh` run as a normal user,
-the Windows zip or `install.ps1`, the macOS dmg) update themselves from the admin
-panel's Updates card (signed manifest, checksum, one click). A root `install.sh`
+the Windows zip or `install.ps1`, the disk image for Apple silicon Macs) update
+themselves from the admin panel's Updates card (signed manifest, checksum,
+one click). A root `install.sh`
 with a system unit is updated by re-running `install.sh`; a binary under
 `/usr/bin`, Homebrew or `/nix/store` by its package manager. Docker installs are
 told which image to pull.
@@ -297,11 +299,10 @@ its OCR file, and a layer id is read folded too (`V.GCV.mokuro` is layer `gcv`;
 `V.EDIT.mokuro` and `V.edit.mokuro` with a zero width space or a dotless `ı` in the id
 are the personal correction `edit`, each account's own). For who may write or delete
 such a file it is that volume's, as its other files are, and deleting or renaming the
-volume takes it along. A crafted spelling decides exactly as its plain twin: an archive
+volume takes it along. Every spelling decides exactly as its plain twin: an archive
 `V.edit.cbz` with a zero width space in `edit`, or `STRASSE.curated.cbz` beside
-`Straße.cbz`, is governed as `V.edit.cbz` and `Straße.curated.cbz` are (control passes
-up to that volume's controller, whichever was uploaded first), so no upload order lets
-one account take or block another account's volume.
+`Straße.cbz`, is governed as `V.edit.cbz` and `Straße.curated.cbz` are (whoever controls
+that volume controls it, whichever was uploaded first).
 
 What this changes from 0.7 is which volume a listed file is attributed to, nothing
 else: no file is renamed, moved or deleted by it. The first 0.8 start of a local library
@@ -324,19 +325,21 @@ hand, or before 0.8) is read and written as its fold says and never refused. The
 `ambiguous-name` refusals of the 0.8 betas, and their "one volume name per fold" ties,
 are gone: with one fold there is nothing left for two rules to disagree about.
 
-**Mokuro Reader 1.10.0 and earlier** pair names by their lowercase, without the fold.
-Everything they pair Bunko pairs the same way, and every file they write lands on the
-entry Bunko already lists (a write in another spelling reaches the listed one), so what
-any account can write or delete is the same with every reader. They only see fewer
-files:
+**Released Mokuro Readers** pair names without the fold: 1.10.0 and earlier by their
+lowercase, 1.11 and 1.12 by their composed form in lowercase, with a layer id taken only as
+written. Everything they pair Bunko pairs the same way (but for the last row below), and
+every file they write lands on the entry Bunko already lists (a write in another spelling
+reaches the listed one), so what any account can write or delete is the same with every
+reader. They only see fewer files:
 
-| Listed in the folder | Bunko 0.8 (rule 2) | Mokuro Reader 1.10.0 |
-| --- | --- | --- |
-| `V.cbz`, `v.MOKURO` | V's OCR file | the same |
-| `V.cbz`, `V.GCV.mokuro` | V's layer `gcv` | the same (it lowercases ids) |
-| `Straße.cbz`, `STRASSE.mokuro`; a composed `Café.cbz`, a decomposed `Café.mokuro`; `Vol1.cbz`, `Vol1.webp` with a zero width space | that volume's file | not seen |
-| `V.cbz`, `V.mo` + a Kelvin sign + `uro` (made before 0.8) | V's OCR file | not seen |
-| a composed `Café.cbz`, a decomposed `Café.fix.cbz` and its `Café.fix.mokuro` | the OCR file of `Café.fix.cbz` | shown as layer `fix` of `Café.cbz` |
+| Listed in the folder | Bunko 0.8 (rule 2) | Mokuro Reader 1.10.0 | Mokuro Reader 1.11 and 1.12 |
+| --- | --- | --- | --- |
+| `V.cbz`, `v.MOKURO` | V's OCR file | the same | the same |
+| `V.cbz`, `V.GCV.mokuro` | V's layer `gcv` | the same (it lowercases ids) | not seen |
+| a composed `Café.cbz`, a decomposed `Café.mokuro` | that volume's file | not seen | the same |
+| `Straße.cbz`, `STRASSE.mokuro`; `Vol1.cbz`, `Vol1.webp` with a zero width space | that volume's file | not seen | not seen |
+| `V.cbz`, `V.mo` + a zero width space + `kuro` (made before 0.8) | V's OCR file | not seen | not seen |
+| `Straße.cbz`, `STRASSE.fix.cbz` and its `Straße.fix.mokuro` | the OCR file of `STRASSE.fix.cbz` | shown as layer `fix` of `Straße.cbz` | shown as layer `fix` of `Straße.cbz` |
 
 Doctor reports both kinds on a local library: "Released readers read these
 differently" (Info for files those readers do not see, with the case-only rename that

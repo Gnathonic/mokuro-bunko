@@ -424,6 +424,10 @@ impl Preview {
     /// TERM, then KILL after 5 s. vite's own child (esbuild's service) exits when its
     /// stdin, a pipe from vite, closes.
     fn stop(&mut self) {
+        // Ended already: its pid may be another process's by now.
+        if let Ok(Some(_)) = self.child.try_wait() {
+            return;
+        }
         #[cfg(unix)]
         {
             let _ = Command::new("kill")

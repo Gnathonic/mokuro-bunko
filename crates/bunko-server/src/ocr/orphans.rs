@@ -53,7 +53,7 @@ impl<'a> OrphanStems<'a> {
             }
             if let Some(stem) = sidecar_names::ARCHIVE_EXTENSIONS
                 .iter()
-                .find_map(|ext| sidecar_names::strip_suffix_ci(name, ext))
+                .find_map(|ext| sidecar_names::strip_suffix_folded(name, ext))
             {
                 stems.archives.insert(sidecar_names::fold(stem));
             }
@@ -376,6 +376,10 @@ mod tests {
         // `Vol_1` is a volume of its own, in any archive format.
         assert_eq!(target("Vol_1.mokuro", &["Vol.cbz", "Vol_1.cbz"]), None);
         assert_eq!(target("Vol_1.mokuro", &["Vol.cbz", "vol_1.CBR"]), None);
+        assert_eq!(
+            target("Vol_1.mokuro", &["Vol.cbz", "vol_1.cb\u{200B}r"]),
+            None
+        );
         // Not the collector's numbering: a leading zero, no number, no archive.
         assert_eq!(target("Vol_01.mokuro", &["Vol.cbz"]), None);
         assert_eq!(target("Vol_0.mokuro", &["Vol.cbz"]), None);

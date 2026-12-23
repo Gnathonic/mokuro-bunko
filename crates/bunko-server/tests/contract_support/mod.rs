@@ -446,6 +446,15 @@ fn base_config(base: &Path) -> Config {
     c
 }
 
+/// The server's options: passwords hash at the lowest cost (12 in production), which
+/// no exported fixture shows.
+fn test_options() -> ServeOptions {
+    ServeOptions {
+        bcrypt_cost: Some(4),
+        ..ServeOptions::default()
+    }
+}
+
 fn add_users(services: &Services, seed: &Seed) {
     for u in &seed.users {
         services
@@ -489,7 +498,7 @@ impl Server {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, bytes).unwrap();
         }
-        let opts = ServeOptions::default();
+        let opts = test_options();
         let services = Services::new(base_config(&base), None, &opts).unwrap();
         add_users(&services, seed);
         let changed = services.library.recompile_all_now().await;
@@ -513,21 +522,40 @@ impl Server {
     /// A cloud library on the in-memory `FakeBackend`, filled from the seed, after its
     /// first sync, with the library services running.
     pub async fn cloud(seed: &Seed, tune: bunko_server::storage::testing::Tune) -> Server {
+        Self::cloud_with(seed, tune, None).await
+    }
+
+    /// [`Server::cloud`] whose lease claim never lands while the returned hold lives
+    /// (the provider holds its marker write): the store stays "claiming".
+    pub async fn cloud_claiming(
+        seed: &Seed,
+        tune: bunko_server::storage::testing::Tune,
+    ) -> (Server, bunko_remote::fake::MarkerHold) {
+        let fake = Arc::new(FakeBackend::drive_like());
+        let hold = fake.hold_marker_writes();
+        (Self::cloud_with(seed, tune, Some(fake)).await, hold)
+    }
+
+    async fn cloud_with(
+        seed: &Seed,
+        tune: bunko_server::storage::testing::Tune,
+        fake: Option<Arc<FakeBackend>>,
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("storage");
-        let fake = Arc::new(FakeBackend::drive_like());
+        let fake = fake.unwrap_or_else(|| Arc::new(FakeBackend::drive_like()));
         for (rel, bytes) in seed.files() {
             fake.reader_put(&format!("{ROOT}/{rel}"), &bytes);
         }
         bunko_server::storage::testing::register_tuned(&base, fake.clone(), Some(tune));
         let mut config = base_config(&base);
         config.storage.library.backend = LibraryBackend::GDrive;
-        let opts = ServeOptions::default();
+        let opts = test_options();
         let services = Services::new(config, None, &opts).unwrap();
         add_users(&services, seed);
         let storage = services.storage.clone().expect("a cloud library");
         let steady =
-            tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
                 .await
                 .unwrap();
         assert!(steady, "the first sync finishes");

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 use bunko_core::generations::Generation;
 use bunko_core::sidecar_names::Folder;
@@ -77,6 +78,9 @@ pub fn read_page_suffixes(cbz: &Path) -> std::io::Result<PageSuffixes> {
 /// `<library>/<rel>` → its debt.
 #[derive(Clone, Debug, Default)]
 pub struct OwedIndex {
+    /// All archives inspected, including those that already have every layer.
+    pub checked: usize,
+    pub total: usize,
     pub volumes: BTreeMap<String, OwedVolume>,
     /// `<stem>_<n>.mokuro` files an older collector numbered, library-relative
     /// ([`super::orphans`]); swept after the walk.
@@ -376,11 +380,9 @@ pub fn walk(
 /// How often a running walk hands over the volumes it has judged so far.
 pub const WALK_PART_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// [`walk`], handing what it has judged to `part` every `every` while it runs, a folder
-/// at a time. On a cloud library a folder's judgement can take provider reads (a
-/// sidecar, a zip directory the metadata cache does not have yet), and a large library
-/// takes many minutes: the queue starts on the first folders meanwhile. A walk that
-/// ends within `every` hands over nothing; the returned index is always the whole.
+/// [`walk`] with progress reports every `every`, even partway through a series.
+/// A cloud walk also hands over the first volume needing work immediately.
+/// The returned index includes every part.
 pub fn walk_in_parts(
     library: &Path,
     rows: &[Generation],
@@ -390,6 +392,39 @@ pub fn walk_in_parts(
     every: std::time::Duration,
     part: &mut dyn FnMut(OwedIndex),
 ) -> OwedIndex {
+    walk_with_progress(
+        library,
+        rows,
+        facts,
+        upgrade,
+        known,
+        WalkProgress {
+            every,
+            part,
+            cancel: CancellationToken::new(),
+        },
+    )
+}
+
+pub(super) struct WalkProgress<'a> {
+    pub every: std::time::Duration,
+    pub part: &'a mut dyn FnMut(OwedIndex),
+    pub cancel: CancellationToken,
+}
+
+pub(super) fn walk_with_progress(
+    library: &Path,
+    rows: &[Generation],
+    facts: &dyn LibraryFacts,
+    upgrade: Option<&dyn UpgradeProbe>,
+    known: &KnownPages,
+    progress: WalkProgress<'_>,
+) -> OwedIndex {
+    let WalkProgress {
+        every,
+        part,
+        cancel,
+    } = progress;
     let mut index = OwedIndex::default();
     let mut handed = std::time::Instant::now();
     let remote = bunko_store::store_for(library).is_some_and(|s| s.caps().remote);
@@ -397,6 +432,7 @@ pub fn walk_in_parts(
     // Each folder is listed once for all of its archives.
     let mut by_folder: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
     let archives = list_archives(library);
+    index.total = archives.len();
     for cbz in &archives {
         let directory = cbz.parent().unwrap_or_else(|| Path::new(""));
         by_folder.entry(directory).or_default().push(cbz);
@@ -413,35 +449,44 @@ pub fn walk_in_parts(
                 .filter_map(|n| rel_of(library, &directory.join(n))),
         );
         for cbz in archives {
-            let Some(rel) = rel_of(library, cbz) else {
-                continue;
-            };
-            let Some(mut v) =
-                compute_in(library, cbz, rows, facts, upgrade, Some((&listed, &folder)))
-            else {
-                continue;
-            };
-            v.pages = match known.get(&rel) {
-                Some((size, mtime, pages))
-                    if *size == v.size && *mtime == v.mtime_ns && pages.is_some() =>
-                {
-                    *pages
-                }
-                _ => walk_pages(cbz, facts, remote),
-            };
-            since.push(rel.clone());
-            index.volumes.insert(rel, v);
-        }
-        if !since.is_empty() && handed.elapsed() >= every {
-            let volumes = since
-                .drain(..)
-                .filter_map(|rel| index.volumes.get(&rel).map(|v| (rel, v.clone())))
-                .collect();
-            part(OwedIndex {
-                volumes,
-                orphans: Vec::new(),
-            });
-            handed = std::time::Instant::now();
+            // A change of models invalidates this walk. Finish the current
+            // volume, then let the scheduler start again with the new rows.
+            if cancel.is_cancelled() {
+                return index;
+            }
+            if let Some(rel) = rel_of(library, cbz)
+                && let Some(mut v) =
+                    compute_in(library, cbz, rows, facts, upgrade, Some((&listed, &folder)))
+            {
+                v.pages = match known.get(&rel) {
+                    Some((size, mtime, pages))
+                        if *size == v.size && *mtime == v.mtime_ns && pages.is_some() =>
+                    {
+                        *pages
+                    }
+                    _ => walk_pages(cbz, facts, remote),
+                };
+                since.push(rel.clone());
+                index.volumes.insert(rel, v);
+            }
+            index.checked += 1;
+            // Start the first cloud job promptly, even in a single large series.
+            // Count finished volumes too, so a full library still shows progress.
+            if (remote && index.volumes.len() == 1 && !since.is_empty())
+                || handed.elapsed() >= every
+            {
+                let volumes = since
+                    .drain(..)
+                    .filter_map(|rel| index.volumes.get(&rel).map(|v| (rel, v.clone())))
+                    .collect();
+                part(OwedIndex {
+                    checked: index.checked,
+                    total: index.total,
+                    volumes,
+                    orphans: Vec::new(),
+                });
+                handed = std::time::Instant::now();
+            }
         }
     }
     index
@@ -579,7 +624,7 @@ mod tests {
         assert!(!index.volumes.contains_key("S/V2.cbz"));
     }
 
-    /// A walk hands over what it judged as it goes, a folder at a time; together the
+    /// A walk hands over what it judged as it goes, including within a folder; together the
     /// parts are the whole index, and a walk shorter than the interval hands over none.
     #[test]
     fn a_walk_hands_over_its_folders_as_it_goes() {
@@ -603,9 +648,12 @@ mod tests {
         assert_eq!(
             parts,
             [
-                ["A/V1.cbz", "A/V2.cbz"],
-                ["B/V1.cbz", "B/V2.cbz"],
-                ["C/V1.cbz", "C/V2.cbz"]
+                ["A/V1.cbz"],
+                ["A/V2.cbz"],
+                ["B/V1.cbz"],
+                ["B/V2.cbz"],
+                ["C/V1.cbz"],
+                ["C/V2.cbz"]
             ]
         );
         assert_eq!(
@@ -624,6 +672,33 @@ mod tests {
         );
         assert_eq!(none, 0);
         assert_eq!(whole.volumes, index.volumes);
+    }
+
+    #[test]
+    fn a_settings_change_stops_the_old_walk_mid_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path();
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        for n in 1..=3 {
+            std::fs::write(lib.join(format!("S/V{n}.cbz")), b"PK").unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let result = walk_with_progress(
+            lib,
+            &rows(),
+            &FileFacts,
+            None,
+            &KnownPages::new(),
+            WalkProgress {
+                every: std::time::Duration::ZERO,
+                cancel: cancel.clone(),
+                part: &mut |p| {
+                    assert_eq!((p.checked, p.total), (1, 3));
+                    cancel.cancel();
+                },
+            },
+        );
+        assert_eq!(result.checked, 1);
     }
 
     /// Regression (upgrade test): `Vol.CBZ` is an archive to the catalog, uploads and

@@ -14,7 +14,33 @@
 //!                  char **json_out, char **err);                  // ["text", ...], one per crop
 //! void     bt_free(void *handle);
 //! void     bt_free_str(char *s);
+//!
+//! // Optional (a pack may lack them; the loader looks each up by name).
+//! // Text-box engines:
+//! int32_t  bt_read_chars(void *handle, const BtCrop *crops, size_t n,
+//!                        char **json_out, char **err);            // [CharsRead, ...], one per crop
+//! // The block detector (animetext-blocks):
+//! int32_t  bt_detect_blocks(void *handle, const BtCrop *canvases, size_t n, float min_score,
+//!                           char **json_out, char **err);         // [DetectOut, ...], one per canvas
+//! // For tests and leak checks:
+//! int32_t  bt_live_objects(char **json_out, char **err);           // LiveObjects
 //! ```
+//!
+//! `bt_read_chars` answers one [`CharsRead`] per crop, in crop order:
+//! `{"text":"...","chars":[["字",x0,y0,x1,y1,score], ...] | null}`, boxes in crop
+//! pixels, `chars` null for nar-small. charspot-small's `text` is its characters joined;
+//! its `chars` is null only for a crop the pack did not read (more characters than its
+//! tail graph takes, which a prepared crop never has): the caller reads that crop on
+//! its CPU route. A crop of zero width or height (its `data` may be null) reads `""`
+//! without a model call. On a hayai-nova or paddle-manga handle it is [`BT_ERR_ARG`].
+//! `bt_read` on a text-box handle returns the texts.
+//!
+//! `bt_detect_blocks` answers one [`DetectOut`] per canvas, in canvas order:
+//! `{"n":N,"cand":[[cx,cy,w,h,score], ...]}`, the network's `N` candidates scored
+//! `min_score` or more, in its output's index order, in canvas pixels. A canvas is the
+//! host's letterboxed page, RGB8, both sides positive multiples of 32 and at most 640;
+//! any other is [`BT_ERR_ARG`]. `bt_read` and `bt_read_chars` on a detector handle, and
+//! `bt_detect_blocks` on a recognizer handle, are [`BT_ERR_ARG`].
 //!
 //! Rules: no tensor crosses the boundary, only RGB8 crops in and UTF-8 JSON out. Every
 //! string the library hands out (`json_out`, `err`) is freed with `bt_free_str`. A
@@ -52,7 +78,81 @@ pub mod symbols {
     pub const READ: &[u8] = b"bt_read\0";
     pub const FREE: &[u8] = b"bt_free\0";
     pub const FREE_STR: &[u8] = b"bt_free_str\0";
+    /// Optional: packs before 0.8 lack it.
+    pub const READ_CHARS: &[u8] = b"bt_read_chars\0";
+    /// Optional: packs before 0.8 lack it.
+    pub const DETECT_BLOCKS: &[u8] = b"bt_detect_blocks\0";
+    /// Optional: packs before 0.8.0-beta.4 lack it.
+    pub const LIVE_OBJECTS: &[u8] = b"bt_live_objects\0";
 }
+
+/// `bt_live_objects`.
+pub type LiveObjectsFn =
+    unsafe extern "C" fn(*mut *mut std::ffi::c_char, *mut *mut std::ffi::c_char) -> i32;
+
+/// What a pack holds for the engines loaded now, as `bt_live_objects` answers. All 0 once
+/// every handle is freed; another number is a leak.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveObjects {
+    /// Handles of `bt_load` not freed.
+    pub engines: i64,
+    /// Compiled packages (graphs) loaded.
+    pub packages: i64,
+    /// Tensor handles made for the weights bound to those packages. None: not known any
+    /// more in this process, since libtorch failed in the middle of binding a package.
+    pub weight_handles: Option<i64>,
+}
+
+/// `bt_read_chars`.
+pub type ReadCharsFn = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *const BtCrop,
+    usize,
+    *mut *mut std::ffi::c_char,
+    *mut *mut std::ffi::c_char,
+) -> i32;
+
+/// `bt_detect_blocks`.
+pub type DetectBlocksFn = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *const BtCrop,
+    usize,
+    f32,
+    *mut *mut std::ffi::c_char,
+    *mut *mut std::ffi::c_char,
+) -> i32;
+
+/// The package I/O id (`bunko.io`) of the block detector's graph (animetext-blocks).
+/// `bt_info` reports `io: 0` for its handles.
+pub const DETECT_IO: &str = "detect-1";
+
+/// One canvas's `bt_detect_blocks` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectOut {
+    /// The network's candidate count for this canvas (before the score filter).
+    pub n: usize,
+    /// The candidates scored `min_score` or more, in the output's index order:
+    /// `[cx, cy, w, h, score]` in canvas pixels.
+    pub cand: Vec<[f32; 5]>,
+}
+
+/// The package I/O id (`bunko.io`) of the text-box engines' graphs (nar-small,
+/// charspot-small). `bt_info` reports `io: 0` for their handles.
+pub const TEXTBOX_IO: &str = "textbox-1";
+
+/// One crop's `bt_read_chars` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CharsRead {
+    pub text: String,
+    /// Each character with its box in crop pixels; `None` for nar-small (no boxes), and
+    /// for a charspot-small crop this pack did not read (the caller's CPU route reads it).
+    pub chars: Option<Vec<CharEntry>>,
+}
+
+/// A character and its box in crop pixels: `(char, x0, y0, x1, y1, score)`, a JSON array.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CharEntry(pub String, pub f32, pub f32, pub f32, pub f32, pub f32);
 
 /// One crop: tightly packed RGB8 rows (`width * 3` bytes each), `height` rows.
 #[repr(C)]
@@ -129,7 +229,7 @@ pub struct DeviceEntry {
     /// caching what was learned about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
-    /// Vulkan pack: the sub-backends that can run on this device (`ncnn`, `webgpu`),
+    /// Vulkan pack: the sub-backends that can run on this device (`ncnn`),
     /// in the library's own order. Empty for a libtorch pack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
@@ -140,7 +240,7 @@ pub struct DeviceEntry {
 pub struct LoadOptions {
     /// The model's `tokenizer.json`.
     pub tokenizer: String,
-    /// Vulkan pack: which sub-backend loads the engine (`ncnn`, `webgpu`); a libtorch
+    /// Vulkan pack: which sub-backend loads the engine (`ncnn`); a libtorch
     /// pack ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -177,6 +277,11 @@ pub struct LoadOptions {
     /// `weights-*.safetensors` in the parent of `model_dir` (`<engine>/<precision>/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights: Option<Vec<String>>,
+    /// Text-box engines: the largest batch of one graph run, below the package's own
+    /// (`bunko.max_batch`) on small GPUs. `None`: the package's. Never serialised when
+    /// unset, so packs before it see the options they know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batch: Option<u32>,
 }
 
 /// `bt_info`: what a loaded handle is.
@@ -250,7 +355,20 @@ pub struct PackManifest {
 /// any change to those files until it is decided either way. Packs of 0.7.0 differ (0.7.1
 /// changed bunko-torch and the pack script); packs of 0.7.1 to 0.7.3 leak a libtorch
 /// recognizer's weights on every session (0.7.4 frees them when the recognizer is dropped).
-pub const OLDEST_PACK_RELEASE: &str = "0.7.4";
+///
+/// 0.8 adds the text-box and block-detector routes and hayai budgets below 512, which
+/// older packs lack: backend packs are tied to the release, so a 0.7.x pack is refused
+/// and the install paths (start-up, `install-ocr --if-needed`, an update's prefetch)
+/// bring this release's pack before OCR uses the backend. The floor first moved to
+/// 0.8.0-beta.1, the workspace version of the commit that moved it.
+///
+/// 0.8.0-beta.2 moves it again: beta.1's NVIDIA (`cu130`) pack carries only cuDNN's
+/// dispatcher library, but the 0.8 CUDA graphs with convolutions (the AnimeText block
+/// detector, charspot-small's dense graph) make the dispatcher load cuDNN's component
+/// libraries by name on the first convolution, and without them it ends the process.
+/// beta.2's pack carries them, so a beta.2 build refuses beta.1's packs (every variant:
+/// the floor is per release) and installs its own.
+pub const OLDEST_PACK_RELEASE: &str = "0.8.0-beta.2";
 
 /// Whether a build of mokuro-bunko `release` opens a pack built by `pack_version`: a
 /// release from [`OLDEST_PACK_RELEASE`] up to `release` itself (never a later one: an
@@ -546,6 +664,93 @@ pub fn explain_load_error(msg: &str) -> Option<String> {
 pub const HSA_OVERRIDE_VAR: &str = "HSA_OVERRIDE_GFX_VERSION";
 /// Where libdrm_amdgpu looks for `amdgpu.ids` (`:`-separated directories).
 pub const ASIC_ID_PATHS_VAR: &str = "AMDGPU_ASIC_ID_TABLE_PATHS";
+/// How MIOpen picks a convolution method for an input shape it has not met.
+pub const MIOPEN_FIND_MODE_VAR: &str = "MIOPEN_FIND_MODE";
+/// The find mode set when the user sets none: a shape with a find-db entry uses it, a
+/// new one takes MIOpen's heuristic choice at once instead of timing every candidate
+/// method first (the default, which costs seconds per new page size).
+pub const MIOPEN_FIND_MODE: &str = "FAST";
+
+/// The HIP runtime's (ROCclr's) size, in MiB, from which a copy between pageable host
+/// memory and the card pins the host pages on the fly and lets the card's copy engine
+/// read them directly; smaller copies go through the runtime's own staging buffers. A
+/// `size_t` flag the runtime multiplies by 1 MiB (unset, it pins from 1 MiB).
+pub const GPU_PINNED_MIN_XFER_VAR: &str = "GPU_PINNED_MIN_XFER_SIZE";
+/// The size set when the user sets none: 1000000 MiB (about 1 TB), which no copy reaches,
+/// so every upload is staged. Times 1 MiB it is far inside a 64-bit `size_t`. Without
+/// it, a model's weights uploaded from pageable memory are read by the copy engine
+/// while `malloc_trim` (the worker trims its C heap after loading and between pages)
+/// may hand pages of that range back to the system: the card faults on an unmapped
+/// page ("Memory access fault by GPU node"), the process aborts and the OCR worker
+/// starts again. Staged copies run at the same speed.
+pub const GPU_PINNED_MIN_XFER: &str = "1000000";
+
+/// Whether the ROCm runtime offers itself to profilers (`0`: no).
+pub const ROCPROFILER_REGISTER_VAR: &str = "ROCPROFILER_REGISTER_ENABLED";
+/// The value set when the user sets none. libtorch's ROCm build carries a profiler that
+/// attaches to every process and keeps a record of each GPU kernel a model registers,
+/// also after the model is unloaded: a worker that loads engine after engine grew by it.
+/// Nothing here reads those records.
+pub const ROCPROFILER_REGISTER: &str = "0";
+
+/// How many prepared cuDNN convolutions libtorch keeps for each thread that runs them.
+pub const CUDNN_CACHE_LIMIT_VAR: &str = "TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT";
+/// The limit set when the user sets none: about 40 page shapes of the block detector, some
+/// 50 MB, instead of libtorch's 10,000 ("roughly 2 GiB").
+pub const CUDNN_CACHE_LIMIT: &str = "2000";
+
+/// The settings of the GPU runtimes that do not depend on the machine: (the start of the
+/// pack variants whose runtime reads it, name, the value when the user set none).
+pub const GPU_ENV_DEFAULTS: &[(&str, &str, &str)] = &[
+    ("rocm", MIOPEN_FIND_MODE_VAR, MIOPEN_FIND_MODE),
+    ("rocm", GPU_PINNED_MIN_XFER_VAR, GPU_PINNED_MIN_XFER),
+    ("rocm", ROCPROFILER_REGISTER_VAR, ROCPROFILER_REGISTER),
+    ("cu", CUDNN_CACHE_LIMIT_VAR, CUDNN_CACHE_LIMIT),
+];
+
+/// Sets [`GPU_ENV_DEFAULTS`] where the user set nothing (an empty value is nothing), for a
+/// process that may open a backend pack on a GPU. All of them: which pack it will be may
+/// not be known yet (an installation can still come), and each is read by one vendor's
+/// runtime only. Linux; elsewhere nothing. (Windows packs take the cuDNN limit from
+/// `bt_init`: a C runtime there keeps a copy of the environment, and setting it is safe
+/// beside other threads.)
+///
+/// # Safety
+/// No other thread may run: another one could be reading the environment. So this belongs
+/// at the start of `main`, never where a pack is opened.
+pub unsafe fn set_gpu_env_defaults() {
+    for (name, value) in missing_gpu_env() {
+        // SAFETY: the caller's promise.
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
+/// The settings of [`GPU_ENV_DEFAULTS`] this process does not have, with their values: what
+/// [`set_gpu_env_defaults`] sets here, or a process gives to one it starts. Linux; elsewhere
+/// none.
+pub fn missing_gpu_env() -> Vec<(&'static str, &'static str)> {
+    GPU_ENV_DEFAULTS
+        .iter()
+        .filter(|(_, name, _)| {
+            cfg!(target_os = "linux") && std::env::var_os(name).is_none_or(|v| v.is_empty())
+        })
+        .map(|(_, name, value)| (*name, *value))
+        .collect()
+}
+
+/// The settings of [`GPU_ENV_DEFAULTS`] a pack of `variant` reads, as this process has
+/// them (None: not set, so [`set_gpu_env_defaults`] did not run). Linux; elsewhere none.
+pub fn gpu_env(variant: &str) -> Vec<(&'static str, Option<String>)> {
+    GPU_ENV_DEFAULTS
+        .iter()
+        .filter(|(packs, ..)| cfg!(target_os = "linux") && variant.starts_with(packs))
+        .map(|(_, name, _)| {
+            let v = std::env::var_os(name).filter(|v| !v.is_empty());
+            (*name, v.map(|v| v.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
 /// The ROCm targets the packs' kernels are built for when `pack.json` does not say.
 pub const ROCM_DEFAULT_ARCHS: &[&str] = &[
     "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201",
@@ -641,6 +846,9 @@ pub struct RocmEnv {
 ///   and the pack's built targets (`gpu_archs`, or [`ROCM_DEFAULT_ARCHS`]).
 /// * `TMPDIR`: see [`ensure_rocm_temp_dir`]; when no usable folder exists at all,
 ///   [`RocmEnv::gpu_off`] says why.
+///
+/// These three depend on the pack and the machine. What does not is set at the start of the
+/// process ([`set_gpu_env_defaults`]), not here.
 ///
 /// Must run before the ROCm runtime starts. It changes the process environment, so
 /// it is called while the process loads its OCR backend, before any OCR thread runs.
@@ -916,6 +1124,41 @@ mod tests {
         assert!(text.contains("install-ocr"), "{text}");
     }
 
+    /// O3: packs are tied to the release. 0.8 refuses every 0.7.x pack; the floor first
+    /// moved to 0.8.0-beta.1 (L11), then to 0.8.0-beta.2, whose NVIDIA pack carries the
+    /// cuDNN libraries beta.1's lacks.
+    #[test]
+    fn the_floor_is_0_8_0_beta_2() {
+        assert_eq!(OLDEST_PACK_RELEASE, "0.8.0-beta.2");
+        for release in ["0.8.0-beta.2", "0.8.0"] {
+            for old in ["0.7.4", "0.7.12", "0.8.0-beta.1", "v0.8.0-beta.1"] {
+                assert!(!release_opens_pack(old, release), "{old} in {release}");
+            }
+            assert!(release_opens_pack("0.8.0-beta.2", release), "{release}");
+            assert!(release_opens_pack("v0.8.0-beta.2", release), "{release}");
+            assert!(
+                release_opens_pack("", release),
+                "a development pack in {release}"
+            );
+        }
+        assert!(release_opens_pack("0.8.0", "0.8.0"));
+        assert!(release_opens_pack("v0.8.0", "0.8.0"));
+        // Never a later release's pack: a 0.8.0-beta.2 build refuses 0.8.0's.
+        assert!(!release_opens_pack("0.8.0", "0.8.0-beta.2"));
+        assert!(!release_opens_pack("v0.8.0", "0.8.0-beta.2"));
+        assert!(release_opens_pack("0.8.0", "0.8.1"));
+        assert!(!release_opens_pack("0.8.1", "0.8.0"));
+        let e = PackError::Release {
+            found: "0.8.0-beta.1".into(),
+            wanted: "0.8.0".into(),
+        }
+        .to_string();
+        assert!(
+            e.contains("opens the packs of 0.8.0-beta.2 to 0.8.0") && e.contains("install-ocr"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn manifest_round_trips_and_checks() {
         let m = manifest();
@@ -1059,6 +1302,30 @@ mod tests {
         assert_eq!(from(&[("TEMPDIR", "/d")]).0, PathBuf::from("/d"));
     }
 
+    /// The settings each vendor's runtime reads; the pinning threshold, in MiB, times
+    /// 1 MiB fits a 64-bit size_t. (Setting them: mokuro-bunko `tests/gpu_env_cli.rs`,
+    /// in processes of its own.)
+    #[test]
+    fn gpu_env_defaults_go_to_their_vendors_packs() {
+        let names = |v: &str| gpu_env(v).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let on_linux = |v: &[&'static str]| match cfg!(target_os = "linux") {
+            true => v.to_vec(),
+            false => Vec::new(),
+        };
+        assert_eq!(
+            names("rocm7.1"),
+            on_linux(&[
+                MIOPEN_FIND_MODE_VAR,
+                GPU_PINNED_MIN_XFER_VAR,
+                ROCPROFILER_REGISTER_VAR
+            ])
+        );
+        assert_eq!(names("cu130"), on_linux(&[CUDNN_CACHE_LIMIT_VAR]));
+        assert!(names("cpu").is_empty());
+        let mib: u64 = GPU_PINNED_MIN_XFER.parse().unwrap();
+        assert!(mib.checked_mul(1 << 20).is_some());
+    }
+
     #[test]
     fn temp_dir_probe_and_choice() {
         let root = std::env::temp_dir().join(format!("bt-tmpdir-{}", std::process::id()));
@@ -1139,6 +1406,55 @@ mod tests {
         for bad in ["", "/abs", "\\abs", "a/../b", "..", "C:/x", "a//b"] {
             assert!(!safe_relative(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn chars_read_json_shape() {
+        let nar = CharsRead {
+            text: "字".into(),
+            chars: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&nar).unwrap(),
+            r#"{"text":"字","chars":null}"#
+        );
+        let cs = CharsRead {
+            text: "字".into(),
+            chars: Some(vec![CharEntry("字".into(), 1.0, 2.0, 3.0, 4.0, 0.5)]),
+        };
+        assert_eq!(
+            serde_json::to_string(&cs).unwrap(),
+            r#"{"text":"字","chars":[["字",1.0,2.0,3.0,4.0,0.5]]}"#
+        );
+        let back: Vec<CharsRead> =
+            serde_json::from_str(r#"[{"text":"字","chars":[["字",1.0,2.0,3.0,4.0,0.5]]}]"#)
+                .unwrap();
+        assert_eq!(back, vec![cs]);
+    }
+
+    #[test]
+    fn detect_out_json_shape() {
+        let d = DetectOut {
+            n: 5880,
+            cand: vec![[1.0, 2.0, 3.0, 4.0, 0.5]],
+        };
+        assert_eq!(
+            serde_json::to_string(&d).unwrap(),
+            r#"{"n":5880,"cand":[[1.0,2.0,3.0,4.0,0.5]]}"#
+        );
+        assert_eq!(DETECT_IO, "detect-1");
+    }
+
+    #[test]
+    fn old_packs_never_see_max_batch() {
+        let o = LoadOptions {
+            tokenizer: "v.json".into(),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&o).unwrap().contains("max_batch"));
+        let back: LoadOptions =
+            serde_json::from_str(r#"{"tokenizer":"v.json","max_batch":8}"#).unwrap();
+        assert_eq!(back.max_batch, Some(8));
     }
 
     #[test]
