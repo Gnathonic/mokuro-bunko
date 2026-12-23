@@ -111,6 +111,7 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
         let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
         out.push(spool_row(config, store_dir.as_deref(), live, &OsDisk));
         out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
+        out.extend(series_owner_merge_rows(&config.storage.layout().database()));
         out.extend(credentials_row(&cloud));
         return out;
     }
@@ -163,6 +164,7 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
     out.push(spool_row(config, store_dir.as_deref(), live, &OsDisk));
     out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
+    out.extend(series_owner_merge_rows(&config.storage.layout().database()));
     out.extend(credentials_row(&cloud));
     out
 }
@@ -680,8 +682,8 @@ fn respelled(files: &[&str], name: &str) -> Option<String> {
 }
 
 /// "Series owner records merged by the rekey": the records the database's rekey to
-/// the one fold ([`bunko_db::series_owner_merges_at`], read-only) merged into an
-/// earlier one of the same series (`STRASSE/` and `Straße/`), one Warn row each.
+/// the one fold ([`bunko_db::series_owner_merges_at`], read-only) merged into a
+/// later one of the same series (`STRASSE/` and `Straße/`), one Warn row each.
 pub fn series_owner_merge_rows(database: &Path) -> Vec<Row> {
     let merges = match bunko_db::series_owner_merges_at(database) {
         Ok(m) => m,
@@ -701,7 +703,7 @@ fn merge_rows(merges: Vec<bunko_db::SeriesOwnerMerge>) -> Vec<Row> {
                 Verdict::Warn,
                 "Series owner records merged by the rekey",
                 format!(
-                    "{}/ (owned by {}) is one series with {}/ under the one filename fold: the earlier record is kept, {} owns both",
+                    "{}/ (owned by {}) is one series with {}/ under the one filename fold: the later record is kept, {} owns both",
                     m.folder_name, m.owner, m.kept_folder, m.kept_owner
                 ),
                 Some(format!(
@@ -1347,7 +1349,41 @@ mod tests {
         assert_eq!(rows.len(), 5, "{rows:?}");
     }
 
-    /// The series owner records the database's rekey merged are reported, read-only.
+    /// The series owner records the database's rekey merged are reported for every kind
+    /// of library: the database is on this computer whatever holds the volumes.
+    #[test]
+    fn series_owner_merges_are_reported_for_every_library() {
+        for backend in [
+            LibraryBackend::Local,
+            LibraryBackend::Folder,
+            LibraryBackend::GDrive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = cloud_config(dir.path(), backend);
+            let path = c.storage.layout().database();
+            bunko_store::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = bunko_db::Database::open(&path).unwrap();
+            db.with_writer_connection(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO series_folder_owners VALUES \
+                     ('strasse', 'STRASSE', 'bob', '2026-01-01 00:00:00'), \
+                     ('stra\u{df}e', 'Stra\u{df}e', 'alice', '2026-01-02 00:00:00')",
+                )
+            })
+            .unwrap();
+            drop(db);
+            drop(bunko_db::Database::open(&path).unwrap());
+            let merged = "STRASSE/ (owned by bob) is one series with Stra\u{df}e/";
+            let rows = checks(&c);
+            assert_eq!(
+                rows.iter().filter(|r| r.detail.starts_with(merged)).count(),
+                1,
+                "{backend:?}: {rows:?}"
+            );
+        }
+    }
+
+    /// Read-only, from a database or none.
     #[test]
     fn series_owner_merges_are_reported() {
         let dir = tempfile::tempdir().unwrap();

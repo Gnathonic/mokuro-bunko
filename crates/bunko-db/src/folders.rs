@@ -9,7 +9,7 @@
 //! folder. Owner names compare ignoring ASCII case, as account names do. The key is
 //! asked again at every open ([`rekey_series_folder_owners`]): a record keyed by an
 //! older key moves to its current one, and of records that come to share a key the
-//! earliest recorded is kept, the others reported ([`Database::series_owner_merges`]).
+//! latest recorded is kept, the others reported ([`Database::series_owner_merges`]).
 //!
 //! A record says nothing about whether its folder still exists: the server checks the
 //! listing before it acts on one (a folder can go without a hook: a crash, a delete in
@@ -77,7 +77,7 @@ fn forget(conn: &Connection, key: &str) -> Result<bool> {
 }
 
 /// A series owner record the rekey at open ([`rekey_series_folder_owners`]) merged into
-/// an earlier one of the same series key: `folder_name`'s record by `owner` went, the
+/// a later one of the same series key: `folder_name`'s record by `owner` went, the
 /// record of `kept_folder` by `kept_owner` stayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeriesOwnerMerge {
@@ -90,17 +90,20 @@ pub struct SeriesOwnerMerge {
 /// Bring every `series_folder_owners` record under its current series key
 /// ([`key_of`]): a record keyed otherwise (an older key: before fold v2, `Straße/` and
 /// `STRASSE/` were two series) moves to its key, and where several records come to
-/// share one, the earliest recorded (`recorded_at`, then the oldest row) is kept and
-/// every other is dropped, each logged and written to the audit log
-/// ([`SERIES_OWNER_MERGED`], which doctor reports). Idempotent; inside the caller's
-/// write transaction. A record whose folder name keys to nothing stays as it is.
-/// Returns the merges made.
+/// share one, the latest recorded is kept and every other is dropped, each logged and
+/// written to the audit log ([`SERIES_OWNER_MERGED`], which doctor reports). The latest,
+/// as a later creator's record replaces a series' one in [`put`]: Bunko made no second
+/// spelling of a listed folder, so the earlier record's folder had gone without a hook.
+/// Of records of one moment the smallest folder name is kept: should both folders be
+/// there, it is the one a request reaches ([`bunko_core::sidecar_names::case_losers`]).
+/// Idempotent; inside the caller's write transaction. A record whose folder name keys to
+/// nothing stays as it is. Returns the merges made.
 pub(crate) fn rekey_series_folder_owners(conn: &Connection) -> Result<Vec<SeriesOwnerMerge>> {
     type Row = (i64, String, String, String, String);
     let rows: Vec<Row> = conn
         .prepare(
             "SELECT rowid, series_key, folder_name, owner_username, recorded_at \
-             FROM series_folder_owners ORDER BY recorded_at, rowid",
+             FROM series_folder_owners ORDER BY recorded_at DESC, folder_name, rowid",
         )?
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -137,7 +140,7 @@ pub(crate) fn rekey_series_folder_owners(conn: &Connection) -> Result<Vec<Series
             };
             tracing::warn!(
                 "[LIBRARY] Series owner records: {:?} (owned by {}) is one series with {:?} \
-                 (owned by {}) under the one filename fold; the earlier record, {:?}'s, is kept",
+                 (owned by {}) under the one filename fold; the later record, {:?}'s, is kept",
                 merge.folder_name,
                 merge.owner,
                 merge.kept_folder,
@@ -412,17 +415,20 @@ mod tests {
     use crate::testutil::temp_db;
 
     /// Records keyed before fold v2 (`straße` and `strasse` were two series) are rekeyed
-    /// at the next open, in place: the earliest record of a series is kept, the other
-    /// is reported (logged, audited, `series_owner_merges`), and a later open changes
-    /// nothing.
+    /// at the next open, in place: the latest record of a series is kept (its creator could
+    /// not have made the folder while the other was listed), of records made at once the
+    /// smallest spelling; the others are reported (logged, audited,
+    /// `series_owner_merges`), and a later open changes nothing.
     #[test]
-    fn the_rekey_at_open_keeps_the_earliest_record() {
+    fn the_rekey_at_open_keeps_the_latest_record() {
         let (dir, db) = temp_db();
         let path = dir.path().join("mokuro.db");
         db.write(|conn| {
             for (key, folder, owner, at) in [
-                ("stra\u{df}e", "Stra\u{df}e", "alice", "2026-01-02 00:00:00"),
                 ("strasse", "STRASSE", "bob", "2026-01-01 00:00:00"),
+                ("stra\u{df}e", "Stra\u{df}e", "alice", "2026-01-02 00:00:00"),
+                ("wei\u{df}", "Wei\u{df}", "alice", "2026-01-02 00:00:00"),
+                ("weiss", "WEISS", "bob", "2026-01-02 00:00:00"),
                 ("dr stone", "Dr Stone", "carol", "2026-01-03 00:00:00"),
                 ("x\u{200b}y", "X\u{200B}Y", "dave", "2026-01-04 00:00:00"),
             ] {
@@ -453,27 +459,36 @@ mod tests {
             got,
             [
                 ("dr stone", "Dr Stone", "carol"),
-                ("strasse", "STRASSE", "bob"),
+                ("strasse", "Stra\u{df}e", "alice"),
+                ("weiss", "WEISS", "bob"),
                 ("xy", "X\u{200B}Y", "dave"),
             ]
         );
         assert_eq!(
-            db.series_folder_owner("Stra\u{df}e").unwrap().as_deref(),
-            Some("bob")
+            db.series_folder_owner("STRASSE").unwrap().as_deref(),
+            Some("alice")
         );
-        let merged = vec![super::SeriesOwnerMerge {
-            folder_name: "Stra\u{df}e".into(),
-            owner: "alice".into(),
-            kept_folder: "STRASSE".into(),
-            kept_owner: "bob".into(),
-        }];
+        let merged = vec![
+            super::SeriesOwnerMerge {
+                folder_name: "STRASSE".into(),
+                owner: "bob".into(),
+                kept_folder: "Stra\u{df}e".into(),
+                kept_owner: "alice".into(),
+            },
+            super::SeriesOwnerMerge {
+                folder_name: "Wei\u{df}".into(),
+                owner: "alice".into(),
+                kept_folder: "WEISS".into(),
+                kept_owner: "bob".into(),
+            },
+        ];
         assert_eq!(db.series_owner_merges().unwrap(), merged);
         drop(db);
         // Read-only, as doctor reads it; and a later open merges nothing more.
         assert_eq!(super::series_owner_merges_at(&path).unwrap(), merged);
         let db = crate::Database::open(&path).unwrap();
         assert_eq!(db.series_owner_merges().unwrap(), merged);
-        assert_eq!(db.list_series_folder_owners().unwrap().len(), 3);
+        assert_eq!(db.list_series_folder_owners().unwrap().len(), 4);
         assert!(
             super::series_owner_merges_at(&dir.path().join("none.db"))
                 .unwrap()

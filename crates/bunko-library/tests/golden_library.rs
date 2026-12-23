@@ -422,24 +422,38 @@ fn canonical(value: &JsonValue) -> String {
     pyjson::dumps(value, DumpOptions::DEFAULT).unwrap()
 }
 
-/// 0.5.3's index with 0.7's one deliberate difference: `Dr Stone 03.CBZ` is an archive
-/// (`has_cbz`; 0.5.3 asked for exactly `.cbz`), so it is also waiting for a cover.
-fn expected_index_07() -> String {
+/// Python's text with one deliberate difference; `from` must be there exactly once.
+fn changed(python: &str, from: &str, to: &str) -> String {
+    assert_eq!(python.matches(from).count(), 1, "{from} in {python}");
+    python.replace(from, to)
+}
+
+/// 0.5.3's index with the deliberate differences. 0.7: `Dr Stone 03.CBZ` is an archive
+/// (`has_cbz`; 0.5.3 asked for exactly `.cbz`), so it is also waiting for a cover. 0.8:
+/// `v.1.Upper.mokuro` is the volume's `upper` layer (0.5.3 took lowercase ids only).
+fn expected_index() -> String {
     let python = canonical(&load_json("expected/index.json"));
-    let (from, to) = (
+    let python = changed(
+        &python,
         r#"{"name": "Dr Stone 03", "has_cbz": false,"#,
         r#"{"name": "Dr Stone 03", "has_cbz": true,"#,
     );
-    assert_eq!(python.matches(from).count(), 1, "{python}");
-    let (thumbs_from, thumbs_to) = (r#""pending_thumbnails": 10"#, r#""pending_thumbnails": 11"#);
-    assert_eq!(python.matches(thumbs_from).count(), 1, "{python}");
-    python.replace(from, to).replace(thumbs_from, thumbs_to)
+    let python = changed(
+        &python,
+        r#""pending_thumbnails": 10"#,
+        r#""pending_thumbnails": 11"#,
+    );
+    changed(
+        &python,
+        r#""cover": "Odd.Name. With.Dots/v.1.webp", "sidecars": ["hayai-nova"]"#,
+        r#""cover": "Odd.Name. With.Dots/v.1.webp", "sidecars": ["hayai-nova", "upper"]"#,
+    )
 }
 
 #[test]
 fn library_index_matches_python() {
     let (_temp, root) = fixture_library();
-    assert_eq!(canonical(&snapshot_json(&root)), expected_index_07());
+    assert_eq!(canonical(&snapshot_json(&root)), expected_index());
 }
 
 #[test]
@@ -475,7 +489,21 @@ fn manifests_match_python() {
             continue;
         }
         let actual = actual.map_or(JsonValue::Null, JsonValue::Object);
-        assert_eq!(canonical(&actual), canonical(manifest), "manifest of {key}");
+        let mut want = canonical(manifest);
+        // 0.8 (deliberate): `v.1.Upper.mokuro` is the volume's `upper` layer, where
+        // Python took lowercase ids only.
+        if key == "Odd.Name. With.Dots/v.1" {
+            want = changed(
+                &want,
+                r#""modified": "2023-11-15T06:00:00Z"}], "cover""#,
+                concat!(
+                    r#""modified": "2023-11-15T06:00:00Z"}, {"id": "upper", "#,
+                    r#""url": "/mokuro-reader/Odd.Name.%20With.Dots/v.1.Upper.mokuro", "#,
+                    r#""size": 2, "modified": "2023-11-15T05:26:40Z"}], "cover""#,
+                ),
+            );
+        }
+        assert_eq!(canonical(&actual), want, "manifest of {key}");
         checked += 1;
     }
     assert!(checked > 10);

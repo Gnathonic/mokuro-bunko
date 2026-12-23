@@ -897,6 +897,11 @@ fn per_user_rewrite(path: &str) -> Option<String> {
     (canonical != relative).then(|| format!("{LIBRARY_PREFIX}{canonical}"))
 }
 
+/// On a request whose path [`PathCase::rewrite_request`] respelled: the decoded path as
+/// the client sent it.
+#[derive(Debug, Clone)]
+pub(crate) struct AsSent(pub String);
+
 /// The request-edge rewrite (0.5.3 `PathCaseMiddleware`).
 #[derive(Debug, Clone)]
 pub struct PathCase {
@@ -952,6 +957,7 @@ impl PathCase {
             && let Some(uri) = with_path(&parts.uri, &paths::quote_path(&canonical))
         {
             parts.uri = uri;
+            parts.extensions.insert(AsSent(path));
         }
         if matches!(parts.method.as_str(), "MOVE" | "COPY") {
             let keep = if parts.method.as_str() == "MOVE" {

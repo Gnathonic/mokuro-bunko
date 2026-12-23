@@ -280,8 +280,9 @@ space), so `Kingdom/`, `kingdom/`, `Straße/` and `STRASSE/` share one. Keep tha
 row, with its `folder_name` the spelling you kept and its `owner_username` the account
 that should own it (delete the row to leave the series shared, as adoption left it).
 A database from a 0.8 beta, whose rows were keyed by the lowercase name, is rekeyed at
-every start; where two rows come to share a key the earlier recorded is kept and the
-other is reported by doctor ("Series owner records merged by the rekey"). Move each account's corrections
+every start; where two rows come to share a key the later recorded is kept (Bunko made no
+second spelling of a folder that was there, so that folder is the newer one) and the other
+is reported by doctor ("Series owner records merged by the rekey"). Move each account's corrections
 from `users/<u>/edits/<hidden spelling>/` to the folder in use the same way. Its
 uploader cannot fix that by uploading it again if they have only the Uploader role
 (the upload over the merged file is refused) unless an admin, editor or inviter deletes
@@ -330,7 +331,13 @@ lowercase, 1.11 and 1.12 by their composed form in lowercase, with a layer id ta
 written. Everything they pair Bunko pairs the same way (but for the last row below), and
 every file they write lands on the entry Bunko already lists (a write in another spelling
 reaches the listed one), so what any account can write or delete is the same with every
-reader. They only see fewer files:
+reader. Corrections are kept where such a reader shows them: an account's own is always
+listed as `<archive name>.edit.mokuro` (or `.edit-<n>.mokuro`), and a save of a correction
+file in the shared folder itself (the `curated` layer; in a cloud library the progress
+user's own) is refused with 409 (`case-variant`) while the folder lists that file under a
+name 1.11 and 1.12 do not show, such as `V.Curated.mokuro`. The answer names the rename that
+settles it. A reader that follows rule 2 writes to the listed name and is not refused.
+Otherwise released readers only see fewer files:
 
 | Listed in the folder | Bunko 0.8 (rule 2) | Mokuro Reader 1.10.0 | Mokuro Reader 1.11 and 1.12 |
 | --- | --- | --- | --- |

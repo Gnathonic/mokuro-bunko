@@ -988,3 +988,151 @@ async fn a_folder_with_a_marker_file_in_it_is_copied_moved_and_deleted() {
     }
     assert!(names(&env.lib("")).is_empty());
 }
+
+/// The names `user` sees in `<folder>/`, exactly as the listing spells them, covers and
+/// the compiled `series.json` left out.
+async fn seen(env: &Env, user: &str, folder: &str) -> Vec<String> {
+    let path = format!("/mokuro-reader/{folder}/");
+    let r = env
+        .send(user, "PROPFIND", &path, &[("depth", "1")], Vec::new())
+        .await;
+    assert_eq!(r.status, 207, "{}", r.text());
+    let text = r.text();
+    let mut out: Vec<String> = text
+        .split("<D:href>")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("</D:href>").map(|(href, _)| href))
+        .map(|href| {
+            percent_encoding::percent_decode_str(href)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .filter_map(|href| href.strip_prefix(path.as_str()).map(str::to_string))
+        .filter(|n| !n.is_empty() && !n.contains(".webp") && n != "series.json")
+        .collect();
+    out.sort();
+    out
+}
+
+/// A file made by hand whose name is one with a volume's correction (`X.EDIT.mokuro`,
+/// `STRASSE.edit.mokuro` beside `Straße.cbz`) never lends its spelling to an account's
+/// own: that is made, and listed, as `<archive stem>.edit.mokuro`, the one name Mokuro
+/// Reader 1.11 and 1.12 pair with the volume too. The hand-made file stays as it was.
+#[tokio::test]
+async fn a_correction_is_listed_under_the_name_every_reader_pairs() {
+    let env = Env::new();
+    for (i, (archive, stray, want)) in [
+        ("X.cbz", "X.EDIT.mokuro", "X.edit.mokuro"),
+        ("X.cbz", "X.ed\u{200B}it.mokuro", "X.edit.mokuro"),
+        ("X.cbz", "x.edit.MOKURO", "X.edit.mokuro"),
+        (
+            "Stra\u{df}e.cbz",
+            "STRASSE.edit.mokuro",
+            "Stra\u{df}e.edit.mokuro",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let folder = format!("F{i}");
+        std::fs::create_dir_all(env.lib(&folder)).unwrap();
+        std::fs::write(env.lib(&format!("{folder}/{stray}")), b"{\"by\":1}").unwrap();
+        let r = env
+            .put(
+                "alice",
+                &format!("/mokuro-reader/{folder}/{archive}"),
+                cbz(1),
+            )
+            .await;
+        assert_eq!(r.status, 201, "{stray:?}: {}", r.text());
+        let path = format!("/mokuro-reader/{folder}/{want}");
+        for (user, status) in [("reader", 201), ("bob", 201), ("bob", 204)] {
+            let mine = format!(r#"{{"pages":[],"by":"{user}"}}"#).into_bytes();
+            let r = env.put(user, &path, mine.clone()).await;
+            assert_eq!(r.status, status, "{user} beside {stray:?}: {}", r.text());
+            assert_eq!(seen(&env, user, &folder).await, [archive, want], "{user}");
+            let r = env.send(user, "GET", &path, &[], Vec::new()).await;
+            assert_eq!((r.status, r.body), (200, mine), "{user} beside {stray:?}");
+        }
+        assert_eq!(
+            std::fs::read(env.lib(&format!("{folder}/{stray}"))).unwrap(),
+            b"{\"by\":1}"
+        );
+    }
+}
+
+/// The shared `curated` layer is one file for everyone. While the folder lists it under
+/// a name Mokuro Reader 1.11 and 1.12 do not pair with the volume, a client that asks
+/// for it by the usual name does not see the listed one, nor would anyone else on such a
+/// reader see what it saves: refused, naming the rename that settles it. A client that
+/// writes to the listed name (rule 2) is not, nor is one beside a name both pair.
+#[tokio::test]
+async fn the_curated_layer_is_saved_only_where_the_client_sees_it() {
+    let env = Env::new();
+    let body = br#"{"pages":[]}"#.to_vec();
+    for (i, (archive, stray, usual)) in [
+        ("X.cbz", "X.Curated.mokuro", "X.curated.mokuro"),
+        ("X.cbz", "X.cura\u{200B}ted.mokuro", "X.curated.mokuro"),
+        (
+            "Stra\u{df}e.cbz",
+            "STRASSE.curated.mokuro",
+            "Stra\u{df}e.curated.mokuro",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let folder = format!("F{i}");
+        let at = |name: &str| format!("/mokuro-reader/{folder}/{name}");
+        std::fs::create_dir_all(env.lib(&folder)).unwrap();
+        std::fs::write(env.lib(&format!("{folder}/{stray}")), b"{\"by\":1}").unwrap();
+        let r = env.put("alice", &at(archive), cbz(1)).await;
+        assert_eq!(r.status, 201, "{stray:?}: {}", r.text());
+        for user in ["alice", "editor"] {
+            let r = env.put(user, &at(usual), body.clone()).await;
+            assert_eq!(r.status, 409, "{user} beside {stray:?}: {}", r.text());
+            let verdict = r.json();
+            assert_eq!(verdict["reason"], "case-variant");
+            assert_eq!(verdict["retry"], false);
+            let detail = verdict["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(&format!("{stray:?}")) && detail.contains(&format!("{usual:?}")),
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(env.lib(&format!("{folder}/{stray}"))).unwrap(),
+            b"{\"by\":1}"
+        );
+        // It is that layer still: read by the usual name, written by the listed one.
+        let r = env.send("reader", "GET", &at(usual), &[], Vec::new()).await;
+        assert_eq!((r.status, r.body), (200, b"{\"by\":1}".to_vec()));
+        let r = env.put("alice", &at(stray), body.clone()).await;
+        assert_eq!(r.status, 204, "{stray:?}: {}", r.text());
+        // Renamed as told, it is saved by every client.
+        let r = env.mv("editor", &at(stray), &at(usual)).await;
+        assert!(matches!(r.status, 201 | 204), "{stray:?}: {}", r.text());
+        let r = env.put("alice", &at(usual), body.clone()).await;
+        assert_eq!(r.status, 204, "{}", r.text());
+        assert_eq!(seen(&env, "reader", &folder).await, [archive, usual]);
+    }
+    // Spellings both rules pair with the volume: the listed one is written.
+    for (i, listed) in ["x.curated.mokuro", "X.curated.MOKURO"]
+        .into_iter()
+        .enumerate()
+    {
+        let folder = format!("G{i}");
+        std::fs::create_dir_all(env.lib(&folder)).unwrap();
+        std::fs::write(env.lib(&format!("{folder}/{listed}")), b"{}").unwrap();
+        let at = |name: &str| format!("/mokuro-reader/{folder}/{name}");
+        let r = env.put("alice", &at("X.cbz"), cbz(1)).await;
+        assert_eq!(r.status, 201, "{}", r.text());
+        for name in ["X.curated.mokuro", listed] {
+            let r = env.put("alice", &at(name), body.clone()).await;
+            assert_eq!(r.status, 204, "{name:?} onto {listed:?}: {}", r.text());
+        }
+        let mut want = vec!["X.cbz", listed];
+        want.sort();
+        assert_eq!(names(&env.lib(&folder)), want);
+    }
+}

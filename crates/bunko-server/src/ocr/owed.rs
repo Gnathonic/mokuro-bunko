@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use bunko_core::generations::Generation;
-use bunko_core::sidecar_names::Folder;
+use bunko_core::sidecar_names::{Folder, strip_suffix_folded};
 use bunko_library::sidecar;
 use bunko_store::fs;
 
@@ -131,7 +131,7 @@ pub fn listed_sidecar_paths_in(
     Some(match (listed(&plain), listed(&gz)) {
         (false, true) => {
             let name = gz.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            let base = name.get(..name.len().saturating_sub(3)).unwrap_or(name);
+            let base = strip_suffix_folded(name, ".gz").unwrap_or(name);
             (directory.join(base), gz)
         }
         (true, false) => {
@@ -833,6 +833,13 @@ mod tests {
             pair("v.mokuro", "v.mokuro.gz")
         );
         std::fs::remove_file(s.join("v.mokuro.gz")).unwrap();
+        // A `.gz` only the fold shows is cut off whole: never one path for both.
+        std::fs::write(s.join("v.mokuro.g\u{200D}z"), b"{}").unwrap();
+        assert_eq!(
+            listed_sidecar_paths(&s.join("V.cbz"), ".mokuro"),
+            pair("v.mokuro", "v.mokuro.g\u{200D}z")
+        );
+        std::fs::remove_file(s.join("v.mokuro.g\u{200D}z")).unwrap();
         std::fs::write(s.join("v.mokuro"), b"{\"pages\":[]}").unwrap();
         let (plain, gz) = listed_sidecar_paths(&s.join("V.cbz"), ".mokuro").unwrap();
         assert_eq!(

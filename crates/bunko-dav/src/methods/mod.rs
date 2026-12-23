@@ -26,8 +26,10 @@ pub(crate) const XML_BODY_LIMIT: usize = 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Req {
     pub method: Method,
-    /// The request path, percent-decoded (not normalised).
+    /// The request path, percent-decoded (not normalised), in the listed spelling.
     pub path: String,
+    /// `path` as the client spelled it, when that was otherwise.
+    pub sent: Option<String>,
     pub headers: HeaderMap,
     pub uri: Uri,
     pub ctx: DavContext,
@@ -97,7 +99,7 @@ fn request_info(req: &Request<Body>) -> DavInfo {
 }
 
 async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext) -> Resp {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let Some(path) = paths::decode_request_path(parts.uri.path()) else {
         return response::status_page(
             StatusCode::BAD_REQUEST,
@@ -108,6 +110,10 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
     let r = Req {
         method: parts.method,
         path,
+        sent: parts
+            .extensions
+            .remove::<crate::path_case::AsSent>()
+            .map(|sent| sent.0),
         headers: parts.headers,
         uri: parts.uri,
         ctx,

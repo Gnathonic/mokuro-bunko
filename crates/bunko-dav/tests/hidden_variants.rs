@@ -528,6 +528,41 @@ async fn per_user_files_exist_by_the_listing() {
     );
 }
 
+/// The cloud-root owner's correction is the file in the shared folder, read by whoever
+/// opens that folder directly. While it is listed under a name Mokuro Reader 1.11 and
+/// 1.12 do not pair with the volume (`V.EDIT.mokuro`, made by hand), a client asking for
+/// `V.edit.mokuro` is told to rename it instead of saving where it sees nothing; one
+/// writing to the listed name saves. Everyone else's own copy is not concerned.
+#[tokio::test]
+async fn the_owners_correction_is_saved_only_where_the_client_sees_it() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("S")).unwrap();
+    std::fs::write(env.lib("S/V.cbz"), b"v").unwrap();
+    std::fs::write(env.lib("S/V.EDIT.mokuro"), layer("hand")).unwrap();
+    let (usual, listed) = (
+        "/mokuro-reader/S/V.edit.mokuro",
+        "/mokuro-reader/S/V.EDIT.mokuro",
+    );
+    let put = as_owner(&env, "PUT", usual, &layer("owner")).await;
+    assert_eq!(put.code(), 409, "{}", put.text());
+    assert_eq!(put.json()["reason"], "case-variant");
+    assert_eq!(
+        std::fs::read(env.lib("S/V.EDIT.mokuro")).unwrap(),
+        layer("hand")
+    );
+    let got = as_owner(&env, "GET", usual, b"").await;
+    assert_eq!((got.code(), got.body), (200, layer("hand")));
+    let put = as_owner(&env, "PUT", listed, &layer("owner")).await;
+    assert_eq!(put.code(), 204, "{}", put.text());
+    assert_eq!(names(&env.lib("S")), ["V.EDIT.mokuro", "V.cbz"]);
+    let put = req(&env, Some("alice"), "PUT", usual, &[], &layer("alice")).await;
+    assert_eq!(put.code(), 201, "{}", put.text());
+    assert_eq!(
+        names(&env.base.join("users/alice/edits/S")),
+        ["V.edit.mokuro"]
+    );
+}
+
 /// An account sees its own corrections beside the library files. A name spelled
 /// otherwise than one of them (`v.EDIT.mokuro` beside alice's `V.edit.mokuro`) is, by
 /// sidecar names rule 2 (ids folded), that very correction: the write replaces it in

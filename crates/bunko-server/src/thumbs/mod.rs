@@ -62,6 +62,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use bunko_core::Config;
+use bunko_core::sidecar_names::split_mokuro;
 use bunko_db::Database;
 use bunko_store::{Durability, Mode, Origin, WriteIntent, fs};
 use parking_lot::{Mutex, RwLock};
@@ -1349,8 +1350,7 @@ fn check_sidecar_capped(path: &Path, cap: u64) -> SidecarCheck {
     let too_large = |e: &std::io::Error| e.kind() == std::io::ErrorKind::FileTooLarge;
     let open = || -> std::io::Result<Box<dyn Read>> {
         let file = fs::File::open(path)?;
-        let gz = path.to_string_lossy().ends_with(".mokuro.gz");
-        let reader: Box<dyn Read> = if gz {
+        let reader: Box<dyn Read> = if bunko_library::sidecar::is_gz(path) {
             Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
         } else {
             Box::new(std::io::BufReader::new(file))
@@ -1380,7 +1380,8 @@ fn check_sidecar_capped(path: &Path, cap: u64) -> SidecarCheck {
     let Ok(text) = String::from_utf8(text) else {
         return SidecarCheck::Invalid;
     };
-    match bunko_layout::json::Value::parse(&text) {
+    // A leading BOM is tolerated, as every reader of the file does (rule 2, R7).
+    match bunko_layout::json::Value::parse(bunko_library::pyjson::strip_bom(&text)) {
         Ok(_) => SidecarCheck::Valid,
         Err(e) if e.to_string().contains("surrogate") => SidecarCheck::Valid,
         Err(_) => SidecarCheck::Invalid,
@@ -1432,12 +1433,13 @@ fn holds_jxl(cbz: &Path) -> bool {
         .is_ok_and(|entries| entries.iter().any(|e| suffix_lower(&e.filename) == ".jxl"))
 }
 
-/// `_remove_corrupt_sidecars`: delete every invalid library sidecar; returns how many.
+/// `_remove_corrupt_sidecars`: delete every invalid library sidecar, its suffix in any
+/// spelling (rule 2: `V.MOKURO`); returns how many.
 pub fn remove_corrupt_sidecars(library: &Path, db: Option<&Database>) -> usize {
     let mut found = Vec::new();
     walk(library, true, &mut |p| {
-        let name = p.to_string_lossy();
-        if name.ends_with(".mokuro") || name.ends_with(".mokuro.gz") {
+        let name = p.file_name().and_then(|n| n.to_str());
+        if name.is_some_and(|n| split_mokuro(n).is_some()) {
             found.push(p.to_path_buf());
         }
     });
@@ -2729,6 +2731,33 @@ mod tests {
                 "sur.mokuro"
             ]
         );
+    }
+
+    /// A sidecar in any spelling of its suffix is looked at, and read as its spelling
+    /// says: a good gzipped `D.MOKURO.GZ` stays. So does one with a BOM.
+    #[test]
+    fn corrupt_sidecars_are_found_in_every_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        let gz = |body: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(body).unwrap();
+            gz.finish().unwrap()
+        };
+        std::fs::write(lib.join("S/A.MOKURO"), br#"{"pages": []}"#).unwrap();
+        std::fs::write(lib.join("S/B.MOKURO"), br#"{"pages": ["#).unwrap();
+        std::fs::write(lib.join("S/C.mokuro.g\u{200D}z"), b"not gzip").unwrap();
+        std::fs::write(lib.join("S/D.MOKURO.GZ"), gz(br#"{"a": 1}"#)).unwrap();
+        std::fs::write(lib.join("S/E.MOKURO"), b"\xEF\xBB\xBF{\"pages\": []}").unwrap();
+        std::fs::write(lib.join("S/F.mokuro.gz"), gz(b"\xEF\xBB\xBF{}")).unwrap();
+        assert_eq!(remove_corrupt_sidecars(&lib, None), 2);
+        let mut left: Vec<String> = std::fs::read_dir(lib.join("S"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["A.MOKURO", "D.MOKURO.GZ", "E.MOKURO", "F.mokuro.gz"]);
     }
 
     /// An uploaded sidecar of 100k nested `[` holding a `NaN` (which serde refuses and

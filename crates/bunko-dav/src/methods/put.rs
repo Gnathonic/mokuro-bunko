@@ -184,8 +184,9 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     // `.mokuro` with an edit's body, checked before anything is staged.
     let layer_rule = match paths::classify(&req.path) {
         paths::Target::Library(rel) => {
-            let inner2 = inner.clone();
-            super::blocking(move || inner2.roots.layer_put_rule(&rel)).await?
+            let sent = paths::uri_name(req.sent.as_deref().unwrap_or(&req.path)).to_string();
+            let (inner2, ctx) = (inner.clone(), req.ctx.clone());
+            super::blocking(move || inner2.roots.layer_put_rule(&rel, &sent, ctx.caller())).await?
         }
         _ => None,
     };
@@ -207,6 +208,19 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
                 "no-volume",
                 "No volume for these corrections: a .cbz of that name must be beside them, \
                  and the name must end in .mokuro.",
+                false,
+            )
+            .into());
+        }
+        Some(Err(LayerRefusal::Respell { listed, to })) => {
+            return Err(Rejection::new(
+                409,
+                "case-variant",
+                format!(
+                    "The folder lists this file as {listed:?}, a name Mokuro Reader up to 1.12 \
+                     does not show with the volume: nobody using it would see these \
+                     corrections. Rename that file to {to:?}, then save them again."
+                ),
                 false,
             )
             .into());

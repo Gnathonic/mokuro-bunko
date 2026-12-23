@@ -31,7 +31,7 @@ pub fn is_cbz_name(name: &str) -> bool {
 }
 
 /// Is `path` read through gzip: its name's fold ends `.gz`?
-pub(crate) fn is_gz(path: &Path) -> bool {
+pub fn is_gz(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| sidecar_names::strip_suffix_folded(name, ".gz").is_some())
@@ -357,28 +357,6 @@ pub fn listed_sibling_in_with(
     crate::fsutil::pick_winner(directory, &fold, ours).map(|c| directory.join(c))
 }
 
-/// `split_layer_sidecar`: `("Vol 1", "hayai-nova")` for
-/// `Vol 1.hayai-nova.mokuro[.gz]`; `None` for the primary, non-sidecars and
-/// postfixes that are not reader layer ids. Splits on the LAST dot.
-///
-/// The 0.5.2 listing-free split, suffixes exact as Python had them (the golden
-/// vectors pin it); the catalog index's layer lists and the manifest still pair
-/// through it. Anything that decides what a listed file IS goes through
-/// [`sidecar_names::classify`].
-pub fn split_layer_sidecar(file_name: &str) -> Option<(&str, &str)> {
-    let name = file_name.strip_suffix(".gz").unwrap_or(file_name);
-    let middle = name.strip_suffix(".mokuro")?;
-    let cut = middle.rfind('.')?;
-    if cut == 0 {
-        return None;
-    }
-    let layer = &middle[cut + 1..];
-    if !bunko_core::generations::is_layer_id(layer) {
-        return None;
-    }
-    Some((&middle[..cut], layer))
-}
-
 /// The names of the FILES in `directory` (`None` when it cannot be listed), sorted:
 /// what a [`sidecar_names::Folder`] is built from. A folder is never an archive nor a
 /// sidecar (rule 2), whatever it is named.
@@ -657,21 +635,6 @@ pub fn sidecar_sha256(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn layer_names() {
-        assert_eq!(
-            split_layer_sidecar("Vol 1.hayai-nova.mokuro"),
-            Some(("Vol 1", "hayai-nova"))
-        );
-        assert_eq!(
-            split_layer_sidecar("Vol 1.hayai-nova.mokuro.gz"),
-            Some(("Vol 1", "hayai-nova"))
-        );
-        assert_eq!(split_layer_sidecar("Vol 1.mokuro"), None);
-        assert_eq!(split_layer_sidecar("Vol 1.Bad.mokuro"), None);
-        assert_eq!(split_layer_sidecar(".x.mokuro"), None);
-    }
 
     /// A suffix is read on the one fold (rule 2): `V.cb\u{200B}z` is an archive, and
     /// the bytes of `V.mokuro.g\u{200D}z` are gunzipped.

@@ -264,7 +264,7 @@ impl Dav {
             paths::Target::Library(rel) => {
                 let roots = &self.inner.roots;
                 match roots.personal(&rel) {
-                    Some(file) => roots.personal_path(&file.rel, caller?),
+                    Some(file) => roots.personal_path(&file, caller?),
                     None => roots.library_member(&roots.library, &rel),
                 }
             }

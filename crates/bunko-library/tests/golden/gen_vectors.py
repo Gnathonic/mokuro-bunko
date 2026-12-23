@@ -28,7 +28,6 @@ from mokuro_bunko.metadata.validate import parse_series_update  # noqa: E402
 from mokuro_bunko.metadata.merge import StoredSeries, merge_series_update  # noqa: E402
 from mokuro_bunko.metadata.schema import SeriesFacts, SeriesIndexData  # noqa: E402
 from mokuro_bunko.ocr.engine_runner import reading_order  # noqa: E402
-from mokuro_bunko.ocr.generations import split_layer_sidecar  # noqa: E402
 
 OUT = Path(__file__).resolve().parent / "vectors.json"
 NOW = 1_790_000_000.25
@@ -196,17 +195,6 @@ def system_file_cases():
              "image": rc.is_image_extension(rc.trailing_extension(p))} for p in paths]
 
 
-def layer_cases():
-    names = ["Vol 1.hayai-nova.mokuro", "Vol 1.hayai-nova.mokuro.gz", "Vol 1.mokuro", "Vol 1.Bad.mokuro",
-             ".x.mokuro", "Vol 01.5.mokuro", "a.b.c.mokuro", "a..mokuro", "a." + "x" * 33 + ".mokuro",
-             "a." + "x" * 32 + ".mokuro", "a.mokuro.gz.gz", "a.x.mokuro.GZ", "Vol 1.backup.v1.mokuro", "a.-.mokuro"]
-    out = []
-    for name in names:
-        split = split_layer_sidecar(name)
-        out.append({"name": name, "split": list(split) if split else None})
-    return out
-
-
 def natsort_cases():
     lists = [
         ["p10.jpg", "p9.jpg", CIRCLED_1 + ".jpg", "x/p1.jpg", "p1.jpg", "P1.jpg", "p01.jpg", "p001.jpg"],
@@ -333,7 +321,6 @@ def main() -> None:
         "count_chars": count_char_strings(),
         "matched_pages": matched_page_cases(),
         "system_files": system_file_cases(),
-        "layers": layer_cases(),
         "natsort": natsort_cases(),
         "updates": update_cases(),
         "merges": merge_cases(),

@@ -40,7 +40,7 @@
 //! `q.edit.edit.cbz`): one fold, nothing left for two folds to disagree about. Both
 //! sides run the vectors in `interop/contract/sidecar-names.json` (rule 2) and
 //! `interop/contract/fold.json`. Rule v1 (stems NFC-then-lowercased, ids exact) is
-//! retired; how released readers read names is [`legacy`]'s, for doctor only.
+//! retired; how released readers read names is [`legacy`]'s.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

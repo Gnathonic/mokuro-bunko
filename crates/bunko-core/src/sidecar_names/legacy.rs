@@ -1,6 +1,7 @@
-//! How released Mokuro Reader reads sidecar names, for doctor's reports only. Nothing
-//! here decides anything: Bunko reads, writes, governs and sweeps every name by rule 2
-//! ([`super`]).
+//! How released Mokuro Reader reads sidecar names, for doctor's reports and for one
+//! refusal (`bunko_dav`'s layer PUT: a correction is not saved into a shared file such a
+//! reader does not show). Nothing else is decided here: Bunko reads, writes, governs and
+//! sweeps every name by rule 2 ([`super`]).
 //!
 //! Both released rules are `classifyMokuroSidecar` as shipped: `.cbz`, `.mokuro` and
 //! `.mokuro.gz` are matched on the name's Unicode lowercase and cut off the name by
