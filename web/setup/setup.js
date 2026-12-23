@@ -1433,7 +1433,8 @@
             $('reg-pinned').textContent = 'Set by MOKURO_REGISTRATION_MODE: ' + p.registration + '.';
             $('reg-pinned').hidden = false;
             $('reg-later').textContent = 'MOKURO_REGISTRATION_MODE decides this at every start. '
-                + 'To change it for good, change the variable (with Docker, in the compose file) and start Bunko again.';
+                + 'To change it for good, change the variable and start Bunko again. With Docker: change it in the compose file, '
+                + 'the run command or the container template, then recreate the container.';
             document.querySelectorAll('input[name="reg-mode"]').forEach((r) => {
                 r.checked = r.value === p.registration;
                 r.disabled = true;
@@ -2069,6 +2070,7 @@
             await revisit.start();
             return;
         }
+        $('start-btn').disabled = true; // until it does something: see below
         try {
             const resp = await fetch('setup/api/status');
             const data = await resp.json();
@@ -2111,6 +2113,7 @@
         }
 
         $('start-btn').addEventListener('click', purposeNext);
+        $('start-btn').disabled = false;
         $('where-change').addEventListener('click', changePurpose);
         document.querySelectorAll('[data-prev]').forEach((b) => b.addEventListener('click', prev));
         document.querySelectorAll('[data-next]').forEach((b) => b.addEventListener('click', next));

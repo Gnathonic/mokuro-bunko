@@ -40,8 +40,10 @@ try {
     const loginWrites = [];
     let offline = false;
     let optionsFailure = null;
+    let held = null; // {path, until}: this answer waits for that promise
     await page.route('**/*', async (route) => {
         const path = new URL(route.request().url()).pathname;
+        if (held && path === held.path) await held.until;
         if (optionsFailure && path === '/setup/api/options') return route.fulfill(optionsFailure);
         if (offline && path === '/queue/api/status') return route.fulfill({ status: 503, json: {} });
         if (path.endsWith('/autostart') && route.request().method() !== 'GET') {
@@ -118,7 +120,7 @@ try {
         else if (choose) await page.click(`#reg-cards label:has([value="${choose}"])`);
         const cards = await page.locator('[name="reg-mode"]').evaluateAll((els) => els.map((e) => [e.value, e.checked, e.disabled]));
         const note = await page.locator('#reg-pinned').evaluate((e) => (e.hidden ? '' : e.textContent));
-        assert.match(await page.innerText('#reg-later'), pinned ? /change the variable/ : /later in Settings/);
+        assert.match(await page.innerText('#reg-later'), pinned ? /change the variable.*recreate the container/ : /later in Settings/);
         await page.click('#step-registration [data-next]');
         await page.click('#remote-next');
         const sent = page.waitForRequest('**/setup/api/complete');
@@ -151,6 +153,19 @@ try {
         assert.deepEqual(late, { cards: cardsWith('self', true), note: 'Set by MOKURO_REGISTRATION_MODE: self.', sent: { mode: 'self' } });
     }
     delete options.pinned;
+    // "Get started" can be pressed once it leads on, not while an answer is still out.
+    for (const path of ['/setup/api/options', '/setup/api/storage']) {
+        let answer;
+        held = { path, until: new Promise((resolve) => { answer = resolve; }) };
+        const asked = page.waitForRequest('**' + path);
+        await page.goto('http://localhost/setup');
+        await asked;
+        assert(await page.isVisible('#start-btn:disabled'), path);
+        answer();
+        held = null;
+        await page.click('#start-btn:enabled');
+        await page.waitForSelector('#step-where.active');
+    }
     options.ocr = ocrOptions;
 
     await page.goto('http://localhost/setup?purpose=simple');
@@ -576,8 +591,9 @@ try {
     await page.selectOption('#menu-picker', 'overview');
     await page.setViewportSize({ width: 1024, height: 768 });
     assert.equal(await page.innerText('#header-nav'), 'OCR queue');
-    assert(await page.isHidden('#st-account-row'));
-    assert(await page.isHidden('#st-sync'));
+    // Hidden once the library's state has come, which this tab asks for again.
+    await page.waitForSelector('#st-account-row', { state: 'hidden' });
+    await page.waitForSelector('#st-sync', { state: 'hidden' });
     assert(await page.isHidden('#storage-connect'));
     await page.click('#header-nav a[href="queue"]');
     await page.waitForSelector('body.queue-ready');
