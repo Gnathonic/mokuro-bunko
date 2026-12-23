@@ -40,6 +40,10 @@
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
   server's log has it whoever asked. Statuses and `Retry-After` stay.
+- **A new file or folder whose name the library storage does not take is refused at once:**
+  OneDrive takes no `" * : < > ? \ |` in a name, and a library folder on Windows has the
+  rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
+  of it. Files the storage already has under such a name can be used as before.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was

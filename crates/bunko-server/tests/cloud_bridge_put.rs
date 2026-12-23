@@ -597,6 +597,59 @@ async fn a_put_longer_than_the_room_above_the_floor_is_507_before_its_body() {
     server.stop().await;
 }
 
+/// A new name the provider refuses (OneDrive takes no `?`) is a 400 before the body is
+/// read, and nothing of it stays: no staged file, no outbox op, no conflict entry. The
+/// same for MKCOL, COPY and MOVE. A file listed under such a name is replaced as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
+    let fake = fake_library(FakeBackend::onedrive_like());
+    fake.reader_put(&format!("{ROOT}/Series/Who?.mokuro"), b"{}");
+    fake.refuse_in_new_names("?");
+    let server = Server::start(&fake, no_lease).await;
+    server.idle().await;
+    let refused = |r: Resp| {
+        assert_eq!(r.status, 400, "{}", r.text());
+        let text = r.text();
+        assert!(text.contains("does not take this name"), "{text}");
+    };
+    refused(
+        server
+            .put_unread("/mokuro-reader/Series/Vol%203%3F.cbz", 1000)
+            .await,
+    );
+    refused(
+        server
+            .dav("MKCOL", "/mokuro-reader/Why%3F/", &[], None)
+            .await,
+    );
+    let dest = format!("{}/mokuro-reader/Series/Copy%3F.cbz", server.url);
+    for method in ["COPY", "MOVE"] {
+        let headers = [("destination", dest.as_str())];
+        refused(
+            server
+                .dav(method, "/mokuro-reader/Series/Vol%201.cbz", &headers, None)
+                .await,
+        );
+    }
+    let entries = fake.node_at(&format!("{ROOT}/Series/Copy?.cbz"));
+    assert!(entries.is_none() && cloud(&fake, "Series/Vol 1.cbz").is_some());
+    server.idle().await;
+    server.assert_no_staging_leak().await;
+    let store = server.store();
+    let named = |s: &str| s.contains('?');
+    assert!(!store.outbox().iter().any(|o| named(&o.dest)));
+    assert!(store.conflicts().is_empty(), "{:?}", store.conflicts());
+    let r = server
+        .put(
+            "/mokuro-reader/Series/Who%3F.mokuro",
+            &mokuro("Who?", 1, "mine"),
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    server.stop().await;
+}
+
 /// The other bridge writes on a cloud library: MKCOL, COPY (a staged copy published
 /// into the cloud), MOVE (by id) and DELETE (to the provider trash).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

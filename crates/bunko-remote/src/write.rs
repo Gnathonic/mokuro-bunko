@@ -24,7 +24,7 @@ use crate::names::{
 use crate::outbox::{BARRIER, Op, OpKind, OpState};
 use crate::state::{ConflictRow, random_id};
 use crate::status::MARKER_NAME;
-use crate::store::{Core, RemoteStore};
+use crate::store::{Core, RemoteStore, berr_to_io};
 
 /// What a remove may remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +250,26 @@ impl<B: Backend> RemoteStore<B> {
         Ok(())
     }
 
+    /// The provider takes a new file or folder at `rel` under this name
+    /// ([`Backend::accepts_name`]): asked before any byte of it is taken, so that a
+    /// refusal (`InvalidName`: 400) leaves nothing behind. Only the last name counts,
+    /// the folders above it exist; and only a new one: what the index lists keeps its
+    /// name and what may be done with it.
+    pub(crate) fn check_new_name(&self, rel: &RelPath) -> io::Result<()> {
+        if self.core.index.lock().lookup(rel).is_some() {
+            return Ok(());
+        }
+        let segs = rel.segments();
+        let Some(name) = segs.last() else {
+            return Ok(());
+        };
+        self.block_on(
+            "accepts_name",
+            self.core.backend.accepts_name(name, segs.len() == 1),
+        )
+        .map_err(berr_to_io)
+    }
+
     /// A local file outside the store may be published or copied into it only from
     /// the folders Bunko stages files in ([`RemoteStoreConfig::local_sources`]): a
     /// regular file (no symlink, no extra hard link), owned by the user that owns
@@ -381,6 +401,11 @@ impl<B: Backend> RemoteStore<B> {
         if !(exists || o.create || o.create_new) {
             return Err(kind_err(io::ErrorKind::NotFound, p, "no such file"));
         }
+        // A temporary name never reaches the provider: the name it is published under
+        // is checked then.
+        if !exists && !is_temp_name(&rel) {
+            self.check_new_name(&rel)?;
+        }
         let (local, fresh) = match staged {
             Some(l) => (l, false),
             None => {
@@ -438,6 +463,11 @@ impl<B: Backend> RemoteStore<B> {
         let existing = self.core.index.lock().lookup(&rel);
         if existing.as_ref().is_some_and(|e| e.is_dir) {
             return Err(kind_err(io::ErrorKind::IsADirectory, dest, "a folder"));
+        }
+        // A Deferred write is asked about when it is sent: its writer may run in an async
+        // task, and must not wait for the provider.
+        if w.durability == Durability::Sync && existing.is_none() {
+            self.check_new_name(&rel)?;
         }
         // The bytes: a staging file of this store, or a local file elsewhere.
         let staging_rel = staged
@@ -600,6 +630,10 @@ impl<B: Backend> RemoteStore<B> {
                 to,
                 "a folder cannot move into itself",
             ));
+        }
+        // A move to another folder keeps the name, and with it the right to it.
+        if frel.segments().last() != trel.segments().last() {
+            self.check_new_name(&trel)?;
         }
         let deadline = std::time::Instant::now() + BARRIER;
         let src = loop {
@@ -865,9 +899,11 @@ impl<B: Backend> RemoteStore<B> {
                 ))
             };
         }
+        let upto =
+            |k: usize| RelPath::from_segments(segs[..k].iter().cloned()).expect("checked segments");
+        let mut asked = false;
         for k in 1..=segs.len() {
-            let prefix =
-                RelPath::from_segments(segs[..k].iter().cloned()).expect("checked segments");
+            let prefix = upto(k);
             match self.core.index.lock().lookup(&prefix) {
                 Some(e) if e.is_dir => {
                     if k == segs.len() && !all {
@@ -890,6 +926,11 @@ impl<B: Backend> RemoteStore<B> {
                     ));
                 }
                 None => {}
+            }
+            // Every name to be made, before the first is: no half of a path stays.
+            if !asked {
+                (k..=segs.len()).try_for_each(|k| self.check_new_name(&upto(k)))?;
+                asked = true;
             }
             let id = self.core.next_seq();
             let mut op = Op::new(id, OpKind::Mkdir, prefix, Origin::Admin, Durability::Sync);

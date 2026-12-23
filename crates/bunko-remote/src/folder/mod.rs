@@ -2195,6 +2195,10 @@ impl Backend for FolderBackend {
         }
     }
 
+    async fn accepts_name(&self, name: &str, at_root: bool) -> Result<(), BErr> {
+        check_name(name, at_root)
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
         let (parent, name) = (parent.to_string(), name.to_string());
         self.run(OP_LIMIT, move |i| i.mkdir(&parent, &name)).await

@@ -106,6 +106,13 @@ fn is_cut_short(e: &BErr) -> bool {
     matches!(e, BErr::Transient(m) if m.starts_with(CUT_SHORT))
 }
 
+/// How the error for a listing that is no multistatus starts.
+const BAD_LISTING: &str = "bad multistatus";
+
+fn is_bad_listing(e: &BErr) -> bool {
+    matches!(e, BErr::Transient(m) if m.starts_with(BAD_LISTING))
+}
+
 /// How to reach the WebDAV library.
 #[derive(Clone, Default)]
 pub struct WebDavConfig {
@@ -188,6 +195,9 @@ pub struct WebDavBackend {
     /// The roots last located, created or listed (what the snapshot covers).
     roots: Mutex<Vec<Pid>>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
+    /// The kinds of names the server keeps, once a new name needed the answer
+    /// ([`probe::names`]). Locked while the probe runs: it runs once.
+    names: tokio::sync::Mutex<Option<probe::NameKinds>>,
 }
 
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
@@ -514,6 +524,7 @@ impl WebDavBackend {
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
+            names: tokio::sync::Mutex::new(None),
         };
         let p = probe::run(&backend).await?;
         backend.set_probe(p);
@@ -529,6 +540,37 @@ impl WebDavBackend {
         tracing::info!(?p, "webdav capability probe");
         *self.caps.write() = caps_from(&p, self.disable_cas);
         *self.probe.write() = p;
+    }
+
+    /// May a new file or folder be called `name` (the bytes the server would get)?
+    ///
+    /// On a server that runs on Windows a `:` can open another stream of a file and a
+    /// `\` can lead into another folder; others refuse such a name or change it. So a
+    /// name with one of them, a control character or a byte that is not UTF-8 is
+    /// refused until the server has been seen to keep names like it ([`probe::names`],
+    /// asked once per connection). One that ends in `:$DATA` is always refused: on
+    /// Windows it is another way to write the name before it.
+    async fn keeps_name(&self, name: &[u8]) -> Result<(), BErr> {
+        const STREAM: &[u8] = b":$DATA";
+        let kinds = probe::NameKinds::of(name);
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        if name.len() >= STREAM.len()
+            && name[name.len() - STREAM.len()..].eq_ignore_ascii_case(STREAM)
+        {
+            return Err(BErr::InvalidName);
+        }
+        let mut slot = self.names.lock().await;
+        let kept = match *slot {
+            Some(kept) => kept,
+            None => *slot.insert(probe::names(self).await?),
+        };
+        if kinds.within(kept) {
+            Ok(())
+        } else {
+            Err(BErr::InvalidName)
+        }
     }
 
     /// The encoded absolute path of `pid` (a trailing slash for a collection).
@@ -700,7 +742,7 @@ impl WebDavBackend {
             if e.cut_short {
                 cut_short(e.msg)
             } else {
-                BErr::Transient(format!("bad multistatus: {}", e.msg))
+                BErr::Transient(format!("{BAD_LISTING}: {}", e.msg))
             }
         })?;
         Ok(t)
@@ -1353,7 +1395,7 @@ impl Backend for WebDavBackend {
         let caps = self.caps();
         let pid = match to {
             UploadTarget::New { parent, name } => {
-                check_name(name)?;
+                self.accepts_name(name, false).await?;
                 let pid = join_pid(parent, name);
                 let r = if caps.cas_create {
                     self.put_file(&pid, src, &[("if-none-match", "*".into())])
@@ -1420,8 +1462,17 @@ impl Backend for WebDavBackend {
         }
     }
 
-    async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
+    async fn accepts_name(&self, name: &str, _at_root: bool) -> Result<(), BErr> {
         check_name(name)?;
+        // `pid_from_href` lists no name with one of these (U+0080 to U+009F).
+        if name.chars().any(|c| c.is_control() && !c.is_ascii()) {
+            return Err(BErr::InvalidName);
+        }
+        self.keeps_name(name.as_bytes()).await
+    }
+
+    async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
+        self.accepts_name(name, false).await?;
         let pid = join_pid(parent, name);
         let resp = self.send("MKCOL", &self.url(&pid, true), &[], None).await?;
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
@@ -1446,7 +1497,10 @@ impl Backend for WebDavBackend {
         }
         let (cur_parent, cur_name) = split_pid(pid);
         let new_name = name.unwrap_or(cur_name);
-        check_name(new_name)?;
+        // A move to another folder keeps the name, whatever it is.
+        if new_name != cur_name {
+            self.accepts_name(new_name, false).await?;
+        }
         let dest = join_pid(parent.unwrap_or(cur_parent), new_name);
         if dest == pid {
             return self.stat_node(pid, false).await?.0.ok_or(BErr::NotFound);
@@ -1471,7 +1525,7 @@ impl Backend for WebDavBackend {
     }
 
     async fn copy(&self, pid: &str, parent: &str, name: &str) -> Result<RNode, BErr> {
-        check_name(name)?;
+        self.accepts_name(name, false).await?;
         let dest = join_pid(parent, name);
         match self.move_or_copy("COPY", pid, &dest, false, None).await {
             Ok(()) => {}
@@ -1589,6 +1643,7 @@ mod tests {
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
+            names: tokio::sync::Mutex::new(None),
         }
     }
 

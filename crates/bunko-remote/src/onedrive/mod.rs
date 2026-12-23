@@ -1380,6 +1380,10 @@ impl Backend for OneDriveBackend {
         self.0.overwrite(pid, if_cver, src, op).await
     }
 
+    async fn accepts_name(&self, name: &str, _at_root: bool) -> Result<(), BErr> {
+        check_name(name)
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
         check_name(name)?;
         let c = Call::new(

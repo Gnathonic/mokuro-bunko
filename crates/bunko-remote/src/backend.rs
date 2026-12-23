@@ -322,6 +322,21 @@ pub trait Backend: Send + Sync + 'static {
                 .await
         }
     }
+    /// May a new entry be called `name` (`at_root`: directly in the library folder)?
+    /// [`BErr::InvalidName`] when the provider would refuse the name, or would not
+    /// give it back as it was sent. The store asks this before it takes the bytes of a
+    /// new file, and never about an entry that is listed: that one keeps its name.
+    ///
+    /// Answered without a request, except where only the server can tell (WebDAV, once
+    /// per connection): then any other error means that it could not be asked now. By
+    /// default every name is taken.
+    fn accepts_name(
+        &self,
+        _name: &str,
+        _at_root: bool,
+    ) -> impl Future<Output = Result<(), BErr>> + Send {
+        async { Ok(()) }
+    }
     fn mkdir(
         &self,
         parent: &str,

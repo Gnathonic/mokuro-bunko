@@ -138,6 +138,7 @@ pub enum FakeOp {
     Stat,
     Read,
     Upload,
+    AcceptsName,
     Mkdir,
     Update,
     Copy,
@@ -240,6 +241,8 @@ struct State {
     /// A misbehaving provider: `list_all` leaves these nodes and what is below them
     /// out, and still answers `Ok`.
     unlisted: HashSet<Pid>,
+    /// Characters the provider refuses in a new name.
+    refused_chars: &'static str,
 }
 
 /// The in-memory provider.
@@ -472,6 +475,12 @@ impl FakeBackend {
     }
 
     // ---- knobs ------------------------------------------------------------------
+
+    /// The provider refuses a new name that holds one of `chars` (OneDrive refuses `?`).
+    /// Names already there, and those the `reader_*` helpers make, stay as they are.
+    pub fn refuse_in_new_names(&self, chars: &'static str) {
+        self.state.lock().refused_chars = chars;
+    }
 
     /// The next `n` uploads store their bytes minus the last one (and answer with
     /// that node), as a provider that corrupts a transfer would.
@@ -1050,6 +1059,13 @@ impl State {
 
     fn live(&self, pid: &str) -> Option<&FNode> {
         self.nodes.get(pid).filter(|n| !n.trashed)
+    }
+
+    fn check_new_name(&self, name: &str) -> Result<(), BErr> {
+        if name.contains(|c| self.refused_chars.contains(c)) {
+            return Err(BErr::InvalidName);
+        }
+        Ok(())
     }
 
     fn live_dir(&self, pid: &str) -> Result<(), BErr> {
@@ -1737,6 +1753,7 @@ impl Backend for FakeBackend {
             }
             let pid = match to {
                 UploadTarget::New { parent, name } => {
+                    st.check_new_name(name)?;
                     st.live_dir(parent)?;
                     match st.name_taken(prof, parent, name, None) {
                         Some(existing) if st.nodes[&existing].is_dir => {
@@ -1787,9 +1804,24 @@ impl Backend for FakeBackend {
         })
     }
 
+    async fn accepts_name(&self, name: &str, _at_root: bool) -> Result<(), BErr> {
+        // No request: no latency, no throttling.
+        let mut st = self.state.lock();
+        *st.calls.entry(FakeOp::AcceptsName).or_default() += 1;
+        if let Some(e) = st
+            .fail
+            .get_mut(&FakeOp::AcceptsName)
+            .and_then(VecDeque::pop_front)
+        {
+            return Err(e);
+        }
+        st.check_new_name(name)
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
         self.enter(FakeOp::Mkdir).await?;
         self.mutate(FakeOp::Mkdir, |st, prof, now| {
+            st.check_new_name(name)?;
             st.live_dir(parent)?;
             if st.name_taken(prof, parent, name, None).is_some() {
                 return Err(BErr::NameConflict);

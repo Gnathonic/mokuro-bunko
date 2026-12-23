@@ -1356,6 +1356,12 @@ impl<B: Backend> Backend for Governed<B> {
             .map(|(n, _)| n)
     }
 
+    /// Not a governed call: nearly always there is no request in it. The few WebDAV
+    /// makes, once per connection, are like those of its connect probe.
+    async fn accepts_name(&self, name: &str, at_root: bool) -> Result<(), BErr> {
+        self.inner.accepts_name(name, at_root).await
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, op: &OpCtx) -> Result<RNode, BErr> {
         self.gov
             .run(CallKind::Create, self.inner.mkdir(parent, name, op))

@@ -2253,11 +2253,12 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     }
 
     /// A Sync write needs the lease fence open (§9.2): otherwise the error its
-    /// publish would give (this Bunko still claiming, or another one holding it).
+    /// publish would give (this Bunko still claiming, or another one holding it). A
+    /// new name must be one the provider takes ([`Self::check_new_name`]).
     fn writable(&self, p: &Path) -> io::Result<()> {
-        self.rel(p)?;
+        let rel = self.rel(p)?;
         if self.core.fence_open() {
-            Ok(())
+            self.check_new_name(&rel)
         } else {
             Err(self.core.fence_refusal())
         }

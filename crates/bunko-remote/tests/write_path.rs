@@ -2677,3 +2677,97 @@ fn a_start_that_cannot_read_every_row_skips_the_sweep_of_files_no_row_names() {
         assert_eq!(t.outbox_names(), [b], "{damage}");
     }
 }
+
+// ---- a name the provider refuses ----------------------------------------------------------
+
+fn berr(e: &std::io::Error) -> Option<&BErr> {
+    e.get_ref()?.downcast_ref::<BErr>()
+}
+
+/// A new name the provider would refuse is an `InvalidName` before a byte is taken for
+/// it, whoever writes and however; what is listed under such a name stays usable.
+#[test]
+fn a_new_name_the_provider_refuses_is_refused_before_anything_is_staged() {
+    let t = T::new(
+        FakeBackend::onedrive_like(),
+        &[
+            ("S/Vol 1.cbz", b"one"),
+            ("S/Who?.cbz", b"listed"),
+            ("Other/", b""),
+        ],
+    );
+    t.wait_steady();
+    t.fake.refuse_in_new_names("?");
+    t.fake.reset_calls();
+    let refused = |what: &str, r: std::io::Result<()>| {
+        let e = r.expect_err(what);
+        assert_eq!(berr(&e), Some(&BErr::InvalidName), "{what}: {e}");
+    };
+    let new = t.abs("S/New?.cbz");
+    refused("asked before an upload", fs::writable(&new));
+    let src = t.local("new", b"new bytes");
+    refused(
+        "publish",
+        fs::publish(&src, &new, &WriteIntent::default_publish()).map(drop),
+    );
+    let kept = std::fs::read(&src).unwrap();
+    assert_eq!(kept, b"new bytes", "the caller keeps its bytes");
+    refused("write", fs::write(&new, b"x"));
+    refused("copy", fs::copy(t.abs("S/Vol 1.cbz"), &new).map(drop));
+    refused("rename", fs::rename(t.abs("S/Vol 1.cbz"), &new));
+    refused("folder", fs::create_dir(t.abs("Why?")));
+    // No half of a new path is made either.
+    refused("folders", fs::create_dir_all(t.abs("New/Why?/Sub")));
+    assert!(!fs::exists(t.abs("New")));
+    for op in [
+        FakeOp::Upload,
+        FakeOp::Mkdir,
+        FakeOp::Update,
+        FakeOp::Copy,
+        FakeOp::FindNamed,
+    ] {
+        assert_eq!(t.fake.calls(op), 0, "{op:?}");
+    }
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+    assert!(t.s().staging_rows().is_empty());
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+
+    // The listed one is written, read, moved to another folder and removed.
+    let who = t.abs("S/Who?.cbz");
+    fs::writable(&who).unwrap();
+    t.publish("S/Who?.cbz", b"again", WriteIntent::default_publish());
+    assert_eq!(fs::read(&who).unwrap(), b"again");
+    fs::rename(&who, t.abs("Other/Who?.cbz")).unwrap();
+    assert_eq!(t.remote_bytes("Other/Who?.cbz").unwrap(), b"again");
+    fs::remove_file(t.abs("Other/Who?.cbz")).unwrap();
+    assert!(t.remote_bytes("Other/Who?.cbz").is_none());
+    // Any other name goes as ever.
+    t.publish("S/Vol 2.cbz", b"two", WriteIntent::default_publish());
+    assert_eq!(t.remote_bytes("S/Vol 2.cbz").unwrap(), b"two");
+
+    // Nobody waits for a Deferred write: it is refused when it is sent, and says so.
+    t.publish("S/New?.mokuro", b"{}", deferred(ocr(), Mode::CreateNew));
+    t.idle();
+    assert!(!fs::exists(t.abs("S/New?.mokuro")));
+    let ops = t.s().outbox();
+    let op = ops.iter().find(|o| o.dest == "S/New?.mokuro").unwrap();
+    assert_eq!(op.state, "FAILED");
+    let c = t.s().conflicts();
+    assert!(
+        c.len() == 1 && c[0].0 == "failed-op" && c[0].1 == "S/New?.mokuro",
+        "{c:?}"
+    );
+}
+
+/// The provider could not be asked about the name now: that is no refusal.
+#[test]
+fn a_name_that_could_not_be_asked_about_is_not_refused_for_good() {
+    let t = T::new(FakeBackend::webdav_cas(), &[("S/", b"")]);
+    t.wait_steady();
+    let p = t.abs("S/v.cbz");
+    t.fake
+        .fail_next(FakeOp::AcceptsName, BErr::Transient("down".into()));
+    let e = fs::writable(&p).unwrap_err();
+    assert_eq!(berr(&e), Some(&BErr::Transient("down".into())));
+    fs::writable(&p).unwrap();
+}
