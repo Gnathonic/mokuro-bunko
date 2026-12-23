@@ -189,19 +189,20 @@ mod full {
     pub const VULKAN: &str = "vulkan";
 
     /// Install the Vulkan pack beside the libtorch one when it is missing; a failure is
-    /// a warning (the release may have no Vulkan pack for this platform).
+    /// a warning (the release may have no Vulkan pack for this platform). Returns
+    /// whether it was installed now.
     fn install_vulkan_extra(
         ocr: &crate::ocr_target::OcrTarget,
         args: &InstallOcrArgs,
         root: &Path,
         search: &[PathBuf],
         why: &str,
-    ) {
+    ) -> bool {
         if !args.force
             && let Some(kept) = already_fits(search, VULKAN)
         {
             println!("Vulkan backend: {kept}");
-            return;
+            return false;
         }
         println!("Vulkan backend pack: fetching it first (about 20 MB; {why})");
         event(serde_json::json!({"stage": "checking", "variant": VULKAN}));
@@ -209,7 +210,7 @@ mod full {
             println!(
                 "Warning: the Vulkan backend pack was not installed (backends directory locked)"
             );
-            return;
+            return false;
         };
         let from = args
             .from
@@ -234,10 +235,14 @@ mod full {
                 println!("Installed {}", dir.display());
                 event(serde_json::json!({"stage": "installed", "variant": VULKAN,
                     "pack": dir.file_name().map(|n| n.to_string_lossy().into_owned())}));
+                true
             }
-            Err(e) => println!(
-                "Warning: the Vulkan backend pack was not installed ({e}); the GPU reads with libtorch, or the CPU"
-            ),
+            Err(e) => {
+                println!(
+                    "Warning: the Vulkan backend pack was not installed ({e}); the GPU reads with libtorch, or the CPU"
+                );
+                false
+            }
         }
     }
 
@@ -380,6 +385,30 @@ mod full {
         hw: &hwdetect::Hardware,
         download: Download,
     ) -> CmdResult {
+        let mut installed = false;
+        let result = install_steps(ocr, args, hw, download, &mut installed);
+        // A running server or processor took stock of its backend when it started, and
+        // looks again only when an install of its own ends or a new OCR worker starts,
+        // which needs a volume it can read already. Its own install (the events are
+        // on) tells it. Said after a later step failed too: the next run finds the
+        // pack in place and would not say it.
+        if installed && !events_on() {
+            println!("{RESTART_NOTE}");
+        }
+        result
+    }
+
+    /// The last line of an `install-ocr` by hand that installed a pack.
+    const RESTART_NOTE: &str = "If Bunko is running, restart it to use the new OCR backend.";
+
+    /// [`install_for`]'s work; `installed` becomes true once a pack was put in place.
+    fn install_steps(
+        ocr: &crate::ocr_target::OcrTarget,
+        args: &InstallOcrArgs,
+        hw: &hwdetect::Hardware,
+        download: Download,
+        installed: &mut bool,
+    ) -> CmdResult {
         let root = args.dir.clone().unwrap_or_else(|| ocr.backends_dir());
         // Where an installed pack counts: `--dir` alone, else every directory this
         // role's OCR runtime searches.
@@ -447,7 +476,7 @@ mod full {
             && !std::env::var(NO_EXTRAS_ENV).is_ok_and(|v| v == "1")
             && let Some(why) = hwdetect::vulkan_wanted(&ocr.backend_preference(), hw, target)
         {
-            install_vulkan_extra(ocr, args, &root, &search, &why);
+            *installed |= install_vulkan_extra(ocr, args, &root, &search, &why);
         }
         if args.if_needed
             && !args.force
@@ -516,6 +545,7 @@ mod full {
                     Fail::msg(f.to_string())
                 })?;
             println!("Installed {}", dir.display());
+            *installed = true;
             if args.if_needed {
                 // The packs this one replaces (another GPU, a GPU that is gone, another
                 // release): never opened again, often gigabytes.
@@ -2398,10 +2428,10 @@ pub(crate) mod tests {
     }
 
     /// What the NEW binary's `update prefetch` decides (autoupdate.rs): an update to
-    /// 0.8 replaces every 0.7.x pack (O3, packs are tied to the release), and every
-    /// 0.8.0-beta.1 pack (beta.1's NVIDIA pack lacks cuDNN's component libraries).
+    /// 0.8 replaces every 0.7.x pack (O3, packs are tied to the release), and every pack
+    /// of the betas before 0.8.0-beta.4 (`abi::OLDEST_PACK_RELEASE` says why).
     #[test]
-    fn an_update_replaces_every_0_7_and_beta_1_pack() {
+    fn an_update_replaces_every_pack_before_beta_4() {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join("torch-cu130-2.13.0");
         std::fs::create_dir_all(pack.join("lib")).unwrap();
@@ -2419,7 +2449,9 @@ pub(crate) mod tests {
             ("0.7.4", false),
             ("0.7.12", false),
             ("0.8.0-beta.1", false),
-            ("0.8.0-beta.2", true),
+            ("0.8.0-beta.2", false),
+            ("0.8.0-beta.3", false),
+            ("0.8.0-beta.4", true),
             ("0.8.0", true),
             ("v0.8.0", true),
         ] {
@@ -2434,14 +2466,16 @@ pub(crate) mod tests {
             ("0.7.4", false),
             ("0.7.12", false),
             ("0.8.0-beta.1", false),
-            ("0.8.0-beta.2", true),
+            ("0.8.0-beta.2", false),
+            ("0.8.0-beta.3", false),
+            ("0.8.0-beta.4", true),
             ("0.8.0", false),
         ] {
             write(v);
             assert_eq!(
-                pack_this_release_keeps(&pack, "0.8.0-beta.2").is_some(),
+                pack_this_release_keeps(&pack, "0.8.0-beta.4").is_some(),
                 kept,
-                "{v} in 0.8.0-beta.2"
+                "{v} in 0.8.0-beta.4"
             );
         }
     }
@@ -2494,12 +2528,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A 0.8.0-beta.1 pack in the folder this release's pack also uses
+    /// The pack of an earlier 0.8 beta in the folder this release's pack also uses
     /// (`torch-<variant>-2.13.0`): not installed for start-up, `--if-needed` or an
-    /// update's prefetch, so it is replaced (beta.1's NVIDIA pack lacks cuDNN's
-    /// component libraries). This release's own pack in that folder is kept.
+    /// update's prefetch, so it is replaced. This release's own pack in that folder is
+    /// kept.
     #[test]
-    fn a_beta_1_pack_in_the_same_folder_is_replaced() {
+    fn an_earlier_betas_pack_in_the_same_folder_is_replaced() {
         let hw = nvidia();
         let gpu = crate::hwdetect::choose(&hw, bunko_update::TARGET).variant;
         let dir = tempfile::tempdir().unwrap();
@@ -2532,15 +2566,17 @@ pub(crate) mod tests {
             std::fs::write(pack.join("pack.json"), m.to_string()).unwrap();
         };
         let roots = vec![backends.clone()];
-        write("0.8.0-beta.1");
-        match need(&target(), &hw) {
-            Need::Install { variant, .. } => assert_eq!(variant, gpu),
-            other => panic!("a beta.1 pack must not count as installed: {other:?}"),
+        for old in ["0.8.0-beta.1", "0.8.0-beta.3"] {
+            write(old);
+            match need(&target(), &hw) {
+                Need::Install { variant, .. } => assert_eq!(variant, gpu),
+                other => panic!("a {old} pack must not count as installed: {other:?}"),
+            }
+            assert!(find_installed(&roots, gpu).is_none());
+            assert!(already_fits(&roots, gpu).is_none());
+            assert!(already_fits(&roots, "cpu").is_none(), "nor serve the CPU");
+            assert!(pack_this_release_keeps(&pack, bunko_core::VERSION).is_none());
         }
-        assert!(find_installed(&roots, gpu).is_none());
-        assert!(already_fits(&roots, gpu).is_none());
-        assert!(already_fits(&roots, "cpu").is_none(), "nor serve the CPU");
-        assert!(pack_this_release_keeps(&pack, bunko_core::VERSION).is_none());
         write(bunko_core::VERSION);
         assert!(!matches!(need(&target(), &hw), Need::Install { .. }));
         assert!(find_installed(&roots, gpu).is_some());

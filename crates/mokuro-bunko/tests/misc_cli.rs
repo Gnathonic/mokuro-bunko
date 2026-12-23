@@ -194,6 +194,61 @@ fn the_install_source_setting_replaces_the_release() {
     );
 }
 
+/// A running Bunko does not notice a pack installed by hand, so `install-ocr` says to
+/// restart it: when it installed one, and not when there was nothing to install or when
+/// the running server's own installer started it.
+#[cfg(all(feature = "ocr", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn install_ocr_says_to_restart_when_it_installed_a_pack() {
+    let version = env!("CARGO_PKG_VERSION");
+    let env = Env::new();
+    env.write_config("");
+    // A pack of its description only.
+    let folder = tempfile::tempdir().unwrap();
+    let manifest = format!(
+        r#"{{"format": 1, "name": "torch-cpu-test", "variant": "cpu", "torch": "2.13.0",
+            "target": "x86_64-unknown-linux-gnu", "os": "linux", "arch": "x86_64", "abi": 1,
+            "library": "", "bunko_version": "{version}", "files": []}}"#
+    );
+    let archive = folder.path().join(format!(
+        "mokuro-bunko-backend-{version}-linux-x64-cpu.tar.zst"
+    ));
+    let zst = zstd::stream::write::Encoder::new(std::fs::File::create(archive).unwrap(), 1);
+    let mut tar = tar::Builder::new(zst.unwrap());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    header.set_mode(0o644);
+    tar.append_data(&mut header, "torch-cpu-test/pack.json", manifest.as_bytes())
+        .unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+
+    let run = |force: bool, events: &str| {
+        let mut cmd = env.std_cmd();
+        cmd.args(["install-ocr", "--variant", "cpu", "--no-models", "--dir"])
+            .arg(env.root().join("backends"))
+            .arg("--from")
+            .arg(folder.path())
+            .env("MOKURO_INSTALL_EVENTS", events);
+        if force {
+            cmd.arg("--force");
+        }
+        let out = cmd.output().unwrap();
+        let text = common::stdout(&out);
+        assert!(out.status.success(), "{text}{}", common::stderr(&out));
+        text
+    };
+    let note = "If Bunko is running, restart it to use the new OCR backend.";
+    let first = run(false, "");
+    assert_eq!(first.lines().last(), Some(note), "{first}");
+    let again = run(false, "");
+    assert!(
+        again.contains("Already installed") && !again.contains(note),
+        "{again}"
+    );
+    let own = run(true, "1");
+    assert!(own.contains("Installed ") && !own.contains(note), "{own}");
+}
+
 #[cfg(not(feature = "ocr"))]
 #[test]
 fn install_ocr_on_lite_says_so() {

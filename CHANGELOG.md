@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [0.8.0-beta.4] - YYYY-MM-DD (date of publishing, to be filled in)
+
+OCR no longer uses more and more memory while it works through a long queue, on a
+library server or on a processor. The rest is mostly a batch of fixes from a search for
+everything that could grow without a limit: connections that go silent, open sign-up,
+pages left open, log files, and memory on graphics cards.
+
+**A machine that reads with an OCR backend pack downloads a new pack once.** The old pack
+stays until the new one is in place, so there must be room for both and for the download:
+on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
+- An automatic update, or the Update button, brings the pack along. If there is too
+  little room, the machine stays on the release it has.
+- After you replace the program by hand or take a new container image, Bunko downloads
+  the pack at the next start. The machine does no OCR meanwhile. If there is too little
+  room, a library server does no OCR at all until you free some and press Retry; a
+  processor goes on with the engines that need no pack.
+- With `MOKURO_OCR_AUTO_INSTALL=false`, only the engines that need no pack go on reading
+  then (ppocr-manga, nar-small and charspot-small) until you install it: press Install in
+  the admin panel (on a processor, in its dashboard), or run `mokuro-bunko install-ocr`
+  (`--processor` on a processor) and restart Bunko. If the program updated itself and the
+  card is read through Vulkan, run that command and restart too: nothing asks for the
+  Vulkan pack.
+- If `MOKURO_TORCH_PACK` names a pack, unset it before you update: this release does not
+  open an older pack. If you install from a folder (`ocr.install_from`), put this
+  release's pack archive there first.
+- Going back to beta.3 by hand downloads beta.3's pack again.
+
 ### Added
 - `ocr.worker_memory_mb` (`MOKURO_OCR_WORKER_MEMORY_MB`) and, in `processor.yaml`,
   `processor.worker_memory_mb`: how much memory the OCR worker may hold before a fresh one
@@ -45,7 +72,9 @@
   its databases, or of a connected library's, while the old server was still closing it,
   and stopped with "disk I/O error". It now tries again for a few seconds.
 - **Open sign-up is limited.** Accounts opened without an invite are limited per client
-  address and for the whole server. In `approval` mode sign-up stops while 100 accounts
+  address and for the whole server. Behind a proxy on another host or in another
+  container, set `server.trusted_proxies`, or everyone counts as one address. In
+  `approval` mode sign-up stops while 100 accounts
   wait for you, the ones already waiting included; the server log says so. Approve or
   delete some, or set `registration.mode: invite` meanwhile. No account is ever removed
   by this.
@@ -54,7 +83,8 @@
 - **An analytics file moved aside as damaged is no longer deleted.** When
   `analytics.sqlite` cannot be read, the server renames it and starts a new one. It used
   to delete the renamed file after a while, and any other file with such a name. Now
-  `mokuro-bunko doctor` lists them with their size, and you decide. 0.8.0-beta.3 and
+  `mokuro-bunko doctor` lists them with their size, and you decide. Such a file can hold
+  visitors' IP addresses for longer than `analytics.retention.ip_days`. 0.8.0-beta.3 and
   earlier still delete them, so move them elsewhere before you go back to one.
 - **Analytics kept in memory** (when their file cannot be opened) hold their daily and
   hourly figures for a day or two, whatever the retention settings say. They used to
@@ -147,7 +177,7 @@
 - **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
   when Bunko works out how much memory a machine has.
 
-## [0.8.0-beta.3] - 2026-12-17
+## [0.8.0-beta.3] - 2026-12-20
 
 The full program now starts on older processors without AVX2, such as many Celeron
 and Atom boxes. On AMD graphics cards, OCR no longer slows down at each new page size,
