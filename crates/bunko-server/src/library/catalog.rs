@@ -112,7 +112,7 @@ async fn handle_api(
             json(200, &json!({ "reader_url": reader_url }))
         }
         "/catalog/api/ocr-status" => blocking(move || match active_progress(&deps) {
-            Some(progress) => json(200, &Value::Object(progress)),
+            Some(progress) => json(200, &reading_status(&progress)),
             None => json(200, &json!({ "active": false })),
         })
         .await
@@ -388,6 +388,27 @@ fn active_progress(deps: &LibraryDeps) -> Option<Map<String, Value>> {
         .get("active")
         .is_some_and(bunko_db::pyfmt::truthy)
         .then_some(progress)
+}
+
+/// What `/catalog/api/ocr-status` answers while something runs: the fields
+/// `web/catalog/catalog.js` reads, and nothing else. A field the page starts to use is
+/// added here.
+const READING_STATUS_FIELDS: [&str; 6] = [
+    "active",
+    "series",
+    "volume",
+    "percent",
+    "eta_seconds",
+    "updated_at",
+];
+
+/// [`READING_STATUS_FIELDS`] of the progress document; one it does not have is left out.
+fn reading_status(progress: &Map<String, Value>) -> Value {
+    READING_STATUS_FIELDS
+        .iter()
+        .filter_map(|&k| Some((k.to_owned(), progress.get(k)?.clone())))
+        .collect::<Map<_, _>>()
+        .into()
 }
 
 /// Pre-index running jobs by casefolded `relative_cbz` so `get_series` does O(J + V)

@@ -27,6 +27,8 @@
 - **The Mac download says that it is for Apple silicon only,** in the release page's table
   and in its file name (`mokuro-bunko-<version>-macos-arm64.dmg`), and `install.sh` says so
   on an Intel Mac, where the Docker image works.
+- **The catalog's OCR status (`/catalog/api/ocr-status`) answers with what the page shows,
+  and only that:** the volume being read, its progress and the time left.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was
