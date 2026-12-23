@@ -361,7 +361,8 @@ impl From<Crash> for io::Error {
 pub(crate) enum Step {
     /// Committed (or finished another way); the published result.
     Done(Published),
-    /// Waiting for the gate or a dependency.
+    /// Waiting for the gate or a dependency, or stopped by the store closing: the op
+    /// stays as it was saved.
     Blocked,
     /// A transient failure; try again (after the provider's delay, if it gave one).
     Retry(String, Option<Duration>),
@@ -1152,7 +1153,14 @@ impl<B: Backend> Core<B> {
         Step::Retry(msg, after)
     }
 
+    /// The op fails for good, its bytes kept. Not while the store closes: its runtime
+    /// cancels the tasks a write waits for (hashing or reading the staged file, the
+    /// credentials), and that error says nothing about the write. It stays as it was
+    /// saved, and the next start sends it.
     fn give_up(&self, op: &mut Op, msg: String) -> Step {
+        if self.closing.load(Ordering::Acquire) {
+            return Step::Blocked;
+        }
         tracing::warn!(op = op.id, dest = %op.dest, "outbox op failed: {msg}");
         op.last_error = Some(msg.clone());
         self.state.conflict_add(
@@ -1612,7 +1620,11 @@ impl<B: Backend> Core<B> {
     /// `lost-write` conflict naming its path (the op ends CONFLICT, as an op whose
     /// destination went does); with other bytes, or a file that is there but cannot be
     /// read, FAILED with a `failed-op` conflict, keeping it for the Disconnect export.
+    /// While the store closes nothing is judged ([`Self::give_up`]).
     fn bytes_lost(&self, op: &mut Op, why: String, gone: bool) -> Step {
+        if self.closing.load(Ordering::Acquire) {
+            return Step::Blocked;
+        }
         if op.origin == Origin::Status {
             tracing::info!(
                 op = op.id,
@@ -1849,7 +1861,8 @@ impl<B: Backend> Core<B> {
     /// that may pass (a dropped connection, a throttle) keeps the op at SUPERSEDE_OLD:
     /// the worker tries again after a back-off, while the fence is open. A node that
     /// is gone already, or a removal the provider refuses for good, ends the op (the
-    /// node then stays, a duplicate the index hides).
+    /// node then stays, a duplicate the index hides). While the store closes nothing is
+    /// judged ([`Self::give_up`]): the next start finishes it.
     async fn supersede(&self, op: &mut Op, old: &RNode) {
         op.state = OpState::SupersedeOld;
         op.superseded_pid = Some(old.pid.clone());
@@ -1868,6 +1881,10 @@ impl<B: Backend> Core<B> {
             }
             Err(e) => match classify(&e) {
                 Class::Gone => {}
+                Class::Conflict | Class::Permanent if self.closing.load(Ordering::Acquire) => {
+                    self.retry(op, format!("removing the replaced version: {e}"), None);
+                    return;
+                }
                 Class::Retry(after) => {
                     tracing::info!(
                         op = op.id,
