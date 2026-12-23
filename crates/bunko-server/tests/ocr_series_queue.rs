@@ -9,6 +9,7 @@ mod ocr_common;
 
 use bunko_proto::Event;
 use bunko_sched::series_queue::{LiveJob, LiveState, Sink, Snapshot, Tuple};
+use bunko_server::ocr::sched::Msg;
 use ocr_common::*;
 
 fn jobs<'a>(s: &'a Snapshot, series: &str, stem: &str) -> &'a [LiveJob] {
@@ -248,6 +249,42 @@ fn a_volume_finished_between_two_looks_is_still_named_done() {
             .written
             .is_empty()
     );
+}
+
+/// A walk that judged a volume after its result was in place, but whose answer the
+/// scheduler took before it heard of the install, leaves the volume off the owed board:
+/// it is still named finished (regression: no series file ever named it done).
+#[test]
+fn a_volume_a_walk_saw_done_first_is_still_named_done() {
+    let mut h = harness(vec![primary()]);
+    h.add("A/A 1.cbz", 4);
+    h.add("A/A 2.cbz", 4);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let claims: Vec<String> = volumes(&ops).into_iter().map(|v| v.1.clone()).collect();
+    h.event(&p, ready(&sid));
+    h.at(5.0);
+    h.event(&p, started(&sid, &claims[0], 4));
+    h.at(25.0);
+    // The walk's answer: `A 1` owes nothing (its file is there), `A 2` still does.
+    let mut index = h.s.owed.clone();
+    index.volumes.retain(|rel, _| rel == "A/A 2.cbz");
+    let epoch = h.s.walk_epoch;
+    h.s.handle(Msg::Walked { epoch, index });
+    assert!(h.s.series_queue_snapshot().finished.is_empty(), "not yet");
+    h.done(&p, &sid, &claims[0], "A 1.mokuro", 4, 20.0);
+    let snap = h.s.series_queue_snapshot();
+    assert_eq!(
+        snap.finished["a"].1.keys().collect::<Vec<_>>(),
+        ["A 1"],
+        "{snap:?}"
+    );
+    assert_eq!(snap.finished["a"].1["A 1"], h.t0 + 25.0);
+    let mut sink = Sink::new(0, None);
+    sink.refresh(&snap, &|_| true);
+    assert!(sink.series["a"].done.contains_key("A 1"));
 }
 
 /// A job held on its own (an outdated file written again, or an upgrade, waits while

@@ -342,7 +342,10 @@ impl Scheduler {
         }
     }
 
-    /// A job is no longer owed (taken, finished, or found done at claim).
+    /// A job is no longer owed (taken, finished, or found done at claim). Its volume is
+    /// finished with its last one, also when it is off the owed board already: a walk
+    /// (or an arrival's judgement) that saw the job's file in place can be answered
+    /// before the scheduler hears that the file was installed.
     pub fn forget_candidate(&mut self, job: &Job) {
         if let Some(vol) = self.owed.volumes.get_mut(&*job.rel) {
             if job.upgrade {
@@ -351,12 +354,13 @@ impl Scheduler {
                 vol.rows.retain(|g| *g != job.gid);
                 vol.outdated.retain(|g| *g != job.gid);
             }
-            if vol.rows.is_empty() && !vol.upgrade && vol.skipped.is_empty() {
-                self.owed.volumes.remove(&*job.rel);
-                self.volumes_started.remove(&*job.rel);
-                self.note_finished(&job.rel);
+            if !vol.rows.is_empty() || vol.upgrade || !vol.skipped.is_empty() {
+                return;
             }
+            self.owed.volumes.remove(&*job.rel);
+            self.volumes_started.remove(&*job.rel);
         }
+        self.note_finished(&job.rel);
     }
 
     /// Volume `rel` owes nothing any more: kept a day for the queue file v2's `done`
