@@ -19,10 +19,10 @@
 - **The compose files show how to limit a container's log,** commented out.
 
 ### Fixed
-- **A series' queue file names every volume that finished.** When a look through the
-  library ended just as a volume's OCR result was put in place, the volume could be
-  missing from the file's list of finished volumes, and Mokuro Reader was not told that
-  its OCR was ready.
+- **A series' queue file no longer misses a volume that finished while the library was
+  being looked through.** When that look ended just as the volume's OCR result was put in
+  place, the volume could be missing from the file's list of finished volumes, and Mokuro
+  Reader was not told that its OCR was ready.
 - **A stalled connection no longer holds up updates for ever.** An update check or a
   download of the program that gets no more data fails and is tried again later. The
   server stops without waiting for an update check; it still waits for an automatic

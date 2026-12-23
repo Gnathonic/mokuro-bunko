@@ -345,7 +345,9 @@ impl Scheduler {
     /// A job is no longer owed (taken, finished, or found done at claim). Its volume is
     /// finished with its last one, also when it is off the owed board already: a walk
     /// (or an arrival's judgement) that saw the job's file in place can be answered
-    /// before the scheduler hears that the file was installed.
+    /// before the scheduler hears that the file was installed. A walk that looked before
+    /// the volume arrived leaves it off the board too, so there the library is asked
+    /// whether another row is still owed.
     pub fn forget_candidate(&mut self, job: &Job) {
         if let Some(vol) = self.owed.volumes.get_mut(&*job.rel) {
             if job.upgrade {
@@ -359,8 +361,22 @@ impl Scheduler {
             }
             self.owed.volumes.remove(&*job.rel);
             self.volumes_started.remove(&*job.rel);
+        } else if self.owes_a_row(&job.rel) {
+            return;
         }
         self.note_finished(&job.rel);
+    }
+
+    /// Whether an enabled row of volume `rel` is owed, by the library itself (the claim's
+    /// own check), not by the owed board.
+    fn owes_a_row(&self, rel: &str) -> bool {
+        let library = self.library();
+        let probe = self.upgrade_probe();
+        let probe = probe
+            .as_deref()
+            .map(|u| u as &dyn crate::ocr::owed::UpgradeProbe);
+        bunko_core::generations::enabled_generations(&self.settings.rows)
+            .any(|row| crate::ocr::owed::still_owed_with(&library, rel, row, false, probe))
     }
 
     /// Volume `rel` owes nothing any more: kept a day for the queue file v2's `done`

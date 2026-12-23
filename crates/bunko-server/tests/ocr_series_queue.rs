@@ -287,6 +287,46 @@ fn a_volume_a_walk_saw_done_first_is_still_named_done() {
     assert!(sink.series["a"].done.contains_key("A 1"));
 }
 
+/// Off the owed board is not done: a volume that arrived while a walk ran is not in that
+/// walk's answer, and its first row ends well while its layer is still owed. It is named
+/// finished with the layer, not before (a reader's watch ends at the `done` entry).
+#[test]
+fn a_volume_off_the_board_with_a_layer_owed_is_not_finished() {
+    let mut h = harness(vec![primary(), layer("g-2", "fast")]);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    // A walk of the library as it was; then the volume arrives and its first row starts.
+    let (epoch, index) = (h.s.walk_epoch, h.s.owed.clone());
+    let path = h.add("A/A 1.cbz", 4);
+    h.s.handle(Msg::ArchiveArrived(path));
+    let ops = p.drain();
+    let (sid, claim) = (opened(&ops)[0].clone(), volumes(&ops)[0].1.clone());
+    h.event(&p, ready(&sid));
+    h.at(5.0);
+    h.event(&p, started(&sid, &claim, 4));
+    h.s.handle(Msg::Walked { epoch, index });
+    assert!(h.s.owed.volumes.is_empty(), "off the board");
+    h.at(10.0);
+    h.done(&p, &sid, &claim, "A 1.mokuro", 4, 5.0);
+    let snap = h.s.series_queue_snapshot();
+    assert!(snap.finished.is_empty(), "the layer is owed: {snap:?}");
+
+    // The next walk finds the layer; with it the volume is finished.
+    h.event(&p, exit(&sid, Some(0)));
+    h.at(60.0);
+    assert!(h.s.series_queue_snapshot().series.contains_key("a"));
+    let ops = p.drain();
+    let (sid, claim) = (opened(&ops)[0].clone(), volumes(&ops)[0].1.clone());
+    h.event(&p, ready(&sid));
+    h.at(65.0);
+    h.event(&p, started(&sid, &claim, 4));
+    h.at(70.0);
+    h.done(&p, &sid, &claim, "A 1.fast.mokuro", 4, 5.0);
+    let snap = h.s.series_queue_snapshot();
+    assert!(snap.series.is_empty(), "nothing owed: {snap:?}");
+    assert_eq!(snap.finished["a"].1["A 1"], h.t0 + 70.0);
+}
+
 /// A job held on its own (an outdated file written again, or an upgrade, waits while
 /// this Bunko claims a cloud library) is untimed, but its row is not held: the marker
 /// names no held row and the row's other jobs are not shown held (regression: the
