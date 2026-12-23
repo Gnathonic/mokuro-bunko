@@ -192,7 +192,7 @@ impl T {
     }
 
     fn publish(&self, rel: &str, bytes: &[u8], w: WriteIntent) -> bunko_store::Published {
-        let src = self.local(&rel.replace('/', "_"), bytes);
+        let src = self.local(&rel.replace(['/', '?'], "_"), bytes);
         fs::publish(&src, self.abs(rel), &w).unwrap()
     }
 
@@ -2770,4 +2770,63 @@ fn a_name_that_could_not_be_asked_about_is_not_refused_for_good() {
     let e = fs::writable(&p).unwrap_err();
     assert_eq!(berr(&e), Some(&BErr::Transient("down".into())));
     fs::writable(&p).unwrap();
+}
+
+/// A write whose caller waits ends with that caller: it gets the provider's own error,
+/// and nothing of the write stays behind. (A Deferred write has no caller left to tell:
+/// it keeps its bytes and leaves a conflict entry.)
+#[test]
+fn a_write_whose_caller_waits_leaves_nothing_when_it_is_refused() {
+    let t = T::new(
+        FakeBackend::onedrive_like(),
+        &[("S/Vol 1.cbz", b"one"), ("Other/", b"")],
+    );
+    t.wait_steady();
+    let write = |rel: &str| {
+        let src = t.local("src", b"new bytes");
+        fs::publish(&src, t.abs(rel), &WriteIntent::default_publish()).map(drop)
+    };
+    let new = || write("S/New.cbz");
+    let replace = || write("S/Vol 1.cbz");
+    let rename = || fs::rename(t.abs("S/Vol 1.cbz"), t.abs("Other/Vol 1.cbz"));
+    let folder = || fs::create_dir(t.abs("More"));
+    let remove = || fs::remove_file(t.abs("S/Vol 1.cbz"));
+    let calls: [(FakeOp, &dyn Fn() -> std::io::Result<()>); 5] = [
+        (FakeOp::Upload, &new),
+        (FakeOp::Upload, &replace),
+        (FakeOp::Update, &rename),
+        (FakeOp::Mkdir, &folder),
+        (FakeOp::Trash, &remove),
+    ];
+    for (i, (op, call)) in calls.iter().enumerate() {
+        for e in [
+            BErr::InvalidName,
+            BErr::TooLarge,
+            BErr::Fatal("not here".into()),
+        ] {
+            t.fake.fail_next(*op, e.clone());
+            let got = call().expect_err("refused");
+            assert_eq!(berr(&got), Some(&e), "{i}: {got}");
+            assert!(t.s().outbox().is_empty(), "{i}: {:?}", t.s().outbox());
+            assert!(t.outbox_names().is_empty(), "{i}: {:?}", t.outbox_names());
+            assert!(t.s().conflicts().is_empty(), "{i}: {:?}", t.s().conflicts());
+        }
+    }
+    assert_eq!(t.remote_bytes("S/Vol 1.cbz").unwrap(), b"one");
+    t.fake.fail_next(FakeOp::Upload, BErr::TooLarge);
+    t.publish("S/New.mokuro", b"{}", deferred(ocr(), Mode::CreateNew));
+    t.idle();
+    let ops = t.s().outbox();
+    assert!(
+        ops.iter()
+            .any(|o| o.dest == "S/New.mokuro" && o.state == "FAILED"),
+        "{ops:?}"
+    );
+    assert_eq!(t.outbox_names().len(), 1, "its bytes are kept");
+    let c = t.s().conflicts();
+    assert!(c.len() == 1 && c[0].0 == "failed-op", "{c:?}");
+
+    // Taken when it is tried again.
+    new().unwrap();
+    assert_eq!(t.remote_bytes("S/New.cbz").unwrap(), b"new bytes");
 }

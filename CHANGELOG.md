@@ -44,6 +44,10 @@
   OneDrive takes no `" * : < > ? \ |` in a name, and a library folder on Windows has the
   rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
   of it. Files the storage already has under such a name can be used as before.
+- **When the library storage refuses an upload, a move or a delete for good, Bunko keeps
+  nothing of it.** The request is answered with the refusal, and no copy stays in the
+  outbox and no entry among the storage's conflicts. What Bunko writes with nobody
+  waiting, such as a new OCR result, is still kept and listed there.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was
