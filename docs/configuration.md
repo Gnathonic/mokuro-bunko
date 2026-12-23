@@ -2307,7 +2307,8 @@ CUDA libraries are fetched from NVIDIA's own packages on PyPI (about 1.6 GB),
 each file pinned by sha256. `--from DIR` installs from downloaded files (air-gapped
 hosts); `--list` shows the detected hardware and the installed packs. 0.5.2's
 `--backend cuda|rocm|cpu|auto` still works; `--engines`/`--detector` are ignored.
-Unlike 0.5.2 it fails visibly (non-zero exit) when it cannot install.
+Unlike 0.5.2 it fails visibly (non-zero exit) when it cannot install. A server or
+processor that is running does not notice the new pack by itself: restart it.
 
 #### OCR files and logs
 

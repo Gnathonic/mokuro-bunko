@@ -144,9 +144,9 @@ mokuro-bunko install-ocr --variant cpu    # pick the pack yourself (auto, cpu, c
 The pack comes from the release of the same version, checked against the
 signed release manifest; the `cu130` pack's CUDA libraries (about 1.6 GB) are
 fetched from NVIDIA's own packages on PyPI, each pinned by sha256. Sizes on
-disk on Linux: `cpu` about 0.44 GB, `cu130` about 2.7 GB, `rocm7.1` about
+disk on Linux: `cpu` about 0.44 GB, `cu130` about 3.2 GB, `rocm7.1` about
 7.3 GB (less on Windows and macOS); while installing it also needs room for the
-download (about 4.7 GB in all for `cu130`, 10.5 GB for `rocm7.1`). `--from DIR`
+download (about 5.7 GB in all for `cu130`, 11 GB for `rocm7.1`). `--from DIR`
 installs on a host without internet from files downloaded elsewhere: this
 release's pack archive (or its parts), the NVIDIA wheels for `cu130`,
 optionally `release.json` and `release.json.sig` (without them only the pack's

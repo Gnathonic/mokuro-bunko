@@ -98,9 +98,12 @@ mokuro-bunko install-ocr
 
 It prints the pack it chose and why (`OCR backend: cu130 (NVIDIA GeForce RTX
 4090 (driver 595.58.03))`), downloads it, checks it against the signed
-release manifest and fetches the models. A server that is running uses the
+release manifest and fetches the models. If Bunko was running, restart it, or
+press Install in the admin panel, which finds the pack in place and starts OCR:
+where there was no pack before, a server or processor can go on saying that none
+is installed. Without a restart, a server that is running uses the
 new pack the next time its OCR worker starts (the worker exits a minute after
-its last volume, and the next volume starts a new one). When that worker offers
+its last volume, and the next volume it can read starts a new one). When that worker offers
 other engines or devices (hayai-nova and paddle-manga, where there was no pack
 before), the server registers this machine again with them as soon as the
 volumes in flight on it are done, holding new ones meanwhile; the log says
@@ -318,16 +321,20 @@ exits non-zero when anything failed. If it fails:
 
 ## The pack stopped loading after an update
 
-A backend pack belongs to exactly one release: release X's program opens only
-release X's pack. After a manual copy of a new executable (or an old pack pinned
-with `MOKURO_TORCH_PACK`) the log, `doctor` and `/control/status` say
-`the backend pack is from mokuro-bunko A, this is B: each release runs only its
-own pack`. Run `mokuro-bunko install-ocr` (it installs this release's pack and
-removes older ones of the same variant) and restart; if `MOKURO_TORCH_PACK` is
-set, unset it or point it at the new pack first. The admin panel's **Update** button,
-`update apply` and automatic updates install the program and its pack together,
-so this does not happen with them; an automatic update whose new pack does not
-load rolls back to the previous release and says so (see
+A release opens its own backend pack and those of earlier releases that build the same
+pack, never a later one's ([the rule](configuration.md#automatic-updates), under "A
+release is one unit"). After a manual copy of a new executable, or with an old pack
+pinned with `MOKURO_TORCH_PACK`, the log or `doctor` can say `the backend pack is from
+mokuro-bunko A, this is B, which opens the packs of O to B`. If `MOKURO_TORCH_PACK` is
+set, unset it. The next start then installs this release's pack in the background; with
+`MOKURO_OCR_AUTO_INSTALL=false`, press Install in the admin panel (on a processor,
+in its dashboard), or run `mokuro-bunko install-ocr` (it installs this release's
+pack and removes older ones of the same variant) and restart.
+
+The admin panel's **Update** button, `update apply` and automatic updates install
+the program and its pack together, so this does not happen with them; an
+automatic update whose new pack does not load rolls back to the previous release
+and says so (see
 [Automatic updates](configuration.md#automatic-updates)). The backend's
 interface version is checked second (`... implements backend ABI N, this
 mokuro-bunko needs ABI M`). A pack built outside a release (no `bunko_version`

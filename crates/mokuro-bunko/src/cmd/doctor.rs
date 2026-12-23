@@ -402,13 +402,7 @@ fn check_vulkan(
         if e.contains(bunko_ocr::models::CPU_REFUSAL) {
             return Some(Check::info("Vulkan runtimes", e.clone()));
         }
-        return wanted.map(|why| {
-            Check::warn(
-                "Vulkan runtimes",
-                format!("no Vulkan backend pack ({e}); wanted here: {why}"),
-                Some("Run: mokuro-bunko install-ocr --if-needed".into()),
-            )
-        });
+        return wanted.map(|why| no_vulkan_pack(target, e, &why));
     }
     let mut lines = Vec::new();
     for d in &r.devices {
@@ -474,6 +468,31 @@ fn check_vulkan(
     })
 }
 
+/// The Vulkan pack is wanted here (`why`) and there is none that opens (`e`). The
+/// command goes without `--if-needed`, which installs nothing while automatic installs
+/// are off, and that is where nothing else asks for this pack.
+#[cfg(feature = "ocr")]
+fn no_vulkan_pack(target: &crate::ocr_target::OcrTarget, e: &str, why: &str) -> Check {
+    Check::warn(
+        "Vulkan runtimes",
+        format!("no Vulkan backend pack ({e}); wanted here: {why}"),
+        Some(format!(
+            "Run 'mokuro-bunko install-ocr{}'.",
+            role_flag(target)
+        )),
+    )
+}
+
+/// What `install-ocr` takes to act on this role's packs.
+#[cfg(feature = "ocr")]
+fn role_flag(target: &crate::ocr_target::OcrTarget) -> &'static str {
+    if target.role == crate::ocr_target::Role::Processor {
+        " --processor"
+    } else {
+        ""
+    }
+}
+
 /// The OCR backend pack for this machine (install-ocr): present, complete, host
 /// libraries there. The pack is the one this role's OCR runtime will open (for a
 /// processor: its own storage first, then the library's).
@@ -501,11 +520,7 @@ fn check_backend_on(
     // owner's `ocr.backend` on this hardware.
     let want = crate::hwdetect::preferred(&target.backend_preference(), hw, bunko_update::TARGET);
     let dirs = target.backends_dirs();
-    let flag = if target.role == crate::ocr_target::Role::Processor {
-        " --processor"
-    } else {
-        ""
-    };
+    let flag = role_flag(target);
     // No enabled row needs a pack here (ppocr-manga, and on the CPU the text-box
     // engines, read without it): a pack that will not open is only clutter, and
     // install-ocr would install nothing (or a pack nothing uses).
@@ -590,15 +605,16 @@ fn check_backend_on(
             );
         }
     };
-    let detail = format!(
-        "{} in use ({how}) at {}; this machine: {}",
-        crate::control::pack_label(&m),
-        dir.display(),
-        want.reason
-    );
     // A pack of a release this build opens (abi::OLDEST_PACK_RELEASE up to this one).
     let opens =
         bunko_engines::torch::abi::release_opens_pack(&m.bunko_version, bunko_core::VERSION);
+    let detail = format!(
+        "{} {} ({how}) at {}; this machine: {}",
+        crate::control::pack_label(&m),
+        if opens { "in use" } else { "not used" },
+        dir.display(),
+        want.reason
+    );
     if !needed && pinned.is_none() && (!opens || !pack_complete(&dir, &m)) {
         return unneeded(
             format!(
@@ -625,9 +641,17 @@ fn check_backend_on(
                 bunko_engines::torch::abi::OLDEST_PACK_RELEASE,
                 bunko_core::VERSION
             ),
-            Some(format!(
-                "Run 'mokuro-bunko install-ocr{flag}' (with automatic updates on, an update installs the right pack itself)."
-            )),
+            // The pinned pack is the only one the OCR runtime opens: one installed
+            // beside it changes nothing while the pin stands.
+            Some(if pinned.is_some() {
+                format!(
+                    "Unset MOKURO_TORCH_PACK, which names this pack, then run 'mokuro-bunko install-ocr{flag}'."
+                )
+            } else {
+                format!(
+                    "Run 'mokuro-bunko install-ocr{flag}' (with automatic updates on, an update installs the right pack itself)."
+                )
+            }),
         );
     }
     if !pack_complete(&dir, &m) {
@@ -1379,6 +1403,60 @@ mod library_ocr_tests {
             c.detail
         );
         assert!(c.hint.as_deref().is_some_and(|h| h.contains("install-ocr")));
+    }
+
+    /// A refused pack that `MOKURO_TORCH_PACK` names: installing another does not help
+    /// while the pin stands, so doctor says to unset it. Without a pin it does not.
+    #[test]
+    fn a_refused_pinned_pack_is_answered_with_unsetting_the_pin() {
+        use crate::cmd::install_ocr::tests::{fake_pack_of, inside};
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = target(&dir.path().join("storage"), &Config::default());
+        let hw = crate::hwdetect::Hardware::default();
+        let packs = inside(dir.path(), &dir.path().join("pinned"));
+        fake_pack_of(&packs, "cpu", "0.8.0-beta.3");
+        let pin = packs.join("torch-cpu-old");
+        let hint = |target: &OcrTarget, pinned| {
+            let c = check_backend_on(target, &hw, pinned);
+            assert!(c.status == Status::Fail, "{}", c.detail);
+            assert!(
+                c.detail.contains(" not used (") && !c.detail.contains("in use"),
+                "{}",
+                c.detail
+            );
+            assert!(
+                c.detail
+                    .contains("the backend pack is from mokuro-bunko 0.8.0-beta.3"),
+                "{}",
+                c.detail
+            );
+            c.hint.unwrap()
+        };
+        assert_eq!(
+            hint(&target, Some(pin.clone())),
+            "Unset MOKURO_TORCH_PACK, which names this pack, then run 'mokuro-bunko install-ocr'."
+        );
+        // The same pack in the backends directory, not pinned.
+        let backends = inside(dir.path(), &target.backends_dir());
+        fake_pack_of(&backends, "cpu", "0.8.0-beta.3");
+        let h = hint(&target, None);
+        assert!(h.starts_with("Run 'mokuro-bunko install-ocr'"), "{h}");
+        assert!(!h.contains("MOKURO_TORCH_PACK"), "{h}");
+        target.role = Role::Processor;
+        let h = hint(&target, Some(pin));
+        assert!(h.contains("'mokuro-bunko install-ocr --processor'"), "{h}");
+    }
+
+    /// The missing Vulkan pack's command installs it with automatic installs off too:
+    /// `--if-needed` would do nothing there.
+    #[test]
+    fn a_missing_vulkan_pack_is_answered_with_a_command_that_installs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = target(dir.path(), &Config::default());
+        let hint = |t: &OcrTarget| no_vulkan_pack(t, "none found", "a card").hint.unwrap();
+        assert_eq!(hint(&target), "Run 'mokuro-bunko install-ocr'.");
+        target.role = Role::Processor;
+        assert_eq!(hint(&target), "Run 'mokuro-bunko install-ocr --processor'.");
     }
 
     /// Round 3, item 4: on a CPU without AVX2 and FMA a pack `MOKURO_TORCH_PACK` names

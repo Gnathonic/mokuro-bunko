@@ -189,19 +189,20 @@ mod full {
     pub const VULKAN: &str = "vulkan";
 
     /// Install the Vulkan pack beside the libtorch one when it is missing; a failure is
-    /// a warning (the release may have no Vulkan pack for this platform).
+    /// a warning (the release may have no Vulkan pack for this platform). Returns
+    /// whether it was installed now.
     fn install_vulkan_extra(
         ocr: &crate::ocr_target::OcrTarget,
         args: &InstallOcrArgs,
         root: &Path,
         search: &[PathBuf],
         why: &str,
-    ) {
+    ) -> bool {
         if !args.force
             && let Some(kept) = already_fits(search, VULKAN)
         {
             println!("Vulkan backend: {kept}");
-            return;
+            return false;
         }
         println!("Vulkan backend pack: fetching it first (about 20 MB; {why})");
         event(serde_json::json!({"stage": "checking", "variant": VULKAN}));
@@ -209,7 +210,7 @@ mod full {
             println!(
                 "Warning: the Vulkan backend pack was not installed (backends directory locked)"
             );
-            return;
+            return false;
         };
         let from = args
             .from
@@ -234,10 +235,14 @@ mod full {
                 println!("Installed {}", dir.display());
                 event(serde_json::json!({"stage": "installed", "variant": VULKAN,
                     "pack": dir.file_name().map(|n| n.to_string_lossy().into_owned())}));
+                true
             }
-            Err(e) => println!(
-                "Warning: the Vulkan backend pack was not installed ({e}); the GPU reads with libtorch, or the CPU"
-            ),
+            Err(e) => {
+                println!(
+                    "Warning: the Vulkan backend pack was not installed ({e}); the GPU reads with libtorch, or the CPU"
+                );
+                false
+            }
         }
     }
 
@@ -380,6 +385,30 @@ mod full {
         hw: &hwdetect::Hardware,
         download: Download,
     ) -> CmdResult {
+        let mut installed = false;
+        let result = install_steps(ocr, args, hw, download, &mut installed);
+        // A running server or processor took stock of its backend when it started, and
+        // looks again only when an install of its own ends or a new OCR worker starts,
+        // which needs a volume it can read already. Its own install (the events are
+        // on) tells it. Said after a later step failed too: the next run finds the
+        // pack in place and would not say it.
+        if installed && !events_on() {
+            println!("{RESTART_NOTE}");
+        }
+        result
+    }
+
+    /// The last line of an `install-ocr` by hand that installed a pack.
+    const RESTART_NOTE: &str = "If Bunko is running, restart it to use the new OCR backend.";
+
+    /// [`install_for`]'s work; `installed` becomes true once a pack was put in place.
+    fn install_steps(
+        ocr: &crate::ocr_target::OcrTarget,
+        args: &InstallOcrArgs,
+        hw: &hwdetect::Hardware,
+        download: Download,
+        installed: &mut bool,
+    ) -> CmdResult {
         let root = args.dir.clone().unwrap_or_else(|| ocr.backends_dir());
         // Where an installed pack counts: `--dir` alone, else every directory this
         // role's OCR runtime searches.
@@ -447,7 +476,7 @@ mod full {
             && !std::env::var(NO_EXTRAS_ENV).is_ok_and(|v| v == "1")
             && let Some(why) = hwdetect::vulkan_wanted(&ocr.backend_preference(), hw, target)
         {
-            install_vulkan_extra(ocr, args, &root, &search, &why);
+            *installed |= install_vulkan_extra(ocr, args, &root, &search, &why);
         }
         if args.if_needed
             && !args.force
@@ -516,6 +545,7 @@ mod full {
                     Fail::msg(f.to_string())
                 })?;
             println!("Installed {}", dir.display());
+            *installed = true;
             if args.if_needed {
                 // The packs this one replaces (another GPU, a GPU that is gone, another
                 // release): never opened again, often gigabytes.
