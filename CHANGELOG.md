@@ -190,6 +190,10 @@
   restarts once into the new version.
 - **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
   when Bunko works out how much memory a machine has.
+- **An upload no longer fails because Bunko closes the library at that moment.** It was
+  marked as failed and never sent, although the file was still there. It is now sent at
+  the next start. On MEGA, the old version of a file replaced at that moment is now
+  removed at the next start instead of staying beside the new one.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

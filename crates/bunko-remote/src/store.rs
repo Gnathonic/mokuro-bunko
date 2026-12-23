@@ -571,6 +571,9 @@ pub(crate) struct Core<B: Backend> {
     pub lease_on: bool,
     pub failpoint: Mutex<Option<Failpoint>>,
     pub crashed: AtomicBool,
+    /// The store is closing: its runtime cancels what runs, so an error may say no more
+    /// than that, and no write is given up for one ([`Core::give_up`]).
+    pub closing: AtomicBool,
     pub hooks: Arc<dyn CloudHooks>,
     pub emit: Arc<dyn Fn(WatchEvent) + Send + Sync>,
     pub retry_base: Duration,
@@ -1173,6 +1176,7 @@ impl<B: Backend> RemoteStore<B> {
             lease_on: cfg.lease,
             failpoint: Mutex::new(None),
             crashed: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             hooks: hooks.clone() as Arc<dyn CloudHooks>,
             emit,
             retry_base: cfg.retry_base,
@@ -1986,6 +1990,7 @@ impl<B: Backend> Drop for RemoteStore<B> {
         // Safe in any context, async included; the feed is crash-safe.
         self.core.gov.flush_log();
         self.merge.stop();
+        self.core.closing.store(true, Ordering::Release);
         if let Some(rt) = self.rt.take() {
             rt.shutdown_background();
         }
