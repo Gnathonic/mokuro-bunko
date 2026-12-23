@@ -13,7 +13,7 @@
 // Nothing here ever sees a token or a password beyond the form it was typed into.
 'use strict';
 
-let storageTimer = null;
+let storagePoll = null;
 let storageState = null;
 
 const STORAGE_NAMES = {
@@ -129,26 +129,23 @@ function stPoll(p) {
 
 function startStoragePolling() {
     stopStoragePolling();
-    const tick = async () => {
-        await loadStorage();
-        const busy = storageState && storageState.connect && ['starting', 'browser', 'paste', 'code', 'checking'].includes(storageState.connect.state);
-        storageTimer = setTimeout(tick, busy ? 1500 : 10000);
-    };
-    storageTimer = setTimeout(tick, 1500);
+    const busy = () => storageState && storageState.connect && ['starting', 'browser', 'paste', 'code', 'checking'].includes(storageState.connect.state);
+    storagePoll = mokuroPoll(loadStorage, { every: () => (busy() ? 1500 : 10000), first: 0, maxEvery: 10000 });
 }
 
 function stopStoragePolling() {
-    if (storageTimer) clearTimeout(storageTimer);
-    storageTimer = null;
+    if (storagePoll) storagePoll.stop();
+    storagePoll = null;
 }
 
-async function loadStorage() {
+async function loadStorage(signal) {
     let st;
     try {
-        st = await apiGet('/storage');
+        st = await apiGet('/storage', signal);
     } catch (err) {
+        if (err.name === 'AbortError') return false;
         if (err.status !== 404) showToast('Storage: ' + err.message, 'error');
-        return;
+        return false;
     }
     storageState = st;
     const cloud = st.backend !== 'local';

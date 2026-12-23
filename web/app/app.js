@@ -10,8 +10,10 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  async function api(method, path, body) {
-    const opts = { method: method, headers: {} };
+  // `signal`: a poll's (_static/poll.js). Once it is aborted this throws
+  // `signal.why`, also when the answer's body was already on its way.
+  async function api(method, path, body, signal) {
+    const opts = { method: method, headers: {}, signal: signal };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -20,10 +22,19 @@
     try {
       resp = await fetch(path, opts);
     } catch (e) {
+      if (signal && signal.aborted) throw signal.why; // stopped or timed out: the app may well run
       throw new Error('This app is not running any more. Start it again from the tray or with `mokuro-bunko gui`.');
     }
     let data = {};
-    try { data = await resp.json(); } catch (_) { data = {}; }
+    try {
+      data = await resp.json();
+    } catch (_) {
+      if (signal && signal.aborted) throw signal.why;
+      // A read that broke off is not an empty answer.
+      if (method === 'GET' && resp.ok) throw new Error('The answer broke off.');
+      data = {};
+    }
+    if (signal && signal.aborted) throw signal.why;
     if (!resp.ok) {
       const err = new Error(data.error || ('HTTP ' + resp.status));
       err.status = resp.status;
@@ -33,7 +44,7 @@
     return data;
   }
 
-  const get = (p) => api('GET', p);
+  const get = (p, signal) => api('GET', p, undefined, signal);
   const post = (p, b) => api('POST', p, b === undefined ? {} : b);
 
   let infoCache = null;
@@ -95,7 +106,7 @@
 
   // Keep the `gui` command from closing while a page is open.
   function heartbeat() {
-    setInterval(() => { fetch('/app/api/ping').catch(() => {}); }, 60000);
+    setInterval(() => { fetch('/app/api/ping').catch(() => {}); }, 60000); // interval ok: a sign of life, wanted from a hidden page too
   }
 
   function setBusy(btn, busy, label) {

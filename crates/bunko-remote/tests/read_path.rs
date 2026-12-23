@@ -2577,6 +2577,62 @@ fn a_store_on_a_full_disk_removes_its_spool_and_opens() {
     assert!(r.available.unwrap() >= floor, "{r:?}");
 }
 
+/// A server that starts while its predecessor is still ending meets, on Windows, a
+/// `-shm` file it cannot cut to a size: it tries again, for either database. A FIFO
+/// stands in for that file (Linux: macOS reports it with an error that is not retried).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_waits_out_a_predecessor_that_is_still_ending() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    for db in ["state.sqlite", "index.sqlite"] {
+        let fake = Arc::new(FakeBackend::drive_like());
+        fake.reader_put(&format!("{FOLDER}/S/a.mokuro"), b"{}");
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("cloud/s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shm = dir.join(format!("{db}-shm"));
+        let made = std::process::Command::new("mkfifo").arg(&shm).status();
+        assert!(made.unwrap().success());
+        // Every try begins with the folders: what is in the way goes at the third.
+        let tries = Arc::new(AtomicU32::new(0));
+        let mut c = config(&tmp);
+        let counted = tries.clone();
+        c.index_fault = Some(bunko_remote::index::IndexFault(Arc::new(move |what| {
+            if what == "store folders" && counted.fetch_add(1, Ordering::SeqCst) == 2 {
+                std::fs::remove_file(&shm).unwrap();
+            }
+            false
+        })));
+        let s = RemoteStore::open_shared(c, fake).unwrap();
+        assert_eq!(tries.load(Ordering::SeqCst), 3, "{db}");
+        assert!(s.wait_steady(WAIT));
+    }
+}
+
+/// A damaged database is no such case: one try, and the file stays as it is.
+#[test]
+fn a_damaged_store_database_is_not_tried_again() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let fake = Arc::new(FakeBackend::drive_like());
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("cloud/s/state.sqlite");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let damaged = vec![b'x'; 8192];
+    std::fs::write(&file, &damaged).unwrap();
+    let tries = Arc::new(AtomicU32::new(0));
+    let mut c = config(&tmp);
+    let counted = tries.clone();
+    c.index_fault = Some(bunko_remote::index::IndexFault(Arc::new(move |what| {
+        if what == "store folders" {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        false
+    })));
+    assert!(RemoteStore::open_shared(c, fake).is_err());
+    assert_eq!(tries.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&file).unwrap(), damaged);
+}
+
 /// A restored store missing an empty folder, on a disk too full to make it: the
 /// spool goes first, the folder is made on the second try, and nothing outside the
 /// spool is touched.

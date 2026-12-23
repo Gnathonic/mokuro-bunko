@@ -104,6 +104,7 @@ pub(super) async fn json_body(
     match read_body(&parts.headers, body).await {
         JsonBody::Empty => Ok(serde_json::Map::new()),
         JsonBody::TooLarge => Err(json_error(413, "Request body too large")),
+        JsonBody::Stalled => Err(super::super::util::body_stalled()),
         JsonBody::Bytes(b) => {
             super::super::util::parse_object(&b).ok_or_else(|| json_error(400, "Invalid JSON"))
         }

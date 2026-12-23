@@ -56,7 +56,17 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    A `stalled` or `differs` return fails it at once if the library cannot read its own
    copy of the archive.
 7. `cancel{sid, claim}` records nothing for that claim. `close_session{sid}` finishes
-   accepted volumes and then sends `exit`. Every session ends with exactly one `exit`.
+   the volumes its runner has and then sends `exit`; a volume that had not reached the
+   runner (still downloading, or waiting) goes back with that `exit`.
+   Every session ends with exactly one `exit`, and that settles its books:
+   `exit{unfinished:[…]}` (0.8, additive) names the claims the runner had and did not
+   finish, and only those may be blamed for the end. Every other claim the library still
+   counts in the session goes back to the queue unrecorded, also one it sent before it
+   heard of the end. So the processor does not answer an op for a session that has said
+   its `exit`, nor a volume for one that has said `fatal`. Without the field (an older
+   processor, or a session that was never `ready`) the oldest delivered claim answers, as
+   before. A runner that cannot go on says `fatal` before it lets its models go, so
+   nothing more is sent to it while it does.
 8. The processor is gone when any of these happens: the socket closes, nothing has
    arrived for `SILENCE_SECONDS`, the account check fails (every 15 s), or it
    re-registers under the same name. All its claims then go back to the queue
@@ -87,6 +97,27 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    (`pause.install`) and logs only the transitions. Libraries 0.7.0-beta.1 to beta.3
    ignore `install` and treat an installing processor as an ordinary pause (listed as
    paused, without progress). Pre-0.7 (v2) libraries refuse a v3 registration.
+   **OCR does not start** (0.8, additive): a processor whose OCR worker does not start
+   registers with an empty catalog and `availability{paused:true, reason:"no-ocr",
+   install:{state:"failed", stage:"failed", message, needs_owner}}`: `message` says why,
+   `needs_owner` that it will not start by itself (its program is missing, may not be
+   run, or does not know the command). It answers offered work as while paused, keeps
+   the connection, and goes on trying after longer and longer waits (5 s doubled up to
+   5 min; at once 5 min with `needs_owner`). The waits go on across a reconnect: a socket
+   that drops brings no try forward. A try that fails for another reason sends the
+   `availability` again. Once a worker starts it registers again,
+   with what that one runs. The library logs it, and shows it in the processor list.
+   Older libraries show an ordinary pause.
+   **OCR worker being replaced** (0.8, additive): a processor that lets go of an OCR
+   worker that grew ("Local processing", Recycle) says `availability{paused:true,
+   reason:"replacing"}`, with after-volume semantics, and `availability{paused:false}`
+   (or whichever pause is left) once the old worker is gone and all it said is passed on.
+   The connection and the registration stay. The library shows "Replacing OCR worker",
+   queues a benchmark asked for meanwhile, and sends again one that crossed the word and
+   was refused (`fatal` "this processor is replacing its OCR worker", then `exit`). As in
+   any pause, a benchmark that is queued starts only when the machine takes work again. Unlike the other pauses this one excuses nothing: a session that ends
+   badly meanwhile is judged as at any other time. Older libraries show an ordinary pause.
+   The pauses are held apart: work is taken again when none is left, whichever ends last.
 
 10. **Version mismatch** (0.7, additive). The library compares the
    version the processor registers with (`host.version`, which every processor
@@ -160,9 +191,11 @@ read yet: past 1024 waiting events it drops new progress events (`page`, `stats`
 | worker → server | `event` | a protocol `Event`, as is | every event |
 | server → worker | `op` | a protocol `Op`, as is | every op the scheduler sends |
 | server → worker | `pause` | the owner's pause (`null`: none) | right after `hello`, then at every change |
+| server → worker | `library` | the library's address and account, the processor's name, its token, the results path | a processor's worker only (below): once, before the first `op` |
+| worker → server | `lost` | `reason` | a processor's worker only: its library refuses it, so the connection has to end |
 | server → worker | `leave` | `wait_ms` | the worker leaves silently, giving its sessions up to `wait_ms`, and exits 0; the end of its input does the same |
 
-`protocol` is `WORKER_PROTOCOL` (1); `report` is what the binary shows on the admin
+`protocol` is `WORKER_PROTOCOL` (2); `report` is what the binary shows on the admin
 panel's This server (the packs open, the Vulkan runtimes, the models plan), opaque to
 `bunko-processor`. A worker whose `protocol` or `version` is not the server's own is
 refused (its executable was replaced under the server: the server says to restart it).
@@ -180,18 +213,26 @@ and it is always there while OCR on this machine is on:
   devices the worker no longer has. A first worker
   that does not start is retried after 30 s, 2 min, 10 min, then every 30 min while OCR
   on this machine is on.
+- **Hello.** The worker's first frame says its frame protocol (`WORKER_PROTOCOL`, 2: it
+  knows the `library` frame) and its version. One that says another protocol or version
+  is let go of before it is told anything: neither an op nor the library's account.
 - **Wake.** With no worker running, an `open_session` or `bench` starts one (at least
   2 s after the last one ended) and waits for its `hello` with the op; other ops name
   nothing open and are dropped. While paused, an `open_session` or `bench` is refused
   there as the worker's hub would refuse it (`exit`, after a benchmark's `fatal`), and no
-  worker starts for it. A change of the pause is announced (`availability`) by the
-  server's side meanwhile, and while a worker leaves, as the worker's hub would. Up to 256 ops wait for a
-  worker that is starting or leaving.
-- - **Start failure.** A worker that cannot be spawned, says `failed`, ends, is refused,
+  worker starts for it. The pause is always announced (`availability`) by the server's
+  side, whether a worker runs or not. Up to 256 ops wait for a worker that is starting, or
+  leaving because it was idle.
+- **Start failure.** A worker that cannot be spawned, says `failed`, ends, is refused,
   says an `event` before its `hello`, or says no `hello` within 120 s did not start: every
-  waiting `open_session` and `bench` gets `spawn_failed` + `exit{1}`. No worker saw those
-  volumes, so the scheduler only backs the row's start off: it blames no volume, counts no
-  strike, and the claims go back to the queue unrecorded.
+  waiting `open_session` and `bench` gets `spawn_failed`, then `exit{1}`, a session's with
+  an empty `unfinished`: no worker saw its volumes, and they go back to the queue
+  unrecorded with the `exit` (no `released` comes first). The scheduler blames no volume
+  and backs the row's start off on that machine. On this server that is all. From a
+  processor, whose host answers the same way over the socket, it is a strike on that
+  machine too, as for any runner of a processor that ends before its `ready` (two in a row
+  stop the row there for the scan). From the `spawn_failed` (or a `fatal`) on the session
+  drains: nothing more is handed to it.
 - **Idle exit.** With no session and no benchmark open for 60 s the worker is told to
   `leave`; its memory, GPU memory included, goes with it. Two workers never run at
   once: ops that arrive while one leaves wait for it to be gone, then start the next. A
@@ -201,6 +242,37 @@ and it is always there while OCR on this machine is on:
   rows back off) rather than put a second worker on the GPU beside it. So it is across
   a retire: the first worker of the next start of this server's OCR waits (at most
   30 s, else that start fails and is retried) for every earlier one to have exited.
+- **Recycle.** What the engines hold grows while they work and goes only with their
+  process, so a worker past its share is replaced between two volumes. After a volume, a
+  session or a benchmark ends, the host looks at it: past the memory limit
+  (`ocr.worker_memory_mb`; default half of the machine's memory from 3 to 12 GB) once it
+  is 10 minutes old, or after 250 sessions once it is an hour old, whichever is first. A benchmark in progress
+  is waited for. The replacement is then a pause of its own, and the scheduler does the
+  rest as for any pause: the server says `availability{paused:true, reason:"replacing"}`,
+  then tells the worker to pause after the running volume; what the worker has not
+  started comes back with `released`, the scheduler closes the sessions, and volumes being
+  read finish. With nothing open the worker is told to `leave`. Once it has exited, and
+  all it said is passed on, `availability{paused:false}` ends the replacement (or the
+  owner's pause is said again, if there is one), and the next work starts the next worker
+  by the rules of the idle exit. Every volume is the scheduler's at every moment: nothing
+  is kept for the next worker. An `open_session` or `bench` that crosses the word is
+  refused as in any pause, by the worker, or by the server while the worker leaves; the
+  scheduler queues such a benchmark again (its `fatal` names the replacement, so also when
+  the owner's pause is what the machine said last). A worker that has read all it had and does not
+  end its closed sessions within 60 s (10 min if one of them is still loading its models)
+  is wedged: it is killed, and no volume is blamed. One that does not leave is killed as in
+  "Retire". The replacement ends only when the old worker has exited, however long that
+  takes: work taken before could only fail. If it is still there 30 s after its kill, the
+  log says so once, and the machine stays `replacing`. A crash meanwhile ends as any crash,
+  and a volume sent behind the pause is not among what it can be blamed on. A closed session
+  that still loads its models stays with the scheduler until its `exit` (or, if none
+  comes, until the machine takes work again), also when the owner's pause is said
+  meanwhile, so a load that fails then backs the row off as at any other time. (One that
+  fails while the owner's pause is the one in force is nobody's failure, as ever.)
+- **What comes too late.** After a session's `fatal` or `spawn_failed` a volume that comes
+  for it is dropped, and so is any op after its `exit`: they crossed, and the `exit`
+  settles them ("Lifecycle" 7). A resume that comes with new work is told to the worker
+  before that work; a pause still comes before the volumes it gives back.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
   protocol: a line over the cap, a second `hello`; it is wedged: its input is not read,
   a cancelled session does not end, or it does not leave in time), takes its sessions
@@ -214,7 +286,7 @@ and it is always there while OCR on this machine is on:
     of it, still exiting 2 s on, to reap it) or was killed for that very session is a
     runner that died: `fatal` + `exit` (the
     worker's exit code, or minus its signal, as the returncode; never 0). The scheduler
-    handles it as a local runner crash: the oldest delivered claim gets a failure
+    handles it as a local runner crash: the oldest claim the runner had gets a failure
     record, the others go back unrecorded, and a session that finished nothing is a
     strike (two in a row stop the row on this server for the scan).
   - Any other session gets `spawn_failed` + `exit{1}`: one that was not `ready` had
@@ -246,6 +318,24 @@ and it is always there while OCR on this machine is on:
   with at its spawn, on its command line (`--settings`: the storage, the backend with
   `serve --ocr` winning, `ocr.concurrency` as its jobs; nothing secret); it reads no configuration file. The server hands them over before each start
   and at each settings apply, so a worker the host starts later gets what was applied.
+
+**A processor's worker.** `processor serve` keeps the same host over the same worker,
+one host for each connection to its library. The process that holds the socket passes ops
+and events on; the worker downloads the archives, reads them and uploads the sidecars. It
+gets the library's address and account in a `library` frame, never on its command line,
+and no log line shows them; `MOKURO_PROCESSOR_PASSWORD` and the server's own secret
+variables are taken out of every worker's environment. It clears the processor's work
+folder before it takes work: the worker before it is gone by then. The login comes first, so no worker starts for a library that
+cannot be reached; then the first worker's `hello` is what the machine registers with. A
+later worker that offers other engines or devices makes the processor register again. The
+owner's pause, an update's drain and the background install are kept by the process that
+holds the socket. A worker that dies with work in hand ends the connection without a word,
+as the processor's own death did: the library takes the claims back and blames nothing.
+One that dies or leaves with nothing to do costs nothing. One that does not start leaves
+the processor connected without OCR (`no-ocr`, "Lifecycle" 9). A worker of another version (the
+program was updated by hand, on a system that starts it from the file) makes the
+processor restart into that version. Its limit is
+`processor.worker_memory_mb`.
 
 The scheduler registers the local processor as machine `local` with a few rules of its
 own: it gets work only while `ocr.local_processing` is on, the silence timeout and the

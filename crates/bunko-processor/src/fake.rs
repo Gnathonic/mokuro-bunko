@@ -72,6 +72,9 @@ pub struct FakeConfig {
     /// While set, a volume waits before its last page (until cleared or cancelled): a
     /// test can act on a volume that is certainly still running, however slow the host.
     pub hold: Option<Arc<AtomicBool>>,
+    /// While set, a session whose runner is done does not end (a driver stuck in letting
+    /// its models go).
+    pub hold_end: Option<Arc<AtomicBool>>,
     /// Each volume, once started, waits until this file exists (or it is cancelled): a
     /// test in another process holds a volume mid-OCR, as `processor-fake --hold-file`
     /// does for the interop rig's "rename during OCR".
@@ -334,6 +337,11 @@ impl PagePipeline for FakePipeline {
     }
 
     fn session_ended(&self) {
+        while let Some(hold) = &self.inner.config.hold_end
+            && hold.load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.inner.ended.fetch_add(1, Ordering::SeqCst);
     }
 }

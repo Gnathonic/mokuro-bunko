@@ -213,7 +213,7 @@ pub fn authenticate(
                     ..Default::default()
                 };
             }
-            let key = format!("{client_ip}:{username}");
+            let key = crate::http::limiter::login_key(client_ip, &username);
             if let Err(retry) = limiter.allow_blocking(&key) {
                 return Identity {
                     error: Some(format!("Too many failed attempts. Retry in {retry}s")),

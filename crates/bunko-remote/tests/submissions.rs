@@ -463,6 +463,21 @@ fn old_create_warnings_clear_only_after_a_merge_and_a_later_write() {
 
 #[test]
 fn first_adoption_applies_all_series_json_before_any_compile_write() {
+    first_adoption(false);
+}
+
+/// The feed opened a submission for each `series.json` it found, and reads them one at a
+/// time from before the server's hooks are in. One read that ends after them is answered
+/// at once, ahead of the adoption's own pass over the rest: the series files come in no
+/// set order among themselves (here the one read second comes first), and still all
+/// before the catalog's facts and any write.
+#[test]
+fn first_adoption_takes_series_json_in_any_order() {
+    first_adoption(true);
+}
+
+/// `slow_read`: the second `series.json` read ends only once the hooks are in.
+fn first_adoption(slow_read: bool) {
     let catalog = serde_json::to_vec(&json!({
         "version": 1, "updated_at": "2026-01-09T00:00:00.000Z",
         "series": [
@@ -479,10 +494,30 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         json!({"titles": {"native": "A"}}),
     );
     let b = series("2026-01-04T00:00:00.000Z", json!({"tag": "b"}));
+    let fake = FakeBackend::drive_like();
+    let (hooks_in, gate) = std::sync::mpsc::channel::<()>();
+    let (tell_entered, entered) = std::sync::mpsc::channel::<()>();
+    if slow_read {
+        let (gate, tell_entered) = (Mutex::new(gate), Mutex::new(tell_entered));
+        let reads = AtomicUsize::new(0);
+        fake.set_call_hook(Some(Arc::new(move |op| {
+            let n = reads.fetch_add((op == FakeOp::Read) as usize, Ordering::SeqCst);
+            if op == FakeOp::Read && n == 1 {
+                // One submission is read at a time: the other one's read is over.
+                let _ = tell_entered.lock().send(());
+                let _ = gate.lock().recv_timeout(WAIT);
+            }
+        })));
+    }
+    let entered = Mutex::new(entered);
     // A compile queued after the first sync but before the server's hooks (and so
     // the adoption) are in: it must wait for the adoption.
     let early = |s: &Arc<Store>, root: &Path, scratch: &Path| {
         assert!(s.wait_steady(WAIT));
+        if slow_read {
+            let second = entered.lock().recv_timeout(WAIT);
+            assert!(second.is_ok(), "the second series.json was never read");
+        }
         assert!(!s.adopted());
         let w = WriteIntent::new(
             Mode::Replace { base: None },
@@ -496,7 +531,7 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         assert_eq!(s.outbox()[0].state, "HELD", "{:?}", s.outbox());
     };
     let mut t = T::with(
-        FakeBackend::drive_like(),
+        fake,
         &[
             ("A/series.json", &a),
             ("A/v.cbz", b"zip"),
@@ -507,10 +542,27 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         Some(&early),
     );
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+    // Whose read is held: the feed takes the two in either order.
+    let held = slow_read.then(|| {
+        let pid = &t.fake.read_log()[1].pid;
+        let of = |s: &&str| {
+            let node = t.fake.node_at(&format!("{FOLDER}/{s}/series.json"));
+            node.is_some_and(|n| n.pid == *pid)
+        };
+        ["A", "B"].into_iter().find(of).expect("a series.json")
+    });
+    let _ = hooks_in.send(());
     t.adopted();
     let calls = t.server.calls();
-    let order: Vec<&str> = calls.iter().map(|c| c.series.as_str()).collect();
-    assert_eq!(order, vec!["A", "B", "C"], "{calls:?}");
+    let mut order: Vec<&str> = calls.iter().map(|c| c.series.as_str()).collect();
+    // Each series' own file, one after the other in no set order, then the catalog's.
+    assert_eq!(order.len(), 3, "{calls:?}");
+    assert_eq!(order.pop(), Some("C"), "{calls:?}");
+    if let Some(held) = held {
+        assert_eq!(order[0], held, "{calls:?}");
+    }
+    order.sort_unstable();
+    assert_eq!(order, vec!["A", "B"], "{calls:?}");
     // Every fact went in before Bunko wrote anything.
     assert!(calls.iter().all(|c| c.uploads == 0), "{calls:?}");
     // The facts-only body synthesized from the catalog entry (module docs).
@@ -519,8 +571,9 @@ fn first_adoption_applies_all_series_json_before_any_compile_write() {
         json!({"version": 2, "updated_at": "2026-01-05T00:00:00.000Z",
                "tag": "c-tag", "unit": "chapters"})
     );
+    let a_call = calls.iter().find(|c| c.series == "A").unwrap();
     assert_eq!(
-        calls[0].body["titles"]["native"], "A",
+        a_call.body["titles"]["native"], "A",
         "series.json wins over the catalog"
     );
     let rows = t.s().submissions();

@@ -13,7 +13,7 @@
 
 mod ocr_common;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bunko_control::PauseState;
 use bunko_core::Config;
 use bunko_db::{Database, DbOptions};
-use bunko_processor::worker::host::{ExitInfo, HostOptions, Spawn, WorkerEnd};
+use bunko_processor::worker::host::{ExitInfo, HostOptions, Recycle, Spawn, WorkerEnd};
 use bunko_processor::worker::in_process::{self, ChildIo, ChildMain, InProcessSpawner};
 use bunko_processor::worker::wire::{
     FromWorker, Hello, MAX_FRAME_BYTES, WORKER_PROTOCOL, read_frame, write_frame,
@@ -31,7 +31,7 @@ use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, MachineInfo, PagePipeline, PageProgress, PipelineReport,
     ReadyInfo, RunError, VolumeMeta, VolumeOutcome, VolumeRunner,
 };
-use bunko_proto::{Event, RowSpec, UpdateReport};
+use bunko_proto::{Event, Op, RowSpec, UpdateReport};
 use bunko_server::backend::DbAuthBackend;
 use bunko_server::core::Core;
 use bunko_server::ocr::{
@@ -59,24 +59,30 @@ struct Engine {
     /// While set, a session's models load forever (`open` waits): a worker that is up
     /// with a session that is certainly not ready yet.
     load_held: Arc<AtomicBool>,
+    /// Stems whose reading ends their session, once each (the device is lost).
+    fatal: Arc<Mutex<BTreeSet<String>>>,
     /// How many opens began.
     opening: Arc<AtomicUsize>,
+    /// The stem of every volume read to its end, in order.
+    read: Arc<Mutex<Vec<String>>>,
 }
 
 impl Engine {
-    fn new() -> Engine {
+    fn new(overlap: usize) -> Engine {
         Engine {
             fake: FakePipeline::new(FakeConfig {
                 engines: vec!["hayai-nova".into()],
                 page_delay: Duration::from_millis(5),
-                overlap: 1,
+                overlap,
                 ..Default::default()
             }),
             held: Arc::default(),
             waiting: Arc::default(),
             fail_open: Arc::default(),
             load_held: Arc::default(),
+            fatal: Arc::default(),
             opening: Arc::default(),
+            read: Arc::default(),
         }
     }
 }
@@ -141,7 +147,14 @@ impl VolumeRunner for HeldRunner {
                 self.engine.waiting.lock().remove(&stem);
             }
         };
-        self.inner.run_volume(archive, meta, out, &hold, cancel)
+        let read = self.inner.run_volume(archive, meta, out, &hold, cancel);
+        if self.engine.fatal.lock().remove(&stem) {
+            return Err(RunError::Fatal("the device was lost".into()));
+        }
+        if read.is_ok() {
+            self.engine.read.lock().push(stem);
+        }
+        read
     }
 
     fn stats(&self) -> Option<PipelineReport> {
@@ -343,6 +356,10 @@ struct WorkerLocal {
     pause: watch::Receiver<Option<PauseState>>,
     idle_exit: Duration,
     hello_wait: Duration,
+    recycle_sessions: Option<u32>,
+    exit_wait: Duration,
+    /// Volumes that crossed their session's end ([`crossing`]), where a test asks for it.
+    crossed: Option<Arc<AtomicUsize>>,
     starts: AtomicUsize,
     /// Every worker's end, as the host reports it.
     exits: Arc<Mutex<Vec<ExitInfo>>>,
@@ -356,15 +373,27 @@ impl LocalProcessorFactory for WorkerLocal {
         options.pause = Some(self.pause.clone());
         options.idle_exit = self.idle_exit;
         options.hello_wait = self.hello_wait;
+        options.exit_wait = self.exit_wait;
         options.respawn_gap = Duration::from_millis(100);
+        options.recycle = self.recycle_sessions.map(|n| Recycle {
+            max_sessions: n,
+            sessions_age: Duration::ZERO,
+            held: Arc::new(|_| None),
+            ..Recycle::new(Arc::default(), "ocr.worker_memory_mb")
+        });
         let exits = self.exits.clone();
         options.on_exit = Some(Arc::new(move |e: &WorkerEnd| exits.lock().push(e.status)));
         let spawner: Arc<dyn Spawn> = self.spawner.clone();
+        let crossed = self.crossed.clone();
         Box::pin(async move {
             let link = bunko_processor::worker::start(spawner, options, cancel).await?;
+            let (ops, events) = match crossed {
+                Some(crossed) => crossing(link.ops, link.events, crossed),
+                None => (link.ops, link.events),
+            };
             Ok(LocalChannels {
-                ops: link.ops,
-                events: link.events,
+                ops,
+                events,
                 catalog: link.hello.catalog,
                 host: link.hello.host,
                 finished: Some(link.finished),
@@ -372,6 +401,51 @@ impl LocalProcessorFactory for WorkerLocal {
             })
         })
     }
+}
+
+/// The way between the scheduler and the worker's host, where a volume handed out once
+/// another has failed is late: the scheduler hands it out before it hears any more, and
+/// it reaches the host after that said their session's `exit` (counted in `crossed`).
+fn crossing(
+    to_host: mpsc::Sender<Op>,
+    mut from_host: mpsc::Receiver<Event>,
+    crossed: Arc<AtomicUsize>,
+) -> (mpsc::Sender<Op>, mpsc::Receiver<Event>) {
+    let (ops, mut sent) = mpsc::channel::<Op>(64);
+    let (say, events) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut late = Vec::new();
+        loop {
+            tokio::select! {
+                event = from_host.recv() => {
+                    let Some(event) = event else { return };
+                    let failed = matches!(event, Event::VolumeFailed { .. });
+                    let ended = matches!(event, Event::Exit { .. });
+                    if say.send(event).await.is_err() {
+                        return;
+                    }
+                    while failed && late.is_empty() {
+                        match tokio::time::timeout(Duration::from_secs(5), sent.recv()).await {
+                            Ok(Some(op @ Op::Volume(_))) => late.push(op),
+                            Ok(Some(op)) => drop(to_host.send(op).await),
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    let due = if ended { std::mem::take(&mut late) } else { Vec::new() };
+                    for op in due {
+                        crossed.fetch_add(1, Ordering::SeqCst);
+                        let _ = to_host.send(op).await;
+                    }
+                }
+                op = sent.recv() => match op {
+                    Some(op @ Op::Volume(_)) if !late.is_empty() => late.push(op),
+                    Some(op) => drop(to_host.send(op).await),
+                    None => return,
+                },
+            }
+        }
+    });
+    (ops, events)
 }
 
 /// The DAV write locks, with one sidecar's install held at its lock while `held` names
@@ -412,6 +486,14 @@ struct Setup {
     fail_open: Option<&'static str>,
     /// Sessions' models load forever from the start (until `load_held` is cleared).
     load_held: bool,
+    /// A worker is replaced once it has opened this many sessions.
+    recycle_sessions: Option<u32>,
+    /// How many volumes a session reads at once.
+    overlap: usize,
+    /// When a killed worker that is still there is given up by the starts that wait.
+    exit_wait: Duration,
+    /// Volumes handed out after a failure cross their session's end ([`crossing`]).
+    late_volumes: bool,
 }
 
 impl Default for Setup {
@@ -427,6 +509,10 @@ impl Default for Setup {
             poll_interval: Config::default().ocr.poll_interval,
             fail_open: None,
             load_held: false,
+            recycle_sessions: None,
+            overlap: 1,
+            exit_wait: HostOptions::new(PathBuf::new()).exit_wait,
+            late_volumes: false,
         }
     }
 }
@@ -489,7 +575,7 @@ impl Env {
         for v in setup.volumes {
             ocr_common::write_cbz(&lib.join(v), setup.pages);
         }
-        let engine = Engine::new();
+        let engine = Engine::new(setup.overlap);
         engine
             .held
             .lock()
@@ -514,6 +600,9 @@ impl Env {
             pause: watched,
             idle_exit: setup.idle_exit,
             hello_wait: setup.hello_wait,
+            recycle_sessions: setup.recycle_sessions,
+            exit_wait: setup.exit_wait,
+            crossed: setup.late_volumes.then(Arc::default),
             starts: AtomicUsize::new(0),
             exits: Arc::default(),
         });
@@ -1021,6 +1110,238 @@ async fn a_session_that_fails_to_open_in_a_running_worker_blames_its_volume() {
     env.stop().await;
 }
 
+/// Workers replaced one after the other under a backlog: each volume is read, once, by one
+/// of them, the next starts only when the last is gone, and nobody hears of a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaced_workers_read_every_volume_of_a_backlog_once() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
+        recycle_sessions: Some(1),
+        ..Default::default()
+    });
+    env.until_installed(&[
+        "A/V1.mokuro",
+        "A/V2.mokuro",
+        "A/V3.mokuro",
+        "A/V4.mokuro",
+        "A/V5.mokuro",
+    ])
+    .await;
+    let end = env
+        .until_local("nothing claimed, taking work", 10, |l| {
+            l.claims.is_empty() && l.sessions.is_empty() && !l.paused
+        })
+        .await;
+    assert!(end.failures.is_empty() && !end.stopped, "{end:#?}");
+    assert_eq!((end.strikes, end.backoffs.len()), (0, 0), "{end:#?}");
+    let mut read = env.workers.engine.read.lock().clone();
+    read.sort();
+    assert_eq!(read, ["V1", "V2", "V3", "V4", "V5"]);
+    assert!(env.spawner.spawned() >= 3, "{}", env.spawner.spawned());
+    assert_eq!(env.workers.most_at_once.load(Ordering::SeqCst), 1);
+    assert!(env.exits().iter().all(|e| e.code == Some(0)));
+    env.stop().await;
+}
+
+/// The worker that comes after a replaced one does not start: the volumes are back with
+/// the scheduler by then, so it is a start that failed, which backs the row off, and no
+/// volume's failure. After that the backlog is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_that_does_not_start_blames_no_volume_of_the_backlog() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
+        kinds: vec![(1, Kind::ExitEarly(3))],
+        poll_interval: 1,
+        recycle_sessions: Some(1),
+        ..Default::default()
+    });
+    let after = env
+        .until_local("the failed start settled", 20, |l| !l.backoffs.is_empty())
+        .await;
+    let says = "this server's OCR worker did not start";
+    let error = after.backoffs[0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains(says), "{error}");
+    assert!(after.failures.is_empty(), "no failure record: {after:#?}");
+    assert_eq!(after.strikes, 0, "no strike: {after:#?}");
+    env.until_installed(&[
+        "A/V1.mokuro",
+        "A/V2.mokuro",
+        "A/V3.mokuro",
+        "A/V4.mokuro",
+        "A/V5.mokuro",
+    ])
+    .await;
+    let end = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert!(end.failures.is_empty() && !end.stopped, "{end:#?}");
+    env.stop().await;
+}
+
+/// The worker crashes in the middle of a volume while it is being replaced: that volume
+/// is recorded as failed, as after any crash, and the one that had gone back is read by
+/// the next worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_crashes_while_it_is_replaced_fails_the_volume_it_read() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"],
+        held: &["V1", "V2"],
+        poll_interval: 600,
+        recycle_sessions: Some(1),
+        overlap: 2,
+        ..Default::default()
+    });
+    // Both are being read when V1 ends.
+    env.until_held("V1").await;
+    env.until_held("V2").await;
+    env.release("V1");
+    env.until_local("being replaced", 10, |l| l.paused).await;
+    env.spawner.child(0).unwrap().crash();
+    env.until_installed(&["A/V1.mokuro", "A/V3.mokuro"]).await;
+    let after = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert_eq!(after.failures.len(), 1, "{after:#?}");
+    assert!(after.failures[0].contains("V2.cbz"), "{after:#?}");
+    env.stop().await;
+}
+
+/// A benchmark asked for while a worker past its limit reads: the session it cancels ends,
+/// so the worker may be replaced just as the benchmark is sent. It runs, on that one before
+/// it goes or on the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_benchmark_sent_as_the_worker_is_replaced_runs() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz"],
+        pages: 8,
+        held: &["V1"],
+        recycle_sessions: Some(1),
+        ..Default::default()
+    });
+    env.until_held("V1").await;
+    let req = bunko_server::ocr::BenchRequest {
+        key: "g-1".into(),
+        processor: "local".into(),
+        pages: Some(json!(6)),
+        ..Default::default()
+    };
+    env.ocr
+        .ask(move |s| s.bench_enqueue(req))
+        .await
+        .unwrap()
+        .expect("queued");
+    env.release("V1");
+    let until = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let now = env.ocr.ask(|s| s.bench_get("g-1", "local")).await.unwrap();
+        if now["state"] != "running" && now["state"] != "queued" {
+            break now;
+        }
+        assert!(Instant::now() < until, "the benchmark did not end: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done["state"], "done", "{done}");
+    env.until_installed(&["A/V1.mokuro", "A/V2.mokuro"]).await;
+    assert!(env.spawner.spawned() >= 2, "{}", env.spawner.spawned());
+    env.stop().await;
+}
+
+/// The process of a worker that crashed while it was being replaced takes longer to go than
+/// a start would wait for it (a GPU driver's teardown). A benchmark asked for meanwhile
+/// waits for that, is sent once, and runs on the new worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_benchmark_waits_for_an_old_worker_that_is_slow_to_go() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz"],
+        pages: 8,
+        held: &["V1", "V2"],
+        poll_interval: 600,
+        recycle_sessions: Some(1),
+        overlap: 2,
+        exit_wait: Duration::from_secs(1),
+        ..Default::default()
+    });
+    env.until_held("V1").await;
+    env.until_held("V2").await;
+    env.release("V1");
+    env.until_local("being replaced", 10, |l| l.paused).await;
+    let old = env.spawner.child(0).unwrap();
+    // (The host gives its sessions up 4 s after a crash, and starts would fail from then.)
+    old.crash_slowly(Duration::from_secs(7), ExitInfo::signal(9));
+    env.until_local("the crash settled", 15, |l| l.sessions.is_empty())
+        .await;
+    let req = bunko_server::ocr::BenchRequest {
+        key: "g-1".into(),
+        processor: "local".into(),
+        pages: Some(json!(6)),
+        ..Default::default()
+    };
+    env.ocr
+        .ask(move |s| s.bench_enqueue(req))
+        .await
+        .unwrap()
+        .expect("queued");
+    let until = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let there = old.running();
+        let now = env.ocr.ask(|s| s.bench_get("g-1", "local")).await.unwrap();
+        if there && old.running() {
+            assert_eq!(now["state"], "queued", "{now}");
+            assert!(env.local().await.paused || !old.running());
+        }
+        if now["state"] != "running" && now["state"] != "queued" {
+            break now;
+        }
+        assert!(Instant::now() < until, "the benchmark did not end: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(env.exits()[0], ExitInfo::signal(9));
+    assert_eq!(env.spawner.spawned(), 2, "one start for one benchmark");
+    env.stop().await;
+}
+
+/// The device is lost at V2. The scheduler hears of that volume before it hears that its
+/// session cannot go on, and hands out V4 at once: that one only arrives when the session
+/// has ended. Nobody read it, so it is nobody's failure, and it is read next. (V3 the
+/// runner had already.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_that_crosses_its_sessions_end_is_not_its_failure() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz", "A/V5.cbz"],
+        held: &["V1", "V2"],
+        poll_interval: 600,
+        late_volumes: true,
+        ..Default::default()
+    });
+    env.workers.engine.fatal.lock().insert("V2".into());
+    env.until_held("V1").await;
+    env.release("V1");
+    env.until_held("V2").await;
+    env.until_local("V3 handed out", 10, |l| {
+        l.claims.iter().any(|(rel, ..)| rel == "A/V3.cbz")
+    })
+    .await;
+    env.release("V2");
+    env.until_installed(&["A/V1.mokuro", "A/V4.mokuro", "A/V5.mokuro"])
+        .await;
+    let crossed = env.factory.crossed.as_ref().unwrap();
+    assert!(crossed.load(Ordering::SeqCst) >= 1, "nothing was late");
+    let after = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert!(
+        after.failures.iter().any(|f| f.contains("V2.cbz")),
+        "{after:#?}"
+    );
+    assert!(
+        !after.failures.iter().any(|f| f.contains("V4.cbz")),
+        "{after:#?}"
+    );
+    assert!(!after.stopped, "{after:#?}");
+    env.stop().await;
+}
+
 /// The worker dies (an OOM kill, a driver's segfault) while its session's models load:
 /// the runner had read nothing, so no volume is to blame. The row backs off, the volume
 /// goes back to the queue unrecorded, and the session is no strike. A worker that dies
@@ -1499,6 +1820,7 @@ async fn late_events_for_a_session_already_ended_change_nothing() {
             Event::Exit {
                 sid,
                 returncode: Some(1),
+                unfinished: None,
             },
         ]
     };

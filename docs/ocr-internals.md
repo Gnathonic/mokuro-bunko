@@ -13,7 +13,7 @@ what they do. The design documents it summarises are in
 | Part | Where it runs | What it does |
 |---|---|---|
 | Scheduler | the server process (all builds) | One actor that owns every piece of OCR state: it keeps an index of what is owed, claims `(volume, generation)` jobs for each lane, collects sidecars, records failures. Its state is mutated one message at a time, with no locks around scheduling. |
-| Processor | this server's OCR worker (full build, "local": a process of its own, `mokuro-bunko ocr-worker`, that the server starts) or another machine (`mokuro-bunko processor serve`) | Receives open-session and volume operations, runs the OCR pipeline, answers with events and the finished sidecar. The local processor is the same code as a remote one, wired to the server over the worker's standard input and output, and the scheduler treats it as a machine named `local`. The worker starts with the server's OCR and whenever there is a volume or a benchmark to run, and exits a minute after the last one, returning its memory, GPU memory included; the server process itself never loads an OCR backend, a model or a GPU runtime. |
+| Processor | this server's OCR worker (full build, "local": a process of its own, `mokuro-bunko ocr-worker`, that the server starts) or another machine (`mokuro-bunko processor serve`, which runs the same OCR worker as a process of its own) | Receives open-session and volume operations, runs the OCR pipeline, answers with events and the finished sidecar. The local processor is the same code as a remote one, wired to the server over the worker's standard input and output, and the scheduler treats it as a machine named `local`. The worker starts with the server's OCR and whenever there is a volume or a benchmark to run, and exits a minute after the last one, returning its memory, GPU memory included; one that has grown past `ocr.worker_memory_mb`, or run 250 sessions and an hour, is replaced between two volumes. The server process itself never loads an OCR backend, a model or a GPU runtime. |
 | Engines | inside a processor (full build only) | `hayai-nova` and `paddle-manga` on libtorch (the backend pack `install-ocr` installs), `nar-small` and `charspot-small` on libtorch on a card that has a package for them and on ONNX Runtime on the CPU elsewhere, the `animetext-blocks` detector likewise (its `detect` stage follows the engine's card), `ppocr-manga` and the line detectors on ONNX Runtime on the CPU, plus the layout step that turns reads into the sidecar. |
 
 The lite build has no engines: `ocr.local_processing` is forced off, the
@@ -204,6 +204,8 @@ above, and volumes come in the order of their first job. The lane that takes
 a volume's first job **owns** the volume: its other jobs are offered to that
 lane alone while its machine is connected, unpaused and able to run them (the
 row not refused, stopped or backed off there, the job not given back by it).
+A machine that replaces its OCR worker is not paused in this sense: it keeps its
+volumes and goes on with them in the new worker.
 A job the owner cannot run is open to every machine; the machine that takes
 it becomes the volume's next holder, and the rest of what the owner cannot
 run goes to that machine's lane alone (a third machine gets only what
@@ -216,8 +218,11 @@ volumes whose owner left (a disconnect, a pause, a restart), then the rest.
 
 An owner (or holder) lets its volume go when it has nothing of it left to
 run that no earlier holder takes, when its machine leaves, or after 10
-minutes without a claim of the volume while able to run one; time spent held (a storage hold, an update, a benchmark) or
-waiting for its own autobench does not count. The earliest-finish walk and
+minutes without a claim of the volume while able to run one; time spent held (a storage hold, an update, a benchmark),
+replacing its OCR worker or waiting for its own autobench does not count. So a
+replacement that never ends, because the old process does not exit, keeps the
+machine's volumes until it is restarted, disconnects, is paused by its owner or
+has its OCR turned off. The earliest-finish walk and
 the warm-session rule apply only to volumes nobody owns, and a lane that owns
 a volume with jobs left is not counted on for other work. The ETA plan keeps
 a volume's jobs on the lane that runs it.
@@ -711,7 +716,9 @@ benchmark), so a copy has no short time limit: every remote op names the
 archives the library still runs on that processor (`kept_archives`, empty by
 generation), and a copy of any other archive is dropped then. A copy kept 6
 hours with no job of its volume goes on its own
-(a processor that got no further op). A kept copy also gives way to a new
+(a processor that got no further op). It also goes with the process that holds
+it: a minute after the last volume, or when that process is replaced; the volume's next
+job then downloads the archive again. A kept copy also gives way to a new
 download that needs its room: a RAM copy when the machine is short of memory
 (not when only the RAM budget is full: the new archive then goes to disk, a
 local write being cheaper than the volume's next download); when the disk is

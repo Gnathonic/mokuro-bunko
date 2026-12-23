@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use bunko_core::generations::{Generation, parse_bench_spec};
-use bunko_proto::{BenchOp, Event, Op, PoolsSpec, RowSpec};
+use bunko_proto::{Availability, BenchOp, Event, Op, PoolsSpec, RowSpec};
 use bunko_sched::precision as policy;
 use bunko_sched::py::as_float;
 use serde_json::{Map, Value, json};
@@ -75,7 +75,8 @@ pub struct BenchRun {
     /// only from an attempt that said it, [`super::bench_verify`]).
     pub ready: Option<Map<String, Value>>,
     /// Which attempt this is: 0, one more each time the run is sent again after its
-    /// processor dropped off ([`BenchRun::wire_bid`]).
+    /// processor dropped off, or refused it while it replaced its OCR worker
+    /// ([`BenchRun::wire_bid`]).
     pub attempt: u32,
     /// The processor said more than a benchmark ever says (a report over
     /// [`super::bench_verify::DETAIL_BYTES`], or trials past
@@ -128,6 +129,27 @@ impl BenchRun {
             self.phase_mono = mono;
         }
         self.progress_mono = mono;
+    }
+
+    /// Queued again, as a new attempt that keeps nothing the last one said (its packed
+    /// sample stays).
+    fn start_over(&mut self, now: f64) {
+        if self.sent {
+            self.attempt += 1;
+        }
+        self.sent = false;
+        self.started_mono = None;
+        self.ready_mono = None;
+        self.fatal = None;
+        self.ready = None;
+        self.oversized = false;
+        for k in ["progress", "startup_seconds", "baseline", "best"] {
+            self.data.insert(k.into(), Value::Null);
+        }
+        self.data.insert("trials".into(), json!([]));
+        self.data.insert("state".into(), json!("queued"));
+        self.set_phase("queued", now);
+        self.data.insert("waiting_for_queue".into(), json!(true));
     }
 
     /// `elapsed_seconds` since it was asked for, `phase_seconds` in its phase, and
@@ -595,7 +617,8 @@ impl Scheduler {
                 }
             }
         };
-        if self.machine_paused(&pid) {
+        // (One that replaces its OCR worker takes it when it is done.)
+        if self.machine_excused(&pid) {
             return Err(bench_error(
                 409,
                 format!(
@@ -1135,7 +1158,7 @@ impl Scheduler {
     /// Start the head of a machine's line: hold the machine (once per line), then pack
     /// the sample on a helper thread; [`Scheduler::bench_sample_built`] sends the op. A
     /// head whose sample is packed already (a line back from [`Parked`]) is sent at once.
-    fn bench_advance(&mut self, machine: &str) {
+    pub(super) fn bench_advance(&mut self, machine: &str) {
         let Some(run) = self
             .bench
             .lines
@@ -1152,6 +1175,13 @@ impl Scheduler {
         // new OCR work (it would wake this server's OCR worker under the update's switch)
         // and starts when the hold ends ([`Scheduler::bench_after_update_drain`]).
         if self.update_drain && !run.sent && !run.building {
+            return;
+        }
+        // Its machine is paused, whatever for: it would cancel what still finishes there,
+        // only to be refused. Started when the machine takes work again
+        // ([`Scheduler::set_availability`]). (An automatic one cancels nothing before
+        // [`Self::autobench_may_start`] has looked at the same.)
+        if !run.autobench && !run.sent && !run.building && self.bench_awaits_machine(machine) {
             return;
         }
         // Held before anything else (once per line, however many heads it starts): a
@@ -1242,6 +1272,13 @@ impl Scheduler {
                 result,
             }
         }));
+    }
+
+    /// The machine is paused (by its owner, an update, the replacement of its OCR worker,
+    /// or several at once: only one is shown): it would refuse a benchmark sent now.
+    fn bench_awaits_machine(&self, machine: &str) -> bool {
+        self.machine_by_name(machine)
+            .is_some_and(|m| self.machine_paused(&m.pid))
     }
 
     /// Claims `machine` holds, settling ones included: work an automatic benchmark
@@ -1436,8 +1473,9 @@ impl Scheduler {
 
     /// Hand the line's head, its sample packed, to its machine.
     fn bench_send(&mut self, machine: &str, bid: &str, pages: i64, volumes: i64) {
-        if self.update_drain {
-            // Packed while an update began to hold new work: sent when the hold ends.
+        if self.update_drain || self.bench_awaits_machine(machine) {
+            // Packed while an update began to hold new work, or the machine paused: sent
+            // when that ends.
             if let Some(head) = self.head_mut(machine) {
                 head.built = Some((pages, volumes));
             }
@@ -1913,6 +1951,7 @@ impl Scheduler {
         }
         let mut finish: Option<(&str, Option<String>)> = None;
         let now = self.mono();
+        let replacing = self.machine_replacing(pid);
         {
             let Some(run) = self
                 .bench
@@ -1977,6 +2016,19 @@ impl Scheduler {
                     } else {
                         error
                     });
+                }
+                // It crossed the word that the machine replaces its OCR worker, and was
+                // refused: nothing of it ran. It is sent again when the new one is there.
+                // (Its refusal says why, whatever pause the machine said since; the pause
+                // only counts where it gave no reason.)
+                Event::Exit { .. }
+                    if run.ready.is_none()
+                        && run
+                            .fatal
+                            .as_deref()
+                            .map_or(replacing, |why| why == Availability::REPLACING_REFUSAL) =>
+                {
+                    run.start_over(now);
                 }
                 Event::Exit { returncode, .. } => {
                     let code = returncode
@@ -2381,24 +2433,8 @@ impl Scheduler {
         let mut parked = VecDeque::new();
         for mut run in line {
             if identity.is_some() && run.autobench && !run.quick {
-                // The processor lost what it was running: the run starts over, as a
-                // new attempt that keeps nothing the last one said.
-                if run.sent {
-                    run.attempt += 1;
-                }
-                run.sent = false;
-                run.started_mono = None;
-                run.fatal = None;
-                run.ready = None;
-                run.oversized = false;
-                for k in ["progress", "startup_seconds", "baseline", "best"] {
-                    run.data.insert(k.into(), Value::Null);
-                }
-                run.data.insert("trials".into(), json!([]));
-                run.data.insert("state".into(), json!("queued"));
-                let now = self.mono();
-                run.set_phase("queued", now);
-                run.data.insert("waiting_for_queue".into(), json!(true));
+                // The processor lost what it was running.
+                run.start_over(self.mono());
                 let key = (profile_key(machine).to_string(), run.row.id.clone());
                 self.autobench.inflight.remove(&key);
                 self.autobench.asked.remove(&key);

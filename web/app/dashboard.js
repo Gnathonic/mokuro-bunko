@@ -10,7 +10,7 @@
     connecting: 'Connecting', disconnected: 'Disconnected', error: 'Error', setup: 'Not set up',
   };
   let last = null;
-  let pollTimer = null;
+  let polling = null;
   let es = null;
 
   function dur(sec) {
@@ -175,28 +175,36 @@
     }
   }
 
-  async function poll() {
-    try { render(await get('/control/status')); } catch (e) { showError($('dash-error'), e); }
+  async function poll(signal) {
+    try {
+      render(await get('/control/status', signal));
+    } catch (e) {
+      if (e.name !== 'AbortError') showError($('dash-error'), e);
+      return false;
+    }
   }
 
   function live(on) {
     $('dash-live').dataset.live = on ? '1' : '0';
-    $('dash-live').textContent = on ? 'live' : 'refreshing every 2 s';
+    $('dash-live').textContent = on ? 'live' : 'refreshing';
   }
 
-  function startPolling() {
-    if (pollTimer) return;
+  // `first`: ms before the first read.
+  function startPolling(first) {
+    if (polling) return;
     live(false);
-    pollTimer = setInterval(poll, 2000);
+    polling = window.mokuroPoll(poll, { every: 2000, first: first, maxEvery: 10000 });
   }
 
   function connect() {
-    if (!window.EventSource) { startPolling(); return; }
+    // The page's first read; the first live status stops it.
+    startPolling(0);
+    if (!window.EventSource) return;
     es = new EventSource('/control/events');
     es.addEventListener('status', (ev) => {
       try { render(JSON.parse(ev.data)); } catch (_) { return; }
       live(true);
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (polling) { polling.stop(); polling = null; }
     });
     es.onerror = () => {
       // The browser reconnects by itself; poll meanwhile so the page stays current.
@@ -243,7 +251,6 @@
         toast(r && r.installing ? 'Installing the OCR backend in the background.' : 'Nothing to install.');
       } catch (e) { toast(e.message, 'error'); } finally { $('install-retry').disabled = false; }
     };
-    poll();
     connect();
   });
 })();

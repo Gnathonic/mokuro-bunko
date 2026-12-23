@@ -19,7 +19,7 @@ use bunko_vlm::resample::{Filter, resize};
 use tch::{Kind, Tensor};
 
 use crate::TorchError;
-use crate::aoti::{Aoti, Placement, TPrec, dev_f32, dev_i64, host_i64};
+use crate::aoti::{Aoti, Placement, TPrec, dev_f32, dev_i64, host_bool, host_i64};
 use crate::package::{PackageSet, Weights, split_decoder_out};
 
 /// How often the GPU-resident decode loop polls whether every row is done.
@@ -127,10 +127,10 @@ impl TorchPaddle {
                     _ => return Err(TorchError::Load("paddle embeddings are not 2-D".into())),
                 };
                 // Cast on the host, then move: no f32 copy of the table on the device.
-                Tensor::from_slice(&e.into_f32_widened()?)
+                let table = Tensor::from_slice(&e.into_f32_widened()?)
                     .view([vocab, d_model])
-                    .to_kind(prec.kind())
-                    .to_device(dev)
+                    .to_kind(prec.kind());
+                crate::copies::to_device(&table, dev)
             }
         };
         if embed.kind() != prec.kind() {
@@ -547,8 +547,7 @@ where
         if step + 1 == max_new {
             break;
         }
-        if (step == 0 || (step + 1) % SYNC_STRIDE == 0)
-            && bool::try_from(&done_t.all()).unwrap_or(false)
+        if (step == 0 || (step + 1) % SYNC_STRIDE == 0) && host_bool(&done_t.all()).unwrap_or(false)
         {
             break;
         }

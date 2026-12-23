@@ -35,6 +35,7 @@
 use crate::error::{DbError, Result};
 use crate::schema;
 use bunko_core::config::DatabaseConfig;
+use bunko_core::open_retry::retry_open_by;
 use parking_lot::{Condvar, Mutex};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::path::{Path, PathBuf};
@@ -123,6 +124,26 @@ const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 /// Prepared statement cache per connection (default 16 thrashes on ~35+ distinct queries).
 const STMT_CACHE_CAPACITY: usize = 64;
 
+/// SQLite's extended result code of `e`.
+fn sqlite_code(e: &DbError) -> Option<i32> {
+    match e {
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => Some(err.extended_code),
+        _ => None,
+    }
+}
+
+/// [`bunko_core::open_retry::retry_open`] for this crate's databases. [`Database::retry`]
+/// is no help here: it waits out locks, and the first statement of a new connection
+/// already fails.
+pub(crate) fn retry_open<T>(path: &Path, open: impl FnMut() -> Result<T>) -> Result<T> {
+    let pause = |d| {
+        #[cfg(test)]
+        tests::while_waiting();
+        std::thread::sleep(d);
+    };
+    retry_open_by(path, Instant::now, pause, sqlite_code, open)
+}
+
 fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
@@ -142,9 +163,15 @@ impl Database {
     }
 
     /// Open (creating if needed) the database at `path`, bring its schema up to date
-    /// (every 0.5.2 migration step, idempotently) and open the read pool.
+    /// (every 0.5.2 migration step, idempotently) and open the read pool. Tries again for
+    /// a few seconds when the `-shm` file cannot be used yet ([`retry_open`]).
     pub fn open_with(path: impl AsRef<Path>, options: &DbOptions) -> Result<Database> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
+        retry_open(path, || Self::open_once(path, options))
+    }
+
+    fn open_once(path: &Path, options: &DbOptions) -> Result<Database> {
+        let path = path.to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
                 path: parent.to_path_buf(),
@@ -375,8 +402,9 @@ pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use bunko_core::open_retry::{OPEN_RETRY_EVERY, OPEN_RETRY_FOR, may_pass};
 
     fn quick() -> DbOptions {
         DbOptions {
@@ -412,6 +440,184 @@ mod tests {
         // The `-wal` file is cut back to 8 MiB after a checkpoint, as analytics' is.
         assert_eq!(pragma("journal_size_limit"), JOURNAL_SIZE_LIMIT);
         assert_eq!(JOURNAL_SIZE_LIMIT, 8 * 1024 * 1024);
+    }
+
+    thread_local! {
+        /// What is in the way of this thread's opens, and how often one waited for it.
+        static IN_THE_WAY: std::cell::RefCell<(Option<PathBuf>, u32)> =
+            const { std::cell::RefCell::new((None, 0)) };
+    }
+
+    /// [`retry_open`] waits: the third time, what was in the way goes.
+    pub(crate) fn while_waiting() {
+        IN_THE_WAY.with_borrow_mut(|(file, waits)| {
+            *waits += 1;
+            if *waits == 3
+                && let Some(file) = file.take()
+            {
+                std::fs::remove_file(file).unwrap();
+            }
+        });
+    }
+
+    /// How often an open of this thread waited.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn waits() -> u32 {
+        IN_THE_WAY.with_borrow(|w| w.1)
+    }
+
+    /// A file at `<db>-shm` that SQLite cannot use as its shared memory (a FIFO cannot
+    /// be cut to a size), until an open waited for it three times: what a server that
+    /// starts while its predecessor is still ending meets on Windows, where cutting the
+    /// predecessor's `-shm` fails until that process is gone.
+    ///
+    /// Linux only: macOS cuts a FIFO but takes no lock on one, which SQLite asks for first
+    /// and reports as an error that is not retried.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shm_in_the_way(db: &Path) {
+        let mut shm = db.as_os_str().to_owned();
+        shm.push("-shm");
+        let made = std::process::Command::new("mkfifo").arg(&shm).status();
+        assert!(made.unwrap().success());
+        IN_THE_WAY.set((Some(shm.into()), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_waits_out_a_predecessor_that_is_still_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        drop(Database::open_with(&path, &quick()).unwrap());
+        shm_in_the_way(&path);
+        let db = Database::open_with(&path, &quick()).unwrap();
+        assert_eq!(waits(), 3);
+        // A retried open waits for locks as any other does.
+        assert_eq!(db.live_busy_timeout_ms().unwrap(), 5000);
+        assert_eq!(db.lock_retries(), DbOptions::default().lock_retries);
+        db.log_audit_event(&crate::NewAuditEvent::new("probe"))
+            .unwrap();
+    }
+
+    fn io_error(code: i32) -> DbError {
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ))
+    }
+
+    /// [`retry_open_by`] on a clock of its own: a pause takes `slept` times what was asked,
+    /// `open` gets the number of the try and says how long it took. Returns the result
+    /// and when, after the start, each try began.
+    fn retried(
+        slept: u32,
+        mut open: impl FnMut(usize) -> (Duration, Result<()>),
+    ) -> (Result<()>, Vec<Duration>) {
+        let (start, spent) = (Instant::now(), std::cell::Cell::new(Duration::ZERO));
+        let mut began = Vec::new();
+        let r = retry_open_by(
+            Path::new("m.db"),
+            || start + spent.get(),
+            |d| spent.set(spent.get() + d * slept),
+            sqlite_code,
+            || {
+                began.push(spent.get());
+                let (took, r) = open(began.len());
+                spent.set(spent.get() + took);
+                r
+            },
+        );
+        (r, began)
+    }
+
+    const QUICK: Duration = Duration::from_millis(1);
+
+    /// `bunko-core` has no SQLite: it knows the codes by number.
+    #[test]
+    fn the_codes_that_may_pass_are_the_shm_files() {
+        use rusqlite::ffi;
+        let shm = [
+            ffi::SQLITE_IOERR_TRUNCATE,
+            ffi::SQLITE_IOERR_SHMOPEN,
+            ffi::SQLITE_IOERR_SHMSIZE,
+            ffi::SQLITE_IOERR_SHMLOCK,
+            ffi::SQLITE_IOERR_SHMMAP,
+        ];
+        let passing: Vec<i32> = (0..=0xffff).filter(|c| may_pass(*c)).collect();
+        assert_eq!(passing, shm);
+    }
+
+    /// An error that stays is returned, the last one met, and no try starts late.
+    #[test]
+    fn no_open_starts_after_the_deadline() {
+        use rusqlite::ffi::{SQLITE_IOERR_SHMMAP, SQLITE_IOERR_TRUNCATE};
+        let (r, began) = retried(1, |n| {
+            let code = if n == 1 {
+                SQLITE_IOERR_TRUNCATE
+            } else {
+                SQLITE_IOERR_SHMMAP
+            };
+            (QUICK, Err(io_error(code)))
+        });
+        assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_SHMMAP));
+        let last = *began.last().unwrap();
+        assert!(last < OPEN_RETRY_FOR, "{last:?}");
+        assert!(last > OPEN_RETRY_FOR - 2 * OPEN_RETRY_EVERY, "{last:?}");
+
+        let held = |took| move |_| (took, Err(io_error(SQLITE_IOERR_TRUNCATE)));
+        // A sleep that takes far longer than asked: past the deadline nothing is tried.
+        let (r, began) = retried(30, held(QUICK));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 3, "{began:?}");
+        assert!(began.iter().all(|at| *at < OPEN_RETRY_FOR), "{began:?}");
+        let (r, began) = retried(1000, held(QUICK));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 1, "{began:?}");
+        // The first try alone took the time.
+        let (r, began) = retried(1, held(OPEN_RETRY_FOR));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 1, "{began:?}");
+    }
+
+    /// A try that has begun counts, however long it takes.
+    #[test]
+    fn an_open_under_way_at_the_deadline_may_finish() {
+        let (r, began) = retried(1, |n| match n {
+            1 => (
+                OPEN_RETRY_FOR / 2,
+                Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMLOCK)),
+            ),
+            _ => (OPEN_RETRY_FOR * 2, Ok(())),
+        });
+        r.unwrap();
+        assert_eq!(began.len(), 2);
+    }
+
+    #[test]
+    fn an_open_stops_at_an_error_that_does_not_pass() {
+        use rusqlite::ffi::{SQLITE_IOERR_SHMOPEN, SQLITE_IOERR_WRITE, SQLITE_NOTADB};
+        let (r, began) = retried(1, |n| {
+            let code = if n < 3 {
+                SQLITE_IOERR_SHMOPEN
+            } else {
+                SQLITE_NOTADB
+            };
+            (QUICK, Err(io_error(code)))
+        });
+        assert!(r.unwrap_err().is_corrupt());
+        assert_eq!(began.len(), 3);
+        let (r, began) = retried(1, |_| (QUICK, Err(io_error(SQLITE_IOERR_WRITE))));
+        assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_WRITE));
+        assert_eq!(began.len(), 1);
+    }
+
+    #[test]
+    fn an_open_gets_over_an_error_that_passes() {
+        let (r, began) = retried(1, |n| match n {
+            1..=4 => (QUICK, Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMSIZE))),
+            _ => (QUICK, Ok(())),
+        });
+        r.unwrap();
+        assert_eq!(began.len(), 5);
     }
 
     #[test]

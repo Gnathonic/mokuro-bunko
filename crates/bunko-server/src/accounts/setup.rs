@@ -29,7 +29,7 @@
 
 use super::AccountsDeps;
 use super::util::{
-    Client, JsonBody, blocking, db_failed, json_error, json_response, read_body,
+    Client, JsonBody, blocking, body_stalled, db_failed, json_error, json_response, read_body,
     serve_page_json_errors,
 };
 use axum::Router;
@@ -472,7 +472,7 @@ impl Limiter {
 /// The limiter's key for a client: its address as resolved (the socket peer, or what a
 /// trusted proxy says), never a raw header a stranger chose; an IPv6 address by its /64
 /// (one host's share of addresses).
-fn limit_key(client: &Client) -> String {
+pub(super) fn limit_key(client: &Client) -> String {
     let ip = client.ip.parse::<std::net::IpAddr>().unwrap_or(client.peer);
     match ip {
         std::net::IpAddr::V6(v6) => {
@@ -975,6 +975,13 @@ async fn code(
     }
     let bytes = match axum::body::to_bytes(body, 4096).await {
         Ok(b) => b,
+        Err(e) if bunko_core::BodyStalled::caused(&e) => {
+            return code_page(
+                StatusCode::REQUEST_TIMEOUT,
+                Some("The setup code did not arrive. Enter it again.".into()),
+                d.setup.has_code(),
+            );
+        }
         Err(_) => return code_page(StatusCode::PAYLOAD_TOO_LARGE, None, d.setup.has_code()),
     };
     let presented = form_value(&bytes, "code").unwrap_or_default();
@@ -1122,6 +1129,7 @@ async fn complete(
     let data = match read_body(&parts.headers, body).await {
         JsonBody::Empty => return json_error(400, "Empty body"),
         JsonBody::TooLarge => return json_error(413, "Request body too large"),
+        JsonBody::Stalled => return body_stalled(),
         // Non-object JSON (a 500 in 0.5.2) is refused like bad JSON.
         JsonBody::Bytes(b) => match super::util::parse_object(&b) {
             Some(m) => m,

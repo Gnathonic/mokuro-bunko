@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker, MarkerState};
-use bunko_remote::{Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
+use bunko_remote::{BErr, Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
 use bunko_store::{
     Durability, Health, LibraryStore, Mode, MountGuard, Origin, WatchEvent, WriteIntent, fs,
 };
@@ -2573,4 +2573,107 @@ fn release_waits_for_the_operation_in_flight() {
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
     assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
     writer.join().unwrap();
+}
+
+// ---- the outbox folder ------------------------------------------------------------------
+
+impl T {
+    fn outbox_dir(&self) -> PathBuf {
+        self.tmp.path().join("cloud/s/outbox")
+    }
+
+    fn outbox_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.outbox_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// The outbox figure is of every file in the folder: an uploaded write's, whose echo has not
+/// been applied, and a refused one's.
+#[test]
+fn the_disk_report_counts_the_outbox_files_that_are_there() {
+    let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"before")]);
+    t.wait_steady();
+    // No page that names the file is applied until this lets go.
+    let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+    let echo = t.fake.hold_page_with(&pid);
+    fs::write(t.abs("S/v.cbz"), [7; 1000]).unwrap();
+    t.fake
+        .fail_next(FakeOp::Upload, BErr::Fatal("no such thing here".into()));
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/v.webp", &[7; 500], w);
+    t.idle();
+    t.s().feed().poll_now();
+    assert!(echo.wait_cut(WAIT), "the page with the echo");
+    assert_eq!(t.s().disk_report().outbox.bytes, 1500);
+    // What waits for the provider is another figure: nothing does.
+    assert_eq!(t.s().disk_report().outbox_waiting, 0);
+    echo.release();
+    wait_until("the echo", || t.s().disk_report().outbox.bytes == 500);
+    // One that waits is in both.
+    t.gate(false);
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/w.webp", &[7; 200], w);
+    let r = t.s().disk_report();
+    assert_eq!((r.outbox.bytes, r.outbox_waiting), (700, 200));
+}
+
+/// With a row unread nobody knows which files no write names: the start skips the sweep of
+/// files no row names. What the readable rows decide happens as ever: an uploaded write's
+/// bytes go, the waiting ones stay.
+#[test]
+fn a_start_that_cannot_read_every_row_skips_the_sweep_of_files_no_row_names() {
+    // A row of a later version, and one the table cannot give at all.
+    for damage in ["state = 'LATER'", "size = 'many'"] {
+        let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+        t.wait_steady();
+        // The provider takes no call from here on: no write leaves, whatever the worker
+        // does at a start before its gate is set, and no echo comes.
+        t.gate(false);
+        t.fake.throttle_for(Duration::from_secs(3600));
+        let stop = |t: &mut T| {
+            t.stop();
+            // Its worker may still be saving a row: the store is gone when nothing of it
+            // holds the provider any more.
+            wait_until("the store to be gone", || Arc::strong_count(&t.fake) == 1);
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|name| {
+            let w = deferred(ocr(), Mode::CreateNew);
+            let p = t.publish(&format!("S/{name}.mokuro"), name.as_bytes(), w);
+            p.op.unwrap().0.to_string()
+        });
+        stop(&mut t);
+        let sql = |sql: &str| {
+            let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+            db.busy_timeout(WAIT).unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+        };
+        sql("UPDATE outbox SET state = 'COMMITTED' WHERE dest = 'S/c.mokuro'");
+        sql(&format!(
+            "UPDATE outbox SET {damage} WHERE dest = 'S/a.mokuro'"
+        ));
+        std::fs::write(t.outbox_dir().join("9999"), b"no row").unwrap();
+        // A row of a later version is passed over, and the others are read: the uploaded
+        // write's bytes go. A row the table cannot give stops the reading: none goes.
+        let mut want = vec![a, b.clone(), "9999".to_string()];
+        if damage.starts_with("size") {
+            want.push(c);
+        }
+        want.sort();
+        t.start();
+        assert_eq!(t.outbox_names(), want, "{damage}");
+        stop(&mut t);
+        // Read in full again, the start sweeps as ever.
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db.execute("DELETE FROM outbox WHERE dest = 'S/a.mokuro'", [])
+            .unwrap();
+        drop(db);
+        t.start();
+        assert_eq!(t.outbox_names(), [b], "{damage}");
+    }
 }

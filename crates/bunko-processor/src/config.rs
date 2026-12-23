@@ -8,7 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
+
+use crate::worker::memory::LIMIT_MIN_MB;
 
 /// The spool's default RAM budget (`processor.archive_memory_mb`).
 pub const DEFAULT_ARCHIVE_MEMORY_MB: u64 = 2048;
@@ -28,7 +31,7 @@ fn err(message: impl Into<String>) -> ConfigError {
 
 /// `library.tls_verify`: verify normally, skip verification, or trust one
 /// certificate file (a CA, or the library's own self-signed certificate).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TlsVerify {
     #[default]
     Yes,
@@ -36,7 +39,7 @@ pub enum TlsVerify {
     Cert(PathBuf),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibrarySettings {
     /// The library's URL, trailing `/` stripped; a path prefix is kept and prepended
     /// to every request path.
@@ -57,6 +60,9 @@ pub struct ProcessorSettings {
     pub storage: PathBuf,
     /// RAM queued archives may use across all sessions; 0 = always disk.
     pub archive_memory_mb: u64,
+    /// How much memory the process that runs the OCR may hold before a new one replaces
+    /// it, between two volumes. None: from the machine's memory; 0: no limit.
+    pub worker_memory_mb: Option<u64>,
     /// Follow the library: when it reports a newer version, finish the running volume,
     /// install exactly that release (binary, backend pack, models) and restart. On by
     /// default; never a downgrade.
@@ -71,6 +77,7 @@ impl Default for ProcessorSettings {
             max_sessions: 1,
             storage: default_storage_path(),
             archive_memory_mb: DEFAULT_ARCHIVE_MEMORY_MB,
+            worker_memory_mb: None,
             auto_update: true,
         }
     }
@@ -272,6 +279,7 @@ pub fn parse_processor_config(raw: &str, origin: &Path) -> Result<ProcessorConfi
             "max_sessions",
             "storage",
             "archive_memory_mb",
+            "worker_memory_mb",
             "auto_update",
         ],
     )?;
@@ -329,6 +337,18 @@ pub fn parse_processor_config(raw: &str, origin: &Path) -> Result<ProcessorConfi
             ));
         }
     };
+    let worker_memory_mb = match get(processor, "worker_memory_mb") {
+        None => None,
+        Some(Value::String(s)) if s.trim() == "auto" || s.trim().is_empty() => None,
+        Some(v) => match v.as_u64() {
+            Some(mb) if mb == 0 || (LIMIT_MIN_MB..=u64::from(u32::MAX)).contains(&mb) => Some(mb),
+            _ => {
+                return Err(err(format!(
+                    "processor.worker_memory_mb: auto, a number of megabytes from {LIMIT_MIN_MB}, or 0 for no limit"
+                )));
+            }
+        },
+    };
     let name = {
         let n = text(get(processor, "name"));
         if n.trim().is_empty() {
@@ -366,6 +386,7 @@ pub fn parse_processor_config(raw: &str, origin: &Path) -> Result<ProcessorConfi
             max_sessions: u32::try_from(max_sessions).unwrap_or(u32::MAX),
             storage,
             archive_memory_mb,
+            worker_memory_mb,
             auto_update,
         },
         update,
@@ -439,13 +460,35 @@ mod tests {
         assert!(c.processor.storage.ends_with("mokuro-bunko-processor"));
     }
 
+    /// The compose file's processor keeps its storage on the volume it mounts, not inside
+    /// the container: the folder [`default_storage_path`] makes of its environment.
+    #[test]
+    fn the_compose_files_storage_is_on_its_volume() {
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/docker-compose.processor.yml");
+        let compose: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let service = &compose["services"]["processor"];
+        let list = |key: &str| -> Vec<String> {
+            let items = service[key].as_sequence().unwrap().iter();
+            items.map(|v| v.as_str().unwrap().to_string()).collect()
+        };
+        let data = list("environment")
+            .iter()
+            .find_map(|v| Some(v.strip_prefix("XDG_DATA_HOME=")?.to_string()))
+            .expect("the storage's folder is set");
+        let mounts = list("volumes");
+        let volume = |m: &String| m.strip_prefix("processor-data:").map(str::to_string);
+        assert_eq!(mounts.iter().find_map(volume), Some(data));
+    }
+
     #[test]
     fn unknown_keys_are_named() {
         assert_eq!(parse("extra: 1\n").unwrap_err().0, "extra: no such section");
         let e = parse(&format!("{MINIMAL}processor:\n  nmae: x\n")).unwrap_err();
         assert_eq!(
             e.0,
-            "processor.nmae: no such setting (expected one of name, public_name, max_sessions, storage, archive_memory_mb, auto_update)"
+            "processor.nmae: no such setting (expected one of name, public_name, max_sessions, storage, archive_memory_mb, worker_memory_mb, auto_update)"
         );
         assert_eq!(
             parse("library:\n  url: x\n  username: u\n").unwrap_err().0,
@@ -475,6 +518,20 @@ mod tests {
             bad("processor:\n  public_name: 3\n"),
             "processor.public_name: text"
         );
+        for size in ["8", "-1", "8GB", "true", "1.5"] {
+            assert!(
+                bad(&format!("processor:\n  worker_memory_mb: {size}\n"))
+                    .starts_with("processor.worker_memory_mb"),
+                "{size}"
+            );
+        }
+        for (size, mb) in [("auto", None), ("0", Some(0)), ("6000", Some(6000))] {
+            let c = parse(&format!(
+                "{MINIMAL}processor:\n  worker_memory_mb: {size}\n"
+            ))
+            .unwrap();
+            assert_eq!(c.processor.worker_memory_mb, mb);
+        }
         let long = "x".repeat(65);
         assert!(bad(&format!("processor:\n  public_name: {long}\n")).contains("at most 64"));
         let ok = parse(&format!(
@@ -485,6 +542,7 @@ mod tests {
         assert_eq!(ok.processor.public_name, None);
         assert_eq!(ok.processor.max_sessions, 2);
         assert_eq!(ok.processor.archive_memory_mb, 0);
+        assert_eq!(ok.processor.worker_memory_mb, None);
         assert_eq!(ok.processor.storage, PathBuf::from("/data/p"));
         assert_eq!(ok.processor.name, "tower");
         assert!(ok.processor.auto_update, "on unless the file says off");

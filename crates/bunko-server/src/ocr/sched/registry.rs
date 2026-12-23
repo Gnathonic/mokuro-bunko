@@ -536,10 +536,15 @@ impl Scheduler {
             "Processor {name} registered ({pid}){}{}{}",
             match &pause {
                 Some(a) if a.is_installing() => {
-                    "; it is still installing its OCR backend (no work until that is done)"
+                    "; it is still installing its OCR backend (no work until that is done)".into()
                 }
-                Some(_) => "; it is paused by its owner",
-                None => "",
+                Some(a) => match a.no_ocr_reason() {
+                    Some(why) => {
+                        format!("; its OCR does not start (no work until it does): {why}")
+                    }
+                    None => "; it is paused by its owner".into(),
+                },
+                None => String::new(),
             },
             match &version_mismatch {
                 Some(v) if v.library_newer() => format!(
