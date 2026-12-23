@@ -189,6 +189,11 @@ pub fn on_a_free_port<T>(what: &str, mut start: impl FnMut(u16) -> Result<T>) ->
     }
 }
 
+/// The caller's `MOKURO_LOG`, with the line [`Server::listens`] waits for let through.
+fn with_the_listen_line(filter: &str) -> String {
+    format!("{filter},bunko_server::app=info")
+}
+
 fn yaml_str(text: &str) -> String {
     serde_json::to_string(text).expect("a string")
 }
@@ -434,7 +439,11 @@ impl Server {
             .append(true)
             .open(self.dir.join("serve.log"))?;
         let said_before = log.metadata()?.len();
-        let child = Command::new(&self.bin)
+        let mut cmd = Command::new(&self.bin);
+        if let Ok(filter) = std::env::var("MOKURO_LOG") {
+            cmd.env("MOKURO_LOG", with_the_listen_line(&filter));
+        }
+        let child = cmd
             .arg("-c")
             .arg(self.dir.join("config.yaml"))
             .arg("serve")
@@ -598,6 +607,10 @@ impl Server {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        // Ended already: its pid may be another process's by now.
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
         #[cfg(unix)]
         {
             let _ = Command::new("kill")
@@ -662,6 +675,11 @@ mod tests {
         assert_eq!(tried.len(), 5);
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.contains(&format!("{tried:?}")), "{e}");
+    }
+
+    #[test]
+    fn a_quiet_log_still_lets_the_listen_line_through() {
+        assert_eq!(with_the_listen_line("warn"), "warn,bunko_server::app=info");
     }
 
     #[test]

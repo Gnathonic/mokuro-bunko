@@ -186,6 +186,8 @@ impl Rclone {
             .arg("webdav")
             .arg(root)
             .args(["--addr", "127.0.0.1:0"])
+            // The level of the line `listening` reads, whatever RCLONE_LOG_LEVEL says.
+            .args(["--log-level", "NOTICE"])
             .args(["--user", "rig", "--pass", &password])
             .arg("--config")
             .arg(&conf);
@@ -221,7 +223,10 @@ impl Rclone {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        bail!("rclone did not listen in 30 s")
+        bail!(
+            "rclone did not say in 30 s that it listens\n{}",
+            std::fs::read_to_string(&r.log).unwrap_or_default()
+        )
     }
 
     pub fn url(&self) -> String {
