@@ -61,8 +61,8 @@ curl -fsSL https://raw.githubusercontent.com/Gnathonic/mokuro-bunko/main/scripts
 The script picks the build for your OS and CPU (full on x86_64 Linux and on
 Apple silicon Macs, where it installs the app from the disk image; lite on arm64
 Linux; `--flavor lite|full` asks for one, and fails when the release has none for
-this machine, as on an Intel Mac), checks the
-signature of the release manifest (needs OpenSSL 3; `--require-signature`
+this machine). There is no build for Intel Macs: there it stops and points to the
+Docker image. The script checks the signature of the release manifest (needs OpenSSL 3; `--require-signature`
 fails without it) and the archive's sha256, and installs into
 `~/.local/lib/mokuro-bunko` with a link in `~/.local/bin` (as root:
 `/usr/local/lib/mokuro-bunko` and `/usr/local/bin`; `--prefix DIR` changes
