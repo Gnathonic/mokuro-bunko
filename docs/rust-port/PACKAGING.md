@@ -54,15 +54,18 @@ Four downloads per release, plus Docker (owner, 0.7.0-beta.3), named for people
 | release file | target / flavor | backend packs | how |
 |---|---|---|---|
 | `mokuro-bunko-<ver>-windows.zip` | `x86_64-pc-windows-msvc` full | `cpu`, `cu130` | native, windows-latest (the packs' C++ with clang-cl, below) |
-| `mokuro-bunko-<ver>-macos.dmg` | `aarch64-apple-darwin` full | `cpu` | native, macos-latest (made from the archive `xtask dist` writes, which is not a release file) |
+| `mokuro-bunko-<ver>-macos-arm64.dmg` | `aarch64-apple-darwin` full | `cpu` | native, macos-latest (made from the archive `xtask dist` writes, which is not a release file) |
 | `mokuro-bunko-<ver>-linux-x64.tar.gz` | `x86_64-unknown-linux-gnu` full | `cpu`, `cu130`, `rocm7.1` | manylinux_2_28 container (`packaging/manylinux/build.sh`): glibc ≥ 2.28 |
 | `mokuro-bunko-<ver>-linux-arm64-server.tar.gz` | `aarch64-unknown-linux-musl` lite (static) | — | `cargo zigbuild` |
 | (not a release file) `mokuro-bunko-<ver>-linux-x64-server.tar.gz` | `x86_64-unknown-linux-musl` lite (static) | — | `cargo zigbuild`; only for the lite Docker image (workflow artifact `docker-linux-x64-server`) |
 
 No lite Windows or macOS download and no Intel macOS build (owner, 0.7.0-beta.3).
+Hence `macos-arm64` in the file name and "Apple silicon only" in the notes' table.
 The backend packs are `mokuro-bunko-backend-<ver>-<platform>-<variant>.tar.zst`
 (`.001`/`.002` parts above 1.9 GiB), after every download in GitHub's alphabetical
-file list; there are no per-file `.sha256` files (`SHA256SUMS` and the signed
+file list; `<platform>` is `linux-x64`, `windows` or `macos`, and stays so because
+installed programs look for those names (`names::PACK_PLATFORMS`).
+There are no per-file `.sha256` files (`SHA256SUMS` and the signed
 `release.json` have every checksum). A local build without a release name (another
 target, an unreleased flavor) keeps `mokuro-bunko-<ver>-<target>-<flavor>`.
 
@@ -136,7 +139,7 @@ Why these choices:
   `GLIBC_2.43`); `install.sh` catches this before replacing anything.
 - **arm64 Linux has the lite build only** (owner decision 2026-10-03: no arm64 Linux
   machine to test OCR on; there are no arm64 packs). OCR for an arm64 library comes from
-  a remote processor on x86_64, Windows or macOS.
+  a remote processor on x86_64 Linux, Windows or a Mac with Apple silicon.
 - **ONNX Runtime on x86_64 Windows and Linux is Microsoft's official build, carried
   inside the executable** (since 0.8.0-beta.3). ort's prebuilt static libraries for these
   targets are compiled for AVX2-class CPUs throughout, and their C++ static initialisers
@@ -278,7 +281,7 @@ Docker); on Windows and macOS tray-icon + muda on a tao event loop.
   (`codesign --force --deep -s -`): `codesign --verify --deep --strict` passes on the
   app as it comes out of the image. No OCR backend inside (`--bundle-ocr <dir>` adds
   `Contents/Resources/ocr-offline` for offline installs). The release's macOS file is
-  this image, `mokuro-bunko-<ver>-macos.dmg`, and it is the macOS artifact of
+  this image, `mokuro-bunko-<ver>-macos-arm64.dmg`, and it is the macOS artifact of
   `release.json` (the updater and `install.sh` install from it); the archive it is made
   from is not uploaded.
 - **Linux**: `share/applications/mokuro-bunko-tray.desktop` and
@@ -494,7 +497,7 @@ machine, `:<ver>-lite` (template `mokuro-bunko-lite.xml`) is enough, but it has 
                 "sha256": "…", "size": 5814114, "binary": "mokuro-bunko" }
     },
     "aarch64-apple-darwin": {
-      "full": { "url": "…/mokuro-bunko-0.7.0-macos.dmg", "sha256": "…", "size": …, "binary": "mokuro-bunko" }
+      "full": { "url": "…/mokuro-bunko-0.7.0-macos-arm64.dmg", "sha256": "…", "size": …, "binary": "mokuro-bunko" }
     }
   },
   "docker": { "full": "ghcr.io/gnathonic/mokuro-bunko:0.7.0",

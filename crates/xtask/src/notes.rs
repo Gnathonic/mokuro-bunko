@@ -81,7 +81,7 @@ pub fn downloads(version: &str) -> Vec<Download> {
             file: archive("x86_64-pc-windows-msvc", "full"),
         },
         Download {
-            system: "macOS",
+            system: "macOS (Apple silicon only)",
             file: names::dmg_name(v, "aarch64-apple-darwin", "full"),
         },
         Download {
@@ -215,7 +215,7 @@ mod tests {
             links,
             [
                 "mokuro-bunko-0.7.0-beta.3-windows.zip",
-                "mokuro-bunko-0.7.0-beta.3-macos.dmg",
+                "mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg",
                 "mokuro-bunko-0.7.0-beta.3-linux-x64.tar.gz",
                 "mokuro-bunko-0.7.0-beta.3-linux-arm64-server.tar.gz",
             ]
@@ -230,7 +230,7 @@ mod tests {
             n,
             "## Which file do I want?\n\n| System | File |\n|---|---|\n\
              | Windows | [mokuro-bunko-0.7.0-beta.3-windows.zip](https://github.com/Gnathonic/mokuro-bunko/releases/download/v0.7.0-beta.3/mokuro-bunko-0.7.0-beta.3-windows.zip) |\n\
-             | macOS | [mokuro-bunko-0.7.0-beta.3-macos.dmg](https://github.com/Gnathonic/mokuro-bunko/releases/download/v0.7.0-beta.3/mokuro-bunko-0.7.0-beta.3-macos.dmg) |\n\
+             | macOS (Apple silicon only) | [mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg](https://github.com/Gnathonic/mokuro-bunko/releases/download/v0.7.0-beta.3/mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg) |\n\
              | Linux x64 | [mokuro-bunko-0.7.0-beta.3-linux-x64.tar.gz](https://github.com/Gnathonic/mokuro-bunko/releases/download/v0.7.0-beta.3/mokuro-bunko-0.7.0-beta.3-linux-x64.tar.gz) |\n\
              | Linux arm64 (server) | [mokuro-bunko-0.7.0-beta.3-linux-arm64-server.tar.gz](https://github.com/Gnathonic/mokuro-bunko/releases/download/v0.7.0-beta.3/mokuro-bunko-0.7.0-beta.3-linux-arm64-server.tar.gz) |\n\
              | Docker | `docker pull ghcr.io/gnathonic/mokuro-bunko:0.7.0-beta.3` |\n\
@@ -243,7 +243,7 @@ mod tests {
         std::fs::remove_file(dir.path().join("bunko-web-0.7.0-beta.3.tar.gz")).unwrap();
         assert!(render(v, repo, "img", "", &exists_in(dir.path())).is_err());
         std::fs::write(dir.path().join("bunko-web-0.7.0-beta.3.tar.gz"), b"web").unwrap();
-        std::fs::remove_file(dir.path().join("mokuro-bunko-0.7.0-beta.3-macos.dmg")).unwrap();
+        std::fs::remove_file(dir.path().join("mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg")).unwrap();
         assert!(render(v, repo, "img", "", &exists_in(dir.path())).is_err());
         assert!(
             !render("0.7.0", "o/r", "img", "", &|_| Ok(()))

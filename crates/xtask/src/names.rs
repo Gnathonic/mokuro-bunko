@@ -1,10 +1,10 @@
 //! Build flavours, cargo features and release file names.
 //!
 //! Release downloads are named for people (0.7.0-beta.3): `mokuro-bunko-<ver>-windows.zip`,
-//! `-macos.dmg`, `-linux-x64.tar.gz`, `-linux-arm64-server.tar.gz` ([`platform_label`]).
+//! `-macos-arm64.dmg`, `-linux-x64.tar.gz`, `-linux-arm64-server.tar.gz` ([`platform_label`]).
 //! The OCR backend packs are `mokuro-bunko-backend-<ver>-<platform>-<variant>.tar.zst`
 //! (after every download in GitHub's alphabetical list). The macOS archive
-//! (`mokuro-bunko-<ver>-macos.tar.gz`) is what the disk image is made from, not a release
+//! (`mokuro-bunko-<ver>-macos-arm64.tar.gz`) is what the disk image is made from, not a release
 //! file: on a Mac people and the updater take the disk image. A build without a label (an unreleased flavor, a local build) keeps the old name
 //! `mokuro-bunko-<ver>-<target>-<flavor>`; [`parse_archive_name`] reads both.
 //!
@@ -176,9 +176,10 @@ impl Build {
     }
 }
 
-/// The name a release download has for people: `windows`, `macos`, `linux-x64`,
-/// `linux-arm64-server`, and `linux-x64-server` (the static server the lite Docker image
-/// is made from; not a release download). `None`: no released build of that kind.
+/// The name a release download has for people: `windows`, `macos-arm64` (there is no Intel
+/// build), `linux-x64`, `linux-arm64-server`, and `linux-x64-server` (the static server the
+/// lite Docker image is made from; not a release download). `None`: no released build of
+/// that kind.
 pub fn platform_label(target: &str, flavor: &str) -> Option<&'static str> {
     PLATFORMS
         .iter()
@@ -188,10 +189,19 @@ pub fn platform_label(target: &str, flavor: &str) -> Option<&'static str> {
 
 const PLATFORMS: &[(&str, &str, &str)] = &[
     ("x86_64-pc-windows-msvc", "full", "windows"),
-    ("aarch64-apple-darwin", "full", "macos"),
+    ("aarch64-apple-darwin", "full", "macos-arm64"),
     ("x86_64-unknown-linux-gnu", "full", "linux-x64"),
     ("aarch64-unknown-linux-musl", "lite", "linux-arm64-server"),
     ("x86_64-unknown-linux-musl", "lite", "linux-x64-server"),
+];
+
+/// `target → platform` in the OCR backend packs' names. Not [`PLATFORMS`]' labels:
+/// installed programs look for these exact names (`pack_platform` in mokuro-bunko's
+/// install_ocr.rs), so they never change.
+const PACK_PLATFORMS: &[(&str, &str)] = &[
+    ("x86_64-unknown-linux-gnu", "linux-x64"),
+    ("x86_64-pc-windows-msvc", "windows"),
+    ("aarch64-apple-darwin", "macos"),
 ];
 
 /// `mokuro-bunko-<ver>-<label>`, or `mokuro-bunko-<ver>-<target>-<flavor>` for a build
@@ -204,7 +214,7 @@ pub fn archive_stem(version: &str, target: &str, flavor: &str) -> String {
     }
 }
 
-/// The macOS disk image of a build: `mokuro-bunko-<ver>-macos.dmg` (no label:
+/// The macOS disk image of a build: `mokuro-bunko-<ver>-macos-arm64.dmg` (no label:
 /// `mokuro-bunko-<ver>-<target>-<flavor>.dmg`).
 pub fn dmg_name(version: &str, target: &str, flavor: &str) -> String {
     let v = strip_v(version);
@@ -216,18 +226,18 @@ pub fn dmg_name(version: &str, target: &str, flavor: &str) -> String {
 
 /// The OCR backend pack platform of `target` (`linux-x64`, `windows`, `macos`).
 pub fn pack_platform(target: &str) -> Option<&'static str> {
-    PLATFORMS
+    PACK_PLATFORMS
         .iter()
-        .find(|(t, f, _)| *t == target && *f == "full")
-        .map(|(_, _, l)| *l)
+        .find(|(t, _)| *t == target)
+        .map(|(_, p)| *p)
 }
 
 /// The target of a pack platform name.
 pub fn pack_target(platform: &str) -> Option<&'static str> {
-    PLATFORMS
+    PACK_PLATFORMS
         .iter()
-        .find(|(_, f, l)| *l == platform && *f == "full")
-        .map(|(t, _, _)| *t)
+        .find(|(_, p)| *p == platform)
+        .map(|(t, _)| *t)
 }
 
 pub fn exe_name(target: &str) -> String {
@@ -297,8 +307,9 @@ fn leak_target(target: &str) -> &'static str {
         .unwrap_or_else(|| Box::leak(target.to_string().into_boxed_str()))
 }
 
-/// A macOS disk image's `(target, flavor)` (Apple targets only): `mokuro-bunko-<ver>-macos.dmg`,
-/// or `mokuro-bunko-<version>-<target>-<flavor>.dmg` made from an unlabelled archive.
+/// A macOS disk image's `(target, flavor)` (Apple targets only):
+/// `mokuro-bunko-<ver>-macos-arm64.dmg`, or `mokuro-bunko-<version>-<target>-<flavor>.dmg`
+/// made from an unlabelled archive.
 pub fn parse_dmg_name(file: &str, version: &str) -> Option<(&'static str, String)> {
     let stem = file.strip_suffix(".dmg")?;
     for (t, f, _) in PLATFORMS {
@@ -441,7 +452,7 @@ mod tests {
         );
         assert_eq!(
             name("aarch64-apple-darwin", Flavor::Full),
-            "mokuro-bunko-0.7.0-beta.3-macos.tar.gz"
+            "mokuro-bunko-0.7.0-beta.3-macos-arm64.tar.gz"
         );
         // Unreleased kinds keep the triple.
         assert_eq!(
@@ -485,15 +496,15 @@ mod tests {
     fn dmg_names() {
         assert_eq!(
             dmg_name("v0.7.0-beta.3", "aarch64-apple-darwin", "full"),
-            "mokuro-bunko-0.7.0-beta.3-macos.dmg"
+            "mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg"
         );
         assert_eq!(
-            parse_dmg_name("mokuro-bunko-0.7.0-beta.3-macos.dmg", "0.7.0-beta.3"),
+            parse_dmg_name("mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg", "0.7.0-beta.3"),
             Some(("aarch64-apple-darwin", "full".into()))
         );
         // Never an updater archive.
         assert_eq!(
-            parse_archive_name("mokuro-bunko-0.7.0-beta.3-macos.dmg", "0.7.0-beta.3"),
+            parse_archive_name("mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg", "0.7.0-beta.3"),
             None
         );
         // Unlabelled builds (and beta.2's names).
@@ -509,7 +520,7 @@ mod tests {
             None
         );
         assert_eq!(
-            parse_dmg_name("mokuro-bunko-0.7.0-macos.tar.gz", "0.7.0"),
+            parse_dmg_name("mokuro-bunko-0.7.0-macos-arm64.tar.gz", "0.7.0"),
             None
         );
     }
@@ -521,6 +532,8 @@ mod tests {
         assert_eq!(pack_platform("aarch64-apple-darwin"), Some("macos"));
         assert_eq!(pack_platform("aarch64-unknown-linux-musl"), None);
         assert_eq!(pack_target("linux-x64"), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(pack_target("macos"), Some("aarch64-apple-darwin"));
+        assert_eq!(pack_target("macos-arm64"), None);
         assert_eq!(pack_target("linux-arm64-server"), None);
     }
 

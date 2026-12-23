@@ -213,6 +213,21 @@ jobs:
           "$RUNNER_TEMP/inst/bin/mokuro-bunko" --version
           # A wrong key is refused.
           if MOKURO_BUNKO_BASE_URL=http://127.0.0.1:18731 sh scripts/install.sh --dry-run; then exit 1; fi
+          # On a Mac (uname and sysctl stood in for; this release has no Mac build): an
+          # Intel one is told so, a shell under Rosetta counts as Apple silicon.
+          mkdir "$RUNNER_TEMP/mac"
+          printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; *) echo x86_64 ;; esac\n' > "$RUNNER_TEMP/mac/uname"
+          on_mac() { # what the sysctl does
+            printf '#!/bin/sh\n%s\n' "$1" > "$RUNNER_TEMP/mac/sysctl"
+            chmod +x "$RUNNER_TEMP/mac/uname" "$RUNNER_TEMP/mac/sysctl"
+            if PATH="$RUNNER_TEMP/mac:$PATH" MOKURO_BUNKO_BASE_URL=http://127.0.0.1:18731 \
+              MOKURO_BUNKO_PUBLIC_KEY="$CI_PUBLIC_KEY" sh scripts/install.sh --dry-run > "$RUNNER_TEMP/mac/out" 2>&1; then exit 1; fi
+            cat "$RUNNER_TEMP/mac/out"
+          }
+          on_mac 'exit 1'
+          grep -q 'no build for Intel Macs' "$RUNNER_TEMP/mac/out"
+          on_mac 'echo 1'
+          grep -q 'build for aarch64-apple-darwin' "$RUNNER_TEMP/mac/out"
       - name: licence audit (fails on copyleft)
         run: |
           set -eux

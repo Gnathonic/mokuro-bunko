@@ -1317,7 +1317,7 @@ mod tests {
 
     #[test]
     fn kinds() {
-        assert_eq!(Kind::of("https://x/a-macos.dmg"), Kind::Dmg);
+        assert_eq!(Kind::of("https://x/a-macos-arm64.dmg"), Kind::Dmg);
         assert_eq!(Kind::of("https://x/A.TAR.GZ"), Kind::TarGz);
         assert_eq!(Kind::of("x.zip"), Kind::Zip);
         assert_eq!(Kind::of("x"), Kind::Bare);

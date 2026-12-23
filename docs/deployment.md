@@ -30,11 +30,12 @@ Each release has four downloads (the table at the top of its notes links them):
 - **Linux aarch64 (arm64)**: lite only,
   `mokuro-bunko-<version>-linux-arm64-server.tar.gz` (a static binary for any
   distribution). OCR for an arm64 library comes from a
-  [remote processor](#remote-ocr-processors) on an x86_64, Windows or macOS
-  machine.
+  [remote processor](#remote-ocr-processors) on x86_64 Linux, Windows or a Mac
+  with Apple silicon.
 - **Windows x86_64**: full, `mokuro-bunko-<version>-windows.zip`.
-- **macOS Apple silicon**: full (OCR on the CPU), `mokuro-bunko-<version>-macos.dmg`.
-- **macOS Intel**: no build; use the Docker image.
+- **macOS, Apple silicon only**: full (OCR on the CPU),
+  `mokuro-bunko-<version>-macos-arm64.dmg`.
+- **Intel Macs**: no build; use the Docker image.
 
 **GPU prerequisites.** The backend pack brings libtorch and the GPU runtime
 (the CUDA libraries for NVIDIA, ROCm 7.1 for AMD). The host needs the GPU
@@ -58,10 +59,10 @@ curl -fsSL https://raw.githubusercontent.com/Gnathonic/mokuro-bunko/main/scripts
 ```
 
 The script picks the build for your OS and CPU (full on x86_64 Linux and on
-macOS, where it installs the app from the disk image; lite on arm64 Linux;
-`--flavor lite|full` asks for one, and fails when the release has none for this
-machine), checks the
-signature of the release manifest (needs OpenSSL 3; `--require-signature`
+Apple silicon Macs, where it installs the app from the disk image; lite on arm64
+Linux; `--flavor lite|full` asks for one, and fails when the release has none for
+this machine). There is no build for Intel Macs: there it stops and points to the
+Docker image. The script checks the signature of the release manifest (needs OpenSSL 3; `--require-signature`
 fails without it) and the archive's sha256, and installs into
 `~/.local/lib/mokuro-bunko` with a link in `~/.local/bin` (as root:
 `/usr/local/lib/mokuro-bunko` and `/usr/local/bin`; `--prefix DIR` changes
@@ -76,9 +77,9 @@ backend by itself in the background once the first-run setup is done (see
 `mokuro-bunko install-ocr` does it up front.
 
 Without the script: on Linux unpack the archive and run `./mokuro-bunko serve`;
-on macOS open the disk image and drag **Mokuro Bunko** to Applications. The app
-is not notarized, so macOS blocks its first launch: right-click it and choose
-Open (macOS 15 and later: try to open it, then click Open Anyway in System
+on an Apple silicon Mac open the disk image and drag **Mokuro Bunko** to
+Applications. The app is not notarized, so macOS blocks its first launch:
+right-click it and choose Open (macOS 15 and later: try to open it, then click Open Anyway in System
 Settings > Privacy & Security). If macOS calls it "damaged", run
 `xattr -dr com.apple.quarantine "/Applications/Mokuro Bunko.app"` once. The
 script is not affected.
@@ -656,8 +657,8 @@ the server is async, so several processors do not need any tuning.
 A processor is the **same `mokuro-bunko` executable**, full build, of the
 same release as the library. There is no Python, git or checkout to install.
 Install it as in [Installing](#installing) (`install.sh`, `install.ps1`, the
-disk image, a Docker image), then one command, `processor setup`, does the
-rest; the processor installs its OCR backend pack by itself. From the host it
+disk image on an Apple silicon Mac, a Docker image), then one command,
+`processor setup`, does the rest; the processor installs its OCR backend pack by itself. From the host it
 needs what the [GPU prerequisites](#installing) list (the GPU driver; for AMD
 also the system libraries and the `video` and `render` groups), and in Docker
 on NVIDIA the NVIDIA container toolkit.
