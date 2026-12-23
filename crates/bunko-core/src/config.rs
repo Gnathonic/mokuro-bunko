@@ -25,6 +25,11 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("could not write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("invalid YAML in {path}: {message}")]
     Yaml { path: PathBuf, message: String },
 }
@@ -2453,17 +2458,17 @@ pub fn save_config(config: &Config, path: Option<&Path>) -> Result<(), ConfigErr
         .map(Path::to_path_buf)
         .unwrap_or_else(storage::default_config_path);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
             path: parent.to_path_buf(),
             source,
         })?;
     }
     let tmp = path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, config.to_yaml()).map_err(|source| ConfigError::Io {
+    std::fs::write(&tmp, config.to_yaml()).map_err(|source| ConfigError::Write {
         path: tmp.clone(),
         source,
     })?;
-    std::fs::rename(&tmp, &path).map_err(|source| ConfigError::Io {
+    std::fs::rename(&tmp, &path).map_err(|source| ConfigError::Write {
         path: path.clone(),
         source,
     })?;

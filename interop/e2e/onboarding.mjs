@@ -845,6 +845,22 @@ try {
     await page.waitForSelector('#header-nav a[href="queue"]');
     assert(await page.isVisible('#register-link'));
     assert(await page.isVisible('#header-nav a[href="register"]'));
+
+    // The register page shows what the server says when it refuses.
+    await page.route((url) => url.pathname.startsWith('/register'), async (route) => {
+        const name = new URL(route.request().url()).pathname.split('/')[2] || 'register.html';
+        const file = fileURLToPath(new URL('../../web/registration/' + name, import.meta.url));
+        if (name !== 'register.html') return route.fulfill({ path: file });
+        const html = await readFile(file, 'utf8');
+        return route.fulfill({ contentType: 'text/html', body: html.replace('<head>', '<head><base href="/">') });
+    });
+    await page.route('**/api/register', (route) => route.fulfill({ status: 403, json: { error: 'Finish setting up this server first' } }));
+    await page.goto('http://localhost/register');
+    await page.fill('#username', 'reader');
+    await page.fill('#password', 'example-password');
+    await page.fill('#confirm-password', 'example-password');
+    await page.click('#submit-btn');
+    await page.waitForSelector('#error-message:has-text("Finish setting up this server first")');
     assert.deepEqual(errors, []);
 } finally {
     await browser.close();
