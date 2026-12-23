@@ -117,7 +117,7 @@ shows what it detects without installing anything.
 - **"... is release X, not Y"** or **"the archive holds the backend pack of
   mokuro-bunko X; release Y opens the packs of A to Y"**: the pack must come from
   the running version's release, or an earlier one that builds the same pack (for
-  0.8.0, 0.8.0-beta.2 and later: no 0.7.x or 0.8.0-beta.1 pack loads, and `install-ocr` replaces it). A source build of an unreleased version needs its own pack
+  0.8.0, 0.8.0-beta.4 and later: no pack of 0.7.x or of an earlier 0.8.0 beta loads, and `install-ocr` replaces it). A source build of an unreleased version needs its own pack
   (`cargo run -p xtask -- torch-pack --variant <variant>` writes it to
   `dist/`; then `install-ocr --from dist`).
 - **A host without internet**: download the pack archive

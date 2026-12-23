@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.8.0-beta.4] - YYYY-MM-DD (date of publishing, to be filled in)
+
+OCR no longer uses more and more memory while it works through a long queue, on a
+library server or on a processor. The rest is mostly a batch of fixes from a search for
+everything that could grow without a limit: connections that go silent, open sign-up,
+pages left open, log files, and memory on graphics cards.
+A machine that does OCR downloads a new OCR backend pack once: an automatic update brings
+it along, and if you replace the program by hand, Bunko downloads it at the next start.
+With `MOKURO_OCR_AUTO_INSTALL=false` it asks you to install it instead (the Install
+button, or `mokuro-bunko install-ocr`).
+
 ### Added
 - `ocr.worker_memory_mb` (`MOKURO_OCR_WORKER_MEMORY_MB`) and, in `processor.yaml`,
   `processor.worker_memory_mb`: how much memory the OCR worker may hold before a fresh one
@@ -147,7 +158,7 @@
 - **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
   when Bunko works out how much memory a machine has.
 
-## [0.8.0-beta.3] - 2026-12-17
+## [0.8.0-beta.3] - 2026-12-20
 
 The full program now starts on older processors without AVX2, such as many Celeron
 and Atom boxes. On AMD graphics cards, OCR no longer slows down at each new page size,

@@ -1090,8 +1090,8 @@ finish first.
 release (its `pack.json` says `bunko_version`; a pack built outside a release,
 without one, is accepted as a development pack). Release X's program opens the
 packs of the releases that build the same pack as X, from the oldest such
-release up to X itself (for 0.8.0, 0.8.0-beta.2 and later: the NVIDIA pack of
-0.8.0-beta.1 lacks cuDNN libraries its GPU models need, so no beta.1 pack loads); any other is refused with
+release up to X itself (for 0.8.0, 0.8.0-beta.4 and later: the packs of the
+earlier betas lack its memory fixes, so none of them loads); any other is refused with
 `the backend pack is from mokuro-bunko A, this is B, which opens the packs of O
 to B; run 'mokuro-bunko install-ocr' (with automatic updates on, an update
 installs it)`, and `doctor`, `/control/status` and

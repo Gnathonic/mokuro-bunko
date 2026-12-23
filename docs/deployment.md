@@ -35,6 +35,8 @@ Each release has four downloads (the table at the top of its notes links them):
 - **Windows x86_64**: full, `mokuro-bunko-<version>-windows.zip`.
 - **macOS Apple silicon**: full (OCR on the CPU), `mokuro-bunko-<version>-macos.dmg`.
 - **macOS Intel**: no build; use the Docker image.
+- **Android**: no download. The Android build in the source is an unsupported
+  experiment and is not maintained.
 
 **GPU prerequisites.** The backend pack brings libtorch and the GPU runtime
 (the CUDA libraries for NVIDIA, ROCm 7.1 for AMD). The host needs the GPU

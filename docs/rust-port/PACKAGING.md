@@ -881,6 +881,9 @@ add the text-box and block-detector routes and hayai-nova at patch budgets below
 0.8.0-beta.2 moved it to itself: beta.1's NVIDIA pack kept only cuDNN's dispatcher, and the
 0.8 CUDA graphs with convolutions (AnimeText, charspot-small's dense graph) need its
 component libraries (below), so every beta.1 pack is replaced on the update.
+0.8.0-beta.4 moved it to itself again: the fixes for the objects each engine load and, on
+AMD, each copy left in memory, and for the graphics memory of freed Vulkan models, are
+inside the packs, so every earlier pack is replaced once.
 Backend packs are tied to the release; a pack that does not match what the release
 expects is not loaded, and `install-ocr` (at start, `--if-needed`, or an update's
 prefetch) installs the release's own pack before OCR uses the backend. The optional

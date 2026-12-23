@@ -2398,10 +2398,10 @@ pub(crate) mod tests {
     }
 
     /// What the NEW binary's `update prefetch` decides (autoupdate.rs): an update to
-    /// 0.8 replaces every 0.7.x pack (O3, packs are tied to the release), and every
-    /// 0.8.0-beta.1 pack (beta.1's NVIDIA pack lacks cuDNN's component libraries).
+    /// 0.8 replaces every 0.7.x pack (O3, packs are tied to the release), and every pack
+    /// of the betas before 0.8.0-beta.4 (`abi::OLDEST_PACK_RELEASE` says why).
     #[test]
-    fn an_update_replaces_every_0_7_and_beta_1_pack() {
+    fn an_update_replaces_every_pack_before_beta_4() {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join("torch-cu130-2.13.0");
         std::fs::create_dir_all(pack.join("lib")).unwrap();
@@ -2419,7 +2419,9 @@ pub(crate) mod tests {
             ("0.7.4", false),
             ("0.7.12", false),
             ("0.8.0-beta.1", false),
-            ("0.8.0-beta.2", true),
+            ("0.8.0-beta.2", false),
+            ("0.8.0-beta.3", false),
+            ("0.8.0-beta.4", true),
             ("0.8.0", true),
             ("v0.8.0", true),
         ] {
@@ -2434,14 +2436,16 @@ pub(crate) mod tests {
             ("0.7.4", false),
             ("0.7.12", false),
             ("0.8.0-beta.1", false),
-            ("0.8.0-beta.2", true),
+            ("0.8.0-beta.2", false),
+            ("0.8.0-beta.3", false),
+            ("0.8.0-beta.4", true),
             ("0.8.0", false),
         ] {
             write(v);
             assert_eq!(
-                pack_this_release_keeps(&pack, "0.8.0-beta.2").is_some(),
+                pack_this_release_keeps(&pack, "0.8.0-beta.4").is_some(),
                 kept,
-                "{v} in 0.8.0-beta.2"
+                "{v} in 0.8.0-beta.4"
             );
         }
     }
@@ -2494,12 +2498,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A 0.8.0-beta.1 pack in the folder this release's pack also uses
+    /// The pack of an earlier 0.8 beta in the folder this release's pack also uses
     /// (`torch-<variant>-2.13.0`): not installed for start-up, `--if-needed` or an
-    /// update's prefetch, so it is replaced (beta.1's NVIDIA pack lacks cuDNN's
-    /// component libraries). This release's own pack in that folder is kept.
+    /// update's prefetch, so it is replaced. This release's own pack in that folder is
+    /// kept.
     #[test]
-    fn a_beta_1_pack_in_the_same_folder_is_replaced() {
+    fn an_earlier_betas_pack_in_the_same_folder_is_replaced() {
         let hw = nvidia();
         let gpu = crate::hwdetect::choose(&hw, bunko_update::TARGET).variant;
         let dir = tempfile::tempdir().unwrap();
@@ -2532,15 +2536,17 @@ pub(crate) mod tests {
             std::fs::write(pack.join("pack.json"), m.to_string()).unwrap();
         };
         let roots = vec![backends.clone()];
-        write("0.8.0-beta.1");
-        match need(&target(), &hw) {
-            Need::Install { variant, .. } => assert_eq!(variant, gpu),
-            other => panic!("a beta.1 pack must not count as installed: {other:?}"),
+        for old in ["0.8.0-beta.1", "0.8.0-beta.3"] {
+            write(old);
+            match need(&target(), &hw) {
+                Need::Install { variant, .. } => assert_eq!(variant, gpu),
+                other => panic!("a {old} pack must not count as installed: {other:?}"),
+            }
+            assert!(find_installed(&roots, gpu).is_none());
+            assert!(already_fits(&roots, gpu).is_none());
+            assert!(already_fits(&roots, "cpu").is_none(), "nor serve the CPU");
+            assert!(pack_this_release_keeps(&pack, bunko_core::VERSION).is_none());
         }
-        assert!(find_installed(&roots, gpu).is_none());
-        assert!(already_fits(&roots, gpu).is_none());
-        assert!(already_fits(&roots, "cpu").is_none(), "nor serve the CPU");
-        assert!(pack_this_release_keeps(&pack, bunko_core::VERSION).is_none());
         write(bunko_core::VERSION);
         assert!(!matches!(need(&target(), &hw), Need::Install { .. }));
         assert!(find_installed(&roots, gpu).is_some());
