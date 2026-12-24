@@ -612,6 +612,52 @@ async fn an_emptied_cloud_folder_retires_its_series_file_only_while_online() {
     server.stop().await;
 }
 
+/// Removals are held back when the server starts again. What the storage has is in the
+/// index all the same: new volumes get their OCR and covers, not only once the hold ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_removals_are_held_back_starts_the_library_services() {
+    use bunko_store::{Health, LibraryStore as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let fake = fake_library();
+    for i in 0..10 {
+        fake.reader_put(&format!("{ROOT}/Other/f{i}.jpg"), b"x");
+    }
+    let server = Server::start(&base, &fake, Some(touchy), |_| {}).await;
+    let store = server.store();
+    eventually("the library services", Duration::from_secs(60), || {
+        store.adopted() && server.services.library.is_started()
+    })
+    .await;
+    fake.reader_delete(&format!("{ROOT}/Other"));
+    store.feed().poll_now();
+    eventually("suspect", Duration::from_secs(10), || {
+        store.health() == Health::Suspect
+    })
+    .await;
+    drop(store);
+    server.stop().await;
+
+    let server = Server::start(&base, &fake, Some(touchy), |_| {}).await;
+    let store = server.store();
+    eventually("the library services", Duration::from_secs(60), || {
+        server.services.library.is_started()
+    })
+    .await;
+    fake.reader_put(&format!("{ROOT}/Series/Vol 3.cbz"), &cbz(1));
+    store.feed().poll_now();
+    eventually("its OCR and cover", Duration::from_secs(60), || {
+        node(&fake, "Series/Vol 3.mokuro").is_some() && node(&fake, "Series/Vol 3.webp").is_some()
+    })
+    .await;
+    assert_eq!(store.health(), Health::Suspect);
+    let held = server.services.core.layout.library().join("Other/f1.jpg");
+    assert!(bunko_store::fs::exists(held), "still listed");
+    drop(store);
+    server.stop().await;
+}
+
 /// Regression (§5.3 poll cadence): OCR running on a cloud library keeps its change
 /// feed at the active interval (Drive: 30 s) instead of the idle 5 min, and the admin
 /// storage status says why. Nothing noted OCR work before, so the feed stayed idle.

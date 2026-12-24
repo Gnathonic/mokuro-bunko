@@ -1506,6 +1506,15 @@ impl<B: Backend> RemoteStore<B> {
             .is_ok()
     }
 
+    /// Wait (as [`Self::wait_steady`]) until the first sync of this run is over. The index
+    /// is whole then, also while removals from before are held back.
+    pub fn wait_synced(&self, timeout: Duration) -> bool {
+        self.block_on("wait_synced", async {
+            let synced = self.core.feed.wait_synced();
+            matches!(tokio::time::timeout(timeout, synced).await, Ok(Ok(())))
+        })
+    }
+
     pub fn config(&self) -> &RemoteStoreConfig {
         &self.cfg
     }

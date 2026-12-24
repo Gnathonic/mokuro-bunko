@@ -144,6 +144,9 @@ pub trait CloudStore: Send + Sync {
     /// Block (a content-kind call: never from inside an async task) until the change
     /// feed is steady; false on timeout.
     fn wait_steady(&self, timeout: Duration) -> bool;
+    /// The same for the first sync of this run: the index is whole, though the feed may
+    /// hold removals back.
+    fn wait_synced(&self, timeout: Duration) -> bool;
     fn set_hooks(&self, hooks: Arc<dyn CloudHooks>);
     /// The OCR queue the store's series-file sink writes from (queue file v2 §6).
     fn set_series_queue_source(&self, src: Arc<dyn bunko_remote::SeriesQueueSource>);
@@ -217,6 +220,9 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn wait_steady(&self, timeout: Duration) -> bool {
         RemoteStore::wait_steady(self, timeout)
+    }
+    fn wait_synced(&self, timeout: Duration) -> bool {
+        RemoteStore::wait_synced(self, timeout)
     }
     fn set_hooks(&self, hooks: Arc<dyn CloudHooks>) {
         RemoteStore::set_hooks(self, hooks)
@@ -408,6 +414,16 @@ impl StoreHandle {
     pub fn wait_steady(&self, timeout: Duration) -> bool {
         match &self.store {
             Some(s) => s.wait_steady(timeout),
+            None => true,
+        }
+    }
+
+    /// Block until the first sync of this run is over (true at once without a store).
+    /// Removals held back since the last run do not keep it waiting: the index is whole.
+    /// Never call from inside an async task.
+    pub fn wait_synced(&self, timeout: Duration) -> bool {
+        match &self.store {
+            Some(s) => s.wait_synced(timeout),
             None => true,
         }
     }
