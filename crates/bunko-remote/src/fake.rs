@@ -21,8 +21,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx,
+    Pid, RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 
 /// The fake server clock's value at construction (unix ms).
@@ -255,6 +255,11 @@ struct State {
     refusing: HashSet<Pid>,
     /// Characters the provider refuses in a new name.
     refused_chars: &'static str,
+    /// Versions after this one have the mark of a weak entity tag
+    /// ([`FakeBackend::weak_new_versions`]).
+    weak_after: Option<u64>,
+    /// Pids told by [`Backend::held`] since [`FakeBackend::take_held`].
+    held: Vec<Pid>,
 }
 
 /// The in-memory provider.
@@ -583,6 +588,33 @@ impl FakeBackend {
             .collect();
     }
 
+    /// Files written from now on have the mark of a weak entity tag in their version
+    /// (`W/c7`), as Apache gives it for a new file. `false` ends it: each of them changes to
+    /// the version without the mark. For a profile without conditional writes and pins.
+    pub fn weak_new_versions(&self, on: bool) {
+        {
+            let mut st = self.state.lock();
+            if on {
+                st.weak_after = Some(st.next_ver);
+                return;
+            }
+            let Some(after) = st.weak_after.take() else {
+                return;
+            };
+            let mut files: Vec<Pid> = st
+                .nodes
+                .values()
+                .filter(|n| !n.is_dir && n.cver > after)
+                .map(|n| n.pid.clone())
+                .collect();
+            files.sort();
+            for pid in files {
+                st.log_upsert(&self.profile, &pid);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
     /// Uploads and deletes of the nodes at `paths`, and of anything directly in them, are
     /// refused the way a driver answers for one folder the account may not write to; reads
     /// go on. An empty `paths` ends it.
@@ -693,6 +725,11 @@ impl FakeBackend {
         let mut st = self.state.lock();
         st.calls.clear();
         st.read_log.clear();
+    }
+
+    /// Pids passed to [`Backend::held`] since the last call, in order.
+    pub fn take_held(&self) -> Vec<Pid> {
+        std::mem::take(&mut self.state.lock().held)
     }
 
     /// Pids passed to [`Backend::trash`], in order.
@@ -1098,6 +1135,8 @@ impl State {
     fn rnode(&self, prof: &Profile, pid: &str) -> RNode {
         let n = &self.nodes[pid];
         let file = !n.is_dir;
+        let weak = file && self.weak_after.is_some_and(|v| n.cver > v);
+        let mark = if weak { "W/" } else { "" };
         RNode {
             pid: n.pid.clone(),
             parent: n.parent.clone(),
@@ -1106,8 +1145,8 @@ impl State {
             size: n.data.len() as u64,
             base_mtime_ms: n.mtime_ms,
             created_ms: n.created_ms,
-            version: format!("v{}", n.version),
-            cver: format!("c{}", n.cver),
+            version: format!("{mark}v{}", n.version),
+            cver: format!("{mark}c{}", n.cver),
             pin: (file && prof.caps.pinned_read).then(|| format!("c{}", n.cver)),
             hash: prof
                 .caps
@@ -1717,6 +1756,11 @@ impl Backend for FakeBackend {
             .filter(|n: &RNode| !st.search_hidden.contains(&n.pid))
             .collect();
         Ok((found, ServerTime(self.now_ms())))
+    }
+
+    fn held(&self, nodes: Vec<Held>) {
+        let pids = nodes.into_iter().map(|n| n.pid);
+        self.state.lock().held.extend(pids);
     }
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {

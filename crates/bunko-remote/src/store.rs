@@ -567,7 +567,8 @@ pub(crate) struct Core<B: Backend> {
     /// this, then the index.
     pub commit_gate: Arc<tokio::sync::RwLock<()>>,
     pub wake: tokio::sync::Notify,
-    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED).
+    /// `(pid, cver)`, as the ledger has it, of the echoes the feed delivered
+    /// (COMMITTED → CONFIRMED).
     pub echoed: Arc<Mutex<HashSet<(String, String)>>>,
     pub gate: Mutex<Option<Gate>>,
     pub fence: OnceLock<Fence>,
@@ -648,13 +649,15 @@ impl FeedState for LedgerFeed {
     }
 
     fn is_own_echo(&self, pid: &str, parent_pid: Option<&str>, name: &str, cver: &str) -> bool {
-        let echo = self.state.is_echo(pid, parent_pid, name, cver);
-        if echo {
-            self.echoed
-                .lock()
-                .insert((pid.to_string(), cver.to_string()));
+        let rows = self.state.echo_of(pid, parent_pid, name, cver);
+        if rows.is_empty() {
+            return false;
         }
-        echo
+        // As the write recorded it: its op waits for that version.
+        self.echoed
+            .lock()
+            .extend(rows.into_iter().map(|cver| (pid.to_string(), cver)));
+        true
     }
 
     fn is_own_delete(&self, pid: &str, cver: &str) -> bool {

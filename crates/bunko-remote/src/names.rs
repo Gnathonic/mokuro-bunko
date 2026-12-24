@@ -194,6 +194,14 @@ pub fn fold_path_pid(pid: &str) -> String {
     pid.split('/').map(fold).collect::<Vec<_>>().join("/")
 }
 
+/// Whether an answer about the pid `got` is one about `asked`: the same path, in whatever
+/// spelling a server that folds spelling gives it. Some servers take the bytes of a name for
+/// another one and answer with that entry (Nextcloud reads `caf%E9` as `café`): that says
+/// nothing about the one asked for.
+pub fn answers_for(got: &str, asked: &str) -> bool {
+    got == asked || fold_path_pid(got) == fold_path_pid(asked)
+}
+
 /// `H(pid‖cver)`: the first 8 bytes (big-endian) of `sha256(pid ‖ 0x00 ‖ cver)`.
 pub fn version_salt(pid: &str, cver: &str) -> u64 {
     let mut h = Sha256::new();
@@ -566,6 +574,28 @@ mod tests {
             ("caf␛233", b"caf\xe9"),
         ] {
             assert_eq!(path_name(ok).as_deref(), Some(raw), "{ok}");
+        }
+    }
+
+    #[test]
+    fn an_answer_is_for_its_own_path_in_any_spelling() {
+        for (got, asked) in [
+            ("S/v1.cbz", "S/v1.cbz"),
+            ("s/V1.CBZ", "S/v1.cbz"),
+            ("Caf\u{e9}/1.cbz", "Cafe\u{301}/1.cbz"),
+            ("", ""),
+        ] {
+            assert!(answers_for(got, asked), "{got} for {asked}");
+        }
+        for (got, asked) in [
+            // What Nextcloud makes of a byte that is not UTF-8.
+            ("S/caf\u{e9}.cbz", "S/caf␛233.cbz"),
+            ("S/v1.cbz", "S/v1.mokuro"),
+            ("S", "S/v1.cbz"),
+            ("T/v1.cbz", "S/v1.cbz"),
+            ("", "S"),
+        ] {
+            assert!(!answers_for(got, asked), "{got} for {asked}");
         }
     }
 
