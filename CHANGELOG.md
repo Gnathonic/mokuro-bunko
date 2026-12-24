@@ -59,7 +59,8 @@
   rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
   of it. Files the storage already has under such a name can be used as before.
   A new name that Bunko would show another way (`X: 1`, or one with a `\` in it) is refused
-  in the same way.
+  in the same way. A WebDAV server that changes only some characters in a name still gets
+  new files with the others: on Nextcloud, `Re:Zero 1.cbz` gets its cover and its OCR.
 - **Bunko lists files and folders of a cloud library or a library folder under nearly any
   name.** `Re:Zero 1.cbz` is shown as it is. What cannot be in a path on every system is
   shown with a mark: `Ranma 1/2` on Google Drive or MEGA is `Ranma 1␛／2`, and a `\`, a `:`
@@ -322,8 +323,14 @@
   folder itself refuses (on OneDrive, the drive's root). If your account can write nowhere
   in the library, new OCR work waits and the storage status says why.
   [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
-- **On a WebDAV server that wants a folder's final slash (Apache), moving or renaming a
-  folder is reported as done.**
+- **A WebDAV server that wants a folder's final slash can be used as it comes** (Apache,
+  nginx). Bunko connects to it, series are moved, renamed, merged and deleted there, and
+  Bunko's own test folders do not stay behind. If an earlier version left `.bunko-probe-d`
+  in the library folder, it goes at the next start.
+- **A volume whose name is nearly as long as a disk allows can be saved on a WebDAV server,**
+  with its OCR and its cover. It no longer holds up `catalog.json` for the whole library.
+- **When a WebDAV server refuses to delete something (409), the request fails,** and Bunko
+  goes on listing what is there.
 - **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
   is replaced in place.** An upload over it leaves one file of that name.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was

@@ -110,6 +110,8 @@ struct DavState {
     stuck: BTreeSet<Vec<u8>>,
     /// Names go into an answer as they are, `?` and `#` too.
     raw_hrefs: bool,
+    /// A folder is moved or deleted only when it is named with a final `/` (nginx).
+    wants_slash: bool,
     /// The paths of every DELETE.
     deletes: Vec<Vec<u8>>,
 }
@@ -141,12 +143,24 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
     let head = |k: &str| req.headers.get(k).and_then(|v| v.to_str().ok());
     let below = |p: &[u8]| [p, b"/"].concat();
     let parent = |p: &[u8]| p[..p.iter().rposition(|b| *b == b'/').unwrap_or(0)].to_vec();
+    let short = st.wants_slash && st.tree.get(&p) == Some(&None) && !req.uri.path().ends_with('/');
     match req.method.as_str() {
+        "DELETE" if short => (409, vec![]),
+        "MOVE"
+            if short
+                || st.wants_slash
+                    && head("destination").unwrap().ends_with('/')
+                        != req.uri.path().ends_with('/') =>
+        {
+            (400, vec![])
+        }
         "OPTIONS" => (200, vec![]),
         "GET" => match st.tree.get(&p) {
             Some(Some(bytes)) => (200, bytes.clone()),
             _ => (404, vec![]),
         },
+        // What a disk allows (NAME_MAX).
+        "PUT" if p.split(|b| *b == b'/').any(|n| n.len() > 255) => (500, vec![]),
         "PUT" if st.tree.get(&parent(&p)) != Some(&None) => (409, vec![]),
         "PUT" => {
             st.tree.insert(p, Some(body.to_vec()));
@@ -713,6 +727,60 @@ fn a_webdav_folder_that_only_its_parent_shows_is_never_deleted() {
     dav.state.lock().tree.remove(&dav_path(&[], b"Gone"));
     fs::remove_dir_all(t.abs("Gone")).unwrap();
     assert!(!fs::exists(t.abs("Gone")));
+}
+
+/// A name that is nearly as long as a disk allows is written and replaced like any other:
+/// what Bunko calls the file on its way does not depend on it.
+#[test]
+fn a_long_name_is_uploaded_to_a_webdav_server() {
+    let dav = Dav::start();
+    let title = "巻".repeat(82);
+    let tmp = TempDir::new().unwrap();
+    dav.make(&[], b"Saga");
+    let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+    for (ext, len) in [("cbz", 250), ("mokuro", 253)] {
+        let name = format!("{title}.{ext}");
+        assert_eq!(name.len(), len);
+        for bytes in [&b"one"[..], b"another"] {
+            fs::write(t.abs(&format!("Saga/{name}")), bytes).expect(ext);
+            assert!(
+                dav.list(&[b"Saga"])
+                    .contains(&(name.clone().into_bytes(), Some(bytes.to_vec()))),
+                "{ext}"
+            );
+        }
+    }
+    assert_eq!(dav.list(&[b"Saga"]).len(), 2, "no file on its way is left");
+}
+
+/// A merge on a server that wants a folder's final `/` takes the subfolder along and removes
+/// the emptied folder there.
+#[test]
+fn a_merge_leaves_no_folder_on_a_webdav_server_that_wants_final_slashes() {
+    let dav = Dav::start();
+    dav.state.lock().wants_slash = true;
+    dav.make(&[], b"Fate");
+    dav.put(&[b"Fate"], b"Vol 1.cbz", b"one");
+    dav.make(&[], b"fate");
+    dav.put(&[b"fate"], b"Vol 2.cbz", b"two");
+    dav.make(&[b"fate"], b"extras");
+    dav.put(&[b"fate", b"extras"], b"Vol 9.cbz", b"nine");
+    let tmp = TempDir::new().unwrap();
+    let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+    t.store.set_case_merge_policy(Arc::new(Merge));
+    wait_until("the merge", || merges_done(&t) > 0);
+    t.idle();
+    assert_eq!(t.names("").len(), 1, "{:?}", t.names(""));
+    assert_eq!(dav.list(&[]).len(), 1, "{:?}", dav.list(&[]));
+    let series = dav.list(&[]).remove(0).0;
+    let volumes = dav.list(&[&series]);
+    let held = |name: &[u8], bytes: &[u8]| volumes.contains(&(name.to_vec(), Some(bytes.to_vec())));
+    assert!(
+        held(b"Vol 1.cbz", b"one") && held(b"Vol 2.cbz", b"two"),
+        "{volumes:?}"
+    );
+    let extras = dav.list(&[&series, b"extras"]);
+    assert_eq!(extras, [(b"Vol 9.cbz".to_vec(), Some(b"nine".to_vec()))]);
 }
 
 /// A server that answers 403 to the rename: the folder stays, one entry says so, the

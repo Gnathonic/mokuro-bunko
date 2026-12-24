@@ -1472,6 +1472,12 @@ impl<B: Backend> Backend for Governed<B> {
             .await
     }
 
+    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+        self.gov
+            .run(CallKind::Delete, self.inner.trash_folder(pid))
+            .await
+    }
+
     async fn delete_permanent(&self, pid: &str) -> Result<(), BErr> {
         self.gov
             .run(CallKind::Delete, self.inner.delete_permanent(pid))

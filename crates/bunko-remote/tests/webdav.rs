@@ -53,10 +53,27 @@ struct Flags {
     answer: Mutex<Option<Answer>>,
     /// Redirect a PROPFIND of a folder without its final `/` to the one with it (Apache).
     redirect_folders: AtomicBool,
+    /// Refuse requests for a folder without its final `/`, each in this server's way.
+    short_address: Mutex<Option<ShortAddress>>,
     /// Answer every PROPFIND of a path with a final `/` with this status; `Some(0)` closes
     /// the connection without an answer.
     slash_answer: Mutex<Option<u16>>,
 }
+
+/// The status for a method on a folder that is named without its final `/`; `None` for one
+/// that the server does all the same.
+type ShortAddress = fn(&str) -> Option<u16>;
+
+/// Apache as it comes: a redirect to the address with the `/`.
+const APACHE: ShortAddress =
+    |method| matches!(method, "PROPFIND" | "DELETE" | "MOVE" | "COPY" | "GET").then_some(301);
+const NGINX: ShortAddress = |method| match method {
+    "DELETE" => Some(409),
+    "MOVE" | "COPY" => Some(400),
+    _ => None,
+};
+const REFUSES_405: ShortAddress =
+    |method| matches!(method, "DELETE" | "MOVE" | "COPY").then_some(405);
 
 /// What a server answers instead of doing the request: a status, or [`DROPPED`].
 type Answer = Box<dyn Fn(&str, &str) -> Option<u16> + Send + Sync>;
@@ -157,6 +174,28 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
                 .unwrap();
         }
     }
+    let short_address = *app.flags.short_address.lock();
+    if let Some(refusal) = short_address {
+        let path = req.uri().path();
+        let name = percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .unwrap();
+        let name = name.strip_prefix("/mokuro-reader").unwrap_or(&name);
+        let to = req.headers().get("destination");
+        let to = to.is_some_and(|d| d.as_bytes().ends_with(b"/"));
+        // Of a MOVE or COPY both addresses are in the same form.
+        let short = !path.ends_with('/') || req.headers().contains_key("destination") && !to;
+        if short
+            && app.lib.join(name.trim_matches('/')).is_dir()
+            && let Some(status) = refusal(req.method().as_str())
+        {
+            return Response::builder()
+                .status(status)
+                .header("location", format!("{path}/"))
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
     if propfind && req.uri().path().ends_with('/') {
         let status = *app.flags.slash_answer.lock();
         match status {
@@ -195,6 +234,10 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     let (mut parts, body) = req.into_parts();
     if app.flags.ignore_range.load(Ordering::SeqCst) {
         parts.headers.remove("range");
+    }
+    // nginx deletes whatever a condition says.
+    if short_address.is_some() && parts.method == "DELETE" {
+        parts.headers.remove("if-match");
     }
     if propagate || cut.is_some() {
         parts.headers.remove("accept-encoding");
@@ -738,6 +781,117 @@ async fn a_folder_moves_on_a_server_that_wants_its_final_slash() {
     );
 }
 
+/// Servers that want a folder's final `/` are connected with everything they can do, and
+/// the probe folder goes, one left from before too.
+#[tokio::test]
+async fn a_server_that_wants_final_slashes_is_probed_like_any_other() {
+    let s = Server::start().await;
+    let plain = s.connect().await.probe();
+    assert!(plain.writable && plain.range && plain.if_match, "{plain:?}");
+    for (server, refusal) in [("apache", APACHE), ("nginx", NGINX)] {
+        *s.flags.short_address.lock() = Some(refusal);
+        for left in [false, true] {
+            if left {
+                s.out_of_band(|lib| std::fs::create_dir_all(lib.join(".bunko-probe-d/n")).unwrap());
+            }
+            let b = WebDavBackend::connect(s.cfg()).await;
+            let b = b.unwrap_or_else(|e| panic!("{server}, a folder left {left}: {e:?}"));
+            assert_eq!(b.probe(), plain, "{server}, a folder left {left}");
+            // Asks which names the server keeps, in a folder of its own.
+            let _ = b.accepts_name("Icon␛013", false).await;
+            assert_eq!(dotfiles(&s.lib), Vec::<String>::new(), "{server}");
+        }
+    }
+}
+
+/// A folder is moved, copied and deleted on them, and a file costs no more requests.
+#[tokio::test]
+async fn a_folder_is_moved_copied_and_deleted_on_a_server_that_wants_its_final_slash() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    let there = |p: &str| s.lib.join(p).exists();
+    for (server, refusal) in [("apache", APACHE), ("nginx", NGINX), ("405", REFUSES_405)] {
+        *s.flags.short_address.lock() = Some(refusal);
+        let n = b.update("Other/a", Some("series"), Some("c d"), None).await;
+        assert_eq!(n.expect(server).pid, "series/c d", "{server}");
+        assert!(there("series/c d/b.txt") && !there("Other/a"), "{server}");
+        let n = b.copy("series/c d", "Other", "a").await;
+        assert!(n.expect(server).is_dir, "{server}");
+        assert!(there("series/c d/b.txt") && there("Other/a/b.txt"));
+        // A name that is taken.
+        assert_eq!(
+            b.update("series/c d", Some("Other"), Some("a"), None).await,
+            Err(BErr::NameConflict),
+            "{server}"
+        );
+        let (found, _) = b.find_named("series", "c d").await.expect(server);
+        assert!(found[0].is_dir, "{server}");
+        b.trash_folder("series/c d").await.expect(server);
+        assert!(!there("series/c d") && there("series/vol1.cbz"), "{server}");
+        // Gone already.
+        assert_eq!(b.trash_folder("series/c d").await, Err(BErr::NotFound));
+
+        std::fs::write(s.lib.join("series/x"), b"x").unwrap();
+        s.dav.propfind_cache().invalidate();
+        take_log(&s);
+        b.update("series/x", None, Some("y"), None).await.unwrap();
+        b.trash("series/y", None).await.unwrap();
+        assert_eq!(take_log(&s).len(), 3, "{server}");
+    }
+}
+
+/// The delete of a file that finds a folder is refused, and never sent again as one of a
+/// folder.
+#[tokio::test]
+async fn the_delete_of_a_file_is_not_repeated_for_a_folder() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    for refusal in [APACHE, NGINX, REFUSES_405] {
+        *s.flags.short_address.lock() = Some(refusal);
+        take_log(&s);
+        let gone = Err(BErr::PreconditionFailed);
+        assert_eq!(b.trash("Other/a", None).await, gone);
+        assert_eq!(b.trash("Other/a", Some("\"x\"")).await, gone);
+        assert_eq!(b.delete_permanent("Other/a").await, gone);
+        let log = take_log(&s);
+        assert!(
+            !log.iter()
+                .any(|l| l.starts_with("DELETE /mokuro-reader/Other/a/")),
+            "{log:?}"
+        );
+        assert!(s.lib.join("Other/a/b.txt").is_file());
+    }
+}
+
+/// A 409 for a DELETE says that the server did not do it. The node counts as gone only when
+/// the server says so when asked for it.
+#[tokio::test]
+async fn a_409_for_a_delete_is_a_refusal() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    answer(&s, |m, _| (m == "DELETE").then_some(409));
+    let refused = |r: Result<(), BErr>, what: &str| match r {
+        Err(BErr::Fatal(m)) => assert!(m.contains("refused to delete"), "{what}: {m}"),
+        r => panic!("{what}: {r:?}"),
+    };
+    refused(b.trash("series/vol1.cbz", None).await, "a file");
+    refused(b.delete_permanent("series/vol1.cbz").await, "for good");
+    refused(b.trash_folder("series").await, "a folder");
+    assert_eq!(b.trash("nope", None).await, Err(BErr::NotFound));
+    assert_eq!(b.trash_folder("nope").await, Err(BErr::NotFound));
+    // The question itself fails: no answer about the node, and it may pass.
+    for looks in [500, 503, DROPPED] {
+        answer(&s, move |m, _| match m {
+            "DELETE" => Some(409),
+            "PROPFIND" => Some(looks),
+            _ => None,
+        });
+        for r in [b.trash("nope", None).await, b.trash_folder("series").await] {
+            assert!(matches!(r, Err(BErr::Transient(_))), "{looks}: {r:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn find_named_is_exact() {
     let s = Server::start().await;
@@ -954,8 +1108,8 @@ async fn overwrite_without_cas_goes_through_a_temporary_name() {
         .unwrap();
     let log = take_log(&s);
     assert_eq!(log.len(), 3, "{log:?}");
-    assert!(log[0].starts_with("PUT /mokuro-reader/series/.queue.json.bunko-"));
-    assert!(log[1].starts_with("MOVE /mokuro-reader/series/.queue.json.bunko-"));
+    assert!(log[0].starts_with("PUT /mokuro-reader/series/.bunko-"));
+    assert!(log[1].starts_with("MOVE /mokuro-reader/series/.bunko-"));
     assert_eq!(log[2], "PROPFIND /mokuro-reader/series/queue.json 0");
     assert_eq!(read_all(&b, &n2.pid).await, b"second!");
 }
@@ -2410,6 +2564,58 @@ fn a_status_write_through_the_store_is_one_put_and_keeps_the_servers_version() {
     rt.shutdown_timeout(Duration::from_secs(5));
 }
 
+/// A whole library on a server that wants a folder's final `/`: a series is renamed and
+/// deleted there. One the server refuses to delete stays in the library.
+#[test]
+fn a_series_is_renamed_and_deleted_on_a_server_that_wants_final_slashes() {
+    use std::fs;
+    for refusal in [APACHE, NGINX] {
+        let r = StoreRig::start(7701);
+        let abs = |rel: &str| r.root.join(rel);
+        *r.s.flags.short_address.lock() = Some(refusal);
+        bunko_store::fs::rename(abs("series"), abs("Saga 1")).unwrap();
+        assert!(r.s.lib.join("Saga 1/vol1.cbz").is_file() && !r.s.lib.join("series").exists());
+
+        answer(&r.s, |m, _| (m == "DELETE").then_some(409));
+        bunko_store::fs::remove_dir_all(abs("Saga 1")).unwrap_err();
+        bunko_store::fs::remove_file(abs("Saga 1/vol1.cbz")).unwrap_err();
+        assert!(bunko_store::fs::is_file(abs("Saga 1/vol1.cbz")));
+        assert!(bunko_store::fs::is_file(abs("Saga 1/vol1.mokuro")));
+
+        *r.s.flags.answer.lock() = None;
+        bunko_store::fs::remove_dir_all(abs("Saga 1")).unwrap();
+        assert!(!r.s.lib.join("Saga 1").exists());
+        assert!(!bunko_store::fs::exists(abs("Saga 1")));
+        assert_eq!(fs::read(r.s.lib.join("Other/a/b.txt")).unwrap(), b"deep");
+    }
+}
+
+/// A folder takes the place of a file after Bunko's last look, right before the delete is
+/// sent: such a server refuses it, and the folder stays with what is in it.
+#[test]
+fn a_folder_that_came_right_before_the_delete_of_a_file_stays() {
+    for refusal in [APACHE, NGINX] {
+        let r = StoreRig::start(7702);
+        *r.s.flags.short_address.lock() = Some(refusal);
+        let (dav, file) = (r.s.dav.clone(), r.s.lib.join("series/vol1.mokuro"));
+        let once = AtomicBool::new(false);
+        r.store().set_failpoint(Some(Arc::new(move |p: &str| {
+            if p == "UPLOADING" && !once.swap(true, Ordering::AcqRel) {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                std::fs::write(file.join("new.cbz"), b"new").unwrap();
+                dav.propfind_cache().invalidate();
+            }
+            false
+        })));
+        let e = bunko_store::fs::remove_file(r.root.join("series/vol1.mokuro")).unwrap_err();
+        assert!(bunko_store::is_conflict(&e), "{e}");
+        let new = r.s.lib.join("series/vol1.mokuro/new.cbz");
+        assert_eq!(std::fs::read(new).unwrap(), b"new");
+        r.store().set_failpoint(None);
+    }
+}
+
 // ---- new names a server may not keep ------------------------------------------------------
 
 /// What [`NameServer`] does with the names of the name probe.
@@ -2425,6 +2631,8 @@ enum Keeps {
     AllButBackslash(u16),
     /// A byte that is not UTF-8 is shown as U+FFFD.
     ReplacesBytes,
+    /// Such a byte is kept as the letter it is in Latin-1 (Nextcloud).
+    BytesAsLatin1,
     /// A listing with one of these names in it is no XML.
     BreaksListings,
     /// A listing ends at one of these names (Go's WebDAV library).
@@ -2481,6 +2689,9 @@ fn name_answer(st: &mut NameState, method: &str, path: &str) -> (u16, String) {
                 p.truncate(p.iter().position(|b| *b == b':').unwrap_or(p.len()));
             }
             Keeps::ReplacesBytes => p = String::from_utf8_lossy(&p).into_owned().into_bytes(),
+            Keeps::BytesAsLatin1 if std::str::from_utf8(&p).is_err() => {
+                p = p.iter().map(|b| char::from(*b)).collect::<String>().into();
+            }
             _ => {}
         }
         st.tree.insert(p, false);
@@ -2605,6 +2816,7 @@ impl NameServer {
 const COLON: &str = "Re:Zero 1.cbz";
 const BACKSLASH: &str = "a␛＼b.cbz";
 const CONTROL: &str = "Icon␛013";
+const STRAY_BYTE: &str = "caf␛233.cbz";
 
 /// A server that gives the names back as they were sent takes new ones like them. It is
 /// asked once, when the first such name comes, and with five files (one has a plain
@@ -2670,27 +2882,38 @@ async fn new_names_are_taken_once_the_server_was_seen_to_keep_them() {
     assert!(!s.log().is_empty());
 }
 
-/// A server that takes a file and then lists it under another name is trusted with no
-/// such name: there one name can lead to another file or folder.
+/// A server that takes a file and then lists it under another name gets no new one like
+/// it: there one name can lead to another file or folder. The other kinds of names, which
+/// it gives back as they were sent, are taken. Where a listing fails, none is.
 #[tokio::test]
 async fn a_server_that_changes_a_name_gets_no_new_one_like_it() {
-    for keeps in [
-        Keeps::BackslashAsFolder,
-        Keeps::NotAfterColon,
-        Keeps::ReplacesBytes,
-        Keeps::BreaksListings,
-        Keeps::CutsListings,
-        Keeps::FailsListings,
+    let all = [COLON, BACKSLASH, CONTROL, STRAY_BYTE];
+    for (keeps, changed) in [
+        (Keeps::BackslashAsFolder, &[BACKSLASH][..]),
+        (Keeps::NotAfterColon, &[COLON]),
+        (Keeps::ReplacesBytes, &[STRAY_BYTE]),
+        (Keeps::BytesAsLatin1, &[STRAY_BYTE]),
+        (Keeps::BreaksListings, &all),
+        (Keeps::CutsListings, &all),
+        (Keeps::FailsListings, &all),
     ] {
         let s = NameServer::start(keeps).await;
         let b = s.connect().await;
-        for name in [COLON, BACKSLASH, CONTROL] {
+        for name in all {
+            let want = match changed.contains(&name) {
+                true => Err(BErr::InvalidName),
+                false => Ok(()),
+            };
             assert_eq!(
                 b.accepts_name(name, false).await,
-                Err(BErr::InvalidName),
+                want,
                 "{keeps:?} {name:?}"
             );
         }
+        // One name of two kinds.
+        let both = b.accepts_name("Re:Zero caf␛233.cbz", false).await;
+        let kept = !changed.contains(&COLON) && !changed.contains(&STRAY_BYTE);
+        assert_eq!(both.is_ok(), kept, "{keeps:?}");
         let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
         assert_eq!(probes, 1, "{keeps:?}: the answer is kept");
         assert_eq!(b.accepts_name("Vol 1.cbz", false).await, Ok(()));
