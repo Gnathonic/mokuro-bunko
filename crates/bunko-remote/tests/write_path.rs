@@ -2564,7 +2564,7 @@ fn a_rename_never_moves_what_came_in_its_place_as_the_other_kind() {
     let extras = format!("{FOLDER}/S/extras");
     for (name, make) in storages {
         for folder in [false, true] {
-            for (point, shown) in [("", false), ("STAGED", false), ("UPLOADING", true)] {
+            for (point, shown) in [("STAGED", false), ("STAGED", true), ("UPLOADING", true)] {
                 let what = format!("{name}, folder {folder}, {point}, shown {shown}");
                 let t = T::new(make(), &[("S/v1.cbz", b"one")]);
                 t.wait_steady();
@@ -2578,25 +2578,18 @@ fn a_rename_never_moves_what_came_in_its_place_as_the_other_kind() {
                 wait_until(&what, || fs::is_file(here(&now)));
                 let (fake, new) = (t.fake.clone(), here(&later));
                 let (store, gone, put) = (Arc::downgrade(t.s()), extras.clone(), later.clone());
-                let swap = move || {
-                    fake.reader_delete(&gone);
-                    fake.reader_put(&put, b"nine");
-                    if shown {
-                        store.upgrade().unwrap().feed().poll_now();
-                        wait_until("the new one is shown", || fs::is_file(&new));
-                    }
-                };
-                if point.is_empty() {
-                    swap(); // before it was asked for, and not shown yet
-                } else {
-                    let once = AtomicBool::new(false);
-                    t.s().set_failpoint(Some(Arc::new(move |p: &str| {
-                        if p == point && !once.swap(true, Ordering::AcqRel) {
-                            swap();
+                let once = AtomicBool::new(false);
+                t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                    if p == point && !once.swap(true, Ordering::AcqRel) {
+                        fake.reader_delete(&gone);
+                        fake.reader_put(&put, b"nine");
+                        if shown {
+                            store.upgrade().unwrap().feed().poll_now();
+                            wait_until("the new one is shown", || fs::is_file(&new));
                         }
-                        false
-                    })));
-                }
+                    }
+                    false
+                })));
                 let (from, to) = (t.abs("S/extras"), t.abs("S/more"));
                 let e = fs::rename(&from, &to).expect_err(&what);
                 assert!(bunko_store::is_conflict(&e), "{what}: {e}");
@@ -2877,7 +2870,10 @@ fn a_new_folder_shows_nothing_the_index_kept_of_an_older_one() {
             [&parent],
         )
         .unwrap();
+        // The feed brings the new folder after it.
+        let held = t.fake.hold_page_with(&format!("{parent}/New"));
         fs::create_dir(t.abs("New")).unwrap();
+        held.release();
         assert_eq!(listed_in(&t, "New"), Vec::<String>::new(), "{name}");
         assert_eq!(listed_in(&t, "S"), ["v.cbz"], "{name}");
     }
@@ -2922,6 +2918,75 @@ fn a_waiting_write_never_lands_in_a_folder_made_again() {
             )],
             "{name}"
         );
+    }
+}
+
+/// Too many folders went from the storage at once, and the library shows them until it is
+/// confirmed. What Bunko writes there waits meanwhile and asks the storage nothing, and the
+/// rest of the library is written as ever.
+#[test]
+fn a_write_into_a_folder_whose_removal_is_held_back_waits() {
+    fn tune(c: &mut RemoteStoreConfig) {
+        c.suspect_min_removals = 3;
+    }
+    let files: Vec<String> = (0..5).map(|i| format!("S/sub/v{i}.cbz")).collect();
+    let mut files: Vec<(&str, &[u8])> = files.iter().map(|f| (f.as_str(), &b"zip"[..])).collect();
+    files.push(("S 2/v.cbz", b"zip"));
+    let drive: Profile = ("drive_like", FakeBackend::drive_like);
+    let all = path_id_profiles().into_iter().chain([drive]);
+    let runs = all.map(|p| (p, false));
+    for ((name, mk), back) in runs.chain(path_id_profiles().map(|p| (p, true))) {
+        let t = T::with(mk(), &files, tune);
+        t.wait_steady();
+        wait_until("adoption", || t.s().adopted());
+        t.fake.reader_delete(&format!("{FOLDER}/S"));
+        t.s().feed().poll_now();
+        wait_until("the removals are held back", || {
+            t.s().health() == Health::Suspect
+        });
+        let by_bunko = || deferred(Origin::Compiler, Mode::Replace { base: None });
+        let lookups = t.fake.calls(FakeOp::FindNamed);
+        t.publish("S/series.json", b"{}", by_bunko());
+        t.publish(
+            "S/sub/v1.webp",
+            b"cover",
+            deferred(Origin::Thumbs, Mode::CreateNew),
+        );
+        t.publish("catalog.json", b"{}", by_bunko());
+        wait_until("the catalog is written", || {
+            t.fake.node_at(&format!("{FOLDER}/catalog.json")).is_some()
+        });
+        assert_eq!(t.fake.calls(FakeOp::FindNamed), lookups + 1, "{name}");
+        let waiting = |rel: &str| {
+            t.s()
+                .outbox()
+                .iter()
+                .any(|o| o.dest == rel && o.attempts == 0)
+        };
+        assert!(
+            waiting("S/series.json") && waiting("S/sub/v1.webp"),
+            "{name}"
+        );
+        assert!(t.s().conflicts().is_empty(), "{name}");
+
+        if back {
+            // It was away for a while (a share that was not mounted).
+            t.fake.reader_put(&format!("{FOLDER}/S/sub/v0.cbz"), b"zip");
+            t.s().feed().poll_now();
+            wait_until("the waiting writes land", || {
+                ["S/series.json", "S/sub/v1.webp"]
+                    .iter()
+                    .all(|f| t.fake.node_at(&format!("{FOLDER}/{f}")).is_some())
+            });
+            continue;
+        }
+        t.s().feed().confirm_suspect();
+        wait_until("the folder is gone", || !fs::exists(t.abs("S/sub/v1.cbz")));
+        assert!(t.s().wait_outbox_idle(WAIT), "{name}: {:?}", t.s().outbox());
+        assert!(!fs::exists(t.abs("S")), "{name}");
+        assert!(t.fake.node_at(&format!("{FOLDER}/S")).is_none(), "{name}");
+        t.publish("S 2/series.json", b"{}", by_bunko());
+        assert!(t.s().wait_outbox_idle(WAIT), "{name}: {:?}", t.s().outbox());
     }
 }
 

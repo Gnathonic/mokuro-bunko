@@ -160,6 +160,10 @@ fn is_cut_short(e: &BErr) -> bool {
     matches!(e, BErr::Transient(m) if m.starts_with(CUT_SHORT))
 }
 
+/// The time a request of the capability probe has by default. A server that takes it and
+/// never answers counts as one that cannot be reached.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How to reach the WebDAV library.
 #[derive(Clone, Default)]
 pub struct WebDavConfig {
@@ -179,6 +183,8 @@ pub struct WebDavConfig {
     /// Never use `If-Match` / `If-None-Match`, whatever the probe found (tests, and
     /// servers that misreport them).
     pub disable_cas: bool,
+    /// How long a request of the capability probe may take ([`PROBE_TIMEOUT`]).
+    pub probe_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for WebDavConfig {
@@ -195,6 +201,7 @@ impl std::fmt::Debug for WebDavConfig {
             )
             .field("state_dir", &self.state_dir)
             .field("disable_cas", &self.disable_cas)
+            .field("probe_timeout", &self.probe_timeout)
             .finish()
     }
 }
@@ -237,6 +244,7 @@ pub struct WebDavBackend {
     state_dir: PathBuf,
     disable_cas: bool,
     allow_bunko: bool,
+    probe_timeout: Duration,
     /// The capability probe has run ([`WebDavBackend::ready`]).
     ready: Ready<()>,
     probe: RwLock<Probe>,
@@ -594,6 +602,7 @@ impl WebDavBackend {
             state_dir: cfg.state_dir,
             disable_cas: cfg.disable_cas,
             allow_bunko: cfg.allow_bunko_backend_for_tests,
+            probe_timeout: cfg.probe_timeout.unwrap_or(PROBE_TIMEOUT),
             ready: Ready::default(),
             probe: RwLock::new(Probe::default()),
             caps: RwLock::new(caps_from(&Probe::default(), true)),
@@ -614,6 +623,16 @@ impl WebDavBackend {
             });
             self.ready.get_or_ask(ask).await.map(|_| ())
         })
+    }
+
+    /// The library folder is there. Where the probe had nowhere to write, before somebody made
+    /// it, it runs again.
+    async fn probe_new_folder(&self) -> Result<(), BErr> {
+        if !self.probe.read().folder_exists {
+            let p = PROBING.scope((), probe::run(self)).await?;
+            self.set_probe(p);
+        }
+        Ok(())
     }
 
     /// What the capability probe found.
@@ -775,7 +794,8 @@ impl WebDavBackend {
         headers: &[(&str, String)],
         body: Option<reqwest::Body>,
     ) -> Result<Response, BErr> {
-        if self.ready.get().is_none() && PROBING.try_with(|_| ()).is_err() {
+        let probing = PROBING.try_with(|_| ()).is_ok();
+        if self.ready.get().is_none() && !probing {
             self.ready().await.map_err(|e| match e {
                 // The same password would be sent again with every call: stop them all.
                 BErr::AuthExpired => BErr::AuthRevoked,
@@ -791,6 +811,10 @@ impl WebDavBackend {
         }
         if let Some(b) = body {
             req = req.body(b);
+        }
+        if probing {
+            // Every call waits for the probe, and it sends only small things.
+            req = req.timeout(self.probe_timeout);
         }
         tracing::trace!(m, url, "webdav request");
         req.send().await.map_err(net_err)
@@ -1542,6 +1566,7 @@ impl Backend for WebDavBackend {
             .into_iter()
             .collect();
         if !found.is_empty() {
+            self.probe_new_folder().await?;
             self.track_roots(&[pid]);
         }
         Ok(found)
@@ -1558,11 +1583,7 @@ impl Backend for WebDavBackend {
                 self.checked(resp, &pid).await?;
             }
         }
-        if !self.probe.read().folder_exists {
-            // The probe had nowhere to write: run it again in the new folder.
-            let p = probe::run(self).await?;
-            self.set_probe(p);
-        }
+        self.probe_new_folder().await?;
         let node = self
             .stat_node(&pid, true)
             .await?
@@ -2012,6 +2033,7 @@ mod tests {
             state_dir: PathBuf::new(),
             disable_cas: false,
             allow_bunko: false,
+            probe_timeout: PROBE_TIMEOUT,
             ready: Ready::default(),
             probe: RwLock::new(Probe::default()),
             caps: RwLock::new(caps_from(&Probe::default(), true)),
@@ -2111,6 +2133,7 @@ mod tests {
             allow_http: false,
             allow_bunko_backend_for_tests: false,
             disable_cas: false,
+            probe_timeout: None,
             state_dir: PathBuf::new(),
         };
         assert!(!format!("{cfg:?}").contains("s3cret"));

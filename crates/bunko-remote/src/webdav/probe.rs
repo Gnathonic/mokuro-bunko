@@ -115,13 +115,24 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
         (Some(n), _) if n.is_dir => p.folder_exists = true,
         _ => return Ok(p),
     }
-    if !make_dir(b, DIR).await?.status().is_success() {
-        return Ok(p);
+    let made = make_dir(b, DIR).await?;
+    if !made.status().is_success() {
+        return unwritten(&made).map(|()| p);
     }
     let r = write_probes(b, &mut p).await;
     b.delete_quietly(DIR, true).await;
     r?;
     Ok(p)
+}
+
+/// What a refused write says about the server: nothing when it is the answer of one that is
+/// busy, or starts, or that a proxy cannot reach. Then the probe has not run, and runs again
+/// with the next call. Anything else is the answer (a read-only folder, a full storage).
+fn unwritten(resp: &reqwest::Response) -> Result<(), BErr> {
+    match resp.status().as_u16() {
+        408 | 423 | 429 | 502 | 503 | 504 => Err(status_err(resp)),
+        _ => Ok(()),
+    }
 }
 
 /// The probe folder `dir`, made new: the answer of its MKCOL.
@@ -156,6 +167,21 @@ async fn put_tagged(
     body: &'static [u8],
     headers: &[(&str, String)],
 ) -> Result<(u16, Option<String>), BErr> {
+    let resp = put_answer(b, pid, body, headers).await?;
+    let tag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok((resp.status().as_u16(), tag))
+}
+
+async fn put_answer(
+    b: &WebDavBackend,
+    pid: &str,
+    body: &'static [u8],
+    headers: &[(&str, String)],
+) -> Result<reqwest::Response, BErr> {
     let mut h: Vec<(&str, String)> = vec![("content-length", body.len().to_string())];
     h.extend(headers.iter().cloned());
     let resp = b
@@ -165,12 +191,7 @@ async fn put_tagged(
         // Bunko answers .cbz PUTs with it; harmless to notice on any PUT.
         tracing::debug!("webdav probe: X-Mokuro-Put on PUT");
     }
-    let tag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    Ok((resp.status().as_u16(), tag))
+    Ok(resp)
 }
 
 /// The ETag the server reports for the file (`dir`: the folder) `pid` (no fallback).
@@ -204,8 +225,9 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         && n >= 1;
 
     let file = format!("{DIR}/.bunko-probe-Aa");
-    if !(200..300).contains(&put(b, &file, b"bunko-probe", &[]).await?) {
-        return Ok(());
+    let first = put_answer(b, &file, b"bunko-probe", &[]).await?;
+    if !first.status().is_success() {
+        return unwritten(&first);
     }
     p.writable = true;
     let Some(entry) = raw_entry(b, &file, false).await? else {
@@ -353,12 +375,13 @@ impl NameKinds {
 
 /// The files of the name probe, one of each kind. More than one letter stands before
 /// the `:` (`C:` names a drive), and the control characters are the ones servers
-/// treat differently: the first, tab, carriage return, the last, and DEL.
+/// treat differently: the first, tab, carriage return, the last, and DEL. None starts with
+/// a `.`: some servers list no such file.
 const NAMES: [&[u8]; 4] = [
-    b".bunko-probe-colon:x",
-    b".bunko-probe-back\\x",
-    b".bunko-probe-control\x01\t\r\x1f\x7fx",
-    b".bunko-probe-byte\xffx",
+    b"bunko-probe-colon:x",
+    b"bunko-probe-back\\x",
+    b"bunko-probe-control\x01\t\r\x1f\x7fx",
+    b"bunko-probe-byte\xffx",
 ];
 
 /// A name every server takes: while it does, a failure is about the odd name.

@@ -1012,12 +1012,18 @@ impl<B: Backend> Core<B> {
     /// the earlier OCR and Compiler ops in its folder (queue file v2 §6.6). The
     /// `series.json` rule leaves Status ops out: the queue file waits for it, so the
     /// two would otherwise wait for each other.
+    ///
+    /// Any op waits while the removal of the folder it writes into is held back (D19), and
+    /// `catalog.json` does not wait for such a one.
     fn deps_done(&self, op: &Op, ops: &BTreeMap<u64, Op>) -> bool {
         let others = || {
             ops.values().filter(move |o| {
                 o.id != op.id && o.durability == Durability::Deferred && o.state.live()
             })
         };
+        if self.feed.holds_back(&op.dest) {
+            return false;
+        }
         let name = last_name(&op.dest);
         match (&op.origin, name) {
             // INGEST_FACTS first (§9.4): no compile write before the adoption.
@@ -1032,7 +1038,9 @@ impl<B: Backend> Core<B> {
                     })
             }
             (Origin::Compiler, "catalog.json") if op.dest.segments().len() == 1 => {
-                !others().any(|o| crate::submissions::is_series_json(&o.dest))
+                !others().any(|o| {
+                    crate::submissions::is_series_json(&o.dest) && !self.feed.holds_back(&o.dest)
+                })
             }
             (Origin::Status, _) if is_series_queue_op(op) => {
                 let series = parent_of(&op.dest);

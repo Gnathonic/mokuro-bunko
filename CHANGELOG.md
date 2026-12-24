@@ -353,7 +353,13 @@
   is current again without a restart. The start waits up to 10 seconds for the storage
   before the web pages open. A password the WebDAV server refuses is still named as the
   problem and is not tried again: connect the library again with the right one. The same
-  goes for a MEGA session that has ended.
+  goes for a MEGA session that has ended. A server that takes a request and does not answer
+  it for 30 seconds counts as one that cannot be reached. One that is too busy to write
+  when Bunko connects is asked again what it can do.
+- **While Bunko holds back the removal of many files that went from a cloud library or a
+  library folder at once, what it has to write into their folders waits.** It is not made
+  again every few seconds, and `catalog.json` is written meanwhile. Once the folders are
+  back, those files are written.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

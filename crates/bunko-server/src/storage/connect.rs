@@ -647,6 +647,7 @@ impl ProviderOps for LiveOps {
                             allow_bunko_backend_for_tests: false,
                             state_dir: scratch.to_path_buf(),
                             disable_cas: false,
+                            probe_timeout: None,
                         },
                     )
                     .await?;

@@ -39,7 +39,9 @@
 //! indexed nodes, in a FULL_SYNC sweep or within [`FeedConfig::suspect_window`] in
 //! STEADY, or a root removed, renamed or moved, put the engine in
 //! [`EngineState::Suspect`]. The removals are stashed, not applied, until
-//! [`FeedHandle::confirm_suspect`] or two consecutive full re-lists agree on them.
+//! [`FeedHandle::confirm_suspect`] or two consecutive full re-lists agree on them. The
+//! index shows their folders until then, and what Bunko has to write there waits
+//! ([`FeedHandle::holds_back`]).
 //! A duplicate merge, by the reader or anyone, is never a catastrophe: only removals
 //! that make a library path disappear count (a trashed shadowed copy, an emptied
 //! duplicate folder count 0), and a root member that is vacated (every node in it
@@ -761,6 +763,8 @@ struct Core<B: Backend> {
     on_full: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The error the provider answers with now ([`FeedHandle::failing`]).
     failing: Arc<Mutex<Option<String>>>,
+    /// The folders among the stashed removals ([`FeedHandle::holds_back`]).
+    held_back: Arc<Mutex<HashSet<RelPath>>>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -1433,6 +1437,7 @@ impl<B: Backend> Feed<B> {
                 commit_gate: Arc::new(RwLock::new(())),
                 on_full: None,
                 failing: Arc::default(),
+                held_back: Arc::default(),
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1507,6 +1512,7 @@ impl<B: Backend> Feed<B> {
             poll: (self.core.cfg.poll_active, self.core.cfg.poll_idle),
             own: self.core.own.clone(),
             failing: self.core.failing.clone(),
+            held_back: self.core.held_back.clone(),
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1561,6 +1567,7 @@ pub struct FeedHandle {
     poll: (Duration, Duration),
     own: Arc<OwnWrites>,
     failing: Arc<Mutex<Option<String>>>,
+    held_back: Arc<Mutex<HashSet<RelPath>>>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1575,6 +1582,17 @@ impl FeedHandle {
     /// The provider's last error to the feed, until it answers again.
     pub fn failing(&self) -> Option<String> {
         self.failing.lock().clone()
+    }
+
+    /// Is `rel` in a folder whose removal is stashed ([`EngineState::Suspect`])? The index
+    /// shows the folder, and the storage has it no more: a write there could only fail.
+    pub(crate) fn holds_back(&self, rel: &RelPath) -> bool {
+        let held = self.held_back.lock();
+        !held.is_empty()
+            && (1..rel.segments().len()).any(|k| {
+                RelPath::from_segments(rel.segments()[..k].iter().cloned())
+                    .is_some_and(|dir| held.contains(&dir))
+            })
     }
 
     /// A receiver that sees every state change.
@@ -1826,10 +1844,25 @@ impl<B: Backend> Engine<B> {
         if !self.stash.is_empty() {
             self.suspect = true;
             self.next_relist = Some(Instant::now() + self.core.cfg.suspect_relist);
+            self.publish_stash();
         }
         // Hooks queued before a crash.
         self.core.drain_hooks();
         Ok(())
+    }
+
+    /// The stash has changed: tell which folders are in it. One of a name that another
+    /// folder has too (Drive) counts while it is the one a write would go into.
+    fn publish_stash(&self) {
+        let dirs: HashSet<RelPath> = {
+            let idx = self.core.index.lock();
+            let shown = |pid: &Pid| {
+                let e = idx.entry_by_pid(pid)?;
+                (e.is_dir && e.winner_pid.as_ref() == Some(pid)).then(|| idx.path_of(e.eid))?
+            };
+            self.stash.iter().filter_map(shown).collect()
+        };
+        *self.core.held_back.lock() = dirs;
     }
 
     fn publish_state(&self) {
@@ -2307,6 +2340,7 @@ impl<B: Backend> Engine<B> {
             self.prev_relist = Some(set);
             self.next_relist = Some(Instant::now() + self.core.cfg.suspect_relist);
         }
+        self.publish_stash();
         self.bypass = false;
         self.core.own.tell_all();
         self.cursor = Some(start);
@@ -2510,6 +2544,7 @@ impl<B: Backend> Engine<B> {
         // A change that was not Bunko's own write: a reader writing to the provider
         // directly, which keeps the poll cadence active (§5.3).
         let mut foreign = false;
+        let mut restashed = false;
         let (stashed, counted) = {
             let core = &self.core;
             let idx = core.index.lock();
@@ -2572,7 +2607,7 @@ impl<B: Backend> Engine<B> {
                         {
                             root_found = true;
                         }
-                        self.stash.remove(&n.pid);
+                        restashed |= self.stash.remove(&n.pid);
                         foreign |= core.apply_upsert(&idx, &tx, n, generation, &mut out)?;
                     }
                 }
@@ -2636,6 +2671,10 @@ impl<B: Backend> Engine<B> {
             }
             self.suspect = true;
             self.stash.extend(stashed);
+            restashed = true;
+        }
+        if restashed {
+            self.publish_stash();
         }
         self.core.emit(&out);
         self.core.drain_hooks();
@@ -2660,6 +2699,7 @@ impl<B: Backend> Engine<B> {
         }
         drop(gate);
         self.stash.clear();
+        self.publish_stash();
         self.suspect = false;
         self.prev_relist = None;
         self.next_relist = None;

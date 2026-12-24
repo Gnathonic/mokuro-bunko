@@ -1415,6 +1415,7 @@ fn plan_inner(lib: &LibraryConfig, layout: &StorageLayout) -> io::Result<Plan> {
                     allow_bunko_backend_for_tests: false,
                     state_dir: PathBuf::new(),
                     disable_cas: false,
+                    probe_timeout: None,
                 }),
                 account,
             })

@@ -434,6 +434,7 @@ impl Server {
             allow_bunko_backend_for_tests: true,
             state_dir: self.state.path().to_path_buf(),
             disable_cas: false,
+            probe_timeout: None,
         }
     }
 
@@ -2256,6 +2257,7 @@ async fn live_rclone_cut_listings_remove_nothing() {
         allow_bunko_backend_for_tests: false,
         state_dir: state[i].path().to_path_buf(),
         disable_cas: false,
+        probe_timeout: None,
     };
     let b = WebDavBackend::connect(cfg(0)).await.unwrap();
     eprintln!("probe: {:?}", b.probe());
@@ -3046,6 +3048,75 @@ async fn a_server_that_is_away_is_asked_what_it_can_do_when_it_is_back() {
     assert_eq!(take_log(&s).len(), 1, "the probe has run");
 }
 
+/// A server that takes requests and is too busy to write yet has not said that nobody may:
+/// the next call finds out. One that refuses is read as it is.
+#[tokio::test]
+async fn a_server_too_busy_to_write_is_asked_again() {
+    let s = Server::start().await;
+    let can = s.connect().await.probe();
+    for method in ["MKCOL", "PUT"] {
+        for status in [423, 429, 502, 503, 504] {
+            answer(&s, move |m, _| (m == method).then_some(status));
+            let b = WebDavBackend::new(s.cfg()).unwrap();
+            let e = b.locate_roots("mokuro-reader").await.unwrap_err();
+            assert!(
+                matches!(e, BErr::Transient(_) | BErr::Throttled(_)),
+                "{method} {status}: {e:?}"
+            );
+            answer(&s, |_, _| None);
+            assert_eq!(b.locate_roots("mokuro-reader").await.unwrap().len(), 1);
+            assert_eq!(b.probe(), can, "{method} {status}");
+        }
+        for status in [403, 405, 500, 507] {
+            answer(&s, move |m, _| (m == method).then_some(status));
+            let b = WebDavBackend::new(s.cfg()).unwrap();
+            assert_eq!(b.locate_roots("mokuro-reader").await.unwrap().len(), 1);
+            assert!(!b.probe().writable, "{method} {status}");
+        }
+        answer(&s, |_, _| None);
+    }
+}
+
+/// A library folder that somebody made after Bunko had looked for it: with it there, the
+/// server is asked what it can do.
+#[tokio::test]
+async fn a_folder_that_comes_later_is_probed() {
+    let s = Server::start().await;
+    let can = s.connect().await.probe();
+    let b = WebDavBackend::new(WebDavConfig {
+        folder: "mokuro-reader/Later".into(),
+        ..s.cfg()
+    })
+    .unwrap();
+    assert_eq!(b.locate_roots("Later").await, Ok(vec![]));
+    assert!(!b.probe().folder_exists);
+    s.out_of_band(|lib| std::fs::create_dir(lib.join("Later")).unwrap());
+    assert_eq!(b.locate_roots("Later").await.unwrap().len(), 1);
+    assert_eq!(b.probe(), can);
+}
+
+/// A server that takes a request and never answers it fails the call in the time the probe
+/// has.
+#[tokio::test]
+async fn a_server_that_never_answers_is_given_up_on() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let b = WebDavBackend::new(WebDavConfig {
+        url: format!("http://{}/dav/", listener.local_addr().unwrap()),
+        username: "admin".into(),
+        password: "secret".into(),
+        folder: "mokuro-reader".into(),
+        allow_http: true,
+        state_dir: tmp.path().to_path_buf(),
+        probe_timeout: Some(Duration::from_millis(50)),
+        ..Default::default()
+    })
+    .unwrap();
+    let look = tokio::time::timeout(Duration::from_secs(20), b.locate_roots("mokuro-reader"));
+    let r = look.await.expect("an answer in time");
+    assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
+}
+
 /// A password the server refuses is sent once, whatever is asked for afterwards.
 #[tokio::test]
 async fn a_refused_password_is_not_sent_again() {
@@ -3339,6 +3410,8 @@ enum Keeps {
     FolderStays,
     /// No folder can be made: the answer is this status.
     NoNewFolder(u16),
+    /// A listing leaves out every name that starts with a `.`.
+    HidesDotNames,
 }
 
 struct NameState {
@@ -3427,6 +3500,7 @@ fn name_answer(st: &mut NameState, method: &str, path: &str) -> (u16, String) {
                     continue;
                 }
                 match st.keeps {
+                    Keeps::HidesDotNames if child && k[below.len()] == b'.' => continue,
                     Keeps::BreaksListings if k.contains(&b':') => out.push_str("<<"),
                     Keeps::CutsListings if k.contains(&b':') => return (207, out),
                     Keeps::FailsListings if k.contains(&b':') => return (500, String::new()),
@@ -3589,6 +3663,7 @@ async fn a_server_that_changes_a_name_gets_no_new_one_like_it() {
         (Keeps::NotAfterColon, &[COLON]),
         (Keeps::ReplacesBytes, &[STRAY_BYTE]),
         (Keeps::BytesAsLatin1, &[STRAY_BYTE]),
+        (Keeps::HidesDotNames, &[]),
         (Keeps::BreaksListings, &all),
         (Keeps::CutsListings, &all),
         (Keeps::FailsListings, &all),
