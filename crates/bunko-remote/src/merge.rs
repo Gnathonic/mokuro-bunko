@@ -27,8 +27,9 @@
 //!   archives, a stamped layer that differs, or a file against a folder leave the
 //!   whole group in the loser as a `case-merge-blocked` conflict. A loser
 //!   `series.json` is ingested as a submission into the winner's series key, as its
-//!   facts only ([`crate::submissions`]), then trashed. A loser recreated too often
-//!   stops being merged ([`RECREATE_LIMIT`]).
+//!   facts only ([`crate::submissions`]), then trashed. Of two OCR queue files of a series
+//!   one stays, in the winner: the one readers go by ([`RemoteStore::pair_queue_files`]). A
+//!   loser recreated too often stops being merged ([`RECREATE_LIMIT`]).
 //! - **Durability:** each merge is one journal group: a `merge_group` row in
 //!   `state.sqlite` and its steps as outbox ops (origin `Admin`, `Deferred`,
 //!   `group_id`), which the outbox worker never runs. A group resumes after a crash,
@@ -113,7 +114,10 @@ use crate::backend::{BErr, Backend, OpCtx, Pid, RNode, Unlisted, UploadSource, U
 use crate::cache::{SMALL_MAX, now_ms};
 use crate::governor::{self, ApiClass};
 use crate::index::{Entry, Index, ROOT_EID, RelPath};
-use crate::names::{CONTROL_FILES, dedup_keeps_both, fold, is_folder_litter, mark, nfc, unmark};
+use crate::names::{
+    CONTROL_FILES, dedup_keeps_both, fold, is_folder_litter, is_series_queue_path, mark, nfc,
+    unmark,
+};
 use crate::outbox::{Crash, Op, OpKind, OpState, Proof, unseen_in};
 use crate::state::{Conflict, ConflictRow, random_id};
 use crate::store::{RemoteStore, Ver, berr_to_io};
@@ -2405,6 +2409,12 @@ impl<B: Backend> RemoteStore<B> {
         plan: &mut Plan,
     ) -> Result<(), Defer> {
         let vg = format!("{l}/{key}");
+        if lg.iter().any(|n| {
+            l.join(n.name.clone())
+                .is_some_and(|p| is_series_queue_path(&p))
+        }) {
+            return self.pair_queue_files(vg, wg, lg, target, w, l, plan);
+        }
         let lpath = |n: &Named| l.join(n.name.clone());
         let wpath = |n: &Named| w.join(n.name.clone());
         let block = |plan: &mut Plan, detail: String| {
@@ -2587,6 +2597,86 @@ impl<B: Backend> RemoteStore<B> {
         plan.steps.extend(moves);
         plan.submits.extend(submits);
         plan.l_trash.extend(l_trash);
+        Ok(())
+    }
+
+    /// How a queue file counts for the series folder `dir`: `None` for one no reader goes by
+    /// (another Bunko's, another series', or none at all), else its revision. Of the files
+    /// this Bunko wrote for a series, the last one says all there is to say.
+    fn queue_file_rev(&self, n: &RNode, dir: &RelPath) -> Result<Option<u64>, Defer> {
+        if n.is_dir || n.size > SMALL_MAX {
+            return Ok(None);
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&self.bytes_of(n)?).unwrap_or_default();
+        let ours = body["instance_id"].as_str() == Some(&self.core.instance_id)
+            && body["series"].as_str().map(fold) == Some(fold(last_name(dir)));
+        Ok(body["rev"].as_u64().filter(|_| ours))
+    }
+
+    /// The OCR queue file of a series, in both folders: they never block each other, as
+    /// Bunko writes them. The one readers go by stays, in the winner; the loser's goes to the
+    /// trash once it does. One that only the loser has moves in.
+    #[allow(clippy::too_many_arguments)]
+    fn pair_queue_files(
+        &self,
+        vg: String,
+        wg: &[Named],
+        lg: &[Named],
+        target: &str,
+        w: &RelPath,
+        l: &RelPath,
+        plan: &mut Plan,
+    ) -> Result<(), Defer> {
+        if w == l {
+            // Two spellings of its name in one folder: the queue file's writer removes the
+            // one that is not its own.
+            return Ok(());
+        }
+        let best =
+            |files: &[Named], dir: &RelPath| -> Result<Option<(Option<u64>, Named)>, Defer> {
+                let mut best: Option<(Option<u64>, Named)> = None;
+                for f in files {
+                    let rev = self.queue_file_rev(&f.node, dir)?;
+                    if best.as_ref().is_none_or(|(b, _)| rev > *b) {
+                        best = Some((rev, f.clone()));
+                    }
+                }
+                Ok(best)
+            };
+        let Some((l_rev, lf)) = best(lg, l)? else {
+            return Ok(());
+        };
+        let Some(lrel) = l.join(lf.name.clone()) else {
+            return Ok(());
+        };
+        let Some((w_rev, wf)) = best(wg, w)? else {
+            // Another copy in the loser waits for the next pass.
+            if let Some(dest) = w.join(lf.name.clone()) {
+                plan.steps
+                    .push(Planned::mv(&vg, &lf.node, lrel, dest, target));
+            }
+            return Ok(());
+        };
+        let Some(wrel) = w.join(wf.name.clone()) else {
+            return Ok(());
+        };
+        let mut stay = Stay::of(&wf.node, &wrel);
+        if l_rev > w_rev {
+            // The version to rely on is the one the replace makes.
+            stay.cver = None;
+            plan.steps.push(Planned {
+                kind: StepKind::Replace,
+                bytes: Some(self.bytes_of(&lf.node)?),
+                ..Planned::mv(&vg, &wf.node, lrel, wrel, target)
+            });
+        }
+        for f in lg.iter().filter(|f| f.node.pid != wf.node.pid) {
+            if let Some(rel) = l.join(f.name.clone()) {
+                plan.l_trash
+                    .push(Planned::trash(&vg, &f.node, rel, stay.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -2788,12 +2878,16 @@ impl<B: Backend> RemoteStore<B> {
         }
     }
 
-    /// A step met a block: record it, and drop the rest of its volume group.
+    /// A step met a block: record it, and drop the rest of its volume group. A series' queue
+    /// file is Bunko's own, with nothing to choose about: its steps are only dropped.
     fn block_vg(&self, gid: &str, op: &Op, detail: String) {
         let vg = extra_of(op).map(|e| e.vg).unwrap_or_default();
         let this: Vec<RelPath> = op.src.clone().into_iter().collect();
         let that = vec![op.dest.clone()];
-        if this == that {
+        let status = is_series_queue_path(&op.dest);
+        if status {
+            tracing::info!("case merge: {detail}; planned again later");
+        } else if this == that {
             // A duplicate merge's step: both copies are at one path, so there is no
             // copy to keep (a `case-merge-blocked` row would offer to trash the path).
             self.core.state.conflict_once(
@@ -2809,7 +2903,9 @@ impl<B: Backend> RemoteStore<B> {
                 detail,
             }]);
         }
-        self.group_bump(gid, "blocked");
+        if !status {
+            self.group_bump(gid, "blocked");
+        }
         let mut rest = self.live_steps(gid);
         rest.retain(|o| {
             o.id == op.id || extra_of(o).is_some_and(|e| e.vg == vg && e.step != StepKind::Finish)
@@ -2907,13 +3003,34 @@ impl<B: Backend> RemoteStore<B> {
         Ok(true)
     }
 
+    /// The series' queue file at `path`, if this Bunko wrote the version there and it is
+    /// not `judged` (pid and version), the one the plan saw: it was written since, and says
+    /// all that any older one says.
+    fn newer_queue_file(&self, path: &RelPath, judged: (&str, Option<&str>)) -> Option<RNode> {
+        if !is_series_queue_path(path) {
+            return None;
+        }
+        let n = {
+            let idx = self.core.index.lock();
+            idx.node(&idx.lookup(path)?.winner_pid?)?
+        };
+        let own = !n.is_dir && self.core.state.is_own(&n.pid, &n.cver);
+        (own && (n.pid.as_str(), Some(n.cver.as_str())) != judged).then_some(n)
+    }
+
     /// Whether the copy that stays when a step's file goes is there, now
     /// ([`Self::in_place`]), in the version that makes the other one superfluous
-    /// (`facts_in`, a `series.json` whose facts Bunko took: in any).
+    /// (`facts_in`, a `series.json` whose facts Bunko took: in any; a queue file: also in
+    /// one Bunko wrote since).
     fn stays(&self, ex: &Extra, facts_in: bool) -> Result<bool, BErr> {
         let Some(stay) = &ex.stay else {
             return Ok(false);
         };
+        let since = RelPath::parse(&stay.path).and_then(|p| {
+            let n = self.newer_queue_file(&p, (&stay.pid, stay.cver.as_deref()))?;
+            Some(Stay::of(&n, &p))
+        });
+        let stay = since.as_ref().unwrap_or(stay);
         let Some(n) = self.in_place(stay)? else {
             return Ok(false);
         };
@@ -3009,6 +3126,25 @@ impl<B: Backend> RemoteStore<B> {
             self.core.drop_op(op, false);
             return Ok(StepEnd::Done);
         };
+        if let Some(n) = self.newer_queue_file(&op.dest, (&pid, ex.cver.as_deref())) {
+            // The winner has got its own since the plan: this one goes instead.
+            let ex = Extra {
+                stay: Some(Stay::of(&n, &op.dest)),
+                ..ex.clone()
+            };
+            op.dest = src;
+            let cver = ex.cver.as_deref();
+            return self.trash_node(
+                gid,
+                op,
+                &pid,
+                cver,
+                ex.hooks,
+                false,
+                Some((&ex, false)),
+                hooks,
+            );
+        }
         let name = last_name(&op.dest).to_string();
         if op.state == OpState::Uploading
             && let Ok(Some(n)) = self.stat(&pid)
@@ -3318,6 +3454,14 @@ impl<B: Backend> RemoteStore<B> {
             return Ok(StepEnd::Done);
         };
         let base = base.as_str().to_string();
+        if self
+            .newer_queue_file(&op.dest, (&pid, Some(&base)))
+            .is_some()
+        {
+            // The winner's is the newer one by now; the loser's still goes.
+            self.core.drop_op(op, false);
+            return Ok(StepEnd::Done);
+        }
         let current = match self.stat(&pid) {
             Ok(Some(n)) if !n.trashed => n,
             Ok(_) | Err(BErr::NotFound) => {
@@ -3765,9 +3909,17 @@ impl<B: Backend> RemoteStore<B> {
 
     /// Resolve the entries of [`Self::not_aside`] and [`Self::deferred`] whose folder is gone
     /// or has another path, or is by now, like every folder above it, the only one of its name.
+    /// An entry about a series' queue file (0.8.0-beta.3 made some) is over in any case.
     fn settle_not_aside(&self) {
         for c in self.core.state.conflict_rows() {
-            if c.kind != ConflictRow::CaseMergeBlocked.as_str() || !c.this.is_empty() {
+            if c.kind != ConflictRow::CaseMergeBlocked.as_str() {
+                continue;
+            }
+            if RelPath::parse(&c.path).is_some_and(|p| is_series_queue_path(&p)) {
+                self.resolve_without_copies(&c);
+                continue;
+            }
+            if !c.this.is_empty() {
                 continue;
             }
             let stands = c.pid.as_ref().is_some_and(|pid| {

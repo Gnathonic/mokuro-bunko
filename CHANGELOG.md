@@ -93,6 +93,10 @@
   the file too, once.
 - **Different `.DS_Store`, `Thumbs.db` or `desktop.ini` files in both folders do not stop a
   merge of a cloud library's folders.** The one of the folder that stays is kept.
+- **When two spellings of a series in a cloud library are merged, one OCR queue file
+  (`.mokuro-series-queue.json`) stays,** the one readers go by, and the other goes to the
+  trash. Two of them do not hold the emptied folder back, and the storage status does not
+  ask which one to keep; such a question that is there already goes away.
 - **When the library storage refuses an upload, a move or a delete for good, Bunko keeps
   nothing of it.** The request fails, and no copy stays in the outbox and no entry among
   the storage's conflicts. What Bunko writes by itself, such as an OCR result, is still
