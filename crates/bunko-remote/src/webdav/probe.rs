@@ -475,10 +475,10 @@ async fn list_names(b: &WebDavBackend) -> Result<Vec<Vec<u8>>, BErr> {
     Ok(listed)
 }
 
-/// A status that says nothing about the name in the request: the next try may get
-/// another one. (500 is how some servers refuse a name.)
+/// A status that says nothing by itself about the name in the request: the next try may
+/// get another one. (Some servers refuse a name with 500: [`settled`] tells.)
 fn passing(status: u16) -> bool {
-    matches!(status, 401 | 408 | 423 | 429 | 502 | 503 | 504 | 507)
+    matches!(status, 401 | 408 | 423 | 429 | 500..=599)
 }
 
 /// The bytes of the last name in `href`.

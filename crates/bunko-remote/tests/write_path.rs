@@ -1312,8 +1312,9 @@ fn standby_holds_deferred_ops_and_refuses_sync_writes() {
     // WebDAV server is asked with files in the library folder), and the answer is that
     // the library is another Bunko's.
     t.fake.refuse_in_new_names("?");
-    let calls: [&dyn Fn() -> std::io::Result<()>; 5] = [
+    let calls: [&dyn Fn() -> std::io::Result<()>; 6] = [
         &|| fs::writable(t.abs("S/a?.cbz")),
+        &|| fs::takes_name(t.abs("S/a?.cbz")),
         &|| fs::write(t.abs("S/a?.cbz"), b"x"),
         &|| fs::rename(t.abs("S"), t.abs("S?")),
         &|| fs::create_dir(t.abs("S?")),

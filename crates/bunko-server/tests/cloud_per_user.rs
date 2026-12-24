@@ -693,6 +693,46 @@ async fn corrections_are_the_owners_cloud_file_and_everyone_elses_overlay() {
     );
 }
 
+/// The owner's correction is moved or copied onto another one, under a name the cloud
+/// does not take for a new file: the answer is 400, and both stay. One that keeps its name
+/// in another folder is moved there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_keeps_its_place_when_the_cloud_refuses_another_its_name() {
+    let fake = library_fake();
+    for (rel, text) in [
+        ("Series/Who*.edit.mokuro", "first"),
+        ("Series/Who*.edit-2.mokuro", "second"),
+        ("Other/Who*.edit.mokuro", "third"),
+    ] {
+        fake.reader_put(&format!("{ROOT}/{rel}"), &correction(text));
+    }
+    fake.refuse_in_new_names("*");
+    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    let first = "/mokuro-reader/Series/Who%2A.edit.mokuro";
+    let second = "/mokuro-reader/Series/Who%2A.edit-2.mokuro";
+    let third = "/mokuro-reader/Other/Who%2A.edit.mokuro";
+    for method in ["MOVE", "COPY"] {
+        let headers = [("destination", second), ("overwrite", "T")];
+        let (status, body) = e.req(Some("owner"), method, first, &headers, b"").await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, 400, "{method}: {body}");
+        for (path, text) in [(first, "first"), (second, "second")] {
+            assert_eq!(
+                e.get("owner", path).await,
+                (200, correction(text)),
+                "{method} {path}"
+            );
+        }
+        let kept = cloud_bytes(&fake, "Series/Who*.edit-2.mokuro");
+        assert_eq!(kept, Some(correction("second")), "{method}");
+    }
+    let headers = [("destination", third), ("overwrite", "T")];
+    let (status, body) = e.req(Some("owner"), "MOVE", first, &headers, b"").await;
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(e.get("owner", third).await, (200, correction("first")));
+    assert_eq!(e.get("owner", first).await.0, 404);
+}
+
 /// A volume in the cloud may have a name Windows does not take for a file. Another
 /// account's correction of it is kept on this disk under a name it does take, follows
 /// the volume, and is served and listed under the library's name.

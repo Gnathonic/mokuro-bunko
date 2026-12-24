@@ -255,21 +255,23 @@ impl<B: Backend> RemoteStore<B> {
     /// refusal (`InvalidName`: 400) leaves nothing behind. Only the last name counts,
     /// the folders above it exist; and only a new one: what the index lists keeps its
     /// name and what may be done with it.
+    ///
+    /// Nothing is asked while this Bunko does not hold the library (§9.2): on WebDAV the
+    /// answer takes a few files in it. The write is refused for that when it is made.
     pub(crate) fn check_new_name(&self, rel: &RelPath) -> io::Result<()> {
-        if self.core.index.lock().lookup(rel).is_some() {
+        if !self.core.fence_open() || self.core.index.lock().lookup(rel).is_some() {
             return Ok(());
         }
         self.check_name_anew(rel)
     }
 
     /// [`Self::check_new_name`], whatever is listed at `rel` now: another entry is about
-    /// to get this name, and the one that has it goes first.
-    ///
-    /// Nothing is asked while this Bunko does not hold the library (§9.2): on WebDAV the
-    /// answer takes a few files in it. The write is refused for that when it is made.
+    /// to get this name, and the one that has it goes first. Only while this Bunko holds
+    /// the library; a caller that removes an entry next refuses that otherwise, and does
+    /// not leave it to the write: the library may be this Bunko's by then.
     pub(crate) fn check_name_anew(&self, rel: &RelPath) -> io::Result<()> {
         let segs = rel.segments();
-        let Some(name) = segs.last().filter(|_| self.core.fence_open()) else {
+        let Some(name) = segs.last() else {
             return Ok(());
         };
         self.block_on(
@@ -644,7 +646,11 @@ impl<B: Backend> RemoteStore<B> {
         // A move to another folder keeps the name, and with it the right to it. Any other
         // is asked about, also where an entry is listed under it: that one goes first.
         if frel.segments().last() != trel.segments().last() {
-            self.check_name_anew(&trel)?;
+            if self.core.fence_open() {
+                self.check_name_anew(&trel)?;
+            } else if self.core.index.lock().lookup(&trel).is_some() {
+                return Err(self.core.fence_refusal());
+            }
         }
         let deadline = std::time::Instant::now() + BARRIER;
         let src = loop {

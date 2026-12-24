@@ -1756,8 +1756,8 @@ enum Keeps {
     FailsListings,
     /// A folder with one of these names in it is not deleted.
     FolderStays,
-    /// The library may only be read.
-    ReadOnly,
+    /// No folder can be made: the answer is this status.
+    NoNewFolder(u16),
 }
 
 struct NameState {
@@ -1811,9 +1811,11 @@ fn name_answer(st: &mut NameState, method: &str, path: &str) -> (u16, String) {
     }
     match method {
         "OPTIONS" => (200, String::new()),
-        "MKCOL" if st.keeps == Keeps::ReadOnly => (403, String::new()),
         "MKCOL" if st.tree.contains_key(&p) => (405, String::new()),
         "MKCOL" => {
+            if let Keeps::NoNewFolder(s) = st.keeps {
+                return (s, String::new());
+            }
             st.tree.insert(p, true);
             (201, String::new())
         }
@@ -2052,7 +2054,9 @@ async fn a_kind_of_name_the_server_refuses_is_refused_alone() {
 async fn a_probe_that_could_not_run_is_not_an_answer() {
     let s = NameServer::start(Keeps::All).await;
     let b = s.connect().await;
+    let error_500 = BErr::Transient("server error (500)".into());
     for (status, want) in [
+        (500, error_500.clone()),
         (503, BErr::Transient("service unavailable (503)".into())),
         (429, BErr::Throttled(None)),
         (401, BErr::AuthExpired),
@@ -2073,8 +2077,10 @@ async fn a_probe_that_could_not_run_is_not_an_answer() {
         "another program's doing"
     );
     s.log();
-    s.state.lock().keeps = Keeps::ReadOnly;
-    assert_eq!(b.accepts_name(COLON, false).await, Err(BErr::InvalidName));
+    for (status, want) in [(500, error_500), (403, BErr::InvalidName)] {
+        s.state.lock().keeps = Keeps::NoNewFolder(status);
+        assert_eq!(b.accepts_name(COLON, false).await, Err(want), "{status}");
+    }
     s.state.lock().keeps = Keeps::All;
     assert_eq!(b.accepts_name(COLON, false).await, Ok(()));
     s.log();
@@ -2083,14 +2089,20 @@ async fn a_probe_that_could_not_run_is_not_an_answer() {
 /// One failure that passes in the middle of a probe is asked again there and then.
 #[tokio::test]
 async fn a_probe_rides_out_a_failure_that_passes() {
-    let s = NameServer::start(Keeps::All).await;
-    let b = s.connect().await;
-    s.state.lock().fail_puts = [None, Some(502), None, None, None, Some(503)].into();
-    for name in [COLON, BACKSLASH, CONTROL] {
-        assert_eq!(b.accepts_name(name, false).await, Ok(()), "{name:?}");
+    for status in [500, 502] {
+        let s = NameServer::start(Keeps::All).await;
+        let b = s.connect().await;
+        s.state.lock().fail_puts = [None, Some(status), None, None, None, Some(503)].into();
+        for name in [COLON, BACKSLASH, CONTROL] {
+            assert_eq!(
+                b.accepts_name(name, false).await,
+                Ok(()),
+                "{status} {name:?}"
+            );
+        }
+        let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
+        assert_eq!(probes, 1, "{status}");
     }
-    let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
-    assert_eq!(probes, 1);
 }
 
 /// A server that takes a file with such a name and then does not delete its folder: the

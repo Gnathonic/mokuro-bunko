@@ -604,7 +604,18 @@ async fn a_put_longer_than_the_room_above_the_floor_is_507_before_its_body() {
 async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
     let fake = fake_library(FakeBackend::onedrive_like());
     fake.reader_put(&format!("{ROOT}/Series/Who?.mokuro"), b"{}");
-    for listed in ["Series/Why?.cbz", "Listed?/Who?.cbz", "From/Who?.cbz"] {
+    for listed in [
+        "Series/Why?.cbz",
+        "Listed?/Who?.cbz",
+        "From/Who?.cbz",
+        "To/Old.cbz",
+        "Deep/Sub/New?/a.cbz",
+        "To/Sub/Old.cbz",
+        "Folder/It?/a.cbz",
+        "File/It?",
+        "Both/Sub?/a.cbz",
+        "Onto/Sub?/b.cbz",
+    ] {
         fake.reader_put(&format!("{ROOT}/{listed}"), b"listed");
     }
     fake.refuse_in_new_names("?");
@@ -634,12 +645,18 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
                 .await,
         );
     }
-    // Onto a listed entry of such a name: that one is not removed for a refusal.
+    // Onto a listed entry of such a name, or with a new one of such a name inside: nothing
+    // is removed for a refusal, and nothing is made.
     for (method, from, onto) in [
         ("COPY", "Series/Vol%201.cbz", "Series/Why%3F.cbz"),
         ("MOVE", "Series/Vol%201.cbz", "Series/Why%3F.cbz"),
         ("MOVE", "Series/", "Listed%3F/"),
         ("COPY", "From/", "Listed%3F/"),
+        ("COPY", "From/", "To/"),
+        ("COPY", "Deep/", "To/"),
+        ("COPY", "Folder/", "File/"),
+        ("COPY", "File/", "Folder/"),
+        ("COPY", "From/", "Made/"),
     ] {
         let dest = format!("{}/mokuro-reader/{onto}", server.url);
         let headers = [("destination", dest.as_str()), ("overwrite", "T")];
@@ -652,9 +669,20 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
             cloud(&fake, "Series/Vol 1.cbz").is_some(),
             "{method} {onto}"
         );
-        for kept in ["Series/Why?.cbz", "Listed?/Who?.cbz"] {
-            assert!(cloud(&fake, kept).is_some(), "{method} {onto}: {kept}");
+        for kept in [
+            "Series/Why?.cbz",
+            "Listed?/Who?.cbz",
+            "To/Old.cbz",
+            "To/Sub/Old.cbz",
+            "Folder/It?/a.cbz",
+            "File/It?",
+        ] {
+            assert!(
+                cloud(&fake, kept).is_some(),
+                "{method} {from} {onto}: {kept}"
+            );
         }
+        assert!(fake.node_at(&format!("{ROOT}/Made")).is_none(), "{from}");
     }
     let entries = fake.node_at(&format!("{ROOT}/Series/Copy?.cbz"));
     assert!(entries.is_none() && cloud(&fake, "Series/Vol 1.cbz").is_some());
@@ -664,6 +692,19 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
     let named = |s: &str| s.contains('?');
     assert!(!store.outbox().iter().any(|o| named(&o.dest)));
     assert!(store.conflicts().is_empty(), "{:?}", store.conflicts());
+    // A folder that both sides have keeps its name.
+    let dest = format!("{}/mokuro-reader/Onto/", server.url);
+    let r = server
+        .dav(
+            "COPY",
+            "/mokuro-reader/Both/",
+            &[("destination", dest.as_str()), ("overwrite", "T")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert!(cloud(&fake, "Onto/Sub?/a.cbz").is_some());
+    assert!(cloud(&fake, "Onto/Sub?/b.cbz").is_none());
     let r = server
         .put(
             "/mokuro-reader/Series/Who%3F.mokuro",

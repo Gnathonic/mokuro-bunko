@@ -2271,14 +2271,21 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         }
     }
 
+    /// As [`Self::writable`], but a listed name is asked about too: the caller removes
+    /// its entry next.
+    fn takes_name(&self, p: &Path) -> io::Result<()> {
+        let rel = self.rel(p)?;
+        if self.core.fence_open() {
+            self.check_name_anew(&rel)
+        } else {
+            Err(self.core.fence_refusal())
+        }
+    }
+
     /// Room for `len` bytes above the free-space floor, after evicting the spool and
     /// the blobs: a PUT that states its length is refused (507) before its body. A
     /// length the disk could not hold above its floor even empty is refused before
     /// anything is evicted.
-    fn takes_name(&self, p: &Path) -> io::Result<()> {
-        self.check_name_anew(&self.rel(p)?)
-    }
-
     fn room_for(&self, p: &Path, len: u64) -> io::Result<()> {
         self.rel(p)?;
         if !self.core.room.never_fits(len) && self.core.room.make(len, None) {
