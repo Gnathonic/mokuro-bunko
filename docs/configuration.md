@@ -451,9 +451,13 @@ folders may be chosen depends on who chooses:
   With the CLI, disconnect the old library before changing providers.
 - **Disconnect** leaves every file in the folder where it is; only the marker says
   that this Bunko let it go.
-- **Removed files** go to the hidden `.mokuro-bunko-trash/` folder inside the
-  library, renamed to `*.bunko-trashed`, so no reader lists them. They are kept 30
-  days; until then they can be moved back by hand.
+- **Removed files.** A file that somebody else put in the folder goes to the hidden
+  `.mokuro-bunko-trash/` folder inside the library when it is deleted through Bunko. So
+  does a whole folder, with everything in it, and what a merge removes. The files there
+  are renamed to `*.bunko-trashed`, so no reader lists them, and they can be moved back
+  by hand. After 30 days Bunko deletes what lies there. A single file that Bunko itself
+  wrote does not go there but is deleted at once: an OCR file, a cover, and also a
+  volume uploaded through Bunko. A file that is replaced is overwritten.
 - **A missing folder** (an unplugged disk, a share that is down) makes the library
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a

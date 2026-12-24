@@ -359,7 +359,8 @@ guesses never locks setup). `mokuro-bunko setup` is a console wizard instead: it
 writes a fresh config file (storage, port, SSL, registration, access method,
 CORS; no OCR step) and can create the admin; it asks before overwriting an
 existing config file. `mokuro-bunko admin add-user NAME --role admin` adds an
-admin directly, also to an existing server (which then needs no setup page).
+admin directly, also to an existing server (which then needs no setup page; see
+[First Admin User](#first-admin-user) for who may join then).
 
 A container can be given its admin password when it is made, as the official
 database images take theirs: `MOKURO_ADMIN_PASSWORD` holds the password itself
@@ -1323,6 +1324,11 @@ hidden; a password given with `--password` would stay in the shell's history):
 ```bash
 mokuro-bunko admin add-user admin --role admin
 ```
+
+The first admin made this way finishes setup without the question who may join, and a config
+file that names no mode lets anyone sign up: set `registration.mode` first
+(`mokuro-bunko config set registration.mode disabled`), restart the server, then add the
+admin. The Docker images set the mode to `disabled` themselves.
 
 Every admin command works on the database of the library whose
 configuration it reads: pass the library's own `--config` (before `admin`)
