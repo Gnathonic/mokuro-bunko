@@ -2510,10 +2510,17 @@ fn a_folder_is_deleted_while_an_own_write_lands_in_it() {
 }
 
 /// A delete can wait for a write elsewhere before it is sent: the storage is asked again
-/// after the wait.
+/// after the wait. A file the feed has brought by then stops it too: whoever asked for the
+/// delete had not seen it.
 #[test]
 fn a_file_that_arrives_while_the_delete_waits_stops_it() {
-    for files in [&[("S/v1.cbz", &b"one"[..])][..], &[("S/", b"")]] {
+    let (series, empty) = ([("S/v1.cbz", &b"one"[..])], [("S/", &b""[..])]);
+    for (files, brought) in [
+        (&series, false),
+        (&empty, false),
+        (&series, true),
+        (&empty, true),
+    ] {
         let t = T::new(FakeBackend::webdav_plain(), files);
         t.wait_steady();
         let (reached, wait_reached) = std::sync::mpsc::channel::<()>();
@@ -2534,6 +2541,10 @@ fn a_file_that_arrives_while_the_delete_waits_stops_it() {
             wait_until("the first look", || t.fake.calls(FakeOp::Contents) > asked);
             std::thread::sleep(Duration::from_millis(200));
             t.fake.reader_put(&format!("{FOLDER}/S/v2.cbz"), b"new");
+            if brought {
+                t.s().feed().poll_now();
+                wait_until("the file is shown", || fs::exists(t.abs("S/v2.cbz")));
+            }
             go.send(()).unwrap();
             let e = delete.join().unwrap().unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}");

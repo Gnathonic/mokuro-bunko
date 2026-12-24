@@ -806,6 +806,7 @@ impl<B: Backend> RemoteStore<B> {
             self.block_on("remove", async move { core.holds_unseen(&pid).await })
                 .map_err(berr_to_io)
         };
+        let mut listed = None;
         if let Some(pid) = e.winner_pid.as_deref().filter(|_| e.is_dir) {
             let shown = self.core.files_under(pid);
             if unseen(pid)? {
@@ -813,13 +814,12 @@ impl<B: Backend> RemoteStore<B> {
                 // same: with it over, the answer counts. The feed can have brought what was
                 // unseen by then: only an own write is no reason to refuse.
                 self.settle(std::time::Instant::now() + BARRIER)?;
-                let brought = |(pid, cver): (&String, &String)| {
-                    !shown.contains_key(pid) && !self.core.state.is_own(pid, cver)
-                };
-                if unseen(pid)? || self.core.files_under(pid).iter().any(brought) {
+                if unseen(pid)? || self.core.brought(pid, &shown) {
                     return Err(unseen_in(&rel));
                 }
             }
+            // The op can wait for others: it compares again when it runs.
+            listed = self.core.caps.trash_is_final.then(|| Arc::new(shown));
         }
         if let Some(local) = staged {
             self.core.staging.lock().remove(&rel);
@@ -846,6 +846,7 @@ impl<B: Backend> RemoteStore<B> {
         let id = self.core.next_seq();
         let mut op = Op::new(id, kind, rel, Origin::Admin, Durability::Sync);
         op.target_pid = Some(pid);
+        op.shown = listed;
         op.state = OpState::Staged;
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;

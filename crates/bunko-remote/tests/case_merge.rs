@@ -3295,6 +3295,60 @@ fn a_folder_the_storage_does_not_rename_stays() {
     }
 }
 
+/// The entry about such a folder is there again when what it says is true again: after the
+/// storage did not describe the folders for a while, and after the other one was away.
+#[test]
+fn the_entry_about_a_folder_that_stays_comes_back() {
+    for (name, make) in all_profiles() {
+        let t = T::new(make(), &[("Kingdom/v1.cbz", b"one"), ("kingdom/", b"")]);
+        t.fake
+            .reader_put_sealed(&format!("{FOLDER}/kingdom/v3.cbz"), b"unseen");
+        t.steady();
+        let silent = Arc::new(AtomicBool::new(false));
+        let (s2, fake) = (silent.clone(), Arc::downgrade(&t.fake));
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            let e = match op {
+                FakeOp::Update => BErr::InvalidName,
+                FakeOp::Contents if s2.load(Ordering::SeqCst) => {
+                    BErr::Fatal("not described".into())
+                }
+                _ => return,
+            };
+            if let Some(f) = fake.upgrade() {
+                f.fail_next(op, e);
+            }
+        })));
+        t.policy();
+        let entry = |when: &str, says: &str| {
+            wait_until(
+                &format!("{name}, {when}: the entry"),
+                || matches!(&t.blocked()[..], [c] if c.path == "kingdom" && c.detail.contains(says)),
+            );
+        };
+        entry("at first", "did not rename it");
+        t.wait_closed();
+
+        silent.store(true, Ordering::SeqCst);
+        t.s().expire_merge_memos();
+        entry("no answer", "not described");
+        silent.store(false, Ordering::SeqCst);
+        entry("an answer again", "did not rename it");
+        t.settled(name);
+
+        t.reader_rename("Kingdom", "Another");
+        t.sync_feed();
+        wait_until(&format!("{name}: the entry goes"), || {
+            t.blocked().is_empty()
+        });
+        t.reader_rename("Another", "Kingdom");
+        t.sync_feed();
+        entry("both again", "did not rename it");
+        t.settled(name);
+        assert_eq!(t.shown(), ["Kingdom", "kingdom"], "{name}");
+        t.nothing_removed(name);
+    }
+}
+
 /// The same one level down, where the folder and its counterpart have two parents: the entry
 /// stands as long as the folder does, and goes with the other spelling of the parent.
 #[test]

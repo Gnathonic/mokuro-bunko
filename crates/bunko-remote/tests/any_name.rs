@@ -644,6 +644,37 @@ fn a_webdav_folder_with_an_unlisted_file_is_never_deleted() {
     }
 }
 
+/// A folder has taken the place of a file Bunko still shows: neither a delete of that file
+/// nor of the series takes what is in the folder along.
+#[test]
+fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
+    for series in [true, false] {
+        let dav = Dav::start();
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+        dav.put(&[b"Saga"], b"extras", b"a file");
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        dav.make(&[b"Saga"], b"extras");
+        dav.put(&[b"Saga", b"extras"], b"Vol 9.cbz", b"nine");
+        dav.state.lock().deletes.clear(); // the probe's
+        let e = match series {
+            true => fs::remove_dir_all(t.abs("Saga")),
+            false => fs::remove_file(t.abs("Saga/extras")),
+        }
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}");
+        assert_eq!(dav.state.lock().deletes, Vec::<Vec<u8>>::new());
+        assert_eq!(
+            dav.list(&[b"Saga", b"extras"]),
+            vec![(b"Vol 9.cbz".to_vec(), Some(b"nine".to_vec()))]
+        );
+        wait_until("the folder is shown", || {
+            fs::exists(t.abs("Saga/extras/Vol 9.cbz"))
+        });
+    }
+}
+
 /// A folder the server shows in its parent and then does not find itself: nothing says what
 /// is in it. Neither it nor a folder it is in is deleted, whether the index shows a file
 /// there or not.

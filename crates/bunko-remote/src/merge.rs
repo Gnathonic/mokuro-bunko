@@ -115,7 +115,7 @@ use crate::governor::{self, ApiClass};
 use crate::index::{Entry, Index, ROOT_EID, RelPath};
 use crate::names::{CONTROL_FILES, dedup_keeps_both, fold, is_folder_litter, mark, nfc, unmark};
 use crate::outbox::{Crash, Op, OpKind, OpState, Proof, unseen_in};
-use crate::state::{ConflictRow, random_id};
+use crate::state::{Conflict, ConflictRow, random_id};
 use crate::store::{RemoteStore, Ver, berr_to_io};
 
 /// After this many finished merges of one losing spelling within [`RECREATE_WINDOW`]
@@ -1488,8 +1488,20 @@ impl<B: Backend> RemoteStore<B> {
                 && c.detail.starts_with(DEFERRED)
                 && at.iter().any(|p| p.to_string() == c.path)
             {
-                self.core.state.conflict_resolve(c.id);
+                self.resolve_without_copies(&c);
             }
+        }
+    }
+
+    /// Resolve an entry that offers no copy. The folder may still be one that stays: the
+    /// next merge there runs even with the last one's plan ([`Self::unchanged_idle`] would
+    /// skip it), so that it makes the entry again.
+    fn resolve_without_copies(&self, c: &Conflict) {
+        self.core.state.conflict_resolve(c.id);
+        if let Some(path) = RelPath::parse(&c.path) {
+            let (segs, dup) = (folded(&path), Scope::dup(&path));
+            let mut memo = self.merge.memo.lock();
+            memo.retain(|s, _| !s.covers(&segs) && *s != dup);
         }
     }
 
@@ -3758,7 +3770,7 @@ impl<B: Backend> RemoteStore<B> {
             if c.kind != ConflictRow::CaseMergeBlocked.as_str() || !c.this.is_empty() {
                 continue;
             }
-            let stands = c.pid.is_some_and(|pid| {
+            let stands = c.pid.as_ref().is_some_and(|pid| {
                 let idx = self.core.index.lock();
                 // Its counterpart may be below another spelling of a folder above.
                 let up = |e: &Entry| idx.entry(e.parent?);
@@ -3766,13 +3778,13 @@ impl<B: Backend> RemoteStore<B> {
                     let twins = |parent| idx.variants(parent, &fold(&e.name)).len() > 1;
                     e.parent.is_some_and(|p| e.members > 1 || twins(p))
                 };
-                idx.entry_by_pid(&pid).is_some_and(|e| {
+                idx.entry_by_pid(pid).is_some_and(|e| {
                     idx.path_of(e.eid).is_some_and(|p| p.to_string() == c.path)
                         && std::iter::successors(Some(e), up).any(twin)
                 })
             });
             if !stands {
-                self.core.state.conflict_resolve(c.id);
+                self.resolve_without_copies(&c);
             }
         }
     }

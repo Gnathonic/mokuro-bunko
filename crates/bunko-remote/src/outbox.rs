@@ -257,6 +257,9 @@ pub(crate) struct Op {
     /// Not persisted: tries in a row while the feed failed. They do not count as
     /// `attempts`, and the pause between two of them grows with them.
     pub offline_tries: u32,
+    /// Not persisted: the files ([`Core::files_under`]) the folder this op removes for good
+    /// showed when that was asked for. Another one that is there by now stops the delete.
+    pub shown: Option<Arc<HashMap<String, String>>>,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
     pub group: Option<String>,
@@ -296,6 +299,7 @@ impl Op {
             reconcile_only: false,
             overwrites: 0,
             offline_tries: 0,
+            shown: None,
             group: None,
             extra: None,
         }
@@ -746,6 +750,7 @@ impl<B: Backend> Core<B> {
                         reconcile_only: false,
                         overwrites: 0,
                         offline_tries: 0,
+                        shown: None,
                         group,
                         extra,
                     });
@@ -1482,16 +1487,16 @@ impl<B: Backend> Core<B> {
     pub(crate) async fn holds_unseen(&self, pid: &str) -> Result<bool, BErr> {
         let mut dirs = vec![pid.to_string()];
         // Counted by the composed form: a server on macOS can give the name of a file just
-        // written back decomposed.
+        // written back decomposed. And by the kind: a folder can have taken a file's place.
         let same = |pid: &str| nfc(pid.as_bytes());
-        let mut held: HashMap<String, usize> = HashMap::new();
+        let mut held: HashMap<(String, bool), usize> = HashMap::new();
         let mut bare = true;
         {
             let idx = self.index.lock();
             let mut at = 0;
             while let Some(d) = dirs.get(at).cloned() {
                 for n in idx.nodes_under(&d) {
-                    *held.entry(same(&n.pid)).or_default() += 1;
+                    *held.entry((same(&n.pid), n.is_dir)).or_default() += 1;
                     if n.is_dir {
                         dirs.push(n.pid);
                     } else {
@@ -1524,7 +1529,7 @@ impl<B: Backend> Core<B> {
             }
             for n in listed.iter().filter(|n| !n.trashed) {
                 let id = same(&n.pid);
-                match held.get_mut(&id) {
+                match held.get_mut(&(id.clone(), n.is_dir)) {
                     Some(left) if *left > 0 => *left -= 1,
                     _ => {
                         self.feed.poll_now();
@@ -1551,6 +1556,14 @@ impl<B: Backend> Core<B> {
             }
         }
         files
+    }
+
+    /// Whether the index has a file in the folder `pid` that is not among the `shown` ones
+    /// ([`Self::files_under`]) and that Bunko did not write: the feed brought it since.
+    pub(crate) fn brought(&self, pid: &str, shown: &HashMap<String, String>) -> bool {
+        let now = self.files_under(pid);
+        now.iter()
+            .any(|(p, cver)| !shown.contains_key(p) && !self.state.is_own(p, cver))
     }
 
     /// Whether the storage lists the folder `pid` in the one it is in.
@@ -1826,6 +1839,14 @@ impl<B: Backend> Core<B> {
                     return Ok(Some(self.retry(op, e.to_string(), None)));
                 }
                 Ok(None)
+            }
+            // The folder is there and shows no file of that name: made again, the result
+            // would be refused again.
+            Err(e @ (BErr::NameConflict | BErr::PreconditionFailed | BErr::NotFound))
+                if target.is_none() && unattended(&op.origin) =>
+            {
+                let why = format!("the storage does not take a new file of this name: {e}");
+                Ok(Some(self.give_up(op, berr_to_io(BErr::Fatal(why)))))
             }
             Err(e) => Ok(self.on_error(op, e, current).await),
         }
@@ -2419,17 +2440,22 @@ impl<B: Backend> Core<B> {
             }
         }
         // Asked again: the op may have waited since its caller asked. The folder it was made
-        // for can be gone by now, and another one have its path.
+        // for can be gone by now, and another one have its path. So can a folder have a
+        // file's: what is in it would go for good.
+        let by_path = self.caps.path_ids && self.caps.trash_is_final;
         let folder = match &node {
-            Some(n) => n.is_dir,
-            None => match self.backend.stat(&pid).await {
+            Some(n) if n.is_dir || !by_path => n.is_dir,
+            _ => match self.backend.stat(&pid).await {
                 Ok(n) => n.is_some_and(|n| n.is_dir),
                 Err(BErr::NotFound) => false,
                 Err(e) => return Ok(self.on_error(op, e, None).await),
             },
         };
         if folder {
-            match self.holds_unseen(&pid).await {
+            // The index last: it can have got a file while the storage was asked.
+            let unseen = self.holds_unseen(&pid).await;
+            let brought = || op.shown.as_ref().is_some_and(|s| self.brought(&pid, s));
+            match unseen.map(|unseen| unseen || brought()) {
                 Ok(false) => {}
                 Ok(true) => {
                     self.finish(op, OpState::Discarded);

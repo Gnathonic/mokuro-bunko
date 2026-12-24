@@ -79,7 +79,7 @@
   like this in it stays, under the name `fate (not merged)`, and the series takes uploads and
   OCR. If the storage does not rename it, or does not say what is in it, the storage status
   says so. A client that deletes such a folder, or on a WebDAV server a series with such a
-  file or one Bunko does not show yet in it, gets a 409, and nothing is removed. "Keep this
+  file or one Bunko did not show yet in it, gets a 409, and nothing is removed. "Keep this
   copy" between two folders on a WebDAV server keeps to the same. Bunko can only go by what
   the storage answers.
   [What to do with such a folder](docs/configuration.md#folders-that-hold-something-bunko-cannot-list)
@@ -87,8 +87,10 @@
 - **A WebDAV server that moves or deletes only a part of a folder (207) has not done it:** the
   request fails, and Bunko shows what is where.
 - **A volume whose OCR result the library storage refuses for good,** for its name or its
-  size, fails with that reason and is read again only after growing pauses. The storage
-  status names the file once, and Bunko keeps no copy of the result.
+  size, or because something Bunko cannot list has the name already, fails with that reason
+  and is read again only after growing pauses. Bunko keeps no copy of the result. If the
+  storage refused the upload itself, and not the name beforehand, the storage status names
+  the file too, once.
 - **Different `.DS_Store`, `Thumbs.db` or `desktop.ini` files in both folders do not stop a
   merge of a cloud library's folders.** The one of the folder that stays is kept.
 - **When the library storage refuses an upload, a move or a delete for good, Bunko keeps

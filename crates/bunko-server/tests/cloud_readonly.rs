@@ -2816,6 +2816,10 @@ fn a_volume_whose_first_result_is_refused_backs_off() {
         (None, "invalid name"),
         (Some(BErr::InvalidName), "invalid name"),
         (Some(BErr::TooLarge), "too large"),
+        // Nothing listed has the name: something Bunko does not list, say.
+        (Some(BErr::NameConflict), "name already exists"),
+        (Some(BErr::PreconditionFailed), "precondition failed"),
+        (Some(BErr::NotFound), "not found"),
     ] {
         let asked = made.is_none();
         let fake = Arc::new(FakeBackend::drive_like());
