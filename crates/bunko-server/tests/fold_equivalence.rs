@@ -138,6 +138,16 @@ fn cbz(pages: usize) -> Vec<u8> {
     z.finish().unwrap().into_inner()
 }
 
+/// A `.cbz` whose only page is no picture: Bunko makes no cover for it.
+fn no_cover() -> Vec<u8> {
+    use std::io::Write as _;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    z.start_file("001.png", opts).unwrap();
+    z.write_all(b"not a picture").unwrap();
+    z.finish().unwrap().into_inner()
+}
+
 /// One server, its library local or on the fake Drive. `admin` is the account that
 /// controls everything (an editor on the local library, the admin on the cloud one);
 /// `reader` a registered account.
@@ -232,6 +242,25 @@ impl Env {
         headers: &[(&str, &str)],
         body: Vec<u8>,
     ) -> (u16, Vec<u8>) {
+        // The cover worker holds a volume's cover for the moment it looks at the volume.
+        let t0 = std::time::Instant::now();
+        loop {
+            let answer = self.send_once(user, method, path, headers, &body).await;
+            if answer.0 != 423 || t0.elapsed() > Duration::from_secs(10) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn send_once(
+        &self,
+        user: &str,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
         let mut b = Request::builder()
             .method(method)
             .uri(enc(path))
@@ -244,7 +273,7 @@ impl Env {
         let resp = self
             .app
             .clone()
-            .oneshot(b.body(Body::from(body)).unwrap())
+            .oneshot(b.body(Body::from(body.to_vec())).unwrap())
             .await
             .unwrap();
         let status = resp.status().as_u16();
@@ -281,7 +310,9 @@ impl Env {
                 !(name.ends_with(".webp") || name.ends_with(".webp.tmp"))
                     || *name == fold_name(keep)
             })
-            // What the compiler writes on its own time (a cloud library's own copies).
+            // What the compiler writes on its own time (a cloud library's own copies), and
+            // the mark of a volume without a cover.
+            .filter(|name| !name.ends_with(".nocover"))
             .filter(|name| {
                 !["series.json", ".mokuro-series-queue.json"]
                     .iter()
@@ -307,7 +338,13 @@ async fn script(cloud: bool, archives: &[&str], target: &str) -> Vec<String> {
     let at = |name: &str| format!("/mokuro-reader/S/{name}");
     let mut log = Vec::new();
     for archive in archives {
-        let (status, body) = env.send("alice", "PUT", &at(archive), &[], cbz(1)).await;
+        // Bunko's own cover would come at some moment of a script about a cover.
+        let volume = if fold_name(target).ends_with(".webp") {
+            no_cover()
+        } else {
+            cbz(1)
+        };
+        let (status, body) = env.send("alice", "PUT", &at(archive), &[], volume).await;
         assert_eq!(
             status,
             201,

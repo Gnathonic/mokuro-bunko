@@ -79,8 +79,8 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
     ));
 
     // The processor: a card computing in every format, bf16 three times faster, and a
-    // second engine worker a quarter slower (with widths changing nothing, timing noise
-    // alone could make the width search keep one).
+    // second engine worker that makes a page take three times as long (a coarse clock or a
+    // busy machine closes a gap of a quarter).
     let fake = FakePipeline::new(FakeConfig {
         engines: vec!["hayai-nova".into(), "ppocr-manga".into()],
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
@@ -90,6 +90,7 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
         ]
         .into(),
         useful_width: 1,
+        crowding: 7,
         ..Default::default()
     });
     let mut options = bunko_processor::ServeOptions::new(
