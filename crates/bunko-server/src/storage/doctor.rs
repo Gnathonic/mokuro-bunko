@@ -682,8 +682,9 @@ fn respelled(files: &[&str], name: &str) -> Option<String> {
 }
 
 /// "Series owner records merged by the rekey": the records the database's rekey to
-/// the one fold ([`bunko_db::series_owner_merges_at`], read-only) merged into a
-/// later one of the same series (`STRASSE/` and `Straße/`), one Warn row each.
+/// the one fold ([`bunko_db::series_owner_merges_at`], read-only) dropped for a later
+/// one of the same series (`STRASSE/` and `Straße/`), or together with it, one Warn row
+/// each.
 pub fn series_owner_merge_rows(database: &Path) -> Vec<Row> {
     let merges = match bunko_db::series_owner_merges_at(database) {
         Ok(m) => m,
@@ -699,17 +700,28 @@ fn merge_rows(merges: Vec<bunko_db::SeriesOwnerMerge>) -> Vec<Row> {
     merges
         .into_iter()
         .map(|m| {
+            let (outcome, hint) = if m.kept {
+                (
+                    format!("the later record is kept, {} owns both", m.latest_owner),
+                    format!(
+                        "Nothing to do if {} should keep it: the two spellings are one series, and the kept record decides who may add to it ({} keeps their own volumes either way).",
+                        m.latest_owner, m.owner
+                    ),
+                )
+            } else {
+                (
+                    "neither record is kept, the series has no owner".to_string(),
+                    "Nothing to do if the series may be shared: each account keeps its own volumes, and every uploader may add to it.".to_string(),
+                )
+            };
             row(
                 Verdict::Warn,
                 "Series owner records merged by the rekey",
                 format!(
-                    "{}/ (owned by {}) is one series with {}/ under the one filename fold: the later record is kept, {} owns both",
-                    m.folder_name, m.owner, m.kept_folder, m.kept_owner
+                    "{}/ (owned by {}) is one series with {}/ (owned by {}) under the one filename fold: {outcome}",
+                    m.folder_name, m.owner, m.latest_folder, m.latest_owner
                 ),
-                Some(format!(
-                    "Nothing to do if {} should keep it: the two spellings are one folder on every host, and the kept record decides who may add to it ({} keeps their own volumes either way).",
-                    m.kept_owner, m.owner
-                )),
+                Some(hint),
             )
         })
         .collect()
@@ -1393,19 +1405,26 @@ mod tests {
         db.record_series_folder_owner("Dr Stone", "alice").unwrap();
         drop(db);
         assert!(series_owner_merge_rows(&path).is_empty());
-        let rows = merge_rows(vec![bunko_db::SeriesOwnerMerge {
-            folder_name: "Stra\u{df}e".into(),
+        let merge = |folder: &str, latest: &str, kept| bunko_db::SeriesOwnerMerge {
+            folder_name: folder.into(),
             owner: "alice".into(),
-            kept_folder: "STRASSE".into(),
-            kept_owner: "bob".into(),
-        }]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].verdict, Verdict::Warn);
-        assert!(
-            rows[0].detail.starts_with(
-                "Stra\u{df}e/ (owned by alice) is one series with STRASSE/ under the one filename fold"
-            ),
-            "{rows:?}"
+            latest_folder: latest.into(),
+            latest_owner: "bob".into(),
+            kept,
+        };
+        let rows = merge_rows(vec![
+            merge("Stra\u{df}e", "STRASSE", true),
+            merge("Wei\u{df} Kreuz", "WEISS  KREUZ", false),
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.verdict == Verdict::Warn));
+        assert_eq!(
+            rows[0].detail,
+            "Stra\u{df}e/ (owned by alice) is one series with STRASSE/ (owned by bob) under the one filename fold: the later record is kept, bob owns both"
+        );
+        assert_eq!(
+            rows[1].detail,
+            "Wei\u{df} Kreuz/ (owned by alice) is one series with WEISS  KREUZ/ (owned by bob) under the one filename fold: neither record is kept, the series has no owner"
         );
     }
 

@@ -44,9 +44,19 @@ async fn req(
 
 /// The same as the cloud-root owner (its corrections are the physical files).
 async fn as_owner(env: &Env, method: &str, path: &str, body: &[u8]) -> Resp {
+    as_owner_with(env, method, path, &[], body).await
+}
+
+async fn as_owner_with(
+    env: &Env,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Resp {
     let mut ctx = env.ctx(Some("admin"));
     ctx.owns_cloud_root = true;
-    let (mut parts, body) = request(method, path, &[], body).into_parts();
+    let (mut parts, body) = request(method, path, headers, body).into_parts();
     env.dav.path_case().rewrite_request(&mut parts);
     env.send_ctx(ctx, Request::from_parts(parts, body)).await
 }
@@ -546,6 +556,12 @@ async fn the_owners_correction_is_saved_only_where_the_client_sees_it() {
     let put = as_owner(&env, "PUT", usual, &layer("owner")).await;
     assert_eq!(put.code(), 409, "{}", put.text());
     assert_eq!(put.json()["reason"], "case-variant");
+    // The file is this account's own: it is the one that may rename it.
+    let detail = put.json()["detail"].as_str().unwrap().to_string();
+    assert!(
+        detail.contains("Rename that file to \"V.edit.mokuro\""),
+        "{detail}"
+    );
     assert_eq!(
         std::fs::read(env.lib("S/V.EDIT.mokuro")).unwrap(),
         layer("hand")
@@ -561,6 +577,14 @@ async fn the_owners_correction_is_saved_only_where_the_client_sees_it() {
         names(&env.base.join("users/alice/edits/S")),
         ["V.edit.mokuro"]
     );
+    // Renamed as told, the owner's saves under the usual name too.
+    let headers = [("destination", dest(usual))];
+    let headers = headers.each_ref().map(|(k, v)| (*k, v.as_str()));
+    let moved = as_owner_with(&env, "MOVE", listed, &headers, b"").await;
+    assert!(matches!(moved.code(), 201 | 204), "{}", moved.text());
+    let put = as_owner(&env, "PUT", usual, &layer("renamed")).await;
+    assert_eq!(put.code(), 204, "{}", put.text());
+    assert_eq!(names(&env.lib("S")), ["V.cbz", "V.edit.mokuro"]);
 }
 
 /// An account sees its own corrections beside the library files. A name spelled

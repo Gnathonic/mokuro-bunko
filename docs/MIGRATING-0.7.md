@@ -280,9 +280,12 @@ space), so `Kingdom/`, `kingdom/`, `Straße/` and `STRASSE/` share one. Keep tha
 row, with its `folder_name` the spelling you kept and its `owner_username` the account
 that should own it (delete the row to leave the series shared, as adoption left it).
 A database from a 0.8 beta, whose rows were keyed by the lowercase name, is rekeyed at
-every start; where two rows come to share a key the later recorded is kept (Bunko made no
-second spelling of a folder that was there, so that folder is the newer one) and the other
-is reported by doctor ("Series owner records merged by the rekey"). Move each account's corrections
+every start. Where two rows come to share a key and their folder names are one name by the
+fold, the later recorded is kept (Bunko makes no second spelling of a folder that is there,
+so that folder is the newer one). Folder names that also differ in their spaces (`Weiß Kreuz/`,
+and `WEISS KREUZ/` with two spaces) are two folders, and both can be there: a row is kept only
+when both name the same account, else none, and the series is shared. Doctor reports the
+rows that went ("Series owner records merged by the rekey"). Move each account's corrections
 from `users/<u>/edits/<hidden spelling>/` to the folder in use the same way. Its
 uploader cannot fix that by uploading it again if they have only the Uploader role
 (the upload over the merged file is refused) unless an admin, editor or inviter deletes
@@ -336,7 +339,7 @@ listed as `<archive name>.edit.mokuro` (or `.edit-<n>.mokuro`), and a save of a 
 file in the shared folder itself (the `curated` layer; in a cloud library the progress
 user's own) is refused with 409 (`case-variant`) while the folder lists that file under a
 name 1.11 and 1.12 do not show, such as `V.Curated.mokuro`. The answer names the rename that
-settles it. A reader that follows rule 2 writes to the listed name and is not refused.
+settles it (for the `curated` layer an editor or admin does it). A reader that follows rule 2 writes to the listed name and is not refused.
 Otherwise released readers only see fewer files:
 
 | Listed in the folder | Bunko 0.8 (rule 2) | Mokuro Reader 1.10.0 | Mokuro Reader 1.11 and 1.12 |

@@ -695,6 +695,44 @@ async fn a_folder_joining_a_series_keeps_its_owner_only_when_it_agrees() {
     assert_eq!(env.owner("Two Words"), None);
 }
 
+/// Two folders whose names the series key joins but the filename fold does not (their
+/// spaces differ too), each recorded for its own account under an older key: once their
+/// records share the current key, neither account controls the other's volumes, and each
+/// still adds to its folder and controls its own.
+#[tokio::test]
+async fn two_accounts_folders_that_become_one_series_stay_each_ones_own() {
+    let env = Env::new();
+    let (hers, his) = ("Wei\u{df} Kreuz", "WEISS  KREUZ");
+    let vol = |folder: &str, n: u8| format!("/mokuro-reader/{folder}/Vol {n}.cbz");
+    for (user, folder) in [("alice", hers), ("bob", his)] {
+        std::fs::create_dir_all(env.lib(folder)).unwrap();
+        let r = env.put(user, &vol(folder, 1), cbz(1)).await;
+        assert_eq!(r.status, 201, "{folder}: {}", r.text());
+    }
+    env.services
+        .db
+        .with_writer_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO series_folder_owners VALUES \
+                 ('wei\u{df} kreuz', 'Wei\u{df} Kreuz', 'alice', '2026-01-01 00:00:00'), \
+                 ('weiss kreuz', 'WEISS  KREUZ', 'bob', '2026-01-02 00:00:00')",
+            )
+        })
+        .unwrap();
+    // As the next start does.
+    let database = env.services.core.config.read().storage.layout().database();
+    drop(bunko_db::Database::open(&database).unwrap());
+    assert_eq!(env.owner(hers), None);
+    for (user, own, others) in [("alice", hers, his), ("bob", his, hers)] {
+        let r = env.delete(user, &vol(others, 1)).await;
+        assert_eq!(r.status, 403, "{user}: {}", r.text());
+        let r = env.put(user, &vol(own, 2), cbz(1)).await;
+        assert_eq!(r.status, 201, "{user}: {}", r.text());
+        let r = env.delete(user, &vol(own, 2)).await;
+        assert_eq!(r.status, 204, "{user}: {}", r.text());
+    }
+}
+
 /// A series folder's owner is found by the folder a request reaches, however it spells
 /// it: `STRASSE/` reaches `Straße/` on every host, though their series keys
 /// (`fold_series_title_key`) differ. (The request path takes the listed spelling before
@@ -1088,6 +1126,9 @@ async fn the_curated_layer_is_saved_only_where_the_client_sees_it() {
         std::fs::write(env.lib(&format!("{folder}/{stray}")), b"{\"by\":1}").unwrap();
         let r = env.put("alice", &at(archive), cbz(1)).await;
         assert_eq!(r.status, 201, "{stray:?}: {}", r.text());
+        // An uploader may publish, but not rename: the answer says who can.
+        let r = env.mv("alice", &at(stray), &at(usual)).await;
+        assert_eq!(r.status, 403, "{stray:?}: {}", r.text());
         for user in ["alice", "editor"] {
             let r = env.put(user, &at(usual), body.clone()).await;
             assert_eq!(r.status, 409, "{user} beside {stray:?}: {}", r.text());
@@ -1096,7 +1137,10 @@ async fn the_curated_layer_is_saved_only_where_the_client_sees_it() {
             assert_eq!(verdict["retry"], false);
             let detail = verdict["detail"].as_str().unwrap();
             assert!(
-                detail.contains(&format!("{stray:?}")) && detail.contains(&format!("{usual:?}")),
+                detail.contains(&format!("{stray:?}"))
+                    && detail.contains(&format!(
+                        "An editor or admin can rename that file to {usual:?}"
+                    )),
                 "{detail}"
             );
         }

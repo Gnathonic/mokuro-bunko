@@ -87,10 +87,18 @@ pub fn build_volume_manifest(
     volume: &str,
     layer_order: &[String],
 ) -> Option<JsonObject> {
-    let entries: HashMap<String, PathBuf> = fsutil::list_dir_reachable(series_dir)
-        .ok()?
-        .into_iter()
+    let mut entries: HashMap<String, PathBuf> =
+        fsutil::list_dir(series_dir).ok()?.into_iter().collect();
+    let losers = fsutil::case_losers(series_dir, entries.keys().map(String::as_str));
+    // What rule 2 reads (as the catalog index, `scan_dir`): the names a request reaches,
+    // and every shadowed archive, whose own files are never the volume's.
+    let mut listed: Vec<String> = entries
+        .keys()
+        .filter(|n| !losers.contains(*n) || cbz_stem(n).is_some())
+        .cloned()
         .collect();
+    listed.sort_unstable();
+    entries.retain(|n, _| !losers.contains(n));
     // The archive in any spelling (`kingdom/v` for `Kingdom/V.CBZ`): one name is one
     // entry on every host. Its listed stem is what its files are matched by.
     let wanted = format!("{volume}.cbz");
@@ -108,8 +116,7 @@ pub fn build_volume_manifest(
     // Rule 2 over the listing: the primary, the cover and the layers in any spelling
     // (`V.MOKURO`, `v.webp`, `V.GCV.mokuro`) are the volume's; one listed as `.mokuro`
     // and as `.mokuro.gz` is its plain file.
-    let mut names: Vec<&str> = entries.keys().map(String::as_str).collect();
-    names.sort_unstable();
+    let names: Vec<&str> = listed.iter().map(String::as_str).collect();
     let volume_files = Folder::new(&names).volume_files(&archive_name);
     let mut plain_ocr: Option<&str> = None;
     let mut gz_ocr: Option<&str> = None;
@@ -332,6 +339,44 @@ mod tests {
                 ("hayai", url("stra\u{df}e.hayai.MOKURO.GZ").as_str()),
             ]
         );
+    }
+
+    /// The files of an archive that another spelling of its name hides stay its own, as
+    /// the catalog index and a request read them: the volume that hides it lists none of
+    /// them. (Two archives there only on a case-sensitive disk.)
+    #[test]
+    fn a_hidden_archives_files_are_in_no_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for name in [
+            "V.cbz",
+            "v.cbz",
+            "v.mokuro",
+            "v.webp",
+            "v.gcv.mokuro",
+            "V.hayai.mokuro",
+        ] {
+            fs::write(d.join(name), b"{}").unwrap();
+        }
+        if fs::read_dir(d).unwrap().count() < 6 {
+            return;
+        }
+        let m = build_volume_manifest(d, "S", "V", &[]).expect("found");
+        let Some(JsonValue::Array(layers)) = m.get("layers") else {
+            panic!("{:?}", m.get("layers"));
+        };
+        let ids: Vec<_> = layers
+            .iter()
+            .map(|l| l.as_object().unwrap().get("id").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["hayai"]);
+        for key in ["ocr", "cover"] {
+            assert!(
+                matches!(m.get(key), Some(JsonValue::Null)),
+                "{key}: {:?}",
+                m.get(key)
+            );
+        }
     }
 
     #[test]

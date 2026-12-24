@@ -24,7 +24,7 @@ use crate::upload::{self, Rejection, Staging, Stored};
 use crate::{Inner, paths};
 use bunko_core::Role;
 use bunko_core::reader_tree::{self, HistoryShape};
-use bunko_core::sidecar_names::{Suffix, suffix_of};
+use bunko_core::sidecar_names::{LayerClass, Suffix, layer_class, split_layer, suffix_of};
 
 enum PutError {
     /// The writer's own verdict (truncated, corrupted-in-transit, archive-*, disk-full,
@@ -213,13 +213,25 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
             .into());
         }
         Some(Err(LayerRefusal::Respell { listed, to })) => {
+            // The curated layer is everyone's, and an account that may publish it need not
+            // be one that may rename files; a correction is the caller's own.
+            let curated =
+                split_layer(&to).is_some_and(|(_, id, _)| layer_class(&id) == LayerClass::Curated);
+            let settle = if curated {
+                format!(
+                    "An editor or admin can rename that file to {to:?}; they can be saved \
+                     again after that."
+                )
+            } else {
+                format!("Rename that file to {to:?}, then save them again.")
+            };
             return Err(Rejection::new(
                 409,
                 "case-variant",
                 format!(
                     "The folder lists this file as {listed:?}, a name Mokuro Reader up to 1.12 \
                      does not show with the volume: nobody using it would see these \
-                     corrections. Rename that file to {to:?}, then save them again."
+                     corrections. {settle}"
                 ),
                 false,
             )

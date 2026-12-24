@@ -53,13 +53,16 @@
   No file is renamed or moved for this, but for a `V.EDIT.mokuro` in a library on the
   server's disk: like `V.edit.mokuro`, it goes to the account that last wrote it. For such a
   library `mokuro-bunko doctor` lists the files concerned. Two series folders that this rule
-  makes one (`Straße/` and `STRASSE/`) have one owner, the one recorded last; `doctor`
-  names the other. More in [the migration page](docs/MIGRATING-0.7.md).
+  makes one (`Straße/` and `STRASSE/`) have one owner, the one recorded last. If their
+  names also differ in spaces and each has its own owner, the series is shared: nobody
+  owns it, and each account keeps control of its own volumes. `doctor` names the records
+  that went. More in [the migration page](docs/MIGRATING-0.7.md).
 - **An account's own correction is always listed as `<volume>.edit.mokuro`,** the name
   every Mokuro Reader shows, whatever else the folder holds. Shared corrections
   (`V.curated.mokuro`) are one file for everyone: if the folder has it under a name that
   Mokuro Reader up to 1.12 does not show (`V.Curated.mokuro`), a save under the usual
-  name is refused (409, `case-variant`), and the answer says which rename helps.
+  name is refused (409, `case-variant`), and the answer says which rename helps and who
+  can do it.
 - **The check for damaged OCR files at the start** also looks at names in capitals
   (`V.MOKURO`), and keeps a file that starts with a byte order mark.
 - **The `ambiguous-name` refusals are gone.** One kind of new name is still refused (409,
