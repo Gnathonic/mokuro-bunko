@@ -1312,7 +1312,7 @@ impl<B: Backend> Core<B> {
         // An OCR result that only this machine could not read back is worth keeping.
         let refused = || e.get_ref().is_some_and(|e| e.is::<BErr>());
         let remade = match op.origin {
-            Origin::Thumbs => true,
+            Origin::Thumbs | Origin::Compiler | Origin::Status => true,
             _ => unattended(&op.origin) && (op.durability == Durability::Sync || refused()),
         };
         if !op.reconcile_only && (op.durability == Durability::Sync || remade) {
@@ -2220,7 +2220,7 @@ impl<B: Backend> Core<B> {
         if op.series_compile() {
             self.state.resolve_series_create_races(&rel.to_string());
         }
-        if unattended(&op.origin) || op.origin == Origin::Thumbs {
+        if !matches!(op.origin, Origin::Dav { .. } | Origin::Admin) {
             // Refused before ([`Self::give_up`]), and taken now.
             let refused = [ConflictRow::FailedOp];
             self.state
@@ -3026,6 +3026,21 @@ impl<B: Backend> Core<B> {
                 // for a pending write of the file, deletes it.
                 let _ = self.index.lock().clear_pending(&op.op_id());
                 op.state = OpState::Superseded;
+                self.drop_op(&op, false);
+                continue;
+            }
+            if (op.origin == Origin::Status
+                && matches!(op.state, OpState::Failed | OpState::Conflict))
+                || (op.series_compile() && op.state == OpState::Failed)
+            {
+                // Bunko makes these files again by itself: an old write that ended badly
+                // tells nobody anything, and nobody could clear it. (What became of a
+                // `series.json` in CONFLICT is still asked, so its entry stays.)
+                let kinds: &[ConflictRow] = match op.origin {
+                    Origin::Status => &[ConflictRow::FailedOp, ConflictRow::LostWrite],
+                    _ => &[ConflictRow::FailedOp],
+                };
+                self.state.conflicts_resolve_at(kinds, &op.dest.to_string());
                 self.drop_op(&op, false);
                 continue;
             }

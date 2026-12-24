@@ -34,6 +34,8 @@ pub(crate) struct Req {
     pub uri: Uri,
     pub ctx: DavContext,
     pub if_header: Option<IfHeader>,
+    /// What it keeps while it waits for its write locks ([`write::answer`]).
+    pub turn: Arc<parking_lot::Mutex<write::Turn>>,
 }
 
 impl Req {
@@ -118,14 +120,9 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
         uri: parts.uri,
         ctx,
         if_header,
+        turn: Arc::default(),
     };
-    if let Some(resp) = per_user_spelled_otherwise(&inner, &r).await {
-        return resp;
-    }
-    if let Some(resp) = frozen_refusal(&inner, &r).await {
-        return resp;
-    }
-    if let Some(resp) = name_refusal(&inner, &r).await {
+    if let Some(resp) = refusal(&inner, &r).await {
         return resp;
     }
     let result = match r.method.as_str() {
@@ -133,10 +130,7 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
         "PROPFIND" => read::propfind(&inner, &r, body).await,
         "GET" | "HEAD" => read::get(&inner, &r).await,
         "PUT" => return put::put(&inner, &r, body).await,
-        "DELETE" => write::delete(&inner, &r).await,
-        "MKCOL" => write::mkcol(&inner, &r).await,
-        "COPY" => write::copy_move(&inner, &r, false).await,
-        "MOVE" => write::copy_move(&inner, &r, true).await,
+        "DELETE" | "MKCOL" | "COPY" | "MOVE" => write::answer(&inner, &r).await,
         "LOCK" => lock::lock(&inner, &r, body).await,
         "UNLOCK" => lock::unlock(&inner, &r).await,
         "PROPPATCH" => lock::proppatch(&inner, &r, body).await,
@@ -165,6 +159,17 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
             e.into_response_for(r.ctx.role)
         }
     }
+}
+
+/// The refusals that come before any method.
+async fn refusal(inner: &Arc<Inner>, r: &Req) -> Option<Resp> {
+    if let Some(resp) = per_user_spelled_otherwise(inner, r).await {
+        return Some(resp);
+    }
+    if let Some(resp) = frozen_refusal(inner, r).await {
+        return Some(resp);
+    }
+    name_refusal(inner, r).await
 }
 
 /// A 5xx answer is the server's (or the library storage's) failure, so it is logged:

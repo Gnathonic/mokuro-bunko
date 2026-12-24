@@ -831,8 +831,13 @@ async fn a_server_that_wants_final_slashes_is_probed_like_any_other() {
             let b = WebDavBackend::connect(s.cfg()).await;
             let b = b.unwrap_or_else(|e| panic!("{server}, a folder left {left}: {e:?}"));
             assert_eq!(b.probe(), plain, "{server}, a folder left {left}");
-            // Asks which names the server keeps, in a folder of its own.
-            assert_eq!(b.accepts_name("Icon␛013", false).await, Ok(()), "{server}");
+            // Asks which names the server keeps, in a folder of its own. A disk of Windows
+            // has none with a control character.
+            let kept = match cfg!(windows) {
+                true => Err(BErr::InvalidName),
+                false => Ok(()),
+            };
+            assert_eq!(b.accepts_name("Icon␛013", false).await, kept, "{server}");
             assert_eq!(dotfiles(&s.lib), Vec::<String>::new(), "{server}");
         }
     }
@@ -888,7 +893,14 @@ async fn a_403_for_a_name_no_disk_holds_is_about_the_name() {
     })
     .await
     .unwrap();
-    answer(&s, |m, _| (m == "MOVE").then_some(403));
+    // The disk under this server may count letters and take the name.
+    let too_long = |path: &str| {
+        let name = path.rsplit('/').next().unwrap();
+        percent_encoding::percent_decode_str(name).count() > 255
+    };
+    answer(&s, move |m, path| {
+        (m == "MOVE" || m == "PUT" && too_long(path)).then_some(403)
+    });
     let tmp = tempfile::tempdir().unwrap();
     let write = async |name: &str| upload(&b, new_in("series", name), tmp.path(), b"x").await;
     let long = format!("{}.mokuro", "巻".repeat(83));

@@ -190,8 +190,9 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
     Bunko cannot list has the name already, fails with that reason and is read again only
     after growing pauses. Bunko keeps no copy of the result.
   - The storage status still names what Bunko writes by itself and the storage refused
-    during the upload, each file once, however often it is made again. If the storage does
-    not take the name at all, the failed volume says so; for a cover, only the log does.
+    during the upload, each file once, however often it is made again. The entry goes once
+    the storage takes the file. If the storage does not take the name at all, the failed
+    volume says so; for a cover, only the log does.
 - **When the library storage fails a request, the answer says what kind of failure it is,**
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
@@ -350,6 +351,19 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
     shows its own files only. Files put back there from a backup are listed, also when they
     look to the storage as they did before. So is what Bunko renamed and somebody else put
     back under its old name.
+- **A library folder that is suddenly empty counts as away,** as one whose disk or share is
+  not mounted: the library is offline, and nothing is removed or written until its files
+  are back. If you emptied the folder on purpose, put any file into it, or disconnect the
+  library.
+- **Deleting, moving or renaming a volume or a series no longer fails because Bunko is
+  writing beside it at that moment,** such as a cover or an OCR result. A `DELETE`, `MOVE`,
+  `COPY` or `MKCOL` waits up to five seconds for a write to the same file or folder and is
+  then answered by what is there. When that write takes longer, or a volume or another file
+  was uploaded or replaced meanwhile that the request would remove, the answer is 423 as
+  before and nothing is changed. The text and cover of a volume, and its corrections when
+  the volume goes, are deleted also when they are newer. A `COPY` of a folder keeps other
+  writes out of its destination until it is done.
+- **A folder is not copied or moved onto a folder it is in** (403).
 - **What Bunko made for something you deleted is not kept.** When a volume is deleted while
   its OCR result is being saved, the result goes, also when another volume has the name by
   then. An OCR result or a cover that still waited for a deleted folder is not sent into a
@@ -380,12 +394,12 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
 - **When an OCR file can be read again, its text appears,** also when the file's size and
   date are the same.
 - **In a library on the server's disk, a series folder the server may not write no longer
-  makes it walk the whole library every few seconds for good.** Bunko now waits longer after each failed try, up to the
-  regular rescan, and logs each kind of failure once with the reason, then again every
-  6 hours while it lasts. A library root it cannot read is still tried every few
-  seconds, and logged the same way. Repairs Bunko cannot see, such as fixed permissions,
-  freed disk space or a file another program let go of, can take up to 6 hours to be
-  noticed: restart the server to have the folder tried at once.
+  makes it walk the whole library every few seconds for good.** Bunko now waits longer after
+  each failed try, up to the regular rescan, and logs each kind of failure once with the
+  reason, then again every 6 hours while it lasts. A library root it cannot read is still
+  tried every few seconds, and logged the same way. Repairs Bunko cannot see, such as fixed
+  permissions, freed disk space or a file another program let go of, can take up to 6 hours
+  to be noticed: restart the server to have the folder tried at once.
 - **A client that goes silent no longer holds on to the server.** A request whose body
   stops arriving is ended after two minutes, and a processor then sends its result again.
   A response that nobody reads is let go after ten minutes in which nothing more could be

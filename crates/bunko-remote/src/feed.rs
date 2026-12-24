@@ -2313,7 +2313,11 @@ impl<B: Backend> Engine<B> {
                 .partition(|p| fstate.keep_on_sweep(p));
             // Unplaced leftovers (children of a removed folder) leave silently, and so
             // does a stale copy whose path another node keeps.
-            let visible = idx.visible_loss(&stale.iter().cloned().collect());
+            // What the sweep keeps for now is missing too, and the next look for changes
+            // removes it: the two together are one loss.
+            let counted = if stale.is_empty() { &[][..] } else { &kept[..] };
+            let missing = stale.iter().chain(counted).cloned().collect();
+            let visible = idx.visible_loss(&missing);
             (stale, kept, visible, idx.node_count())
         };
         let mut set: BTreeSet<Pid> = stale.iter().cloned().collect();

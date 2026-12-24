@@ -1562,7 +1562,7 @@ impl Connector {
         }
         let ours = our_instances(&self.0.cloud_dir);
         let scratch = self.scratch_dir();
-        let (_, mut check) = self
+        let (account, mut check) = self
             .0
             .ops
             .inspect(backend, &auth, &folder, true, &scratch, (&ours).into())
@@ -1573,6 +1573,11 @@ impl Connector {
                 }
                 (e, _) => e.to_string(),
             })?;
+        if check.created && backend == LibraryBackend::Folder {
+            let id = store_id(super::folder::PROVIDER, "", &account.id, &folder);
+            bunko_remote::folder::made_anew(&self.0.cloud_dir.join(id))
+                .map_err(|e| format!("Bunko's record of the old folder cannot be removed: {e}"))?;
+        }
         if let Some(p) = pairing.as_deref() {
             check.pairing_advice(p);
         }

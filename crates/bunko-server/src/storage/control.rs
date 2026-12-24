@@ -691,7 +691,8 @@ pub fn storage_problems(
             "warn",
             "The library folder cannot be reached: Bunko keeps retrying".into(),
             Some(format!(
-                "Is the drive or network share connected? Bunko looks at {path}."
+                "Is the drive or network share connected? Bunko looks at {path}. If you \
+                 emptied that folder on purpose, put any file into it."
             )),
         ),
         Health::Offline => push(

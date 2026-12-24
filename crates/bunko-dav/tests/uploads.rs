@@ -412,6 +412,7 @@ async fn a_get_during_an_upload_sees_the_old_file_and_writes_conflict() {
         old
     );
     // Concurrent writers of the same path (or its folder) get 423.
+    env.dav.write_locks().set_wait(Duration::ZERO);
     let r = env
         .req(Some("uploader"), "PUT", TARGET, &[], &cbz_bytes(1))
         .await;
