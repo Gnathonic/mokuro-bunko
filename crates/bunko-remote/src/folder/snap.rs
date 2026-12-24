@@ -27,6 +27,30 @@ pub(crate) struct SnapFile {
     pub base: Generation,
     /// The generation the last `changes` call returned, until the caller uses it.
     pub next: Option<Generation>,
+    /// The folder held something when it was last there ([`SnapFile::held`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<bool>,
+}
+
+impl SnapFile {
+    fn newest(&self) -> &Generation {
+        self.next.as_ref().unwrap_or(&self.base)
+    }
+
+    /// The newest listing shows more than the folder itself.
+    pub(crate) fn holds_something(&self) -> bool {
+        self.newest().entries.keys().any(|p| !p.is_empty())
+    }
+
+    /// Did the folder hold something when it was last there? A listing without the folder
+    /// itself was made while that was gone and says nothing: then as `before`.
+    pub(crate) fn held(&self, before: bool) -> bool {
+        if self.newest().entries.contains_key("") {
+            self.holds_something()
+        } else {
+            before
+        }
+    }
 }
 
 pub(crate) fn load(state_dir: &Path) -> Option<SnapFile> {

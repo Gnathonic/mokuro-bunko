@@ -1012,6 +1012,11 @@ async fn an_upgrade_result_is_discarded_with_the_archive_it_was_read_from() {
 async fn a_volume_is_not_deleted_while_its_new_ocr_is_put_in_place() {
     let env = Env::without_scheduler();
     env.volume_on_disk("A", LEGACY);
+    // Its locks stay held until these requests are answered.
+    env.services
+        .dav
+        .write_locks()
+        .set_wait(std::time::Duration::ZERO);
     let (app, handle) = (env.app.clone(), tokio::runtime::Handle::current());
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let answers = seen.clone();
