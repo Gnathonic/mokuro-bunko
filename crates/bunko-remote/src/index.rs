@@ -32,7 +32,7 @@ use crate::names::{CONTROL_FILES, effective_mtime_ns, fold, fold_path_pid, is_sa
 pub const ROOT_EID: i64 = 1;
 
 const KIND_FILE: i64 = 0;
-const KIND_DIR: i64 = 1;
+pub(crate) const KIND_DIR: i64 = 1;
 const ROLE_WINNER: i64 = 0;
 const ROLE_MEMBER: i64 = 1;
 const ROLE_SHADOWED: i64 = 2;

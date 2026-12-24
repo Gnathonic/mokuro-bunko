@@ -327,6 +327,10 @@
 - **A file whose name a WebDAV server takes for another file's no longer holds up the
   library once it is gone.** Nextcloud does this with a name whose bytes are not UTF-8.
   Bunko goes on showing what changes on the server.
+- **A file or folder that Bunko wrote to a WebDAV server or into a library folder is no
+  longer listed once somebody else removed it there,** however soon that was, and also when
+  Bunko was not running. An entry left from before goes at the next start. Bunko asks the
+  storage first: what is still there stays listed.
 - **On a WebDAV server that marks a file's version as weak for its first second (Apache),
   Bunko goes on knowing the files it wrote.** It does not take them for somebody else's,
   does not write a series' OCR queue file again for it, and removes its copy of what it

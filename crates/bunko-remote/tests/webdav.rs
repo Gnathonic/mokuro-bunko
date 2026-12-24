@@ -24,7 +24,7 @@ use bunko_remote::webdav::{
     BUNKO_BACKEND_REFUSED, PutEtag, WebDavBackend, WebDavConfig, snapshot_path,
 };
 use bunko_remote::{
-    BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, Unlisted, UploadSource,
+    BErr, Backend, ChangeItem, ChangePage, Cursor, Held, OpCtx, RNode, Unlisted, UploadSource,
     UploadTarget,
 };
 use http::{Request, Response};
@@ -1812,6 +1812,131 @@ async fn an_answer_about_another_entry_does_not_keep_a_removed_one() {
     assert_eq!(split(&items).1, gone);
 }
 
+fn held(pid: &str, version: &str, is_dir: bool) -> Held {
+    Held {
+        pid: pid.into(),
+        version: version.into(),
+        is_dir,
+    }
+}
+
+/// What the index holds is missed although no listing has shown it: it is asked for at the
+/// top of each missing subtree, reported until the caller moves on, and then forgotten.
+/// Also where the folders above it look unchanged by their ETags.
+async fn check_what_the_index_holds_is_missed(s: &Server) {
+    let b = s.connect().await;
+    b.locate_roots("mokuro-reader").await.unwrap();
+    let c1 = b.start_cursor().await.unwrap();
+    let there = b.stat("series/vol1.cbz").await.unwrap().unwrap();
+    b.held(vec![
+        held("series", "an older one", true),
+        held("series/vol1.cbz", &there.version, false),
+        held("Other/a/new.mokuro", "v1", false),
+        held("Made", "v1", true),
+        held("Made/Sub", "v1", true),
+        held("Made/Sub/1.cbz", "v1", false),
+        held("Made/.1.cbz.bunko-op1.tmp", "v1", false),
+    ]);
+    let want = |items: &[ChangeItem]| {
+        let (up, gone) = split(items);
+        assert!(!up.iter().any(|p| p.contains('.')), "{up:?}");
+        let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+        assert_eq!(
+            gone,
+            ["Made", "Made/Sub", "Made/Sub/1.cbz", "Other/a/new.mokuro"]
+        );
+        let at = |p: &str| {
+            items
+                .iter()
+                .position(|i| matches!(i, ChangeItem::Removed { pid } if pid == p))
+        };
+        assert!(at("Made/Sub/1.cbz") < at("Made/Sub") && at("Made/Sub") < at("Made"));
+    };
+    take_log(s);
+    let (items, _) = page(b.changes(&c1).await.unwrap());
+    want(&items);
+    let mut asked = stats(s);
+    asked.retain(|p| p.contains("Made") || p.contains('.'));
+    assert_eq!(asked, ["Made/", "Other/a/new.mokuro"]);
+    // The page was lost on its way.
+    let (items, c2) = page(b.changes(&c1).await.unwrap());
+    want(&items);
+    let (items, _) = page(b.changes(&c2).await.unwrap());
+    assert!(items.is_empty(), "{items:?}");
+}
+
+#[tokio::test]
+async fn what_the_index_holds_is_missed_depth_infinity() {
+    check_what_the_index_holds_is_missed(&Server::start().await).await;
+}
+
+#[tokio::test]
+async fn what_the_index_holds_is_missed_depth_one() {
+    let s = Server::start().await;
+    s.flags.refuse_infinity.store(true, Ordering::SeqCst);
+    check_what_the_index_holds_is_missed(&s).await;
+}
+
+#[tokio::test]
+async fn what_the_index_holds_is_missed_propagating_etags() {
+    let s = Server::start().await;
+    s.flags.refuse_infinity.store(true, Ordering::SeqCst);
+    s.flags.propagate.store(true, Ordering::SeqCst);
+    check_what_the_index_holds_is_missed(&s).await;
+}
+
+/// A name the server answers for but never lists says nothing about the listing: other
+/// changes come through, and it stays until it is gone. (bunko-dav hides a series' queue
+/// file.)
+#[tokio::test]
+async fn a_name_the_server_hides_is_not_missed_until_it_is_gone() {
+    const HIDDEN: &str = "series/.mokuro-series-queue.json";
+    let s = Server::start().await;
+    let b = s.connect().await;
+    b.locate_roots("mokuro-reader").await.unwrap();
+    let c1 = b.start_cursor().await.unwrap();
+    s.out_of_band(|lib| {
+        std::fs::write(lib.join(HIDDEN), b"{}").unwrap();
+        std::fs::write(lib.join("series/vol2.cbz"), b"two").unwrap();
+    });
+    b.held(vec![held(HIDDEN, "v1", false)]);
+    let (items, c2) = page(b.changes(&c1).await.unwrap());
+    let (up, gone) = split(&items);
+    assert!(
+        up.contains("series/vol2.cbz") && !up.contains(HIDDEN),
+        "{up:?}"
+    );
+    assert!(gone.is_empty(), "{gone:?}");
+    s.out_of_band(|lib| std::fs::remove_file(lib.join(HIDDEN)).unwrap());
+    b.held(vec![held(HIDDEN, "v1", false)]);
+    let (items, _) = page(b.changes(&c2).await.unwrap());
+    assert_eq!(split(&items).1, BTreeSet::from([HIDDEN.to_string()]));
+}
+
+/// The index has a file in another version than the last listing: the listing's is brought,
+/// also when it is the old one again. A listing that leaves the file out is still one cut
+/// short.
+#[tokio::test]
+async fn a_file_the_index_has_in_another_version_is_brought_again() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    b.locate_roots("mokuro-reader").await.unwrap();
+    let c1 = b.start_cursor().await.unwrap();
+    b.held(vec![held("series/vol1.cbz", "another", false)]);
+    cut(&s, "series/vol1.cbz", "", usize::MAX);
+    let err = b.changes(&c1).await.err();
+    assert!(
+        matches!(&err, Some(BErr::Transient(m)) if m.contains("cut a listing short")),
+        "{err:?}"
+    );
+    *s.flags.cut.lock() = None;
+    let (items, c2) = page(b.changes(&c1).await.unwrap());
+    let one = BTreeSet::from(["series/vol1.cbz".to_string()]);
+    assert_eq!(split(&items), (one, BTreeSet::new()));
+    let (items, _) = page(b.changes(&c2).await.unwrap());
+    assert!(items.is_empty(), "{items:?}");
+}
+
 /// rclone's `serve webdav` (Go's `x/net/webdav`) cuts a listing short when an entry
 /// vanishes between its readdir and its stat, and the driver's own staged uploads
 /// (PUT to a temporary name, MOVE into place) make exactly that happen. While one
@@ -2428,6 +2553,66 @@ fn a_full_listing_goes_on_past_an_answer_about_another_entry() {
     r.restart(62);
     r.wait_gone("series/vol1.mokuro");
     assert!(bunko_store::fs::metadata(r.root.join("series/vol1.cbz")).is_ok());
+}
+
+/// What Bunko wrote goes from the index when it goes from the server, also when that
+/// happens before a listing has shown it.
+#[test]
+fn a_file_bunko_wrote_is_missed_before_any_listing_showed_it() {
+    use bunko_store::{Durability, Origin, fs};
+    let mut r = StoreRig::start(65);
+    let ocr = || Origin::Ocr {
+        claim: "v1".to_string(),
+    };
+    let there = |r: &StoreRig, rel: &str| fs::metadata(r.root.join(rel)).is_ok();
+    for rel in ["series/new.mokuro", "series/kept.mokuro"] {
+        r.write(rel, ocr(), Durability::Sync).unwrap();
+    }
+    fs::create_dir(r.root.join("Made")).unwrap();
+    r.write("Made/1.mokuro", ocr(), Durability::Sync).unwrap();
+    // Moved with what is in it.
+    fs::rename(r.root.join("Other"), r.root.join("Moved")).unwrap();
+    assert!(there(&r, "Moved/a/b.txt"));
+    r.s.out_of_band(|lib| {
+        std::fs::remove_file(lib.join("series/new.mokuro")).unwrap();
+        std::fs::remove_dir_all(lib.join("Made")).unwrap();
+        std::fs::remove_file(lib.join("Moved/a/b.txt")).unwrap();
+    });
+    r.store().feed().poll_now();
+    r.wait_gone("series/new.mokuro");
+    for rel in ["Made/1.mokuro", "Made", "Moved/a/b.txt", "Other"] {
+        assert!(!there(&r, rel), "{rel}");
+    }
+    assert!(there(&r, "series/kept.mokuro") && there(&r, "Moved/a"));
+
+    // Gone while Bunko was stopped.
+    r.write("series/late.mokuro", ocr(), Durability::Sync)
+        .unwrap();
+    r.open = None;
+    r.s.out_of_band(|lib| std::fs::remove_file(lib.join("series/late.mokuro")).unwrap());
+    r.restart(66);
+    r.wait_gone("series/late.mokuro");
+    assert!(there(&r, "series/kept.mokuro"));
+    assert!(r.store().conflicts().is_empty());
+}
+
+/// A server that lists a name in decomposed form (macOS) while it answered the write with
+/// the composed one: one file, which goes when the server's goes.
+#[test]
+fn a_file_listed_in_another_form_than_written_goes_with_the_servers() {
+    use bunko_store::{Durability, Origin, fs};
+    let r = StoreRig::start(67);
+    let (written, listed) = ("series/Caf\u{e9}.mokuro", "series/Cafe\u{301}.mokuro");
+    r.write(written, Origin::Admin, Durability::Sync).unwrap();
+    r.s.out_of_band(|lib| std::fs::rename(lib.join(written), lib.join(listed)).unwrap());
+    r.s.out_of_band(|lib| std::fs::write(lib.join("series/mark"), b"1").unwrap());
+    r.store().feed().poll_now();
+    let there = |rel: &str| fs::metadata(r.root.join(rel)).is_ok();
+    r.wait("the listing", || there("series/mark"));
+    assert_eq!(fs::read(r.root.join(written)).unwrap(), written.as_bytes());
+    r.s.out_of_band(|lib| std::fs::remove_file(lib.join(listed)).unwrap());
+    r.store().feed().poll_now();
+    r.wait_gone(written);
 }
 
 /// A weak tag is a version of its own: the driver gives it as listed, with no pin, sends no

@@ -3,22 +3,20 @@
 //! generation the caller holds, `next` the one the last `changes` call returned, kept
 //! until the caller moves on to it (delivery is at least once).
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{Cursor, Pid};
+use crate::held::Entries;
 
 pub(crate) const SNAPSHOT_FILE: &str = "folder-snapshot.json";
-
-/// pid → (version, is_dir), the root (`""`) included.
-pub(crate) type Entries = BTreeMap<Pid, (String, bool)>;
 
 /// One generation of the snapshot.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Generation {
     pub gen_no: u64,
+    /// The root (`""`) included.
     pub entries: Entries,
 }
 

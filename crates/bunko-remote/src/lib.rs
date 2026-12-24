@@ -37,6 +37,8 @@ pub mod folder;
 #[cfg(feature = "gdrive")]
 pub mod gdrive;
 pub mod governor;
+#[cfg(any(feature = "folder", feature = "webdav"))]
+mod held;
 pub mod index;
 #[cfg(feature = "mega")]
 pub mod mega;
@@ -59,8 +61,8 @@ pub mod webdav;
 pub mod write;
 
 pub use backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx,
+    Pid, RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 pub use cache::CacheStats;
 pub use feed::{

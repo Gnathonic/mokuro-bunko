@@ -53,8 +53,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
-    RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Held, OpCtx, Pid,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 use crate::names::{mark, unmark};
 
@@ -1303,6 +1303,10 @@ impl<B: Backend> Backend for Governed<B> {
 
     async fn start_cursor(&self) -> Result<Cursor, BErr> {
         self.gov.run(CallKind::Get, self.inner.start_cursor()).await
+    }
+
+    fn held(&self, nodes: Vec<Held>) {
+        self.inner.held(nodes)
     }
 
     async fn list_all(

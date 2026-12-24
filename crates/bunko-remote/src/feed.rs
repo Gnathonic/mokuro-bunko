@@ -88,6 +88,14 @@
 //! one run (the fake), an earlier page of the run, which the next page of the same
 //! run, fetched at once, corrects.
 //!
+//! **What a driver that compares listings cannot miss**: it reports as removed what its
+//! last snapshot holds and a listing no longer shows, and a file Bunko wrote is in no
+//! snapshot before a listing showed it. So on a path-id provider the driver is told what
+//! the index holds before it is asked for changes ([`Backend::held`]): everything after
+//! the start and after a FULL_SYNC (whose cursor is older than its listing), then each
+//! node Bunko wrote since. What it then misses it confirms with the server like any other
+//! removal. Removals held back (D19) are not told: they are missing already.
+//!
 //! Lock order: the commit window, then the index. [`FeedState`] methods run with the
 //! index locked and must not lock it themselves; [`CloudHooks`], the foreign-JSON
 //! callback and the sinks run unlocked (the commit window released too).
@@ -106,8 +114,10 @@ use tokio::sync::{OwnedRwLockWriteGuard, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::backend::{BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Pid, RNode};
-use crate::index::{Index, IndexChange, ROOT_EID, RelPath};
+use crate::backend::{
+    BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Held, Pid, RNode,
+};
+use crate::index::{Index, IndexChange, KIND_DIR, ROOT_EID, RelPath};
 use crate::names::{CONTROL_FILES, answers_for, is_series_queue_path, mark, nfc};
 
 /// Consecutive failures before the engine reports [`EngineState::Offline`].
@@ -585,17 +595,21 @@ const OWN_WRITES_MAX: usize = 65_536;
 /// Rounds of re-reads for one page: each further round needs yet another own write of
 /// a node the page holds, committed while the round's re-reads ran.
 const RESTAT_ROUNDS: u32 = 3;
+/// How many looks for a node Bunko wrote the driver is to be told of: it is noted just
+/// before the index has it, and one that Bunko moved away or deleted is never there.
+const UNTOLD_LOOKS: u32 = 8;
 
 /// The own writes (COMMITTED ledger and index rewrites) that landed while a STEADY page
 /// was being fetched and applied, so the page is not trusted over them (module docs,
 /// "Own writes after a page was cut"). Only the page on its way is remembered: a fetch
-/// that begins forgets the last one's.
-#[derive(Default)]
+/// that begins forgets the last one's. Beside it, the own writes the driver is still to be
+/// told of ([`Core::tell_held`]).
 struct OwnWrites {
     inner: Mutex<OwnInner>,
+    /// The provider's ids are paths: only such a driver is told.
+    path_ids: bool,
 }
 
-#[derive(Default)]
 struct OwnInner {
     /// Counts every own write; a fetch or a re-read is stamped with it as it begins.
     seq: u64,
@@ -605,9 +619,33 @@ struct OwnInner {
     by_pid: HashMap<Pid, (u64, bool)>,
     /// The map was full at this `seq`: every node counts as written since.
     all_since: Option<u64>,
+    /// The driver is to be told everything the index holds.
+    tell_all: bool,
+    /// Own writes the driver was not told of: pid → (the write moved or removed a folder,
+    /// how often the index did not have the node when it was to be told).
+    untold: HashMap<Pid, (bool, u32)>,
 }
 
 impl OwnWrites {
+    fn new(path_ids: bool) -> OwnWrites {
+        OwnWrites {
+            inner: Mutex::new(OwnInner {
+                seq: 0,
+                open: false,
+                by_pid: HashMap::new(),
+                all_since: None,
+                tell_all: true,
+                untold: HashMap::new(),
+            }),
+            path_ids,
+        }
+    }
+
+    /// Tell the driver everything the index holds, at the next look.
+    fn tell_all(&self) {
+        self.inner.lock().tell_all = true;
+    }
+
     /// A page's fetch begins: forget what came before, remember from now on. Returns
     /// the stamp of what the page will say.
     fn open(&self) -> u64 {
@@ -636,6 +674,14 @@ impl OwnWrites {
     fn note(&self, pid: &str, subtree: bool) {
         let mut g = self.inner.lock();
         g.seq += 1;
+        if self.path_ids {
+            if g.untold.len() >= OWN_WRITES_MAX {
+                g.untold.clear();
+                g.tell_all = true;
+            }
+            let e = g.untold.entry(pid.to_string()).or_default();
+            *e = (e.0 | subtree, 0);
+        }
         if !g.open {
             return;
         }
@@ -742,6 +788,62 @@ impl<B: Backend> Core<B> {
             }),
             _ => held.is_some(),
         }
+    }
+
+    /// Tell the driver what the index holds and no listing may have shown it (module docs,
+    /// "What a driver that compares listings cannot miss"), but for the roots and the
+    /// removals in `stash`.
+    fn tell_held(&self, stash: &BTreeSet<Pid>) -> rusqlite::Result<()> {
+        if !self.caps.path_ids {
+            return Ok(());
+        }
+        let mut held: Vec<Held> = Vec::new();
+        {
+            let of = |n: RNode| Held {
+                pid: n.pid,
+                version: n.version,
+                is_dir: n.is_dir,
+            };
+            let idx = self.index.lock();
+            let mut own = self.own.inner.lock();
+            if own.tell_all {
+                held = idx
+                    .conn()
+                    .prepare("SELECT pid, version, kind FROM node")?
+                    .query_map([], |r| {
+                        Ok(Held {
+                            pid: r.get(0)?,
+                            version: r.get(1)?,
+                            is_dir: r.get::<_, i64>(2)? == KIND_DIR,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                own.tell_all = false;
+            }
+            own.untold.retain(|pid, (subtree, misses)| {
+                let Some(n) = idx.node(pid) else {
+                    *misses += 1;
+                    return *misses < UNTOLD_LOOKS;
+                };
+                let mut dirs: Vec<Pid> = (*subtree && n.is_dir)
+                    .then(|| pid.clone())
+                    .into_iter()
+                    .collect();
+                held.push(of(n));
+                while let Some(d) = dirs.pop() {
+                    let below = idx.nodes_under(&d);
+                    dirs.extend(below.iter().filter(|n| n.is_dir).map(|n| n.pid.clone()));
+                    held.extend(below.into_iter().map(of));
+                }
+                false
+            });
+            let roots = idx.roots();
+            held.retain(|n| !stash.contains(&n.pid) && !roots.contains(&n.pid));
+        }
+        if !held.is_empty() {
+            self.backend.held(held);
+        }
+        Ok(())
     }
 
     fn abs(&self, rel: &RelPath) -> PathBuf {
@@ -1313,6 +1415,7 @@ impl<B: Backend> Feed<B> {
         Feed {
             core: Core {
                 backend,
+                own: Arc::new(OwnWrites::new(caps.path_ids)),
                 caps,
                 index,
                 sinks: Arc::new(Sinks::default()),
@@ -1325,7 +1428,6 @@ impl<B: Backend> Feed<B> {
                 signals: Arc::new(Signals::new(cfg.active_for)),
                 cfg,
                 commit_gate: Arc::new(RwLock::new(())),
-                own: Arc::default(),
                 on_full: None,
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
@@ -2193,6 +2295,7 @@ impl<B: Backend> Engine<B> {
             self.next_relist = Some(Instant::now() + self.core.cfg.suspect_relist);
         }
         self.bypass = false;
+        self.core.own.tell_all();
         self.cursor = Some(start);
         self.phase = Phase::Steady;
         self.rescan_due = true;
@@ -2216,6 +2319,7 @@ impl<B: Backend> Engine<B> {
                 self.phase = Phase::FullSync;
                 return Ok(());
             };
+            self.core.tell_held(&self.stash)?;
             let stamp = self.core.own.open();
             let page = self.core.backend.changes(&cur).await?;
             #[cfg(feature = "testing")]

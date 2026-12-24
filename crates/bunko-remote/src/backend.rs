@@ -286,6 +286,14 @@ pub enum BErr {
     Fatal(String),
 }
 
+/// A node as the index holds it ([`Backend::held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub pid: Pid,
+    pub version: String,
+    pub is_dir: bool,
+}
+
 /// A cloud provider. Ranges are HTTP-style: `(first, Some(last))` with `last`
 /// inclusive, or `(first, None)` to the end.
 pub trait Backend: Send + Sync + 'static {
@@ -335,6 +343,12 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
     ) -> impl Future<Output = Result<(Vec<RNode>, ServerTime), BErr>> + Send;
     fn changes(&self, c: &Cursor) -> impl Future<Output = Result<ChangePage, BErr>> + Send;
+    /// Nodes the index holds, told by the feed of a path-id provider before it asks for
+    /// changes: all of them after a start or a full listing, then what Bunko wrote. A
+    /// driver that compares listings reports the removal of these too, although no listing
+    /// may have shown them. The same node may be told again. By default a driver has no use
+    /// for it.
+    fn held(&self, _nodes: Vec<Held>) {}
     /// Push backends: return when the feed has moved past `c`, or after `max`.
     fn wait_change(
         &self,

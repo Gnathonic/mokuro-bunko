@@ -21,8 +21,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx,
+    Pid, RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 
 /// The fake server clock's value at construction (unix ms).
@@ -258,6 +258,8 @@ struct State {
     /// Versions after this one have the mark of a weak entity tag
     /// ([`FakeBackend::weak_new_versions`]).
     weak_after: Option<u64>,
+    /// Pids told by [`Backend::held`] since [`FakeBackend::take_held`].
+    held: Vec<Pid>,
 }
 
 /// The in-memory provider.
@@ -723,6 +725,11 @@ impl FakeBackend {
         let mut st = self.state.lock();
         st.calls.clear();
         st.read_log.clear();
+    }
+
+    /// Pids passed to [`Backend::held`] since the last call, in order.
+    pub fn take_held(&self) -> Vec<Pid> {
+        std::mem::take(&mut self.state.lock().held)
     }
 
     /// Pids passed to [`Backend::trash`], in order.
@@ -1749,6 +1756,11 @@ impl Backend for FakeBackend {
             .filter(|n: &RNode| !st.search_hidden.contains(&n.pid))
             .collect();
         Ok((found, ServerTime(self.now_ms())))
+    }
+
+    fn held(&self, nodes: Vec<Held>) {
+        let pids = nodes.into_iter().map(|n| n.pid);
+        self.state.lock().held.extend(pids);
     }
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {

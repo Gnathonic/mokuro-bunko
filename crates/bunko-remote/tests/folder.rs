@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_remote::backend::{
-    BErr, Backend, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, RNode, UploadSource,
+    BErr, Backend, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx, RNode, UploadSource,
     UploadTarget, read_to_vec,
 };
 use bunko_remote::folder::{EMPTY_SETTLE, FolderBackend, FolderConfig, account_id, snapshot_path};
@@ -1303,6 +1303,35 @@ async fn changes_report_what_happened_outside() {
     lib.put("late.cbz", b"l");
     let (items, _) = page(&b, &c1).await;
     assert_eq!(upserts(&items), ["late.cbz"]);
+}
+
+/// What the index holds is missed although no walk has shown it, until the caller moves on.
+#[tokio::test]
+async fn what_the_index_holds_is_missed_although_no_walk_showed_it() {
+    let lib = Lib::new();
+    lib.put("S/1.cbz", b"one");
+    let b = lib.open().await;
+    let c1 = b.start_cursor().await.unwrap();
+    let held = |pid: &str, is_dir: bool| Held {
+        pid: pid.into(),
+        version: "v1".into(),
+        is_dir,
+    };
+    b.held(vec![
+        held("S", true),
+        held("S/new.mokuro", false),
+        held("Made", true),
+        held("Made/1.cbz", false),
+    ]);
+    let want = ["Made/1.cbz", "S/new.mokuro", "Made"];
+    let (items, _) = page(&b, &c1).await;
+    assert!(upserts(&items).is_empty(), "{items:?}");
+    assert_eq!(removals(&items), want);
+    // The page was lost on its way.
+    let (items, c2) = page(&b, &c1).await;
+    assert_eq!(removals(&items), want);
+    let (items, _) = page(&b, &c2).await;
+    assert!(items.is_empty(), "{items:?}");
 }
 
 #[tokio::test]

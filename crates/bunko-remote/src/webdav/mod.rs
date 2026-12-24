@@ -37,6 +37,10 @@
 //! caller moves on to the returned cursor, so a repeated call (delivery is at least
 //! once) diffs from the same base again.
 //!
+//! What the index holds and no listing has shown yet (a file Bunko just wrote) joins the
+//! snapshot before the comparison (`held.rs`), so that its removal is reported too. With
+//! Depth 1 the folders above it are listed even when their ETags are the old ones.
+//!
 //! **Listings cut short.** A server that gives up on a listing part-way has already
 //! sent its 207. Go's `x/net/webdav` (rclone's `serve webdav`, and most Go servers)
 //! does so when an entry vanishes between its readdir and its stat, which Bunko's own
@@ -52,7 +56,9 @@
 //!   still answer for). One that is still there means the listing was cut short: it is
 //!   taken again, and after [`LIST_ATTEMPTS`] the call fails as transient with nothing
 //!   reported and the cursor where it was. An answer about another entry ([`answers_for`])
-//!   is not one that says it is still there.
+//!   is not one that says it is still there. An entry no listing has ever shown (`held.rs`)
+//!   says nothing about the listing if it is there: a server can hide a name. It stays in
+//!   the index, and the driver lets go of it.
 //!
 //! A full listing ([`Backend::list_all`]) has nothing to compare against here: the
 //! feed confirms what its sweep would remove the same way (`feed.rs`, FULL_SYNC).
@@ -92,9 +98,10 @@ use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
-    RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Held, OpCtx, Pid,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
+use crate::held::{Told, never_listed, outdate};
 use crate::names::{answers_for, fold_path_pid, is_path_name, mark, path_name};
 
 pub use probe::{Probe, PutEtag};
@@ -217,6 +224,8 @@ pub struct WebDavBackend {
     /// The roots last located, created or listed (what the snapshot covers).
     roots: Mutex<Vec<Pid>>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
+    /// What the index holds, for the next comparison.
+    told: Told,
     /// The kinds of names the server keeps, once a new name needed the answer
     /// ([`probe::names`]). Locked while the probe runs: it runs once.
     names: tokio::sync::Mutex<Option<probe::NameKinds>>,
@@ -538,6 +547,7 @@ impl WebDavBackend {
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
+            told: Told::default(),
             names: tokio::sync::Mutex::new(None),
         };
         let p = probe::run(&backend).await?;
@@ -1175,6 +1185,27 @@ impl WebDavBackend {
         Ok(entries)
     }
 
+    /// What the feed told goes into `base`, which the listing is compared with. A folder
+    /// above it is not taken as unchanged by its ETag then: the snapshot does not know what
+    /// went in it.
+    fn take_told(&self, base: &mut Generation) {
+        let Generation { roots, entries, .. } = base;
+        let covered =
+            |pid: &str| !is_internal(pid) && roots.iter().any(|r| pid != r && under(pid, r));
+        let news = self.told.take_into(entries, covered);
+        let probe = self.probe();
+        if probe.depth_infinity || !probe.nested_propagation {
+            return;
+        }
+        for pid in news {
+            let mut at = pid.as_str();
+            while !at.is_empty() {
+                at = split_pid(at).0;
+                outdate(entries, at);
+            }
+        }
+    }
+
     /// List the roots of `base` and diff against it: the change items and the entries
     /// of the next generation. Fails with [`cut_short`] when the listing leaves out
     /// something that is still there.
@@ -1193,7 +1224,8 @@ impl WebDavBackend {
             .keys()
             .filter(|p| !entries.contains_key(*p))
             .collect();
-        self.confirm_removed(base, &entries, &removed).await?;
+        let hidden = self.confirm_removed(base, &entries, &removed).await?;
+        removed.retain(|p| !hidden.contains(*p));
         // Children before their folders.
         removed.sort_by_key(|p| {
             std::cmp::Reverse(p.matches('/').count() + usize::from(!p.is_empty()))
@@ -1208,7 +1240,8 @@ impl WebDavBackend {
 
     /// `removed` is what `base` held and the listing (`listed`) no longer shows. Ask
     /// the server about the top of each missing subtree, one request at a time; one
-    /// that is still there means the listing was cut short ([`cut_short`]).
+    /// that is still there means the listing was cut short ([`cut_short`]), or, where no
+    /// listing has ever shown it, that the server hides it: those are returned.
     ///
     /// Not asked about: what went missing with its folder, and a name the listing
     /// shows in another spelling (a case-only rename on a server that folds case: the
@@ -1218,9 +1251,10 @@ impl WebDavBackend {
         base: &Generation,
         listed: &BTreeMap<Pid, (String, bool)>,
         removed: &[&Pid],
-    ) -> Result<(), BErr> {
+    ) -> Result<HashSet<Pid>, BErr> {
+        let mut hidden = HashSet::new();
         if removed.is_empty() {
-            return Ok(());
+            return Ok(hidden);
         }
         let shown: HashSet<String> = listed.keys().map(|p| fold_path_pid(p)).collect();
         let unexplained: BTreeSet<&str> = removed
@@ -1228,19 +1262,25 @@ impl WebDavBackend {
             .map(|p| p.as_str())
             .filter(|p| !shown.contains(&fold_path_pid(p)))
             .collect();
-        for pid in &unexplained {
-            if !pid.is_empty() && unexplained.contains(split_pid(pid).0) {
+        // Folders come before what is in them.
+        for pid in unexplained.iter().copied() {
+            let parent = split_pid(pid).0;
+            if !pid.is_empty() && unexplained.contains(parent) && !hidden.contains(parent) {
                 continue;
             }
-            let is_dir = base.entries.get(*pid).is_some_and(|e| e.1);
-            let (node, _) = self.stat_node(pid, is_dir).await?;
-            if node.is_some_and(|n| answers_for(&n.pid, pid)) {
+            let entry = base.entries.get(pid);
+            let (node, _) = self.stat_node(pid, entry.is_some_and(|e| e.1)).await?;
+            if !node.is_some_and(|n| answers_for(&n.pid, pid)) {
+                continue;
+            }
+            if !entry.is_some_and(|e| never_listed(&e.0)) {
                 return Err(cut_short(format!(
                     "it left out {pid:?}, which is still there"
                 )));
             }
+            hidden.insert(pid.to_string());
         }
-        Ok(())
+        Ok(hidden)
     }
 }
 
@@ -1447,6 +1487,10 @@ impl Backend for WebDavBackend {
         }
     }
 
+    fn held(&self, nodes: Vec<Held>) {
+        self.told.tell(nodes);
+    }
+
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
         let mut slot = self.snap.lock().await;
         self.load_snap(&mut slot).await;
@@ -1467,6 +1511,7 @@ impl Backend for WebDavBackend {
         } else if snap.base.gen_no != gen_no {
             return Ok(ChangePage::CursorLost);
         }
+        self.take_told(&mut snap.base);
         let base = snap.base.clone();
         let mut attempt = 1;
         let (items, entries) = loop {
@@ -1811,6 +1856,7 @@ mod tests {
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
+            told: Told::default(),
             names: tokio::sync::Mutex::new(None),
         }
     }
