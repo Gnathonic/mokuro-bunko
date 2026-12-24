@@ -40,8 +40,14 @@
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
   server's log has it whoever asked. Statuses and `Retry-After` stay.
+- **With Bunko on Windows, a path with a backslash in it is refused** (400), in a request
+  and in the `Destination` of a `MOVE` or `COPY`. No file there can have one in its name;
+  folders are separated by `/`.
 
 ### Fixed
+- **Renaming a volume with `#` or `?` in its name**, such as `Vol #2`, **takes your
+  corrections along.** A `MOVE` or `COPY` onto `series.json`, a queue file or the marker
+  file is refused in every series, whatever characters its name has.
 - **A series' queue file no longer misses a volume that finished while the library was
   being looked through.** When that look ended just as the volume's OCR result was put in
   place, the volume could be missing from the file's list of finished volumes, and Mokuro

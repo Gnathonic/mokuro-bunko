@@ -49,6 +49,7 @@ pub use bunko_core::reader_tree::Caller;
 pub use cache::{CacheConfig, PropfindCache};
 pub use hooks::{AuditEvent, DavHooks, HookGuard, NoHooks, PutFollowUp};
 pub use path_case::{LibraryPathCanonicalizer, PathCase, fold_name};
+pub use paths::{destination_path, is_clean_path};
 pub use personal::{EDITS_DIR, MAX_LAYER_BYTES, PersonalOverlays};
 pub use resource::strong_file_etag;
 pub use upload::{DamageMemory, DigestAlgo, parse_content_digest};
