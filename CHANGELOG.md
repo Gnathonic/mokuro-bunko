@@ -59,7 +59,8 @@
   rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
   of it. Files the storage already has under such a name can be used as before.
   A new name that Bunko would show another way (`X: 1`, or one with a `\` in it) is refused
-  in the same way.
+  in the same way. A WebDAV server that changes only some characters in a name still gets
+  new files with the others: on Nextcloud, `Re:Zero 1.cbz` gets its cover and its OCR.
 - **Bunko lists files and folders of a cloud library or a library folder under nearly any
   name.** `Re:Zero 1.cbz` is shown as it is. What cannot be in a path on every system is
   shown with a mark: `Ranma 1/2` on Google Drive or MEGA is `Ranma 1␛／2`, and a `\`, a `:`

@@ -2631,6 +2631,8 @@ enum Keeps {
     AllButBackslash(u16),
     /// A byte that is not UTF-8 is shown as U+FFFD.
     ReplacesBytes,
+    /// Such a byte is kept as the letter it is in Latin-1 (Nextcloud).
+    BytesAsLatin1,
     /// A listing with one of these names in it is no XML.
     BreaksListings,
     /// A listing ends at one of these names (Go's WebDAV library).
@@ -2687,6 +2689,9 @@ fn name_answer(st: &mut NameState, method: &str, path: &str) -> (u16, String) {
                 p.truncate(p.iter().position(|b| *b == b':').unwrap_or(p.len()));
             }
             Keeps::ReplacesBytes => p = String::from_utf8_lossy(&p).into_owned().into_bytes(),
+            Keeps::BytesAsLatin1 if std::str::from_utf8(&p).is_err() => {
+                p = p.iter().map(|b| char::from(*b)).collect::<String>().into();
+            }
             _ => {}
         }
         st.tree.insert(p, false);
@@ -2811,6 +2816,7 @@ impl NameServer {
 const COLON: &str = "Re:Zero 1.cbz";
 const BACKSLASH: &str = "a␛＼b.cbz";
 const CONTROL: &str = "Icon␛013";
+const STRAY_BYTE: &str = "caf␛233.cbz";
 
 /// A server that gives the names back as they were sent takes new ones like them. It is
 /// asked once, when the first such name comes, and with five files (one has a plain
@@ -2876,27 +2882,38 @@ async fn new_names_are_taken_once_the_server_was_seen_to_keep_them() {
     assert!(!s.log().is_empty());
 }
 
-/// A server that takes a file and then lists it under another name is trusted with no
-/// such name: there one name can lead to another file or folder.
+/// A server that takes a file and then lists it under another name gets no new one like
+/// it: there one name can lead to another file or folder. The other kinds of names, which
+/// it gives back as they were sent, are taken. Where a listing fails, none is.
 #[tokio::test]
 async fn a_server_that_changes_a_name_gets_no_new_one_like_it() {
-    for keeps in [
-        Keeps::BackslashAsFolder,
-        Keeps::NotAfterColon,
-        Keeps::ReplacesBytes,
-        Keeps::BreaksListings,
-        Keeps::CutsListings,
-        Keeps::FailsListings,
+    let all = [COLON, BACKSLASH, CONTROL, STRAY_BYTE];
+    for (keeps, changed) in [
+        (Keeps::BackslashAsFolder, &[BACKSLASH][..]),
+        (Keeps::NotAfterColon, &[COLON]),
+        (Keeps::ReplacesBytes, &[STRAY_BYTE]),
+        (Keeps::BytesAsLatin1, &[STRAY_BYTE]),
+        (Keeps::BreaksListings, &all),
+        (Keeps::CutsListings, &all),
+        (Keeps::FailsListings, &all),
     ] {
         let s = NameServer::start(keeps).await;
         let b = s.connect().await;
-        for name in [COLON, BACKSLASH, CONTROL] {
+        for name in all {
+            let want = match changed.contains(&name) {
+                true => Err(BErr::InvalidName),
+                false => Ok(()),
+            };
             assert_eq!(
                 b.accepts_name(name, false).await,
-                Err(BErr::InvalidName),
+                want,
                 "{keeps:?} {name:?}"
             );
         }
+        // One name of two kinds.
+        let both = b.accepts_name("Re:Zero caf␛233.cbz", false).await;
+        let kept = !changed.contains(&COLON) && !changed.contains(&STRAY_BYTE);
+        assert_eq!(both.is_ok(), kept, "{keeps:?}");
         let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
         assert_eq!(probes, 1, "{keeps:?}: the answer is kept");
         assert_eq!(b.accepts_name("Vol 1.cbz", false).await, Ok(()));

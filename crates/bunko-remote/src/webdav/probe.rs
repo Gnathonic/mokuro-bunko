@@ -365,10 +365,10 @@ const TRIES: usize = 3;
 
 /// Which kinds of names the server gives back exactly as they were sent.
 ///
-/// A kind whose file the server refuses is one it does not have; the others may still
-/// be fine. A server that takes a file and then lists it under another name, or not at
-/// all, or whose listing the files break, is trusted with none: there a name can lead
-/// to another file or folder, or hide the rest of its folder.
+/// Each kind is judged by its own file. One that the server refuses, or takes and then
+/// lists under another name or not at all, is not kept: there a name can lead to another
+/// file or folder. The others may still be fine. A server whose listing the files break
+/// is trusted with none: a name can hide the rest of its folder.
 ///
 /// An error means that the server could not be asked: it takes no file at all now, a
 /// plain one included, or the request failed. It is a passing one, and the next new name
@@ -413,10 +413,9 @@ async fn write_names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
     }
     let mut kept = NameKinds::default();
     for name in taken {
-        if !listed.iter().any(|l| l == name) {
-            return Ok(NameKinds::default());
+        if listed.iter().any(|l| l == name) {
+            kept.add(NameKinds::of(name));
         }
-        kept.add(NameKinds::of(name));
     }
     Ok(kept)
 }
