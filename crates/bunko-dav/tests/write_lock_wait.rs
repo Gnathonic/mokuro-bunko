@@ -441,16 +441,36 @@ fn waiting_requests_keep_no_thread() {
     });
 }
 
-/// A folder is not moved onto the one it is in, which would have to go first: refused at
-/// once, with nothing gone.
+/// A folder is not moved or copied onto the one it is in, which would have to go first:
+/// refused at once, with nothing gone.
 #[tokio::test]
-async fn a_folder_is_not_moved_onto_its_own_parent() {
-    let env = library();
-    let before = tree(&env);
-    let mv = Ask("MOVE", "S/Extra", Some("S"));
-    let r = tokio::time::timeout(SOON, mv.send(&env, &[]))
-        .await
-        .expect("answered");
-    assert_eq!(r.code(), 423, "{}", r.text());
-    assert_eq!(tree(&env), before);
+async fn a_folder_does_not_go_onto_its_own_parent() {
+    for method in ["MOVE", "COPY"] {
+        let env = library();
+        let before = tree(&env);
+        let ask = Ask(method, "S/Extra", Some("S"));
+        let r = tokio::time::timeout(SOON, ask.send(&env, &[]))
+            .await
+            .expect("answered");
+        assert_eq!(r.code(), 403, "{method}: {}", r.text());
+        assert_eq!(tree(&env), before, "{method}");
+    }
+}
+
+/// Mokuro Reader deletes a volume's text and cover before the volume. One that Bunko makes
+/// again while the delete waits goes with it.
+#[tokio::test]
+async fn a_text_or_cover_made_again_meanwhile_is_deleted_all_the_same() {
+    for name in ["S/V1.mokuro", "S/V1.webp"] {
+        let env = library();
+        write(&env, name, "before");
+        let guard = hold(&env, &place(&env, name));
+        let task = Ask("DELETE", name, None).start(&env, &[]).await;
+        write(&env, name, "made again");
+        drop(guard);
+        let r = done(task).await;
+        assert_eq!(r.code(), 204, "{name}: {}", r.text());
+        assert_eq!(text(&env, name), None, "{name}");
+        assert!(text(&env, "S/V1.cbz").is_some());
+    }
 }

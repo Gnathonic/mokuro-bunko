@@ -1247,8 +1247,8 @@ for a correction's COPY, `[dst]` for any other COPY. When one is held:
   Bunko writes there itself) was uploaded or replaced since the request came, it answers `423` and changes nothing;
 * after 5 s: `423` and one audit `lock_conflict`, as without the wait.
 
-A PUT does not wait: its `423` verdict has `retry: true`. Two locks of one request that exclude each other (a MOVE onto a
-folder above its source) are refused at once.
+In a DELETE of one file, a text or cover that Bunko has just made again counts as its own too. A PUT does not wait: its
+`423` verdict has `retry: true`. A COPY or MOVE of a folder onto one above it is refused (403) before any lock.
 
 ### 8.8 Writers (`resources.py:1476-1852`): atomic, verified, digest-checked
 

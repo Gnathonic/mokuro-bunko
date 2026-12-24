@@ -190,6 +190,8 @@ struct Inner {
     case_lock: Mutex<()>,
     /// The case-rename journal was replayed (on the first sight of the folder).
     replayed: std::sync::atomic::AtomicBool,
+    /// The folder held something when it was last there (Bunko's marker at least).
+    held: std::sync::atomic::AtomicBool,
     /// Folders whose names that are not UTF-8 were logged.
     warned: Mutex<HashSet<PathBuf>>,
     watch: watch::Watch,
@@ -603,6 +605,16 @@ impl Inner {
     fn root_state(&self) -> RootState {
         match std::fs::metadata(&self.root) {
             Ok(m) if m.is_dir() => {
+                // The folder a share or a disk belongs on, while that is not mounted.
+                // Before the probe, which writes there and is to see the library's disk.
+                if self.held.load(Ordering::Acquire)
+                    && std::fs::read_dir(&self.root).is_ok_and(|mut d| d.next().is_none())
+                {
+                    return RootState::Unreachable(format!(
+                        "{} is empty now, without even Bunko's own file: is it mounted?",
+                        self.root.display()
+                    ));
+                }
                 if !self.hidden().ran {
                     self.run_probe(false);
                 }
@@ -1047,6 +1059,11 @@ impl Inner {
             }
         };
         let (mut nodes, carried) = match self.walk("", self.root.clone(), carry) {
+            Ok(r) if r.0.is_empty() => match self.root_state() {
+                // Emptied since the look above.
+                RootState::Unreachable(why) => return Err(unreachable_err(&why)),
+                _ => r,
+            },
             Ok(r) => r,
             Err(BErr::NotFound) => {
                 return match self.root_state() {
@@ -1737,9 +1754,13 @@ impl FolderBackend {
             }
         }
         let memo_dir = state_dir.clone();
-        let memo = bunko_core::mem::spawn_blocking(move || memo::Memo::open(&memo_dir))
-            .await
-            .map_err(|e| BErr::Fatal(e.to_string()))?;
+        let (memo, held) = bunko_core::mem::spawn_blocking(move || {
+            let held = snap::load(&memo_dir)
+                .is_some_and(|s| s.held.unwrap_or_else(|| s.holds_something()));
+            (memo::Memo::open(&memo_dir), held)
+        })
+        .await
+        .map_err(|e| BErr::Fatal(e.to_string()))?;
         let inner = Arc::new(Inner {
             watch: watch::Watch::new(root.clone()),
             root,
@@ -1753,6 +1774,7 @@ impl FolderBackend {
             dirs_gen: AtomicU64::new(0),
             case_lock: Mutex::new(()),
             replayed: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::atomic::AtomicBool::new(held),
             warned: Mutex::new(HashSet::new()),
             last_purge: Mutex::new(None),
             settles: Mutex::new(None),
@@ -1872,8 +1894,11 @@ impl FolderBackend {
         .await
     }
 
-    async fn save_snap(&self, snap: SnapFile) -> Result<(), BErr> {
+    async fn save_snap(&self, mut snap: SnapFile) -> Result<(), BErr> {
         let dir = self.inner.state_dir.clone();
+        let held = snap.held(self.inner.held.load(Ordering::Acquire));
+        self.inner.held.store(held, Ordering::Release);
+        snap.held = Some(held);
         blocking(OP_LIMIT, move || {
             snap::save(&dir, &snap)
                 .map_err(|e| BErr::Fatal(format!("cannot save the folder snapshot: {e}")))
@@ -1990,6 +2015,8 @@ impl Backend for FolderBackend {
             .run(OP_LIMIT, |i| {
                 std::fs::create_dir(&i.root).map_err(|e| io_err(&e, Act::Create, ""))?;
                 i.forget_dirs();
+                // Bunko's own new folder is empty as it should be.
+                i.held.store(false, Ordering::Release);
                 i.run_probe(true);
                 match i.root_state() {
                     RootState::Dir(m) => Ok(i.root_node(&m)),
@@ -2017,6 +2044,7 @@ impl Backend for FolderBackend {
             epoch: token(16),
             base: Generation { gen_no: 1, entries },
             next: None,
+            held: None,
         };
         self.save_snap(snap.clone()).await?;
         let c = snap::cursor_of(&snap.epoch, snap.base.gen_no);
@@ -2044,6 +2072,13 @@ impl Backend for FolderBackend {
                         i.exact_dir(&root)?
                     };
                     match i.walk(&root, abs, None) {
+                        Ok((nodes, _)) if root.is_empty() && nodes.is_empty() => {
+                            match i.root_state() {
+                                // Emptied since the look above.
+                                RootState::Unreachable(why) => Err(unreachable_err(&why)),
+                                _ => Ok(nodes),
+                            }
+                        }
                         Err(BErr::NotFound) if root.is_empty() => match i.root_state() {
                             RootState::Unreachable(why) => Err(unreachable_err(&why)),
                             _ => Err(BErr::NotFound),
@@ -2112,8 +2147,13 @@ impl Backend for FolderBackend {
         } else if snap.base.gen_no != gen_no {
             return Ok(ChangePage::CursorLost);
         }
+        let nothing = !snap.holds_something();
         self.told
             .take_into(&mut snap.base.entries, |pid| !pid.is_empty());
+        if nothing && snap.holds_something() {
+            // A library only Bunko wrote in: the next start is to know that it holds files.
+            self.save_snap(snap.clone()).await?;
+        }
         let base = Arc::new(snap.base.clone());
         let mut attempt = 1;
         let (items, entries, events) = loop {
@@ -2367,9 +2407,19 @@ pub fn account_id(path: &Path) -> String {
     lexical(path).to_string_lossy().into_owned()
 }
 
-/// For tests: the path the change-feed snapshot is kept at.
+/// The path the change-feed snapshot is kept at (for tests).
 pub fn snapshot_path(state_dir: &Path) -> PathBuf {
     state_dir.join(snap::SNAPSHOT_FILE)
+}
+
+/// Bunko has made the library folder anew at the owner's word: the store at `state_dir`
+/// forgets that there were files in it, or it would take the empty folder for one that is
+/// away. It lists the folder again.
+pub fn made_anew(state_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(snapshot_path(state_dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

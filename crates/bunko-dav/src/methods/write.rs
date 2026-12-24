@@ -95,7 +95,9 @@ fn hold(
     destination: Option<&str>,
 ) -> DavResult<WriteLockGuard> {
     // Before the locks: what the writer that holds them brings is not the request's.
-    let goes = goes.map(leaving).unwrap_or_default();
+    let goes = goes
+        .map(|res| leaving(res, operation == "delete"))
+        .unwrap_or_default();
     let keys = LockKeys::of(paths);
     let mut turn = req.turn.lock();
     let waited_for = turn.guard.take().filter(|g| g.is_of(&keys));
@@ -114,15 +116,18 @@ fn hold(
 }
 
 /// The files that go with `res`, each with its version, but none that Bunko writes itself
-/// ([`bunko_writes`]): text and covers go with their volume. A folder that cannot be
-/// listed is one of them. Blocking.
-fn leaving(res: &Resource) -> HashSet<(PathBuf, String)> {
+/// ([`bunko_writes`]): text and covers go with their volume, and a `deleted` one goes also
+/// when Bunko has just made it again (Mokuro Reader deletes them before the volume). A
+/// folder that cannot be listed is one of them. Blocking.
+fn leaving(res: &Resource, deleted: bool) -> HashSet<(PathBuf, String)> {
     let mut out = HashSet::new();
     let mut folders = Vec::new();
     match res {
         Resource::Virtual { .. } => {}
         Resource::File { phys, stat, .. } => {
-            out.insert((phys.clone(), stat.file_etag()));
+            if !(deleted && made_by_bunko(phys)) {
+                out.insert((phys.clone(), stat.file_etag()));
+            }
             if is_cbz(phys) {
                 let volume = sidecar_names::volume_stems([paths::file_name(phys).as_str()]);
                 add_files(sidecars::siblings(phys), &volume, &mut out);
@@ -145,6 +150,19 @@ fn leaving(res: &Resource) -> HashSet<(PathBuf, String)> {
         add_files(files, &volumes, &mut out);
     }
     out
+}
+
+/// [`bunko_writes`] for the file `phys`, by the volumes beside it.
+fn made_by_bunko(phys: &Path) -> bool {
+    let Some(Ok(entries)) = phys.parent().map(fs::read_dir) else {
+        return false;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|e| paths::file_name(&e.path()))
+        .collect();
+    let volumes = sidecar_names::volume_stems(names.iter().map(String::as_str));
+    bunko_writes(&paths::file_name(phys), &volumes)
 }
 
 fn add_files(files: Vec<PathBuf>, volumes: &HashSet<String>, out: &mut HashSet<(PathBuf, String)>) {
@@ -849,6 +867,13 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                 return Err(DavError::new(
                     StatusCode::FORBIDDEN,
                     "Cannot copy/move source below itself",
+                ));
+            }
+            // What the source lacks goes from the destination first: the source with it.
+            if src.is_collection() && dest.is_some() && physically_below(src_phys, &dest_phys) {
+                return Err(DavError::new(
+                    StatusCode::FORBIDDEN,
+                    "Cannot copy/move a folder onto one it is in",
                 ));
             }
         }

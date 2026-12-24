@@ -1054,6 +1054,55 @@ async fn root_renamed_goes_suspect() {
     assert!(!r.has("A"));
 }
 
+/// The files a sweep leaves alone are missing all the same, and count for D19.
+#[tokio::test(start_paused = true)]
+async fn new_files_count_when_a_listing_misses_too_much() {
+    let shipped = || FeedConfig {
+        suspect_min_removals: FeedConfig::new(ROOT, "mokuro-reader").suspect_min_removals,
+        ..config()
+    };
+    for (name, make) in [
+        ("drive_like", FakeBackend::drive_like as fn() -> FakeBackend),
+        ("webdav_plain", FakeBackend::webdav_plain),
+        ("folder_like", FakeBackend::folder_like),
+    ] {
+        let f = Arc::new(make());
+        for i in 0..300 {
+            f.reader_put(&format!("mokuro-reader/S{}/v{}.cbz", i / 5, i % 5), b"zip");
+        }
+        let mut r = rig_with(f.clone(), shipped(), None);
+        r.ready().await;
+        // 240 of 300 go, half of them written a while ago only.
+        for i in 0..240 {
+            let path = format!("mokuro-reader/S{}/v{}.cbz", i / 5, i % 5);
+            if i % 2 == 0 {
+                let pid = f.node_at(&path).unwrap().pid;
+                r.echoes.kept.lock().insert(pid);
+            }
+            f.reader_delete(&path);
+        }
+        f.lose_cursor();
+        r.feed.poll_now();
+        let held = r
+            .feed
+            .wait_for(
+                |s| matches!(s, EngineState::Suspect { .. }),
+                Duration::from_secs(300),
+            )
+            .await;
+        assert!(held.is_ok(), "{name}: {held:?}");
+        for i in 0..300 {
+            let p = format!("S{}/v{}.cbz", i / 5, i % 5);
+            assert!(r.has(&p), "{name}: {p}");
+        }
+        let evs = r.drain();
+        assert!(
+            !evs.iter().any(|e| matches!(e, WatchEvent::Removed { .. })),
+            "{name}: {evs:?}"
+        );
+    }
+}
+
 // ---- errors ---------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]

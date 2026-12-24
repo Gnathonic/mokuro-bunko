@@ -391,14 +391,20 @@
 - **Deleting, moving or renaming a volume or a series no longer fails because Bunko is
   writing beside it at that moment,** such as a cover or an OCR result. A `DELETE`, `MOVE`,
   `COPY` or `MKCOL` waits up to five seconds for a write to the same file or folder and is
-  then answered by what is there. When that write takes longer, or a file was uploaded or
-  replaced meanwhile that the request would remove, the answer is 423 as before and nothing
-  is changed. A `COPY` of a folder keeps other writes out of its destination until it is
-  done.
+  then answered by what is there. When that write takes longer, or a volume or another file
+  was uploaded or replaced meanwhile that the request would remove, the answer is 423 as
+  before and nothing is changed. The text, cover and corrections of a volume go with it. A
+  `COPY` of a folder keeps other writes out of its destination until it is done.
+- **A folder is not copied or moved onto a folder it is in** (403).
 - **When a volume is deleted while its OCR result is being saved, that result is not
   kept,** also when another volume has the name by then.
-- **A file Bunko could not put in its place is listed once in the storage status,** however
-  often it is made again.
+- **A file that Bunko makes by itself and the storage refuses is listed once in the storage
+  status,** however often it is made again: an OCR result, a cover, a `series.json` or an
+  OCR queue file. The entry goes once the storage takes the file.
+- **A library folder that is suddenly empty counts as away,** as one whose disk or share is
+  not mounted: the library is offline, and nothing is removed or written until its files
+  are back. If you emptied the folder on purpose, put any file into it, or disconnect the
+  library.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

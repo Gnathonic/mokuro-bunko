@@ -458,6 +458,10 @@ folders may be chosen depends on who chooses:
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a
   cloud folder that disappears is.
+- **An empty folder** where the library was counts as missing too: that is what the
+  folder a share belongs on looks like while the share is not mounted. The library is
+  offline until its files are back. If you emptied the folder on purpose, hidden files
+  included, put any file into it, or disconnect the library.
 - **Names**: the library's paths are case-insensitive and case-preserving on every
   host, as on Windows. On Windows, Bunko cannot write a name Windows refuses
   (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): that write shows as failed in

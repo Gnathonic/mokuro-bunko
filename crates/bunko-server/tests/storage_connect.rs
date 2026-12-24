@@ -1295,7 +1295,13 @@ mod folder_library {
             format!("There is no folder at {} yet. Create it?", shown(&fresh))
         );
         assert!(!fresh.exists(), "the Check alone makes nothing");
+        // What a store of this folder knew of the one that was there before goes.
+        let id = bunko_server::storage::store_id("folder", "", &shown(&fresh), ROOT);
+        let snapshot = bunko_remote::folder::snapshot_path(&base.join("cloud").join(id));
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot, b"{}").unwrap();
         let made = c.create_folder().await.unwrap();
+        assert!(!snapshot.exists());
         assert!(made.created && made.found, "{made:?}");
         assert_eq!((made.volumes, made.series), (0, 0));
         assert!(fresh.is_dir());
