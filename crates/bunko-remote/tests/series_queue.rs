@@ -1140,6 +1140,31 @@ fn a_rewritten_file_stays_own_through_feed_polls_on_every_provider() {
     }
 }
 
+/// A server that lists a new file with a weak tag and drops the mark later (Apache): the
+/// file is still this sink's own, and a quiet queue does not write it again.
+#[test]
+fn a_file_whose_tag_loses_its_weak_mark_is_not_written_again() {
+    let fake = FakeBackend::webdav_plain();
+    fake.weak_new_versions(true);
+    let t = T::new(fake, &[("Gamma/Gamma 1.cbz", b"zip")], no_tune);
+    t.src
+        .set(|s| put_series(s, "Gamma", vec![("Gamma 1", queued(None))]));
+    t.connect();
+    wait_until("Gamma's file", || t.file("Gamma").is_some());
+    t.idle();
+    let weak = || {
+        let m = fs::metadata(t.abs("Gamma/.mokuro-series-queue.json")).unwrap();
+        m.version().unwrap().as_str().starts_with("W/")
+    };
+    assert!(weak());
+    let n = t.uploads();
+    t.fake.weak_new_versions(false);
+    t.s().feed().poll_now();
+    wait_until("the version without the mark", || !weak());
+    quiet(&t, Duration::from_millis(1200));
+    assert_eq!(t.uploads(), n, "written again");
+}
+
 // ---- the upgrade from the root queue file, and a source with no answer yet ---------
 
 /// The root queue file a 0.8 pre-release wrote.

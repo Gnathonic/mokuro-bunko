@@ -15,6 +15,19 @@
 //! **Versions.** `version` = `cver` = `getetag` (or `<lastmod ms>-<size>` without one);
 //! `pin` = the ETag when it is strong and the probe showed `If-Match` is honoured.
 //!
+//! **Weak tags.** Apache marks the tag of a file written within the last second as weak,
+//! `W/"x"`, and gives `"x"` later: until then the file can change again and keep its tag.
+//! The mark stays in the version, as listed. A weak tag is good for one thing, to know a
+//! file Bunko wrote by it (`state.rs`, "Weak tags"), and is not trusted where the bytes
+//! have to be the ones meant:
+//! - conditional writes: `If-Match` compares strongly, so no weak tag ever meets it. A
+//!   server whose probe file has one is sent no `If-Match` at all;
+//! - ranges and pins: such a version has no pin, so a read is checked with a stat after
+//!   it, and the tag without the mark is another version there;
+//! - what was read before: a listing that shows the tag without the mark brings a change,
+//!   and the file is read again;
+//! - the proof that a file is Bunko's own before it is deleted for good.
+//!
 //! **Change feed.** WebDAV has none that every server serves, so the cursor is a
 //! generation of a snapshot (pid → version, is_dir) persisted in
 //! `<state_dir>/webdav-snapshot.json`. [`Backend::changes`] re-lists the tracked roots

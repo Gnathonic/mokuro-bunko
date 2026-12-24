@@ -188,8 +188,9 @@ pub trait FeedState: Send + Sync {
     fn keep_on_sweep(&self, _pid: &str) -> bool {
         false
     }
-    /// The upsert matches a ledger row exactly on `(pid, parent_pid, name, cver)`:
-    /// Bunko's own write, already announced at publish (D21). `name` is NFC.
+    /// The upsert matches a ledger row on `(pid, parent_pid, name, cver)`, exactly but for
+    /// the mark of a weak tag the row has: Bunko's own write, already announced at publish
+    /// (D21). `name` is NFC.
     fn is_own_echo(&self, _pid: &str, _parent_pid: Option<&str>, _name: &str, _cver: &str) -> bool {
         false
     }

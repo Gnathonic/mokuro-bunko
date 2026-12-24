@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -56,6 +57,9 @@ struct Flags {
     /// Answer every PROPFIND of a path with a final `/` with this status; `Some(0)` closes
     /// the connection without an answer.
     slash_answer: Mutex<Option<u16>>,
+    /// Give entity tags as Apache does: `"x"`, and `W/"x"` while this is `Some(true)` (there
+    /// for a file written within the last second).
+    weak: Mutex<Option<bool>>,
 }
 
 /// What a server answers instead of doing the request: a status, or [`DROPPED`].
@@ -196,7 +200,8 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     if app.flags.ignore_range.load(Ordering::SeqCst) {
         parts.headers.remove("range");
     }
-    if propagate || cut.is_some() {
+    let weak = *app.flags.weak.lock();
+    if propagate || weak.is_some() || cut.is_some() {
         parts.headers.remove("accept-encoding");
     }
     if PathCase::may_rewrite(&parts) {
@@ -217,10 +222,39 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     if propagate {
         resp = propagate_etags(&app.lib, resp).await;
     }
+    if let Some(weak) = weak {
+        resp = apache_tags(resp, weak).await;
+    }
     if let Some(c) = cut {
         resp = cut_short(resp, &c).await;
     }
     resp
+}
+
+/// Every entity tag of the answer in quotes, with the mark of a weak one if `weak`.
+async fn apache_tags(resp: Response<Body>, weak: bool) -> Response<Body> {
+    let form = |tag: &str| {
+        let mark = if weak { "W/" } else { "" };
+        format!("{mark}\"{}\"", tag.trim_matches('"'))
+    };
+    let (mut parts, mut body) = resp.into_parts();
+    if let Some(tag) = parts.headers.remove("etag") {
+        let tag = form(tag.to_str().unwrap());
+        parts.headers.insert("etag", tag.parse().unwrap());
+    }
+    if parts.status.as_u16() == 207 {
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let mut chunks = text.split("<D:getetag>");
+        let mut out = chunks.next().unwrap().to_string();
+        for chunk in chunks {
+            let (tag, rest) = chunk.split_once('<').unwrap();
+            out.push_str(&format!("<D:getetag>{}<{rest}", form(tag)));
+        }
+        parts.headers.remove("content-length");
+        body = Body::from(out);
+    }
+    Response::from_parts(parts, body)
 }
 
 /// Leave out the response naming `cut.at` and every later one; close the document.
@@ -2252,13 +2286,25 @@ impl StoreRig {
         }
     }
 
+    fn wait(&self, what: &str, done: impl Fn() -> bool) {
+        let t0 = std::time::Instant::now();
+        while !done() {
+            assert!(
+                t0.elapsed().as_secs() < 30,
+                "not in time: {what}; {:?}",
+                self.store().outbox()
+            );
+            // The worker confirms what the feed brought.
+            self.store().wait_outbox_idle(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The change feed brings that `rel` is gone.
     fn wait_gone(&self, rel: &str) {
-        let t0 = std::time::Instant::now();
-        while bunko_store::fs::metadata(self.root.join(rel)).is_ok() {
-            assert!(t0.elapsed().as_secs() < 30, "{rel} is still listed");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        self.wait(&format!("{rel} is gone"), || {
+            bunko_store::fs::metadata(self.root.join(rel)).is_err()
+        });
     }
 
     fn landed(&self) {
@@ -2382,6 +2428,91 @@ fn a_full_listing_goes_on_past_an_answer_about_another_entry() {
     r.restart(62);
     r.wait_gone("series/vol1.mokuro");
     assert!(bunko_store::fs::metadata(r.root.join("series/vol1.cbz")).is_ok());
+}
+
+/// A weak tag is a version of its own: the driver gives it as listed, with no pin, sends no
+/// condition, and the tag without the mark is a change. So what was read under the weak tag
+/// is read again.
+#[tokio::test]
+async fn a_weak_tag_pins_nothing_and_is_another_version_than_the_strong_one() {
+    let s = Server::start().await;
+    let weakly = |weak: bool| *s.flags.weak.lock() = Some(weak);
+    weakly(true);
+    let b = s.connect().await;
+    assert!(!b.caps().cas_overwrite && !b.caps().pinned_read);
+    b.locate_roots("mokuro-reader").await.unwrap();
+    let c1 = b.start_cursor().await.unwrap();
+    let weak = b.stat("series/vol1.cbz").await.unwrap().unwrap();
+    assert!(weak.cver.starts_with("W/\""), "{}", weak.cver);
+    assert_eq!(weak.pin, None);
+    weakly(false);
+    let (items, _) = page(b.changes(&c1).await.unwrap());
+    let listed = items.iter().find_map(|i| match i {
+        ChangeItem::Upsert(n) if n.pid == weak.pid => Some(n.cver.as_str()),
+        _ => None,
+    });
+    assert_eq!(listed, Some(&weak.cver[2..]));
+
+    // The probe saw strong tags: a weak one still gets no pin.
+    let b = s.connect().await;
+    assert!(b.caps().cas_overwrite && b.caps().pinned_read);
+    assert!(
+        b.stat("series/vol1.cbz")
+            .await
+            .unwrap()
+            .unwrap()
+            .pin
+            .is_some()
+    );
+    weakly(true);
+    assert_eq!(b.stat("series/vol1.cbz").await.unwrap().unwrap().pin, None);
+}
+
+/// Apache marks a file's tag weak in its first second: a file Bunko wrote is recorded with
+/// the mark and listed without it later. It is still the one Bunko wrote: its echo confirms
+/// the write, and the next write goes over it. Another tag is somebody else's file.
+#[test]
+fn a_file_whose_tag_loses_its_weak_mark_stays_bunkos_own() {
+    use bunko_store::{Durability, Mode, Origin, WriteIntent, fs};
+    let mut r = StoreRig::start(63);
+    *r.s.flags.weak.lock() = Some(true);
+    r.restart(64);
+    let rel = "series/new.mokuro";
+    let ocr = || Origin::Ocr {
+        claim: "v1".to_string(),
+    };
+    r.write(rel, ocr(), Durability::Deferred).unwrap();
+    assert!(r.store().wait_outbox_idle(Duration::from_secs(30)));
+    let meta = || fs::metadata(r.root.join(rel)).unwrap();
+    let version = || meta().version().unwrap().as_str().to_string();
+    let weak = version();
+    assert!(weak.starts_with("W/\"") && meta().own(), "{weak}");
+
+    *r.s.flags.weak.lock() = Some(false);
+    r.store().feed().poll_now();
+    r.wait("the write is confirmed", || r.store().outbox().is_empty());
+    assert_eq!(version(), weak[2..]);
+    assert!(meta().own());
+
+    // Two writes with no look at the storage in between.
+    for text in ["second", "third"] {
+        let src = r.tmp.path().join("src");
+        std::fs::write(&src, text).unwrap();
+        let base = meta().version().cloned();
+        let intent = WriteIntent::new(Mode::Replace { base }, ocr(), Durability::Deferred);
+        *r.s.flags.weak.lock() = Some(text == "second");
+        fs::publish(&src, r.root.join(rel), &intent).unwrap();
+        assert!(r.store().wait_outbox_idle(Duration::from_secs(30)));
+        assert_eq!(std::fs::read_to_string(r.s.lib.join(rel)).unwrap(), text);
+        assert!(meta().own());
+    }
+    let conflicts = r.store().conflicts();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+
+    r.s.out_of_band(|lib| std::fs::write(lib.join(rel), "somebody else's").unwrap());
+    r.store().feed().poll_now();
+    r.wait("the other file is listed", || meta().len() == 15);
+    assert!(!meta().own());
 }
 
 /// The Status fast path through a store (queue file v2 §6.6, §12.1): a series' queue

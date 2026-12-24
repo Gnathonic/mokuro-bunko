@@ -327,6 +327,10 @@
 - **A file whose name a WebDAV server takes for another file's no longer holds up the
   library once it is gone.** Nextcloud does this with a name whose bytes are not UTF-8.
   Bunko goes on showing what changes on the server.
+- **On a WebDAV server that marks a file's version as weak for its first second (Apache),
+  Bunko goes on knowing the files it wrote.** It does not take them for somebody else's,
+  does not write a series' OCR queue file again for it, and removes its copy of what it
+  sent soon after, not only at the next start.
 - **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
   is replaced in place.** An upload over it leaves one file of that name.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
