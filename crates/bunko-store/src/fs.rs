@@ -323,6 +323,20 @@ pub fn takes_name(p: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// [`LibraryStore::still_there`] of the store holding `p` (unmounted: `Ok`).
+///
+/// [`LibraryStore::still_there`]: crate::LibraryStore::still_there
+pub fn still_there(p: impl AsRef<Path>) -> io::Result<()> {
+    let p = p.as_ref();
+    if !has_remote() {
+        return Ok(());
+    }
+    match store_for(p) {
+        Some(s) => s.still_there(p),
+        None => Ok(()),
+    }
+}
+
 /// [`LibraryStore::room_for`] of the store holding `p` (unmounted: `Ok`).
 ///
 /// [`LibraryStore::room_for`]: crate::LibraryStore::room_for

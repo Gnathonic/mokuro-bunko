@@ -115,10 +115,31 @@ struct DavState {
     /// A path that is not UTF-8 is read as ISO 8859-1: an answer about another entry, and a
     /// request that reaches that one (Nextcloud).
     guesses: bool,
+    /// What it says to a name of more than 255 bytes.
+    long: Long,
+    /// Folders whose listing breaks off (500).
+    broken: BTreeSet<Vec<u8>>,
+    /// A file that is to get the name of a folder is redirected (Apache).
+    redirects: bool,
+    /// A path that goes on after a file is no address: 405 to a PROPFIND (SFTPGo).
+    ends_at_files: bool,
     /// The paths of every DELETE.
     deletes: Vec<Vec<u8>>,
     /// The paths of every MOVE the server did.
     moves: Vec<Vec<u8>>,
+}
+
+/// What a server says to a name that no disk of it holds.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+enum Long {
+    /// 500 to the file.
+    #[default]
+    Fails,
+    /// 403 to every request with it (Apache).
+    Refused,
+    /// 405 to the file. A MOVE to it answers 403, and the folder is not listed afterwards
+    /// (rclone).
+    Breaks,
 }
 
 const DAV_ROOT: &str = "dav/mokuro-reader";
@@ -156,6 +177,19 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
     let below = |p: &[u8]| [p, b"/"].concat();
     let parent = |p: &[u8]| p[..p.iter().rposition(|b| *b == b'/').unwrap_or(0)].to_vec();
     let short = st.wants_slash && st.tree.get(&p) == Some(&None) && !req.uri.path().ends_with('/');
+    let long = |p: &[u8]| p.split(|b| *b == b'/').any(|n| n.len() > 255);
+    let to = head("destination").map(|to| read(to.splitn(4, '/').nth(3).unwrap()));
+    match (st.long, req.method.as_str()) {
+        (Long::Refused, _) if long(&p) || to.as_deref().is_some_and(long) => {
+            return (403, vec![]);
+        }
+        (Long::Breaks, "PUT") if long(&p) => return (405, vec![]),
+        (Long::Breaks, "MOVE") if to.as_deref().is_some_and(long) => {
+            st.broken.insert(parent(&to.unwrap()));
+            return (403, vec![]);
+        }
+        _ => {}
+    }
     match req.method.as_str() {
         "DELETE" if short => (409, vec![]),
         "MOVE"
@@ -166,13 +200,20 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
         {
             (400, vec![])
         }
+        "MOVE"
+            if st.redirects
+                && !req.uri.path().ends_with('/')
+                && st.tree.get(to.as_ref().unwrap()) == Some(&None) =>
+        {
+            (301, vec![])
+        }
         "OPTIONS" => (200, vec![]),
         "GET" => match st.tree.get(&p) {
             Some(Some(bytes)) => (200, bytes.clone()),
             _ => (404, vec![]),
         },
         // What a disk allows (NAME_MAX).
-        "PUT" if p.split(|b| *b == b'/').any(|n| n.len() > 255) => (500, vec![]),
+        "PUT" if long(&p) => (500, vec![]),
         "PUT" if st.tree.get(&parent(&p)) != Some(&None) => (409, vec![]),
         "PUT" => {
             st.tree.insert(p, Some(body.to_vec()));
@@ -194,8 +235,7 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
         "MOVE" if !st.tree.contains_key(&p) => (404, vec![]),
         "MOVE" if st.fixed.contains(&p) => (403, vec![]),
         "MOVE" => {
-            let to = head("destination").unwrap();
-            let to = read(to.splitn(4, '/').nth(3).unwrap());
+            let to = to.unwrap();
             if st.tree.contains_key(&to) && head("overwrite") == Some("F") {
                 return (412, vec![]);
             }
@@ -217,6 +257,15 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
                 }
             }
             (if stays.is_empty() { 201 } else { 207 }, vec![])
+        }
+        "PROPFIND" if st.broken.contains(&p) => (500, vec![]),
+        "PROPFIND"
+            if st.ends_at_files
+                && (0..p.len())
+                    .filter(|i| p[*i] == b'/')
+                    .any(|i| matches!(st.tree.get(&p[..i]), Some(Some(_)))) =>
+        {
+            (405, vec![])
         }
         "PROPFIND" if !st.tree.contains_key(&p) || st.lost.contains(&p) => (404, vec![]),
         "PROPFIND" if head("depth") == Some("infinity") => (403, vec![]),
@@ -620,8 +669,12 @@ fn merges_done<B: Backend + 'static>(t: &Lib<B>) -> usize {
 /// of a series with such a file in it, is refused too.
 #[test]
 fn a_webdav_folder_with_an_unlisted_file_is_never_deleted() {
-    for (odd, raw_hrefs) in [(&b"Vol 2.cbz"[..], false), (b"What?.cbz", true)] {
-        let what = String::from_utf8_lossy(odd);
+    for (odd, raw_hrefs, slash) in [
+        (&b"Vol 2.cbz"[..], false, false),
+        (b"Vol 2.cbz", false, true),
+        (b"What?.cbz", true, false),
+    ] {
+        let what = format!("{}, slash {slash}", String::from_utf8_lossy(odd));
         let dav = Dav::start();
         dav.make(&[], b"Fate");
         dav.put(&[b"Fate"], b"Vol1.cbz", b"one");
@@ -635,6 +688,7 @@ fn a_webdav_folder_with_an_unlisted_file_is_never_deleted() {
         {
             let mut st = dav.state.lock();
             st.raw_hrefs = raw_hrefs;
+            st.wants_slash = slash;
             if !raw_hrefs {
                 st.failing.insert(dav_path(&[b"fate"], odd));
                 st.failing.insert(dav_path(&[b"fate (not merged)"], odd));
@@ -868,6 +922,8 @@ fn a_webdav_server_never_renames_or_deletes_the_neighbour() {
         dav.put(&[name], b"Vol 1.cbz", b"one");
         dav.put(&[b"Saga"], name, name);
     }
+    dav.make(&[], b"Kept");
+    dav.put(&[b"Saga"], b"kept", b"kept");
     let tmp = TempDir::new().unwrap();
     let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
     {
@@ -877,21 +933,33 @@ fn a_webdav_server_never_renames_or_deletes_the_neighbour() {
         st.moves.clear();
     }
     let shown = bunko_remote::names::mark(stray);
-    for rel in [shown.clone(), format!("Saga/{shown}")] {
+    for (rel, onto) in [
+        (shown.clone(), "Kept"),
+        (format!("Saga/{shown}"), "Saga/kept"),
+    ] {
         let from = t.abs(&rel);
         fs::rename(&from, t.abs("Saga/more")).expect_err(&rel);
+        // Nor does what has the new name go for it.
+        let e = fs::rename(&from, t.abs(onto)).expect_err(&rel);
+        assert!(bunko_store::is_conflict(&e), "{rel}: {e}");
+        assert!(fs::exists(t.abs(onto)), "{rel}");
         match fs::is_dir(&from) {
-            true => fs::remove_dir_all(&from),
-            false => fs::remove_file(&from),
+            true => {
+                let e = fs::remove_dir_all(&from).expect_err(&rel);
+                assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}");
+            }
+            false => {
+                let e = fs::remove_file(&from).expect_err(&rel);
+                assert!(bunko_store::is_conflict(&e), "{rel}: {e}");
+            }
         }
-        .expect_err(&rel);
         assert!(fs::exists(&from), "{rel}");
     }
     {
         let st = dav.state.lock();
         assert_eq!((&st.deletes, &st.moves), (&vec![], &vec![]));
     }
-    assert_eq!(dav.list(&[b"Saga"]).len(), 2);
+    assert_eq!(dav.list(&[b"Saga"]).len(), 3);
     assert_eq!(dav.list(&[meant]).len(), 1);
     fs::rename(t.abs("Saga/café"), t.abs("Saga/more")).unwrap();
 }
@@ -952,6 +1020,123 @@ fn a_long_name_is_uploaded_to_a_webdav_server() {
         }
     }
     assert_eq!(dav.list(&[b"Saga"]).len(), 2, "no file on its way is left");
+}
+
+/// The result for a volume whose name leaves no room for it has a name that no disk holds.
+/// It ends with one entry, whatever the server says to such a name, and the rest of the
+/// series is written, listed and renamed as ever.
+#[test]
+fn a_name_the_server_does_not_hold_holds_nothing_up() {
+    let title = "巻".repeat(83);
+    for long in [Long::Fails, Long::Refused, Long::Breaks] {
+        let dav = Dav::start();
+        dav.state.lock().long = long;
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+        dav.put(&[b"Saga"], format!("{title}.cbz").as_bytes(), b"long");
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        let deferred = |rel: &str, origin: Origin, mode: Mode| {
+            let src = t.tmp.join("staged");
+            std::fs::write(&src, b"{}").unwrap();
+            let w = WriteIntent::new(mode, origin, Durability::Deferred);
+            fs::publish(&src, t.abs(rel), &w).unwrap();
+        };
+        let result = format!("Saga/{title}.mokuro");
+        assert_eq!(result.len() - "Saga/".len(), 256);
+        let ocr = Origin::Ocr { claim: "c1".into() };
+        deferred(&result, ocr, Mode::CreateNew);
+        for rel in ["Saga/series.json", "catalog.json"] {
+            deferred(rel, Origin::Compiler, Mode::Replace { base: None });
+        }
+        t.idle();
+        let held = |dir: &[&[u8]], name: &[u8]| dav.list(dir).iter().any(|(n, _)| n == name);
+        assert!(held(&[b"Saga"], b"series.json"), "{long:?}");
+        assert!(held(&[], b"catalog.json"), "{long:?}");
+        let entries = t.store.conflicts();
+        assert!(
+            matches!(&entries[..], [(_, path, _)] if *path == result),
+            "{long:?}: {entries:?}"
+        );
+
+        // A client that asks for such a name hears so, and nothing is moved to it.
+        t.put(&result, b"{}").expect_err("no such name");
+        let vol = t.abs(&format!("Saga/{title}.cbz"));
+        fs::rename(&vol, t.abs(&format!("Saga/{title}.mokuro"))).expect_err("no such name");
+        assert_eq!(fs::read(&vol).unwrap(), b"long", "{long:?}");
+        assert!(dav.state.lock().broken.is_empty(), "{long:?}");
+        dav.put(&[b"Saga"], b"Vol 2.cbz", b"two");
+        t.store.feed().poll_now();
+        wait_until("the next volume", || fs::exists(t.abs("Saga/Vol 2.cbz")));
+        assert_eq!(t.store.health(), bunko_store::Health::Online, "{long:?}");
+    }
+}
+
+/// A folder has taken a name that the library does not show yet, on a server that redirects
+/// a file away from it: a rename to that name is refused as one to a taken name, and the
+/// folder is shown.
+#[test]
+fn a_rename_onto_an_unlisted_folder_is_refused_as_a_taken_name() {
+    for redirects in [false, true] {
+        let dav = Dav::start();
+        dav.state.lock().redirects = redirects;
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        dav.make(&[b"Saga"], b"Vol 2.cbz");
+        dav.put(&[b"Saga", b"Vol 2.cbz"], b"Vol 9.cbz", b"nine");
+        let (from, to) = (t.abs("Saga/Vol 1.cbz"), t.abs("Saga/Vol 2.cbz"));
+        let e = fs::rename(&from, &to).unwrap_err();
+        assert!(bunko_store::is_conflict(&e), "{redirects}: {e}");
+        assert_eq!(fs::read(&from).unwrap(), b"one", "{redirects}");
+        assert_eq!(dav.list(&[b"Saga"]).len(), 2, "{redirects}");
+        wait_until("the folder is shown", || fs::exists(to.join("Vol 9.cbz")));
+    }
+}
+
+/// A file in the place of a folder whose files the library shows: they are gone, whatever
+/// the server answers to an address that goes on after the file. The library goes on, also
+/// where Bunko finds it so when it lists everything.
+#[test]
+fn a_file_in_the_place_of_a_full_folder_does_not_stop_the_library() {
+    for ends_at_files in [false, true] {
+        for listed_anew in [false, true] {
+            let what = format!("405 {ends_at_files}, listed anew {listed_anew}");
+            let dav = Dav::start();
+            dav.make(&[], b"Saga");
+            dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+            dav.make(&[b"Saga"], b"extras");
+            dav.make(&[b"Saga", b"extras"], b"deep");
+            dav.put(&[b"Saga", b"extras", b"deep"], b"Vol 9.cbz", b"nine");
+            dav.put(&[b"Saga", b"extras"], b"Vol 8.cbz", b"eight");
+            // The driver keeps what it has listed there.
+            let (tmp, driver) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let mut t = Lib::open(Arc::new(dav.connect(&driver)), &tmp).steady();
+            assert!(fs::exists(t.abs("Saga/extras/deep/Vol 9.cbz")), "{what}");
+            {
+                let mut st = dav.state.lock();
+                st.ends_at_files = ends_at_files;
+                let extras = dav_path(&[b"Saga"], b"extras");
+                st.tree.retain(|k, _| !k.starts_with(&extras));
+                st.tree.insert(extras, Some(b"a file".to_vec()));
+            }
+            if listed_anew {
+                drop(t);
+                let driver = TempDir::new().unwrap();
+                t = Lib::open(Arc::new(dav.connect(&driver)), &tmp).steady();
+            } else {
+                t.store.feed().poll_now();
+            }
+            wait_until(&what, || fs::is_file(t.abs("Saga/extras")));
+            assert!(!fs::exists(t.abs("Saga/extras/Vol 8.cbz")), "{what}");
+            // The next look finds its way too.
+            dav.put(&[b"Saga"], b"Vol 2.cbz", b"two");
+            t.store.feed().poll_now();
+            wait_until(&what, || fs::exists(t.abs("Saga/Vol 2.cbz")));
+            assert_eq!(t.store.health(), bunko_store::Health::Online, "{what}");
+        }
+    }
 }
 
 /// A merge on a server that wants a folder's final `/` takes the subfolder along and removes

@@ -7,7 +7,7 @@
 
 use percent_encoding::{percent_decode_str, percent_encode};
 
-use super::{SEGMENT, WebDavBackend, status_err, xml};
+use super::{LONGEST_NAME, SEGMENT, WebDavBackend, status_err, xml};
 use crate::backend::{BErr, HashKind};
 
 /// What a WebDAV server can do.
@@ -116,8 +116,10 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
         _ => return Ok(p),
     }
     let made = make_dir(b, DIR).await?;
-    if !made.status().is_success() {
-        return unwritten(&made).map(|()| p);
+    match made.status().as_u16() {
+        // 405: a leftover the server does not delete, or not now. Its files are written again.
+        200..=299 | 405 => {}
+        _ => return unwritten(&made).map(|()| p),
     }
     let r = write_probes(b, &mut p).await;
     b.delete_quietly(DIR, true).await;
@@ -282,13 +284,15 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     // If-None-Match: * must refuse an existing name and accept a new one.
     let existing = put(b, &file, b"bunko-probe-4", &[("if-none-match", "*".into())]).await?;
     if existing == 412 {
-        let fresh = put(
-            b,
-            &format!("{DIR}/.bunko-probe-new"),
-            b"bunko-probe",
-            &[("if-none-match", "*".into())],
-        )
-        .await?;
+        let new = format!("{DIR}/.bunko-probe-new");
+        let if_new = [("if-none-match", "*".to_string())];
+        let create = || put(b, &new, b"bunko-probe", &if_new);
+        let mut fresh = create().await?;
+        if fresh == 412 {
+            // It can be there from an interrupted probe.
+            b.delete_quietly(&new, false).await;
+            fresh = create().await?;
+        }
         p.if_none_match = (200..300).contains(&fresh);
     }
 
@@ -311,7 +315,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
 
     // Nested and in-place change propagation to the folder's ETag.
     let nested = format!("{DIR}/n");
-    if mkcol(b, &nested).await?.status().as_u16() == 201 {
+    if make_dir(b, &nested).await?.status().as_u16() == 201 {
         let f = format!("{nested}/f");
         let e0 = etag(b, DIR, true).await?;
         let created = put(b, &f, b"one", &[]).await?;
@@ -324,10 +328,12 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
             && e0 != e1
             && e1 != e2;
     }
-    Ok(())
+
+    // It takes a plain file still: a refusal above was no passing trouble.
+    unwritten(&put_answer(b, &file, b"bunko-probe", &[]).await?)
 }
 
-/// The kinds of characters that some servers do not keep in a name: what a name holds
+/// What some servers do not keep in a name, or not take at all: what a name holds
 /// ([`NameKinds::of`]), or what a server was seen to keep ([`names`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct NameKinds {
@@ -339,6 +345,8 @@ pub(super) struct NameKinds {
     control: bool,
     /// Bytes that are not UTF-8.
     stray_byte: bool,
+    /// More bytes than most disks allow ([`LONGEST_NAME`]).
+    long: bool,
 }
 
 impl NameKinds {
@@ -349,6 +357,7 @@ impl NameKinds {
             backslash: name.contains(&b'\\'),
             control: name.iter().any(u8::is_ascii_control),
             stray_byte: std::str::from_utf8(name).is_err(),
+            long: name.len() > LONGEST_NAME,
         }
     }
 
@@ -363,6 +372,7 @@ impl NameKinds {
             && (!self.backslash || kept.backslash)
             && (!self.control || kept.control)
             && (!self.stray_byte || kept.stray_byte)
+            && (!self.long || kept.long)
     }
 
     fn add(&mut self, other: NameKinds) {
@@ -370,6 +380,7 @@ impl NameKinds {
         self.backslash |= other.backslash;
         self.control |= other.control;
         self.stray_byte |= other.stray_byte;
+        self.long |= other.long;
     }
 }
 
@@ -383,6 +394,14 @@ const NAMES: [&[u8]; 4] = [
     b"bunko-probe-control\x01\t\r\x1f\x7fx",
     b"bunko-probe-byte\xffx",
 ];
+
+/// One byte more than most disks allow, in 98 letters: a server on Windows or macOS counts
+/// those.
+const LONG: &str = concat!(
+    "bunko-probe-long-xx",
+    "巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻",
+    "巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻",
+);
 
 /// A name every server takes: while it does, a failure is about the odd name.
 const PLAIN: &[u8] = b"plain";
@@ -443,6 +462,15 @@ async fn write_names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
         if listed.iter().any(|l| l == name) {
             kept.add(NameKinds::of(name));
         }
+    }
+    // The long one last, and a PUT: a MOVE to one makes some servers break off every listing
+    // of the folder for a while. What it does to the listing is not laid on the others.
+    let long = LONG.as_bytes();
+    if matches!(settled(b, || put_name(b, long)).await?, Some(200..=299))
+        && let Some(listed) = settled(b, || list_names(b)).await?
+        && listed.iter().any(|l| l == long)
+    {
+        kept.add(NameKinds::of(long));
     }
     Ok(kept)
 }
@@ -523,7 +551,7 @@ fn last_segment(href: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NAMES, NameKinds, PutEtag, last_segment};
+    use super::{LONG, NAMES, NameKinds, PutEtag, last_segment};
 
     #[test]
     fn a_put_etag_is_used_only_in_the_form_the_listing_has() {
@@ -560,15 +588,17 @@ mod tests {
         assert!(of(b"a\\b").backslash);
         assert!(of(b"Icon\r").control && of(b"\x7f").control);
         assert!(of(b"caf\xe9").stray_byte);
+        assert_eq!(LONG.len(), 256);
+        assert!(of(&LONG.as_bytes()[..255 - 2]).is_empty());
         // Each file of the probe stands for one kind, and together for all of them.
         let mut all = NameKinds::default();
-        for n in NAMES {
+        for n in NAMES.into_iter().chain([LONG.as_bytes()]) {
             let k = of(n);
-            let count = [k.colon, k.backslash, k.control, k.stray_byte];
+            let count = [k.colon, k.backslash, k.control, k.stray_byte, k.long];
             assert_eq!(count.iter().filter(|x| **x).count(), 1, "{k:?}");
             all.add(k);
         }
-        assert!(all.colon && all.backslash && all.control && all.stray_byte);
+        assert!(all.colon && all.backslash && all.control && all.stray_byte && all.long);
         assert!(of(b"a:\\\r\xff").within(all));
         assert!(!of(b"a:\\").within(colon));
         assert!(NameKinds::default().within(NameKinds::default()));

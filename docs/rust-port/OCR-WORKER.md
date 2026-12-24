@@ -129,7 +129,10 @@ shared with WebDAV (bunko-dav exposes it). The scheduler first drops a late resu
 claim the session no longer owns, then hands the rest to a helper thread. The steps, in
 order:
 
-1. Archive-still-current check (else the result is discarded).
+1. Archive-still-current check (else the result is discarded). It is made again under the
+   write locks of the archive and of the sidecar, which are both held until the file is in
+   place. While a client writes the archive, the job goes back to the queue until the next
+   scan.
 2. The result exists and matches the announced sha256.
 3. JSON validity.
 4. Normalisation: title, volume, uuids and `ocr_engine` stamping (bunko-layout has the

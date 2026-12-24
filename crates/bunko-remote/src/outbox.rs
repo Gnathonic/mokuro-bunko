@@ -1014,7 +1014,7 @@ impl<B: Backend> Core<B> {
     /// two would otherwise wait for each other.
     ///
     /// Any op waits while the removal of the folder it writes into is held back (D19), and
-    /// `catalog.json` does not wait for such a one.
+    /// none waits for such a one.
     fn deps_done(&self, op: &Op, ops: &BTreeMap<u64, Op>) -> bool {
         let others = || {
             ops.values().filter(move |o| {
@@ -1035,6 +1035,7 @@ impl<B: Backend> Core<B> {
                     && !others().any(|o| {
                         !matches!(o.origin, Origin::Compiler | Origin::Status)
                             && under(&o.dest, &series)
+                            && !self.feed.holds_back(&o.dest)
                     })
             }
             (Origin::Compiler, "catalog.json") if op.dest.segments().len() == 1 => {
@@ -1048,6 +1049,7 @@ impl<B: Backend> Core<B> {
                     o.id < op.id
                         && matches!(o.origin, Origin::Ocr { .. } | Origin::Compiler)
                         && under(&o.dest, &series)
+                        && !self.feed.holds_back(&o.dest)
                 })
             }
             _ => true,
@@ -1535,6 +1537,33 @@ impl<B: Backend> Core<B> {
         .map(|_| false)
     }
 
+    /// `rel` (`pid`, a folder or not) is in the storage as the index shows it, so a move of
+    /// it finds it. Asked before what has the destination is removed. The error is the one
+    /// the move would end with.
+    pub(crate) async fn still_there(
+        &self,
+        rel: &RelPath,
+        pid: &str,
+        folder: bool,
+    ) -> io::Result<()> {
+        let now = match self.backend.stat(pid).await {
+            Ok(n) => n.filter(|n| !n.trashed),
+            Err(BErr::NotFound) => None,
+            Err(e) => return Err(berr_to_io(e)),
+        };
+        let gone = match now {
+            None => conflict(format!("{rel}: it is gone from the storage")),
+            Some(n)
+                if self.caps().path_ids && (n.is_dir != folder || !answers_for(&n.pid, pid)) =>
+            {
+                other_there(rel, folder, n.is_dir)
+            }
+            Some(_) => return Ok(()),
+        };
+        self.feed.poll_now();
+        Err(gone)
+    }
+
     /// Whether something would go with the folder `pid` that nobody was shown: the storage
     /// is asked ([`Backend::contents`]) about it and every folder the index has below it.
     /// Where the index shows no file there, that is anything but junk. Where it shows
@@ -1581,10 +1610,10 @@ impl<B: Backend> Core<B> {
                     }
                     continue;
                 }
-                // A file has its place by now.
+                // A file has its place by now, or the server takes the name for another one.
                 Err(e) if self.caps().path_ids && matches!(classify(&e), Class::Permanent) => {
                     match self.backend.stat(d).await? {
-                        Some(n) if !n.is_dir => {
+                        Some(n) if !n.is_dir || !answers_for(&n.pid, d) => {
                             self.feed.poll_now();
                             return Ok(true);
                         }
@@ -2418,7 +2447,7 @@ impl<B: Backend> Core<B> {
             }
             Err(e) => {
                 drop(window);
-                if matches!(e, BErr::PreconditionFailed) {
+                if matches!(e, BErr::PreconditionFailed | BErr::NameConflict) {
                     self.feed.poll_now(); // something else is there than the index shows
                 }
                 Ok(self.on_error(op, e, None).await)
@@ -2540,8 +2569,10 @@ impl<B: Backend> Core<B> {
         let node = self.index.lock().node(&pid);
         if op.state == OpState::Uploading {
             match self.backend.stat(&pid).await {
-                Ok(None) => return self.commit_trash(op, &pid, node).map(Some),
-                Ok(Some(n)) if n.trashed => return self.commit_trash(op, &pid, node).map(Some),
+                Ok(None) => return self.trashed(op, &pid, node, None).await.map(Some),
+                Ok(Some(n)) if n.trashed => {
+                    return self.trashed(op, &pid, node, None).await.map(Some);
+                }
                 _ if op.reconcile_only => {
                     self.finish(op, OpState::Discarded);
                     return Ok(Some(Step::Done(Published::default())));
@@ -2603,9 +2634,7 @@ impl<B: Backend> Core<B> {
         match r {
             Ok(_) | Err(BErr::NotFound) => {
                 self.fail_at("uploaded")?;
-                let step = self.commit_trash(op, &pid, node).map(Some);
-                drop(window);
-                step
+                self.trashed(op, &pid, node, Some(window)).await.map(Some)
             }
             Err(e) => {
                 drop(window);
@@ -2623,6 +2652,23 @@ impl<B: Backend> Core<B> {
         self.finish(op, OpState::Discarded);
         self.feed.poll_now();
         Step::Gave(other_there(rel, op.folder, folder))
+    }
+
+    /// The delete `op` is done. The feed can have listed a file while a write of it still
+    /// waited: that one goes with it.
+    async fn trashed(
+        &self,
+        op: &mut Op,
+        pid: &str,
+        node: Option<RNode>,
+        window: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    ) -> Result<Step, Crash> {
+        let step = self.commit_trash(op, pid, node)?;
+        drop(window);
+        if !op.folder && op.group.is_none() {
+            self.end_unlanded(&op.dest, op.id).await;
+        }
+        Ok(step)
     }
 
     pub(crate) fn commit_trash(
@@ -2672,6 +2718,9 @@ impl<B: Backend> Core<B> {
             // shadowed copy, or the feed got there first) nothing.
             self.emit_changes(&changes);
         } else {
+            if is_dir {
+                self.feed.folder_removed(&op.dest);
+            }
             (self.emit)(WatchEvent::Removed {
                 path: self.abs(&op.dest),
                 is_dir,
@@ -2704,26 +2753,26 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    /// The new file `rel` was deleted while its Deferred write waits for another try, the
-    /// last one's outcome in doubt. With nothing at `rel` in the storage the write is over,
-    /// so that it never lands there afterwards. One that landed, or that nobody can ask
-    /// about now, is settled at its next run.
-    pub(crate) async fn end_unlanded(&self, rel: &RelPath) {
-        let Ok(_g) = tokio::time::timeout(BARRIER, self.exec.lock()).await else {
-            return;
-        };
-        let waiting: Vec<Op> = {
+    /// The file `rel` was deleted while Deferred writes of it (older than the op `before`)
+    /// wait for another try, the last one's outcome in doubt. With nothing at `rel` in the
+    /// storage they are over, so that none lands there afterwards. One that landed, or that
+    /// nobody can ask about now, is settled at its next run. Under the op lock (`exec`):
+    /// none of them runs.
+    pub(crate) async fn end_unlanded(&self, rel: &RelPath, before: u64) {
+        let mut over: Vec<Op> = {
             let ops = self.ops.lock();
             let sent = |o: &&Op| {
-                o.durability == Durability::Deferred
+                o.id < before
+                    && o.durability == Durability::Deferred
                     && o.group.is_none()
                     && o.state == OpState::Uploading
             };
             ops.values().filter(sent).cloned().collect()
         };
-        let Some(op) = waiting.iter().find(|o| self.current_dest(o) == *rel) else {
+        over.retain(|o| self.current_dest(o) == *rel);
+        if over.is_empty() {
             return;
-        };
+        }
         let Some(parent) = self.parent_pid_of(rel) else {
             return;
         };
@@ -2732,9 +2781,11 @@ impl<B: Backend> Core<B> {
             Err(BErr::NotFound) => {}
             _ => return,
         }
-        let op = self.ops.lock().remove(&op.id);
-        if let Some(op) = op {
-            self.deleted_unsent(op, rel);
+        for o in over {
+            let op = self.ops.lock().remove(&o.id);
+            if let Some(op) = op {
+                self.deleted_unsent(op, rel);
+            }
         }
     }
 

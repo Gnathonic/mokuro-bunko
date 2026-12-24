@@ -330,7 +330,14 @@
   in the library folder, it goes at the next start.
 - **A volume whose name is nearly as long as a disk allows can be saved on a WebDAV server,**
   with its OCR and its cover. It no longer holds up `catalog.json` for the whole library,
-  and neither does a file whose own name gets too long for the disk.
+  and neither does a file whose own name gets too long for the disk. A new name of more than
+  255 bytes is refused before the file is sent, unless the server keeps such names.
+- **In a cloud library or a library folder, a file or folder that is moved onto another one,
+  or a file copied onto one, replaces it only while the storage still has it.** Otherwise
+  the answer is 412, and nothing is removed. A move on a WebDAV server to a name that a
+  folder has taken by then gets the same answer.
+- **On a WebDAV server, a file in the place of a folder no longer keeps Bunko from showing
+  what changes there.**
 - **When a WebDAV server refuses to delete something (409), the request fails,** and Bunko
   goes on listing what is there.
 - **A file whose name a WebDAV server takes for another file's no longer holds up the
@@ -353,13 +360,14 @@
   is current again without a restart. The start waits up to 10 seconds for the storage
   before the web pages open. A password the WebDAV server refuses is still named as the
   problem and is not tried again: connect the library again with the right one. The same
-  goes for a MEGA session that has ended. A server that takes a request and does not answer
-  it for 30 seconds counts as one that cannot be reached. One that is too busy to write
-  when Bunko connects is asked again what it can do.
+  goes for a MEGA session that has ended. When Bunko connects, a server that takes a
+  request and does not answer it for 30 seconds counts as one that cannot be reached, and
+  one that is too busy to write is asked again what it can do.
 - **While Bunko holds back the removal of many files that went from a cloud library or a
   library folder at once, what it has to write into their folders waits.** It is not made
-  again every few seconds, and `catalog.json` is written meanwhile. Once the folders are
-  back, those files are written.
+  again every few seconds, and the rest of the library is written meanwhile, also after a
+  restart. Once the folders are back, those files are written. What Bunko itself wrote
+  within the last hour stays listed until the hour is over.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now
@@ -378,9 +386,10 @@
   that is too large for the space left does not hold back the rest. Only the small file that
   says which Bunko manages the library is still tried as usual.
 - **A new file of Bunko's that a cloud library or a library folder refused, for want of space
-  or for another reason, is dropped when you delete it,** as one never sent.
-- **When a volume is deleted while its OCR result is being saved, no OCR file is left
-  behind.** Nor is one when another volume has the name by then.
+  or for another reason, is dropped when you delete it,** as one never sent. So is one
+  whose upload broke off.
+- **When a volume is deleted while its OCR result is being saved, that result is not
+  kept,** also when another volume has the name by then.
 - **A file Bunko could not put in its place is listed once in the storage status,** however
   often it is made again.
 

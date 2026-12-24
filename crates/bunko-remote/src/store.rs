@@ -1935,8 +1935,7 @@ async fn start_lease<B: Backend>(
     if adopted.wait_for(|a| *a).await.is_err() {
         return;
     }
-    let mut rx = core.feed.subscribe();
-    if rx.wait_for(|s| *s == EngineState::Steady).await.is_err() {
+    if core.feed.wait_synced().await.is_err() {
         return;
     }
     let root = loop {
@@ -2346,6 +2345,18 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         } else {
             Err(self.core.fence_refusal())
         }
+    }
+
+    /// A write that waits to be sent moves as it is; anything else the provider is asked for.
+    fn still_there(&self, p: &Path) -> io::Result<()> {
+        let (rel, e) = (self.rel(p)?, self.lookup(p)?);
+        let Some(pid) = e.winner_pid else {
+            return Ok(());
+        };
+        let core = self.core.clone();
+        self.block_on("move", async move {
+            core.still_there(&rel, &pid, e.is_dir).await
+        })
     }
 
     /// Room for `len` bytes above the free-space floor, after evicting the spool and

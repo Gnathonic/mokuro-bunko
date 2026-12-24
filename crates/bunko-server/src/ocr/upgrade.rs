@@ -335,6 +335,8 @@ struct SwapError {
     edited: bool,
     /// The archive is gone, or another one: nothing is written for it.
     archive_gone: bool,
+    /// A WebDAV write holds a lock ([`super::collect::locked`]).
+    locked: Option<Outcome>,
 }
 
 impl From<String> for SwapError {
@@ -344,6 +346,7 @@ impl From<String> for SwapError {
             refused: false,
             edited: false,
             archive_gone: false,
+            locked: None,
         }
     }
 }
@@ -532,8 +535,9 @@ impl Upgrade {
 
     /// An EDITED main over an outdated recipe ([`Recipe::under`]) is owed newer OCR
     /// beside it, as the layer [`Self::edited_main_layer`], while that layer is missing in
-    /// every spelling or is Bunko's own output at an older revision. A file of anyone else's at that name
-    /// stays, and owes nothing: the result could only be discarded, every walk.
+    /// every spelling or is Bunko's own output at an older revision. A file of anyone
+    /// else's at that name stays, and owes nothing: the result could only be discarded,
+    /// every walk.
     fn edited_owes_layer(&self, cbz: &Path, rel: &str) -> bool {
         let outdated = self
             .census
@@ -578,8 +582,7 @@ impl Upgrade {
             .ok_or_else(|| Outcome::Superseded(super::collect::SHADOWED.into()))?;
         let (plain, gz) = super::owed::listed_sidecar_paths(cbz, &layer_row.sidecar_suffix())
             .ok_or_else(|| Outcome::Superseded(super::collect::SHADOWED.into()))?;
-        let locked =
-            |p: &Path| Outcome::Busy(format!("{} is locked by a WebDAV write", p.display()));
+        let locked = |p: &Path| super::collect::locked(p, cbz);
         let _bare_guard = self.locks.try_lock(&bare).ok_or_else(|| locked(&bare))?;
         let _guard = self.locks.try_lock(&plain).ok_or_else(|| locked(&plain))?;
         // A DELETE of the volume holds this one, and takes only the files it found at first.
@@ -1105,6 +1108,7 @@ impl Upgrade {
                 refused: false,
                 edited: true,
                 archive_gone: false,
+                locked: None,
             });
         }
         if !self.outdated(&recipe) {
@@ -1159,9 +1163,15 @@ impl Upgrade {
             "the volume is in a case-variant group, or its OCR's name is another volume's"
                 .to_string()
         })?;
-        let Some(_guard) = self.locks.try_lock(&bare) else {
-            return Err(format!("{} is locked by a WebDAV write", bare.display()).into());
+        // The archive's lock too, until the file is in place: a DELETE of the volume holds
+        // only that one.
+        let lock = |p: &Path| {
+            self.locks.try_lock(p).ok_or_else(|| SwapError {
+                locked: Some(super::collect::locked(p, cbz)),
+                ..format!("{} is locked by a WebDAV write", p.display()).into()
+            })
         };
+        let _guards = [lock(&bare)?, lock(cbz)?];
         // Under the lock, from a fresh listing: a file that reached the name since, in
         // another spelling, is the volume's primary now (judged by the next census).
         if bunko_library::sidecar::sibling(cbz, ".mokuro").as_ref() != Some(&bare) {
@@ -1202,7 +1212,7 @@ impl Upgrade {
         if let Some(hook) = hook {
             hook(bare);
         }
-        // After the look at the sidecar: a DELETE of the volume takes that one last.
+        // The storage can have lost it all the same.
         if !install.archive_stands(cbz) {
             return Err(SwapError {
                 archive_gone: true,
@@ -1234,6 +1244,7 @@ impl Upgrade {
             text: format!("could not install {}: {e}", bare.display()),
             edited: false,
             archive_gone: false,
+            locked: None,
         })?;
         // Bookkeeping: the old file's provenance row goes with it (the caller records the
         // new file's), or the next census would read the old recipe off it.
@@ -1618,8 +1629,7 @@ pub fn swap_in_generated(req: &CollectRequest, cbz: &Path) -> Result<(PathBuf, S
         // say): not a failure of the volume; the job goes back to the queue, as a plain
         // install's does.
         Err(e) if e.refused => Err(Outcome::Held(e.text)),
-        Err(e) if e.text.contains("locked") => Err(Outcome::Busy(e.text)),
-        Err(e) => Err(Outcome::Failed(e.text)),
+        Err(e) => Err(e.locked.unwrap_or(Outcome::Failed(e.text))),
     }
 }
 

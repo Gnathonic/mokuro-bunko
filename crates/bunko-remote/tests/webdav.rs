@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -876,8 +877,8 @@ async fn a_folder_is_moved_copied_and_deleted_on_a_server_that_wants_its_final_s
     }
 }
 
-/// rclone refuses a name that is too long for the disk with a 403. That is about the name:
-/// the write is not tried again and again.
+/// rclone refuses a name that is too long for the disk with a 403, and then does not list the
+/// folder for a while. Such a name is refused before, and not tried again and again.
 #[tokio::test]
 async fn a_403_for_a_name_no_disk_holds_is_about_the_name() {
     let s = Server::start().await;
@@ -892,7 +893,10 @@ async fn a_403_for_a_name_no_disk_holds_is_about_the_name() {
     let write = async |name: &str| upload(&b, new_in("series", name), tmp.path(), b"x").await;
     let long = format!("{}.mokuro", "巻".repeat(83));
     assert_eq!(long.len(), 256);
+    take_log(&s);
     assert_eq!(write(&long).await.err(), Some(BErr::InvalidName));
+    let log = take_log(&s);
+    assert!(!log.iter().any(|l| l.starts_with("MOVE")), "{log:?}");
     let r = write("vol2.mokuro").await;
     assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
 }
@@ -3077,6 +3081,56 @@ async fn a_server_too_busy_to_write_is_asked_again() {
     }
 }
 
+/// A server that gets too busy while it is asked what it can do has not said that it can do
+/// less: the next call asks again.
+#[tokio::test]
+async fn a_server_that_gets_busy_during_the_probe_is_asked_again() {
+    let s = Server::start().await;
+    take_log(&s);
+    let can = s.connect().await.probe();
+    let puts = take_log(&s);
+    let puts = puts.iter().filter(|l| l.starts_with("PUT")).count();
+    assert!(can.if_match && can.if_none_match && puts > 4, "{can:?}");
+    for before in 1..puts {
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let busy = move |m: &str| m == "PUT" && sent.fetch_add(1, SeqCst) >= before;
+        answer(&s, move |m, _| busy(m).then_some(503));
+        let b = WebDavBackend::new(s.cfg()).unwrap();
+        let e = b.locate_roots("mokuro-reader").await.unwrap_err();
+        assert!(matches!(e, BErr::Transient(_)), "{before}: {e:?}");
+        answer(&s, |_, _| None);
+        assert_eq!(b.locate_roots("mokuro-reader").await.unwrap().len(), 1);
+        assert_eq!(b.probe(), can, "{before}");
+    }
+}
+
+/// The folder of a probe that broke off is still there and cannot be deleted now: that says
+/// nothing about the server either. Where only the folder stays, the probe runs in it.
+#[tokio::test]
+async fn a_leftover_probe_folder_is_no_answer() {
+    let s = Server::start().await;
+    s.flags.propagate.store(true, SeqCst);
+    let can = s.connect().await.probe();
+    assert!(can.if_none_match && can.nested_propagation, "{can:?}");
+    let leftover = s.lib.join(".bunko-probe-d");
+    answer(&s, |m, _| (m == "DELETE").then_some(502));
+    assert_eq!(s.connect().await.probe(), can);
+    let left = |name: &str| leftover.join(name).exists();
+    assert!(left(".bunko-probe-Aa") && left(".bunko-probe-new") && left("n/f"));
+
+    answer(&s, |m, _| matches!(m, "DELETE" | "PUT").then_some(502));
+    let b = WebDavBackend::new(s.cfg()).unwrap();
+    let e = b.locate_roots("mokuro-reader").await.unwrap_err();
+    assert!(matches!(e, BErr::Transient(_)), "{e:?}");
+    let folder = |m: &str, p: &str| m == "DELETE" && p.ends_with("/.bunko-probe-d/");
+    answer(&s, move |m, p| folder(m, p).then_some(502));
+    assert_eq!(b.locate_roots("mokuro-reader").await.unwrap().len(), 1);
+    assert_eq!(b.probe(), can);
+    answer(&s, |_, _| None);
+    assert_eq!(s.connect().await.probe(), can);
+    assert!(!leftover.exists());
+}
+
 /// A library folder that somebody made after Bunko had looked for it: with it there, the
 /// server is asked what it can do.
 #[tokio::test]
@@ -3589,7 +3643,7 @@ const CONTROL: &str = "Icon␛013";
 const STRAY_BYTE: &str = "caf␛233.cbz";
 
 /// A server that gives the names back as they were sent takes new ones like them. It is
-/// asked once, when the first such name comes, and with five files (one has a plain
+/// asked once, when the first such name comes, and with six files (one has a plain
 /// name) in a folder of Bunko's own, which goes again.
 #[tokio::test]
 async fn new_names_are_taken_once_the_server_was_seen_to_keep_them() {
@@ -3629,7 +3683,7 @@ async fn new_names_are_taken_once_the_server_was_seen_to_keep_them() {
     assert_eq!(b.accepts_name(COLON, false).await, Ok(()));
     let log = s.log();
     let puts: Vec<_> = log.iter().filter(|l| l.starts_with("PUT")).collect();
-    assert_eq!(puts.len(), 5, "{log:?}");
+    assert_eq!(puts.len(), 6, "{log:?}");
     assert!(
         log.iter()
             .all(|l| l.contains(" dav/mokuro-reader/.bunko-probe-names")),

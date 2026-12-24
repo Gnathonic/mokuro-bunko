@@ -65,11 +65,16 @@ impl CloudHooks for Rec {
 #[derive(Default)]
 struct Echoes {
     names: Mutex<HashSet<String>>,
+    /// Pids a sweep leaves alone (files Bunko wrote a while ago only).
+    kept: Mutex<HashSet<String>>,
 }
 
 impl FeedState for Echoes {
     fn is_own_echo(&self, _pid: &str, _parent: Option<&str>, name: &str, _cver: &str) -> bool {
         self.names.lock().contains(name)
+    }
+    fn keep_on_sweep(&self, pid: &str) -> bool {
+        self.kept.lock().contains(pid)
     }
 }
 
@@ -906,6 +911,44 @@ async fn steady_suspect_clears_after_two_agreeing_relists() {
             .count(),
         10
     );
+}
+
+/// A sweep leaves files alone that Bunko wrote a while ago only. That such ones are missing
+/// from the listings is no agreement that nothing is: their removal stays held back for as
+/// long, and is applied then.
+#[tokio::test(start_paused = true)]
+async fn a_held_back_removal_of_files_a_sweep_keeps_waits_until_it_does_not() {
+    let f = FakeBackend::webdav_cas();
+    seed_series(&f, 4, 10);
+    let mut r = rig(f);
+    r.ready().await;
+    let gone: Vec<String> = (0..10)
+        .map(|j| format!("S{}/v{}.cbz", j % 4, j / 4))
+        .collect();
+    for g in &gone {
+        let path = format!("mokuro-reader/{g}");
+        let pid = r.fake.node_at(&path).unwrap().pid;
+        r.echoes.kept.lock().insert(pid);
+        r.fake.reader_delete(&path);
+    }
+    let mut rx = r.feed.subscribe();
+    r.feed
+        .wait_for(|s| matches!(s, EngineState::Suspect { .. }), LONG)
+        .await
+        .unwrap();
+    let lists = r.fake.calls(FakeOp::ListAll);
+    let let_go = rx.wait_for(|s| *s == EngineState::Steady);
+    let let_go = tokio::time::timeout(Duration::from_secs(3000), let_go).await;
+    assert!(let_go.is_err(), "nothing is let go meanwhile");
+    assert!(r.fake.calls(FakeOp::ListAll) >= lists + 4);
+    assert!(gone.iter().all(|g| r.has(g)));
+
+    r.echoes.kept.lock().clear();
+    r.steady().await;
+    assert!(!gone.iter().any(|g| r.has(g)));
+    let evs = r.drain();
+    let removals = |e: &&WatchEvent| matches!(e, WatchEvent::Removed { .. });
+    assert_eq!(evs.iter().filter(removals).count(), 10);
 }
 
 #[tokio::test(start_paused = true)]

@@ -649,11 +649,12 @@ impl WebDavBackend {
     /// May a new file or folder be called `name` (the bytes the server would get)?
     ///
     /// On a server that runs on Windows a `:` can open another stream of a file and a
-    /// `\` can lead into another folder; others refuse such a name or change it. So a
-    /// name with one of them, a control character or a byte that is not UTF-8 is
-    /// refused until the server has been seen to keep names like it ([`probe::names`],
-    /// asked once per connection). One that ends in `:$DATA` is always refused: on
-    /// Windows it is another way to write the name before it.
+    /// `\` can lead into another folder; others refuse such a name or change it. One that is
+    /// longer than most disks allow makes some answer with an error and then break off
+    /// every listing of the folder for a while. So such a name, and one with a control
+    /// character or a byte that is not UTF-8, is refused until the server has been seen to
+    /// keep names like it ([`probe::names`], asked once per connection). One that ends in
+    /// `:$DATA` is always refused: on Windows it is another way to write the name before it.
     async fn keeps_name(&self, name: &[u8]) -> Result<(), BErr> {
         const STREAM: &[u8] = b":$DATA";
         let kinds = probe::NameKinds::of(name);
@@ -1178,17 +1179,17 @@ impl WebDavBackend {
         };
         let mut resp = ask(false).await?;
         // Only a staged file goes over something: a folder never does.
-        if !overwrite && wants_slash(resp.status()) && self.folder_at(from).await? {
-            if !folder {
-                // It has the file's place by now, and stays.
-                return Err(BErr::PreconditionFailed);
+        if !overwrite && wants_slash(resp.status()) {
+            if self.folder_at(from).await? {
+                if !folder {
+                    // It has the file's place by now, and stays.
+                    return Err(BErr::PreconditionFailed);
+                }
+                resp = ask(true).await?;
+            } else if self.folder_at(to).await? {
+                // Apache redirects a file away from the folder that has the name.
+                return Err(BErr::NameConflict);
             }
-            resp = ask(true).await?;
-        }
-        // rclone's answer to a name no disk holds: said of every sign-in, and for good.
-        if resp.status() == StatusCode::FORBIDDEN && own_name(split_pid(to).1)?.len() > LONGEST_NAME
-        {
-            return Err(BErr::InvalidName);
         }
         let resp = match self.checked(resp, &format!("{from} -> {to}")).await {
             Err(BErr::PreconditionFailed) if !overwrite => {
@@ -1471,9 +1472,10 @@ impl WebDavBackend {
     /// that is still there means the listing was cut short ([`cut_short`]), or, where no
     /// listing has ever shown it, that the server hides it: those are returned.
     ///
-    /// Not asked about: what went missing with its folder, and a name the listing
-    /// shows in another spelling (a case-only rename on a server that folds case: the
-    /// old spelling still answers there, and the listing has explained its absence).
+    /// Not asked about: what went missing with its folder, what was in a folder whose place
+    /// a file has now (nothing is below a file, and not every server says 404 there), and a
+    /// name the listing shows in another spelling (a case-only rename on a server that folds
+    /// case: the old spelling still answers there, and the listing has explained its absence).
     async fn confirm_removed(
         &self,
         base: &Generation,
@@ -1485,10 +1487,14 @@ impl WebDavBackend {
             return Ok(hidden);
         }
         let shown: HashSet<String> = listed.keys().map(|p| fold_path_pid(p)).collect();
+        let below_a_file = |pid: &str| {
+            let mut above = pid.match_indices('/').map(|(i, _)| &pid[..i]);
+            above.any(|dir| listed.get(dir).is_some_and(|(_, is_dir)| !is_dir))
+        };
         let unexplained: BTreeSet<&str> = removed
             .iter()
             .map(|p| p.as_str())
-            .filter(|p| !shown.contains(&fold_path_pid(p)))
+            .filter(|p| !shown.contains(&fold_path_pid(p)) && !below_a_file(p))
             .collect();
         // Folders come before what is in them.
         for pid in unexplained.iter().copied() {
@@ -1691,9 +1697,16 @@ impl Backend for WebDavBackend {
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
-        own_name(name)?;
+        let own = own_name(name)?;
         let pid = join_pid(parent, name);
-        let (node, t) = self.look(&pid).await?;
+        let (node, t) = match self.look(&pid).await {
+            // Some servers refuse any request with a name no disk of theirs holds.
+            Err(e @ (BErr::Transient(_) | BErr::Fatal(_))) if own.len() > LONGEST_NAME => {
+                self.keeps_name(&own).await?;
+                return Err(e);
+            }
+            r => r?,
+        };
         match node {
             Some(n) => Ok((
                 (n.name_raw == name.as_bytes() && n.parent.as_deref() == Some(parent))

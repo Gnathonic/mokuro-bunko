@@ -735,7 +735,12 @@ impl<B: Backend> RemoteStore<B> {
             if !d.is_dir && src.is_dir {
                 return Err(kind_err(io::ErrorKind::NotADirectory, to, "a file"));
             }
-            // Replacing the destination: it goes to the trash first (one group, §3.4).
+            // Replacing the destination: it goes to the trash first (one group, §3.4), and
+            // only while there is something to put in its place.
+            let (core, rel, pid) = (self.core.clone(), frel.clone(), pid.clone());
+            self.block_on("rename", async move {
+                core.still_there(&rel, &pid, src.is_dir).await
+            })?;
             self.remove_impl(
                 to,
                 if d.is_dir {
@@ -838,8 +843,12 @@ impl<B: Backend> RemoteStore<B> {
         fits(&e)?;
         let Some(pid) = e.winner_pid.clone() else {
             // Still pending: an upload whose outcome is in doubt.
-            let core = self.core.clone();
-            self.block_on("remove", async move { core.end_unlanded(&rel).await });
+            let (core, before) = (self.core.clone(), self.core.next_seq());
+            self.block_on("remove", async move {
+                if let Ok(_g) = tokio::time::timeout(BARRIER, core.exec.lock()).await {
+                    core.end_unlanded(&rel, before).await;
+                }
+            });
             return Ok(());
         };
         let own = !e.is_dir

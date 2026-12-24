@@ -911,6 +911,46 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
     server.stop().await;
 }
 
+/// What is moved or copied is gone from the cloud, and the library shows it still: the
+/// request is refused, and what has the other name stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_gone_from_the_cloud_replaces_nothing() {
+    let fake = fake_library(FakeBackend::drive_like());
+    for rel in ["From/a.cbz", "To/b.cbz", "Series/c.cbz"] {
+        fake.reader_put(&format!("{ROOT}/{rel}"), rel.as_bytes());
+    }
+    let server = Server::start(&fake, no_lease).await;
+    server.idle().await;
+    let gone = ["From", "Series/Vol 1.cbz"].map(|rel| format!("{ROOT}/{rel}"));
+    let _unread = gone
+        .each_ref()
+        .map(|p| fake.hold_page_with(&fake.node_at(p).unwrap().pid));
+    for p in &gone {
+        fake.reader_delete(p);
+    }
+    for (method, from, onto) in [
+        ("MOVE", "From/", "To/"),
+        ("MOVE", "Series/Vol%201.cbz", "Series/c.cbz"),
+        ("COPY", "Series/Vol%201.cbz", "Series/c.cbz"),
+    ] {
+        let dest = format!("{}/mokuro-reader/{onto}", server.url);
+        let headers = [("destination", dest.as_str()), ("overwrite", "T")];
+        let from = format!("/mokuro-reader/{from}");
+        let r = server.dav(method, &from, &headers, None).await;
+        assert_eq!(r.status, 412, "{method} {from}: {}", r.text());
+        for kept in ["To/b.cbz", "Series/c.cbz"] {
+            let there = cloud(&fake, kept);
+            assert_eq!(
+                there.as_deref(),
+                Some(kept.as_bytes()),
+                "{method} {from}: {kept}"
+            );
+        }
+    }
+    assert!(fake.trashed_log().is_empty(), "{:?}", fake.trashed_log());
+    server.stop().await;
+}
+
 /// A new name under which Bunko would show no entry (it shows `D: Gray` and `AC\DC` with a
 /// mark, and every `␛` twice) is refused like one the provider does not take, whatever the
 /// request; nothing is there to read or delete.

@@ -73,8 +73,9 @@ pub enum Outcome {
     /// The destination is locked by a WebDAV write: retry the job this scan.
     Busy(String),
     /// A remote library store did not take the result (offline, or a write it cannot
-    /// do yet): not a failure of the volume; the job goes back to the queue
-    /// and is tried again next scan (spec §3.5: the queue holds, nothing is recorded).
+    /// do yet), or the archive itself is locked by a WebDAV write ([`locked`]): not a
+    /// failure of the volume; the job goes back to the queue and is tried again next scan
+    /// (spec §3.5: the queue holds, nothing is recorded).
     Held(String),
     /// A sidecar arrived at the destination while the job ran (a reader's rename, a
     /// person's upload) and stays: the result is discarded, nothing is recorded, and
@@ -365,18 +366,35 @@ pub fn refused_there(dest: &Path, e: &std::io::Error) -> bool {
     })
 }
 
-/// Try the DAV write locks of both paths for a while: a write in flight is short. None is
-/// held while the other is waited for.
-fn lock_both(locks: &PathLocks, a: &Path, b: &Path) -> Option<[Box<dyn Send>; 2]> {
+/// Nothing is installed for the archive `cbz` while a WebDAV write holds the lock of
+/// `path`. Another archive on its way over `cbz` can take long, and this one would be read
+/// again and again meanwhile: so not in this scan.
+pub(crate) fn locked(path: &Path, cbz: &Path) -> Outcome {
+    let why = format!("{} is locked by a WebDAV write", path.display());
+    match path == cbz {
+        true => Outcome::Held(why),
+        false => Outcome::Busy(why),
+    }
+}
+
+/// Try the DAV write locks of both paths for a while: most writes in flight are short. None
+/// is held while the other is waited for. The error is the path that stayed locked.
+fn lock_both<'a>(
+    locks: &PathLocks,
+    a: &'a Path,
+    b: &'a Path,
+) -> Result<[Box<dyn Send>; 2], &'a Path> {
+    let both = || {
+        let first = locks.try_lock(a).ok_or(a)?;
+        Ok([first, locks.try_lock(b).ok_or(b)?])
+    };
     for _ in 0..50 {
-        if let Some(first) = locks.try_lock(a)
-            && let Some(second) = locks.try_lock(b)
-        {
-            return Some([first, second]);
+        if let Ok(guards) = both() {
+            return Ok(guards);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    None
+    both()
 }
 
 /// Install one result.
@@ -525,9 +543,11 @@ fn install(req: &CollectRequest) -> Outcome {
         let Some((plain, gz)) = listed_sidecar_paths(&cbz, &row.sidecar_suffix()) else {
             return Outcome::Superseded(SHADOWED.into());
         };
-        // The archive's lock too: a DELETE of the volume holds only that one.
-        let Some([archive, _guard]) = lock_both(&req.locks, &cbz, &plain) else {
-            return Outcome::Busy(format!("{} is locked by a WebDAV write", plain.display()));
+        // The archive's lock too, until the result is in place: a DELETE of the volume holds
+        // only that one.
+        let _guards = match lock_both(&req.locks, &cbz, &plain) {
+            Ok(guards) => guards,
+            Err(path) => return locked(path, &cbz),
         };
         // Whoever held a lock may have deleted the volume, or put another in its place.
         if !req.archive_stands(&cbz) {
@@ -573,11 +593,7 @@ fn install(req: &CollectRequest) -> Outcome {
                 }
                 return Outcome::Superseded(SUPERSEDED.into());
             }
-            Existing::Replace(base) => {
-                // This write can take a while, and a DELETE takes the old file along.
-                drop(archive);
-                (Mode::Replace { base }, Durability::Sync)
-            }
+            Existing::Replace(base) => (Mode::Replace { base }, Durability::Sync),
         };
         let dest = plain;
         let intent = WriteIntent::new(
@@ -725,13 +741,14 @@ mod tests {
         }
     }
 
-    fn install_during(library: &Path, held: &[&str], end: impl Fn() + Send + Sync + 'static) {
+    /// A result for `S/V.cbz` with `text`, handed over under `locks`.
+    fn install_under(library: &Path, text: &str, locks: PathLocks) -> Outcome {
         let dir = tempfile::tempdir().unwrap();
         let result = dir.path().join("c-1/result.mokuro");
         std::fs::create_dir(result.parent().unwrap()).unwrap();
-        std::fs::write(&result, r#"{"version":"0.2.5","pages":[]}"#).unwrap();
+        std::fs::write(&result, text).unwrap();
         let row = bunko_core::generations::default_generation("g-1");
-        let done = run(CollectRequest {
+        run(CollectRequest {
             job: Job::new("S/V.cbz", &row.id),
             rows: vec![row.clone()],
             row,
@@ -748,17 +765,27 @@ mod tests {
             generator: "mokuro-bunko test".into(),
             db: None,
             facts: Arc::new(super::super::types::FileFacts),
-            locks: Arc::new(Deleting {
-                held: held.iter().map(|p| library.join(p)).collect(),
-                end: Box::new(end),
-                over: AtomicBool::new(false),
-            }),
+            locks,
             sid: "s-1".into(),
             claim: "c-1".into(),
             congestion: None,
             upgrade: None,
-        });
-        assert_eq!(done.outcome, Outcome::Discarded);
+        })
+        .outcome
+    }
+
+    fn install_during(library: &Path, held: &[&str], end: impl Fn() + Send + Sync + 'static) {
+        let locks = Deleting {
+            held: held.iter().map(|p| library.join(p)).collect(),
+            end: Box::new(end),
+            over: AtomicBool::new(false),
+        };
+        let done = install_under(
+            library,
+            r#"{"version":"0.2.5","pages":[]}"#,
+            Arc::new(locks),
+        );
+        assert_eq!(done, Outcome::Discarded);
         let left = std::fs::read_dir(library.join("S")).unwrap();
         let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
         assert!(!left.contains(&"V.mokuro".into()), "{left:?}");
@@ -786,5 +813,71 @@ mod tests {
             std::fs::create_dir(anew.parent().unwrap()).unwrap();
             std::fs::write(&anew, "another").unwrap();
         });
+    }
+
+    /// The write locks, and what the sidecar held when each was given back.
+    struct Watching {
+        sidecar: PathBuf,
+        given_back: Arc<parking_lot::Mutex<Vec<(PathBuf, String)>>>,
+    }
+
+    struct Watched {
+        path: PathBuf,
+        locks: Watching,
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            let text = std::fs::read_to_string(&self.locks.sidecar).unwrap_or_default();
+            let mut given_back = self.locks.given_back.lock();
+            given_back.push((self.path.clone(), text));
+        }
+    }
+
+    impl bunko_library::service::PathWriteLocks for Watching {
+        fn try_lock(&self, path: &Path) -> Option<Box<dyn Send>> {
+            Some(Box::new(Watched {
+                path: path.to_path_buf(),
+                locks: Watching {
+                    sidecar: self.sidecar.clone(),
+                    given_back: self.given_back.clone(),
+                },
+            }))
+        }
+    }
+
+    /// The archive is locked until the result is in place, whether that is a new file or
+    /// takes the place of an older result: its DELETE waits, and takes the new file along.
+    #[test]
+    fn the_archive_stays_locked_until_the_result_is_there() {
+        let revision = bunko_layout::sidecar::engine_revision("hayai-nova");
+        assert!(revision > 1);
+        let result = |revision: u32| {
+            format!(
+                r#"{{"version":"0.2.5","ocr_engine":{{"id":"hayai-nova","revision":{revision}}},"pages":[]}}"#
+            )
+        };
+        for older in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let library = dir.path().to_path_buf();
+            std::fs::create_dir(library.join("S")).unwrap();
+            let (cbz, plain) = (library.join("S/V.cbz"), library.join("S/V.mokuro"));
+            std::fs::write(&cbz, "one").unwrap();
+            if older {
+                let mut v = bunko_layout::json::Value::parse(&result(1)).unwrap();
+                std::fs::write(&plain, bunko_layout::seal::seal(&mut v).unwrap()).unwrap();
+            }
+            let given_back = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let locks = Watching {
+                sidecar: plain.clone(),
+                given_back: given_back.clone(),
+            };
+            let done = install_under(&library, &result(revision), Arc::new(locks));
+            assert_eq!(done, Outcome::Installed(plain.clone()), "{older}");
+            let new = std::fs::read_to_string(&plain).unwrap();
+            let mut given_back = given_back.lock().clone();
+            given_back.sort();
+            assert_eq!(given_back, [(cbz, new.clone()), (plain, new)], "{older}");
+        }
     }
 }

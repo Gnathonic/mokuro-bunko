@@ -128,8 +128,9 @@ impl From<std::io::Error> for DavError {
 impl DavError {
     /// A store's errors by class (spec §3.5): a precondition 412, an outage, a quota,
     /// the lease or a lapsed sign-in 503 with `Retry-After` (never 401: the reader would
-    /// blame its own login), a full store 507, a refused name 400, a folder that is
-    /// not empty, or a file and folder taken for the other, 409. The answer says a fixed text; the error's own message is the `cause`.
+    /// blame its own login), a full store 507, a refused name 400, a folder that is not
+    /// empty, or a file and folder taken for the other, 409. The answer says a fixed text;
+    /// the error's own message is the `cause`.
     pub fn from_io(e: &std::io::Error) -> Self {
         use bunko_store::ErrorClass;
         let unavailable = |what: &str, after: Option<std::time::Duration>| DavError {

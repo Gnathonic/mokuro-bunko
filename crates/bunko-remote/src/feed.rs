@@ -765,6 +765,8 @@ struct Core<B: Backend> {
     failing: Arc<Mutex<Option<String>>>,
     /// The folders among the stashed removals ([`FeedHandle::holds_back`]).
     held_back: Arc<Mutex<HashSet<RelPath>>>,
+    /// The first sync of this run is over ([`FeedHandle::wait_synced`]).
+    synced: watch::Sender<bool>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -1231,6 +1233,11 @@ impl<B: Backend> Core<B> {
         }
         let tops = self.index.lock().removal_tops(stale);
         for pid in tops {
+            // Nothing is below a file: the listing showed one where the folder was, and some
+            // servers have another answer than "not there" for a path that goes on after it.
+            if self.caps.path_ids && self.below_a_file(&pid, stale) {
+                continue;
+            }
             let node = self.backend.stat(&pid).await?;
             if node.is_some_and(|n| !n.trashed && answers_for(&n.pid, &pid)) {
                 return Err(BErr::Transient(format!(
@@ -1239,6 +1246,16 @@ impl<B: Backend> Core<B> {
             }
         }
         Ok(())
+    }
+
+    /// The folder `pid` was in is a file now, as the listing just taken shows.
+    fn below_a_file(&self, pid: &str, stale: &HashSet<Pid>) -> bool {
+        let idx = self.index.lock();
+        let parent = idx.node(pid).and_then(|n| n.parent);
+        parent
+            .filter(|p| !stale.contains(p))
+            .and_then(|p| idx.node(&p))
+            .is_some_and(|p| !p.is_dir)
     }
 
     /// Commit one FULL_SYNC chunk and deliver what it produced.
@@ -1438,6 +1455,7 @@ impl<B: Backend> Feed<B> {
                 on_full: None,
                 failing: Arc::default(),
                 held_back: Arc::default(),
+                synced: watch::channel(false).0,
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1513,6 +1531,7 @@ impl<B: Backend> Feed<B> {
             own: self.core.own.clone(),
             failing: self.core.failing.clone(),
             held_back: self.core.held_back.clone(),
+            synced: self.core.synced.subscribe(),
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1568,6 +1587,7 @@ pub struct FeedHandle {
     own: Arc<OwnWrites>,
     failing: Arc<Mutex<Option<String>>>,
     held_back: Arc<Mutex<HashSet<RelPath>>>,
+    synced: watch::Receiver<bool>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1593,6 +1613,21 @@ impl FeedHandle {
                 RelPath::from_segments(rel.segments()[..k].iter().cloned())
                     .is_some_and(|dir| held.contains(&dir))
             })
+    }
+
+    /// Bunko itself deleted the folder `dir`, and the index has it no more: one made there
+    /// afterwards is another.
+    pub(crate) fn folder_removed(&self, dir: &RelPath) {
+        let mut held = self.held_back.lock();
+        held.retain(|d| !d.segments().starts_with(dir.segments()));
+    }
+
+    /// The first sync of this run is over: the index is whole. It is so too while removals
+    /// are held back from before, but not while the library's folder itself is in doubt.
+    pub(crate) async fn wait_synced(&self) -> Result<(), watch::error::RecvError> {
+        let mut synced = self.synced.clone();
+        synced.wait_for(|s| *s).await?;
+        Ok(())
     }
 
     /// A receiver that sees every state change.
@@ -1854,14 +1889,13 @@ impl<B: Backend> Engine<B> {
     /// The stash has changed: tell which folders are in it. One of a name that another
     /// folder has too (Drive) counts while it is the one a write would go into.
     fn publish_stash(&self) {
-        let dirs: HashSet<RelPath> = {
-            let idx = self.core.index.lock();
-            let shown = |pid: &Pid| {
-                let e = idx.entry_by_pid(pid)?;
-                (e.is_dir && e.winner_pid.as_ref() == Some(pid)).then(|| idx.path_of(e.eid))?
-            };
-            self.stash.iter().filter_map(shown).collect()
+        let idx = self.core.index.lock();
+        let shown = |pid: &Pid| {
+            let e = idx.entry_by_pid(pid)?;
+            (e.is_dir && e.winner_pid.as_ref() == Some(pid)).then(|| idx.path_of(e.eid))?
         };
+        let dirs = self.stash.iter().filter_map(shown).collect();
+        // Under the index lock: an own delete after this takes its folder out again.
         *self.core.held_back.lock() = dirs;
     }
 
@@ -1893,6 +1927,12 @@ impl<B: Backend> Engine<B> {
                 true
             }
         });
+        let whole = self.phase == Phase::Steady && !self.root_suspect;
+        if whole && !self.reauth && self.failures < OFFLINE_AFTER {
+            self.core
+                .synced
+                .send_if_modified(|s| !std::mem::replace(s, true));
+        }
     }
 
     fn ok(&mut self) {
@@ -2265,22 +2305,28 @@ impl<B: Backend> Engine<B> {
         }
 
         let fstate = self.core.fstate.clone();
-        let (stale, visible, total) = {
+        let (stale, kept, visible, total) = {
             let idx = self.core.index.lock();
-            let stale: Vec<Pid> = idx
+            let (kept, stale): (Vec<Pid>, Vec<Pid>) = idx
                 .stale_pids(generation)
                 .into_iter()
-                .filter(|p| !fstate.keep_on_sweep(p))
-                .collect();
+                .partition(|p| fstate.keep_on_sweep(p));
             // Unplaced leftovers (children of a removed folder) leave silently, and so
             // does a stale copy whose path another node keeps.
             let visible = idx.visible_loss(&stale.iter().cloned().collect());
-            (stale, visible, idx.node_count())
+            (stale, kept, visible, idx.node_count())
         };
-        let set: BTreeSet<Pid> = stale.iter().cloned().collect();
+        let mut set: BTreeSet<Pid> = stale.iter().cloned().collect();
         let apply = match mode {
             SyncMode::Apply => true,
             SyncMode::Normal => !self.core.trips(visible, total),
+            SyncMode::Relist if set.is_empty() => {
+                // What is held back can be missing here too and still not be swept, as Bunko
+                // wrote it a while ago only. That is no agreement on nothing: let go, it
+                // would be held back again by the next poll.
+                set.extend(kept.into_iter().filter(|p| self.stash.contains(p)));
+                set.is_empty() && self.prev_relist.as_ref() == Some(&set)
+            }
             SyncMode::Relist => self.prev_relist.as_ref() == Some(&set),
         };
         if apply && self.core.caps.path_ids {
