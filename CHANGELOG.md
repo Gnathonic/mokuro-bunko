@@ -40,6 +40,17 @@
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
   server's log has it whoever asked. Statuses and `Retry-After` stay.
+- **Before it removes a copy, a merge of two spellings of a series, or of duplicate
+  folders, in a cloud library checks that the other copy is there.** Before it moves a
+  file, it checks the folder the file goes into. A file that somebody renamed or moved
+  since the merge was planned stays where it was put. If a check does not show what the
+  merge was planned for, the file stays where it is and the merge is planned again. A
+  volume Bunko's index does not show yet waits, and the rest of the series is merged.
+- **"Keep this copy" and "Keep that copy" say what they remove.** The question names the
+  files that go, to the provider's trash where it has one. When the
+  copy you keep has no archive, the other archive stays. A folder with something in it is
+  not removed for a file of the same name; the message says what to do instead. Between
+  two folders, the question says that the other one goes with everything in it.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was
@@ -178,6 +189,8 @@
   restarts once into the new version.
 - **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
   when Bunko works out how much memory a machine has.
+- **On a WebDAV server that wants a folder's final slash (Apache), moving or renaming a
+  folder is reported as done.**
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

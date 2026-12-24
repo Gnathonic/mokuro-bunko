@@ -237,6 +237,11 @@ struct State {
     /// A misbehaving provider: this many next uploads store their bytes with the
     /// last one dropped.
     mangle_uploads: usize,
+    /// A misbehaving provider: this many next replaces store nothing and are answered
+    /// as if they had.
+    lose_replaces: usize,
+    /// `(folder, file)`: files that are in a second folder too ([`FakeBackend::also_in`]).
+    second_parents: Vec<(Pid, Pid)>,
     /// A misbehaving provider: `list_all` leaves these nodes and what is below them
     /// out, and still answers `Ok`.
     unlisted: HashSet<Pid>,
@@ -477,6 +482,19 @@ impl FakeBackend {
     /// that node), as a provider that corrupts a transfer would.
     pub fn mangle_uploads(&self, n: usize) {
         self.state.lock().mangle_uploads = n;
+    }
+
+    /// The next `n` uploads over an existing file keep the old bytes and answer with the
+    /// node as it is, as a server that says "stored" without storing would.
+    pub fn lose_replaces(&self, n: usize) {
+        self.state.lock().lose_replaces = n;
+    }
+
+    /// The file `pid` is in the folder `dir` too, as a Drive file from before September
+    /// 2020 may be: one id in two listings, its first parent everywhere else.
+    pub fn also_in(&self, pid: &str, dir: &str) {
+        let mut st = self.state.lock();
+        st.second_parents.push((dir.to_string(), pid.to_string()));
     }
 
     /// Every backend call waits this long first.
@@ -1563,12 +1581,26 @@ impl Backend for FakeBackend {
         self.enter(FakeOp::ListDir).await?;
         let nodes: Vec<RNode> = {
             let st = self.state.lock();
-            st.live_dir(dir)?;
+            // Drive searches with `trashed=false`: a folder in the bin lists as empty.
+            let binned =
+                self.profile.trash_flags && st.nodes.contains_key(dir) && !st.live_ancestry(dir);
+            if !binned {
+                st.live_dir(dir)?;
+            }
             let mut v: Vec<RNode> = st
                 .live_children(dir)
                 .iter()
+                .filter(|_| !binned)
                 .map(|c| st.rnode(&self.profile, c))
                 .collect();
+            for (_, p) in st.second_parents.iter().filter(|(d, _)| d == dir) {
+                if st.live(p).is_some() {
+                    v.push(RNode {
+                        parent: Some(dir.to_string()),
+                        ..st.rnode(&self.profile, p)
+                    });
+                }
+            }
             if st.reverse_lists {
                 v.reverse();
             }
@@ -1653,10 +1685,11 @@ impl Backend for FakeBackend {
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
         self.enter(FakeOp::Stat).await?;
         let st = self.state.lock();
-        Ok(st
-            .nodes
-            .contains_key(pid)
-            .then(|| st.rnode(&self.profile, pid)))
+        Ok(st.nodes.contains_key(pid).then(|| RNode {
+            // Drive's `trashed` covers a file whose folder (or one above) is in the trash.
+            trashed: !st.live_ancestry(pid),
+            ..st.rnode(&self.profile, pid)
+        }))
     }
 
     async fn read(
@@ -1767,6 +1800,10 @@ impl Backend for FakeBackend {
                         return Err(BErr::NotFound);
                     }
                     st.check_cas(prof, pid, if_cver)?;
+                    if st.lose_replaces > 0 {
+                        st.lose_replaces -= 1;
+                        return Ok(st.rnode(prof, pid));
+                    }
                     if prof.replace_keeps_old {
                         st.check_quota(data.len() as u64, 0)?;
                         let n = st.nodes[pid].clone();
@@ -1817,7 +1854,10 @@ impl Backend for FakeBackend {
             let new_name = name
                 .map(str::to_string)
                 .unwrap_or_else(|| String::from_utf8_lossy(&n.name).into_owned());
-            st.live_dir(&new_parent)?;
+            // Whether Drive takes a move into a folder in the bin is not known: here it does.
+            if !(prof.trash_flags && st.nodes.get(&new_parent).is_some_and(|d| d.is_dir)) {
+                st.live_dir(&new_parent)?;
+            }
             st.check_cas(prof, pid, if_cver)?;
             if st.is_ancestor_or_self(pid, &new_parent) {
                 return Err(BErr::Fatal("move into itself".into()));

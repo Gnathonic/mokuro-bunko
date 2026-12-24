@@ -952,9 +952,8 @@ impl WebDavBackend {
     }
 
     async fn written(&self, pid: &str) -> Result<RNode, BErr> {
-        self.stat_node(pid, false)
+        self.stat(pid)
             .await?
-            .0
             .ok_or_else(|| BErr::Transient(format!("{pid} is not visible after the write")))
     }
 
@@ -1303,7 +1302,18 @@ impl Backend for WebDavBackend {
     }
 
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
-        Ok(self.stat_node(pid, false).await?.0)
+        let r = self.stat_node(pid, false).await;
+        // Apache answers a folder asked for without its final `/` with a redirect to it.
+        // Only a folder found there counts, or an error that says more than the redirect
+        // (a pause, a lost connection, a refused sign-in): else the first answer stays.
+        if let Err(BErr::Fatal(_)) = &r {
+            match self.stat_node(pid, true).await {
+                Ok((Some(n), _)) if n.is_dir => return Ok(Some(n)),
+                Ok(_) | Err(BErr::Fatal(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(r?.0)
     }
 
     async fn read(
@@ -1449,7 +1459,7 @@ impl Backend for WebDavBackend {
         check_name(new_name)?;
         let dest = join_pid(parent.unwrap_or(cur_parent), new_name);
         if dest == pid {
-            return self.stat_node(pid, false).await?.0.ok_or(BErr::NotFound);
+            return self.stat(pid).await?.ok_or(BErr::NotFound);
         }
         let tag = if_cver.filter(|_| self.caps.read().cas_overwrite);
         match self.move_or_copy("MOVE", pid, &dest, false, tag).await {
@@ -1458,7 +1468,7 @@ impl Backend for WebDavBackend {
                 // Overwrite: F (the destination exists) or If-Match (the source changed).
                 let taken = tag.is_none()
                     || (dest.to_lowercase() != pid.to_lowercase()
-                        && self.stat_node(&dest, false).await?.0.is_some());
+                        && self.stat(&dest).await?.is_some());
                 return Err(if taken {
                     BErr::NameConflict
                 } else {
