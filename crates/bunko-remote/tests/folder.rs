@@ -401,6 +401,14 @@ async fn listings_hide_internal_names_swap_files_and_links() {
 async fn shown(b: &FolderBackend, pid: &str) -> bool {
     let (dir, name) = pid.rsplit_once('/').unwrap_or(("", pid));
     let in_all = pids(b).await.iter().any(|p| p == pid);
+    // A merge looks a listed copy up again by id before it trashes the other one.
+    for n in &list_dir(b, dir).await.unwrap() {
+        let s = b.stat(&n.pid).await.unwrap().unwrap();
+        assert_eq!(
+            (&s.parent, &s.name_raw, &s.cver, s.is_dir, s.trashed),
+            (&n.parent, &n.name_raw, &n.cver, n.is_dir, false)
+        );
+    }
     let in_dir = list_dir(b, dir).await.unwrap().iter().any(|n| n.pid == pid);
     let named = !b.find_named(dir, name).await.unwrap().0.is_empty();
     let stat = b.stat(pid).await.unwrap().is_some();

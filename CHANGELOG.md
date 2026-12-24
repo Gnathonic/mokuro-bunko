@@ -40,6 +40,17 @@
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
   server's log has it whoever asked. Statuses and `Retry-After` stay.
+- **Before it removes a copy, a merge of two spellings of a series, or of duplicate
+  folders, in a cloud library checks that the other copy is there.** Before it moves a
+  file, it checks the folder the file goes into. A file that somebody renamed or moved
+  since the merge was planned stays where it was put. If a check does not show what the
+  merge was planned for, the file stays where it is and the merge is planned again. A
+  volume Bunko's index does not show yet waits, and the rest of the series is merged.
+- **"Keep this copy" and "Keep that copy" say what they remove.** The question names the
+  files that go, to the provider's trash where it has one. When the
+  copy you keep has no archive, the other archive stays. A folder with something in it is
+  not removed for a file of the same name; the message says what to do instead. Between
+  two folders, the question says that the other one goes with everything in it.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was
@@ -178,6 +189,16 @@
   restarts once into the new version.
 - **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
   when Bunko works out how much memory a machine has.
+- **On a WebDAV or OneDrive library, one folder that refuses writes holds up its own files,
+  not the whole library.** What Bunko made for that folder waits on this machine, and
+  `catalog.json`, the list of all series, waits with it. Bunko tries the files again, and
+  after three refusals the storage status says so. The same holds for a WebDAV server that
+  answers 405 when its disk is full. Bunko asks you to sign in again only when the library
+  folder itself refuses (on OneDrive, the drive's root). If your account can write nowhere
+  in the library, new OCR work waits and the storage status says why.
+  [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
+- **On a WebDAV server that wants a folder's final slash (Apache), moving or renaming a
+  folder is reported as done.**
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

@@ -46,6 +46,14 @@
 //! ([`Backend::overwrite`], queue file v2 §6.6): a PUT with `If-Match` whose answer's
 //! `ETag` the probe saw read as the listing's `getetag` ([`PutEtag`]) is its own
 //! version, so that write is one request.
+//!
+//! **Refusals.** A 401 is about the sign-in; a 403 is about the item asked for, and a
+//! server gives it for one folder the account may not write to. So a 403 stops the store
+//! ([`BErr::AuthRevoked`]) only when the library folder itself refuses too, which one
+//! PROPFIND Depth 0 of it tells (`refused`); otherwise it is a transient failure of that
+//! call alone. A 405 for a PUT is what a folder in the file's place answers (RFC 4918
+//! §9.7.2), but some servers also answer it for a full disk or a read-only folder: it is a
+//! name conflict only when a folder is found there, else a transient failure (`not_put`).
 
 mod probe;
 mod xml;
@@ -239,7 +247,8 @@ fn retry_after(resp: &Response) -> Option<Duration> {
     Some(at.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
-/// The error a non-2xx answer means (spec §5.11 and the research's G).
+/// The error a non-2xx answer means (spec §5.11 and the research's G). For a 403 ask
+/// [`WebDavBackend::checked`], which looks at the library folder first.
 fn status_err(resp: &Response) -> BErr {
     let s = resp.status();
     match s.as_u16() {
@@ -267,14 +276,6 @@ fn status_err(resp: &Response) -> BErr {
                 .unwrap_or("?")
         )),
         c => BErr::Fatal(format!("unexpected answer {c}")),
-    }
-}
-
-fn ok_or_err(resp: Response) -> Result<Response, BErr> {
-    if resp.status().is_success() {
-        Ok(resp)
-    } else {
-        Err(status_err(&resp))
     }
 }
 
@@ -670,6 +671,60 @@ impl WebDavBackend {
         req.send().await.map_err(net_err)
     }
 
+    /// The response to a call for `item` when it is a success, else the error it means.
+    async fn checked(&self, resp: Response, item: &str) -> Result<Response, BErr> {
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let e = status_err(&resp);
+        drop(resp);
+        Err(match e {
+            BErr::AuthRevoked => self.refused(item).await,
+            e => e,
+        })
+    }
+
+    /// What a 403 for `item` means: a lost sign-in only when the library folder refuses
+    /// too. A fault during that look says nothing about the sign-in. The message names
+    /// the item: only the log and an admin read it.
+    async fn refused(&self, item: &str) -> BErr {
+        let look = self
+            .send(
+                "PROPFIND",
+                &self.url("", true),
+                &[
+                    ("depth", "0".into()),
+                    ("content-type", "application/xml; charset=utf-8".into()),
+                ],
+                Some(xml::PROPFIND_NODE.into()),
+            )
+            .await;
+        let root = match look {
+            Ok(resp) if resp.status().is_success() => "the library folder itself answers",
+            Ok(resp) => match status_err(&resp) {
+                BErr::AuthExpired | BErr::AuthRevoked => return BErr::AuthRevoked,
+                e @ BErr::Throttled(_) => return e,
+                _ => "the library folder could not be checked",
+            },
+            Err(_) => "the library folder could not be checked",
+        };
+        BErr::Transient(format!(
+            "the server refuses access to {item:?} (403); {root}"
+        ))
+    }
+
+    /// What a 405 for a PUT means: a name conflict only when a folder is there.
+    async fn not_put(&self, pid: &str) -> BErr {
+        match self.stat(pid).await {
+            Ok(Some(n)) if n.is_dir => BErr::NameConflict,
+            Err(e @ (BErr::AuthExpired | BErr::AuthRevoked | BErr::Throttled(_))) => e,
+            _ => BErr::Transient(
+                "the server does not take the file (405): its storage may be full, or the folder read-only"
+                    .into(),
+            ),
+        }
+    }
+
     /// PROPFIND `pid`, streaming each response to `on`. Errors on a non-2xx answer.
     async fn propfind(
         &self,
@@ -690,7 +745,7 @@ impl WebDavBackend {
                 Some(body.into()),
             )
             .await?;
-        let resp = ok_or_err(resp)?;
+        let resp = self.checked(resp, pid).await?;
         let t = server_time(&resp);
         let stream = resp
             .bytes_stream()
@@ -862,10 +917,9 @@ impl WebDavBackend {
             .send("PUT", &self.url(pid, false), &headers, Some(body))
             .await?;
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
-            // RFC 4918 §9.7.2: a PUT onto a collection.
-            return Err(BErr::NameConflict);
+            return Err(self.not_put(pid).await);
         }
-        let resp = ok_or_err(resp)?;
+        let resp = self.checked(resp, pid).await?;
         let h = resp.headers();
         let text = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
         Ok(PutReply {
@@ -920,7 +974,9 @@ impl WebDavBackend {
             headers.push(("if-match", quote_tag(t)));
         }
         let resp = self.send(m, &self.url(from, false), &headers, None).await?;
-        ok_or_err(resp).map(drop)
+        self.checked(resp, &format!("{from} -> {to}"))
+            .await
+            .map(drop)
     }
 
     /// The bytes to `.<name>.bunko-<op>.tmp`, then MOVE into place.
@@ -952,9 +1008,8 @@ impl WebDavBackend {
     }
 
     async fn written(&self, pid: &str) -> Result<RNode, BErr> {
-        self.stat_node(pid, false)
+        self.stat(pid)
             .await?
-            .0
             .ok_or_else(|| BErr::Transient(format!("{pid} is not visible after the write")))
     }
 
@@ -1160,7 +1215,7 @@ impl Backend for WebDavBackend {
         match resp.status().as_u16() {
             405 => return Err(BErr::NameConflict),
             _ => {
-                ok_or_err(resp)?;
+                self.checked(resp, &pid).await?;
             }
         }
         if !self.probe.read().folder_exists {
@@ -1303,7 +1358,18 @@ impl Backend for WebDavBackend {
     }
 
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
-        Ok(self.stat_node(pid, false).await?.0)
+        let r = self.stat_node(pid, false).await;
+        // Apache answers a folder asked for without its final `/` with a redirect to it.
+        // Only a folder found there counts, or an error that says more than the redirect
+        // (a pause, a lost connection, a refused sign-in): else the first answer stays.
+        if let Err(BErr::Fatal(_)) = &r {
+            match self.stat_node(pid, true).await {
+                Ok((Some(n), _)) if n.is_dir => return Ok(Some(n)),
+                Ok(_) | Err(BErr::Fatal(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(r?.0)
     }
 
     async fn read(
@@ -1340,7 +1406,10 @@ impl Backend for WebDavBackend {
             StatusCode::RANGE_NOT_SATISFIABLE => Err(BErr::Fatal(format!(
                 "range {range:?} not satisfiable for {pid}"
             ))),
-            _ => Err(status_err(&resp)),
+            _ => Err(match self.checked(resp, pid).await {
+                Err(e) => e,
+                Ok(resp) => BErr::Fatal(format!("unexpected answer {}", resp.status().as_u16())),
+            }),
         }
     }
 
@@ -1366,7 +1435,7 @@ impl Backend for WebDavBackend {
                     Ok(()) => pid,
                     // A folder in the way is a name conflict, a file a lost race.
                     Err(BErr::PreconditionFailed) => {
-                        return Err(match self.stat_node(&pid, false).await?.0 {
+                        return Err(match self.stat(&pid).await? {
                             Some(n) if n.is_dir => BErr::NameConflict,
                             _ => BErr::PreconditionFailed,
                         });
@@ -1427,7 +1496,7 @@ impl Backend for WebDavBackend {
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(BErr::NameConflict);
         }
-        ok_or_err(resp)?;
+        self.checked(resp, &pid).await?;
         self.stat_node(&pid, true)
             .await?
             .0
@@ -1449,7 +1518,7 @@ impl Backend for WebDavBackend {
         check_name(new_name)?;
         let dest = join_pid(parent.unwrap_or(cur_parent), new_name);
         if dest == pid {
-            return self.stat_node(pid, false).await?.0.ok_or(BErr::NotFound);
+            return self.stat(pid).await?.ok_or(BErr::NotFound);
         }
         let tag = if_cver.filter(|_| self.caps.read().cas_overwrite);
         match self.move_or_copy("MOVE", pid, &dest, false, tag).await {
@@ -1458,7 +1527,7 @@ impl Backend for WebDavBackend {
                 // Overwrite: F (the destination exists) or If-Match (the source changed).
                 let taken = tag.is_none()
                     || (dest.to_lowercase() != pid.to_lowercase()
-                        && self.stat_node(&dest, false).await?.0.is_some());
+                        && self.stat(&dest).await?.is_some());
                 return Err(if taken {
                     BErr::NameConflict
                 } else {
@@ -1492,7 +1561,7 @@ impl Backend for WebDavBackend {
         let resp = self
             .send("DELETE", &self.url(pid, false), &headers, None)
             .await?;
-        ok_or_err(resp).map(drop)
+        self.checked(resp, pid).await.map(drop)
     }
 
     async fn delete_permanent(&self, pid: &str) -> Result<(), BErr> {
@@ -1502,7 +1571,7 @@ impl Backend for WebDavBackend {
         let resp = self
             .send("DELETE", &self.url(pid, false), &[], None)
             .await?;
-        ok_or_err(resp).map(drop)
+        self.checked(resp, pid).await.map(drop)
     }
 
     async fn quota(&self) -> Result<Option<bunko_store::Capacity>, BErr> {

@@ -841,8 +841,10 @@ impl Scheduler {
     /// Why a remote library store takes no new claims now (spec §3.5, §9.1
     /// `held.reason`): `storage-offline`, `storage-auth`, `storage-full`,
     /// `storage-transfer-quota` or `storage-lease`; and while it is reachable,
-    /// `storage-outbox-full` (its outbox over `outbox_hold_mb`) or `storage-disk-low`
-    /// (its disk under the free-space floor). None on a local library.
+    /// `storage-outbox-full` (its outbox over `outbox_hold_mb`), `storage-disk-low`
+    /// (its disk under the free-space floor), `storage-not-writable` (the library did
+    /// not take this Bunko's marker) or `storage-offline` (its markers could not be read).
+    /// None on a local library.
     pub fn storage_hold(&self) -> Option<&'static str> {
         use bunko_store::{Blocked, Health};
         let store = bunko_store::store_for(&self.library())?;

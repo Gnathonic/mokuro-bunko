@@ -237,9 +237,16 @@ struct State {
     /// A misbehaving provider: this many next uploads store their bytes with the
     /// last one dropped.
     mangle_uploads: usize,
+    /// A misbehaving provider: this many next replaces store nothing and are answered
+    /// as if they had.
+    lose_replaces: usize,
+    /// `(folder, file)`: files that are in a second folder too ([`FakeBackend::also_in`]).
+    second_parents: Vec<(Pid, Pid)>,
     /// A misbehaving provider: `list_all` leaves these nodes and what is below them
     /// out, and still answers `Ok`.
     unlisted: HashSet<Pid>,
+    /// Writes to these nodes and to what is directly in them are refused.
+    refusing: HashSet<Pid>,
 }
 
 /// The in-memory provider.
@@ -479,6 +486,19 @@ impl FakeBackend {
         self.state.lock().mangle_uploads = n;
     }
 
+    /// The next `n` uploads over an existing file keep the old bytes and answer with the
+    /// node as it is, as a server that says "stored" without storing would.
+    pub fn lose_replaces(&self, n: usize) {
+        self.state.lock().lose_replaces = n;
+    }
+
+    /// The file `pid` is in the folder `dir` too, as a Drive file from before September
+    /// 2020 may be: one id in two listings, its first parent everywhere else.
+    pub fn also_in(&self, pid: &str, dir: &str) {
+        let mut st = self.state.lock();
+        st.second_parents.push((dir.to_string(), pid.to_string()));
+    }
+
     /// Every backend call waits this long first.
     pub fn set_latency(&self, d: Duration) {
         self.state.lock().latency = d;
@@ -538,6 +558,20 @@ impl FakeBackend {
     pub fn leave_out_of_listings(&self, paths: &[&str]) {
         let mut st = self.state.lock();
         st.unlisted = paths
+            .iter()
+            .map(|p| {
+                st.resolve(&self.profile, p)
+                    .unwrap_or_else(|| panic!("no node at {p}"))
+            })
+            .collect();
+    }
+
+    /// Uploads and deletes of the nodes at `paths`, and of anything directly in them, are
+    /// refused the way a driver answers for one folder the account may not write to; reads
+    /// go on. An empty `paths` ends it.
+    pub fn refuse_writes_in(&self, paths: &[&str]) {
+        let mut st = self.state.lock();
+        st.refusing = paths
             .iter()
             .map(|p| {
                 st.resolve(&self.profile, p)
@@ -1052,6 +1086,15 @@ impl State {
         self.nodes.get(pid).filter(|n| !n.trashed)
     }
 
+    /// [`FakeBackend::refuse_writes_in`]: may `pid`, or something new in it, be written?
+    fn may_write(&self, pid: &str) -> Result<(), BErr> {
+        let parent = self.nodes.get(pid).and_then(|n| n.parent.as_deref());
+        if self.refusing.contains(pid) || parent.is_some_and(|p| self.refusing.contains(p)) {
+            return Err(BErr::Transient("refused here (403)".into()));
+        }
+        Ok(())
+    }
+
     fn live_dir(&self, pid: &str) -> Result<(), BErr> {
         match self.live(pid) {
             Some(n) if n.is_dir => Ok(()),
@@ -1563,12 +1606,26 @@ impl Backend for FakeBackend {
         self.enter(FakeOp::ListDir).await?;
         let nodes: Vec<RNode> = {
             let st = self.state.lock();
-            st.live_dir(dir)?;
+            // Drive searches with `trashed=false`: a folder in the bin lists as empty.
+            let binned =
+                self.profile.trash_flags && st.nodes.contains_key(dir) && !st.live_ancestry(dir);
+            if !binned {
+                st.live_dir(dir)?;
+            }
             let mut v: Vec<RNode> = st
                 .live_children(dir)
                 .iter()
+                .filter(|_| !binned)
                 .map(|c| st.rnode(&self.profile, c))
                 .collect();
+            for (_, p) in st.second_parents.iter().filter(|(d, _)| d == dir) {
+                if st.live(p).is_some() {
+                    v.push(RNode {
+                        parent: Some(dir.to_string()),
+                        ..st.rnode(&self.profile, p)
+                    });
+                }
+            }
             if st.reverse_lists {
                 v.reverse();
             }
@@ -1653,10 +1710,11 @@ impl Backend for FakeBackend {
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
         self.enter(FakeOp::Stat).await?;
         let st = self.state.lock();
-        Ok(st
-            .nodes
-            .contains_key(pid)
-            .then(|| st.rnode(&self.profile, pid)))
+        Ok(st.nodes.contains_key(pid).then(|| RNode {
+            // Drive's `trashed` covers a file whose folder (or one above) is in the trash.
+            trashed: !st.live_ancestry(pid),
+            ..st.rnode(&self.profile, pid)
+        }))
     }
 
     async fn read(
@@ -1735,6 +1793,10 @@ impl Backend for FakeBackend {
                 st.mangle_uploads -= 1;
                 data = data.slice(..data.len() - 1);
             }
+            st.may_write(match &to {
+                UploadTarget::New { parent, .. } => parent,
+                UploadTarget::Replace { pid, .. } => pid,
+            })?;
             let pid = match to {
                 UploadTarget::New { parent, name } => {
                     st.live_dir(parent)?;
@@ -1767,6 +1829,10 @@ impl Backend for FakeBackend {
                         return Err(BErr::NotFound);
                     }
                     st.check_cas(prof, pid, if_cver)?;
+                    if st.lose_replaces > 0 {
+                        st.lose_replaces -= 1;
+                        return Ok(st.rnode(prof, pid));
+                    }
                     if prof.replace_keeps_old {
                         st.check_quota(data.len() as u64, 0)?;
                         let n = st.nodes[pid].clone();
@@ -1817,7 +1883,10 @@ impl Backend for FakeBackend {
             let new_name = name
                 .map(str::to_string)
                 .unwrap_or_else(|| String::from_utf8_lossy(&n.name).into_owned());
-            st.live_dir(&new_parent)?;
+            // Whether Drive takes a move into a folder in the bin is not known: here it does.
+            if !(prof.trash_flags && st.nodes.get(&new_parent).is_some_and(|d| d.is_dir)) {
+                st.live_dir(&new_parent)?;
+            }
             st.check_cas(prof, pid, if_cver)?;
             if st.is_ancestor_or_self(pid, &new_parent) {
                 return Err(BErr::Fatal("move into itself".into()));
@@ -1859,6 +1928,7 @@ impl Backend for FakeBackend {
         self.enter(FakeOp::Trash).await?;
         self.mutate(FakeOp::Trash, |st, prof, _now| {
             st.live(pid).ok_or(BErr::NotFound)?;
+            st.may_write(pid)?;
             st.check_cas(prof, pid, if_cver)?;
             st.trash(prof, pid);
             st.trashed_log.push(pid.to_string());
@@ -1872,6 +1942,7 @@ impl Backend for FakeBackend {
             if !st.nodes.contains_key(pid) {
                 return Err(BErr::NotFound);
             }
+            st.may_write(pid)?;
             st.remove_subtree(pid);
             st.deleted_log.push(pid.to_string());
             Ok(())

@@ -48,7 +48,20 @@ struct Flags {
     cut: Mutex<Option<Cut>>,
     /// Answer PUTs without an `ETag` (nginx, many plain servers).
     drop_put_etag: AtomicBool,
+    /// Answer some requests with this instead (method and path given).
+    answer: Mutex<Option<Answer>>,
+    /// Redirect a PROPFIND of a folder without its final `/` to the one with it (Apache).
+    redirect_folders: AtomicBool,
+    /// Answer every PROPFIND of a path with a final `/` with this status; `Some(0)` closes
+    /// the connection without an answer.
+    slash_answer: Mutex<Option<u16>>,
 }
+
+/// What a server answers instead of doing the request: a status, or [`DROPPED`].
+type Answer = Box<dyn Fn(&str, &str) -> Option<u16> + Send + Sync>;
+
+/// The connection is closed without an answer.
+const DROPPED: u16 = 0;
 
 /// A listing whose walk the server gave up part-way: the response whose href contains
 /// `at` and every one after it are left out, and the multistatus is closed all the same.
@@ -86,6 +99,31 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
             .body(Body::empty())
             .unwrap();
     }
+    let answer = app
+        .flags
+        .answer
+        .lock()
+        .as_ref()
+        .and_then(|a| a(req.method().as_str(), req.uri().path()));
+    match answer {
+        // Ends this connection's task without a word on stderr.
+        Some(DROPPED) => std::panic::resume_unwind(Box::new("dropped")),
+        Some(status) => {
+            app.flags
+                .log
+                .lock()
+                .push(format!("{} {} {status}", req.method(), req.uri().path()));
+            let mut r = Response::builder().status(status);
+            if status == 429 {
+                r = r.header("retry-after", "7");
+            }
+            // Read the request to its end first, as real servers do: with bytes left
+            // unread the connection is reset, and Windows then drops the answer too.
+            let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+            return r.body(Body::empty()).unwrap();
+        }
+        None => {}
+    }
     let propfind = req.method().as_str() == "PROPFIND";
     let depth_header = req
         .headers()
@@ -105,6 +143,30 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
         if let Some(c) = slot.as_mut().filter(|c| c.times > 0) {
             c.times -= 1;
             cut = Some(c.clone());
+        }
+    }
+    if propfind && app.flags.redirect_folders.load(Ordering::SeqCst) {
+        let path = req.uri().path();
+        let rel = path.strip_prefix("/mokuro-reader").unwrap_or(path);
+        if !path.ends_with('/') && app.lib.join(rel.trim_matches('/')).is_dir() {
+            return Response::builder()
+                .status(301)
+                .header("location", format!("{path}/"))
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
+    if propfind && req.uri().path().ends_with('/') {
+        let status = *app.flags.slash_answer.lock();
+        match status {
+            Some(0) => std::panic::resume_unwind(Box::new("dropped")),
+            Some(status) => {
+                return Response::builder()
+                    .status(status)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            None => {}
         }
     }
     if propfind {
@@ -599,6 +661,80 @@ async fn list_all_with_recursive_depth_1() {
     let s = Server::start().await;
     s.flags.refuse_infinity.store(true, Ordering::SeqCst);
     check_listing(&s).await;
+}
+
+/// A merge looks at folders by id: at the one it moves into, and at the one it emptied.
+#[tokio::test]
+async fn a_folder_is_found_on_a_server_that_wants_its_final_slash() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    let mut listed = Vec::new();
+    b.list_dir("Other", &mut |n| listed.push(n)).await.unwrap();
+    s.flags.redirect_folders.store(true, Ordering::SeqCst);
+    for pid in ["Other/a", "series"] {
+        let n = b.stat(pid).await.unwrap().unwrap();
+        assert!(n.is_dir && n.pid == pid, "{n:?}");
+    }
+    assert_eq!(b.stat("Other/a").await.unwrap().as_ref(), Some(&listed[0]));
+    // Files and absent names cost one request, as before.
+    take_log(&s);
+    assert!(!b.stat("series/vol1.cbz").await.unwrap().unwrap().is_dir);
+    assert_eq!(b.stat("nope").await.unwrap(), None);
+    assert_eq!(take_log(&s).len(), 2);
+}
+
+/// An error of the look with the final slash is not hidden behind the redirect: a merge
+/// waits for one that may pass, and gives up on the redirect.
+#[tokio::test]
+async fn a_failed_look_at_a_redirected_folder_says_why() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    s.flags.redirect_folders.store(true, Ordering::SeqCst);
+    let look = async |status: u16| {
+        *s.flags.slash_answer.lock() = Some(status);
+        b.stat("Other/a").await.unwrap_err()
+    };
+    for status in [0, 500, 503] {
+        let e = look(status).await;
+        assert!(matches!(e, BErr::Transient(_)), "{status}: {e:?}");
+    }
+    assert_eq!(look(429).await, BErr::Throttled(None));
+    assert_eq!(look(401).await, BErr::AuthExpired);
+    // Nothing better to say: the first answer.
+    for status in [400, 404] {
+        let e = look(status).await;
+        assert!(
+            matches!(&e, BErr::Fatal(m) if m.contains("redirected (301)")),
+            "{status}: {e:?}"
+        );
+    }
+    *s.flags.slash_answer.lock() = None;
+    assert!(b.stat("Other/a").await.unwrap().unwrap().is_dir);
+}
+
+/// A folder that was moved or renamed there is reported as done, with its new id.
+#[tokio::test]
+async fn a_folder_moves_on_a_server_that_wants_its_final_slash() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    s.flags.redirect_folders.store(true, Ordering::SeqCst);
+    let moved = b.update("Other/a", Some("series"), None, None).await;
+    let moved = moved.unwrap();
+    assert!(moved.is_dir && moved.pid == "series/a", "{moved:?}");
+    assert_eq!(moved.parent.as_deref(), Some("series"));
+    assert!(s.lib.join("series/a/b.txt").is_file() && !s.lib.join("Other/a").exists());
+    let renamed = b.update("series/a", None, Some("c"), None).await.unwrap();
+    assert!(renamed.is_dir && renamed.pid == "series/c", "{renamed:?}");
+    assert!(s.lib.join("series/c/b.txt").is_file() && !s.lib.join("series/a").exists());
+    // Nothing to change.
+    let same = b.update("series/c", None, Some("c"), None).await.unwrap();
+    assert_eq!(same, renamed);
+    // A folder that has the name already.
+    let f = b.stat("series/vol1.cbz").await.unwrap().unwrap();
+    assert_eq!(
+        b.update(&f.pid, None, Some("c"), Some(&f.cver)).await.err(),
+        Some(BErr::NameConflict)
+    );
 }
 
 #[tokio::test]
@@ -1647,6 +1783,427 @@ async fn live_rclone_cut_listings_remove_nothing() {
     eprintln!(
         "{uploads} upload rounds; changes: {polls} pages, {refused_polls} refused; \
          list_all: {lists} whole, {refused_lists} refused as cut short"
+    );
+}
+
+// ---- a refusal of one item (403), and of a PUT (405) ----
+
+const ROOT: &str = "/mokuro-reader/";
+
+/// From now on: `f`'s status for a method and path, the real answer where it has none.
+fn answer(s: &Server, f: impl Fn(&str, &str) -> Option<u16> + Send + Sync + 'static) {
+    *s.flags.answer.lock() = Some(Box::new(f));
+}
+
+/// The account may read `series/` and nothing more.
+fn read_only_series(method: &str, path: &str) -> Option<u16> {
+    let write = !matches!(method, "GET" | "HEAD" | "OPTIONS" | "PROPFIND");
+    (write && path.starts_with("/mokuro-reader/series")).then_some(403)
+}
+
+fn new_in<'a>(parent: &'a str, name: &'a str) -> UploadTarget<'a> {
+    UploadTarget::New { parent, name }
+}
+
+/// Refused, and the message says where.
+fn refused_here<T: std::fmt::Debug>(r: Result<T, BErr>, what: &str) {
+    match r {
+        Err(BErr::Transient(m)) if m.contains("403") && m.contains("\"series/") => {}
+        r => panic!("{what}: {r:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_403_on_one_item_is_not_a_lost_sign_in() {
+    let s = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    for disable_cas in [false, true] {
+        let b = WebDavBackend::connect(WebDavConfig {
+            disable_cas,
+            ..s.cfg()
+        })
+        .await
+        .unwrap();
+        answer(&s, read_only_series);
+        let op = OpCtx::default();
+        take_log(&s);
+        refused_here(b.mkdir("series", "d", &op).await, "mkdir");
+        assert_eq!(
+            take_log(&s),
+            [
+                "MKCOL /mokuro-reader/series/d/ 403",
+                "PROPFIND /mokuro-reader/ 0"
+            ],
+            "one look at the root"
+        );
+        refused_here(
+            upload(&b, new_in("series", "v.webp"), tmp.path(), b"x").await,
+            "a new file",
+        );
+        let old = b.stat("series/vol1.mokuro").await.unwrap().unwrap();
+        let replace = UploadTarget::Replace {
+            pid: &old.pid,
+            if_cver: Some(&old.cver),
+        };
+        refused_here(upload(&b, replace, tmp.path(), b"x").await, "a replace");
+        refused_here(
+            overwrite(&b, &old.pid, Some(&old.cver), tmp.path(), b"x").await,
+            "an overwrite",
+        );
+        refused_here(b.trash(&old.pid, None).await, "a delete");
+        refused_here(b.delete_permanent(&old.pid).await, "a permanent delete");
+        refused_here(
+            b.update(&old.pid, None, Some("other.mokuro"), None).await,
+            "a rename",
+        );
+        refused_here(b.copy(&old.pid, "series", "c.mokuro").await, "a copy");
+        // Elsewhere everything goes on.
+        let name = format!("free-{disable_cas}.txt");
+        upload(&b, new_in("Other", &name), tmp.path(), b"x")
+            .await
+            .unwrap();
+        assert_eq!(read_all(&b, &old.pid).await, b"{\"pages\":[]}");
+        *s.flags.answer.lock() = None;
+    }
+}
+
+/// A folder the account may not even list: its download fails alone, and the feed fails
+/// as a whole for now (the library reads as unreachable until the folder can be listed).
+/// Nothing in it is reported as removed, and the cursor stays.
+#[tokio::test]
+async fn a_403_on_listing_one_folder_removes_nothing_and_is_no_lost_sign_in() {
+    let s = Server::start().await;
+    s.flags.refuse_infinity.store(true, Ordering::SeqCst);
+    let b = s.connect().await;
+    b.locate_roots("mokuro-reader").await.unwrap();
+    let c = b.start_cursor().await.unwrap();
+    answer(&s, |_, p| {
+        p.starts_with("/mokuro-reader/series").then_some(403)
+    });
+    let e = b.changes(&c).await.map(drop).unwrap_err();
+    assert!(
+        matches!(&e, BErr::Transient(m) if m.contains("403") && m.contains("\"series\"")),
+        "the log says which folder: {e:?}"
+    );
+    refused_here(
+        b.read("series/vol1.cbz", None, None).await.map(drop),
+        "a read",
+    );
+    assert_eq!(read_all(&b, "Other/a/b.txt").await, b"deep");
+    *s.flags.answer.lock() = None;
+    let (items, _) = page(b.changes(&c).await.unwrap());
+    assert_eq!(items, []);
+}
+
+#[tokio::test]
+async fn a_403_the_root_confirms_is_a_lost_sign_in() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    let tmp = tempfile::tempdir().unwrap();
+    for at_root in [401, 403] {
+        answer(&s, move |_, p| Some(if p == ROOT { at_root } else { 403 }));
+        assert_eq!(
+            upload(&b, new_in("series", "v.webp"), tmp.path(), b"x")
+                .await
+                .err(),
+            Some(BErr::AuthRevoked)
+        );
+        assert_eq!(b.stat("series/vol1.cbz").await, Err(BErr::AuthRevoked));
+        assert!(b.account().await.is_err());
+    }
+    // A plain 401 needs no look.
+    answer(&s, |_, _| Some(401));
+    take_log(&s);
+    assert_eq!(b.stat("series/vol1.cbz").await, Err(BErr::AuthExpired));
+    assert_eq!(take_log(&s).len(), 1);
+}
+
+/// The look at the root says nothing when it fails for another reason: neither a lost
+/// sign-in, nor anything final about the item.
+#[tokio::test]
+async fn a_fault_while_looking_at_the_root_is_no_lost_sign_in() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    let tmp = tempfile::tempdir().unwrap();
+    for at_root in [DROPPED, 404, 500, 502, 503] {
+        answer(&s, move |_, p| Some(if p == ROOT { at_root } else { 403 }));
+        refused_here(
+            upload(&b, new_in("series", "v.webp"), tmp.path(), b"x").await,
+            &format!("the root answers {at_root}"),
+        );
+    }
+    // A server that asks for a pause gets it.
+    answer(&s, |_, p| Some(if p == ROOT { 429 } else { 403 }));
+    assert_eq!(
+        b.trash("series/vol1.cbz", None).await,
+        Err(BErr::Throttled(Some(std::time::Duration::from_secs(7))))
+    );
+}
+
+/// Go's WebDAV library (rclone, SFTPGo) answers 405 to any PUT it could not store: a full
+/// disk, a folder without write permission.
+#[tokio::test]
+async fn a_405_on_a_put_is_a_name_conflict_only_where_a_folder_is() {
+    let s = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    for disable_cas in [false, true] {
+        let b = WebDavBackend::connect(WebDavConfig {
+            disable_cas,
+            ..s.cfg()
+        })
+        .await
+        .unwrap();
+        let old = b.stat("series/vol1.mokuro").await.unwrap().unwrap();
+        let replace = UploadTarget::Replace {
+            pid: &old.pid,
+            if_cver: Some(&old.cver),
+        };
+        answer(&s, |m, _| (m == "PUT").then_some(405));
+        for to in [new_in("series", "v.webp"), replace] {
+            match upload(&b, to, tmp.path(), b"x").await {
+                Err(BErr::Transient(m)) if m.contains("405") => {}
+                r => panic!("{to:?}, disable_cas {disable_cas}: {r:?}"),
+            }
+        }
+        // The look fails: still no conflict.
+        answer(&s, |m, _| match m {
+            "PUT" => Some(405),
+            "PROPFIND" => Some(500),
+            _ => None,
+        });
+        assert!(matches!(
+            upload(&b, new_in("series", "v.webp"), tmp.path(), b"x").await,
+            Err(BErr::Transient(_))
+        ));
+        *s.flags.answer.lock() = None;
+    }
+    // A folder holds the name, also on a server that wants its final slash (Apache), and
+    // whichever way the server refuses the file.
+    let b = s.connect().await;
+    for slash in [false, true] {
+        s.flags.redirect_folders.store(slash, Ordering::SeqCst);
+        for refusal in [405, 412] {
+            answer(&s, move |m, _| (m == "PUT").then_some(refusal));
+            assert_eq!(
+                upload(&b, new_in("Other", "a"), tmp.path(), b"x")
+                    .await
+                    .err(),
+                Some(BErr::NameConflict),
+                "{refusal}, final slash wanted: {slash}"
+            );
+        }
+    }
+}
+
+/// A store on the test server, opened again on the same folder by [`StoreRig::restart`].
+struct StoreRig {
+    rt: tokio::runtime::Runtime,
+    s: Server,
+    tmp: tempfile::TempDir,
+    root: PathBuf,
+    open: Option<(
+        Arc<bunko_remote::RemoteStore<WebDavBackend>>,
+        bunko_store::MountGuard,
+    )>,
+}
+
+impl StoreRig {
+    fn start(mount_id: u64) -> StoreRig {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let s = rt.block_on(Server::start());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cloud/s/library");
+        let mut r = StoreRig {
+            rt,
+            s,
+            tmp,
+            root,
+            open: None,
+        };
+        r.restart(mount_id);
+        r
+    }
+
+    fn restart(&mut self, mount_id: u64) {
+        use bunko_remote::{RemoteStore, RemoteStoreConfig};
+        use std::time::Duration;
+        self.open = None;
+        let be = Arc::new(self.rt.block_on(self.s.connect()));
+        let mut cfg =
+            RemoteStoreConfig::new(&self.root, self.tmp.path().join("cloud/s"), "mokuro-reader");
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
+        cfg.poll_active = Duration::from_secs(3600);
+        cfg.poll_idle = Duration::from_secs(3600);
+        cfg.lease = false;
+        cfg.retry_base = Duration::from_millis(5);
+        cfg.mount_id = mount_id;
+        let store = RemoteStore::open_shared(cfg, be).unwrap();
+        store.set_lease_gate(Arc::new(|| true));
+        let mount = bunko_store::mount(store.clone() as Arc<dyn bunko_store::LibraryStore>);
+        assert!(store.wait_steady(Duration::from_secs(30)));
+        self.open = Some((store, mount));
+    }
+
+    fn store(&self) -> &bunko_remote::RemoteStore<WebDavBackend> {
+        &self.open.as_ref().unwrap().0
+    }
+
+    fn write(
+        &self,
+        rel: &str,
+        origin: bunko_store::Origin,
+        durability: bunko_store::Durability,
+    ) -> std::io::Result<()> {
+        use bunko_store::{Mode, WriteIntent, fs};
+        let src = self.tmp.path().join("src");
+        std::fs::write(&src, rel).unwrap();
+        let intent = WriteIntent::new(Mode::CreateNew, origin, durability);
+        fs::publish(&src, self.root.join(rel), &intent).map(drop)
+    }
+
+    /// Two results of Bunko's own for `series/`, written behind the caller's back.
+    fn write_results(&self) {
+        use bunko_store::{Durability, Origin};
+        let ocr = Origin::Ocr {
+            claim: "v1".to_string(),
+        };
+        self.write("series/new.mokuro", ocr, Durability::Deferred)
+            .unwrap();
+        self.write("series/new.webp", Origin::Thumbs, Durability::Deferred)
+            .unwrap();
+    }
+
+    /// Both results wait, were tried `times` times or more, and say why.
+    fn wait_tried(&self, times: u32, why: &str) {
+        let t0 = std::time::Instant::now();
+        loop {
+            let ops = self.store().outbox();
+            let conflicts = self.store().conflicts();
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+            let waiting = ops
+                .iter()
+                .filter(|o| {
+                    o.dest.starts_with("series/new.")
+                        && o.attempts >= times
+                        && o.last_error.as_deref().is_some_and(|e| e.contains(why))
+                })
+                .count();
+            if waiting == 2 {
+                return;
+            }
+            assert!(t0.elapsed().as_secs() < 30, "{ops:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn landed(&self) {
+        assert!(
+            self.store()
+                .wait_outbox_idle(std::time::Duration::from_secs(30)),
+            "{:?}",
+            self.store().outbox()
+        );
+        for f in ["series/new.mokuro", "series/new.webp"] {
+            assert_eq!(
+                std::fs::read_to_string(self.s.lib.join(f)).unwrap(),
+                f,
+                "{f}"
+            );
+        }
+        assert!(self.store().conflicts().is_empty());
+    }
+}
+
+impl Drop for StoreRig {
+    fn drop(&mut self) {
+        self.open = None;
+    }
+}
+
+/// One folder the account may not write to: what Bunko made for it waits, visibly and
+/// across a restart, while other files are written and read and a reader's own write
+/// there gets its answer. Once the folder may be written, the waiting files land.
+#[test]
+fn one_folder_that_refuses_writes_stops_nothing_else() {
+    use bunko_store::{Durability, ErrorClass, Health, LibraryStore, Origin, fs};
+    let mut r = StoreRig::start(31);
+    answer(&r.s, read_only_series);
+    r.write_results();
+    r.wait_tried(3, "403");
+    for mount_id in [31, 32] {
+        let dav = || Origin::Dav { user: None };
+        assert_eq!(r.store().health(), Health::Online);
+        assert_eq!(fs::read(r.root.join("Other/a/b.txt")).unwrap(), b"deep");
+        r.write(&format!("Other/{mount_id}.txt"), dav(), Durability::Sync)
+            .unwrap();
+        let e = r
+            .write("series/by-reader.mokuro", dav(), Durability::Sync)
+            .unwrap_err();
+        assert!(
+            matches!(bunko_store::classify(&e), ErrorClass::Unavailable { .. }),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("403"), "{e}");
+        let e = fs::remove_file(r.root.join("series/vol1.cbz")).unwrap_err();
+        assert!(e.to_string().contains("403"), "{e}");
+        assert!(r.s.lib.join("series/vol1.cbz").is_file());
+        assert_eq!(r.store().health(), Health::Online);
+        r.wait_tried(1, "403");
+        if mount_id == 31 {
+            r.restart(32);
+            r.wait_tried(1, "403");
+        }
+    }
+    *r.s.flags.answer.lock() = None;
+    r.restart(33);
+    r.landed();
+}
+
+/// A server that cannot store anything now (405 to every PUT: a full disk behind rclone
+/// or SFTPGo): every file waits, and lands once there is room.
+#[test]
+fn a_full_server_that_answers_405_keeps_every_file_waiting() {
+    let mut r = StoreRig::start(41);
+    answer(&r.s, |m, _| (m == "PUT").then_some(405));
+    r.write_results();
+    r.wait_tried(3, "405");
+    r.restart(42);
+    r.wait_tried(1, "405");
+    *r.s.flags.answer.lock() = None;
+    r.restart(43);
+    r.landed();
+}
+
+/// A sign-in that really is withdrawn is still found with the first refused call.
+#[test]
+fn a_withdrawn_sign_in_is_found_at_once() {
+    use bunko_store::{Durability, Health, LibraryStore, Origin};
+    let r = StoreRig::start(51);
+    // Withdrawn as the write starts: the change feed may look at the library folder at any
+    // moment, and would find it first.
+    let withdrawn = AtomicBool::new(false);
+    answer(&r.s, move |_, path| {
+        let write = path.ends_with("/series/x.mokuro");
+        (withdrawn.fetch_or(write, Ordering::SeqCst) || write).then_some(403)
+    });
+    take_log(&r.s);
+    r.write(
+        "series/x.mokuro",
+        Origin::Dav { user: None },
+        Durability::Sync,
+    )
+    .unwrap_err();
+    assert_eq!(r.store().health(), Health::NeedsReauth);
+    let log = take_log(&r.s);
+    let sent = log.iter().filter(|l| l.contains("series/x.mokuro")).count();
+    assert_eq!(sent, 1, "the call: {log:?}");
+    assert!(
+        log.iter().any(|l| l == "PROPFIND /mokuro-reader/ 403"),
+        "the look at the library folder: {log:?}"
     );
 }
 

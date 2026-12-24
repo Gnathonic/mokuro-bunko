@@ -41,6 +41,13 @@
 //!   (MEGA's push wakes the feed at once) waits for the ledger row. The DB hooks run once per file
 //!   ([`CloudHooks::merged`](crate::CloudHooks::merged) for a move,
 //!   [`CloudHooks::removed`](crate::CloudHooks::removed) for a trashed loser file).
+//! - **The copy that stays:** a file is trashed because another one stays (`Stay`), and
+//!   right before each trash the merge looks at that one. Gone, elsewhere, another
+//!   version, or no answer that settles it: the file is kept, the rest of the group is
+//!   dropped, and a later pass plans from what is there. The same when what is to go is
+//!   another kind than planned (where the id is the path, a folder can take a file's
+//!   place, or a file a folder's). A move looks at its target folder the same way: into a
+//!   folder in the bin, a file would go to the bin too.
 //! - **Finishing:** an emptied losing member node is trashed only after a direct
 //!   listing shows it empty; anything else is re-planned in a later pass.
 //! - **Closing:** a group is audited ([`CaseMergePolicy::audit`]) before it closes;
@@ -65,7 +72,7 @@
 //!   [`DEDUP_RECREATE_LIMIT`] times in a day is left alone (`dup-recreated`). A group
 //!   that moved and trashed nothing waits for a change in its scope (any origin), and
 //!   a re-plan identical to its plan, in any listing order, journals nothing
-//!   (`Plan::fingerprint`).
+//!   (`Plan::fingerprint`), unless a look ended it: what the look saw may pass.
 //! - **Plan:** per other member, fresh listings of it and the canonical one. An item
 //!   with no counterpart moves in; a folder, or a keep-both file
 //!   ([`crate::names::dedup_keeps_both`]), moves in beside its name; of two files the
@@ -99,7 +106,7 @@ use tokio::sync::OwnedRwLockReadGuard;
 use crate::backend::{BErr, Backend, OpCtx, Pid, RNode, UploadSource, UploadTarget};
 use crate::cache::{SMALL_MAX, now_ms};
 use crate::governor::{self, ApiClass};
-use crate::index::{ROOT_EID, RelPath};
+use crate::index::{Index, ROOT_EID, RelPath};
 use crate::names::{CONTROL_FILES, dedup_keeps_both, fold, nfc};
 use crate::outbox::{Crash, Op, OpKind, OpState, Proof};
 use crate::state::{ConflictRow, random_id};
@@ -114,8 +121,13 @@ pub const RECREATE_WINDOW: Duration = Duration::from_secs(24 * 3600);
 /// How long store events are remembered for the quiet check and the re-plan memo.
 const EVENT_RETAIN: Duration = Duration::from_secs(3600);
 const EVENT_CAP: usize = 100_000;
+/// How long a look at a folder above a step's file counts for the group's next steps
+/// (well below the feed's shortest poll).
+const LOOK_KEEP: Duration = Duration::from_secs(10);
 /// The detail of the recreate-loop guard's conflict.
 pub const RECREATING: &str = "Mokuro Reader keeps recreating this folder";
+/// The detail of a file against a folder.
+pub(crate) const FILE_VS_FOLDER: &str = "a file and a folder whose names differ only in case";
 /// After this many finished duplicate merges of one folder within [`RECREATE_WINDOW`],
 /// its duplicates are left alone (a `dup-recreated` conflict says so).
 pub const DEDUP_RECREATE_LIMIT: u64 = 10;
@@ -294,6 +306,19 @@ fn last_name(rel: &RelPath) -> &str {
     rel.segments().last().map_or("", String::as_str)
 }
 
+/// The library path of a node the index has placed.
+fn path_in(idx: &Index, pid: &str) -> Option<RelPath> {
+    idx.entry_by_pid(pid).and_then(|e| idx.path_of(e.eid))
+}
+
+/// Whether the provider has `now` where the index has `indexed`: folder, name, kind.
+fn same_place(indexed: &RNode, now: &RNode) -> bool {
+    !now.trashed
+        && now.is_dir == indexed.is_dir
+        && now.parent == indexed.parent
+        && nfc(&now.name_raw) == nfc(&indexed.name_raw)
+}
+
 /// Why a scope is not planned again yet.
 #[derive(Debug, Clone)]
 struct Memo {
@@ -329,6 +354,9 @@ pub(crate) struct MergeState {
     /// Scopes planned with nothing to do (only blocks), or whose group made no
     /// progress, and when ([`Memo`]).
     memo: Mutex<HashMap<Scope, Memo>>,
+    /// The folders above the running group's files as the provider answered for them, and
+    /// when ([`LOOK_KEEP`]). Forgotten whenever a group starts or goes on.
+    above: Mutex<HashMap<Pid, (Instant, RNode)>>,
     started: Instant,
     quiet: Duration,
     interval: Duration,
@@ -349,6 +377,7 @@ impl MergeState {
             busy: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
             memo: Mutex::new(HashMap::new()),
+            above: Mutex::new(HashMap::new()),
             started: Instant::now(),
             quiet,
             interval,
@@ -514,6 +543,37 @@ enum StepKind {
     Finish,
 }
 
+/// The copy a trash relies on: the file (or folder) that stays when the other one goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stay {
+    pid: Pid,
+    /// Where it is when the trash runs: its folder, and its library path.
+    parent: Option<Pid>,
+    path: String,
+    is_dir: bool,
+    /// The version of a file that makes the other one superfluous. `None`: not known (a
+    /// `Replace` before it has still to make it), and no version will do.
+    cver: Option<String>,
+}
+
+/// A version without the mark of a weak entity tag: Apache lists `W/"x"` in a file's first
+/// second and `"x"` afterwards.
+fn unmarked(cver: &str) -> &str {
+    cver.strip_prefix("W/").unwrap_or(cver)
+}
+
+impl Stay {
+    fn of(n: &RNode, path: &RelPath) -> Stay {
+        Stay {
+            pid: n.pid.clone(),
+            parent: n.parent.clone(),
+            path: path.to_string(),
+            is_dir: n.is_dir,
+            cver: (!n.is_dir && !n.cver.is_empty()).then(|| n.cver.clone()),
+        }
+    }
+}
+
 /// A step's own fields, in the outbox row's `resume` column.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Extra {
@@ -535,6 +595,15 @@ struct Extra {
     /// file): the name is meant to be there twice afterwards.
     #[serde(default)]
     expect_dup: bool,
+    /// `Trash`, `Submit`: the copy that stays. A row of 0.8.0-beta.3 or earlier has none,
+    /// so its file is kept and the merge planned again.
+    #[serde(default)]
+    stay: Option<Stay>,
+}
+
+/// Whether a trash step takes a folder because a file stays: only an empty one goes.
+fn folder_for_a_file(is_dir: bool, stay: Option<&Stay>) -> bool {
+    is_dir && stay.is_some_and(|s| !s.is_dir)
 }
 
 fn extra_of(op: &Op) -> Option<Extra> {
@@ -558,6 +627,7 @@ struct Planned {
     bytes: Option<Vec<u8>>,
     series: Option<RelPath>,
     expect_dup: bool,
+    stay: Option<Stay>,
 }
 
 impl Planned {
@@ -575,10 +645,12 @@ impl Planned {
             bytes: None,
             series: None,
             expect_dup: false,
+            stay: None,
         }
     }
 
-    fn trash(vg: &str, n: &RNode, path: RelPath) -> Planned {
+    /// Trash `n`, because `stay` stays.
+    fn trash(vg: &str, n: &RNode, path: RelPath, stay: Stay) -> Planned {
         Planned {
             kind: StepKind::Trash,
             vg: vg.to_string(),
@@ -592,6 +664,7 @@ impl Planned {
             bytes: None,
             series: None,
             expect_dup: false,
+            stay: Some(stay),
         }
     }
 }
@@ -786,6 +859,8 @@ enum StepEnd {
     Done,
     /// Not now (the store left `Online`, a retryable error): the group pauses.
     Pause,
+    /// What the step relies on is not there: the group's steps are dropped.
+    Replan,
 }
 
 /// A DB hook a step owes, run once the step released the op lock.
@@ -798,6 +873,8 @@ enum HookCall {
 enum GroupEnd {
     Done,
     Paused,
+    /// Closed because a look said no ([`StepEnd::Replan`]).
+    Replan,
 }
 
 fn ver(n: &RNode) -> Ver {
@@ -915,8 +992,10 @@ impl<B: Backend> RemoteStore<B> {
     }
 
     /// "Keep this copy" / "Keep that copy" on a `case-merge-blocked` conflict: the
-    /// other side goes to the provider trash through a merge journal group (the next
-    /// pass then merges what is left). Returns the group id.
+    /// other side goes to the provider trash (where there is none it is deleted) through
+    /// a merge journal group (the next pass then merges what is left). Returns the group
+    /// id. A folder with something in it is refused where a file is to stay: nothing in it
+    /// is a copy of that file.
     pub fn resolve_conflict(&self, id: i64, choice: ResolveChoice) -> io::Result<String> {
         let row = self
             .core
@@ -931,18 +1010,20 @@ impl<B: Backend> RemoteStore<B> {
                 "only a case-merge-blocked conflict has copies to keep",
             ));
         }
-        let gone = match choice {
-            ResolveChoice::KeepThis => &row.that,
-            ResolveChoice::KeepThat => &row.this,
+        let (kept, gone) = match choice {
+            ResolveChoice::KeepThis => (&row.this, &row.that),
+            ResolveChoice::KeepThat => (&row.that, &row.this),
         };
         let mut steps = Vec::new();
         {
             let idx = self.core.index.lock();
-            for p in gone {
+            let nodes_of = |p: &String| -> Vec<(RelPath, RNode)> {
                 let Some(rel) = RelPath::parse(p) else {
-                    continue;
+                    return Vec::new();
                 };
-                let Some(e) = idx.lookup(&rel) else { continue };
+                let Some(e) = idx.lookup(&rel) else {
+                    return Vec::new();
+                };
                 let nodes = if e.is_dir {
                     idx.members(e.eid)
                 } else {
@@ -952,8 +1033,32 @@ impl<B: Backend> RemoteStore<B> {
                         .into_iter()
                         .collect()
                 };
-                for n in nodes {
-                    steps.push(Planned::trash("admin", &n, rel.clone()));
+                nodes.into_iter().map(|n| (rel.clone(), n)).collect()
+            };
+            let stays: Vec<(RelPath, RNode)> = kept.iter().flat_map(nodes_of).collect();
+            if stays.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the copy to keep is no longer in the library",
+                ));
+            }
+            let pair = kept.len() == 1 && gone.len() == 1;
+            for (rel, n) in gone.iter().flat_map(nodes_of) {
+                // It goes because its counterpart stays, or (an extra sidecar, a cover)
+                // the kept volume's archive. With neither it is the only one there is: it
+                // is no copy of anything kept, and stays too.
+                let name = fold(last_name(&rel));
+                let stay = stays
+                    .iter()
+                    .find(|(r, _)| pair || fold(last_name(r)) == name)
+                    .or_else(|| {
+                        stays.iter().find(|(r, k)| {
+                            !k.is_dir
+                                && split_name(last_name(r), &HashSet::new()).2 == Part::Archive
+                        })
+                    });
+                if let Some((r, k)) = stay {
+                    steps.push(Planned::trash("admin", &n, rel, Stay::of(k, r)));
                 }
             }
         }
@@ -962,6 +1067,38 @@ impl<B: Backend> RemoteStore<B> {
                 io::ErrorKind::NotFound,
                 "the copy to remove is no longer in the library",
             ));
+        }
+        for p in &steps {
+            if !folder_for_a_file(p.is_dir, p.stay.as_ref()) {
+                continue;
+            }
+            let folder = &p.dest;
+            let button = match choice {
+                ResolveChoice::KeepThis => "Keep that copy",
+                ResolveChoice::KeepThat => "Keep this copy",
+            };
+            let instead = format!(
+                "To keep both, rename one of them where the library is stored; \
+                 to keep the folder, choose \"{button}\"."
+            );
+            match self.is_empty(&p.pid) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::DirectoryNotEmpty,
+                        format!(
+                            "{folder} is a folder with something in it, which would go too, \
+                             so nothing was removed. {instead}"
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "Bunko could not see whether the folder {folder} is empty ({e}), \
+                         so nothing was removed. Try again later. {instead}"
+                    )));
+                }
+            }
         }
         let first = RelPath::parse(&row.this[0]).unwrap_or_default();
         let parent = parent_of(&first);
@@ -1050,7 +1187,7 @@ impl<B: Backend> RemoteStore<B> {
         };
         for gid in open {
             match self.run_group(&gid, policy.as_ref()) {
-                Ok(GroupEnd::Done) => {}
+                Ok(GroupEnd::Done | GroupEnd::Replan) => {}
                 Ok(GroupEnd::Paused) | Err(Crash) => return,
             }
         }
@@ -1166,7 +1303,7 @@ impl<B: Backend> RemoteStore<B> {
             return Ok(());
         }
         let planned = Instant::now();
-        let plan = match self.plan_set(set, policy) {
+        let mut plan = match self.plan_set(set, policy) {
             Ok(p) => p,
             Err(why) => {
                 tracing::info!(scope = ?scope, "case merge deferred: {why}");
@@ -1175,11 +1312,12 @@ impl<B: Backend> RemoteStore<B> {
             }
         };
         self.record_blocks(&plan.blocks);
+        self.leave_out_unseen(scope, &mut plan);
         if !plan.work() {
             self.merge
                 .memo
                 .lock()
-                .insert(scope.clone(), Memo::new(Instant::now(), None));
+                .insert(scope.clone(), Memo::new(planned, None));
             self.merge.unmark_probe(scope);
             return Ok(());
         }
@@ -1208,8 +1346,10 @@ impl<B: Backend> RemoteStore<B> {
             losers_s.join(", "),
             winner
         );
-        if let GroupEnd::Done = self.run_group(&gid, policy)? {
-            self.memo_if_idle(&gid, scope, planned, print);
+        match self.run_group(&gid, policy)? {
+            GroupEnd::Done => self.memo_if_idle(&gid, scope, planned, Some(print)),
+            GroupEnd::Replan => self.memo_if_idle(&gid, scope, planned, None),
+            GroupEnd::Paused => {}
         }
         Ok(())
     }
@@ -1219,8 +1359,9 @@ impl<B: Backend> RemoteStore<B> {
     /// listings included, every merge interval: it is memoized as of its planning, so
     /// only a change since (or the memo's age) plans it again, and with its plan
     /// (`print`), so that planning the same again journals nothing
-    /// ([`Self::unchanged_idle`]).
-    fn memo_if_idle(&self, gid: &str, scope: &Scope, planned: Instant, print: String) {
+    /// ([`Self::unchanged_idle`]). A group a look ended comes without its plan: the same
+    /// plan may run next time.
+    fn memo_if_idle(&self, gid: &str, scope: &Scope, planned: Instant, print: Option<String>) {
         let idle = self
             .core
             .state
@@ -1236,7 +1377,56 @@ impl<B: Backend> RemoteStore<B> {
             self.merge
                 .memo
                 .lock()
-                .insert(scope.clone(), Memo::new(planned, Some(print)));
+                .insert(scope.clone(), Memo::new(planned, print));
+        }
+    }
+
+    /// Take out of the plan, made from fresh listings, each volume group with a step whose
+    /// looks the index would fail: it does not show the copy that stays, or the folder a
+    /// file moves into, at that place, or shows the step's own file elsewhere. That is a
+    /// change the feed has still to bring (the scope is planned again then), or an old Drive
+    /// file with two parents, which the index shows in one of them only. The other groups
+    /// go on.
+    fn leave_out_unseen(&self, scope: &Scope, plan: &mut Plan) {
+        let unseen: HashSet<String> = {
+            let idx = self.core.index.lock();
+            let seen = |p: &Planned| {
+                let from = match (&p.src, p.kind) {
+                    (Some(src), StepKind::Move) => src,
+                    _ => &p.dest,
+                };
+                let own = path_in(&idx, &p.pid).is_none_or(|r| r == *from)
+                    && idx.lookup(&parent_of(from)).is_some_and(|e| e.is_dir);
+                let relied_on = match (&p.stay, p.kind) {
+                    (Some(s), _) => path_in(&idx, &s.pid).is_some_and(|r| r.to_string() == s.path),
+                    (None, StepKind::Trash | StepKind::Submit) => false,
+                    (None, _) => true,
+                };
+                let into = p.kind != StepKind::Move
+                    || p.parent_pid.as_deref().and_then(|d| path_in(&idx, d))
+                        == Some(parent_of(&p.dest));
+                own && relied_on && into
+            };
+            plan.ordered()
+                .filter(|p| p.kind != StepKind::Finish && !seen(p))
+                .map(|p| p.vg.clone())
+                .collect()
+        };
+        if unseen.is_empty() {
+            return;
+        }
+        tracing::info!(
+            scope = ?scope,
+            volumes = ?unseen,
+            "merge deferred for these: the index does not show yet what the provider lists"
+        );
+        for steps in [
+            &mut plan.pre_trash,
+            &mut plan.steps,
+            &mut plan.submits,
+            &mut plan.l_trash,
+        ] {
+            steps.retain(|p| !unseen.contains(&p.vg));
         }
     }
 
@@ -1341,7 +1531,7 @@ impl<B: Backend> RemoteStore<B> {
             return Ok(());
         }
         let planned = Instant::now();
-        let plan = match self.plan_dup(set) {
+        let mut plan = match self.plan_dup(set) {
             Ok(p) => p,
             Err(why) => {
                 tracing::info!(path = %set.path, "duplicate merge deferred: {why}");
@@ -1349,11 +1539,12 @@ impl<B: Backend> RemoteStore<B> {
                 return Ok(());
             }
         };
+        self.leave_out_unseen(scope, &mut plan);
         if !plan.work() {
             self.merge
                 .memo
                 .lock()
-                .insert(scope.clone(), Memo::new(Instant::now(), None));
+                .insert(scope.clone(), Memo::new(planned, None));
             self.merge.unmark_probe(scope);
             return Ok(());
         }
@@ -1382,8 +1573,10 @@ impl<B: Backend> RemoteStore<B> {
             set.members.len(),
             shown(&set.path)
         );
-        if let GroupEnd::Done = self.run_group(&gid, policy)? {
-            self.memo_if_idle(&gid, scope, planned, print);
+        match self.run_group(&gid, policy)? {
+            GroupEnd::Done => self.memo_if_idle(&gid, scope, planned, Some(print)),
+            GroupEnd::Replan => self.memo_if_idle(&gid, scope, planned, None),
+            GroupEnd::Paused => {}
         }
         Ok(())
     }
@@ -1412,8 +1605,8 @@ impl<B: Backend> RemoteStore<B> {
         let mut plan = Plan::default();
         let canon = &set.members[0];
         let series_dir = set.path.segments().len() == 1;
-        let trash = |vg: &str, n: &RNode, rel: RelPath| {
-            let mut p = Planned::trash(vg, n, rel.clone());
+        let trash = |vg: &str, n: &RNode, rel: RelPath, stay: Stay| {
+            let mut p = Planned::trash(vg, n, rel.clone(), stay);
             p.hooks = false;
             if series_dir
                 && !n.is_dir
@@ -1423,6 +1616,11 @@ impl<B: Backend> RemoteStore<B> {
                 p.series = Some(rel);
             }
             p
+        };
+        // A copy as the canonical folder holds it once the moves ran.
+        let in_canon = |n: &RNode, rel: &RelPath| Stay {
+            parent: Some(canon.pid.clone()),
+            ..Stay::of(n, rel)
         };
         // What the canonical folder holds once the planned moves ran, by NFC name.
         let mut planned: HashMap<String, RNode> = HashMap::new();
@@ -1451,6 +1649,9 @@ impl<B: Backend> RemoteStore<B> {
                 // folder by the time it moves (the reader merging too): never a race.
                 let twice = item.is_dir || dedup_keeps_both(&name);
                 match have.get(&name) {
+                    // One file in both folders (Drive files of old may have two parents):
+                    // no copy of itself, so it stays in both.
+                    Some(ex) if ex.pid == item.pid => {}
                     None => {
                         plan.steps.push(mv(twice));
                         planned.insert(name, item.clone());
@@ -1463,12 +1664,22 @@ impl<B: Backend> RemoteStore<B> {
                         // member: it is trashed where it is instead.
                         let ex = ex.clone();
                         plan.steps.retain(|p| p.pid != ex.pid);
-                        plan.pre_trash.push(trash(&vg, &ex, rel.clone()));
+                        plan.pre_trash
+                            .push(trash(&vg, &ex, rel.clone(), Stay::of(&item, &rel)));
+                        // What gave way to the older copy gives way to this one.
+                        for p in &mut plan.l_trash {
+                            if p.stay.as_ref().is_some_and(|s| s.pid == ex.pid) {
+                                p.stay = Some(in_canon(&item, &rel));
+                            }
+                        }
                         plan.steps.push(mv(false));
                         planned.insert(name.clone(), item.clone());
                         have.insert(name, item.clone());
                     }
-                    Some(_) => plan.l_trash.push(trash(&vg, &item, rel.clone())),
+                    Some(ex) => {
+                        let stay = in_canon(ex, &rel);
+                        plan.l_trash.push(trash(&vg, &item, rel.clone(), stay));
+                    }
                 }
             }
             plan.finishes.push(Planned {
@@ -1486,6 +1697,7 @@ impl<B: Backend> RemoteStore<B> {
                 bytes: None,
                 series: None,
                 expect_dup: false,
+                stay: None,
             });
         }
         Ok(plan)
@@ -1623,6 +1835,17 @@ impl<B: Backend> RemoteStore<B> {
         })
     }
 
+    /// Whether the folder `pid` holds nothing: neither in the provider's listing now nor in
+    /// the index (which also shows what Bunko has yet to upload there).
+    fn is_empty(&self, pid: &str) -> Result<bool, BErr> {
+        let indexed = {
+            let idx = self.core.index.lock();
+            idx.entry_by_pid(pid)
+                .is_some_and(|e| !idx.children(e.eid).is_empty())
+        };
+        Ok(!indexed && self.list(pid)?.is_empty())
+    }
+
     fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
         let backend = self.core.backend.clone();
         let pid = pid.to_string();
@@ -1733,7 +1956,9 @@ impl<B: Backend> RemoteStore<B> {
                 group.into_iter().partition(|n| n.stem == wstem);
             let taken: HashSet<String> = all.iter().map(|n| fold(&n.name)).collect();
             plan.taken.insert(target.clone(), taken);
-            if !lg.is_empty() {
+            // Without a file of the winning spelling (the index still shows one) there is
+            // nothing to merge with: planned again once the feed brought that.
+            if !wg.is_empty() && !lg.is_empty() {
                 self.pair(
                     policy,
                     &set.group,
@@ -1766,7 +1991,7 @@ impl<B: Backend> RemoteStore<B> {
             plan.blocks.push(Block {
                 this: vec![f],
                 that: vec![winner.clone()],
-                detail: "a file and a folder whose names differ only in case".into(),
+                detail: FILE_VS_FOLDER.into(),
             });
         }
         if w_members.is_empty() {
@@ -1858,7 +2083,7 @@ impl<B: Backend> RemoteStore<B> {
                 plan.blocks.push(Block {
                     this: vec![lsub],
                     that: w.join(wf.clone()).into_iter().collect(),
-                    detail: "a file and a folder whose names differ only in case".into(),
+                    detail: FILE_VS_FOLDER.into(),
                 });
             } else {
                 let Some(dest) = w.join(name.clone()) else {
@@ -1897,10 +2122,11 @@ impl<B: Backend> RemoteStore<B> {
         for key in keys {
             let lg: Vec<Named> = ln.iter().filter(|n| n.key == key).cloned().collect();
             if let Some(f) = lg.iter().find(|n| w_dir_folds.contains(&fold(&n.name))) {
+                let dir = nfc(&w_dirs[&fold(&f.name)][0].name_raw);
                 plan.blocks.push(Block {
                     this: lg.iter().filter_map(|n| l.join(n.name.clone())).collect(),
-                    that: w.join(f.name.clone()).into_iter().collect(),
-                    detail: "a file and a folder whose names differ only in case".into(),
+                    that: w.join(dir).into_iter().collect(),
+                    detail: FILE_VS_FOLDER.into(),
                 });
                 continue;
             }
@@ -1922,6 +2148,7 @@ impl<B: Backend> RemoteStore<B> {
                 bytes: None,
                 series: None,
                 expect_dup: false,
+                stay: None,
             });
         }
         Ok(())
@@ -1972,6 +2199,18 @@ impl<B: Backend> RemoteStore<B> {
                 detail,
             });
         };
+        // One file in both folders (Drive files of old may have two parents) is no copy of
+        // itself: trashing "the other one" would trash the only one.
+        if let Some(both) = lg
+            .iter()
+            .find(|lf| wg.iter().any(|wf| wf.node.pid == lf.node.pid))
+        {
+            block(
+                plan,
+                format!("{} is one file that is in both folders", both.name),
+            );
+            return Ok(());
+        }
         let series_dir = w.segments().len() == 1;
         let is_series = |n: &Named| {
             series_dir
@@ -1993,6 +2232,8 @@ impl<B: Backend> RemoteStore<B> {
                 let Some(series) = w.join("series.json") else {
                     continue;
                 };
+                // It gives way to its facts in Bunko, for the series folder that stays.
+                let stay = self.core.index.lock().node(target);
                 submits.push(Planned {
                     kind: StepKind::Submit,
                     vg: vg.clone(),
@@ -2006,6 +2247,7 @@ impl<B: Backend> RemoteStore<B> {
                     bytes: None,
                     series: Some(series),
                     expect_dup: false,
+                    stay: stay.as_ref().map(|n| Stay::of(n, w)),
                 });
                 continue;
             }
@@ -2033,7 +2275,12 @@ impl<B: Backend> RemoteStore<B> {
                 if lf.part == Part::Archive {
                     archives_identical = true;
                 }
-                l_trash.push(Planned::trash(&vg, &lf.node, lrel));
+                l_trash.push(Planned::trash(
+                    &vg,
+                    &lf.node,
+                    lrel,
+                    Stay::of(&wf.node, &wrel),
+                ));
                 continue;
             }
             match &lf.part {
@@ -2041,7 +2288,14 @@ impl<B: Backend> RemoteStore<B> {
                     block(plan, format!("{lrel} and {wrel} are different archives"));
                     return Ok(());
                 }
-                Part::Cover => l_trash.push(Planned::trash(&vg, &lf.node, lrel)),
+                Part::Cover => {
+                    l_trash.push(Planned::trash(
+                        &vg,
+                        &lf.node,
+                        lrel,
+                        Stay::of(&wf.node, &wrel),
+                    ));
+                }
                 Part::Main => {
                     if !archives_identical || fold(&lf.suffix).ends_with(".gz") {
                         block(
@@ -2066,7 +2320,10 @@ impl<B: Backend> RemoteStore<B> {
                     // replace the winner's in place and the loser's node is trashed;
                     // where the provider's replace makes a new node, the winner's old
                     // node goes to the trash too ([`Self::replaced`]).
+                    let mut stay = Stay::of(&wf.node, &wrel);
                     if choice == MergeChoice::B {
+                        // The version to rely on is the one the replace makes.
+                        stay.cver = None;
                         // The loser's main replaces the winner's in place: a new version
                         // of the winner's node, based on the version judged here. The
                         // winner's stays untouched until that replace has committed; a
@@ -2085,9 +2342,10 @@ impl<B: Backend> RemoteStore<B> {
                             bytes: Some(new_bytes),
                             series: None,
                             expect_dup: false,
+                            stay: None,
                         });
                     }
-                    l_trash.push(Planned::trash(&vg, &lf.node, lrel));
+                    l_trash.push(Planned::trash(&vg, &lf.node, lrel, stay));
                 }
                 Part::Layer(id) if policy.is_unstamped_layer(id) => {
                     let stem = wstem.clone().unwrap_or_else(|| wf.stem.clone());
@@ -2172,6 +2430,7 @@ impl<B: Backend> RemoteStore<B> {
                 hooks: p.hooks,
                 series: p.series.as_ref().map(ToString::to_string),
                 expect_dup: p.expect_dup,
+                stay: p.stay.clone(),
             })
             .ok();
             if let Some(bytes) = &p.bytes {
@@ -2232,6 +2491,8 @@ impl<B: Backend> RemoteStore<B> {
 
     /// Run a group's remaining steps in order; close it when none is left.
     fn run_group(&self, gid: &str, policy: &dyn CaseMergePolicy) -> Result<GroupEnd, Crash> {
+        let mut end = GroupEnd::Done;
+        self.merge.above.lock().clear();
         loop {
             let next: Option<Op> = self
                 .core
@@ -2247,10 +2508,11 @@ impl<B: Backend> RemoteStore<B> {
             match self.run_step(gid, op)? {
                 StepEnd::Done => {}
                 StepEnd::Pause => return Ok(GroupEnd::Paused),
+                StepEnd::Replan => end = GroupEnd::Replan,
             }
         }
         self.close_group(gid, policy);
-        Ok(GroupEnd::Done)
+        Ok(end)
     }
 
     /// Audit the group, then mark it done and its scope free at once: whoever sees
@@ -2323,22 +2585,140 @@ impl<B: Backend> RemoteStore<B> {
             }]);
         }
         self.group_bump(gid, "blocked");
-        let rest: Vec<Op> = self
-            .core
+        let mut rest = self.live_steps(gid);
+        rest.retain(|o| {
+            o.id == op.id || extra_of(o).is_some_and(|e| e.vg == vg && e.step != StepKind::Finish)
+        });
+        // At once: a trash left behind without the replace before it would run.
+        self.core.drop_ops(&rest);
+    }
+
+    /// The steps of a group that have not run.
+    fn live_steps(&self, gid: &str) -> Vec<Op> {
+        self.core
             .ops
             .lock()
             .values()
-            .filter(|o| {
-                o.group.as_deref() == Some(gid)
-                    && o.state.live()
-                    && extra_of(o).is_some_and(|e| e.vg == vg && e.step != StepKind::Finish)
-            })
+            .filter(|o| o.group.as_deref() == Some(gid) && o.state.live())
             .cloned()
-            .collect();
-        for o in rest {
-            self.core.drop_op(&o, false);
+            .collect()
+    }
+
+    /// The node of `stay` as the provider has it now, if it is at its place: its folder and
+    /// name, and its library path ([`Self::placed`]). An error is one that may pass; anything
+    /// else that does not show it is `None`.
+    fn in_place(&self, stay: &Stay) -> Result<Option<RNode>, BErr> {
+        let n = match self.stat(&stay.pid) {
+            Ok(Some(n)) if !n.trashed => n,
+            Err(e) if retryable(&e) => return Err(e),
+            _ => return Ok(None),
+        };
+        let path = path_in(&self.core.index.lock(), &n.pid);
+        let Some(path) = path.filter(|p| p.to_string() == stay.path) else {
+            return Ok(None);
+        };
+        let there = n.is_dir == stay.is_dir
+            && (path.is_root() || n.parent == stay.parent)
+            && self.placed(&n, &path)?;
+        Ok(there.then_some(n))
+    }
+
+    /// Whether `n`, as the provider has just answered, is at the library path `path`: it has
+    /// that name, its folder is the one the index shows there, and that folder and every one
+    /// above it, up to the library's own, are on the provider where the index has them (the
+    /// feed may be a poll behind). Where the id is the path, the answer for `n` says that
+    /// already. An error is one that may pass.
+    fn placed(&self, n: &RNode, path: &RelPath) -> Result<bool, BErr> {
+        let mut above: Vec<RNode> = Vec::new();
+        {
+            let idx = self.core.index.lock();
+            if path.is_root() {
+                return Ok(idx.node(&n.pid).is_some_and(|i| same_place(&i, n)));
+            }
+            if path_in(&idx, &n.pid).is_some_and(|p| p != *path)
+                || nfc(&n.name_raw) != last_name(path)
+            {
+                return Ok(false);
+            }
+            let mut up = n.parent.clone();
+            let mut at = parent_of(path);
+            loop {
+                let Some(f) = up.filter(|p| path_in(&idx, p).as_ref() == Some(&at)) else {
+                    return Ok(false);
+                };
+                let Some(f) = idx.node(&f) else {
+                    return Ok(false);
+                };
+                up = f.parent.clone();
+                above.push(f);
+                if at.is_root() {
+                    break;
+                }
+                at = parent_of(&at);
+            }
         }
-        self.core.drop_op(op, false);
+        if self.core.caps.path_ids {
+            return Ok(true);
+        }
+        for f in &above {
+            let known = self
+                .merge
+                .above
+                .lock()
+                .get(&f.pid)
+                .is_some_and(|(at, now)| at.elapsed() < LOOK_KEEP && same_place(f, now));
+            if known {
+                continue;
+            }
+            let asked = Instant::now();
+            match self.stat(&f.pid) {
+                Ok(Some(now)) if same_place(f, &now) => {
+                    self.merge.above.lock().insert(f.pid.clone(), (asked, now));
+                }
+                Err(e) if retryable(&e) => return Err(e),
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the copy that stays when a step's file goes is there, now
+    /// ([`Self::in_place`]), in the version that makes the other one superfluous
+    /// (`facts_in`, a `series.json` whose facts Bunko took: in any).
+    fn stays(&self, ex: &Extra, facts_in: bool) -> Result<bool, BErr> {
+        let Some(stay) = &ex.stay else {
+            return Ok(false);
+        };
+        let Some(n) = self.in_place(stay)? else {
+            return Ok(false);
+        };
+        if facts_in {
+            return Ok(true);
+        }
+        if !stay.is_dir {
+            return Ok(stay
+                .cver
+                .as_ref()
+                .is_some_and(|c| unmarked(c) == unmarked(&n.cver)));
+        }
+        // A folder the owner chose to keep: with something in it.
+        match self.list(&stay.pid) {
+            Ok(kids) => Ok(!kids.is_empty()),
+            Err(e) if retryable(&e) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// A look said no: the plan no longer fits what is there. The step's file stays where it
+    /// is, the group's steps go at once, and a later pass plans again.
+    fn replan(&self, gid: &str, op: &Op) -> StepEnd {
+        tracing::info!(
+            dest = %op.dest,
+            "case merge: kept, the file or what the step relies on is gone, elsewhere or changed; \
+             planned again later"
+        );
+        self.core.drop_ops(&self.live_steps(gid));
+        StepEnd::Replan
     }
 
     fn run_step(&self, gid: &str, mut op: Op) -> Result<StepEnd, Crash> {
@@ -2350,9 +2730,13 @@ impl<B: Backend> RemoteStore<B> {
         // duplicate merge trashes a refused loser all the same, as the reader's merge
         // does (the refusal is a lost-write conflict); kept, it would hold its member
         // open and the merge would never finish.
+        let mut facts_in = false;
         if ex.step == StepKind::Submit {
             let go = match self.submitted(&op, &ex).as_deref() {
-                Some("applied") => true,
+                Some("applied") => {
+                    facts_in = true;
+                    true
+                }
                 Some("refused") => self.group_origin(gid).as_deref() == Some("dedup"),
                 _ => false,
             };
@@ -2371,7 +2755,7 @@ impl<B: Backend> RemoteStore<B> {
             match ex.step {
                 StepKind::Move => self.step_move(gid, &mut op, &ex, &mut hooks),
                 StepKind::Trash | StepKind::Submit => {
-                    self.step_trash(gid, &mut op, &ex, &mut hooks)
+                    self.step_trash(gid, &mut op, &ex, facts_in, &mut hooks)
                 }
                 StepKind::Replace => self.step_replace(gid, &mut op, &mut hooks),
                 StepKind::Finish => self.step_finish(gid, &mut op, &mut hooks),
@@ -2422,6 +2806,27 @@ impl<B: Backend> RemoteStore<B> {
                 return Ok(StepEnd::Pause);
             }
         };
+        // The target folder too: Drive may take a move into a folder that is in the bin.
+        let target = self.core.index.lock().node(&parent);
+        let there = match &target {
+            Some(t) => self.in_place(&Stay::of(t, &parent_of(&op.dest))),
+            None => Ok(None),
+        };
+        // And the file is still where the plan found it: nobody put it elsewhere.
+        let there = match there {
+            Ok(Some(_)) => self.placed(&current, &src),
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match there {
+            Ok(true) => {}
+            Ok(false) => return Ok(self.replan(gid, op)),
+            Err(e) => {
+                op.last_error = Some(e.to_string());
+                let _ = self.core.save_op(op);
+                return Ok(StepEnd::Pause);
+            }
+        }
         op.state = OpState::Uploading;
         let _ = self.core.save_op(op);
         self.core.fail_at("MERGE_MOVE")?;
@@ -2521,6 +2926,7 @@ impl<B: Backend> RemoteStore<B> {
         gid: &str,
         op: &mut Op,
         ex: &Extra,
+        facts_in: bool,
         hooks: &mut Vec<HookCall>,
     ) -> Result<StepEnd, Crash> {
         let Some(pid) = op.target_pid.clone() else {
@@ -2539,11 +2945,15 @@ impl<B: Backend> RemoteStore<B> {
             ex.cver.as_deref(),
             run_hooks,
             ex.is_dir,
+            Some((ex, facts_in)),
             hooks,
         )
     }
 
-    /// Trash `pid` if it is still the judged version; COMMITTED as a ledger trash.
+    /// Trash `pid` if it is still the judged version, of the judged kind (`is_dir`: a
+    /// folder), at its place (`op.dest`, [`Self::placed`]), and the copy it gives way to is
+    /// there (`relies`, for [`Self::stays`]; `None`: an emptied folder, which gives way to
+    /// none); COMMITTED as a ledger trash.
     #[allow(clippy::too_many_arguments)]
     fn trash_node(
         &self,
@@ -2553,6 +2963,7 @@ impl<B: Backend> RemoteStore<B> {
         cver: Option<&str>,
         run_hooks: bool,
         is_dir: bool,
+        relies: Option<(&Extra, bool)>,
         hooks: &mut Vec<HookCall>,
     ) -> Result<StepEnd, Crash> {
         let indexed = self.core.index.lock().node(pid);
@@ -2578,10 +2989,40 @@ impl<B: Backend> RemoteStore<B> {
                 return Ok(StepEnd::Pause);
             }
         };
+        if current.is_dir != is_dir {
+            // Where the id is the path (WebDAV, a library folder), a folder can have taken
+            // the judged file's place, or a file the folder's: not what was planned.
+            return Ok(self.replan(gid, op));
+        }
         if !current.is_dir && cver.is_some_and(|c| c != current.cver) {
             // Another version since the plan: left for the next pass.
             self.core.drop_op(op, false);
             return Ok(StepEnd::Done);
+        }
+        let go = match relies {
+            Some((ex, facts_in)) => match self.stays(ex, facts_in) {
+                Ok(true) if folder_for_a_file(ex.is_dir, ex.stay.as_ref()) => {
+                    match self.is_empty(pid) {
+                        Err(e) if !retryable(&e) => Ok(false),
+                        r => r,
+                    }
+                }
+                r => r,
+            },
+            None => Ok(true),
+        };
+        let go = match go {
+            Ok(true) => self.placed(&current, &op.dest),
+            r => r,
+        };
+        match go {
+            Ok(true) => {}
+            Ok(false) => return Ok(self.replan(gid, op)),
+            Err(e) => {
+                op.last_error = Some(e.to_string());
+                let _ = self.core.save_op(op);
+                return Ok(StepEnd::Pause);
+            }
         }
         op.state = OpState::Uploading;
         let _ = self.core.save_op(op);
@@ -2670,6 +3111,15 @@ impl<B: Backend> RemoteStore<B> {
             );
             return Ok(StepEnd::Done);
         }
+        match self.placed(&current, &op.dest) {
+            Ok(true) => {}
+            Ok(false) => return Ok(self.replan(gid, op)),
+            Err(e) => {
+                op.last_error = Some(e.to_string());
+                let _ = self.core.save_op(op);
+                return Ok(StepEnd::Pause);
+            }
+        }
         op.state = OpState::Uploading;
         let _ = self.core.save_op(op);
         self.core.fail_at("MERGE_REPLACE")?;
@@ -2705,8 +3155,9 @@ impl<B: Backend> RemoteStore<B> {
         match r {
             Ok(n) => {
                 self.core.fail_at("uploaded")?;
-                if self.core.hash_proof(&n, op, None) == Proof::Mismatch {
-                    self.block_vg(gid, op, format!("{} was stored with other bytes", op.dest));
+                if n.cver == base || self.core.hash_proof(&n, op, None) == Proof::Mismatch {
+                    // Still the version it was to replace, or other bytes.
+                    self.block_vg(gid, op, format!("{} was not stored as sent", op.dest));
                     return Ok(StepEnd::Done);
                 }
                 self.replaced(gid, op, &src, &pid, n, hooks)
@@ -2747,6 +3198,19 @@ impl<B: Backend> RemoteStore<B> {
         let dest = op.dest.clone();
         let new_pid = n.pid.clone();
         let old = self.core.index.lock().node(old_pid);
+        // The loser's main gives way to the version just made (a new node on MEGA).
+        for mut o in self.live_steps(gid) {
+            if let Some(mut e) = extra_of(&o)
+                && let Some(s) = e.stay.as_mut().filter(|s| s.pid == old_pid)
+            {
+                *s = Stay {
+                    parent: n.parent.clone().or_else(|| op.parent_pid.clone()),
+                    ..Stay::of(&n, &op.dest)
+                };
+                o.extra = serde_json::to_string(&e).ok();
+                let _ = self.core.save_op(&o);
+            }
+        }
         self.core.commit_put(op, n, &parent)?;
         self.group_bump(gid, "moved");
         hooks.push(HookCall::Merged(
@@ -2910,6 +3374,20 @@ impl<B: Backend> RemoteStore<B> {
                 return Ok(StepEnd::Done);
             }
         }
-        self.trash_node(gid, op, &pid, None, false, true, hooks)
+        self.trash_node(gid, op, &pid, None, false, true, None, hooks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FILE_VS_FOLDER, RECREATING};
+
+    /// The admin page words its question before "Keep this copy" by these two details.
+    #[test]
+    fn the_admin_page_knows_the_details_it_asks_about() {
+        let page = include_str!("../../../web/admin/storage.js");
+        for detail in [RECREATING, FILE_VS_FOLDER] {
+            assert!(page.contains(&format!("'{detail}'")), "{detail}");
+        }
     }
 }

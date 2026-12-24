@@ -670,6 +670,10 @@ impl LeaseStore for SqliteLeaseStore {
 pub enum LeaseError {
     #[error("provider: {0}")]
     Backend(#[from] BErr),
+    /// The marker's upload failed. Not a lost sign-in, a throttle or the like
+    /// (`Backend`): those have their own health.
+    #[error("provider: {0}")]
+    Refused(BErr),
     #[error("lease state store: {0}")]
     Store(String),
     #[error("marker staging file: {0}")]
@@ -683,6 +687,29 @@ pub enum LeaseError {
     /// The background lease task is gone.
     #[error("the lease task has stopped")]
     Stopped,
+}
+
+impl LeaseError {
+    fn fault(&self) -> LeaseFault {
+        match self {
+            Self::Refused(_) => LeaseFault::NotWritten,
+            Self::Backend(BErr::Transient(_) | BErr::Fatal(_)) => LeaseFault::NotRead,
+            _ => LeaseFault::Other,
+        }
+    }
+}
+
+/// Which part of a claim or heartbeat failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseFault {
+    /// The provider did not take our marker.
+    NotWritten,
+    /// The markers there could not be looked at: nothing was written, and who uses the
+    /// library is not known.
+    NotRead,
+    /// Anything else: a lost sign-in or a throttle (they have their own health, and end
+    /// before the lease tries again), a fault of this computer's own.
+    Other,
 }
 
 /// What [`Lease::claim`] and [`Lease::take_over`] end in.
@@ -716,8 +743,9 @@ pub enum LeaseEvent {
     /// We held it and a higher-ranked marker appeared.
     Lost { holder: Box<Marker> },
     /// A claim or heartbeat failed; it is retried. The fence lapses `ttl / 2` after
-    /// the last good heartbeat.
-    HeartbeatFailed { error: String },
+    /// the last good heartbeat. In standby (or after a loss) a look that failed is not
+    /// reported: the library stays the last seen holder's until a look says otherwise.
+    HeartbeatFailed { error: String, fault: LeaseFault },
     /// We wrote `state: "released"`; the task only waits for shutdown now.
     Released,
 }
@@ -1588,7 +1616,10 @@ impl<B: Backend> Lease<B> {
         };
         let res = self.backend.upload(to, src, &mut op).await;
         let _ = std::fs::remove_file(&path);
-        let node = res?;
+        let node = res.map_err(|e| match e {
+            BErr::Transient(_) | BErr::Fatal(_) => LeaseError::Refused(e),
+            e => LeaseError::Backend(e),
+        })?;
         self.cache
             .insert(node.pid.clone(), (node.cver.clone(), Some(m.clone())));
         self.store.marker_written(&node);
@@ -1629,6 +1660,21 @@ impl<B: Backend> Lease<B> {
                 let changed = *cur != e;
                 *cur = e;
                 changed
+            });
+        };
+        let emit_failure = |e: &LeaseError| {
+            let fault = e.fault();
+            let another_holds = matches!(
+                *events.borrow(),
+                LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. }
+            );
+            if another_holds && fault == LeaseFault::NotRead {
+                tracing::warn!("lease: could not look who uses the library: {e}");
+                return;
+            }
+            emit(LeaseEvent::HeartbeatFailed {
+                error: e.to_string(),
+                fault,
             });
         };
         let every = self.cfg.heartbeat_interval();
@@ -1676,7 +1722,7 @@ impl<B: Backend> Lease<B> {
                             }
                             Err(e) => {
                                 let d = retry(&e);
-                                emit(LeaseEvent::HeartbeatFailed { error: e.to_string() });
+                                emit_failure(&e);
                                 failed(d)
                             }
                         }
@@ -1698,7 +1744,7 @@ impl<B: Backend> Lease<B> {
                             }
                             Err(e) => {
                                 let d = retry(&e);
-                                emit(LeaseEvent::HeartbeatFailed { error: e.to_string() });
+                                emit_failure(&e);
                                 failed(d)
                             }
                         }
@@ -1710,7 +1756,7 @@ impl<B: Backend> Lease<B> {
                         match &r {
                             Ok(LeaseState::Holder) => { lost_to = None; emit(LeaseEvent::Acquired); deadline = Instant::now() + every; }
                             Ok(LeaseState::Standby { holder }) => emit(LeaseEvent::Standby { holder: holder.clone() }),
-                            Err(e) => emit(LeaseEvent::HeartbeatFailed { error: e.to_string() }),
+                            Err(e) => emit_failure(e),
                         }
                         let _ = reply.send(r);
                     }

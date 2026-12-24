@@ -301,7 +301,7 @@ pub(super) async fn leave_lease(s: &AdminState, req: &ApiRequest) -> Response {
 
 /// `POST /api/storage/conflicts/{id}/resolve` `{choice: "this"|"that"}`: "Keep this
 /// copy" / "Keep that copy" of a `case-merge-blocked` conflict (§5.9). The other copy
-/// goes to the provider trash; the merge then finishes by itself.
+/// is removed, to the provider's trash where it has one; the merge then finishes by itself.
 pub(super) async fn resolve_conflict(s: &AdminState, req: &ApiRequest, id: &str) -> Response {
     let Ok(id) = id.parse::<i64>() else {
         return error(400, "a conflict id is a number");

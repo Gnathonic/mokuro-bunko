@@ -154,6 +154,10 @@ pub trait CloudStore: Send + Sync {
     fn release_lease(&self, timeout: Duration) -> io::Result<bool>;
     /// The lease's latest event (`None`: no lease runs yet).
     fn lease_event(&self) -> Option<bunko_remote::status::LeaseEvent>;
+    /// Why this Bunko may write nothing: the library did not take its marker.
+    fn claim_refused(&self) -> Option<String>;
+    /// Why this Bunko may write nothing: it could not read who uses the library.
+    fn claim_unread(&self) -> Option<String>;
     /// The other Bunko whose expired marker this one's last claim replaced (§9.2).
     fn lease_replaced(&self) -> Option<bunko_remote::status::Marker>;
     /// The instance the admin left the library to ("Leave it to …"), if any.
@@ -234,6 +238,12 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn lease_event(&self) -> Option<bunko_remote::status::LeaseEvent> {
         self.lease().map(|l| l.event())
+    }
+    fn claim_refused(&self) -> Option<String> {
+        RemoteStore::claim_refused(self)
+    }
+    fn claim_unread(&self) -> Option<String> {
+        RemoteStore::claim_unread(self)
     }
     fn lease_replaced(&self) -> Option<bunko_remote::status::Marker> {
         self.lease().and_then(|l| l.fence().replaced())
@@ -769,7 +779,7 @@ fn lease_json(
         // Another Bunko took the library over: it stays theirs while their marker is
         // fresh (this one never claims it back by itself).
         Some(LeaseEvent::Lost { holder: m }) => other("lost", &m),
-        Some(LeaseEvent::HeartbeatFailed { error }) => {
+        Some(LeaseEvent::HeartbeatFailed { error, .. }) => {
             json!({"state": "heartbeat-failed", "can_take_over": false, "error": error})
         }
         Some(LeaseEvent::Released) => json!({"state": "released", "can_take_over": false}),

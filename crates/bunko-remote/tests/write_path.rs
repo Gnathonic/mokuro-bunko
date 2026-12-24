@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker, MarkerState};
-use bunko_remote::{BErr, Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
+use bunko_remote::{
+    BErr, Backend, CloudHooks, EngineState, RemoteStore, RemoteStoreConfig, SubmissionResult,
+};
 use bunko_store::{
     Durability, Health, LibraryStore, Mode, MountGuard, Origin, WatchEvent, WriteIntent, fs,
 };
@@ -368,6 +370,40 @@ fn deferred_publish_survives_outage_and_restart() {
 }
 
 // ---- crash points (§5.10) ---------------------------------------------------------
+
+/// While the feed fails, a folder that refuses a write still gets its tries, and none of
+/// them counts: the storage status names a folder by its counted tries. The pause between
+/// two of them grows all the same.
+#[test]
+fn tries_made_while_offline_are_not_counted_and_grow_apart() {
+    let retry_base = Duration::from_millis(100);
+    let t = T::with(FakeBackend::webdav_plain(), &[("S/", b"")], |c| {
+        c.retry_base = Duration::from_millis(100);
+    });
+    t.wait_steady();
+    t.fake.refuse_writes_in(&[&format!("{FOLDER}/S")]);
+    for _ in 0..1000 {
+        t.fake
+            .fail_next(FakeOp::Changes, BErr::Transient("out".into()));
+    }
+    wait_until("the store to be offline", || {
+        t.s().feed().poll_now();
+        t.s().engine_state() == EngineState::Offline
+    });
+    let t0 = Instant::now();
+    t.publish("S/v.mokuro", b"{}", deferred(ocr(), Mode::CreateNew));
+    wait_until("more tries than name a folder", || {
+        t.fake.calls(FakeOp::Upload) >= 5
+    });
+    // The pauses before tries 2 to 5, without their jitter.
+    let pauses = retry_base * (2 + 4 + 8 + 16);
+    assert!(t0.elapsed() >= pauses, "{:?}", t0.elapsed());
+    assert_eq!(t.s().engine_state(), EngineState::Offline);
+    let ops = t.s().outbox();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0].attempts, 0, "{ops:?}");
+    assert!(ops[0].last_error.as_deref().unwrap().contains("403"));
+}
 
 #[test]
 fn crash_at_each_state_yields_one_copy() {

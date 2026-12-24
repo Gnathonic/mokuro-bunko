@@ -158,6 +158,14 @@ async fn locates_exact_roots_and_lists_only_the_subtree() {
     e.be.list_dir(&e.series, &mut |n| kids.push(n))
         .await
         .unwrap();
+    // A merge looks a listed copy up again by id before it trashes the other one.
+    for n in &kids {
+        let s = e.be.stat(&n.pid).await.unwrap().unwrap();
+        assert_eq!(
+            (&s.parent, &s.name_raw, &s.cver, s.is_dir, s.trashed),
+            (&n.parent, &n.name_raw, &n.cver, n.is_dir, false)
+        );
+    }
     assert_eq!(names(&kids), vec!["Vol 1.cbz", "Vol 1.mokuro"]);
     let (found, t) = e.be.find_named(&e.series, "Vol 1.mokuro").await.unwrap();
     assert_eq!(found.len(), 1);

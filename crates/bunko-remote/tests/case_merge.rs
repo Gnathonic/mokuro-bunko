@@ -505,6 +505,33 @@ fn an_identical_copy_in_the_loser_goes_to_the_trash() {
     }
 }
 
+/// A step in a folder that refuses writes: the merge stays open under the recent merges,
+/// with no conflict, and ends once the folder takes writes.
+#[test]
+fn a_merge_that_waits_for_a_refusing_folder_stays_open() {
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[
+            ("Kingdom/Vol 1.cbz", b"same"),
+            ("kingdom/Vol 1.cbz", b"same"),
+        ],
+    );
+    t.steady();
+    t.fake.refuse_writes_in(&[&format!("{FOLDER}/kingdom")]);
+    t.policy();
+    wait_until("the step to be tried again", || {
+        t.fake.calls(FakeOp::Trash) >= 3
+    });
+    let merges = t.s().recent_merges();
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(merges[0].state, "open", "{merges:?}");
+    assert!(t.blocked().is_empty());
+    assert_eq!(t.names("kingdom"), ["Vol 1.cbz"]);
+    t.fake.refuse_writes_in(&[]);
+    t.wait_merges(1);
+    assert!(t.at("kingdom").is_none());
+}
+
 #[test]
 fn a_different_copy_blocks_its_group_and_keeps_the_loser() {
     for (name, make) in profiles() {
@@ -1668,4 +1695,1460 @@ fn a_write_bunko_queued_for_the_loser_lands_in_the_winner() {
         "{:?}",
         t.s().conflicts()
     );
+}
+
+// ---- the copy that is meant to stay ---------------------------------------------------
+
+/// [`profiles`] and the two others a merge treats differently: WebDAV with conditional
+/// requests, and MEGA's replace, which leaves the old node to Bunko.
+fn all_profiles() -> Vec<Profile> {
+    let mut v = profiles();
+    v.push(("webdav_cas", FakeBackend::webdav_cas));
+    v.push(("mega_keeps_old", || {
+        FakeBackend::mega_like().replace_keeps_old()
+    }));
+    v
+}
+
+const ARCHIVE: &[u8] = b"same archive";
+const COVER: &[u8] = b"cover";
+
+type ToldProfile = (&'static str, fn() -> FakeBackend, bool);
+
+/// Each profile twice: the feed brings a change before the merge goes on (`true`), or not
+/// yet. (Where changes are pushed, the index may know them either way.)
+fn told_or_not(v: Vec<Profile>) -> Vec<ToldProfile> {
+    v.into_iter()
+        .flat_map(|(name, make)| [(name, make, false), (name, make, true)])
+        .collect()
+}
+
+/// One series in two spellings, alike in everything.
+fn twice(make: fn() -> FakeBackend) -> T {
+    let t = T::new(
+        make(),
+        &[
+            ("Kingdom/Vol 1.cbz", ARCHIVE),
+            ("Kingdom/Vol 1.mokuro", &mokuro("same")),
+            ("Kingdom/Vol 1.webp", COVER),
+            ("kingdom/Vol 1.cbz", ARCHIVE),
+            ("kingdom/Vol 1.mokuro", &mokuro("same")),
+            ("kingdom/Vol 1.webp", COVER),
+        ],
+    );
+    t.steady();
+    t
+}
+
+impl T {
+    /// The merge meets an outage at its trash number `nth` (from 0), and the store is
+    /// held from then on ([`T::wait_held`], [`T::go_on`]).
+    fn hold_at_trash(&self, nth: usize) {
+        self.hold_at(FakeOp::Trash, nth);
+    }
+
+    fn hold_at(&self, step: FakeOp, nth: usize) {
+        let (fake, open, n) = (
+            Arc::downgrade(&self.fake),
+            self.open.clone(),
+            AtomicUsize::new(0),
+        );
+        self.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == step
+                && n.fetch_add(1, Ordering::SeqCst) == nth
+                && let Some(f) = fake.upgrade()
+            {
+                open.store(false, Ordering::Release);
+                f.fail_next(step, BErr::Transient("the provider is out".into()));
+            }
+        })));
+    }
+
+    fn wait_held(&self) {
+        wait_until("the merge to pause at a step", || {
+            !self.open.load(Ordering::Acquire)
+                && self.s().outbox().iter().any(|o| o.last_error.is_some())
+        });
+    }
+
+    /// Install the policy; a first plan for `kingdom` was made (and run, if it could be).
+    fn first_plan(&self) {
+        let lists = self.fake.calls(FakeOp::ListDir);
+        self.policy();
+        wait_until("a plan", || {
+            self.fake.calls(FakeOp::ListDir) >= lists + 2
+                && !self.s().merge_busy(&self.abs("kingdom"))
+        });
+    }
+
+    fn merges_into(&self, winner: &str) -> usize {
+        let m = self.s().recent_merges();
+        m.iter().filter(|m| m.winner == winner).count()
+    }
+
+    fn go_on(&self) {
+        self.fake.set_call_hook(None);
+        self.open.store(true, Ordering::Release);
+        self.s().merge_now();
+    }
+
+    fn wait_closed(&self) {
+        wait_until("every merge group to close", || {
+            let m = self.s().recent_merges();
+            !m.is_empty() && m.iter().all(|m| m.state == "done")
+        });
+    }
+
+    /// Have the merge plan what it left alone `n` more times.
+    fn plan_again(&self, n: usize) {
+        for _ in 0..n {
+            let lists = self.fake.calls(FakeOp::ListDir);
+            wait_until("another plan", || {
+                self.s().expire_merge_memos();
+                self.fake.calls(FakeOp::ListDir) > lists
+            });
+        }
+    }
+
+    /// Calls of `op` as the first merge group begins to run (set before the policy).
+    fn calls_at_the_first_step(&self, op: FakeOp) -> Arc<Mutex<Option<usize>>> {
+        let at = Arc::new(Mutex::new(None));
+        let (a, fake) = (at.clone(), Arc::downgrade(&self.fake));
+        self.s().set_failpoint(Some(Arc::new(move |p: &str| {
+            if p == "MERGE_GROUP"
+                && let Some(f) = fake.upgrade()
+            {
+                a.lock().get_or_insert_with(|| f.calls(op));
+            }
+            false
+        })));
+        at
+    }
+
+    /// Whether `bytes` are still at one of `rels` (asked twice: a merge may move them
+    /// from one to the other between two looks).
+    fn kept(&self, rels: &[&str], bytes: &[u8]) -> bool {
+        (0..2).any(|_| rels.iter().any(|r| self.bytes(r).as_deref() == Some(bytes)))
+    }
+
+    fn reader_delete(&self, rel: &str) {
+        self.fake.reader_delete(&format!("{FOLDER}/{rel}"));
+    }
+
+    fn reader_put(&self, rel: &str, bytes: &[u8]) {
+        self.fake.reader_put(&format!("{FOLDER}/{rel}"), bytes);
+    }
+
+    fn reader_rename(&self, from: &str, to: &str) {
+        self.fake
+            .reader_rename(&format!("{FOLDER}/{from}"), &format!("{FOLDER}/{to}"));
+    }
+
+    /// A merge group that "Keep that copy" on the only conflict made, paused at its trash.
+    fn keep_that_copy_and_pause(&self) {
+        self.policy();
+        wait_until("the block", || !self.blocked().is_empty());
+        self.hold_at_trash(0);
+        self.s()
+            .resolve_conflict(self.blocked()[0].id, ResolveChoice::KeepThat)
+            .unwrap();
+        self.wait_held();
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        let c = rusqlite::Connection::open(self.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        c.busy_timeout(WAIT).unwrap();
+        c
+    }
+
+    /// The volume's archive, sidecar and cover are still there, in either spelling.
+    fn assert_volume_kept(&self, name: &str) {
+        for (file, bytes) in [
+            ("Vol 1.cbz", ARCHIVE.to_vec()),
+            ("Vol 1.mokuro", mokuro("same")),
+            ("Vol 1.webp", COVER.to_vec()),
+        ] {
+            assert!(
+                self.kept(
+                    &[&format!("Kingdom/{file}"), &format!("kingdom/{file}")],
+                    &bytes
+                ),
+                "{name}: the last copy of {file} was trashed: {:?}",
+                self.fake.trashed_log()
+            );
+        }
+    }
+
+    /// Everything ended in the winning spelling.
+    fn wait_merged(&self, name: &str) {
+        wait_until(&format!("{name}: one folder with the whole volume"), || {
+            self.at("kingdom").is_none()
+                && self.names("Kingdom") == ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"]
+        });
+        self.assert_volume_kept(name);
+    }
+}
+
+/// While the merge pauses, the winner's files are deleted: the loser's are the last ones.
+/// They stay, and the next plan moves them in.
+fn the_staying_files_are_deleted(restart: bool) {
+    for (name, make) in all_profiles() {
+        let mut t = twice(make);
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        for f in ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"] {
+            t.reader_delete(&format!("Kingdom/{f}"));
+        }
+        t.sync_feed();
+        if restart {
+            t.stop();
+            t.start();
+            t.steady();
+            t.policy();
+        }
+        t.go_on();
+        t.wait_closed();
+        t.assert_volume_kept(name);
+        t.wait_merged(name);
+    }
+}
+
+#[test]
+fn a_loser_stays_when_its_counterparts_went_away_during_a_pause() {
+    the_staying_files_are_deleted(false);
+}
+
+#[test]
+fn a_loser_stays_when_its_counterparts_went_away_before_a_restart() {
+    the_staying_files_are_deleted(true);
+}
+
+/// The same when the staying archive was moved out of the series, or its whole folder
+/// deleted or renamed: with an id that outlives the move, or a path that is free again.
+#[test]
+fn a_loser_stays_when_its_counterpart_left_the_folder() {
+    for (name, make, told) in told_or_not(all_profiles()) {
+        let t = twice(make);
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        t.reader_rename("Kingdom/Vol 1.cbz", "Elsewhere/Vol 1.cbz");
+        if told {
+            t.sync_feed();
+        }
+        t.go_on();
+        t.wait_closed();
+        let case = format!("{name}, told {told}");
+        t.assert_volume_kept(&case);
+        t.wait_merged(&case);
+    }
+    for ((name, make), renamed) in all_profiles()
+        .into_iter()
+        .flat_map(|p| [(p, false), (p, true)])
+    {
+        let t = twice(make);
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        if renamed {
+            t.fake.reader_rename(
+                &format!("{FOLDER}/Kingdom"),
+                &format!("{FOLDER}/Kingdom (old)"),
+            );
+        } else {
+            t.reader_delete("Kingdom");
+        }
+        t.sync_feed();
+        t.go_on();
+        t.wait_closed();
+        t.assert_volume_kept(name);
+        assert_eq!(
+            t.names("kingdom"),
+            ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"],
+            "{name}"
+        );
+        assert!(t.fake.trashed_log().is_empty(), "{name}");
+    }
+}
+
+/// The staying archive became another file: nothing is trashed, the volume is planned
+/// again from what is there (two different archives: a block), and only once.
+#[test]
+fn a_loser_stays_when_its_counterpart_became_another_file() {
+    for (name, make) in all_profiles() {
+        let t = twice(make);
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        t.reader_put("Kingdom/Vol 1.cbz", b"another file");
+        t.sync_feed();
+        t.go_on();
+        t.wait_closed();
+        t.assert_volume_kept(name);
+        wait_until(&format!("{name}: the block"), || !t.blocked().is_empty());
+        t.plan_again(3);
+        assert_eq!(t.done_merges(), 1, "{name}: no merge after merge");
+        assert_eq!(t.bytes("Kingdom/Vol 1.cbz").unwrap(), b"another file");
+        assert!(t.fake.trashed_log().is_empty(), "{name}");
+    }
+}
+
+/// The archive's step went through before the pause; the cover's counterpart goes away
+/// during it: the cover's own look keeps the cover.
+#[test]
+fn a_cover_stays_when_its_counterpart_went_away() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Vol 1.cbz", ARCHIVE),
+                ("Kingdom/Vol 1.webp", b"one cover"),
+                ("kingdom/Vol 1.cbz", ARCHIVE),
+                ("kingdom/Vol 1.webp", b"another cover"),
+            ],
+        );
+        t.steady();
+        t.hold_at_trash(1);
+        t.policy();
+        t.wait_held();
+        assert_eq!(t.names("kingdom"), ["Vol 1.webp"], "{name}");
+        t.reader_delete("Kingdom/Vol 1.webp");
+        t.sync_feed();
+        t.go_on();
+        t.wait_closed();
+        assert!(
+            t.kept(
+                &["Kingdom/Vol 1.webp", "kingdom/Vol 1.webp"],
+                b"another cover"
+            ),
+            "{name}: the last cover was trashed"
+        );
+        wait_until(&format!("{name}: one folder"), || t.at("kingdom").is_none());
+        assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 1.webp"], "{name}");
+    }
+}
+
+/// Same-folder variants (`Vol 1.cbz`, `vol 1.cbz`): the same look.
+#[test]
+fn a_same_folder_variant_stays_when_its_counterpart_went_away() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[("S/Vol 1.cbz", ARCHIVE), ("S/vol 1.cbz", ARCHIVE)],
+        );
+        t.steady();
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        t.reader_delete("S/Vol 1.cbz");
+        t.sync_feed();
+        t.go_on();
+        t.wait_closed();
+        assert!(
+            t.kept(&["S/Vol 1.cbz", "S/vol 1.cbz"], ARCHIVE),
+            "{name}: the last copy was trashed"
+        );
+        assert_eq!(t.names("S").len(), 1, "{name}");
+    }
+}
+
+/// A look that fails for good is no answer: nothing is trashed, and the plan is not
+/// journaled in every pass. It runs when it is made again: the next look may have an
+/// answer. A look that fails for now pauses the merge.
+#[test]
+fn a_look_without_an_answer_keeps_the_loser() {
+    for (name, make) in all_profiles() {
+        for (err, trashed) in [
+            (BErr::Fatal("no answer".into()), false),
+            (BErr::Transient("not now".into()), true),
+        ] {
+            let t = twice(make);
+            let (fake, e) = (Arc::downgrade(&t.fake), err.clone());
+            let begun = t.calls_at_the_first_step(FakeOp::Stat);
+            t.fake.set_call_hook(Some(Arc::new(move |op| {
+                // A step looks at the file it would trash, then at the one that stays.
+                if op == FakeOp::Stat
+                    && let Some(f) = fake.upgrade()
+                    && begun.lock().is_some_and(|n| f.calls(FakeOp::Stat) == n + 1)
+                {
+                    f.fail_next(FakeOp::Stat, e.clone());
+                }
+            })));
+            t.policy();
+            t.wait_closed();
+            if trashed {
+                t.wait_merged(name);
+                assert_eq!(t.done_merges(), 1, "{name}: the same merge went on");
+                continue;
+            }
+            assert!(t.fake.trashed_log().is_empty(), "{name}: {err}");
+            // Passes that merge another series leave this one alone.
+            t.reader_put("Other/Vol 1.cbz", b"other one");
+            t.reader_put("other/Vol 2.cbz", b"other two");
+            t.sync_feed();
+            wait_until("the other series", || t.at("other").is_none());
+            assert_eq!(t.merges_into("Kingdom"), 1, "{name}: one record");
+            t.assert_volume_kept(name);
+            wait_until(&format!("{name}: merged after all"), || {
+                t.s().expire_merge_memos();
+                t.at("kingdom").is_none()
+            });
+            t.wait_merged(name);
+            assert_eq!(t.merges_into("Kingdom"), 2, "{name}");
+        }
+    }
+}
+
+/// What a trash costs: a look at the file, a look at the one that stays, the trash.
+#[test]
+fn a_trash_looks_once_at_each_copy() {
+    for (name, make) in all_profiles() {
+        let t = twice(make);
+        let begun = t.calls_at_the_first_step(FakeOp::Stat);
+        t.policy();
+        t.wait_merges(1);
+        let stats = t.fake.calls(FakeOp::Stat) - begun.lock().unwrap();
+        t.wait_merged(name);
+        // Three files, and the emptied folder (which has no counterpart to look at). Where a
+        // file's id does not tell its folder: both folders and the library's, once.
+        let above = if t.fake.caps().path_ids { 0 } else { 3 };
+        assert_eq!(stats, 3 * 2 + 1 + above, "{name}");
+        assert_eq!(t.fake.trashed_log().len(), 4, "{name}");
+        assert_eq!(t.done_merges(), 1, "{name}");
+    }
+}
+
+/// What a move costs: a look at the file, and one at the folder it moves into.
+#[test]
+fn a_move_looks_once_at_its_folder() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[("Kingdom/Vol 1.cbz", b"one"), ("kingdom/Vol 2.cbz", b"two")],
+        );
+        t.steady();
+        let begun = t.calls_at_the_first_step(FakeOp::Stat);
+        t.policy();
+        t.wait_merges(1);
+        let stats = t.fake.calls(FakeOp::Stat) - begun.lock().unwrap();
+        assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 2.cbz"], "{name}");
+        // And one for the emptied folder; where a file's id does not tell its folder, one
+        // for the folder it comes from and one for the library's.
+        let above = if t.fake.caps().path_ids { 0 } else { 2 };
+        assert_eq!(stats, 2 + 1 + above, "{name}");
+    }
+}
+
+/// The provider lists a staying copy the feed has not brought yet: nothing is journaled,
+/// and the merge runs once the feed brought it, without waiting for anything else.
+#[test]
+fn a_merge_waits_for_a_staying_copy_the_index_does_not_know_yet() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Vol 2.cbz", b"two"),
+                ("kingdom/Vol 1.cbz", ARCHIVE),
+            ],
+        );
+        t.steady();
+        t.sync_feed();
+        t.reader_put("Kingdom/Vol 1.cbz", ARCHIVE);
+        t.first_plan();
+        if !t.fake.caps().push {
+            assert_eq!(t.s().recent_merges().len(), 0, "{name}: nothing to journal");
+            assert!(t.at("kingdom/Vol 1.cbz").is_some(), "{name}");
+        }
+        t.sync_feed();
+        wait_until(&format!("{name}: merged"), || t.at("kingdom").is_none());
+        assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 2.cbz"], "{name}");
+        assert_eq!(t.bytes("Kingdom/Vol 1.cbz").unwrap(), ARCHIVE, "{name}");
+    }
+}
+
+/// The winning folder went to the bin during a pause, and the feed has not brought it yet.
+/// Drive lists such a folder as empty: the loser's files must not be moved into it.
+#[test]
+fn nothing_moves_into_a_folder_that_went_away_unseen() {
+    for (name, make) in all_profiles() {
+        let t = twice(make);
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        let moves = t.fake.calls(FakeOp::Update);
+        t.reader_delete("Kingdom");
+        t.go_on();
+        t.wait_closed();
+        if name == "drive_like" {
+            wait_until("the second plan to end", || {
+                let m = t.s().recent_merges();
+                m.len() > 1 && m.iter().all(|m| m.state == "done")
+            });
+        }
+        t.assert_volume_kept(name);
+        t.sync_feed();
+        t.wait_closed();
+        t.assert_volume_kept(name);
+        assert_eq!(
+            t.names("kingdom"),
+            ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"],
+            "{name}"
+        );
+        assert_eq!(t.fake.calls(FakeOp::Update), moves, "{name}: no move");
+        assert!(t.fake.trashed_log().is_empty(), "{name}");
+    }
+}
+
+/// The same with the moves already in the journal: none is sent, and the group ends
+/// instead of holding up every merge behind it.
+#[test]
+fn a_planned_move_is_dropped_when_its_folder_went_away() {
+    for ((name, make), seen) in all_profiles()
+        .into_iter()
+        .flat_map(|p| [(p, false), (p, true)])
+    {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Vol 1.cbz", b"one"),
+                ("kingdom/Vol 2.cbz", b"two"),
+                ("kingdom/Vol 3.cbz", b"three"),
+            ],
+        );
+        t.steady();
+        t.hold_at(FakeOp::Update, 0);
+        t.policy();
+        t.wait_held();
+        let moves = t.fake.calls(FakeOp::Update);
+        t.reader_delete("Kingdom");
+        if seen {
+            t.sync_feed();
+        }
+        t.go_on();
+        t.wait_closed();
+        t.sync_feed();
+        t.wait_closed();
+        assert_eq!(
+            t.names("kingdom"),
+            ["Vol 2.cbz", "Vol 3.cbz"],
+            "{name}, seen: {seen}"
+        );
+        assert_eq!(t.fake.calls(FakeOp::Update), moves, "{name}, seen: {seen}");
+    }
+}
+
+/// "Keep that copy" on two different archives, and the other one is renamed or moved while
+/// the merge pauses, or its folder is: it stays where it was put.
+#[test]
+fn an_unwanted_copy_that_was_put_elsewhere_stays() {
+    for (name, make, told) in told_or_not(all_profiles()) {
+        for (from, to, now) in [
+            (
+                "kingdom/Vol 1.cbz",
+                "Kingdom/Vol 1 (first edition).cbz",
+                "Kingdom/Vol 1 (first edition).cbz",
+            ),
+            (
+                "kingdom/Vol 1.cbz",
+                "kingdom/Vol 1 (first edition).cbz",
+                "Kingdom/Vol 1 (first edition).cbz",
+            ),
+            ("kingdom", "First edition", "First edition/Vol 1.cbz"),
+            ("kingdom", "Old/kingdom", "Old/kingdom/Vol 1.cbz"),
+        ] {
+            let case = format!("{name}, told {told}, {to}");
+            let t = T::new(
+                make(),
+                &[
+                    ("Kingdom/Vol 1.cbz", b"winner"),
+                    ("kingdom/Vol 1.cbz", b"loser!"),
+                ],
+            );
+            t.steady();
+            t.keep_that_copy_and_pause();
+            t.reader_rename(from, to);
+            if told {
+                t.sync_feed();
+            }
+            t.go_on();
+            t.wait_closed();
+            t.sync_feed();
+            t.wait_closed();
+            wait_until(&format!("{case}: the copy at {now}"), || {
+                t.bytes(now).as_deref() == Some(b"loser!")
+            });
+            assert_eq!(t.bytes("Kingdom/Vol 1.cbz").unwrap(), b"winner", "{case}");
+        }
+    }
+}
+
+/// A file that was to move in is put into another folder while the merge pauses: it stays
+/// there, and the other files move in.
+#[test]
+fn a_file_that_was_put_elsewhere_is_not_moved_in() {
+    for (name, make, told) in told_or_not(all_profiles()) {
+        let case = format!("{name}, told {told}");
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Vol 1.cbz", b"one"),
+                ("kingdom/Vol 2.cbz", b"two"),
+                ("kingdom/Vol 3.cbz", b"three"),
+            ],
+        );
+        t.steady();
+        t.hold_at(FakeOp::Update, 0);
+        t.policy();
+        t.wait_held();
+        t.reader_rename("kingdom/Vol 2.cbz", "Omnibus/Vol 2.cbz");
+        if told {
+            t.sync_feed();
+        }
+        t.go_on();
+        t.wait_closed();
+        t.sync_feed();
+        wait_until(&format!("{case}: merged"), || t.at("kingdom").is_none());
+        assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 3.cbz"], "{case}");
+        assert_eq!(t.names("Omnibus"), ["Vol 2.cbz"], "{case}");
+    }
+}
+
+/// The winning main sidecar is put elsewhere before the picked one replaces it: it stays as
+/// it is, and the picked one stays too.
+#[test]
+fn a_main_that_was_put_elsewhere_is_not_replaced() {
+    for (name, make, told) in told_or_not(all_profiles()) {
+        let case = format!("{name}, told {told}");
+        let t = two_mains(make);
+        t.hold_at(FakeOp::Upload, 0);
+        t.policy();
+        t.wait_held();
+        t.reader_rename(MAINS[0], "Omnibus/Vol 1.mokuro");
+        if told {
+            t.sync_feed();
+        }
+        t.go_on();
+        t.wait_closed();
+        t.sync_feed();
+        t.wait_closed();
+        assert_eq!(
+            t.bytes("Omnibus/Vol 1.mokuro").as_deref(),
+            Some(mokuro("older!").as_slice()),
+            "{case}"
+        );
+        assert!(t.kept(&MAINS, &mokuro("picked")), "{case}");
+    }
+}
+
+/// The winning folder is taken out of the library while the merge pauses, and the feed has
+/// not brought it yet: what is left in the library stays there.
+#[test]
+fn a_loser_stays_when_the_winning_folder_left_the_library_unseen() {
+    for (name, make) in all_profiles() {
+        let out = |t: &T| {
+            t.fake
+                .reader_rename(&format!("{FOLDER}/Kingdom"), "Backup/Kingdom");
+        };
+        // Copies: none is trashed for one outside the library.
+        let t = twice(make);
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        out(&t);
+        t.go_on();
+        t.wait_closed();
+        t.sync_feed();
+        t.wait_closed();
+        assert_eq!(
+            t.names("kingdom"),
+            ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"],
+            "{name}"
+        );
+        // Files with no copy, one folder further down: none is moved out.
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Extras/a.cbz", b"a"),
+                ("kingdom/Extras/b.cbz", b"b"),
+                ("kingdom/Extras/c.cbz", b"c"),
+            ],
+        );
+        t.steady();
+        t.hold_at(FakeOp::Update, 0);
+        t.policy();
+        t.wait_held();
+        out(&t);
+        t.go_on();
+        t.wait_closed();
+        t.sync_feed();
+        t.wait_closed();
+        assert_eq!(t.names("kingdom/Extras"), ["b.cbz", "c.cbz"], "{name}");
+    }
+}
+
+/// The index still shows both spellings of a file and the provider lists only the losing
+/// one: there is nothing to merge, and nothing is recorded.
+#[test]
+fn a_lone_same_folder_variant_is_not_merged_with_itself() {
+    for (name, make) in all_profiles() {
+        if make().caps().push {
+            continue;
+        }
+        let t = T::new(
+            make(),
+            &[("S/Vol 1.cbz", ARCHIVE), ("S/vol 1.cbz", ARCHIVE)],
+        );
+        t.steady();
+        t.reader_delete("S/Vol 1.cbz");
+        let lists = t.fake.calls(FakeOp::ListDir);
+        t.policy();
+        wait_until("a plan", || t.fake.calls(FakeOp::ListDir) > lists);
+        t.plan_again(2);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(t.s().recent_merges().len(), 0, "{name}");
+        // The feed brings the change, and a new file of the other spelling is merged.
+        t.sync_feed();
+        t.reader_put("S/Vol 1.cbz", ARCHIVE);
+        t.sync_feed();
+        wait_until(&format!("{name}: merged"), || t.names("S").len() == 1);
+        assert!(t.kept(&["S/Vol 1.cbz", "S/vol 1.cbz"], ARCHIVE), "{name}");
+    }
+}
+
+/// A file moves into a new subfolder the feed has not brought yet: that is not journaled,
+/// and it moves once the feed brought the folder. The rest of the series does not wait.
+#[test]
+fn a_move_waits_for_a_folder_the_index_does_not_know_yet() {
+    for (name, make) in all_profiles() {
+        if make().caps().push {
+            continue;
+        }
+        for rest in [false, true] {
+            let mut files: Vec<(&str, &[u8])> = vec![
+                ("Kingdom/Vol 1.cbz", b"one"),
+                ("kingdom/Extras/b.jpg", b"b"),
+            ];
+            if rest {
+                files.push(("kingdom/Vol 2.cbz", b"two"));
+            }
+            let t = T::new(make(), &files);
+            t.steady();
+            t.sync_feed();
+            t.reader_put("Kingdom/Extras/a.jpg", b"a");
+            t.first_plan();
+            t.plan_again(2);
+            assert_eq!(t.s().recent_merges().len(), usize::from(rest), "{name}");
+            assert_eq!(t.names("kingdom"), ["Extras"], "{name}");
+            t.sync_feed();
+            wait_until(&format!("{name}: merged"), || t.at("kingdom").is_none());
+            assert_eq!(t.names("Kingdom/Extras"), ["a.jpg", "b.jpg"], "{name}");
+        }
+    }
+}
+
+/// The staying copy is an old Drive file with two parents, which the index shows in the
+/// other one: its volume waits, and the rest of the series merges.
+#[test]
+fn a_file_the_index_shows_elsewhere_does_not_hold_up_the_series() {
+    let t = T::new(
+        FakeBackend::drive_like(),
+        &[
+            ("Other/Vol 1.cbz", ARCHIVE),
+            ("Kingdom/Vol 3.cbz", b"three"),
+            ("kingdom/Vol 1.cbz", ARCHIVE),
+            ("kingdom/Vol 2.cbz", b"two"),
+        ],
+    );
+    t.steady();
+    let (file, winner) = (t.at("Other/Vol 1.cbz").unwrap(), t.at("Kingdom").unwrap());
+    t.fake.also_in(&file.pid, &winner.pid);
+    t.policy();
+    t.wait_merges(1);
+    assert_eq!(
+        t.names("Kingdom"),
+        ["Vol 1.cbz", "Vol 2.cbz", "Vol 3.cbz"],
+        "the file in both, and the one that moved in"
+    );
+    t.plan_again(2);
+    assert_eq!(t.names("kingdom"), ["Vol 1.cbz"]);
+    assert_eq!(t.names("Other"), ["Vol 1.cbz"]);
+    assert_eq!(t.done_merges(), 1);
+    assert!(t.fake.trashed_log().is_empty());
+}
+
+/// One Drive file with two parents, one in each spelling: it is no copy of itself. It
+/// stays, a block says so, and the rest of the series merges.
+#[test]
+fn one_file_in_both_folders_stays() {
+    let t = T::new(
+        FakeBackend::drive_like(),
+        &[
+            ("Kingdom/Vol 1.cbz", ARCHIVE),
+            ("kingdom/Vol 2.cbz", b"two"),
+        ],
+    );
+    t.steady();
+    let (file, loser) = (t.at("Kingdom/Vol 1.cbz").unwrap(), t.at("kingdom").unwrap());
+    t.fake.also_in(&file.pid, &loser.pid);
+    t.policy();
+    t.wait_merges(1);
+    assert!(
+        t.kept(&["Kingdom/Vol 1.cbz"], ARCHIVE),
+        "the only file was trashed"
+    );
+    assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 2.cbz"]);
+    assert_eq!(t.blocked().len(), 1, "{:?}", t.s().conflicts());
+    t.plan_again(2);
+    assert_eq!(t.done_merges(), 1);
+    assert!(t.fake.trashed_log().is_empty());
+}
+
+/// Apache marks a file's tag weak in its first second: `W/"x"`, later `"x"`. That is one
+/// version, and the merge goes on.
+#[test]
+fn a_tag_that_lost_its_weak_mark_is_the_same_version() {
+    for (name, make) in all_profiles() {
+        if !name.starts_with("webdav") {
+            continue;
+        }
+        let mut t = twice(make);
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        t.stop();
+        t.db()
+            .execute(
+                "UPDATE outbox SET resume = \
+                 json_set(resume, '$.stay.cver', 'W/' || json_extract(resume, '$.stay.cver')) \
+                 WHERE json_extract(resume, '$.stay.cver') IS NOT NULL",
+                [],
+            )
+            .unwrap();
+        t.start();
+        t.steady();
+        t.policy();
+        t.go_on();
+        t.wait_merged(name);
+        t.wait_closed();
+        assert_eq!(t.done_merges(), 1, "{name}: the same merge went on");
+    }
+}
+
+/// A plan journaled by an earlier version names no staying copy: its files are kept, and
+/// the plan made anew merges them.
+#[test]
+fn a_plan_without_the_staying_copy_is_made_again() {
+    for (name, make) in all_profiles() {
+        for gone in [false, true] {
+            let mut t = twice(make);
+            let n = AtomicUsize::new(0);
+            t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                p == "MERGE_TRASH" && n.fetch_add(1, Ordering::SeqCst) == 0
+            })));
+            t.policy();
+            wait_until("the crash", || t.s().crashed());
+            t.stop();
+            t.db()
+                .execute(
+                    "UPDATE outbox SET resume = json_remove(resume, '$.stay') \
+                     WHERE group_id IS NOT NULL",
+                    [],
+                )
+                .unwrap();
+            if gone {
+                t.reader_delete("Kingdom/Vol 1.cbz");
+            }
+            t.start();
+            t.steady();
+            t.policy();
+            t.wait_closed();
+            t.assert_volume_kept(name);
+            t.wait_merged(name);
+        }
+    }
+}
+
+fn two_mains(make: fn() -> FakeBackend) -> T {
+    let t = T::new(
+        make(),
+        &[
+            ("Kingdom/Vol 1.cbz", ARCHIVE),
+            ("Kingdom/Vol 1.mokuro", &mokuro("older!")),
+            ("kingdom/Vol 1.cbz", ARCHIVE),
+            ("kingdom/Vol 1.mokuro", &mokuro("picked")),
+        ],
+    );
+    t.steady();
+    *t.policy.choice.lock() = MergeChoice::B;
+    t
+}
+
+const MAINS: [&str; 2] = ["Kingdom/Vol 1.mokuro", "kingdom/Vol 1.mokuro"];
+
+/// The loser's main replaced the winner's, and a reader then wrote another one there:
+/// the picked one is kept.
+#[test]
+fn a_picked_main_stays_when_its_replacement_was_overwritten() {
+    for (name, make) in all_profiles() {
+        let t = two_mains(make);
+        // MEGA's replaced node is trashed first.
+        t.hold_at_trash(usize::from(name.starts_with("mega")));
+        t.policy();
+        t.wait_held();
+        assert!(t.kept(&MAINS[..1], &mokuro("picked")), "{name}: replaced");
+        t.reader_put(MAINS[0], &mokuro("a reader's"));
+        t.sync_feed();
+        // The volume's two mains now differ, and nobody may pick.
+        *t.policy.choice.lock() = MergeChoice::Block;
+        t.go_on();
+        t.wait_closed();
+        assert!(
+            t.kept(&MAINS, &mokuro("picked")),
+            "{name}: the picked main was trashed"
+        );
+        assert!(t.kept(&MAINS, &mokuro("a reader's")), "{name}");
+    }
+}
+
+/// The provider says the replacement was stored, and the winner's main is still the old
+/// version: the picked one stays, and a block says so.
+#[test]
+fn a_replacement_that_was_not_stored_blocks_the_volume() {
+    for (name, make) in all_profiles() {
+        let t = two_mains(make);
+        t.fake.lose_replaces(1);
+        t.policy();
+        t.wait_closed();
+        assert!(
+            t.kept(&MAINS, &mokuro("picked")),
+            "{name}: the picked main was trashed"
+        );
+        assert!(!t.blocked().is_empty(), "{name}: {:?}", t.s().conflicts());
+    }
+}
+
+/// A blocked volume's steps leave the journal together. The process ends while they are
+/// dropped: a trash never stays behind without the replace that had to come before it.
+#[test]
+fn a_stop_while_a_blocked_volume_is_dropped_leaves_all_its_steps() {
+    for (name, make) in all_profiles() {
+        let mut t = two_mains(make);
+        let db = t.tmp.path().join("cloud/s/state.sqlite");
+        let (fake, open, n) = (Arc::downgrade(&t.fake), t.open.clone(), AtomicUsize::new(0));
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == FakeOp::Upload
+                && n.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(f) = fake.upgrade()
+            {
+                // The replace is refused, and the journal takes no delete after its own.
+                let c = rusqlite::Connection::open(&db).unwrap();
+                c.busy_timeout(WAIT).unwrap();
+                c.execute_batch(
+                    "CREATE TRIGGER ended BEFORE DELETE ON outbox WHEN OLD.kind = 'trash' \
+                     BEGIN SELECT RAISE(ABORT, 'the process has ended'); END;",
+                )
+                .unwrap();
+                open.store(false, Ordering::Release);
+                f.fail_next(FakeOp::Upload, BErr::PreconditionFailed);
+            }
+        })));
+        t.policy();
+        wait_until("the block", || {
+            !t.open.load(Ordering::Acquire) && t.s().outbox().iter().all(|o| o.kind != "put")
+        });
+        t.stop();
+        let steps: Vec<String> = {
+            let c = t.db();
+            c.execute_batch("DROP TRIGGER ended").unwrap();
+            let mut s = c.prepare("SELECT kind FROM outbox ORDER BY seq").unwrap();
+            s.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(steps, ["put", "trash", "trash", "trash"], "{name}");
+        t.fake.set_call_hook(None);
+        t.open.store(true, Ordering::Release);
+        t.start();
+        t.steady();
+        t.policy();
+        t.wait_closed();
+        assert!(t.kept(&MAINS, &mokuro("picked")), "{name}");
+        wait_until(&format!("{name}: merged"), || t.at("kingdom").is_none());
+        assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 1.mokuro"], "{name}");
+        assert!(t.kept(&MAINS, &mokuro("picked")), "{name}");
+    }
+}
+
+/// The loser's `series.json` is folded in, and then trashed for the winner's folder: that
+/// one was deleted in between, so the loser's stays.
+#[test]
+fn a_losing_series_json_stays_when_the_winners_folder_went_away() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Vol 1.cbz", b"one"),
+                ("Kingdom/series.json", b"{\"a\":1}"),
+                ("kingdom/Vol 1.cbz", b"one"),
+                ("kingdom/series.json", b"{\"b\":2}"),
+            ],
+        );
+        t.steady();
+        t.hold_at_trash(0);
+        t.policy();
+        t.wait_held();
+        t.reader_delete("Kingdom");
+        t.sync_feed();
+        t.go_on();
+        t.wait_closed();
+        assert_eq!(t.names("kingdom"), ["Vol 1.cbz", "series.json"], "{name}");
+        assert!(t.fake.trashed_log().is_empty(), "{name}");
+    }
+}
+
+/// "Keep that copy": the copy the owner chose is gone when the other's turn comes.
+#[test]
+fn a_copy_is_not_removed_for_a_chosen_one_that_went_away() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Vol 1.cbz", b"winner"),
+                ("kingdom/Vol 1.cbz", b"loser!"),
+            ],
+        );
+        t.steady();
+        t.policy();
+        wait_until("the block", || !t.blocked().is_empty());
+        t.hold_at_trash(0);
+        t.s()
+            .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThat)
+            .unwrap();
+        t.wait_held();
+        t.reader_delete("Kingdom/Vol 1.cbz");
+        t.sync_feed();
+        t.go_on();
+        t.wait_closed();
+        assert!(
+            t.kept(&["Kingdom/Vol 1.cbz", "kingdom/Vol 1.cbz"], b"loser!"),
+            "{name}: the last archive was trashed"
+        );
+        wait_until(&format!("{name}: merged"), || t.at("kingdom").is_none());
+        assert_eq!(t.bytes("Kingdom/Vol 1.cbz").unwrap(), b"loser!", "{name}");
+    }
+}
+
+/// "Keep this copy" on a sidecar whose folder has no archive: the other folder's archive
+/// is the only one, and stays.
+#[test]
+fn keeping_a_sidecar_does_not_remove_the_only_archive() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/Vol 1.cbz", ARCHIVE),
+                ("Kingdom/Vol 1.mokuro", &mokuro("winner")),
+                ("kingdom/Vol 1.mokuro", &mokuro("loser")),
+            ],
+        );
+        t.steady();
+        t.policy();
+        wait_until("the block", || !t.blocked().is_empty());
+        t.s()
+            .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThis)
+            .unwrap();
+        t.wait_closed();
+        t.sync_feed();
+        wait_until(&format!("{name}: merged"), || t.at("kingdom").is_none());
+        assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 1.mokuro"], "{name}");
+        assert_eq!(t.bytes(MAINS[0]).unwrap(), mokuro("loser"), "{name}");
+    }
+}
+
+/// A file against a folder, "Keep that copy" (the folder): the file goes only while the
+/// folder holds something.
+#[test]
+fn a_file_is_not_removed_for_a_folder_that_was_emptied() {
+    for (name, make) in all_profiles() {
+        for emptied in [false, true] {
+            let t = T::new(
+                make(),
+                &[
+                    ("Kingdom/Extras/a.jpg", b"a"),
+                    ("kingdom/extras", b"a file"),
+                ],
+            );
+            t.steady();
+            t.policy();
+            wait_until("the block", || !t.blocked().is_empty());
+            t.hold_at_trash(0);
+            t.s()
+                .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThat)
+                .unwrap();
+            t.wait_held();
+            if emptied {
+                t.reader_delete("Kingdom/Extras/a.jpg");
+                t.sync_feed();
+            }
+            t.go_on();
+            t.wait_closed();
+            assert_eq!(t.at("kingdom/extras").is_some(), emptied, "{name}");
+        }
+    }
+}
+
+/// A row 0.8.0-beta.3 recorded with the folder in the file's spelling: the next plan puts
+/// the spelling right, and "Keep that copy" works. A row that names something else stays.
+#[test]
+fn a_folder_recorded_in_the_files_spelling_is_put_right() {
+    for (recorded, now) in [
+        ("Kingdom/extras", "Kingdom/Extras"),
+        ("Kingdom/Bonus", "Kingdom/Bonus"),
+    ] {
+        let t = file_against_folder(
+            FakeBackend::webdav_plain,
+            &[
+                ("Kingdom/Extras/a.jpg", b"a"),
+                ("kingdom/extras", b"a file"),
+            ],
+            Some(recorded),
+        );
+        assert_eq!(t.blocked()[0].that, [now]);
+        if recorded == now {
+            continue;
+        }
+        t.s()
+            .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThat)
+            .unwrap();
+        wait_until("the file to go", || t.at("kingdom/extras").is_none());
+        assert_eq!(t.names("Kingdom/Extras"), ["a.jpg"]);
+    }
+}
+
+/// A file and a folder of one name, blocked. `recorded`: the row names the folder so, as
+/// 0.8.0-beta.3 did, and a restart plans again.
+fn file_against_folder(
+    make: fn() -> FakeBackend,
+    files: &[(&str, &[u8])],
+    recorded: Option<&str>,
+) -> T {
+    let mut t = T::new(make(), files);
+    t.steady();
+    t.policy();
+    wait_until("the block", || !t.blocked().is_empty());
+    if let Some(recorded) = recorded {
+        t.stop();
+        t.db()
+            .execute(
+                "UPDATE merge_block SET that = json_array(?1)",
+                [recorded.to_string()],
+            )
+            .unwrap();
+        t.start();
+        t.steady();
+        t.first_plan();
+    }
+    t
+}
+
+/// A file against a folder, the file is to stay: a folder with something in it is refused,
+/// and the answer says what to do; once it is empty it goes.
+#[test]
+fn a_folder_with_something_in_it_is_not_removed_for_a_file() {
+    use ResolveChoice::{KeepThat, KeepThis};
+    let winner = [
+        ("Kingdom/Extras/a.jpg", b"a" as &[u8]),
+        ("kingdom/extras", b"a file"),
+    ];
+    let loser = [
+        ("Kingdom/extras", b"a file" as &[u8]),
+        ("kingdom/Extras/a.jpg", b"a"),
+    ];
+    for (name, make) in all_profiles() {
+        for (files, choice, folder, recorded, instead) in [
+            (&winner, KeepThis, "Kingdom/Extras", None, "Keep that copy"),
+            (
+                &winner,
+                KeepThis,
+                "Kingdom/Extras",
+                Some("Kingdom/extras"),
+                "Keep that copy",
+            ),
+            (&loser, KeepThat, "kingdom/Extras", None, "Keep this copy"),
+        ] {
+            let t = file_against_folder(make, files, recorded);
+            let file = format!("{folder}/a.jpg");
+            let refused = || {
+                let id = t.blocked()[0].id;
+                t.s().resolve_conflict(id, choice).unwrap_err().to_string()
+            };
+            let e = refused();
+            assert!(
+                e.contains(folder) && e.contains("something in it") && e.contains(instead),
+                "{name}: {e}"
+            );
+            // Only the index shows the file (where the provider pushes its changes, the
+            // index may know already), then only the provider.
+            t.reader_delete(&file);
+            if !t.fake.caps().push {
+                assert!(refused().contains("something in it"), "{name}");
+            }
+            t.sync_feed();
+            t.reader_put(&file, b"new");
+            assert!(refused().contains("something in it"), "{name}");
+            t.reader_delete(&file);
+            t.sync_feed();
+            // No listing is answered (a plan may be asking for one too).
+            let fake = Arc::downgrade(&t.fake);
+            t.fake.set_call_hook(Some(Arc::new(move |op| {
+                if op == FakeOp::ListDir
+                    && let Some(f) = fake.upgrade()
+                {
+                    f.fail_next(op, BErr::Fatal("no answer".into()));
+                }
+            })));
+            let e = refused();
+            t.fake.set_call_hook(None);
+            assert!(
+                e.contains("could not see") && e.contains(instead),
+                "{name}: {e}"
+            );
+            assert!(t.at(folder).is_some(), "{name}");
+            assert_eq!(t.blocked().len(), 1, "{name}: the conflict stays");
+
+            t.s().resolve_conflict(t.blocked()[0].id, choice).unwrap();
+            wait_until(&format!("{name}: merged"), || {
+                t.sync_feed();
+                t.at("kingdom").is_none()
+            });
+            assert_eq!(t.names("Kingdom"), ["extras"], "{name}");
+            assert_eq!(t.bytes("Kingdom/extras").unwrap(), b"a file", "{name}");
+        }
+    }
+}
+
+/// The folder was empty at the click and is no longer when its turn comes.
+#[test]
+fn a_folder_that_was_filled_since_the_click_stays() {
+    for (name, make) in all_profiles() {
+        let files: [(&str, &[u8]); 2] = [("Kingdom/Extras/", b""), ("kingdom/extras", b"a file")];
+        let t = file_against_folder(make, &files, None);
+        t.hold_at_trash(0);
+        t.s()
+            .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThis)
+            .unwrap();
+        t.wait_held();
+        t.reader_put("Kingdom/Extras/b.jpg", b"b");
+        t.go_on();
+        t.wait_closed();
+        assert_eq!(t.names("Kingdom/Extras"), ["b.jpg"], "{name}");
+        wait_until(&format!("{name}: the conflict is back"), || {
+            t.sync_feed();
+            !t.blocked().is_empty()
+        });
+        assert!(t.at("kingdom/extras").is_some(), "{name}");
+    }
+}
+
+/// [`all_profiles`] whose id is the path: a folder can take the id of a file that went,
+/// and the other way round.
+fn path_id_profiles() -> Vec<Profile> {
+    let mut v = all_profiles();
+    v.retain(|(_, make)| make().caps().path_ids);
+    assert!(v.len() >= 3, "WebDAV twice, and the plain folder");
+    v
+}
+
+impl T {
+    /// Every merge group is closed and `rel` still holds `bytes`: else a line for `missing`.
+    fn still(&self, rel: &str, bytes: &[u8], case: &str, missing: &mut Vec<String>) {
+        wait_until(&format!("{case}: every merge group to close"), || {
+            self.s().recent_merges().iter().all(|m| m.state == "done")
+        });
+        if self.bytes(rel).as_deref() != Some(bytes) {
+            missing.push(format!("{case}: {rel}: {:?}", self.fake.trashed_log()));
+        }
+    }
+}
+
+/// While the merge pauses, each losing file is replaced by a folder of its name: the plan
+/// was for the files, so the folders stay with what is in them.
+#[test]
+fn a_folder_that_took_a_losing_files_place_stays() {
+    const FILES: [&str; 3] = ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"];
+    let mut missing = Vec::new();
+    for (name, make) in path_id_profiles() {
+        for told in [false, true] {
+            let case = format!("{name}, told {told}");
+            let t = twice(make);
+            t.hold_at_trash(0);
+            t.policy();
+            t.wait_held();
+            for f in FILES {
+                t.reader_delete(&format!("kingdom/{f}"));
+                t.reader_put(&format!("kingdom/{f}/page.jpg"), b"new");
+            }
+            if told {
+                t.sync_feed();
+            }
+            t.go_on();
+            t.wait_closed();
+            let before = missing.len();
+            for f in FILES {
+                t.still(
+                    &format!("kingdom/{f}/page.jpg"),
+                    b"new",
+                    &case,
+                    &mut missing,
+                );
+            }
+            if missing.len() > before {
+                continue;
+            }
+            // Planned again as what it is now: a file against a folder.
+            t.sync_feed();
+            wait_until(&format!("{case}: the conflict"), || !t.blocked().is_empty());
+            t.plan_again(2);
+            for f in FILES {
+                t.still(
+                    &format!("kingdom/{f}/page.jpg"),
+                    b"new",
+                    &case,
+                    &mut missing,
+                );
+            }
+            assert_eq!(t.names("Kingdom"), FILES, "{case}");
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+/// "Keep this copy" / "Keep that copy" on two archives: the one to go became a folder
+/// before the click, or between the click and its turn.
+#[test]
+fn a_folder_that_took_the_place_of_an_unwanted_copy_stays() {
+    let mut missing = Vec::new();
+    for (name, make) in path_id_profiles() {
+        for (choice, gone, kept) in [
+            (
+                ResolveChoice::KeepThat,
+                "kingdom/Vol 1.cbz",
+                "Kingdom/Vol 1.cbz",
+            ),
+            (
+                ResolveChoice::KeepThis,
+                "Kingdom/Vol 1.cbz",
+                "kingdom/Vol 1.cbz",
+            ),
+        ] {
+            for before_click in [false, true] {
+                let case = format!("{name}, {choice:?}, before the click {before_click}");
+                let t = T::new(
+                    make(),
+                    &[("Kingdom/Vol 1.cbz", b"one"), ("kingdom/Vol 1.cbz", b"two")],
+                );
+                t.steady();
+                t.policy();
+                wait_until("the block", || !t.blocked().is_empty());
+                let id = t.blocked()[0].id;
+                let bytes = t.bytes(kept).unwrap();
+                let becomes_a_folder = || {
+                    t.reader_delete(gone);
+                    t.reader_put(&format!("{gone}/page.jpg"), b"new");
+                };
+                if before_click {
+                    // Where changes are pushed the index may know already, and the click
+                    // is refused: a folder with something in it.
+                    becomes_a_folder();
+                    let _ = t.s().resolve_conflict(id, choice);
+                } else {
+                    t.hold_at_trash(0);
+                    t.s().resolve_conflict(id, choice).unwrap();
+                    t.wait_held();
+                    becomes_a_folder();
+                    t.go_on();
+                }
+                let page = format!("{gone}/page.jpg");
+                t.still(&page, b"new", &case, &mut missing);
+                t.sync_feed();
+                t.s().expire_merge_memos();
+                t.s().merge_now();
+                t.sync_feed();
+                t.still(&page, b"new", &case, &mut missing);
+                t.still(kept, &bytes, &case, &mut missing);
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+/// The other way round: an empty folder was to give way to a file, and a file took its
+/// place. The look at what is in the folder keeps it (a file has no listing): this test
+/// does not cover the look at the kind.
+#[test]
+fn a_file_that_took_an_unwanted_folders_place_stays() {
+    let mut missing = Vec::new();
+    for (name, make) in path_id_profiles() {
+        let files: [(&str, &[u8]); 2] = [("Kingdom/Extras/", b""), ("kingdom/extras", b"a file")];
+        let t = file_against_folder(make, &files, None);
+        t.hold_at_trash(0);
+        t.s()
+            .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThis)
+            .unwrap();
+        t.wait_held();
+        t.reader_delete("Kingdom/Extras");
+        t.reader_put("Kingdom/Extras", b"another file");
+        t.go_on();
+        t.still("Kingdom/Extras", b"another file", name, &mut missing);
+        t.sync_feed();
+        t.still("Kingdom/Extras", b"another file", name, &mut missing);
+        t.still("kingdom/extras", b"a file", name, &mut missing);
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+/// The emptied losing folder is replaced by a file right after the listing that showed it
+/// empty: the file stays.
+#[test]
+fn a_file_that_took_the_emptied_folders_place_stays() {
+    let mut missing = Vec::new();
+    for (name, make) in path_id_profiles() {
+        let t = T::new(
+            make(),
+            &[("Kingdom/Vol 1.cbz", b"one"), ("kingdom/Vol 2.cbz", b"two")],
+        );
+        t.steady();
+        let (fake, done) = (Arc::downgrade(&t.fake), Arc::new(AtomicBool::new(false)));
+        let swapped = done.clone();
+        let listed = AtomicBool::new(false);
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            let Some(f) = fake.upgrade() else { return };
+            if done.load(Ordering::SeqCst)
+                || f.node_at(&format!("{FOLDER}/Kingdom/Vol 2.cbz")).is_none()
+            {
+                return;
+            }
+            match op {
+                FakeOp::ListDir => listed.store(true, Ordering::SeqCst),
+                FakeOp::Stat if listed.load(Ordering::SeqCst) => {
+                    done.store(true, Ordering::SeqCst);
+                    f.reader_delete(&format!("{FOLDER}/kingdom"));
+                    f.reader_put(&format!("{FOLDER}/kingdom"), b"a file");
+                }
+                _ => {}
+            }
+        })));
+        t.policy();
+        wait_until(&format!("{name}: the swap"), || {
+            swapped.load(Ordering::SeqCst)
+        });
+        t.wait_closed();
+        t.still("kingdom", b"a file", name, &mut missing);
+        t.sync_feed();
+        t.still("kingdom", b"a file", name, &mut missing);
+        assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 2.cbz"], "{name}");
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
 }

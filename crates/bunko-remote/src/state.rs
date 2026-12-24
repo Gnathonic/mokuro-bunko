@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::cache::now_ms;
+use crate::names::fold;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -657,7 +658,8 @@ impl StateDb {
 
     /// A `case-merge-blocked` row with its two sides (library paths): `this` (the
     /// losing spelling's files) and `that` (the winner's), in one transaction, unless
-    /// an unresolved row for `path` exists. Returns the row's id.
+    /// an unresolved row for `path` exists (it stays; only the spelling of a blocking
+    /// folder is put right). Returns the row's id.
     pub fn merge_block_add(
         &self,
         path: &str,
@@ -678,7 +680,28 @@ impl StateDb {
                 )
                 .optional()?;
             let id = match found {
-                Some(id) => id,
+                Some(id) => {
+                    // 0.8.0-beta.3 recorded such a folder in the file's spelling, which no
+                    // "Keep" button finds. Only the spelling is put right.
+                    if detail == crate::merge::FILE_VS_FOLDER {
+                        let old: Option<(String, String)> = tx
+                            .query_row(
+                                "SELECT this, that FROM merge_block WHERE conflict_id = ?1",
+                                [id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        if old.is_some_and(|(a, b)| {
+                            a == j(this) && b != j(that) && fold(&b) == fold(&j(that))
+                        }) {
+                            tx.execute(
+                                "UPDATE merge_block SET that = ?2 WHERE conflict_id = ?1",
+                                params![id, j(that)],
+                            )?;
+                        }
+                    }
+                    id
+                }
                 None => {
                     tx.execute(
                         "INSERT INTO conflict(kind, path, pid, detail, first_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
