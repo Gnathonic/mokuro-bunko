@@ -769,9 +769,9 @@ mod tests {
     #[test]
     fn a_result_is_not_written_for_a_volume_deleted_while_it_waited() {
         let dir = tempfile::tempdir().unwrap();
-        let library = dir.path().canonicalize().unwrap();
-        let cbz = library.join("S/V.cbz");
+        let library = dir.path().to_path_buf();
         std::fs::create_dir(library.join("S")).unwrap();
+        let cbz = library.join("S/V.cbz");
         // A volume's DELETE holds the archive only.
         std::fs::write(&cbz, "one").unwrap();
         let gone = cbz.clone();
