@@ -1,13 +1,13 @@
 //! The capability probe run at connect (spec §6 "WebDAV gotchas"), and the name probe
 //! ([`names`]) run when a new name first needs it.
 //!
-//! Everything they write lives in `.bunko-probe-d/` inside the folder and is removed at
-//! the end. A missing folder leaves the write probes for later: `create_root` runs the
-//! probe again once the folder exists.
+//! Everything they write lives in a folder of their own inside the library folder
+//! ([`DIR`], [`NAMES_DIR`]) and is removed at the end. A missing library folder leaves
+//! the write probes for later: `create_root` runs the probe again once it exists.
 
 use percent_encoding::{percent_decode_str, percent_encode};
 
-use super::{SEGMENT, WebDavBackend, is_bad_listing, status_err, xml};
+use super::{SEGMENT, WebDavBackend, status_err, xml};
 use crate::backend::{BErr, HashKind};
 
 /// What a WebDAV server can do.
@@ -95,6 +95,10 @@ impl PutEtag {
 
 const DIR: &str = ".bunko-probe-d";
 
+/// The name probe's folder. Not [`DIR`]: a server may take one of its files and then
+/// not delete it, and the next connect probe must not find its own folder taken.
+const NAMES_DIR: &str = ".bunko-probe-names";
+
 pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
     let mut p = Probe::default();
     let opts = b.send("OPTIONS", &b.url("", true), &[], None).await?;
@@ -107,7 +111,7 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
         (Some(n), _) if n.is_dir => p.folder_exists = true,
         _ => return Ok(p),
     }
-    if !make_dir(b).await?.status().is_success() {
+    if !make_dir(b, DIR).await?.status().is_success() {
         return Ok(p);
     }
     let r = write_probes(b, &mut p).await;
@@ -116,15 +120,15 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
     Ok(p)
 }
 
-/// The probe folder, made new: the answer of its MKCOL.
-async fn make_dir(b: &WebDavBackend) -> Result<reqwest::Response, BErr> {
-    let resp = mkcol(b, DIR).await?;
+/// The probe folder `dir`, made new: the answer of its MKCOL.
+async fn make_dir(b: &WebDavBackend, dir: &str) -> Result<reqwest::Response, BErr> {
+    let resp = mkcol(b, dir).await?;
     if resp.status().as_u16() != 405 {
         return Ok(resp);
     }
     // A leftover from an interrupted probe.
-    b.delete_quietly(DIR).await;
-    mkcol(b, DIR).await
+    b.delete_quietly(dir).await;
+    mkcol(b, dir).await
 }
 
 async fn mkcol(b: &WebDavBackend, pid: &str) -> Result<reqwest::Response, BErr> {
@@ -353,25 +357,34 @@ const NAMES: [&[u8]; 4] = [
     b".bunko-probe-byte\xffx",
 ];
 
+/// A name every server takes: while it does, a failure is about the odd name.
+const PLAIN: &[u8] = b"plain";
+
+/// How often a request with an odd name may fail in a passing way.
+const TRIES: usize = 3;
+
 /// Which kinds of names the server gives back exactly as they were sent.
 ///
 /// A kind whose file the server refuses is one it does not have; the others may still
 /// be fine. A server that takes a file and then lists it under another name, or not at
-/// all, is trusted with none: there a name can lead to another file or folder.
+/// all, or whose listing the files break, is trusted with none: there a name can lead
+/// to another file or folder, or hide the rest of its folder.
 ///
-/// An error is a passing one: the server could not be asked now.
+/// `InvalidName` when the server takes no file at all now, a plain one included. Any
+/// other error is a passing one: the server could not be asked. One that fails only for
+/// an odd name has answered ([`settled`]), so a server that works is asked once.
 pub(super) async fn names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
-    let resp = make_dir(b).await?;
-    if !resp.status().is_success() {
-        return Err(match resp.status().as_u16() {
-            s if passing(s) => status_err(&resp),
-            // No probe, no such name. Asked again for the next one: the folder may
-            // take files by then.
-            _ => BErr::InvalidName,
-        });
+    let resp = make_dir(b, NAMES_DIR).await?;
+    match resp.status().as_u16() {
+        // 405: a leftover the server does not delete. Its files are written again.
+        200..=299 | 405 => {}
+        s if passing(s) => return Err(status_err(&resp)),
+        // No probe, no such name. Asked again for the next one: the folder may take
+        // files by then.
+        _ => return Err(BErr::InvalidName),
     }
     let r = write_names(b).await;
-    b.delete_quietly(DIR).await;
+    b.delete_quietly(NAMES_DIR).await;
     if let Ok(kept) = &r {
         tracing::info!(?kept, "webdav name probe");
     }
@@ -379,35 +392,25 @@ pub(super) async fn names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
 }
 
 async fn write_names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
+    put_plain(b).await?;
     let mut taken = Vec::new();
     for name in NAMES {
-        let url = format!("{}{}", b.url(DIR, true), percent_encode(name, SEGMENT));
-        let body: &'static [u8] = b"bunko-probe";
-        let len = [("content-length", body.len().to_string())];
-        let resp = b.send("PUT", &url, &len, Some(body.into())).await?;
-        if resp.status().is_success() {
+        if settled(b, || put_name(b, name)).await? == Some(true) {
             taken.push(name);
-        } else if passing(resp.status().as_u16()) {
-            return Err(status_err(&resp));
         }
     }
-    let mut listed: Vec<Vec<u8>> = Vec::new();
-    let r = b
-        .propfind(DIR, true, "1", xml::PROPFIND_NODE, &mut |e| {
-            if !e.failed && !e.is_dir {
-                listed.push(last_segment(&e.href));
-            }
-        })
-        .await;
-    match r {
-        Ok(_) => {}
+    let listed = match settled(b, || list_names(b)).await {
+        Ok(Some(l)) => l,
         // These names break the server's own listing.
-        Err(e) if is_bad_listing(&e) => return Ok(NameKinds::default()),
-        // The folder just made is gone: another program's doing, not an answer.
+        Ok(None) => return Ok(NameKinds::default()),
         Err(BErr::NotFound) => {
             return Err(BErr::Transient("the probe folder is gone".into()));
         }
         Err(e) => return Err(e),
+    };
+    if !listed.iter().any(|l| l == PLAIN) {
+        // Not the folder just written: another program's doing, not an answer.
+        return Err(BErr::Transient("the probe folder changed".into()));
     }
     let mut kept = NameKinds::default();
     for name in taken {
@@ -417,6 +420,59 @@ async fn write_names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
         kept.add(NameKinds::of(name));
     }
     Ok(kept)
+}
+
+/// The answer to `ask`, a request that has to do with an odd name. When it fails in a
+/// passing way, the server is asked for a plain name: if it fails there too, that is
+/// the error. If not, `ask` goes again, and `None` means that it failed each time: the
+/// odd name is the reason (a proxy answers 502 when its server drops the request).
+async fn settled<T, F>(b: &WebDavBackend, mut ask: impl FnMut() -> F) -> Result<Option<T>, BErr>
+where
+    F: Future<Output = Result<T, BErr>>,
+{
+    for _ in 0..TRIES {
+        match ask().await {
+            Err(BErr::Transient(_)) => put_plain(b).await?,
+            r => return r.map(Some),
+        }
+    }
+    Ok(None)
+}
+
+/// PUT a small file called `name` into the probe folder: did the server take it?
+async fn put_name(b: &WebDavBackend, name: &[u8]) -> Result<bool, BErr> {
+    let url = format!(
+        "{}{}",
+        b.url(NAMES_DIR, true),
+        percent_encode(name, SEGMENT)
+    );
+    let body: &'static [u8] = b"bunko-probe";
+    let len = [("content-length", body.len().to_string())];
+    let resp = b.send("PUT", &url, &len, Some(body.into())).await?;
+    if passing(resp.status().as_u16()) {
+        return Err(status_err(&resp));
+    }
+    Ok(resp.status().is_success())
+}
+
+async fn put_plain(b: &WebDavBackend) -> Result<(), BErr> {
+    if put_name(b, PLAIN).await? {
+        Ok(())
+    } else {
+        Err(BErr::InvalidName)
+    }
+}
+
+/// The names of the files in the probe folder, as the bytes the server lists.
+async fn list_names(b: &WebDavBackend) -> Result<Vec<Vec<u8>>, BErr> {
+    let mut listed = Vec::new();
+    b.propfind(NAMES_DIR, true, "1", xml::PROPFIND_NODE, &mut |e| {
+        if !e.failed && !e.is_dir {
+            listed.push(last_segment(&e.href));
+        }
+    })
+    .await?;
+    Ok(listed)
 }
 
 /// A status that says nothing about the name in the request: the next try may get

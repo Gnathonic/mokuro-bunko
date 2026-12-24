@@ -1849,6 +1849,9 @@ impl Backend for FakeBackend {
             let new_name = name
                 .map(str::to_string)
                 .unwrap_or_else(|| String::from_utf8_lossy(&n.name).into_owned());
+            if new_name.as_bytes() != n.name {
+                st.check_new_name(&new_name)?;
+            }
             st.live_dir(&new_parent)?;
             st.check_cas(prof, pid, if_cver)?;
             if st.is_ancestor_or_self(pid, &new_parent) {
@@ -1876,6 +1879,7 @@ impl Backend for FakeBackend {
                 Some(n) => n.data.clone(),
                 None => return Err(BErr::NotFound),
             };
+            st.check_new_name(name)?;
             st.live_dir(parent)?;
             if st.name_taken(prof, parent, name, None).is_some() {
                 return Err(BErr::NameConflict);

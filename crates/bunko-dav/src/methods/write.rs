@@ -740,6 +740,9 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                     StatusCode::NO_CONTENT
                 } else {
                     if let Some(d) = &dest {
+                        // The copy is a new file under that name: a store that does not
+                        // take it says so while the old one is still there.
+                        fs::takes_name(&dest_phys)?;
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
                     copy_file(
@@ -760,6 +763,10 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
             Resource::Folder { path, phys, .. } => {
                 if is_move {
                     if let Some(d) = &dest {
+                        // As for a copy; a folder that keeps its name brings it along.
+                        if phys.file_name() != dest_phys.file_name() {
+                            fs::takes_name(&dest_phys)?;
+                        }
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
                     move_folder(
@@ -1185,6 +1192,7 @@ fn copy_folder(
                 }
                 Ok(_) => {
                     if exists {
+                        fs::takes_name(&t)?;
                         delete_file(inner, req, &v, &t, effects)?;
                     }
                     copy_file(inner, req, &f, (&v, &t), exists, effects)?;

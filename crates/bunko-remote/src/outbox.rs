@@ -45,10 +45,10 @@
 //! Retries back off exponentially with jitter (`Retry-After` honoured); attempts
 //! count only while the feed is steady. A permanent error (invalid name, too large,
 //! unsupported, fatal) ends a Sync op with its caller, who gets that error: its bytes
-//! go and no conflict is noted. A Deferred op is FAILED then: it keeps its bytes and
-//! records a `failed-op` conflict. An op whose staged bytes are gone can never be sent: a
-//! Status file's is dropped (its writer writes it again), any other is a `lost-write`
-//! conflict.
+//! go, and no conflict is noted unless only Bunko waited for it ([`unattended`]). A
+//! Deferred op is FAILED then: it keeps its bytes and records a `failed-op` conflict.
+//! An op whose staged bytes are gone can never be sent: a Status file's is dropped (its
+//! writer writes it again), any other is a `lost-write` conflict.
 //!
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
 //! root `.mokuro-queue.json` (a 0.8 pre-release's status writer; queue file v2 writes
@@ -369,6 +369,12 @@ pub(crate) enum Step {
     Retry(String, Option<Duration>),
     /// Given up: the error a Sync caller sees.
     Gave(io::Error),
+}
+
+/// A write only Bunko itself waits for (a new OCR result, an upgrade of one): no person
+/// is told how it ends, unless a conflict says it.
+pub(crate) fn unattended(origin: &Origin) -> bool {
+    matches!(origin, Origin::Ocr { .. } | Origin::Upgrade)
 }
 
 enum Class {
@@ -1156,8 +1162,9 @@ impl<B: Backend> Core<B> {
 
     /// The op can never be sent. Its caller, if one still waits for it (a Sync op of
     /// this run), gets `e` as it is, and the op goes with its bytes: that caller knows,
-    /// and can write again. Any other op is FAILED: it keeps its bytes and leaves a
-    /// `failed-op` conflict.
+    /// and can write again. One that only Bunko waits for leaves a `failed-op` conflict,
+    /// one per path: the same result is made and refused again, scan after scan. Any
+    /// other op is FAILED: it keeps its bytes and leaves a `failed-op` conflict.
     ///
     /// Not while the store closes: its runtime cancels the tasks a write waits for
     /// (hashing or reading the staged file, the credentials), and that error says
@@ -1170,6 +1177,14 @@ impl<B: Backend> Core<B> {
         let msg = e.to_string();
         tracing::warn!(op = op.id, dest = %op.dest, "outbox op failed: {msg}");
         if op.durability == Durability::Sync && !op.reconcile_only {
+            if unattended(&op.origin) {
+                self.state.conflict_once(
+                    ConflictRow::FailedOp,
+                    &op.dest.to_string(),
+                    op.target_pid.as_deref(),
+                    &msg,
+                );
+            }
             self.finish(op, OpState::Discarded);
             return Step::Gave(e);
         }
@@ -1616,7 +1631,7 @@ impl<B: Backend> Core<B> {
             Err(e) => {
                 // Gone only when there is no such file: one that cannot be read for
                 // another reason (permissions, an I/O error, too many open files) may
-                // still hold the bytes, and is kept with them.
+                // still hold the bytes, and a Deferred op is kept with it.
                 let gone = e.kind() == io::ErrorKind::NotFound;
                 Err(self.bytes_lost(op, format!("the staged bytes cannot be read: {e}"), gone))
             }

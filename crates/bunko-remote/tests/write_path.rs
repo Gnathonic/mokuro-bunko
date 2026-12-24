@@ -1307,6 +1307,23 @@ fn standby_holds_deferred_ops_and_refuses_sync_writes() {
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
     let e = fs::write(t.abs("S/a.json"), b"x").unwrap_err();
     assert!(bunko_store::is_unavailable(&e), "{e}");
+
+    // A name the provider would refuse is no exception: nothing is asked about it (a
+    // WebDAV server is asked with files in the library folder), and the answer is that
+    // the library is another Bunko's.
+    t.fake.refuse_in_new_names("?");
+    let calls: [&dyn Fn() -> std::io::Result<()>; 5] = [
+        &|| fs::writable(t.abs("S/a?.cbz")),
+        &|| fs::write(t.abs("S/a?.cbz"), b"x"),
+        &|| fs::rename(t.abs("S"), t.abs("S?")),
+        &|| fs::create_dir(t.abs("S?")),
+        &|| fs::create_dir_all(t.abs("T/a?")),
+    ];
+    for (i, call) in calls.iter().enumerate() {
+        let e = call().expect_err("standby");
+        assert!(bunko_store::is_unavailable(&e), "{i}: {e}");
+    }
+    assert_eq!(t.fake.calls(FakeOp::AcceptsName), 0);
 }
 
 /// The lease on.
@@ -2860,6 +2877,24 @@ fn a_new_name_the_provider_refuses_is_refused_before_anything_is_staged() {
     assert_eq!(t.remote_bytes("Other/Who?.cbz").unwrap(), b"again");
     fs::remove_file(t.abs("Other/Who?.cbz")).unwrap();
     assert!(t.remote_bytes("Other/Who?.cbz").is_none());
+    // Another entry does not get the name of a listed one, and that one is not removed
+    // for it first.
+    t.fake
+        .reader_put(&format!("{FOLDER}/Other/Why?.cbz"), b"stays");
+    t.fake.reader_mkdir(&format!("{FOLDER}/Empty?"));
+    t.sync_feed();
+    assert!(fs::exists(t.abs("Other/Why?.cbz")) && fs::exists(t.abs("Empty?")));
+    t.fake.reset_calls();
+    refused(
+        "over a file",
+        fs::rename(t.abs("S/Vol 1.cbz"), t.abs("Other/Why?.cbz")),
+    );
+    refused("over a folder", fs::rename(t.abs("Other"), t.abs("Empty?")));
+    assert_eq!(t.fake.calls(FakeOp::Trash), 0);
+    assert_eq!(t.fake.calls(FakeOp::DeletePermanent), 0);
+    assert_eq!(t.remote_bytes("Other/Why?.cbz").unwrap(), b"stays");
+    assert_eq!(t.remote_bytes("S/Vol 1.cbz").unwrap(), b"one");
+    assert!(fs::exists(t.abs("Empty?")));
     // Any other name goes as ever.
     t.publish("S/Vol 2.cbz", b"two", WriteIntent::default_publish());
     assert_eq!(t.remote_bytes("S/Vol 2.cbz").unwrap(), b"two");
@@ -2948,6 +2983,51 @@ fn a_write_whose_caller_waits_leaves_nothing_when_it_is_refused() {
     // Taken when it is tried again.
     new().unwrap();
     assert_eq!(t.remote_bytes("S/New.cbz").unwrap(), b"new bytes");
+}
+
+/// A new OCR result or an upgrade that the provider refuses for good: only Bunko waited
+/// for it, and makes the same one again at the next scan. Its bytes go, and the conflicts
+/// name the file, once however often it is refused.
+#[test]
+fn a_refused_result_nobody_waits_for_is_noted_once() {
+    let t = T::new(
+        FakeBackend::onedrive_like(),
+        &[("S/Vol 1.cbz", b"one"), ("S/Vol 1.mokuro", b"old")],
+    );
+    t.wait_steady();
+    t.fake.refuse_in_new_names("?");
+    let write = |rel: &str, mode: Mode, origin: Origin| {
+        let src = t.local("src", b"new");
+        let e = fs::publish(
+            &src,
+            t.abs(rel),
+            &WriteIntent::new(mode, origin, Durability::Sync),
+        )
+        .expect_err("refused");
+        berr(&e).cloned()
+    };
+    for origin in [ocr(), ocr(), Origin::Upgrade] {
+        t.fake.fail_next(FakeOp::Upload, BErr::TooLarge);
+        let got = write("S/Vol 1.mokuro", Mode::Replace { base: None }, origin);
+        assert_eq!(got, Some(BErr::TooLarge));
+    }
+    // A new file is no different.
+    for _ in 0..2 {
+        let got = write("S/Who?.mokuro", Mode::CreateNew, Origin::Upgrade);
+        assert_eq!(got, Some(BErr::InvalidName));
+    }
+    let c = t.s().conflicts();
+    let c: Vec<_> = c.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
+    assert_eq!(
+        c,
+        [
+            ("failed-op", "S/Vol 1.mokuro"),
+            ("failed-op", "S/Who?.mokuro")
+        ]
+    );
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+    assert!(t.outbox_names().is_empty(), "{:?}", t.outbox_names());
+    assert_eq!(t.remote_bytes("S/Vol 1.mokuro").unwrap(), b"old");
 }
 
 /// The export's files carry names the disk takes: on Windows, what it refuses is written

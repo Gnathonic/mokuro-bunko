@@ -106,13 +106,6 @@ fn is_cut_short(e: &BErr) -> bool {
     matches!(e, BErr::Transient(m) if m.starts_with(CUT_SHORT))
 }
 
-/// How the error for a listing that is no multistatus starts.
-const BAD_LISTING: &str = "bad multistatus";
-
-fn is_bad_listing(e: &BErr) -> bool {
-    matches!(e, BErr::Transient(m) if m.starts_with(BAD_LISTING))
-}
-
 /// How to reach the WebDAV library.
 #[derive(Clone, Default)]
 pub struct WebDavConfig {
@@ -742,7 +735,7 @@ impl WebDavBackend {
             if e.cut_short {
                 cut_short(e.msg)
             } else {
-                BErr::Transient(format!("{BAD_LISTING}: {}", e.msg))
+                BErr::Transient(format!("bad multistatus: {}", e.msg))
             }
         })?;
         Ok(t)
@@ -941,8 +934,14 @@ impl WebDavBackend {
     }
 
     async fn delete_quietly(&self, pid: &str) {
-        if let Err(e) = self.send("DELETE", &self.url(pid, false), &[], None).await {
-            tracing::debug!(pid, %e, "webdav: could not remove a staging file");
+        match self.send("DELETE", &self.url(pid, false), &[], None).await {
+            Ok(r) if r.status().is_success() || r.status() == StatusCode::NOT_FOUND => {}
+            Ok(r) => tracing::warn!(
+                pid,
+                status = r.status().as_u16(),
+                "webdav: the server does not remove a temporary file or folder of Bunko's"
+            ),
+            Err(e) => tracing::debug!(pid, %e, "webdav: could not remove a staging file"),
         }
     }
 

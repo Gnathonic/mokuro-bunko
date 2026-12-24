@@ -604,6 +604,9 @@ async fn a_put_longer_than_the_room_above_the_floor_is_507_before_its_body() {
 async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
     let fake = fake_library(FakeBackend::onedrive_like());
     fake.reader_put(&format!("{ROOT}/Series/Who?.mokuro"), b"{}");
+    for listed in ["Series/Why?.cbz", "Listed?/Who?.cbz", "From/Who?.cbz"] {
+        fake.reader_put(&format!("{ROOT}/{listed}"), b"listed");
+    }
     fake.refuse_in_new_names("?");
     let server = Server::start(&fake, no_lease).await;
     server.idle().await;
@@ -630,6 +633,28 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
                 .dav(method, "/mokuro-reader/Series/Vol%201.cbz", &headers, None)
                 .await,
         );
+    }
+    // Onto a listed entry of such a name: that one is not removed for a refusal.
+    for (method, from, onto) in [
+        ("COPY", "Series/Vol%201.cbz", "Series/Why%3F.cbz"),
+        ("MOVE", "Series/Vol%201.cbz", "Series/Why%3F.cbz"),
+        ("MOVE", "Series/", "Listed%3F/"),
+        ("COPY", "From/", "Listed%3F/"),
+    ] {
+        let dest = format!("{}/mokuro-reader/{onto}", server.url);
+        let headers = [("destination", dest.as_str()), ("overwrite", "T")];
+        refused(
+            server
+                .dav(method, &format!("/mokuro-reader/{from}"), &headers, None)
+                .await,
+        );
+        assert!(
+            cloud(&fake, "Series/Vol 1.cbz").is_some(),
+            "{method} {onto}"
+        );
+        for kept in ["Series/Why?.cbz", "Listed?/Who?.cbz"] {
+            assert!(cloud(&fake, kept).is_some(), "{method} {onto}: {kept}");
+        }
     }
     let entries = fake.node_at(&format!("{ROOT}/Series/Copy?.cbz"));
     assert!(entries.is_none() && cloud(&fake, "Series/Vol 1.cbz").is_some());

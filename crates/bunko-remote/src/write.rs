@@ -21,7 +21,7 @@ use crate::index::RelPath;
 use crate::names::{
     ROOT_QUEUE_FILE, SERIES_QUEUE_FILE, fold, is_reserved_name, is_series_queue_path,
 };
-use crate::outbox::{BARRIER, Op, OpKind, OpState};
+use crate::outbox::{BARRIER, Op, OpKind, OpState, unattended};
 use crate::state::{ConflictRow, random_id};
 use crate::status::MARKER_NAME;
 use crate::store::{Core, RemoteStore, berr_to_io};
@@ -259,8 +259,17 @@ impl<B: Backend> RemoteStore<B> {
         if self.core.index.lock().lookup(rel).is_some() {
             return Ok(());
         }
+        self.check_name_anew(rel)
+    }
+
+    /// [`Self::check_new_name`], whatever is listed at `rel` now: another entry is about
+    /// to get this name, and the one that has it goes first.
+    ///
+    /// Nothing is asked while this Bunko does not hold the library (§9.2): on WebDAV the
+    /// answer takes a few files in it. The write is refused for that when it is made.
+    pub(crate) fn check_name_anew(&self, rel: &RelPath) -> io::Result<()> {
         let segs = rel.segments();
-        let Some(name) = segs.last() else {
+        let Some(name) = segs.last().filter(|_| self.core.fence_open()) else {
             return Ok(());
         };
         self.block_on(
@@ -465,8 +474,9 @@ impl<B: Backend> RemoteStore<B> {
             return Err(kind_err(io::ErrorKind::IsADirectory, dest, "a folder"));
         }
         // A Deferred write is asked about when it is sent: its writer may run in an async
-        // task, and must not wait for the provider.
-        if w.durability == Durability::Sync && existing.is_none() {
+        // task, and must not wait for the provider. So is a Sync one no person waits for:
+        // a refusal is then noted (`Core::give_up`).
+        if w.durability == Durability::Sync && existing.is_none() && !unattended(&w.origin) {
             self.check_new_name(&rel)?;
         }
         // The bytes: a staging file of this store, or a local file elsewhere.
@@ -631,9 +641,10 @@ impl<B: Backend> RemoteStore<B> {
                 "a folder cannot move into itself",
             ));
         }
-        // A move to another folder keeps the name, and with it the right to it.
+        // A move to another folder keeps the name, and with it the right to it. Any other
+        // is asked about, also where an entry is listed under it: that one goes first.
         if frel.segments().last() != trel.segments().last() {
-            self.check_new_name(&trel)?;
+            self.check_name_anew(&trel)?;
         }
         let deadline = std::time::Instant::now() + BARRIER;
         let src = loop {
