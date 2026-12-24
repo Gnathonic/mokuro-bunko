@@ -771,20 +771,26 @@ fn wizard_signs_out_offline_and_resumes_only_on_the_original_library() {
 #[test]
 fn an_export_names_the_places_windows_could_not() {
     bunko_core::local_names::use_windows_rules();
-    let c = open_cloud();
-    c.fake.throttle_for(Duration::from_secs(120));
-    c.publish("Series/Who?.mokuro", b"{}");
-    let report = c.control.disconnect(&DisconnectMode::Export).unwrap();
-    let out = report.export_dir.unwrap();
-    let index: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("index.json")).unwrap()).unwrap();
-    let op = index[0]["op"].as_u64().expect("the file names its op");
-    let file = format!("{op}-Series__Who_.mokuro");
-    assert_eq!(
-        index,
-        json!([{"file": file, "dest": "Series/Who?.mokuro", "op": op}])
-    );
-    assert_eq!(std::fs::read(out.join(&file)).unwrap(), b"{}");
+    for (name, flat) in [
+        ("Who?", "Who_"),
+        ("Re:Zero 1", "Re_Zero 1"),
+        ("Ranma 1␛／2", "Ranma 1␛／2"),
+    ] {
+        let c = open_cloud();
+        c.fake.throttle_for(Duration::from_secs(120));
+        c.publish(&format!("Series/{name}.mokuro"), b"{}");
+        let report = c.control.disconnect(&DisconnectMode::Export).unwrap();
+        let out = report.export_dir.unwrap();
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("index.json")).unwrap()).unwrap();
+        let op = index[0]["op"].as_u64().expect("the file names its op");
+        let file = format!("{op}-Series__{flat}.mokuro");
+        assert_eq!(
+            index,
+            json!([{"file": file, "dest": format!("Series/{name}.mokuro"), "op": op}])
+        );
+        assert_eq!(std::fs::read(out.join(&file)).unwrap(), b"{}");
+    }
 }
 
 /// Wait: results still owed are counted and nothing happens; Export copies them into

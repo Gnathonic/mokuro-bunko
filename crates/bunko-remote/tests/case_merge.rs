@@ -2969,6 +2969,710 @@ fn a_folder_that_was_filled_since_the_click_stays() {
     }
 }
 
+// ---- a folder with something in it that no listing shows ----------------------------
+
+const HOUR_MS: i64 = 3_600_000;
+
+impl T {
+    /// Nothing happens although the scopes are planned again and again.
+    fn settled(&self, name: &str) {
+        self.wait_closed();
+        let seen = || (self.s().recent_merges().len(), self.blocked().len());
+        let before = seen();
+        for _ in 0..3 {
+            std::thread::sleep(QUIET);
+            self.s().expire_merge_memos();
+        }
+        std::thread::sleep(QUIET);
+        assert_eq!(seen(), before, "{name}: {:?}", self.s().recent_merges());
+    }
+
+    /// The names of the library folder as Bunko shows them, sorted.
+    fn shown(&self) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(&self.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The storage's next `times` answers about what is in a folder say nothing about it.
+    fn describes_nothing(&self, times: usize) {
+        let (fake, n) = (Arc::downgrade(&self.fake), AtomicUsize::new(0));
+        self.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == FakeOp::Contents
+                && n.fetch_add(1, Ordering::SeqCst) < times
+                && let Some(f) = fake.upgrade()
+            {
+                f.fail_next(op, BErr::Fatal("not described".into()));
+            }
+        })));
+    }
+
+    fn nothing_removed(&self, name: &str) {
+        assert_eq!(self.fake.trashed_log(), Vec::<String>::new(), "{name}");
+        assert_eq!(self.fake.deleted_log(), Vec::<String>::new(), "{name}");
+    }
+}
+
+/// The emptied folder still holds a file no listing shows: it is not removed. It gets a name
+/// of its own, with the file in it, and the series has one spelling.
+#[test]
+fn a_folder_with_an_unlisted_file_is_set_aside() {
+    for (name, make) in all_profiles() {
+        // With something to move first, and with nothing else in it at all.
+        for more in [true, false] {
+            let fake = make();
+            let mut files: Vec<(&str, &[u8])> = vec![("Kingdom/v1.cbz", b"one"), ("kingdom/", b"")];
+            if more {
+                files.push(("kingdom/v2.cbz", b"two"));
+            }
+            let t = T::new(fake, &files);
+            t.fake
+                .reader_put_sealed(&format!("{FOLDER}/kingdom/v3.cbz"), b"unseen");
+            t.steady();
+            t.policy();
+            t.wait_merges(1);
+            let case = format!("{name}, more {more}");
+            assert!(t.at("kingdom").is_none(), "{case}");
+            assert_eq!(
+                t.bytes("kingdom (not merged)/v3.cbz").as_deref(),
+                Some(&b"unseen"[..]),
+                "{case}"
+            );
+            t.nothing_removed(&case);
+            assert_eq!(t.shown(), ["Kingdom", "kingdom (not merged)"], "{case}");
+            assert_eq!(
+                fs::is_file(t.abs("Kingdom/v2.cbz")),
+                more,
+                "{case}: the rest moved in"
+            );
+            let m = &t.s().recent_merges()[0];
+            assert_eq!(
+                (m.moved, m.trashed, m.blocked),
+                (1 + u64::from(more), 0, 0),
+                "{case}: a rename counts as a move"
+            );
+            assert!(t.blocked().is_empty(), "{case}");
+            t.sync_feed();
+            t.settled(&case);
+            assert_eq!(t.s().health(), Health::Online, "{case}");
+        }
+    }
+}
+
+/// The same one level down: the folder below is set aside, then moves into the winner with
+/// what is in it, and the emptied losing folder goes.
+#[test]
+fn a_subfolder_with_an_unlisted_file_moves_in_under_a_name_of_its_own() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/extras/a.jpg", b"a"),
+                ("kingdom/Extras/b.jpg", b"b"),
+            ],
+        );
+        t.fake
+            .reader_put_sealed(&format!("{FOLDER}/kingdom/Extras/c.jpg"), b"unseen");
+        t.steady();
+        t.policy();
+        wait_until(&format!("{name}: merged"), || t.at("kingdom").is_none());
+        t.wait_closed();
+        assert_eq!(
+            t.names("Kingdom"),
+            ["Extras (not merged)", "extras"],
+            "{name}"
+        );
+        assert_eq!(t.names("Kingdom/extras"), ["a.jpg", "b.jpg"], "{name}");
+        assert_eq!(
+            t.bytes("Kingdom/Extras (not merged)/c.jpg").as_deref(),
+            Some(&b"unseen"[..]),
+            "{name}"
+        );
+        t.sync_feed();
+        t.settled(name);
+    }
+}
+
+/// The folder that stays is the one that looks empty: it stays as it is.
+#[test]
+fn a_winner_that_looks_empty_takes_the_other_ones_files() {
+    for (name, make) in all_profiles() {
+        let t = T::new(make(), &[("Kingdom/", b""), ("kingdom/v1.cbz", b"one")]);
+        t.fake
+            .reader_put_sealed(&format!("{FOLDER}/Kingdom/v3.cbz"), b"unseen");
+        t.steady();
+        t.policy();
+        t.wait_merges(1);
+        assert_eq!(t.shown(), ["Kingdom"], "{name}");
+        assert_eq!(t.names("Kingdom"), ["v1.cbz"], "{name}");
+        assert!(t.bytes("Kingdom/v3.cbz").is_some(), "{name}");
+        assert!(t.at("kingdom").is_none(), "{name}: it was empty");
+    }
+}
+
+/// A name that is taken in any capital letters is not used, and a folder that was set aside
+/// before does not get the ending twice.
+#[test]
+fn a_set_aside_folder_takes_a_free_name() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("KINGDOM (Not Merged)/v9.cbz", b"nine"),
+                ("Kingdom/v1.cbz", b"one"),
+                ("kingdom/", b""),
+                ("Saga (not merged)/v1.cbz", b"s"),
+                ("saga (not merged)/", b""),
+            ],
+        );
+        for dir in ["kingdom", "saga (not merged)"] {
+            t.fake
+                .reader_put_sealed(&format!("{FOLDER}/{dir}/v3.cbz"), b"unseen");
+        }
+        t.steady();
+        t.policy();
+        t.wait_merges(2);
+        assert_eq!(
+            t.shown(),
+            [
+                "KINGDOM (Not Merged)",
+                "Kingdom",
+                "Saga (not merged)",
+                "kingdom (not merged 2)",
+                "saga (not merged 2)",
+            ],
+            "{name}"
+        );
+        t.nothing_removed(name);
+    }
+}
+
+/// A stop before or right after the rename: the next start ends in the same state.
+#[test]
+fn a_stop_while_a_folder_is_set_aside_ends_the_same() {
+    for (name, make) in all_profiles() {
+        for at in ["MERGE_ASIDE", "MERGE_ASIDE_DONE"] {
+            let case = format!("{name}, {at}");
+            let mut t = T::new(
+                make(),
+                &[("Kingdom/v1.cbz", b"one"), ("kingdom/v2.cbz", b"two")],
+            );
+            t.fake
+                .reader_put_sealed(&format!("{FOLDER}/kingdom/v3.cbz"), b"unseen");
+            t.steady();
+            t.s().set_failpoint(Some(Arc::new(move |p: &str| p == at)));
+            t.policy();
+            wait_until("the crash", || t.s().crashed());
+            t.stop();
+            t.start();
+            t.steady();
+            t.policy();
+            t.wait_merges(1);
+            assert_eq!(t.shown(), ["Kingdom", "kingdom (not merged)"], "{case}");
+            assert_eq!(t.names("Kingdom"), ["v1.cbz", "v2.cbz"], "{case}");
+            assert!(t.at("kingdom").is_none(), "{case}");
+            assert!(t.bytes("kingdom (not merged)/v3.cbz").is_some(), "{case}");
+            t.nothing_removed(&case);
+        }
+    }
+}
+
+/// A storage that does not rename the folder: it stays as it is, one entry says why and
+/// offers no copy to remove, and the merge is not journaled again until something changes.
+/// Then it is set aside, and the entry goes.
+#[test]
+fn a_folder_the_storage_does_not_rename_stays() {
+    for (name, make) in all_profiles() {
+        for e in [
+            BErr::InvalidName,
+            BErr::Fatal("no".into()),
+            BErr::Transient("the server refuses access (403)".into()),
+        ] {
+            let case = format!("{name}, {e}");
+            let t = T::new(make(), &[("Kingdom/v1.cbz", b"one"), ("kingdom/", b"")]);
+            t.fake
+                .reader_put_sealed(&format!("{FOLDER}/kingdom/v3.cbz"), b"unseen");
+            t.steady();
+            // The rename is the only change this merge asks for.
+            let refusing = Arc::new(AtomicBool::new(true));
+            let (r2, fake, e2) = (refusing.clone(), Arc::downgrade(&t.fake), e.clone());
+            t.fake.set_call_hook(Some(Arc::new(move |op| {
+                if op == FakeOp::Update
+                    && r2.load(Ordering::SeqCst)
+                    && let Some(f) = fake.upgrade()
+                {
+                    f.fail_next(op, e2.clone());
+                }
+            })));
+            t.policy();
+            t.wait_merges(1);
+            assert_eq!(t.shown(), ["Kingdom", "kingdom"], "{case}");
+            assert!(t.bytes("kingdom/v3.cbz").is_some(), "{case}");
+            t.nothing_removed(&case);
+            let rows = t.blocked();
+            assert_eq!(rows.len(), 1, "{case}: {rows:?}");
+            assert_eq!(rows[0].path, "kingdom", "{case}");
+            assert!(
+                rows[0].this.is_empty() && rows[0].that.is_empty(),
+                "{case}: {rows:?}"
+            );
+            assert_eq!(
+                t.s()
+                    .resolve_conflict(rows[0].id, ResolveChoice::KeepThat)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{case}"
+            );
+            if matches!(e, BErr::Transient(_)) {
+                t.settled(&case); // that merge waited for a later pass first
+            }
+            assert_eq!(t.s().recent_merges().len(), 1, "{case}");
+            // Another file arrives, and the storage renames again.
+            refusing.store(false, Ordering::SeqCst);
+            t.reader_put("kingdom/v2.cbz", b"two");
+            t.sync_feed();
+            t.wait_merges(2);
+            assert_eq!(t.shown(), ["Kingdom", "kingdom (not merged)"], "{case}");
+            wait_until(&format!("{case}: the entry goes"), || {
+                t.blocked().is_empty()
+            });
+        }
+    }
+}
+
+/// The same one level down, where the folder and its counterpart have two parents: the entry
+/// stands as long as the folder does, and goes with the other spelling of the parent.
+#[test]
+fn a_subfolder_the_storage_does_not_rename_keeps_its_entry() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/v1.cbz", b"one"),
+                ("Kingdom/extras/", b""),
+                ("kingdom/Extras/", b""),
+            ],
+        );
+        t.fake
+            .reader_put_sealed(&format!("{FOLDER}/kingdom/Extras/c.jpg"), b"unseen");
+        t.steady();
+        let fake = Arc::downgrade(&t.fake);
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == FakeOp::Update
+                && let Some(f) = fake.upgrade()
+            {
+                f.fail_next(op, BErr::InvalidName);
+            }
+        })));
+        t.policy();
+        wait_until(&format!("{name}: the entry"), || !t.blocked().is_empty());
+        t.settled(name);
+        let rows = t.blocked();
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0].path, "kingdom/Extras", "{name}");
+        assert!(t.bytes("kingdom/Extras/c.jpg").is_some(), "{name}");
+        t.nothing_removed(name);
+        t.reader_rename("Kingdom", "Another");
+        t.sync_feed();
+        t.s().expire_merge_memos();
+        wait_until(&format!("{name}: the entry goes"), || {
+            t.blocked().is_empty()
+        });
+    }
+}
+
+/// `kingdom` was made again after each merge into `Kingdom` until an entry with both as the
+/// copies to choose from came of it. It holds `r5.jpg`.
+fn made_again_and_again(make: fn() -> FakeBackend) -> T {
+    let t = T::new(
+        make(),
+        &[("Kingdom/v1.cbz", b"one"), ("kingdom/r1.jpg", b"r")],
+    );
+    t.steady();
+    t.policy();
+    t.wait_merges(1);
+    for i in 2..=5 {
+        t.reader_put(&format!("kingdom/r{i}.jpg"), b"r");
+        t.sync_feed();
+        if i <= 4 {
+            t.wait_merges(i);
+        }
+    }
+    wait_until("the guard", || !t.blocked().is_empty());
+    t
+}
+
+/// "Keep that copy" on two folders, on a storage that deletes for good: refused while the
+/// other one holds something Bunko cannot list or does not show yet, at the click and again
+/// when its turn comes. With a bin it goes there, with everything in it.
+#[test]
+fn a_chosen_copy_does_not_remove_a_folder_with_something_unseen_in_it() {
+    for (name, make) in all_profiles() {
+        let t = made_again_and_again(make);
+        let sealed = || {
+            t.fake
+                .reader_put_sealed(&format!("{FOLDER}/kingdom/extras/v3.cbz"), b"unseen")
+        };
+        let keep = || {
+            t.s()
+                .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThat)
+        };
+        sealed();
+        t.sync_feed();
+        if !t.fake.caps().trash_is_final {
+            keep().unwrap();
+            wait_until(&format!("{name}: gone"), || t.at("kingdom").is_none());
+            continue;
+        }
+        let refused = |what: &str| {
+            let e = keep().expect_err(what);
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::DirectoryNotEmpty,
+                "{name}, {what}: {e}"
+            );
+            assert_eq!(t.blocked().len(), 1, "{name}, {what}: the entry stays");
+        };
+        refused("cannot be listed");
+        t.reader_delete("kingdom/extras/v3.cbz");
+        t.reader_put("kingdom/v4.cbz", b"new");
+        refused("not shown yet");
+        wait_until(&format!("{name}: shown"), || {
+            fs::is_file(t.abs("kingdom/v4.cbz"))
+        });
+
+        // Nothing at the click, and something when its turn comes.
+        t.hold_at_trash(0);
+        keep().unwrap();
+        t.wait_held();
+        sealed();
+        t.go_on();
+        t.wait_closed();
+        for rel in ["r5.jpg", "v4.cbz", "extras/v3.cbz"] {
+            assert!(
+                t.bytes(&format!("kingdom/{rel}")).is_some(),
+                "{name}: {rel}"
+            );
+        }
+        wait_until(&format!("{name}: the entry is back"), || {
+            t.sync_feed();
+            !t.blocked().is_empty()
+        });
+        t.reader_delete("kingdom/extras/v3.cbz");
+        t.sync_feed();
+        keep().unwrap();
+        wait_until(&format!("{name}: gone"), || t.at("kingdom").is_none());
+        assert_eq!(t.bytes("Kingdom/v1.cbz").unwrap(), b"one", "{name}");
+    }
+}
+
+/// An entry with two copies to choose from is there when the storage does not rename the
+/// folder either: it says that from then on, and offers no copy to remove any more.
+#[test]
+fn an_entry_with_copies_gives_way_to_one_about_the_folder_that_stays() {
+    for (name, make) in profiles().into_iter().step_by(2) {
+        let mut t = made_again_and_again(make);
+        let first = t.blocked().remove(0);
+        assert!(!first.this.is_empty() && !first.that.is_empty(), "{name}");
+        t.fake
+            .reader_put_sealed(&format!("{FOLDER}/kingdom/v3.cbz"), b"unseen");
+        t.stop();
+        // A day later the folder is merged again.
+        t.db()
+            .execute("UPDATE merge_group SET created_at = 0", [])
+            .unwrap();
+        let fake = Arc::downgrade(&t.fake);
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == FakeOp::Contents
+                && let Some(f) = fake.upgrade()
+                && f.node_at(&format!("{FOLDER}/kingdom/r5.jpg")).is_none()
+            {
+                f.fail_next(FakeOp::Update, BErr::InvalidName);
+            }
+        })));
+        t.start();
+        t.steady();
+        t.policy();
+        wait_until(&format!("{name}: the other entry"), || {
+            t.blocked()
+                .iter()
+                .any(|c| c.detail.contains("did not rename it"))
+        });
+        let rows = t.blocked();
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!((rows[0].id, rows[0].path.as_str()), (first.id, "kingdom"));
+        assert!(
+            rows[0].this.is_empty() && rows[0].that.is_empty(),
+            "{name}: {rows:?}"
+        );
+        assert!(t.bytes("kingdom/v3.cbz").is_some(), "{name}");
+        // One that moved the file, one that only finds the folder as it is.
+        t.wait_merges(6);
+        t.settled(name);
+    }
+}
+
+/// A storage that gives no usable answer about one of the two folders, pass after pass: one
+/// entry says why they are not merged and offers no copy to remove. A single failure makes
+/// none. Once there is an answer the folders are merged and the entry goes, as it does when
+/// the other folder is gone.
+#[test]
+fn folders_the_storage_does_not_describe_get_one_entry() {
+    let twins = |make: fn() -> FakeBackend| {
+        let t = T::new(make(), &[("Kingdom/v1.cbz", b"one"), ("kingdom/", b"")]);
+        ("kingdom", t)
+    };
+    let duplicates = |make: fn() -> FakeBackend| {
+        let t = T::new(make(), &[("Kingdom/v1.cbz", b"one")]);
+        let root = t.fake.node_at(FOLDER).unwrap().pid;
+        t.fake.reader_mkdir_in(&root, "Kingdom");
+        t.steady();
+        t.sync_feed();
+        ("Kingdom", t)
+    };
+    for (what, (at, t)) in [
+        ("webdav_plain", twins(FakeBackend::webdav_plain)),
+        ("drive_like", twins(FakeBackend::drive_like)),
+        ("duplicates", duplicates(FakeBackend::drive_like)),
+    ] {
+        t.steady();
+        t.describes_nothing(usize::MAX);
+        t.policy();
+        wait_until(&format!("{what}: the entry"), || !t.blocked().is_empty());
+        let asked = t.fake.calls(FakeOp::Contents);
+        wait_until("more tries", || t.fake.calls(FakeOp::Contents) > asked + 5);
+        let rows = t.blocked();
+        assert_eq!(rows.len(), 1, "{what}: {rows:?}");
+        assert_eq!(rows[0].path, at, "{what}");
+        assert!(rows[0].detail.contains("not described"), "{what}: {rows:?}");
+        assert!(
+            rows[0].this.is_empty() && rows[0].that.is_empty(),
+            "{what}: {rows:?}"
+        );
+        assert!(t.s().recent_merges().is_empty(), "{what}");
+        t.nothing_removed(what);
+        // The storage answers again.
+        t.fake.set_call_hook(None);
+        t.wait_merges(1);
+        wait_until(&format!("{what}: the entry goes"), || {
+            t.blocked().is_empty()
+        });
+        assert_eq!(t.names(""), ["Kingdom"], "{what}");
+        assert_eq!(t.bytes("Kingdom/v1.cbz").unwrap(), b"one", "{what}");
+    }
+
+    // One failure is no reason for an entry.
+    let (_, t) = twins(FakeBackend::webdav_plain);
+    t.steady();
+    t.describes_nothing(1);
+    t.policy();
+    t.wait_merges(1);
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+
+    // The other folder goes while the entry stands.
+    let (_, t) = twins(FakeBackend::webdav_plain);
+    t.steady();
+    t.describes_nothing(usize::MAX);
+    t.policy();
+    wait_until("the entry", || !t.blocked().is_empty());
+    t.reader_rename("Kingdom", "Another");
+    t.sync_feed();
+    wait_until("the entry goes", || t.blocked().is_empty());
+    assert_eq!(t.names(""), ["Another", "kingdom"]);
+}
+
+/// A file arrives in the emptied folder after the merge saw it empty: the last question
+/// before the folder goes finds it. One Bunko lists is merged, another one keeps its folder.
+#[test]
+fn a_file_that_arrives_before_the_last_look_is_kept() {
+    for (name, make) in all_profiles() {
+        for sealed in [false, true] {
+            let case = format!("{name}, sealed {sealed}");
+            let t = T::new(
+                make(),
+                &[("Kingdom/v1.cbz", b"one"), ("kingdom/v2.cbz", b"two")],
+            );
+            t.steady();
+            let once = AtomicBool::new(false);
+            let fake = Arc::downgrade(&t.fake);
+            t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                if p == "MERGE_TRASH"
+                    && !once.swap(true, Ordering::SeqCst)
+                    && let Some(f) = fake.upgrade()
+                {
+                    let path = format!("{FOLDER}/kingdom/v3.cbz");
+                    if sealed {
+                        f.reader_put_sealed(&path, b"late");
+                    } else {
+                        f.reader_put(&path, b"late");
+                    }
+                }
+                false
+            })));
+            t.policy();
+            let now = if sealed {
+                "kingdom (not merged)/v3.cbz"
+            } else {
+                "Kingdom/v3.cbz"
+            };
+            wait_until(&format!("{case}: the late file at {now}"), || {
+                t.s().feed().poll_now();
+                t.bytes(now).as_deref() == Some(b"late")
+            });
+            wait_until(&case, || t.at("kingdom").is_none());
+        }
+    }
+}
+
+/// A leftover that is old enough goes with the emptied folder. A younger one makes the
+/// folder wait, without a merge record for it. The stop of a case rename, which can be the
+/// only name a file has, is no leftover, nor is one whose time says nothing.
+#[test]
+fn only_old_leftovers_go_with_a_folder() {
+    let hours = |h: i64| -h * HOUR_MS;
+    let staged = ".v1.cbz.bunko-1f.tmp";
+    for (name, make) in all_profiles() {
+        let mut dirs = Vec::new();
+        for (i, (file, age, end)) in [
+            (staged, Some(hours(25)), "gone"),
+            (staged, Some(hours(23)), "waits"),
+            (staged, None, "aside"),
+            (staged, Some(hours(-48)), "aside"),
+            ("v1.cbz.crswap", Some(hours(1)), "gone"),
+            ("v1.cbz.crswap", Some(-300_000), "waits"),
+            (".bunko-case-1f.tmp", Some(hours(1000)), "aside"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            dirs.push((format!("s{i}"), file, age, end));
+        }
+        let mut files: Vec<(String, &[u8])> = Vec::new();
+        for (dir, ..) in &dirs {
+            files.push((format!("{}/v1.cbz", dir.to_uppercase()), b"one"));
+            files.push((format!("{dir}/"), b""));
+        }
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        let t = T::new(make(), &files);
+        let mut young = Vec::new();
+        for (dir, file, age, end) in &dirs {
+            let pid = t
+                .fake
+                .reader_put_sealed(&format!("{FOLDER}/{dir}/{file}"), b"half");
+            let now = t.fake.now_ms();
+            t.fake.set_times(&pid, now, age.map_or(0, |a| now + a));
+            if *end == "waits" {
+                young.push((dir.clone(), pid));
+            }
+        }
+        t.steady();
+        t.policy();
+        t.wait_merges(5);
+        t.settled(name);
+        assert_eq!(t.s().recent_merges().len(), 5, "{name}");
+        for (dir, file, _, end) in &dirs {
+            let aside = format!("{dir} (not merged)/{file}");
+            assert_eq!(
+                (t.at(dir).is_some(), t.at(&aside).is_some()),
+                (*end == "waits", *end == "aside"),
+                "{name}: {dir}, {file}, {end}"
+            );
+        }
+        // A day later.
+        for (dir, pid) in young {
+            t.fake.set_times(&pid, 1, t.fake.now_ms() + hours(25));
+            t.s().expire_merge_memos();
+            wait_until(&format!("{name}: {dir} goes"), || t.at(&dir).is_none());
+        }
+    }
+}
+
+/// No answer that says what is in the emptied folder is no proof that it is empty: nothing
+/// is removed, the merge ends all the same, and a later pass asks again.
+#[test]
+fn a_folder_the_storage_does_not_describe_stays() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[("Kingdom/v1.cbz", b"one"), ("kingdom/v2.cbz", b"two")],
+        );
+        t.steady();
+        let unclear = Arc::new(AtomicBool::new(true));
+        let (u2, fake) = (unclear.clone(), Arc::downgrade(&t.fake));
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == FakeOp::Contents
+                && u2.load(Ordering::SeqCst)
+                && let Some(f) = fake.upgrade()
+            {
+                f.fail_next(op, BErr::Fatal("not described".into()));
+            }
+        })));
+        t.policy();
+        t.wait_merges(1);
+        std::thread::sleep(QUIET);
+        assert_eq!(t.names("Kingdom"), ["v1.cbz", "v2.cbz"], "{name}");
+        assert!(t.at("kingdom").is_some(), "{name}");
+        t.nothing_removed(name);
+        unclear.store(false, Ordering::SeqCst);
+        wait_until(&format!("{name}: the folder goes"), || {
+            t.at("kingdom").is_none()
+        });
+    }
+}
+
+/// What a file manager writes into every folder by itself does not keep two folders apart:
+/// the one of the folder that stays is kept.
+#[test]
+fn files_of_a_file_manager_do_not_block_a_merge() {
+    for (name, make) in all_profiles() {
+        let t = T::new(
+            make(),
+            &[
+                ("Kingdom/v1.cbz", b"one"),
+                ("Kingdom/.DS_Store", b"stays"),
+                ("Kingdom/Thumbs.db", b"stays"),
+                ("kingdom/v2.cbz", b"two"),
+                ("kingdom/.DS_Store", b"other"),
+                ("kingdom/thumbs.db", b"other"),
+                ("kingdom/desktop.ini", b"only"),
+            ],
+        );
+        t.steady();
+        t.policy();
+        t.wait_merges(1);
+        assert!(t.at("kingdom").is_none(), "{name}: {:?}", t.blocked());
+        assert_eq!(
+            t.names("Kingdom"),
+            [".DS_Store", "Thumbs.db", "desktop.ini", "v1.cbz", "v2.cbz"],
+            "{name}"
+        );
+        assert_eq!(t.bytes("Kingdom/.DS_Store").unwrap(), b"stays", "{name}");
+        assert!(t.blocked().is_empty(), "{name}");
+    }
+}
+
+/// A folder is not removed for a file while something is in it that no listing shows.
+#[test]
+fn a_folder_with_an_unlisted_file_is_not_removed_for_a_file() {
+    for (name, make) in all_profiles() {
+        let files: [(&str, &[u8]); 2] = [("Kingdom/Extras/", b""), ("kingdom/extras", b"a file")];
+        let t = file_against_folder(make, &files, None);
+        t.fake
+            .reader_put_sealed(&format!("{FOLDER}/Kingdom/Extras/a.jpg"), b"unseen");
+        let e = t
+            .s()
+            .resolve_conflict(t.blocked()[0].id, ResolveChoice::KeepThis)
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{name}");
+        assert!(t.bytes("Kingdom/Extras/a.jpg").is_some(), "{name}");
+        t.nothing_removed(name);
+    }
+}
+
 /// [`all_profiles`] whose id is the path: a folder can take the id of a file that went,
 /// and the other way round.
 fn path_id_profiles() -> Vec<Profile> {

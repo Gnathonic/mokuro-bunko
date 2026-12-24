@@ -217,6 +217,9 @@ async fn an_unocrd_cloud_volume_is_ocrd_and_everything_lands_in_the_cloud() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("storage");
     let fake = fake_library();
+    // A folder whose name no path can hold gets its files too.
+    let ranma = fake.reader_mkdir_in(&fake.node_at(ROOT).unwrap().pid, "Ranma 1/2");
+    fake.reader_put_in(&ranma.pid, "Ranma 1/2 v1.cbz", &cbz(2));
     let server = Server::start(&base, &fake, Some(quick), |_| {}).await;
     let store = server.store();
 
@@ -270,6 +273,18 @@ async fn an_unocrd_cloud_volume_is_ocrd_and_everything_lands_in_the_cloud() {
         ".mokuro-series-queue.json",
     ] {
         assert_eq!(copies(&fake, "Series", name).await, 1, "{name}");
+    }
+    for name in [
+        "Ranma 1/2 v1.mokuro",
+        "Ranma 1/2 v1.webp",
+        "series.json",
+        ".mokuro-series-queue.json",
+    ] {
+        let until = Instant::now() + Duration::from_secs(30);
+        while fake.find_named(&ranma.pid, name).await.unwrap().0.len() != 1 {
+            assert!(Instant::now() < until, "{name} is beside its volume");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     // Nothing on disk under the synthetic root.
     assert!(!server.services.core.layout.library().exists());

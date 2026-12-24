@@ -37,7 +37,7 @@ const ROOT: &str = "mokuro-reader";
 
 /// `(the archives the volume's uploader puts first, the crafted name, its canonical
 /// twin)`: every leak shape of the either-fold era.
-const CASES: [(&[&str], &str, &str); 16] = [
+const CASES: [(&[&str], &str, &str); 19] = [
     // A reserved-layer hider: refused beside its volume, handed up when listed first.
     (
         &["Q.edit.cbz"],
@@ -86,6 +86,22 @@ const CASES: [(&[&str], &str, &str); 16] = [
     (&["V.cbz"], "V.ed\u{200B}it.mokuro", "V.edit.mokuro"),
     (&["V.cbz"], "V.ed\u{131}t.mokuro", "V.edit.mokuro"),
     (&["X.cbz"], "X.cura\u{200B}ted.mokuro", "X.curated.mokuro"),
+    // A name with a `:` in it, and one that a cloud library shows with a mark.
+    (
+        &["Re:Zero 1.cbz"],
+        "RE:ZERO 1.ed\u{131}t.mokuro",
+        "Re:Zero 1.edit.mokuro",
+    ),
+    (
+        &["Ranma 1\u{241B}\u{FF0F}2.cbz"],
+        "RANMA 1\u{241B}\u{FF0F}2.curated.cbz",
+        "Ranma 1\u{241B}\u{FF0F}2.curated.cbz",
+    ),
+    (
+        &["Ranma 1\u{241B}\u{FF0F}2.cbz"],
+        "Ranma 1\u{200B}\u{241B}\u{FF0F}2.EDIT.mokuro",
+        "Ranma 1\u{241B}\u{FF0F}2.edit.mokuro",
+    ),
 ];
 
 /// A request path as a client sends it: spaces and every non-ASCII byte
@@ -385,6 +401,9 @@ async fn script(cloud: bool, archives: &[&str], target: &str) -> Vec<String> {
 async fn crafted_names_behave_as_their_fold(cloud: bool) {
     for (archives, crafted, canonical) in CASES {
         assert_eq!(fold_name(crafted), fold_name(canonical), "{crafted:?}");
+        if !cloud && cfg!(windows) && crafted.contains(':') {
+            continue; // no file on a Windows disk has this name
+        }
         let got = script(cloud, archives, crafted).await;
         let want = script(cloud, archives, canonical).await;
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
@@ -416,6 +435,59 @@ async fn crafted_names_behave_as_their_fold_on_a_local_library() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crafted_names_behave_as_their_fold_on_a_cloud_library() {
     crafted_names_behave_as_their_fold(true).await;
+}
+
+/// A name that is shown with a mark belongs to its account in every spelling of it, as a
+/// series and as a volume: a mark goes by the fold as well, so the spelling without it is
+/// no name Bunko shows (400).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_name_is_one_entry_in_every_spelling() {
+    let env = Env::new(true).await;
+    let put = async |user: &str, name: &str| {
+        let at = format!("/mokuro-reader/S/{name}");
+        let body = if name.ends_with(".cbz") {
+            cbz(1)
+        } else {
+            br#"{"pages":[]}"#.to_vec()
+        };
+        env.send(user, "PUT", &at, &[], body).await.0
+    };
+    for (owned, other) in [
+        ("D: Gray", "D\u{200B}: Gray"),
+        ("E: Gray", "\u{200B}E: Gray"),
+        ("K: Movie", "\u{212A}: Movie"),
+        ("S: Two", "\u{17F}: Two"),
+        ("I: One", "\u{131}: One"),
+    ] {
+        let shown = |name: &str| name.replace(':', "\u{241B}\u{FF1A}");
+        let mkcol = async |user: &str, name: &str| {
+            let at = format!("/mokuro-reader/{name}");
+            env.send(user, "MKCOL", &at, &[], vec![]).await.0
+        };
+        assert_eq!(mkcol("alice", &shown(owned)).await, 201, "{owned:?}");
+        assert_eq!(mkcol("bob", &shown(other)).await, 403, "{other:?}");
+        assert_eq!(mkcol("bob", other).await, 400, "{other:?}");
+        let vol = shown(owned);
+        assert_eq!(put("alice", &format!("{vol} 1.cbz")).await, 201);
+        for suffix in ["mokuro", "webp"] {
+            let name = format!("{} 1.{suffix}", shown(other));
+            assert_eq!(put("bob", &name).await, 403, "{name:?}");
+            let name = format!("{other} 1.{suffix}");
+            assert_eq!(put("bob", &name).await, 400, "{name:?}");
+        }
+    }
+    // A dot before the name changes nothing about its mark, so an upload can be staged.
+    for name in ["X\u{241B}\u{FF1A} 1.cbz", ".X\u{241B}\u{FF1A} 1.cbz"] {
+        assert_eq!(put("alice", name).await, 201, "{name:?}");
+        let to = format!(
+            "http://localhost:8080{}",
+            enc("/mokuro-reader/S/.Y\u{241B}\u{FF1A} 1.cbz")
+        );
+        let from = format!("/mokuro-reader/S/{name}");
+        let to = [("destination", to.as_str())];
+        let (status, _) = env.send("boss", "COPY", &from, &to, vec![]).await;
+        assert!(matches!(status, 201 | 204), "{name:?}: {status}");
+    }
 }
 
 /// The stateless hygiene refusal: a name whose volume-file suffix only its fold shows is

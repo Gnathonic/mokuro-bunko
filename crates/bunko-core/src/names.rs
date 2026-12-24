@@ -176,13 +176,13 @@ pub fn is_marker_name(name: &str) -> bool {
         .is_some_and(|stem| stem.starts_with(".mokuro-bunko"))
 }
 
-/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, with
-/// or without an extension and trailing dots or spaces, in any case. On Windows a path
-/// ending in one of these opens a device, so a remote entry with such a name is
-/// refused there. Names NTFS merely forbids (`<>"|?*`, a trailing dot) are allowed:
-/// they cannot alias another path, `?` is common in real titles, and where a cloud
-/// name becomes a file on the local disk it is written another way
-/// ([`crate::local_names`]).
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` (and `COM¹`-`COM³`,
+/// `LPT¹`-`LPT³`), `CONIN$`, `CONOUT$`, with or without an extension and trailing dots or
+/// spaces, in any case. On Windows a path ending in one of these opens a device, so a
+/// remote entry with such a name is refused there. Names NTFS merely forbids (`<>"|?*`, a
+/// trailing dot) are allowed: they cannot alias another path, `?` is common in real
+/// titles, and where a cloud name becomes a file on the local disk it is written another
+/// way ([`crate::local_names`]).
 pub fn is_windows_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
@@ -193,9 +193,10 @@ pub fn is_windows_device_name(name: &str) -> bool {
     matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || (upper.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.as_bytes()[3].is_ascii_digit())
+    ) || upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+        .is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
 }
 
 /// Stack-allocated buffer size for [`FoldKey::Ascii`] hashing.

@@ -515,3 +515,68 @@ async fn corrections_of_a_trashed_identical_copy_move_to_the_kept_one() {
         (200, b"{\"pages\":[]}".to_vec())
     );
 }
+
+/// A folder that holds a file no listing shows: a client's DELETE is answered with 409, and
+/// so is a MOVE or a COPY that would remove it first. Nothing is removed. After a merge the
+/// folder has a name of its own, and the series takes uploads at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_with_an_unlisted_file_is_not_deleted_for_a_client() {
+    for make in [FakeBackend::webdav_plain, FakeBackend::drive_like] {
+        let fake = Arc::new(make());
+        let last = bunko_remote::Backend::caps(&*fake).trash_is_final;
+        fake.reader_put(&format!("{ROOT}/Kingdom/Vol 1.cbz"), b"one");
+        fake.reader_put(&format!("{ROOT}/kingdom/Vol 2.cbz"), b"two");
+        fake.reader_put(&format!("{ROOT}/Saga/Vol 1.cbz"), b"one");
+        fake.reader_put(&format!("{ROOT}/Other/Vol 1.cbz"), b"other");
+        let unseen = [
+            "kingdom/Vol 3.cbz",
+            "Saga/extras/a.jpg",
+            "Looks empty/Vol 1.cbz",
+        ];
+        for rel in unseen {
+            fake.reader_put_sealed(&format!("{ROOT}/{rel}"), b"unseen");
+        }
+        let e = env(fake.clone()).await;
+        let send = async |method: &str, path: &str, to: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(format!("/mokuro-reader/{path}"))
+                .header("host", "localhost:8080")
+                .header("authorization", format!("Bearer {}", e.token));
+            if let Some(to) = to {
+                b = b
+                    .header("destination", format!("/mokuro-reader/{to}"))
+                    .header("overwrite", "T");
+            }
+            let req = b.body(Body::from("bytes")).unwrap();
+            e.app.clone().oneshot(req).await.unwrap().status().as_u16()
+        };
+        eventually("the merge", || {
+            fake.node_at(&format!("{ROOT}/kingdom")).is_none()
+        })
+        .await;
+        let mut full = vec!["Looks%20empty", "kingdom%20(not%20merged)"];
+        if last {
+            full.push("Saga");
+        }
+        for dir in full {
+            assert_eq!(send("DELETE", &format!("{dir}/"), None).await, 409, "{dir}");
+            // (A folder's COPY onto a folder replaces nothing: it writes into it.)
+            for (method, from) in [("MOVE", "Other/"), ("COPY", "Other/Vol%201.cbz")] {
+                let status = send(method, from, Some(&format!("{dir}/"))).await;
+                assert_eq!(status, 409, "{method} onto {dir}");
+            }
+        }
+        for rel in [
+            "kingdom (not merged)/Vol 3.cbz",
+            "Saga/Vol 1.cbz",
+            "Saga/extras/a.jpg",
+            "Looks empty/Vol 1.cbz",
+            "Other/Vol 1.cbz",
+        ] {
+            assert!(fake.node_at(&format!("{ROOT}/{rel}")).is_some(), "{rel}");
+        }
+        assert_eq!(send("PUT", "Kingdom/notes.txt", None).await, 201);
+        assert_eq!(send("DELETE", "Other/", None).await, 204);
+    }
+}

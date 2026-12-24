@@ -2805,6 +2805,82 @@ fn a_result_with_a_name_the_provider_refuses_backs_off() {
     assert_eq!(p.cloud_bytes("Series/Who? 1.mokuro"), edited.as_bytes());
 }
 
+/// The first OCR result of a volume the storage lists and would not take a new file for: the
+/// volume is not read with every scan either. Whether the storage says so when it is asked
+/// about the name or only when the file is made, and for whichever reason, there is one
+/// record, at most one entry, and no copy of the result left.
+#[test]
+fn a_volume_whose_first_result_is_refused_backs_off() {
+    use bunko_remote::BErr;
+    for (made, why) in [
+        (None, "invalid name"),
+        (Some(BErr::InvalidName), "invalid name"),
+        (Some(BErr::TooLarge), "too large"),
+    ] {
+        let asked = made.is_none();
+        let fake = Arc::new(FakeBackend::drive_like());
+        fake.reader_put(&format!("{ROOT}/Series/Re:Zero 1.cbz"), &cbz(3, 100));
+        if let Some(e) = made {
+            let f = Arc::downgrade(&fake);
+            fake.set_call_hook(Some(Arc::new(move |op| {
+                if op == bunko_remote::fake::FakeOp::Upload
+                    && let Some(f) = f.upgrade()
+                {
+                    f.fail_next(op, e.clone());
+                }
+            })));
+        } else {
+            fake.refuse_in_new_names(":");
+        }
+        let mut p = Played::start(
+            fake,
+            |c| {
+                c.lease = false;
+                c.retry_base = Duration::from_millis(1);
+            },
+            vec![primary()],
+            false,
+        );
+        let polls = 20;
+        for _ in 0..polls * 5 {
+            p.tick(p.sched.settings.poll_interval / 5.0);
+            assert!(p.remote.wait_outbox_idle(Duration::from_secs(20)));
+        }
+        // After 1, 4 and 16 polls, and once more where the first was handed over.
+        let runs = p.ran.len();
+        assert!(
+            (2..=5).contains(&runs),
+            "{why}, {asked}: {runs} runs in {polls} polls"
+        );
+        assert!(
+            p.sched.failures["Series/Re:Zero 1.cbz"]
+                .to_string()
+                .contains(why),
+            "{asked}: {:?}",
+            p.sched.failures
+        );
+        let conflicts = p.remote.conflicts();
+        assert_eq!(conflicts.len(), usize::from(!asked), "{conflicts:?}");
+        assert!(p.remote.outbox().is_empty(), "{:?}", p.remote.outbox());
+
+        // Once the storage takes the name, the next try lands, and nothing is left to say.
+        p.fake.refuse_in_new_names("");
+        p.fake.set_call_hook(None);
+        p.tick(3601.0);
+        for _ in 0..20 {
+            p.tick(1.0);
+        }
+        assert!(p.remote.wait_outbox_idle(Duration::from_secs(20)));
+        assert!(!p.cloud_bytes("Series/Re:Zero 1.mokuro").is_empty());
+        assert!(p.sched.failures.is_empty(), "{:?}", p.sched.failures);
+        assert!(
+            p.remote.conflicts().is_empty(),
+            "{:?}",
+            p.remote.conflicts()
+        );
+    }
+}
+
 /// The account may read the library and write nowhere: the marker is refused, so no
 /// result could ever land. New OCR work waits and the status says why; once the library
 /// takes writes, both end by themselves.

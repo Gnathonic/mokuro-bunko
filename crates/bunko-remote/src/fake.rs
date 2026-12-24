@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, UploadSource, UploadTarget,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 
 /// The fake server clock's value at construction (unix ms).
@@ -132,6 +132,7 @@ pub enum FakeOp {
     StartCursor,
     ListAll,
     ListDir,
+    Contents,
     FindNamed,
     Changes,
     WaitChange,
@@ -201,6 +202,8 @@ struct FNode {
     version: u64,
     cver: u64,
     trashed: bool,
+    /// No listing and no feed page shows it ([`FakeBackend::reader_put_sealed`]).
+    sealed: bool,
 }
 
 #[derive(Default)]
@@ -281,6 +284,7 @@ fn base_caps() -> BackendCaps {
         path_ids: false,
         duplicate_names: false,
         content_versions: true,
+        trash_is_final: false,
     }
 }
 
@@ -330,6 +334,7 @@ impl FakeBackend {
                 path_ids: true,
                 // A WebDAV host's ETag (or mtime and size) names no file's bytes.
                 content_versions: false,
+                trash_is_final: true,
                 ..base_caps()
             },
             ids: Ids::Path,
@@ -466,6 +471,7 @@ impl FakeBackend {
                 version: 0,
                 cver: 0,
                 trashed: false,
+                sealed: false,
             },
         );
         FakeBackend {
@@ -843,6 +849,21 @@ impl FakeBackend {
         out
     }
 
+    /// The reader puts a file at `path` that no client of this provider can list (one that
+    /// does not decrypt on MEGA, one a WebDAV server reports an error for): only
+    /// [`Backend::contents`] says that something is there. It moves and goes with its
+    /// folder like any other. Its name and time count there as a driver counts them.
+    pub fn reader_put_sealed(&self, path: &str, bytes: &[u8]) -> Pid {
+        let (parent, name) = split(path);
+        let now = self.now_ms();
+        let mut st = self.state.lock();
+        let dir = st.mkdir_p(&self.profile, parent, now);
+        let data = Bytes::copy_from_slice(bytes);
+        let pid = st.insert(&self.profile, &dir, name, false, data, now);
+        st.nodes.get_mut(&pid).expect("just made").sealed = true;
+        pid
+    }
+
     // ---- the reader, by pid (duplicate names) ------------------------------------
 
     /// The reader creates a new folder `name` in `parent`: always a new node (a
@@ -1087,8 +1108,10 @@ impl State {
     }
 
     fn log_upsert(&mut self, prof: &Profile, pid: &str) {
-        let n = self.rnode(prof, pid);
-        self.log.push(ChangeItem::Upsert(n));
+        if !self.nodes[pid].sealed {
+            let n = self.rnode(prof, pid);
+            self.log.push(ChangeItem::Upsert(n));
+        }
     }
 
     fn live(&self, pid: &str) -> Option<&FNode> {
@@ -1210,6 +1233,7 @@ impl State {
                 version: v,
                 cver: v,
                 trashed: false,
+                sealed: false,
             },
         );
         self.children
@@ -1600,7 +1624,7 @@ impl Backend for FakeBackend {
                 stack.extend(st.live_children(r).into_iter().rev());
             }
             while let Some(p) = stack.pop() {
-                if st.unlisted.contains(&p) {
+                if st.unlisted.contains(&p) || st.nodes[&p].sealed {
                     continue;
                 }
                 stack.extend(st.live_children(&p).into_iter().rev());
@@ -1631,7 +1655,7 @@ impl Backend for FakeBackend {
             let mut v: Vec<RNode> = st
                 .live_children(dir)
                 .iter()
-                .filter(|_| !binned)
+                .filter(|c| !binned && !st.nodes[*c].sealed)
                 .map(|c| st.rnode(&self.profile, c))
                 .collect();
             for (_, p) in st.second_parents.iter().filter(|(d, _)| d == dir) {
@@ -1649,6 +1673,25 @@ impl Backend for FakeBackend {
         };
         nodes.into_iter().for_each(sink);
         Ok(())
+    }
+
+    /// Calls [`Backend::list_dir`] too (a call of its own in the counts).
+    async fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> Result<Unlisted, BErr> {
+        self.enter(FakeOp::Contents).await?;
+        self.list_dir(dir, sink).await?;
+        let st = self.state.lock();
+        let mut rest = Unlisted::default();
+        for c in st.live_children(dir) {
+            let n = &st.nodes[&c];
+            if n.sealed {
+                rest.file(&crate::names::nfc(&n.name), Some(n.mtime_ms), self.now_ms());
+            }
+        }
+        Ok(rest)
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {

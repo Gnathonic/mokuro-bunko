@@ -47,7 +47,8 @@
 //! (invalid name, too large, unsupported, fatal) ends a Sync op with its caller, who gets
 //! that error: its bytes go, and no conflict is noted unless only Bunko waited for it
 //! ([`unattended`]). A Deferred op is FAILED then: it keeps its bytes and records a
-//! `failed-op` conflict. An op whose staged bytes are gone can never be sent: a Status
+//! `failed-op` conflict. A result Bunko makes again (OCR, a cover) that the provider refused
+//! leaves only that conflict. An op whose staged bytes are gone can never be sent: a Status
 //! file's is dropped (its writer writes it again), any other is a `lost-write` conflict.
 //!
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
@@ -56,7 +57,7 @@
 //! sent, and the lease holder's series-file sink deletes the file itself. Files no row
 //! names go, unless a row could not be read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -521,6 +522,14 @@ fn rebase_pid(pid: &str, old: &str, new: &str) -> Option<String> {
             .filter(|rest| rest.starts_with('/'))
             .map(|rest| format!("{new}{rest}"))
     }
+}
+
+/// Why the folder `dir` was not removed ([`Core::holds_unseen`]).
+pub(crate) fn unseen_in(dir: &RelPath) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::DirectoryNotEmpty,
+        format!("{dir}: the folder holds something Bunko does not show, so it was not removed"),
+    )
 }
 
 // ---- persistence ------------------------------------------------------------------
@@ -1216,7 +1225,9 @@ impl<B: Backend> Core<B> {
     /// this run), gets `e` as it is, and the op goes with its bytes: that caller knows,
     /// and can write again. One that only Bunko waits for leaves a `failed-op` conflict,
     /// one per path: the same result is made and refused again each time its job runs.
-    /// Any other op is FAILED: it keeps its bytes and leaves a `failed-op` conflict.
+    /// So does a Deferred one of Bunko's own that the provider refused; the next result
+    /// there is sent while its job waits ([`RemoteStore::publish_impl`]). Any other op is
+    /// FAILED: it keeps its bytes and leaves a `failed-op` conflict.
     ///
     /// Not while the store closes: its runtime cancels the tasks a write waits for
     /// (hashing or reading the staged file, the credentials), and that error says
@@ -1235,8 +1246,18 @@ impl<B: Backend> Core<B> {
         }
         let msg = e.to_string();
         tracing::warn!(op = op.id, dest = %op.dest, "outbox op failed: {msg}");
-        if op.durability == Durability::Sync && !op.reconcile_only {
-            if unattended(&op.origin) {
+        if matches!(op.kind, OpKind::Move | OpKind::Trash | OpKind::Delete) {
+            // A part of a folder may have gone all the same (a WebDAV 207).
+            self.feed.poll_now();
+        }
+        // An OCR result that only this machine could not read back is worth keeping.
+        let refused = || e.get_ref().is_some_and(|e| e.is::<BErr>());
+        let remade = match op.origin {
+            Origin::Thumbs => true,
+            _ => unattended(&op.origin) && (op.durability == Durability::Sync || refused()),
+        };
+        if !op.reconcile_only && (op.durability == Durability::Sync || remade) {
+            if remade {
                 self.state.conflict_once(
                     ConflictRow::FailedOp,
                     &op.dest.to_string(),
@@ -1429,6 +1450,88 @@ impl<B: Backend> Core<B> {
             }
         }
         self.backend.trash(pid, if_cver).await.map(|_| false)
+    }
+
+    /// Whether something would go with the folder `pid` that nobody was shown: the storage
+    /// is asked ([`Backend::contents`]) about it and every folder the index has below it.
+    /// Where the index shows no file there, that is anything but junk. Where it shows
+    /// files, the storage has to delete for good, and what counts is what Bunko cannot list
+    /// and what is listed but not in the index (yet: the feed looks at once).
+    ///
+    /// A write of Bunko's own is in the storage a moment before it is in the index. Under
+    /// the op lock there is none.
+    pub(crate) async fn holds_unseen(&self, pid: &str) -> Result<bool, BErr> {
+        let mut dirs = vec![pid.to_string()];
+        // Counted by the composed form: a server on macOS can give the name of a file just
+        // written back decomposed.
+        let same = |pid: &str| nfc(pid.as_bytes());
+        let mut held: HashMap<String, usize> = HashMap::new();
+        let mut bare = true;
+        {
+            let idx = self.index.lock();
+            let mut at = 0;
+            while let Some(d) = dirs.get(at).cloned() {
+                for n in idx.nodes_under(&d) {
+                    *held.entry(same(&n.pid)).or_default() += 1;
+                    if n.is_dir {
+                        dirs.push(n.pid);
+                    } else {
+                        bare = false;
+                    }
+                }
+                at += 1;
+            }
+        }
+        if !bare && !self.caps.trash_is_final {
+            return Ok(false);
+        }
+        // What the answers about the folders above showed.
+        let mut shown = HashSet::new();
+        for d in &dirs {
+            let mut listed = Vec::new();
+            let left = match self.backend.contents(d, &mut |n| listed.push(n)).await {
+                Ok(left) => left,
+                // Gone; or its parent still shows it, and nothing says what is in it.
+                Err(BErr::NotFound) => {
+                    if shown.contains(&same(d)) || d == pid && self.parent_shows(pid).await? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if left.other || bare && left.young {
+                return Ok(true);
+            }
+            for n in listed.iter().filter(|n| !n.trashed) {
+                let id = same(&n.pid);
+                match held.get_mut(&id) {
+                    Some(left) if *left > 0 => *left -= 1,
+                    _ => {
+                        self.feed.poll_now();
+                        return Ok(true);
+                    }
+                }
+                shown.insert(id);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the storage lists the folder `pid` in the one it is in.
+    async fn parent_shows(&self, pid: &str) -> Result<bool, BErr> {
+        let node = self.index.lock().node(pid);
+        let Some(parent) = node.and_then(|n| n.parent) else {
+            return Ok(false);
+        };
+        let mut found = false;
+        let mut sink =
+            |n: RNode| found |= !n.trashed && nfc(n.pid.as_bytes()) == nfc(pid.as_bytes());
+        match self.backend.list_dir(&parent, &mut sink).await {
+            Ok(()) => Ok(found),
+            Err(BErr::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// A compile can replace its own base or a Bunko version. A baseless
@@ -1959,6 +2062,12 @@ impl<B: Backend> Core<B> {
         if op.series_compile() {
             self.state.resolve_series_create_races(&rel.to_string());
         }
+        if unattended(&op.origin) || op.origin == Origin::Thumbs {
+            // Refused before ([`Self::give_up`]), and taken now.
+            let refused = [ConflictRow::FailedOp];
+            self.state
+                .conflicts_resolve_at(&refused, &op.dest.to_string());
+        }
         // Last: whoever waits for the op to stop being live sees all of the above.
         op.state = OpState::Committed;
         op.result_pid = Some(node.pid.clone());
@@ -2272,6 +2381,26 @@ impl<B: Backend> Core<B> {
                     return Ok(Some(Step::Done(Published::default())));
                 }
                 _ => {}
+            }
+        }
+        // Asked again: the op may have waited since its caller asked. The folder it was made
+        // for can be gone by now, and another one have its path.
+        let folder = match &node {
+            Some(n) => n.is_dir,
+            None => match self.backend.stat(&pid).await {
+                Ok(n) => n.is_some_and(|n| n.is_dir),
+                Err(BErr::NotFound) => false,
+                Err(e) => return Ok(self.on_error(op, e, None).await),
+            },
+        };
+        if folder {
+            match self.holds_unseen(&pid).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.finish(op, OpState::Discarded);
+                    return Ok(Some(Step::Gave(unseen_in(&op.dest))));
+                }
+                Err(e) => return Ok(self.on_error(op, e, None).await),
             }
         }
         op.state = OpState::Uploading;

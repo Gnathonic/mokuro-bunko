@@ -7,6 +7,11 @@
 //! ignored. The root named like the folder's last segment is the folder itself (pid
 //! `""`); any other root name is a child of it.
 //!
+//! **Names.** The segments of a pid are names as Bunko shows them ([`mark`]); an address
+//! holds the server's own bytes again. What a mark turns back to is checked once more
+//! ([`path_name`]) before it goes into an address: never a `/`, never `.` or `..`, not
+//! beside a `\` either. An entry with such a name is not listed.
+//!
 //! **Versions.** `version` = `cver` = `getetag` (or `<lastmod ms>-<size>` without one);
 //! `pin` = the ETag when it is strong and the probe showed `If-Match` is honoured.
 //!
@@ -47,6 +52,8 @@
 //! `ETag` the probe saw read as the listing's `getetag` ([`PutEtag`]) is its own
 //! version, so that write is one request.
 //!
+//! A MOVE or DELETE answered 207 is done only when nothing is left where the node was.
+//!
 //! **Refusals.** A 401 is about the sign-in; a 403 is about the item asked for, and a
 //! server gives it for one folder the account may not write to. So a 403 stops the store
 //! ([`BErr::AuthRevoked`]) only when the library folder itself refuses too, which one
@@ -66,15 +73,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use futures_util::StreamExt;
 use parking_lot::{Mutex, RwLock};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
-    RemoteBody, ServerTime, UploadSource, UploadTarget,
+    RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
-use crate::names::fold_path_pid;
+use crate::names::{fold_path_pid, is_path_name, mark, path_name};
 
 pub use probe::{Probe, PutEtag};
 use xml::DavEntry;
@@ -321,11 +328,9 @@ fn join_pid(parent: &str, name: &str) -> Pid {
     }
 }
 
-fn check_name(name: &str) -> Result<(), BErr> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-        return Err(BErr::InvalidName);
-    }
-    Ok(())
+/// The server's own name behind a shown one.
+fn own_name(name: &str) -> Result<Vec<u8>, BErr> {
+    path_name(name).ok_or(BErr::InvalidName)
 }
 
 /// Is `pid` inside `root` (or the root itself)?
@@ -409,6 +414,7 @@ fn caps_from(p: &Probe, disable_cas: bool) -> BackendCaps {
         duplicate_names: false,
         // An ETag (often the host's mtime and size), or `<lastmod ms>-<size>`.
         content_versions: false,
+        trash_is_final: true,
     }
 }
 
@@ -567,26 +573,26 @@ impl WebDavBackend {
         }
     }
 
-    /// The encoded absolute path of `pid` (a trailing slash for a collection).
-    fn path_of(&self, pid: &str, dir: bool) -> String {
+    /// The encoded absolute path of `pid` (a trailing slash for a collection), with the
+    /// server's own names in it; [`BErr::InvalidName`] for a pid no listing gives.
+    fn path_of(&self, pid: &str, dir: bool) -> Result<String, BErr> {
         let mut out = String::new();
-        for seg in self
-            .base
-            .iter()
-            .map(String::as_str)
-            .chain(pid.split('/').filter(|s| !s.is_empty()))
-        {
+        for seg in &self.base {
             out.push('/');
-            out.extend(utf8_percent_encode(seg, SEGMENT));
+            out.extend(percent_encode(seg.as_bytes(), SEGMENT));
+        }
+        for seg in pid.split('/').filter(|s| !s.is_empty()) {
+            out.push('/');
+            out.extend(percent_encode(&own_name(seg)?, SEGMENT));
         }
         if dir || out.is_empty() {
             out.push('/');
         }
-        out
+        Ok(out)
     }
 
-    fn url(&self, pid: &str, dir: bool) -> String {
-        format!("{}{}", self.origin, self.path_of(pid, dir))
+    fn url(&self, pid: &str, dir: bool) -> Result<String, BErr> {
+        Ok(format!("{}{}", self.origin, self.path_of(pid, dir)?))
     }
 
     /// The pid an href names, or `None` when it is outside the folder (or not a path).
@@ -605,38 +611,29 @@ impl WebDavBackend {
             return None;
         };
         let path = path.split(['?', '#']).next().unwrap_or("");
-        let mut segs = Vec::new();
+        let mut segs: Vec<Vec<u8>> = Vec::new();
         for raw in path.split('/').filter(|s| !s.is_empty()) {
-            let seg = percent_decode_str(raw).decode_utf8().ok()?;
-            // A decoded segment is one name: `%2F`, `%5C`, `..` or control characters
-            // would make the pid split differently from the server's path.
-            if seg == "."
-                || seg == ".."
-                || seg.contains(['/', '\\'])
-                || seg.chars().any(|c| c.is_control())
-            {
+            // A decoded segment is one name. One that would read as more in an address
+            // (`%2F`, `..`) is refused, so no pid leads elsewhere than its entry.
+            let seg: Vec<u8> = percent_decode_str(raw).collect();
+            if !is_path_name(&seg) {
                 return None;
             }
-            segs.push(seg.into_owned());
+            segs.push(seg);
         }
         if segs.len() < self.base.len() {
             return None;
         }
+        let (base, rest) = segs.split_at(self.base.len());
         // Case-insensitive hosts may answer in another spelling of the folder path.
-        let same = self
-            .base
-            .iter()
-            .zip(&segs)
-            .all(|(a, b)| a == b || a.to_lowercase() == b.to_lowercase());
+        let same = self.base.iter().zip(base).all(|(a, b)| {
+            a.as_bytes() == b
+                || std::str::from_utf8(b).is_ok_and(|b| a.to_lowercase() == b.to_lowercase())
+        });
         if !same {
             return None;
         }
-        let rest = &segs[self.base.len()..];
-        // Names under the folder must be safe library segments (the index refuses the
-        // rest anyway; refusing here keeps them out of pids altogether).
-        if !rest.iter().all(|s| crate::names::is_safe_segment(s)) {
-            return None;
-        }
+        let rest: Vec<String> = rest.iter().map(|s| mark(s)).collect();
         Some(rest.join("/"))
     }
 
@@ -646,7 +643,8 @@ impl WebDavBackend {
         }
         let pid = self.pid_from_href(&e.href)?;
         let (parent, name) = if pid.is_empty() {
-            (None, self.base.last().cloned().unwrap_or_default())
+            let root = self.base.last().map(|l| mark(l.as_bytes()));
+            (None, root.unwrap_or_default())
         } else {
             let (p, n) = split_pid(&pid);
             (Some(p.to_string()), n.to_string())
@@ -723,10 +721,14 @@ impl WebDavBackend {
     /// too. A fault during that look says nothing about the sign-in. The message names
     /// the item: only the log and an admin read it.
     async fn refused(&self, item: &str) -> BErr {
+        let url = match self.url("", true) {
+            Ok(url) => url,
+            Err(e) => return e,
+        };
         let look = self
             .send(
                 "PROPFIND",
-                &self.url("", true),
+                &url,
                 &[
                     ("depth", "0".into()),
                     ("content-type", "application/xml; charset=utf-8".into()),
@@ -760,8 +762,26 @@ impl WebDavBackend {
         }
     }
 
-    /// PROPFIND `pid`, streaming each response to `on`. Errors on a non-2xx answer.
+    /// PROPFIND `pid`, streaming each response that names something to `on`. Errors on a
+    /// non-2xx answer.
     async fn propfind(
+        &self,
+        pid: &str,
+        dir: bool,
+        depth: &str,
+        body: &'static str,
+        on: &mut (dyn FnMut(DavEntry) + Send),
+    ) -> Result<ServerTime, BErr> {
+        self.propfind_all(pid, dir, depth, body, &mut |e| {
+            if !e.href.is_empty() {
+                on(e);
+            }
+        })
+        .await
+    }
+
+    /// [`Self::propfind`] with the responses that have no href too.
+    async fn propfind_all(
         &self,
         pid: &str,
         dir: bool,
@@ -772,7 +792,7 @@ impl WebDavBackend {
         let resp = self
             .send(
                 "PROPFIND",
-                &self.url(pid, dir),
+                &self.url(pid, dir)?,
                 &[
                     ("depth", depth.to_string()),
                     ("content-type", "application/xml; charset=utf-8".into()),
@@ -808,7 +828,8 @@ impl WebDavBackend {
             .await;
         match r {
             Ok(t) => Ok((first.and_then(|e| self.node_from(&e)), t)),
-            Err(BErr::NotFound) => Ok((None, ServerTime(now_ms()))),
+            // A pid no listing gives names nothing.
+            Err(BErr::NotFound | BErr::InvalidName) => Ok((None, ServerTime(now_ms()))),
             Err(e) => Err(e),
         }
     }
@@ -912,7 +933,7 @@ impl WebDavBackend {
         if self.base.last().is_some_and(|l| l == name) {
             String::new()
         } else {
-            name.to_string()
+            mark(name.as_bytes())
         }
     }
 
@@ -949,7 +970,7 @@ impl WebDavBackend {
         ];
         headers.extend(cond.iter().cloned());
         let resp = self
-            .send("PUT", &self.url(pid, false), &headers, Some(body))
+            .send("PUT", &self.url(pid, false)?, &headers, Some(body))
             .await?;
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(self.not_put(pid).await);
@@ -988,7 +1009,11 @@ impl WebDavBackend {
     }
 
     async fn delete_quietly(&self, pid: &str) {
-        match self.send("DELETE", &self.url(pid, false), &[], None).await {
+        let r = match self.url(pid, false) {
+            Ok(url) => self.send("DELETE", &url, &[], None).await,
+            Err(e) => Err(e),
+        };
+        match r {
             Ok(r) if r.status().is_success() || r.status() == StatusCode::NOT_FOUND => {}
             Ok(r) => tracing::warn!(
                 pid,
@@ -1008,16 +1033,32 @@ impl WebDavBackend {
         if_match: Option<&str>,
     ) -> Result<(), BErr> {
         let mut headers = vec![
-            ("destination", self.url(to, false)),
+            ("destination", self.url(to, false)?),
             ("overwrite", if overwrite { "T" } else { "F" }.to_string()),
         ];
         if let Some(t) = if_match {
             headers.push(("if-match", quote_tag(t)));
         }
-        let resp = self.send(m, &self.url(from, false), &headers, None).await?;
-        self.checked(resp, &format!("{from} -> {to}"))
-            .await
-            .map(drop)
+        let resp = self
+            .send(m, &self.url(from, false)?, &headers, None)
+            .await?;
+        let resp = self.checked(resp, &format!("{from} -> {to}")).await?;
+        if m == "MOVE" {
+            self.all_gone(resp.status(), from).await?;
+        }
+        Ok(())
+    }
+
+    /// A MOVE or DELETE of `pid` that took only a part of it is answered 207, with what
+    /// stayed behind in the body (RFC 4918 §9.6.1, §9.9.4). Whether `pid` is still there is
+    /// what counts.
+    async fn all_gone(&self, status: StatusCode, pid: &str) -> Result<(), BErr> {
+        if status == StatusCode::MULTI_STATUS && self.stat(pid).await?.is_some() {
+            return Err(BErr::Fatal(format!(
+                "the server took only a part of {pid:?} away (207)"
+            )));
+        }
+        Ok(())
     }
 
     /// The bytes to `.<name>.bunko-<op>.tmp`, then MOVE into place.
@@ -1029,10 +1070,9 @@ impl WebDavBackend {
         op: &OpCtx,
         overwrite: bool,
     ) -> Result<(), BErr> {
-        let tmp = join_pid(
-            parent,
-            &format!(".{name}.bunko-{}.tmp", sanitize_op(&op.op_id)),
-        );
+        let tail = format!(".bunko-{}.tmp", sanitize_op(&op.op_id));
+        let tmp = [b".", &own_name(name)?[..], tail.as_bytes()].concat();
+        let tmp = join_pid(parent, &mark(&tmp));
         let dest = join_pid(parent, name);
         if let Err(e) = self.put_file(&tmp, src, &[]).await {
             self.delete_quietly(&tmp).await;
@@ -1229,14 +1269,13 @@ impl Backend for WebDavBackend {
                 "{}@{}{}",
                 self.username,
                 self.origin,
-                self.path_of("", true)
+                self.path_of("", true)?
             ),
             label: format!("{} on {host}", self.username),
         })
     }
 
     async fn locate_roots(&self, name: &str) -> Result<Vec<RNode>, BErr> {
-        check_name(name)?;
         let pid = self.root_pid(name);
         let (node, _) = self.stat_node(&pid, true).await?;
         let found: Vec<RNode> = node
@@ -1250,9 +1289,10 @@ impl Backend for WebDavBackend {
     }
 
     async fn create_root(&self, name: &str) -> Result<RNode, BErr> {
-        check_name(name)?;
         let pid = self.root_pid(name);
-        let resp = self.send("MKCOL", &self.url(&pid, true), &[], None).await?;
+        let resp = self
+            .send("MKCOL", &self.url(&pid, true)?, &[], None)
+            .await?;
         match resp.status().as_u16() {
             405 => return Err(BErr::NameConflict),
             _ => {
@@ -1324,8 +1364,54 @@ impl Backend for WebDavBackend {
         Ok(())
     }
 
+    /// Every response counts: a failed one, one without an address or with one that is no
+    /// place in `dir`. One good response is `dir` itself; without it the answer says
+    /// nothing about the folder.
+    async fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> Result<Unlisted, BErr> {
+        let mut is_dir = false;
+        let mut left = Unlisted::default();
+        // Bunko's own leftovers, judged once the answer's own time is known.
+        let mut files: Vec<(String, Option<i64>)> = Vec::new();
+        let now = self
+            .propfind_all(dir, true, "1", xml::PROPFIND_NODE, &mut |e| {
+                // A raw `?` or `#` is part of a name the server did not escape: cut there,
+                // `series/#extras/` would read as `series/`.
+                let node = (!e.href.contains(['?', '#']))
+                    .then(|| self.node_from(&e))
+                    .flatten();
+                match node {
+                    Some(n) if n.pid == dir && !is_dir => is_dir = n.is_dir,
+                    Some(n) if n.pid != dir && n.parent.as_deref() == Some(dir) => {
+                        if !is_internal(&n.pid) {
+                            sink(n);
+                        } else if n.is_dir {
+                            left.other = true;
+                        } else {
+                            let at = e.last_modified.as_deref().and_then(http_date_ms);
+                            files.push((split_pid(&n.pid).1.to_string(), at));
+                        }
+                    }
+                    _ => left.other = true,
+                }
+            })
+            .await?;
+        if !is_dir {
+            return Err(BErr::Fatal(format!(
+                "the server's answer for {dir:?} does not say that it is a folder"
+            )));
+        }
+        for (name, at) in files {
+            left.file(&name, at, now.0);
+        }
+        Ok(left)
+    }
+
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
-        check_name(name)?;
+        own_name(name)?;
         let pid = join_pid(parent, name);
         let (node, t) = self.stat_node(&pid, false).await?;
         match node {
@@ -1431,7 +1517,7 @@ impl Backend for WebDavBackend {
             headers.push(("if-match", quote_tag(p)));
         }
         let resp = self
-            .send("GET", &self.url(pid, false), &headers, None)
+            .send("GET", &self.url(pid, false)?, &headers, None)
             .await?;
         match resp.status() {
             StatusCode::PARTIAL_CONTENT => Ok(body_stream(resp, 0, None)),
@@ -1531,18 +1617,15 @@ impl Backend for WebDavBackend {
     }
 
     async fn accepts_name(&self, name: &str, _at_root: bool) -> Result<(), BErr> {
-        check_name(name)?;
-        // `pid_from_href` lists no name with one of these (U+0080 to U+009F).
-        if name.chars().any(|c| c.is_control() && !c.is_ascii()) {
-            return Err(BErr::InvalidName);
-        }
-        self.keeps_name(name.as_bytes()).await
+        self.keeps_name(&own_name(name)?).await
     }
 
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
         self.accepts_name(name, false).await?;
         let pid = join_pid(parent, name);
-        let resp = self.send("MKCOL", &self.url(&pid, true), &[], None).await?;
+        let resp = self
+            .send("MKCOL", &self.url(&pid, true)?, &[], None)
+            .await?;
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(BErr::NameConflict);
         }
@@ -1612,9 +1695,10 @@ impl Backend for WebDavBackend {
             headers.push(("if-match", quote_tag(t)));
         }
         let resp = self
-            .send("DELETE", &self.url(pid, false), &headers, None)
+            .send("DELETE", &self.url(pid, false)?, &headers, None)
             .await?;
-        self.checked(resp, pid).await.map(drop)
+        let status = self.checked(resp, pid).await?.status();
+        self.all_gone(status, pid).await
     }
 
     async fn delete_permanent(&self, pid: &str) -> Result<(), BErr> {
@@ -1622,9 +1706,10 @@ impl Backend for WebDavBackend {
             return Err(BErr::Unsupported);
         }
         let resp = self
-            .send("DELETE", &self.url(pid, false), &[], None)
+            .send("DELETE", &self.url(pid, false)?, &[], None)
             .await?;
-        self.checked(resp, pid).await.map(drop)
+        let status = self.checked(resp, pid).await?.status();
+        self.all_gone(status, pid).await
     }
 
     async fn quota(&self) -> Result<Option<bunko_store::Capacity>, BErr> {
@@ -1718,18 +1803,75 @@ mod tests {
     #[test]
     fn hrefs_with_smuggled_separators_or_foreign_hosts_are_refused() {
         let b = backend("https://h/dav/", "mokuro-reader");
-        // %2F / %5C inside one segment, encoded dot-dot, control characters
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/a%2Fb/v.cbz"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/a%5Cb"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/%2e%2e/x"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/a%07b"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/C%3Ax"), None);
+        // %2F inside one segment, NUL, encoded dots, dots beside a backslash
+        for bad in [
+            "a%2Fb/v.cbz",
+            "a%00",
+            "%2e%2e/x",
+            "%2e/x",
+            "..%5Cx",
+            "a%5C..%5Cb",
+            "a%5C..%20%5Cb",
+            "a%5C%2e",
+        ] {
+            assert_eq!(
+                b.pid_from_href(&format!("/dav/mokuro-reader/{bad}")),
+                None,
+                "{bad}"
+            );
+        }
         // an absolute href must name our own server
         assert_eq!(b.pid_from_href("https://evil/dav/mokuro-reader/x"), None);
         assert_eq!(
             b.pid_from_href("HTTPS://H/dav/mokuro-reader/x"),
             Some("x".into())
         );
+    }
+
+    /// Every other name is listed, and its address holds the server's own bytes again.
+    #[test]
+    fn a_listed_name_is_shown_and_its_address_is_the_servers_own() {
+        let b = backend("https://h/dav/", "mokuro-reader");
+        for (href, pid) in [
+            ("Re%3AZero/Re%3AZero%201.cbz", "Re:Zero/Re:Zero 1.cbz"),
+            ("C%3Ax", "C␛：x"),
+            ("a%5Cb", "a␛＼b"),
+            ("a%07b", "a␛007b"),
+            ("Icon%0D", "Icon␛013"),
+            ("caf%E9/1.cbz", "caf␛233/1.cbz"),
+            ("a%C2%85b", "a\u{85}b"),
+            ("%E2%90%9B", "␛␛"),
+            ("Cafe%CC%81", "Cafe\u{301}"),
+        ] {
+            let href = format!("/dav/mokuro-reader/{href}");
+            assert_eq!(b.pid_from_href(&href).as_deref(), Some(pid), "{href}");
+            assert_eq!(b.path_of(pid, false).unwrap(), href);
+        }
+    }
+
+    /// A mark can hold what no address may: checked again once it is turned back.
+    #[test]
+    fn no_address_is_made_of_a_mark_that_leads_elsewhere() {
+        let b = backend("https://h/dav/", "mokuro-reader");
+        for bad in [
+            "␛",
+            "␛046",
+            "␛046␛046",
+            "S/␛046␛046/x",
+            "a␛／b",
+            "␛000",
+            "a␛＼..␛＼b",
+            "..␛＼x",
+            // Not marks, or not clean.
+            "a\\b",
+            "..",
+            "S/../x",
+            "C:x",
+            "␛x",
+            "␛097",
+        ] {
+            assert_eq!(b.path_of(bad, false), Err(BErr::InvalidName), "{bad}");
+        }
     }
 
     #[test]
@@ -1783,11 +1925,11 @@ mod tests {
         );
         assert_eq!(b.pid_from_href("relative/x"), None);
         assert_eq!(
-            b.path_of("S/v 1#.cbz", false),
+            b.path_of("S/v 1#.cbz", false).unwrap(),
             "/remote.php/dav/files/u%20x/mokuro-reader/S/v%201%23.cbz"
         );
         assert_eq!(
-            b.path_of("", true),
+            b.path_of("", true).unwrap(),
             "/remote.php/dav/files/u%20x/mokuro-reader/"
         );
         assert_eq!(b.root_pid("mokuro-reader"), "");
@@ -1795,7 +1937,7 @@ mod tests {
             backend("https://h/", "").root_pid("mokuro-reader"),
             "mokuro-reader"
         );
-        assert_eq!(backend("https://h", "").path_of("", true), "/");
+        assert_eq!(backend("https://h", "").path_of("", true).unwrap(), "/");
     }
 
     #[test]

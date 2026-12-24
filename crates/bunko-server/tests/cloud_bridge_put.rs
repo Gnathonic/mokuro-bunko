@@ -455,6 +455,201 @@ async fn a_new_volume_put_lands_in_the_cloud_and_is_ocrd() {
     }
 }
 
+/// The file `name` in `folder`, both as the cloud has them, below the library.
+async fn in_cloud(fake: &FakeBackend, folder: &str, name: &str) -> Option<Vec<u8>> {
+    use bunko_remote::Backend as _;
+    let root = fake.node_at(ROOT)?.pid;
+    let folder = fake.find_named(&root, folder).await.ok()?.0;
+    let file = fake.find_named(&folder.first()?.pid, name).await.ok()?.0;
+    assert!(file.len() < 2, "one copy of {name}");
+    fake.content(&file.first()?.pid)
+}
+
+/// One part of a request path, each byte of it that is no letter or digit escaped.
+fn esc(name: &str) -> String {
+    percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// A series whose name has a `:` in it, and one that is shown with a mark, go through
+/// everything a server does like any other: read by OCR, given a cover and a
+/// `series.json`, on the catalog's pages, served, uploaded to, renamed, deleted and
+/// counted. The files Bunko writes get the cloud's own name, not the mark; inside them
+/// stands the name as shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_with_a_colon_or_a_mark_is_like_any_other() {
+    let names = [
+        ("Re:Zero", "Re:Zero"),
+        ("Ranma 1/2", "Ranma 1\u{241B}／2"),
+        ("D: Gray", "D\u{241B}： Gray"),
+        ("AC\\DC", "AC\u{241B}＼DC"),
+        ("100\u{241B}", "100\u{241B}\u{241B}"),
+    ];
+    let fake = fake_library(FakeBackend::drive_like());
+    let root = fake.node_at(ROOT).unwrap().pid;
+    let vol = cbz(3, 7);
+    for (real, _) in names {
+        let folder = fake.reader_mkdir_in(&root, real);
+        fake.reader_put_in(&folder.pid, &format!("{real} 1.cbz"), &vol);
+    }
+    let server = Server::start(&fake, no_lease).await;
+    server.services.core.config.write().catalog.enabled = true;
+    let library = async |path: &str| server.dav("GET", path, &[], None).await;
+    for (real, shown) in names {
+        // OCR and the cover.
+        let until = Instant::now() + Duration::from_secs(60);
+        for name in [format!("{real} 1.mokuro"), format!("{real} 1.webp")] {
+            while in_cloud(&fake, real, &name).await.is_none() {
+                assert!(Instant::now() < until, "{name:?} is in the cloud");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let sidecar = in_cloud(&fake, real, &format!("{real} 1.mokuro")).await;
+        let sidecar: Value = serde_json::from_slice(&sidecar.unwrap()).unwrap();
+        assert_eq!(sidecar["title"], *shown);
+        assert_eq!(sidecar["volume"], format!("{shown} 1"));
+
+        // Served and listed under the shown name.
+        let folder = format!("/mokuro-reader/{}", esc(shown));
+        let url = format!("{folder}/{}", esc(&format!("{shown} 1.cbz")));
+        let got = library(&url).await;
+        assert_eq!((got.status, got.body == vol), (200, true), "{url}");
+        let list = server
+            .dav("PROPFIND", &format!("{folder}/"), &[("depth", "1")], None)
+            .await;
+        assert_eq!(list.status, 207, "{folder}");
+        let hrefs: Vec<String> = list
+            .text()
+            .split("<D:href>")
+            .skip(1)
+            .map(|rest| rest.split("</D:href>").next().unwrap().to_string())
+            .collect();
+        assert!(hrefs.iter().all(|h| h.starts_with('/')), "{hrefs:?}");
+        for href in &hrefs {
+            assert_ne!(library(href).await.status, 404, "{href}");
+        }
+        assert!(
+            hrefs.iter().any(
+                |h| percent_encoding::percent_decode_str(h).decode_utf8_lossy()
+                    == format!("/mokuro-reader/{shown}/{shown} 1.mokuro")
+            ),
+            "{hrefs:?}"
+        );
+        // The queue file as this server answers it.
+        let queue = library(&format!("{folder}/.mokuro-series-queue.json")).await;
+        assert_eq!(queue.status, 200, "{folder}: {}", queue.text());
+    }
+
+    // The catalog.
+    let until = Instant::now() + Duration::from_secs(30);
+    let all = loop {
+        server.services.library.recompile_all_now().await;
+        server.idle().await;
+        let all = library("/catalog/api/library").await;
+        assert_eq!(all.status, 200, "{}", all.text());
+        let all = all.json();
+        let rows = all["series"].as_array().unwrap();
+        if rows.iter().all(|s| s["cover"].is_string()) {
+            break all;
+        }
+        assert!(Instant::now() < until, "every series has its cover: {all}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    for (real, shown) in names {
+        assert!(
+            in_cloud(&fake, real, "series.json").await.is_some(),
+            "{real:?}"
+        );
+        let row = all["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == *shown)
+            .unwrap_or_else(|| panic!("{shown:?} is in {all}"));
+        assert_eq!(row["volume_count"], 1, "{row}");
+        let cover = row["cover"].as_str().unwrap();
+        assert_eq!(cover, format!("{shown}/{shown} 1.webp"));
+        let cover = library(&format!("/catalog/api/cover?path={}", esc(cover))).await;
+        assert_eq!(cover.status, 200, "{shown:?}: {}", cover.text());
+        let series = library(&format!("/catalog/api/series?name={}", esc(shown))).await;
+        assert_eq!(series.status, 200, "{shown:?}: {}", series.text());
+        assert_eq!(series.json()["volumes"][0]["name"], format!("{shown} 1"));
+        let manifest = library(&format!(
+            "/catalog/api/manifest?series={}&volume={}",
+            esc(shown),
+            esc(&format!("{shown} 1"))
+        ))
+        .await;
+        assert_eq!(manifest.status, 200, "{shown:?}: {}", manifest.text());
+        assert_ne!(manifest.json()["ocr"], Value::Null, "{}", manifest.text());
+    }
+    // Analytics counts its files.
+    let (_, stats) = server
+        .services
+        .analytics
+        .library_scanner()
+        .scan_now(&server.services.analytics)
+        .await
+        .unwrap();
+    let count = names.len() as u64 + 1;
+    assert_eq!((stats.series, stats.volumes), (count, count));
+
+    // An upload beside it, a rename, a delete.
+    for (real, shown) in names {
+        let folder = format!("/mokuro-reader/{}", esc(shown));
+        let new = format!("{folder}/{}", esc(&format!("{shown} 2.cbz")));
+        let r = server.put(&new, &cbz(2, 9), &[]).await;
+        assert_eq!(r.status, 201, "{new}: {}", r.text());
+        assert!(
+            in_cloud(&fake, real, &format!("{real} 2.cbz"))
+                .await
+                .is_some(),
+            "{new}"
+        );
+        let to = format!("{folder}/{}", esc(&format!("{shown} two.cbz")));
+        let to_url = format!("{}{to}", server.url);
+        let r = server
+            .dav("MOVE", &new, &[("destination", &to_url)], None)
+            .await;
+        assert_eq!(r.status, 204, "{new}: {}", r.text());
+        assert!(
+            in_cloud(&fake, real, &format!("{real} two.cbz"))
+                .await
+                .is_some(),
+            "{to}"
+        );
+        let r = server.dav("DELETE", &to, &[], None).await;
+        assert_eq!(r.status, 204, "{to}: {}", r.text());
+        assert!(
+            in_cloud(&fake, real, &format!("{real} two.cbz"))
+                .await
+                .is_none(),
+            "{to}"
+        );
+        let kept = format!("{folder}/{}", esc(&format!("{shown} 3.cbz")));
+        let r = server.put(&kept, &cbz(1, 5), &[]).await;
+        assert_eq!(r.status, 201, "{kept}: {}", r.text());
+    }
+    server.services.analytics.flush_now().await.unwrap();
+    let counted = server
+        .http
+        .get(format!(
+            "{}/_admin/api/analytics/library?range=7d",
+            server.url
+        ))
+        .header("authorization", format!("Bearer {}", server.token));
+    let counted: Value = counted.send().await.unwrap().json().await.unwrap();
+    for (_, shown) in names {
+        let row = counted["uploads"]["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["series_title"] == *shown)
+            .unwrap_or_else(|| panic!("{shown:?} is in {}", counted["uploads"]));
+        assert_eq!(row["volume_key"], format!("{shown}/{shown} 3.cbz"), "{row}");
+    }
+    server.stop().await;
+}
+
 /// An overwrite replaces the cloud file in place (one copy); the client's If-Match
 /// travels with the publish, so a stale one is a 412 that changes nothing. A reader's
 /// sidecar PUT lands too, and re-sending it unchanged edits nothing.
@@ -713,6 +908,71 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
         )
         .await;
     assert_eq!(r.status, 204, "{}", r.text());
+    server.stop().await;
+}
+
+/// A new name under which Bunko would show no entry (it shows `D: Gray` and `AC\DC` with a
+/// mark, and every `␛` twice) is refused like one the provider does not take, whatever the
+/// request; nothing is there to read or delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_name_bunko_would_show_another_way_is_400() {
+    let fake = fake_library(FakeBackend::drive_like());
+    let server = Server::start(&fake, no_lease).await;
+    for name in [
+        "D: Gray",
+        "AC\\DC",
+        "a\u{241B}b",
+        "a\u{241B}\u{200B}／b",
+        "a\tb",
+    ] {
+        let file = format!("/mokuro-reader/Series/{}", esc(&format!("{name}.cbz")));
+        let below = format!("/mokuro-reader/{}/a.cbz", esc(name));
+        let dest = format!("{}{file}", server.url);
+        let to = [("destination", dest.as_str())];
+        let from = "/mokuro-reader/Series/Vol%201.cbz";
+        // On Windows it is a path on another drive, outside the library.
+        let other_drive = cfg!(windows) && name.starts_with("D:");
+        for (what, r) in [
+            ("PUT", server.put(&file, &cbz(1, 3), &[]).await),
+            (
+                "MKCOL",
+                server
+                    .dav(
+                        "MKCOL",
+                        &format!("/mokuro-reader/{}/", esc(name)),
+                        &[],
+                        None,
+                    )
+                    .await,
+            ),
+            ("COPY", server.dav("COPY", from, &to, None).await),
+            ("MOVE", server.dav("MOVE", from, &to, None).await),
+        ] {
+            assert!(
+                r.status == 400 || (other_drive && r.status == 403),
+                "{what} {name:?}: {} {}",
+                r.status,
+                r.text()
+            );
+        }
+        // Bunko on Windows takes no path with a `\` in it.
+        let no_path = cfg!(windows) && name.contains('\\');
+        let r = server.put(&below, &cbz(1, 3), &[]).await;
+        let status = if no_path { 400 } else { 409 };
+        assert_eq!(r.status, status, "PUT below {name:?}: {}", r.text());
+        for method in ["GET", "DELETE"] {
+            let r = server.dav(method, &file, &[], None).await;
+            let status = if no_path { 400 } else { 404 };
+            assert_eq!(r.status, status, "{method} {name:?}: {}", r.text());
+        }
+    }
+    let series = fake.node_at(&format!("{ROOT}/Series")).unwrap().pid;
+    use bunko_remote::Backend as _;
+    assert_eq!(
+        fake.find_named(&series, "Vol 1.cbz").await.unwrap().0.len(),
+        1
+    );
+    server.assert_no_staging_leak().await;
     server.stop().await;
 }
 

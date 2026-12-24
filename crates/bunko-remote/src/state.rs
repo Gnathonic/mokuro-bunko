@@ -605,6 +605,23 @@ impl StateDb {
         .unwrap_or_default()
     }
 
+    /// Whether an unresolved conflict of `kind` is at the library path `path` (ASCII case
+    /// aside).
+    pub fn conflict_at(&self, kind: ConflictRow, path: &str) -> bool {
+        self.with("conflict_at", |c| {
+            c.query_row(
+                "SELECT 1 FROM conflict WHERE kind = ?1 AND lower(path) = lower(?2) \
+                 AND resolved = 0 LIMIT 1",
+                params![kind.as_str(), path],
+                |_| Ok(()),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     /// Mark every unresolved conflict of one of `kinds` at the library path `path`
     /// (ASCII case aside) resolved; returns how many.
     pub fn conflicts_resolve_at(&self, kinds: &[ConflictRow], path: &str) -> usize {
@@ -719,6 +736,25 @@ impl StateDb {
             Ok(id)
         })
         .ok()
+    }
+
+    /// A `case-merge-blocked` row without copies to choose from: the folder `pid` stays at
+    /// `path`, and `detail` says why. An unresolved row for `path` says this from now on, and
+    /// its two sides go: a side the storage could not give a new name is not one to remove.
+    pub fn merge_block_without_copies(&self, path: &str, pid: &str, detail: &str) {
+        let kind = ConflictRow::CaseMergeBlocked;
+        let Some(id) = self.conflict_once(kind, path, Some(pid), detail) else {
+            return;
+        };
+        let _ = self.with("merge_block_without_copies", |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE conflict SET pid = ?2, detail = ?3 WHERE id = ?1",
+                params![id, pid, detail],
+            )?;
+            tx.execute("DELETE FROM merge_block WHERE conflict_id = ?1", [id])?;
+            tx.commit()
+        });
     }
 
     /// `(kind, path, detail)` of every unresolved conflict.

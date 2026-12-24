@@ -50,15 +50,8 @@ pub fn library_name(local: &str) -> Cow<'_, str> {
     }
 }
 
-/// `COM¹` to `COM³` and `LPT¹` to `LPT³` are devices too.
-fn is_device(name: &str) -> bool {
-    is_windows_device_name(name)
-        || (name.contains(['¹', '²', '³'])
-            && is_windows_device_name(&name.replace(['¹', '²', '³'], "1")))
-}
-
 fn escape(name: &str) -> Cow<'_, str> {
-    let device = is_device(name);
+    let device = is_windows_device_name(name);
     let refused = |at: usize, c: char| match c {
         '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f' => true,
         '.' | ' ' => at + 1 == name.len(),
@@ -136,7 +129,7 @@ mod tests {
             assert_eq!(escape(name), local, "{name:?}");
             assert_eq!(unescape(local), name, "{local:?}");
             // What is written is itself a name Windows takes, once and for all.
-            assert!(!is_device(local), "{local:?}");
+            assert!(!is_windows_device_name(local), "{local:?}");
             assert!(!local.ends_with(['.', ' ']), "{local:?}");
             assert!(
                 !local.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*', '\r']),

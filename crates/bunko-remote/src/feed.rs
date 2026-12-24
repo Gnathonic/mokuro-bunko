@@ -108,7 +108,7 @@ use tokio::time::Instant;
 
 use crate::backend::{BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Pid, RNode};
 use crate::index::{Index, IndexChange, ROOT_EID, RelPath};
-use crate::names::{CONTROL_FILES, is_series_queue_path, nfc};
+use crate::names::{CONTROL_FILES, is_series_queue_path, mark, nfc};
 
 /// Consecutive failures before the engine reports [`EngineState::Offline`].
 const OFFLINE_AFTER: u32 = 3;
@@ -2397,6 +2397,8 @@ impl<B: Backend> Engine<B> {
             let roots: HashSet<Pid> = idx.roots().into_iter().collect();
             let nested: HashSet<Pid> = idx.nested_roots().into_iter().collect();
             let generation = idx.generation();
+            // The root's name as its node shows it.
+            let folder = nfc(mark(core.cfg.folder.as_bytes()).as_bytes());
             if check {
                 // Under the index lock, as an own write's index rewrite is: one that
                 // is not noted yet lands after this page.
@@ -2426,7 +2428,7 @@ impl<B: Backend> Engine<B> {
                     match it {
                         ChangeItem::Upsert(n)
                             if !n.trashed
-                                && nfc(&n.name_raw) == core.cfg.folder
+                                && nfc(&n.name_raw) == folder
                                 && idx.node(&pid).and_then(|o| o.parent) == n.parent =>
                         {
                             idx.upsert(&tx, n, generation, core.caps.mtime_granularity_ns)?;
@@ -2443,7 +2445,7 @@ impl<B: Backend> Engine<B> {
                     ChangeItem::Upsert(n) => {
                         if n.is_dir
                             && !nested.contains(&n.pid)
-                            && nfc(&n.name_raw) == core.cfg.folder
+                            && nfc(&n.name_raw) == folder
                             && n.parent
                                 .as_deref()
                                 .and_then(|p| idx.entry_by_pid(p))

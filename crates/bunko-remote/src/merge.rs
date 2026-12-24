@@ -48,8 +48,14 @@
 //!   another kind than planned (where the id is the path, a folder can take a file's
 //!   place, or a file a folder's). A move looks at its target folder the same way: into a
 //!   folder in the bin, a file would go to the bin too.
-//! - **Finishing:** an emptied losing member node is trashed only after a direct
-//!   listing shows it empty; anything else is re-planned in a later pass.
+//! - **Finishing:** an emptied losing member node is trashed only once the storage says
+//!   that nothing is in it ([`Backend::contents`]), asked again as the last call before the
+//!   trash. Junk ([`crate::names::junk_after`]) goes with it, junk that is still young makes
+//!   the folder wait for a later pass, and what Bunko lists is planned again. A folder that
+//!   holds anything else (what no listing shows) is **set aside**: it is renamed in its place
+//!   to `<name> (not merged)`, so it is no variant any more and keeps what is in it. That
+//!   counts as a move ([`RECREATE_LIMIT`]). Where the storage refuses the rename the folder
+//!   stays, and a conflict without copies to choose from says why.
 //! - **Closing:** a group is audited ([`CaseMergePolicy::audit`]) before it closes;
 //!   its row turns `done` and its paths stop being busy at once. Whoever sees a merge
 //!   finished, by either, finds its audit record.
@@ -103,14 +109,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::OwnedRwLockReadGuard;
 
-use crate::backend::{BErr, Backend, OpCtx, Pid, RNode, UploadSource, UploadTarget};
+use crate::backend::{BErr, Backend, OpCtx, Pid, RNode, Unlisted, UploadSource, UploadTarget};
 use crate::cache::{SMALL_MAX, now_ms};
 use crate::governor::{self, ApiClass};
-use crate::index::{Index, ROOT_EID, RelPath};
-use crate::names::{CONTROL_FILES, dedup_keeps_both, fold, nfc};
-use crate::outbox::{Crash, Op, OpKind, OpState, Proof};
+use crate::index::{Entry, Index, ROOT_EID, RelPath};
+use crate::names::{CONTROL_FILES, dedup_keeps_both, fold, is_folder_litter, mark, nfc, unmark};
+use crate::outbox::{Crash, Op, OpKind, OpState, Proof, unseen_in};
 use crate::state::{ConflictRow, random_id};
-use crate::store::{RemoteStore, Ver};
+use crate::store::{RemoteStore, Ver, berr_to_io};
 
 /// After this many finished merges of one losing spelling within [`RECREATE_WINDOW`]
 /// (the first and three recreations), a further recreation is not merged: the reader
@@ -124,6 +130,16 @@ const EVENT_CAP: usize = 100_000;
 /// How long a look at a folder above a step's file counts for the group's next steps
 /// (well below the feed's shortest poll).
 const LOOK_KEEP: Duration = Duration::from_secs(10);
+/// How often in a row a storage may fail to rename a folder it answers for, before the
+/// folder stays as it is ([`RemoteStore::set_aside`]).
+const ASIDE_TRIES: u32 = 3;
+/// `<name> (not merged)`, then `<name> (not merged 2)` up to this number.
+const ASIDE_MAX: u32 = 9;
+/// After this many merge intervals in which a set of folders could not be planned, for the
+/// same reason every time, an entry says so ([`RemoteStore::deferred`]).
+const DEFERRED_PASSES: u32 = 3;
+/// How that entry begins.
+const DEFERRED: &str = "Bunko could not look into this folder and the one it would be merged with";
 /// The detail of the recreate-loop guard's conflict.
 pub const RECREATING: &str = "Mokuro Reader keeps recreating this folder";
 /// The detail of a file against a folder.
@@ -306,6 +322,28 @@ fn last_name(rel: &RelPath) -> &str {
     rel.segments().last().map_or("", String::as_str)
 }
 
+/// The `n`th name for a set-aside folder that the storage calls `name` (as shown): the
+/// ending goes on the storage's own name, and one it has already is not kept.
+fn aside_name(name: &str, n: u32) -> String {
+    let bare = name
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" (not merged"))
+        .filter(|(bare, n)| {
+            let n = n.strip_prefix(' ').unwrap_or(n).as_bytes();
+            !bare.is_empty() && matches!(n, [] | [b'2'..=b'9'])
+        })
+        .map_or(name, |(bare, _)| bare);
+    let mut raw = unmark(bare).unwrap_or_else(|| bare.as_bytes().to_vec());
+    raw.extend_from_slice(
+        match n {
+            1 => " (not merged)".to_string(),
+            n => format!(" (not merged {n})"),
+        }
+        .as_bytes(),
+    );
+    mark(&raw)
+}
+
 /// The library path of a node the index has placed.
 fn path_in(idx: &Index, pid: &str) -> Option<RelPath> {
     idx.entry_by_pid(pid).and_then(|e| idx.path_of(e.eid))
@@ -341,6 +379,14 @@ impl Memo {
     }
 }
 
+/// What a group was made from: its scope, when it was planned, and its plan
+/// ([`Plan::fingerprint`]).
+struct Made {
+    scope: Scope,
+    planned: Instant,
+    print: String,
+}
+
 /// The merge's shared state: the policy, open scopes, recent events, the thread.
 pub(crate) struct MergeState {
     policy: Mutex<Option<Arc<dyn CaseMergePolicy>>>,
@@ -354,6 +400,10 @@ pub(crate) struct MergeState {
     /// Scopes planned with nothing to do (only blocks), or whose group made no
     /// progress, and when ([`Memo`]).
     memo: Mutex<HashMap<Scope, Memo>>,
+    /// This run's groups that wait for a later pass, by id: they are memoized once they end.
+    paused: Mutex<HashMap<String, Made>>,
+    /// Folder sets that could not be planned, why, and since when for that reason.
+    deferred: Mutex<HashMap<Scope, (Defer, Instant)>>,
     /// The folders above the running group's files as the provider answered for them, and
     /// when ([`LOOK_KEEP`]). Forgotten whenever a group starts or goes on.
     above: Mutex<HashMap<Pid, (Instant, RNode)>>,
@@ -377,6 +427,8 @@ impl MergeState {
             busy: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
             memo: Mutex::new(HashMap::new()),
+            paused: Mutex::new(HashMap::new()),
+            deferred: Mutex::new(HashMap::new()),
             above: Mutex::new(HashMap::new()),
             started: Instant::now(),
             quiet,
@@ -599,6 +651,22 @@ struct Extra {
     /// so its file is kept and the merge planned again.
     #[serde(default)]
     stay: Option<Stay>,
+    /// `Finish`: the name a rename was sent for ([`RemoteStore::set_aside`]).
+    #[serde(default)]
+    aside: Option<String>,
+}
+
+/// What is in a folder that is to go because it is empty, now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// Nothing, or only junk: it may go.
+    Nothing,
+    /// Something Bunko lists.
+    Listed,
+    /// Only what may be junk later, or is still being written.
+    Young,
+    /// Something Bunko cannot list.
+    Other,
 }
 
 /// Whether a trash step takes a folder because a file stays: only an empty one goes.
@@ -693,8 +761,9 @@ struct Plan {
     blocks: Vec<Block>,
     /// Folded names planned into each target node (moves and layers).
     taken: HashMap<Pid, HashSet<String>>,
-    /// A losing member listed empty: its finish is work of its own.
-    empty_loser: bool,
+    /// The losing members listed empty, and what is in them all the same: their finish is
+    /// work of its own.
+    empty: Vec<(Pid, Left)>,
 }
 
 impl Plan {
@@ -703,7 +772,7 @@ impl Plan {
             && self.steps.is_empty()
             && self.submits.is_empty()
             && self.l_trash.is_empty()
-            && !self.empty_loser)
+            && self.empty.is_empty())
     }
 
     /// What the plan would do, as one string: the same steps on the same versions, and
@@ -746,6 +815,11 @@ impl Plan {
                     b.detail
                 )
             }))
+            .chain(
+                self.empty
+                    .iter()
+                    .map(|(pid, left)| format!("empty\0{pid}\0{left:?}")),
+            )
             .collect();
         lines.sort_unstable();
         let mut h = Sha256::new();
@@ -753,7 +827,6 @@ impl Plan {
             h.update(l.as_bytes());
             h.update(b"\n");
         }
-        h.update([u8::from(self.empty_loser)]);
         hex::encode(h.finalize())
     }
 
@@ -860,7 +933,8 @@ enum StepEnd {
     Done,
     /// Not now (the store left `Online`, a retryable error): the group pauses.
     Pause,
-    /// What the step relies on is not there: the group's steps are dropped.
+    /// What the step relies on is not there: the group's steps are dropped (a folder that
+    /// cannot go yet: its own only). The same plan may run next time.
     Replan,
 }
 
@@ -996,7 +1070,8 @@ impl<B: Backend> RemoteStore<B> {
     /// other side goes to the provider trash (where there is none it is deleted) through
     /// a merge journal group (the next pass then merges what is left). Returns the group
     /// id. A folder with something in it is refused where a file is to stay: nothing in it
-    /// is a copy of that file.
+    /// is a copy of that file. Of two folders the other one goes with what is in it, but
+    /// where that is for good not with anything Bunko does not show ([`Core::holds_unseen`]).
     pub fn resolve_conflict(&self, id: i64, choice: ResolveChoice) -> io::Result<String> {
         let row = self
             .core
@@ -1070,10 +1145,18 @@ impl<B: Backend> RemoteStore<B> {
             ));
         }
         for p in &steps {
+            let folder = &p.dest;
             if !folder_for_a_file(p.is_dir, p.stay.as_ref()) {
+                // Of two folders one goes with everything in it: where that is for good,
+                // only with what Bunko shows.
+                if p.is_dir
+                    && self.core.caps.trash_is_final
+                    && self.holds_unseen(&p.pid).map_err(berr_to_io)?
+                {
+                    return Err(unseen_in(folder));
+                }
                 continue;
             }
-            let folder = &p.dest;
             let button = match choice {
                 ResolveChoice::KeepThis => "Keep that copy",
                 ResolveChoice::KeepThat => "Keep this copy",
@@ -1182,14 +1265,23 @@ impl<B: Backend> RemoteStore<B> {
         if !self.can_run() {
             return;
         }
+        self.settle_not_aside();
         let open = {
             let _journal = self.merge.journal.lock();
             self.open_group_ids()
         };
         for gid in open {
-            match self.run_group(&gid, policy.as_ref()) {
-                Ok(GroupEnd::Done | GroupEnd::Replan) => {}
-                Ok(GroupEnd::Paused) | Err(Crash) => return,
+            let made = self.merge.paused.lock().remove(&gid);
+            let Ok(end) = self.run_group(&gid, policy.as_ref()) else {
+                return;
+            };
+            let paused = matches!(end, GroupEnd::Paused);
+            // One that a look ended now is planned again at once: much may have passed.
+            if let Some(made) = made.filter(|_| !matches!(end, GroupEnd::Replan)) {
+                self.memo_end(&gid, made, end);
+            }
+            if paused {
+                return;
             }
         }
         if self.dedup_on() {
@@ -1308,10 +1400,14 @@ impl<B: Backend> RemoteStore<B> {
             Ok(p) => p,
             Err(why) => {
                 tracing::info!(scope = ?scope, "case merge deferred: {why}");
+                if !scope.stem {
+                    self.deferred(scope, &losers[0], None, why);
+                }
                 self.merge.unmark_probe(scope);
                 return Ok(());
             }
         };
+        self.not_deferred(scope, &losers);
         self.record_blocks(&plan.blocks);
         self.leave_out_unseen(scope, &mut plan);
         if !plan.work() {
@@ -1347,12 +1443,54 @@ impl<B: Backend> RemoteStore<B> {
             losers_s.join(", "),
             winner
         );
-        match self.run_group(&gid, policy)? {
-            GroupEnd::Done => self.memo_if_idle(&gid, scope, planned, Some(print)),
-            GroupEnd::Replan => self.memo_if_idle(&gid, scope, planned, None),
-            GroupEnd::Paused => {}
-        }
+        let end = self.run_group(&gid, policy)?;
+        let made = Made {
+            scope: scope.clone(),
+            planned,
+            print,
+        };
+        self.memo_end(&gid, made, end);
         Ok(())
+    }
+
+    /// The folder set `scope` could not be planned. A storage that gives the same answer
+    /// [`DEFERRED_PASSES`] intervals long will hardly give another one: an entry for the
+    /// folder `at` (`pid`, else the one its path shows) then says why nothing is merged.
+    fn deferred(&self, scope: &Scope, at: &RelPath, pid: Option<&str>, why: Defer) {
+        let since = {
+            let mut all = self.merge.deferred.lock();
+            all.retain(|_, (_, since)| since.elapsed() < EVENT_RETAIN);
+            let e = all
+                .entry(scope.clone())
+                .or_insert_with(|| (why.clone(), Instant::now()));
+            if e.0 != why {
+                *e = (why.clone(), Instant::now());
+            }
+            e.1
+        };
+        if at.is_root() || since.elapsed() < self.merge.interval * DEFERRED_PASSES {
+            return;
+        }
+        let shown = || self.core.index.lock().lookup(at)?.winner_pid;
+        if let Some(pid) = pid.map(str::to_string).or_else(shown) {
+            let detail = format!("{DEFERRED}: {why}. Look at them where the library is stored");
+            let state = &self.core.state;
+            state.merge_block_without_copies(&at.to_string(), &pid, &detail);
+        }
+    }
+
+    /// The folder set `scope` was planned: an entry of [`Self::deferred`] for one of the
+    /// folders `at` is over.
+    fn not_deferred(&self, scope: &Scope, at: &[RelPath]) {
+        self.merge.deferred.lock().remove(scope);
+        for c in self.core.state.conflict_rows() {
+            if c.kind == ConflictRow::CaseMergeBlocked.as_str()
+                && c.detail.starts_with(DEFERRED)
+                && at.iter().any(|p| p.to_string() == c.path)
+            {
+                self.core.state.conflict_resolve(c.id);
+            }
+        }
     }
 
     /// A finished group that moved and trashed nothing (every step refused, blocked or
@@ -1361,8 +1499,16 @@ impl<B: Backend> RemoteStore<B> {
     /// only a change since (or the memo's age) plans it again, and with its plan
     /// (`print`), so that planning the same again journals nothing
     /// ([`Self::unchanged_idle`]). A group a look ended comes without its plan: the same
-    /// plan may run next time.
-    fn memo_if_idle(&self, gid: &str, scope: &Scope, planned: Instant, print: Option<String>) {
+    /// plan may run next time. One that waits is memoized when it has ended.
+    fn memo_end(&self, gid: &str, made: Made, end: GroupEnd) {
+        let print = match end {
+            GroupEnd::Done => Some(made.print),
+            GroupEnd::Replan => None,
+            GroupEnd::Paused => {
+                self.merge.paused.lock().insert(gid.to_string(), made);
+                return;
+            }
+        };
         let idle = self
             .core
             .state
@@ -1378,7 +1524,7 @@ impl<B: Backend> RemoteStore<B> {
             self.merge
                 .memo
                 .lock()
-                .insert(scope.clone(), Memo::new(planned, print));
+                .insert(made.scope, Memo::new(made.planned, print));
         }
     }
 
@@ -1536,10 +1682,12 @@ impl<B: Backend> RemoteStore<B> {
             Ok(p) => p,
             Err(why) => {
                 tracing::info!(path = %set.path, "duplicate merge deferred: {why}");
+                self.deferred(scope, &set.path, Some(&set.members[1].pid), why);
                 self.merge.unmark_probe(scope);
                 return Ok(());
             }
         };
+        self.not_deferred(scope, std::slice::from_ref(&set.path));
         self.leave_out_unseen(scope, &mut plan);
         if !plan.work() {
             self.merge
@@ -1574,11 +1722,13 @@ impl<B: Backend> RemoteStore<B> {
             set.members.len(),
             shown(&set.path)
         );
-        match self.run_group(&gid, policy)? {
-            GroupEnd::Done => self.memo_if_idle(&gid, scope, planned, Some(print)),
-            GroupEnd::Replan => self.memo_if_idle(&gid, scope, planned, None),
-            GroupEnd::Paused => {}
-        }
+        let end = self.run_group(&gid, policy)?;
+        let made = Made {
+            scope: scope.clone(),
+            planned,
+            print,
+        };
+        self.memo_end(&gid, made, end);
         Ok(())
     }
 
@@ -1632,7 +1782,7 @@ impl<B: Backend> RemoteStore<B> {
             }
             have.extend(planned.iter().map(|(k, v)| (k.clone(), v.clone())));
             let items = self.list(&d.pid).map_err(defer)?;
-            plan.empty_loser |= items.is_empty();
+            let finish = !items.is_empty() || self.emptied(&mut plan, &d.pid)?;
             for item in items {
                 let name = nfc(&item.name_raw);
                 // A name that is no library path stays (and so does its folder).
@@ -1682,6 +1832,9 @@ impl<B: Backend> RemoteStore<B> {
                         plan.l_trash.push(trash(&vg, &item, rel.clone(), stay));
                     }
                 }
+            }
+            if !finish {
+                continue;
             }
             plan.finishes.push(Planned {
                 kind: StepKind::Finish,
@@ -1819,6 +1972,23 @@ impl<B: Backend> RemoteStore<B> {
 
     // ---- planning ---------------------------------------------------------------
 
+    /// [`Backend::contents`] of the folder `pid`: what Bunko lists there, and whether there
+    /// is anything else.
+    fn contents(&self, pid: &str) -> Result<(Vec<RNode>, Unlisted), BErr> {
+        let backend = self.core.backend.clone();
+        let pid = pid.to_string();
+        self.block_on_as("case merge", Some(ApiClass::Background), async move {
+            let mut listed = Vec::new();
+            let mut sink = |n: RNode| {
+                if !n.trashed {
+                    listed.push(n);
+                }
+            };
+            let rest = backend.contents(&pid, &mut sink).await?;
+            Ok((listed, rest))
+        })
+    }
+
     fn list(&self, pid: &str) -> Result<Vec<RNode>, BErr> {
         let backend = self.core.backend.clone();
         let pid = pid.to_string();
@@ -1836,15 +2006,44 @@ impl<B: Backend> RemoteStore<B> {
         })
     }
 
-    /// Whether the folder `pid` holds nothing: neither in the provider's listing now nor in
-    /// the index (which also shows what Bunko has yet to upload there).
+    /// What is in the folder `pid`, asked of the storage now ([`Backend::contents`]).
+    fn left_in(&self, pid: &str) -> Result<Left, BErr> {
+        let (listed, rest) = self.contents(pid)?;
+        Ok(match rest {
+            _ if !listed.is_empty() => Left::Listed,
+            Unlisted { other: true, .. } => Left::Other,
+            Unlisted { young: true, .. } => Left::Young,
+            _ => Left::Nothing,
+        })
+    }
+
+    /// A losing member was listed empty: whether its finish is worth a step. Not while all
+    /// there is may be junk later: the step could only find that out again, and the scope is
+    /// planned again within [`EVENT_RETAIN`].
+    fn emptied(&self, plan: &mut Plan, pid: &str) -> Result<bool, Defer> {
+        let left = self.left_in(pid).map_err(defer)?;
+        if matches!(left, Left::Nothing | Left::Other) {
+            plan.empty.push((pid.to_string(), left));
+        }
+        Ok(left != Left::Young)
+    }
+
+    fn holds_unseen(&self, pid: &str) -> Result<bool, BErr> {
+        let (core, pid) = (self.core.clone(), pid.to_string());
+        self.block_on_as("case merge", Some(ApiClass::Background), async move {
+            core.holds_unseen(&pid).await
+        })
+    }
+
+    /// Whether the folder `pid` holds nothing: neither in the storage now nor in the index
+    /// (which also shows what Bunko has yet to upload there).
     fn is_empty(&self, pid: &str) -> Result<bool, BErr> {
         let indexed = {
             let idx = self.core.index.lock();
             idx.entry_by_pid(pid)
                 .is_some_and(|e| !idx.children(e.eid).is_empty())
         };
-        Ok(!indexed && self.list(pid)?.is_empty())
+        Ok(!indexed && self.left_in(pid)? == Left::Nothing)
     }
 
     fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
@@ -2030,9 +2229,12 @@ impl<B: Backend> RemoteStore<B> {
             w_kids.extend(self.list(m).map_err(defer)?);
         }
         let mut l_kids = Vec::new();
+        let mut finish = Vec::new();
         for m in l_members {
             let kids = self.list(m).map_err(defer)?;
-            plan.empty_loser |= kids.is_empty();
+            if !kids.is_empty() || self.emptied(plan, m)? {
+                finish.push(m);
+            }
             l_kids.extend(kids);
         }
         let taken: HashSet<String> = w_kids.iter().map(|n| fold(&nfc(&n.name_raw))).collect();
@@ -2134,7 +2336,7 @@ impl<B: Backend> RemoteStore<B> {
             let wg: Vec<Named> = wn.iter().filter(|n| n.key == key).cloned().collect();
             self.pair(policy, &key, &wg, &lg, &target, w, l, plan)?;
         }
-        for m in l_members {
+        for m in finish {
             plan.finishes.push(Planned {
                 kind: StepKind::Finish,
                 vg: format!("{l}/"),
@@ -2355,6 +2557,15 @@ impl<B: Backend> RemoteStore<B> {
                     let Some(dest) = w.join(name) else { continue };
                     moves.push(Planned::mv(&vg, &lf.node, lrel, dest, target));
                 }
+                // What a file manager keeps for a folder says nothing about the other one.
+                Part::Other if is_folder_litter(&lf.name) => {
+                    l_trash.push(Planned::trash(
+                        &vg,
+                        &lf.node,
+                        lrel,
+                        Stay::of(&wf.node, &wrel),
+                    ));
+                }
                 Part::Layer(_) | Part::Other => {
                     block(plan, format!("{lrel} and {wrel} differ"));
                     return Ok(());
@@ -2432,6 +2643,7 @@ impl<B: Backend> RemoteStore<B> {
                 series: p.series.as_ref().map(ToString::to_string),
                 expect_dup: p.expect_dup,
                 stay: p.stay.clone(),
+                aside: None,
             })
             .ok();
             if let Some(bytes) = &p.bytes {
@@ -2759,7 +2971,7 @@ impl<B: Backend> RemoteStore<B> {
                     self.step_trash(gid, &mut op, &ex, facts_in, &mut hooks)
                 }
                 StepKind::Replace => self.step_replace(gid, &mut op, &mut hooks),
-                StepKind::Finish => self.step_finish(gid, &mut op, &mut hooks),
+                StepKind::Finish => self.step_finish(gid, &mut op, ex, &mut hooks),
             }
         };
         // The DB hooks run once per file, outside the op lock (a hook may write).
@@ -2954,7 +3166,8 @@ impl<B: Backend> RemoteStore<B> {
     /// Trash `pid` if it is still the judged version, of the judged kind (`is_dir`: a
     /// folder), at its place (`op.dest`, [`Self::placed`]), and the copy it gives way to is
     /// there (`relies`, for [`Self::stays`]; `None`: an emptied folder, which gives way to
-    /// none); COMMITTED as a ledger trash.
+    /// none). A folder that goes because it is empty, or for good, is asked about once more,
+    /// as the last call before it goes. COMMITTED as a ledger trash.
     #[allow(clippy::too_many_arguments)]
     fn trash_node(
         &self,
@@ -3001,15 +3214,7 @@ impl<B: Backend> RemoteStore<B> {
             return Ok(StepEnd::Done);
         }
         let go = match relies {
-            Some((ex, facts_in)) => match self.stays(ex, facts_in) {
-                Ok(true) if folder_for_a_file(ex.is_dir, ex.stay.as_ref()) => {
-                    match self.is_empty(pid) {
-                        Err(e) if !retryable(&e) => Ok(false),
-                        r => r,
-                    }
-                }
-                r => r,
-            },
+            Some((ex, facts_in)) => self.stays(ex, facts_in),
             None => Ok(true),
         };
         let go = match go {
@@ -3033,6 +3238,26 @@ impl<B: Backend> RemoteStore<B> {
         let core = self.core.clone();
         let p2 = pid.to_string();
         let _window = self.block_on("case merge", self.core.commit_window());
+        let empty = match relies {
+            None => self.left_in(pid).map(|l| l == Left::Nothing),
+            Some((ex, _)) if folder_for_a_file(ex.is_dir, ex.stay.as_ref()) => self.is_empty(pid),
+            // Of two folders one was chosen: the other goes with what Bunko shows in it.
+            Some(_) if is_dir && self.core.caps.trash_is_final => {
+                self.holds_unseen(pid).map(|unseen| !unseen)
+            }
+            Some(_) => Ok(true),
+        };
+        match empty {
+            Ok(true) => {}
+            Err(e) if retryable(&e) => {
+                // Nothing was sent.
+                op.state = OpState::Held;
+                op.last_error = Some(e.to_string());
+                let _ = self.core.save_op(op);
+                return Ok(StepEnd::Pause);
+            }
+            Ok(false) | Err(_) => return Ok(self.replan(gid, op)),
+        }
         let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
             core.discard_node(&p2, false, if_cver.as_deref()).await
         });
@@ -3055,6 +3280,7 @@ impl<B: Backend> RemoteStore<B> {
             }
             Err(e) => {
                 tracing::info!(%pid, "case merge: not trashed ({e}); re-planned later");
+                self.core.feed.poll_now(); // a part of it may have gone
                 self.core.drop_op(op, false);
                 Ok(StepEnd::Done)
             }
@@ -3347,12 +3573,23 @@ impl<B: Backend> RemoteStore<B> {
         &self,
         gid: &str,
         op: &mut Op,
+        ex: Extra,
         hooks: &mut Vec<HookCall>,
     ) -> Result<StepEnd, Crash> {
         let Some(pid) = op.target_pid.clone() else {
             self.core.drop_op(op, false);
             return Ok(StepEnd::Done);
         };
+        // A rename that was sent may have landed.
+        match self.landed_aside(op, &ex, &pid) {
+            Ok(Some(n)) => return self.aside(gid, op, &pid, n),
+            Ok(None) => {}
+            Err(e) if retryable(&e) => return Ok(self.paused(op, &e)),
+            Err(_) => {
+                self.core.drop_op(op, false);
+                return Ok(StepEnd::Replan);
+            }
+        }
         if self.group_flag(gid, "no_trash") {
             self.core.drop_op(op, false);
             return Ok(StepEnd::Done);
@@ -3362,20 +3599,199 @@ impl<B: Backend> RemoteStore<B> {
         if let Some(w) = op.src.clone() {
             self.rebase_pending(&op.dest, &w);
         }
-        // §5.9 Finishing: only a member a direct listing shows empty.
-        match self.list(&pid) {
-            Ok(kids) if kids.is_empty() => {}
-            Ok(_) | Err(BErr::NotFound) => {
+        // §5.9 Finishing: only a member that really is empty goes.
+        match self.left_in(&pid) {
+            Ok(Left::Nothing) => self.trash_node(gid, op, &pid, None, false, true, None, hooks),
+            Ok(Left::Other) => self.set_aside(gid, op, ex, &pid),
+            Ok(Left::Listed) | Err(BErr::NotFound) => {
                 self.core.drop_op(op, false);
-                return Ok(StepEnd::Done);
+                Ok(StepEnd::Done)
             }
-            Err(e) if retryable(&e) => return Ok(StepEnd::Pause),
-            Err(_) => {
+            Err(e) if retryable(&e) => Ok(self.paused(op, &e)),
+            Ok(Left::Young) | Err(_) => {
                 self.core.drop_op(op, false);
-                return Ok(StepEnd::Done);
+                Ok(StepEnd::Replan)
             }
         }
-        self.trash_node(gid, op, &pid, None, false, true, None, hooks)
+    }
+
+    /// The step waits for a later pass.
+    fn paused(&self, op: &mut Op, e: &BErr) -> StepEnd {
+        op.last_error = Some(e.to_string());
+        let _ = self.core.save_op(op);
+        StepEnd::Pause
+    }
+
+    /// Rename the losing folder `pid` in its place, as it holds something no listing shows:
+    /// it cannot go, and under its own name it would stay a variant of the winner. A free
+    /// name is looked for first, as some storages take a name twice.
+    fn set_aside(
+        &self,
+        gid: &str,
+        op: &mut Op,
+        mut ex: Extra,
+        pid: &str,
+    ) -> Result<StepEnd, Crash> {
+        if op.dest.is_root() {
+            // The library's own folder is found by its name.
+            tracing::info!("case merge: a second library folder is not empty; it stays");
+            self.core.drop_op(op, false);
+            return Ok(StepEnd::Done);
+        }
+        let node = match self.stat(pid) {
+            Ok(Some(n)) if !n.trashed && n.is_dir => n,
+            Err(e) if retryable(&e) => return Ok(self.paused(op, &e)),
+            _ => return Ok(self.replan(gid, op)),
+        };
+        match self.placed(&node, &op.dest) {
+            Ok(true) => {}
+            Ok(false) => return Ok(self.replan(gid, op)),
+            Err(e) => return Ok(self.paused(op, &e)),
+        }
+        let Some(parent) = node.parent.clone() else {
+            return Ok(self.replan(gid, op));
+        };
+        let mut taken: HashSet<String> = match self.list(&parent) {
+            Ok(kids) => kids.iter().map(|n| fold(&nfc(&n.name_raw))).collect(),
+            Err(e) if retryable(&e) => return Ok(self.paused(op, &e)),
+            Err(_) => return Ok(self.replan(gid, op)),
+        };
+        {
+            let idx = self.core.index.lock();
+            if let Some(e) = idx.lookup(&parent_of(&op.dest)) {
+                taken.extend(idx.children(e.eid).iter().map(|k| fold(&k.name)));
+            }
+        }
+        op.parent_pid = Some(parent);
+        for n in 1..=ASIDE_MAX {
+            let name = aside_name(&nfc(&node.name_raw), n);
+            if taken.contains(&fold(&name)) {
+                continue;
+            }
+            ex.aside = Some(name.clone());
+            op.extra = serde_json::to_string(&ex).ok();
+            op.state = OpState::Uploading;
+            let _ = self.core.save_op(op);
+            self.core.fail_at("MERGE_ASIDE")?;
+            let backend = self.core.backend.clone();
+            let p2 = pid.to_string();
+            let _window = self.block_on("case merge", self.core.commit_window());
+            let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
+                backend.update(&p2, None, Some(&name), None).await
+            });
+            match r {
+                Ok(n) => {
+                    self.core.fail_at("MERGE_ASIDE_DONE")?;
+                    return self.aside(gid, op, pid, n);
+                }
+                Err(BErr::NameConflict | BErr::PreconditionFailed) => {}
+                Err(BErr::Transient(e)) if op.attempts + 1 >= ASIDE_TRIES => {
+                    return match (self.landed_aside(op, &ex, pid), self.stat(pid)) {
+                        (Ok(Some(n)), _) => self.aside(gid, op, pid, n),
+                        // The storage answers for the folder and does not rename it.
+                        (Ok(None), Ok(Some(_))) => Ok(self.not_aside(gid, op, pid, &e)),
+                        _ => Ok(self.paused(op, &BErr::Transient(e))),
+                    };
+                }
+                Err(e) if retryable(&e) => {
+                    op.attempts += u32::from(matches!(e, BErr::Transient(_)));
+                    return Ok(self.paused(op, &e));
+                }
+                Err(BErr::NotFound) => return Ok(self.replan(gid, op)),
+                Err(e) => return Ok(self.not_aside(gid, op, pid, &e.to_string())),
+            }
+        }
+        let why = "the names for it are all taken";
+        Ok(self.not_aside(gid, op, pid, why))
+    }
+
+    /// The folder `pid` as [`Self::set_aside`] renamed it, when its rename was sent before
+    /// (`op` says so) and landed.
+    fn landed_aside(&self, op: &Op, ex: &Extra, pid: &str) -> Result<Option<RNode>, BErr> {
+        let (OpState::Uploading, Some(name), Some(parent)) = (op.state, &ex.aside, &op.parent_pid)
+        else {
+            return Ok(None);
+        };
+        let now = match self.stat(pid) {
+            Err(BErr::NotFound) => None,
+            r => r?.filter(|n| !n.trashed),
+        };
+        if !self.core.caps.path_ids || now.is_some() {
+            return Ok(now.filter(|n| nfc(&n.name_raw) == *name));
+        }
+        // Where the id is the path, the old one is gone: nothing had the new name before.
+        let (backend, parent, name) = (self.core.backend.clone(), parent.clone(), name.clone());
+        let (found, _) =
+            self.block_on_as("case merge", Some(ApiClass::Background), async move {
+                backend.find_named(&parent, &name).await
+            })?;
+        Ok(found.into_iter().find(|n| n.is_dir))
+    }
+
+    /// COMMITTED for a set-aside folder, now `n`: a move like any other.
+    fn aside(&self, gid: &str, op: &mut Op, pid: &str, n: RNode) -> Result<StepEnd, Crash> {
+        let from = op.dest.clone();
+        let Some(to) = parent_of(&from).join(nfc(&n.name_raw)) else {
+            return Ok(self.replan(gid, op));
+        };
+        tracing::warn!(
+            "[STORAGE] {from} holds something Bunko cannot list, so it was not removed after \
+             the merge: it is now {to}"
+        );
+        // Another folder of the losing name keeps that path standing.
+        let stands = {
+            let idx = self.core.index.lock();
+            idx.lookup(&from)
+                .is_some_and(|e| idx.members(e.eid).iter().any(|m| m.pid != pid))
+        };
+        op.dest = to.clone();
+        self.core
+            .commit_move(op, if stands { &to } else { &from }, pid, n)?;
+        self.group_bump(gid, "moved");
+        Ok(StepEnd::Done)
+    }
+
+    /// Resolve the entries of [`Self::not_aside`] and [`Self::deferred`] whose folder is gone
+    /// or has another path, or is by now, like every folder above it, the only one of its name.
+    fn settle_not_aside(&self) {
+        for c in self.core.state.conflict_rows() {
+            if c.kind != ConflictRow::CaseMergeBlocked.as_str() || !c.this.is_empty() {
+                continue;
+            }
+            let stands = c.pid.is_some_and(|pid| {
+                let idx = self.core.index.lock();
+                // Its counterpart may be below another spelling of a folder above.
+                let up = |e: &Entry| idx.entry(e.parent?);
+                let twin = |e: Entry| {
+                    let twins = |parent| idx.variants(parent, &fold(&e.name)).len() > 1;
+                    e.parent.is_some_and(|p| e.members > 1 || twins(p))
+                };
+                idx.entry_by_pid(&pid).is_some_and(|e| {
+                    idx.path_of(e.eid).is_some_and(|p| p.to_string() == c.path)
+                        && std::iter::successors(Some(e), up).any(twin)
+                })
+            });
+            if !stands {
+                self.core.state.conflict_resolve(c.id);
+            }
+        }
+    }
+
+    /// The storage does not rename the folder: it stays as it is, and one entry says why.
+    /// There is no copy to choose, so the entry has none.
+    fn not_aside(&self, gid: &str, op: &Op, pid: &str, why: &str) -> StepEnd {
+        self.core.state.merge_block_without_copies(
+            &op.dest.to_string(),
+            pid,
+            &format!(
+                "the folder holds something Bunko cannot list, so it was not removed, and the \
+                 storage did not rename it ({why}). Look at it where the library is stored"
+            ),
+        );
+        self.group_bump(gid, "blocked");
+        self.core.feed.poll_now(); // a part of it may have moved
+        self.core.drop_op(op, false);
+        StepEnd::Done
     }
 }
 

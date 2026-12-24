@@ -1195,6 +1195,7 @@ impl Backend for OneDriveBackend {
             duplicate_names: false,
             // `cTag`: the item's content tag, new with every content change.
             content_versions: true,
+            trash_is_final: false,
         }
     }
 

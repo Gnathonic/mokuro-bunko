@@ -305,6 +305,62 @@ account cannot write to the library at all, new OCR work waits (the queue says
 
 Give the account write access, or move the folder out of the library.
 
+#### Names Bunko shows another way
+
+A cloud library or a library folder can hold names that no path can. Bunko lists these
+files too and shows such a name with a mark, a `␛` and what it stands for. The storage
+keeps its own name, and what Bunko puts beside the file gets the real name as well.
+
+| In the storage | In Bunko |
+|---|---|
+| `Ranma 1/2` (Google Drive, MEGA) | `Ranma 1␛／2` |
+| `Fate\Zero` | `Fate␛＼Zero` |
+| `X: 1` (one letter and a `:` at the start, also after dots) | `X␛： 1` |
+| a control character, or a byte that is not UTF-8 | `␛` and three digits, such as `Icon␛013` |
+| `␛` | `␛␛` |
+
+Any other name is shown as it is, `Re:Zero 1` too.
+
+- Mokuro Reader connected to the storage itself shows the name the storage has. If it
+  differs from the one in this table, the reader takes them for two titles.
+- A client that makes a new file or folder over WebDAV gives the name as Bunko shows it:
+  `X␛： 1`, not `X: 1`, which is refused (400).
+- A new file with a `:`, a `\`, a control character or a byte that is not UTF-8 in its name
+  needs a storage that takes it. A WebDAV server is asked once, with five small files in a
+  folder of Bunko's own; OneDrive and a library folder on Windows take none of them. If the
+  storage does not take the name, a volume of that name can be read, moved and deleted, but
+  gets no cover, and its OCR result cannot be saved: the OCR of the volume fails with that
+  reason. It is tried again after pauses that grow to a week, or when you choose **Retry
+  failed volumes** in the admin panel. A name the storage takes, given to the volume there,
+  settles it.
+- On Windows, a library folder can hold names that end in a dot or a space, or that Windows
+  keeps for devices (`CON`), when another system made them. Bunko does not list these.
+- On WebDAV and in a library folder, Bunko does not list a name with a `\` beside a part of
+  only dots or spaces, such as `x\..\y.cbz`: some systems read it as the way to another file.
+
+#### Folders that hold something Bunko cannot list
+
+A folder can hold something no listing shows: a file the storage reports an error for, a
+link in a library folder, a file on MEGA that does not decrypt, one of the names above that
+Bunko does not list. Bunko does not remove such a folder as if it were empty.
+
+- After a merge of two spellings of a series (`Fate` and `fate`), or of two folders of one
+  name, the emptied folder is removed. If it still holds something like this, it stays in
+  its place under the name `fate (not merged)`. Look at it where the library is stored, move
+  what you want to keep into the series, and delete the folder there.
+- If the storage does not let Bunko rename the folder, both spellings stay, and the storage
+  status names the folder and the reason. Until one of them is gone, neither takes uploads or
+  OCR.
+- If the storage does not say what is in one of the two folders, they are not merged, and
+  after a while the storage status says so. The merge follows by itself once it does.
+- Deleting a folder that looks empty but is not, or on a WebDAV server any series with such a
+  file in it, is refused (409), and nothing is removed. Delete it where the library is stored.
+  The same goes for "Keep this copy" and "Keep that copy" between two folders.
+- On a WebDAV server the delete is also refused for a file that Bunko does not show yet. It
+  looks for it at once: delete the folder again when you have seen what is in it.
+- Leftovers go with the folder: a part of an upload of Bunko's own that is more than a day
+  old, and a browser's `.crswap` file after ten minutes.
+
 #### Signing in to Google Drive or OneDrive
 
 The setup wizard, the admin panel's Library overview and

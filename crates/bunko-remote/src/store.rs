@@ -1758,6 +1758,18 @@ impl<B: Backend> RemoteStore<B> {
         Ok(rel)
     }
 
+    /// [`Self::rel`] of an entry about to be made at `p`: a name that no entry is shown
+    /// under is one the storage does not take (400), not a missing file.
+    pub(crate) fn new_rel(&self, p: &Path) -> io::Result<RelPath> {
+        self.rel(p).map_err(|e| {
+            if p.starts_with(&self.cfg.root) {
+                berr_to_io(BErr::InvalidName)
+            } else {
+                e
+            }
+        })
+    }
+
     pub(crate) fn lookup(&self, p: &Path) -> io::Result<Entry> {
         let rel = self.rel(p)?;
         self.core
@@ -2304,7 +2316,7 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     /// publish would give (this Bunko still claiming, or another one holding it). A
     /// new name must be one the provider takes ([`Self::check_new_name`]).
     fn writable(&self, p: &Path) -> io::Result<()> {
-        let rel = self.rel(p)?;
+        let rel = self.new_rel(p)?;
         if self.core.fence_open() {
             self.check_new_name(&rel)
         } else {
@@ -2315,7 +2327,7 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     /// As [`Self::writable`], but a listed name is asked about too: the caller removes
     /// its entry next.
     fn takes_name(&self, p: &Path) -> io::Result<()> {
-        let rel = self.rel(p)?;
+        let rel = self.new_rel(p)?;
         if self.core.fence_open() {
             self.check_name_anew(&rel)
         } else {

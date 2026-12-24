@@ -325,9 +325,9 @@ pub fn refused_now(e: &std::io::Error) -> bool {
 }
 
 /// A remote store did not take the file at `dest`, and not because it cannot write now:
-/// its provider refuses the name, or the store works (a health the scheduler claims in),
-/// holds the library, and the file was refused after all its tries (a folder that refuses
-/// writes).
+/// its provider refuses the name, or the file for another reason that stays, or the store
+/// works (a health the scheduler claims in), holds the library, and the file was refused
+/// after all its tries (a folder that refuses writes).
 /// Running the job again at once would only be refused again, so it is a failure, with
 /// its record and growing back-off.
 pub fn refused_there(dest: &Path, e: &std::io::Error) -> bool {
@@ -337,6 +337,8 @@ pub fn refused_there(dest: &Path, e: &std::io::Error) -> bool {
         s.caps().remote
             && match class {
                 ErrorClass::InvalidName => true,
+                // The provider's own answer, not trouble on this machine.
+                ErrorClass::Other => e.get_ref().is_some_and(|e| e.is::<bunko_remote::BErr>()),
                 ErrorClass::Unavailable { retry_after: None } => {
                     matches!(
                         s.health(),
@@ -530,7 +532,20 @@ fn install(req: &CollectRequest) -> Outcome {
         .as_ref()
         .and_then(super::upgrade::engine_of);
         let (mode, durability) = match reconcile_existing(&plain, &gz, result_facts.as_ref()) {
-            Existing::Absent => (Mode::CreateNew, Durability::Deferred),
+            Existing::Absent => {
+                // A storage can hold a volume and take no new file of such a name. Asked
+                // now: a Deferred write is refused when nobody listens any more.
+                if let Err(e) = fs::takes_name(&plain)
+                    && bunko_store::classify(&e) == bunko_store::ErrorClass::InvalidName
+                {
+                    return Outcome::Failed(format!(
+                        "the storage does not take the {} sidecar as {}: {e}",
+                        row.name,
+                        plain.display()
+                    ));
+                }
+                (Mode::CreateNew, Durability::Deferred)
+            }
             Existing::Keep => {
                 // The census owed this result for what it judged at `plain`; what is
                 // there is judged again, on its bytes.

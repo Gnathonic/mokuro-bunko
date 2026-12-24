@@ -1338,6 +1338,7 @@ mod tests {
             path_ids: false,
             duplicate_names: true,
             content_versions: true,
+            trash_is_final: false,
         };
         assert_eq!(pacing(&base), (Duration::from_secs(120), 30));
         let onedrive = BackendCaps {

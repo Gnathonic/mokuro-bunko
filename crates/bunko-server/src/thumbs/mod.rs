@@ -748,6 +748,15 @@ fn ensure_cover(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // A storage can hold a volume and take no new file of such a name: known before the
+    // volume is read for nothing. Not asked again until the archive changes, or a restart.
+    if nocover.is_some()
+        && let Some(cover) = bunko_library::sidecar::sibling(cbz, ".webp")
+        && let Err(e) = fs::takes_name(&cover)
+        && bunko_store::classify(&e) == bunko_store::ErrorClass::InvalidName
+    {
+        return Err(format!("The storage takes no cover for {name}: {e}"));
+    }
     let bytes = match cover_image(cbz) {
         Cover::Image(b) => b,
         Cover::None(why) => {
@@ -982,7 +991,8 @@ fn stamp(path: &Path) -> Option<Stamp> {
 #[derive(Default)]
 pub struct Thumbnails {
     pending: AtomicI64,
-    /// Covers that would not decode, by archive stamp (not retried until it changes).
+    /// Covers that would not decode, or whose name the storage refuses, by archive stamp (not
+    /// retried until it changes).
     failed: Mutex<HashMap<PathBuf, Stamp>>,
     /// A cloud library's `.nocover` records (set by [`Thumbnails::spawn_remote`]).
     nocover: std::sync::OnceLock<Arc<NoCoverSet>>,

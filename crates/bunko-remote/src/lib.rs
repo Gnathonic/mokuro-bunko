@@ -60,7 +60,7 @@ pub mod write;
 
 pub use backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, UploadSource, UploadTarget,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 pub use cache::CacheStats;
 pub use feed::{

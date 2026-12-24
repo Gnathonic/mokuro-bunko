@@ -101,7 +101,7 @@ const NAMES_DIR: &str = ".bunko-probe-names";
 
 pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
     let mut p = Probe::default();
-    let opts = b.send("OPTIONS", &b.url("", true), &[], None).await?;
+    let opts = b.send("OPTIONS", &b.url("", true)?, &[], None).await?;
     p.bunko = opts.headers().contains_key("x-mokuro-put");
     if p.bunko && !b.allow_bunko {
         // Before anything is written there.
@@ -132,7 +132,7 @@ async fn make_dir(b: &WebDavBackend, dir: &str) -> Result<reqwest::Response, BEr
 }
 
 async fn mkcol(b: &WebDavBackend, pid: &str) -> Result<reqwest::Response, BErr> {
-    b.send("MKCOL", &b.url(pid, true), &[], None).await
+    b.send("MKCOL", &b.url(pid, true)?, &[], None).await
 }
 
 /// PUT `body` to `pid` with `headers`; the status.
@@ -155,7 +155,7 @@ async fn put_tagged(
     let mut h: Vec<(&str, String)> = vec![("content-length", body.len().to_string())];
     h.extend(headers.iter().cloned());
     let resp = b
-        .send("PUT", &b.url(pid, false), &h, Some(body.into()))
+        .send("PUT", &b.url(pid, false)?, &h, Some(body.into()))
         .await?;
     if resp.headers().contains_key("x-mokuro-put") {
         // Bunko answers .cbz PUTs with it; harmless to notice on any PUT.
@@ -219,7 +219,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     let r = b
         .send(
             "GET",
-            &b.url(&file, false),
+            &b.url(&file, false)?,
             &[("range", "bytes=0-0".into())],
             None,
         )
@@ -271,7 +271,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     let resp = b
         .send(
             "PROPFIND",
-            &b.url(&other, false),
+            &b.url(&other, false)?,
             &[("depth", "0".into())],
             Some(xml::PROPFIND_NODE.into()),
         )
@@ -370,18 +370,17 @@ const TRIES: usize = 3;
 /// all, or whose listing the files break, is trusted with none: there a name can lead
 /// to another file or folder, or hide the rest of its folder.
 ///
-/// `InvalidName` when the server takes no file at all now, a plain one included. Any
-/// other error is a passing one: the server could not be asked. One that fails only for
-/// an odd name has answered ([`settled`]), so a server that works is asked once.
+/// An error means that the server could not be asked: it takes no file at all now, a
+/// plain one included, or the request failed. It is a passing one, and the next new name
+/// asks again. A request that fails only for an odd name has answered ([`settled`]), so
+/// a server that works is asked once.
 pub(super) async fn names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
     let resp = make_dir(b, NAMES_DIR).await?;
     match resp.status().as_u16() {
         // 405: a leftover the server does not delete. Its files are written again.
         200..=299 | 405 => {}
         s if passing(s) => return Err(status_err(&resp)),
-        // No probe, no such name. Asked again for the next one: the folder may take
-        // files by then.
-        _ => return Err(BErr::InvalidName),
+        s => return Err(no_probe(s)),
     }
     let r = write_names(b).await;
     b.delete_quietly(NAMES_DIR).await;
@@ -395,7 +394,7 @@ async fn write_names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
     put_plain(b).await?;
     let mut taken = Vec::new();
     for name in NAMES {
-        if settled(b, || put_name(b, name)).await? == Some(true) {
+        if matches!(settled(b, || put_name(b, name)).await?, Some(200..=299)) {
             taken.push(name);
         }
     }
@@ -439,11 +438,11 @@ where
     Ok(None)
 }
 
-/// PUT a small file called `name` into the probe folder: did the server take it?
-async fn put_name(b: &WebDavBackend, name: &[u8]) -> Result<bool, BErr> {
+/// PUT a small file called `name` into the probe folder: the server's answer.
+async fn put_name(b: &WebDavBackend, name: &[u8]) -> Result<u16, BErr> {
     let url = format!(
         "{}{}",
-        b.url(NAMES_DIR, true),
+        b.url(NAMES_DIR, true)?,
         percent_encode(name, SEGMENT)
     );
     let body: &'static [u8] = b"bunko-probe";
@@ -452,15 +451,23 @@ async fn put_name(b: &WebDavBackend, name: &[u8]) -> Result<bool, BErr> {
     if passing(resp.status().as_u16()) {
         return Err(status_err(&resp));
     }
-    Ok(resp.status().is_success())
+    Ok(resp.status().as_u16())
 }
 
 async fn put_plain(b: &WebDavBackend) -> Result<(), BErr> {
-    if put_name(b, PLAIN).await? {
-        Ok(())
-    } else {
-        Err(BErr::InvalidName)
+    match put_name(b, PLAIN).await? {
+        s if (200..300).contains(&s) => Ok(()),
+        s => Err(no_probe(s)),
     }
+}
+
+/// The server refused the probe itself with `status`: that says nothing about a name.
+/// The folder may take files later.
+fn no_probe(status: u16) -> BErr {
+    BErr::Transient(format!(
+        "the server takes no new file in the library folder now ({status}), so it could \
+         not be asked which names it keeps"
+    ))
 }
 
 /// The names of the files in the probe folder, as the bytes the server lists.

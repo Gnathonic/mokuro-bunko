@@ -833,6 +833,58 @@ fn a_merge_that_made_no_progress_waits_for_a_change() {
     wait_until("planned again", || dedups("S") >= 2);
 }
 
+/// An emptied duplicate that still holds a file no listing shows is set aside: it gets a
+/// name of its own beside the folder that stays. A second library folder keeps its name,
+/// which is how it is found, and nothing is journaled for it again and again.
+#[test]
+fn a_duplicate_folder_with_an_unlisted_file_is_set_aside() {
+    for (name, make) in dup_profiles() {
+        let f = make();
+        let (root, second) = (top_root(&f), top_root(&f));
+        let sa = mkdir(&f, &root, "S");
+        let sb = mkdir(&f, &root, "S");
+        put(&f, &sa, "v1.cbz", b"one");
+        put(&f, &sb, "v2.cbz", b"two");
+        put(&f, &second, "a.txt", b"a");
+        let t = T::new(f);
+        // The two folders have one path, which names the first.
+        let hide = |dir: &str| {
+            let pid = t.fake.reader_put_sealed("elsewhere/v3.cbz", b"unseen");
+            t.fake.reader_move(&pid, dir);
+            pid
+        };
+        let (in_s, in_second) = (hide(&sb), hide(&second));
+        t.steady();
+        t.policy();
+        wait_until(&format!("{name}: set aside"), || {
+            t.names(&root) == ["S", "S (not merged)", "a.txt"]
+        });
+        assert_eq!(t.dir(&root, "S (not merged)"), sb, "{name}");
+        assert_eq!(t.names(&sa), ["v1.cbz", "v2.cbz"], "{name}");
+        assert_eq!(t.fake.trashed_log(), Vec::<Pid>::new(), "{name}");
+        assert_eq!(t.fake.deleted_log(), Vec::<Pid>::new(), "{name}");
+        for pid in [&in_s, &in_second] {
+            assert_eq!(t.fake.content(pid).unwrap(), b"unseen", "{name}");
+        }
+        assert_eq!(t.top_roots(), [root.clone(), second.clone()], "{name}");
+        // S keeps its path, so its readers hear of no removal.
+        wait_until("the merges to end", || {
+            t.s().recent_merges().iter().all(|m| m.state == "done")
+        });
+        assert_eq!(t.removed_events(), vec![], "{name}");
+        assert!(fs::is_file(t.abs("S/v2.cbz")), "{name}");
+        std::thread::sleep(QUIET * 2);
+        let merges = t.s().recent_merges().len();
+        for _ in 0..3 {
+            t.s().expire_merge_memos();
+            std::thread::sleep(QUIET);
+        }
+        assert_eq!(t.s().recent_merges().len(), merges, "{name}");
+        t.sync_feed();
+        t.never_suspect();
+    }
+}
+
 /// The memo only waits an hour: past it, a set that can never progress is planned
 /// again. An unchanged plan of a group that made no progress journals nothing new, so
 /// however often the memo expires there is one record (no audit row, no "Recent

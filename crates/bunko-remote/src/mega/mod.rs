@@ -42,7 +42,7 @@ use tokio::sync::Mutex;
 
 use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
-    RemoteBody, ServerTime, UploadSource, UploadTarget,
+    RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 use crate::names::sort_roots_canonical;
 
@@ -1094,6 +1094,7 @@ impl Backend for MegaBackend {
             duplicate_names: true,
             // The node handle: a node's bytes never change (a replace is a new node).
             content_versions: true,
+            trash_is_final: false,
         }
     }
 
@@ -1190,6 +1191,24 @@ impl Backend for MegaBackend {
         self.0.open_dir(&mut m, h).await?;
         self.0.children(&m, h).into_iter().for_each(sink);
         Ok(())
+    }
+
+    /// A node that does not decrypt has no name to list, but is there.
+    async fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> Result<Unlisted, BErr> {
+        let h = parse_pid(dir)?;
+        let mut m = self.0.mirror.lock().await;
+        self.0.open_dir(&mut m, h).await?;
+        let listed = self.0.children(&m, h);
+        let left = Unlisted {
+            young: false,
+            other: m.kids.get(&h).map_or(0, Vec::len) > listed.len(),
+        };
+        listed.into_iter().for_each(sink);
+        Ok(left)
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {

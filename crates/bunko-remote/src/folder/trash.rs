@@ -106,17 +106,23 @@ fn real_dir(dir: &Path) -> bool {
 /// so); a name already taken there gets a token before the suffix. Returns the new
 /// path when it renamed.
 fn suffix_in_place(abs: &Path, token: &str, rel: &str) -> Result<Option<PathBuf>, BErr> {
-    let Some(name) = abs.file_name().and_then(|n| n.to_str()) else {
+    let Some(name) = abs.file_name() else {
         return Ok(None);
     };
-    if name.to_ascii_lowercase().ends_with(TRASHED_SUFFIX) {
+    let text = name.to_string_lossy().to_ascii_lowercase();
+    if text.ends_with(TRASHED_SUFFIX) {
         return Ok(None);
     }
-    let first = abs.with_file_name(format!("{name}{TRASHED_SUFFIX}"));
+    let with = |more: &str| {
+        let mut n = name.to_os_string();
+        n.push(more);
+        abs.with_file_name(n)
+    };
+    let first = with(TRASHED_SUFFIX);
     match super::rename_new(abs, &first, false) {
         Ok(()) => Ok(Some(first)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let other = abs.with_file_name(format!("{name}~{token}{TRASHED_SUFFIX}"));
+            let other = with(&format!("~{token}{TRASHED_SUFFIX}"));
             super::rename_new(abs, &other, false).map_err(|e| io_err(&e, Act::Rename, rel))?;
             Ok(Some(other))
         }
@@ -139,13 +145,17 @@ fn undo_suffixes(done: &[(PathBuf, PathBuf)]) {
 }
 
 /// Every non-folder entry below `dir` (symbolic links are not followed), deepest
-/// first.
+/// first. An entry whose path would lead to another one ([`super::has_own_path`]) is left
+/// out, with what is below it: it moves with its folder.
 fn files_below(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((d, depth)) = stack.pop() {
         for e in std::fs::read_dir(&d)? {
             let e = e?;
+            if !super::has_own_path(&e.file_name()) {
+                continue;
+            }
             let t = e.file_type()?;
             if t.is_dir() {
                 stack.push((e.path(), depth + 1));
@@ -158,20 +168,22 @@ fn files_below(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out.into_iter().map(|(_, p)| p).collect())
 }
 
-/// Move `pid` (at `abs`) into a new trash batch. The caller checked that it exists.
+/// Move the entry at `abs`, below `root`, into a new trash batch. The caller checked
+/// that it exists.
 pub(crate) fn trash(
     root: &Path,
-    pid: &str,
     abs: &Path,
     is_dir: bool,
     now: SystemTime,
     token: &str,
 ) -> Result<(), BErr> {
-    let batch = trash_dir(root)?.join(format!("{}-{token}", stamp(now)));
-    let mut dest = batch.clone();
-    for seg in pid.split('/') {
-        dest.push(seg);
-    }
+    let rel = abs
+        .strip_prefix(root)
+        .map_err(|_| BErr::Fatal("a path outside the library folder".into()))?;
+    let pid = &*rel.to_string_lossy();
+    let mut dest = trash_dir(root)?
+        .join(format!("{}-{token}", stamp(now)))
+        .join(rel);
     let mut done = Vec::new();
     if is_dir {
         let files = files_below(abs).map_err(|e| io_err(&e, Act::Read, pid))?;
@@ -186,11 +198,9 @@ pub(crate) fn trash(
             }
         }
     } else {
-        let name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        dest.set_file_name(format!("{name}{TRASHED_SUFFIX}"));
+        let mut name = dest.file_name().unwrap_or_default().to_os_string();
+        name.push(TRASHED_SUFFIX);
+        dest.set_file_name(name);
     }
     let moved = dest
         .parent()

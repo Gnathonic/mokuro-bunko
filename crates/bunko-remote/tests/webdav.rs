@@ -23,7 +23,8 @@ use bunko_remote::webdav::{
     BUNKO_BACKEND_REFUSED, PutEtag, WebDavBackend, WebDavConfig, snapshot_path,
 };
 use bunko_remote::{
-    BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, UploadSource, UploadTarget,
+    BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, Unlisted, UploadSource,
+    UploadTarget,
 };
 use http::{Request, Response};
 use parking_lot::Mutex;
@@ -1373,6 +1374,125 @@ async fn hrefs_outside_the_folder_are_ignored() {
     assert_eq!(got[0].size, 3);
 }
 
+/// Before a folder is removed as empty the server is asked what it holds, and every entry it
+/// answers with counts, the ones a listing leaves out too. An answer that does not say what
+/// the folder itself is settles nothing.
+#[tokio::test]
+async fn a_folder_holds_what_a_listing_leaves_out() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    let dated = |href: &str, age: Option<u64>| {
+        let at = age.map_or(String::new(), |a| {
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(a);
+            let at = httpdate::fmt_http_date(at);
+            format!("<D:getlastmodified>{at}</D:getlastmodified>")
+        });
+        format!(
+            "<D:response><D:href>/mokuro-reader/series/{href}</D:href><D:propstat><D:prop>\
+             <D:resourcetype/>{at}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+             </D:response>"
+        )
+    };
+    let file = |href: &str| dated(href, Some(100 * 3600));
+    let folder = |href: &str| {
+        file(href).replace(
+            "<D:resourcetype/>",
+            "<D:resourcetype><D:collection/></D:resourcetype>",
+        )
+    };
+    let itself = folder("");
+    let refused = "<D:response><D:href>/mokuro-reader/series/v3.cbz</D:href>\
+                   <D:status>HTTP/1.1 403 Forbidden</D:status></D:response>";
+    let nameless = refused.replace("/mokuro-reader/series/v3.cbz", "");
+    let answer = |entries: &[&str]| {
+        *s.flags.inject.lock() = Some((
+            "/mokuro-reader/series/".into(),
+            format!(
+                "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>",
+                entries.concat()
+            ),
+        ));
+    };
+    let ask = async || {
+        let mut got = Vec::new();
+        let left = b.contents("series", &mut |n| got.push(n.pid)).await?;
+        Ok::<_, BErr>((got, left.young, left.other))
+    };
+    let staged = ".v1.cbz.bunko-17.tmp";
+    let (nothing, young, other) = ((false, false), (true, false), (false, true));
+    for (what, entry, is) in [
+        ("a failed entry", refused.to_string(), other),
+        // A `?` or `#` the server did not escape: read as an address, the entry would be
+        // the folder itself, or a leftover.
+        ("a raw # folder", folder("#extras/"), other),
+        ("a raw ? folder", folder("?what/"), other),
+        ("a raw # file", file("#1 extra.cbz"), other),
+        ("a raw ? file", file("?.cbz"), other),
+        (
+            "a raw # after a staged name",
+            file(".a.bunko-1.tmp#.cbz"),
+            other,
+        ),
+        (
+            "a failed raw # file",
+            refused.replace("v3.cbz", "#1.cbz"),
+            other,
+        ),
+        ("the folder twice", itself.clone(), other),
+        (
+            "the folder, failed too",
+            refused.replace("v3.cbz", ""),
+            other,
+        ),
+        ("an empty href", nameless.clone(), other),
+        ("no href", nameless.replace("<D:href></D:href>", ""), other),
+        ("an empty response", "<D:response/>".into(), other),
+        ("an entry of another folder", file("deeper/x.cbz"), other),
+        // Bunko's own names.
+        ("a staged upload", file(staged), nothing),
+        ("one of an hour ago", dated(staged, Some(3600)), young),
+        ("one without a time", dated(staged, None), other),
+        (
+            "a folder called like one",
+            folder(".v1.cbz.bunko-17.tmp/"),
+            other,
+        ),
+        ("a case rename's stop", file(".bunko-case-1f.tmp"), other),
+        ("a probe's folder", folder(".bunko-probe-1f/"), other),
+    ] {
+        for entries in [[&itself, &entry], [&entry, &itself]] {
+            answer(&entries.map(String::as_str));
+            assert_eq!(ask().await, Ok((vec![], is.0, is.1)), "{what}");
+        }
+    }
+    // Escaped they are names like any other.
+    answer(&[&itself, &file("%231%3F.cbz"), &file("%5C.cbz")]);
+    let listed = vec!["series/#1?.cbz".to_string(), "series/\u{241b}＼.cbz".into()];
+    assert_eq!(ask().await, Ok((listed, false, false)));
+    answer(&[&itself]);
+    assert_eq!(ask().await, Ok((vec![], false, false)));
+    // Nothing else hears of a response without an href.
+    *s.flags.inject.lock() = Some((
+        "/mokuro-reader/series".into(),
+        format!("<D:multistatus xmlns:D=\"DAV:\">{nameless}<D:response/>{itself}</D:multistatus>"),
+    ));
+    assert!(b.stat("series").await.unwrap().is_some_and(|n| n.is_dir));
+    // The folder is missing from the answer, its own entry failed, or a file is there now.
+    let failed = refused.replace("v3.cbz", "");
+    for entries in [vec![], vec![failed.as_str()], vec![&file("")]] {
+        answer(&entries);
+        let a = ask().await;
+        assert!(matches!(a, Err(BErr::Fatal(_))), "{entries:?}: {a:?}");
+    }
+    // Real answers.
+    *s.flags.inject.lock() = None;
+    s.out_of_band(|lib| std::fs::create_dir(lib.join("T")).unwrap());
+    let left = b.contents("T", &mut |n| panic!("{n:?}")).await;
+    assert_eq!(left, Ok(Unlisted::default()));
+    let gone = b.contents("Gone", &mut |n| panic!("{n:?}")).await;
+    assert_eq!(gone, Err(BErr::NotFound));
+}
+
 #[tokio::test]
 async fn changes_diff_out_of_band_writes_propagating_etags() {
     let s = Server::start().await;
@@ -2483,8 +2603,8 @@ impl NameServer {
 }
 
 const COLON: &str = "Re:Zero 1.cbz";
-const BACKSLASH: &str = "a\\b.cbz";
-const CONTROL: &str = "Icon\r";
+const BACKSLASH: &str = "a␛＼b.cbz";
+const CONTROL: &str = "Icon␛013";
 
 /// A server that gives the names back as they were sent takes new ones like them. It is
 /// asked once, when the first such name comes, and with five files (one has a plain
@@ -2493,10 +2613,30 @@ const CONTROL: &str = "Icon\r";
 async fn new_names_are_taken_once_the_server_was_seen_to_keep_them() {
     let s = NameServer::start(Keeps::All).await;
     let b = s.connect().await;
-    for plain in ["Vol 1.cbz", "Who? * \"<a|b>\" #1 100%.cbz", "巻 1. "] {
+    for plain in [
+        "Vol 1.cbz",
+        "Who? * \"<a|b>\" #1 100%.cbz",
+        "巻 1. ",
+        "a\u{85}b",
+        "␛␛.cbz",
+    ] {
         assert_eq!(b.accepts_name(plain, false).await, Ok(()), "{plain:?}");
     }
-    for bad in ["", ".", "..", "a/b", "a\0b", "a\u{85}b"] {
+    // No clean name, or one whose mark may be in no address.
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\0b",
+        "a\\b",
+        "a␛",
+        "␛",
+        "␛046␛046",
+        "a␛／b",
+        "a␛000b",
+        "a␛＼..␛＼b",
+    ] {
         assert_eq!(
             b.accepts_name(bad, false).await,
             Err(BErr::InvalidName),
@@ -2579,7 +2719,7 @@ async fn an_unproven_name_is_never_sent() {
         log.iter().all(|l| l.contains("/.bunko-probe-names")),
         "{log:?}"
     );
-    let _ = b.update("a:b.cbz", Some("Other"), None, None).await;
+    let _ = b.update("a␛：b.cbz", Some("Other"), None, None).await;
     assert!(s.log()[0].starts_with("MOVE dav/mokuro-reader/a:b.cbz"));
 }
 
@@ -2593,7 +2733,7 @@ async fn a_kind_of_name_the_server_refuses_is_refused_alone() {
         let b = s.connect().await;
         assert_eq!(b.accepts_name(COLON, false).await, Ok(()), "{status}");
         assert_eq!(b.accepts_name(CONTROL, false).await, Ok(()), "{status}");
-        for name in [BACKSLASH, "a:\\b"] {
+        for name in [BACKSLASH, "aa:␛＼b"] {
             assert_eq!(
                 b.accepts_name(name, false).await,
                 Err(BErr::InvalidName),
@@ -2606,7 +2746,7 @@ async fn a_kind_of_name_the_server_refuses_is_refused_alone() {
 }
 
 /// A server that cannot answer now has not refused the name: the next one asks again.
-/// One that may only be read takes no such name, and is asked again too.
+/// One that takes no file or folder at all now has said nothing about the name either.
 #[tokio::test]
 async fn a_probe_that_could_not_run_is_not_an_answer() {
     let s = NameServer::start(Keeps::All).await;
@@ -2634,10 +2774,17 @@ async fn a_probe_that_could_not_run_is_not_an_answer() {
         "another program's doing"
     );
     s.log();
-    for (status, want) in [(500, error_500), (403, BErr::InvalidName)] {
-        s.state.lock().keeps = Keeps::NoNewFolder(status);
-        assert_eq!(b.accepts_name(COLON, false).await, Err(want), "{status}");
+    for status in [403, 405] {
+        s.state.lock().fail_puts = [Some(status)].into();
+        let got = b.accepts_name(COLON, false).await;
+        assert!(matches!(got, Err(BErr::Transient(_))), "{status}: {got:?}");
+        s.log();
     }
+    s.state.lock().keeps = Keeps::NoNewFolder(500);
+    assert_eq!(b.accepts_name(COLON, false).await, Err(error_500));
+    s.state.lock().keeps = Keeps::NoNewFolder(403);
+    let got = b.accepts_name(COLON, false).await;
+    assert!(matches!(got, Err(BErr::Transient(_))), "{got:?}");
     s.state.lock().keeps = Keeps::All;
     assert_eq!(b.accepts_name(COLON, false).await, Ok(()));
     s.log();

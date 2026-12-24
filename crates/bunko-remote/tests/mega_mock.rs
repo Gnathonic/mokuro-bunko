@@ -10,8 +10,8 @@ use bunko_cloudsim::CloudSim;
 use bunko_cloudsim::mega::{MegaHandle, ROOT, RUBBISH};
 use bunko_mega::ClientConfig;
 use bunko_remote::backend::{
-    BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, UploadSource, UploadTarget,
-    read_to_vec,
+    BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, Unlisted, UploadSource,
+    UploadTarget, read_to_vec,
 };
 use bunko_remote::mega::{MegaBackend, MegaConfig, SessionBlob};
 use sha2::{Digest, Sha256};
@@ -120,6 +120,23 @@ async fn drain(be: &MegaBackend, c: &mut Cursor) -> Vec<ChangeItem> {
 fn src(path: &std::path::Path) -> (u64, [u8; 32]) {
     let data = std::fs::read(path).unwrap();
     (data.len() as u64, Sha256::digest(&data).into())
+}
+
+/// A node this account cannot decrypt has no name to list, but it is there.
+#[tokio::test]
+async fn a_folder_with_a_node_that_does_not_decrypt_is_not_empty() {
+    let e = env().await;
+    let empty = e.mock.mkdir(&e.root, "series a");
+    let dir = e.mock.mkdir(&e.root, "Series B");
+    let sealed = e.mock.put(&dir, "Vol 1.cbz", b"zip");
+    e.mock.put(&dir, "Vol 2.cbz", b"zip");
+    e.mock.seal(&sealed);
+    let mut got = Vec::new();
+    let left = e.be.contents(&dir, &mut |n| got.push(n)).await.unwrap();
+    assert_eq!(names(&got), ["Vol 2.cbz"]);
+    assert_eq!((left.young, left.other), (false, true));
+    let left = e.be.contents(&empty, &mut |n| panic!("{n:?}")).await;
+    assert_eq!(left, Ok(Unlisted::default()));
 }
 
 #[tokio::test]

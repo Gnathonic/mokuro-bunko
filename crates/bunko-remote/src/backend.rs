@@ -11,7 +11,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 
-/// A provider id. WebDAV: the path relative to the mount URL (a move changes it).
+/// A provider id. WebDAV: the path relative to the mount URL (a move changes it), its
+/// names as Bunko shows them.
 pub type Pid = String;
 
 /// One provider object (file or folder) as the provider lists it.
@@ -20,7 +21,10 @@ pub struct RNode {
     pub pid: Pid,
     /// `None` only when a root candidate's own parent is unknown.
     pub parent: Option<Pid>,
-    /// The provider's name bytes (may be NFD); the index stores the NFC form.
+    /// The provider's name bytes (may be NFD); the index stores the NFC form. The store
+    /// gets them as [`crate::names::mark`] shows them: from a driver with
+    /// [`BackendCaps::path_ids`] at once, from any other by way of
+    /// [`crate::governor::Governed`].
     pub name_raw: Vec<u8>,
     pub is_dir: bool,
     pub size: u64,
@@ -132,7 +136,9 @@ pub struct BackendCaps {
     pub mtime_granularity_ns: i64,
     pub simple_upload_max: u64,
     pub chunk_multiple: u64,
-    /// WebDAV: pid == path, so a move changes the pid.
+    /// WebDAV: pid == path, so a move changes the pid. Its segments are names as Bunko
+    /// shows them ([`crate::names::mark`]); every other driver deals in the provider's
+    /// own names.
     pub path_ids: bool,
     /// One folder can hold two items of one name (Drive, MEGA): duplicate folders
     /// and files exist, and the reader's dedup merges them.
@@ -145,6 +151,39 @@ pub struct BackendCaps {
     /// files can share one, and a rewrite at the same size within one tick of the
     /// clock keeps it.
     pub content_versions: bool,
+    /// [`Backend::trash`] removes for good, with everything in the folder: a WebDAV
+    /// `DELETE`. The other drivers have a bin.
+    pub trash_is_final: bool,
+}
+
+/// What a folder holds that Bunko does not list ([`Backend::contents`]). A leftover that
+/// is certainly nobody's any more ([`crate::names::junk_after`]) is not counted at all:
+/// it may go with the folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unlisted {
+    /// Such a leftover that is not old enough yet, or a file still being written: a look
+    /// at a later time tells more.
+    pub young: bool,
+    /// Anything else: a name no path can hold, an entry the storage reports an error for
+    /// or gives no address, a link, a file that does not decrypt.
+    pub other: bool,
+}
+
+#[cfg(any(feature = "folder", feature = "webdav", feature = "testing"))]
+impl Unlisted {
+    /// Count the plain file `name`, last written at `mtime_ms`, as of `now_ms` on the
+    /// same clock. One without a usable time is no leftover: nothing says how old it is.
+    pub(crate) fn file(&mut self, name: &str, mtime_ms: Option<i64>, now_ms: i64) {
+        let left = |after: Duration| {
+            let after = i64::try_from(after.as_millis()).ok()?;
+            let age = now_ms - mtime_ms.filter(|t| *t > 0)?;
+            (age >= -after).then_some(age < after)
+        };
+        match crate::names::junk_after(name).and_then(left) {
+            Some(young) => self.young |= young,
+            None => self.other = true,
+        }
+    }
 }
 
 /// Where an upload goes.
@@ -275,6 +314,20 @@ pub trait Backend: Send + Sync + 'static {
         dir: &str,
         sink: &mut (dyn FnMut(RNode) + Send),
     ) -> impl Future<Output = Result<(), BErr>> + Send;
+    /// Everything that really is in the folder `dir`: `sink` gets what
+    /// [`Backend::list_dir`] gives, the answer says what that leaves out. Asked before a
+    /// folder is removed because it is empty. An answer that does not say what `dir`
+    /// itself is counts as an error. By default a driver leaves nothing out.
+    fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> impl Future<Output = Result<Unlisted, BErr>> + Send {
+        async move {
+            self.list_dir(dir, sink).await?;
+            Ok(Unlisted::default())
+        }
+    }
     /// The live children of `parent` named exactly `name`, and the provider's clock.
     fn find_named(
         &self,

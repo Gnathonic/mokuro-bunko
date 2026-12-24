@@ -784,6 +784,68 @@ async fn a_correction_of_a_volume_windows_could_not_name() {
     assert_eq!(e.get("other", edit).await, (200, correction("who")));
 }
 
+/// The same for a name with a `:` in it and one that is shown with a mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_of_a_volume_with_a_colon_or_a_mark() {
+    bunko_core::local_names::use_windows_rules();
+    let fake = library_fake();
+    let root = fake.node_at(ROOT).unwrap().pid;
+    fake.reader_put(&format!("{ROOT}/Re:Zero/Re:Zero 1.cbz"), b"rem");
+    let ranma = fake.reader_mkdir_in(&root, "Ranma 1/2");
+    fake.reader_put_in(&ranma.pid, "Ranma 1/2 v1.cbz", b"ranma");
+    fn quick(c: &mut bunko_remote::RemoteStoreConfig) {
+        tune(c);
+        c.quiet = Duration::from_millis(300);
+        c.poll_active = Duration::from_millis(100);
+        c.poll_idle = Duration::from_millis(100);
+    }
+    let e = env_tuned(LibraryBackend::GDrive, Some(fake.clone()), quick).await;
+    let mark = "%E2%90%9B%EF%BC%8F";
+    for (folder, edit, overlay) in [
+        (
+            "/mokuro-reader/Re%3AZero/".to_string(),
+            "Re%3AZero%201.edit.mokuro".to_string(),
+            "Re␛058Zero/Re␛058Zero 1.edit.mokuro",
+        ),
+        (
+            format!("/mokuro-reader/Ranma%201{mark}2/"),
+            format!("Ranma%201{mark}2%20v1.edit.mokuro"),
+            "Ranma 1␛␛／2/Ranma 1␛␛／2 v1.edit.mokuro",
+        ),
+    ] {
+        let path = format!("{folder}{edit}");
+        let (status, body) = e
+            .req(Some("other"), "PUT", &path, &[], &correction("mine"))
+            .await;
+        assert_eq!(status, 201, "{path}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            std::fs::read(e.users("other/edits").join(overlay)).unwrap(),
+            correction("mine")
+        );
+        assert_eq!(e.get("other", &path).await, (200, correction("mine")));
+        assert_eq!(e.get("boss", &path).await.0, 404, "{path}");
+        let list = e.propfind("other", &folder, "1").await;
+        assert_eq!(list.matches(&format!("/{edit}<")).count(), 1, "{list}");
+    }
+    // The account that owns the cloud folder has its own in the cloud, under its name.
+    let path = format!("/mokuro-reader/Ranma%201{mark}2/Ranma%201{mark}2%20v1.edit.mokuro");
+    let (status, _) = e
+        .req(Some("owner"), "PUT", &path, &[], &correction("cloud"))
+        .await;
+    assert_eq!(status, 201);
+    let own = bunko_remote::Backend::find_named(&*fake, &ranma.pid, "Ranma 1/2 v1.edit.mokuro");
+    assert_eq!(own.await.unwrap().0.len(), 1);
+
+    let store = e.services.storage.as_ref().unwrap().fake_store().unwrap();
+    fake.reader_rename(&format!("{ROOT}/Re:Zero"), &format!("{ROOT}/Re:Zero EX"));
+    store.feed().poll_now();
+    eventually("the correction follows the folder", || {
+        e.users("other/edits/Re␛058Zero EX/Re␛058Zero 1.edit.mokuro")
+            .exists()
+    })
+    .await;
+}
+
 /// Another account's corrections follow changes made directly in the cloud folder (a
 /// cloud-direct reader renaming or deleting): an archive rename, a folder rename, an
 /// archive delete and a folder delete each carry or drop them (B3.4).

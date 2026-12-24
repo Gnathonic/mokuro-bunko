@@ -48,6 +48,11 @@ const WINNER_RULE: &str = "2";
 /// the one generated table on UCD 17.0.0 ([`bunko_core::names::fold_name`]). An index
 /// from an older rule is refolded at open; names it newly joins become fold groups.
 const FOLD_RULE: &str = "4";
+/// Which provider names are shown, and how (meta `name_rule`). 1: every one, by its mark
+/// ([`crate::names::mark`]). An index without the current one asks for one full listing at
+/// open (`full_sync_pending`): the refold above needs none, so it is listed again once for
+/// both, and serves what it holds until then.
+const NAME_RULE: &str = "1";
 /// Subtrees larger than this are not walked for [`Index::subtree_loss`].
 const LOSS_CAP: i64 = 20_000;
 
@@ -80,9 +85,9 @@ INSERT OR IGNORE INTO entry(eid, parent_eid, name, fold, kind, mtime_ns, members
 
 /// A library path under the merged root: NFC segments, `[]` for the root itself.
 ///
-/// Every segment passes [`is_safe_segment`] (no `..`, `.`, separators or control
-/// characters): the constructors refuse anything else, so a `RelPath` can always be
-/// joined under the store root without aliasing or escaping it.
+/// Every segment passes [`is_safe_segment`] (a clean name: no `..`, `.`, separators or
+/// control characters): the constructors refuse anything else, so a `RelPath` can always
+/// be joined under the store root without aliasing or escaping it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelPath(Vec<String>);
 
@@ -205,7 +210,7 @@ pub enum ConflictKind {
     DupFile,
     FileVsDir,
     NestedRoot,
-    /// A provider name that cannot be a path segment (`..`, `a/b`, control chars):
+    /// A node whose name is not a clean one ([`is_safe_segment`]), which no driver gives:
     /// the node and its subtree are not indexed.
     InvalidName,
 }
@@ -428,6 +433,18 @@ impl Index {
                      ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                     [FOLD_RULE],
                 )?;
+                Ok(())
+            })?;
+        }
+        if idx.meta_get("name_rule").as_deref() != Some(NAME_RULE) {
+            idx.savepoint(|c| {
+                for (k, v) in [("full_sync_pending", "1"), ("name_rule", NAME_RULE)] {
+                    c.execute(
+                        "INSERT INTO meta(k, v) VALUES(?1, ?2) \
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        [k, v],
+                    )?;
+                }
                 Ok(())
             })?;
         }

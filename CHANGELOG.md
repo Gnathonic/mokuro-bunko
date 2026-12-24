@@ -58,6 +58,39 @@
   OneDrive takes no `" * : < > ? \ |` in a name, and a library folder on Windows has the
   rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
   of it. Files the storage already has under such a name can be used as before.
+  A new name that Bunko would show another way (`X: 1`, or one with a `\` in it) is refused
+  in the same way.
+- **Bunko lists files and folders of a cloud library or a library folder under nearly any
+  name.** `Re:Zero 1.cbz` is shown as it is. What cannot be in a path on every system is
+  shown with a mark: `Ranma 1/2` on Google Drive or MEGA is `Ranma 1␛／2`, and a `\`, a `:`
+  after a single first letter, a control character or a byte that is not UTF-8 has a mark
+  of its own. The storage keeps its names, and what Bunko writes beside such a file gets
+  the real name. A name that has a `␛` in it already is shown with two, and counts as a new
+  file.
+  [The table](docs/configuration.md#names-bunko-shows-another-way) is in the documentation.
+  A connected library is listed again once at the first start, and answers with what it
+  knows meanwhile; volumes new to Bunko are read by OCR as usual. A library folder on
+  Windows leaves out names that end in a dot or a space and device names like `CON`; the
+  documentation names one more case.
+- **A folder of a cloud library or a library folder is removed as empty only when the
+  storage says that nothing is in it.** A file the storage reports an error for, a link or a
+  file on MEGA that does not decrypt counts. After a merge
+  of two spellings of a series, or of duplicate folders, an emptied folder with something
+  like this in it stays, under the name `fate (not merged)`, and the series takes uploads and
+  OCR. If the storage does not rename it, or does not say what is in it, the storage status
+  says so. A client that deletes such a folder, or on a WebDAV server a series with such a
+  file or one Bunko does not show yet in it, gets a 409, and nothing is removed. "Keep this
+  copy" between two folders on a WebDAV server keeps to the same. Bunko can only go by what
+  the storage answers.
+  [What to do with such a folder](docs/configuration.md#folders-that-hold-something-bunko-cannot-list)
+  is in the documentation.
+- **A WebDAV server that moves or deletes only a part of a folder (207) has not done it:** the
+  request fails, and Bunko shows what is where.
+- **A volume whose OCR result the library storage refuses for good,** for its name or its
+  size, fails with that reason and is read again only after growing pauses. The storage
+  status names the file once, and Bunko keeps no copy of the result.
+- **Different `.DS_Store`, `Thumbs.db` or `desktop.ini` files in both folders do not stop a
+  merge of a cloud library's folders.** The one of the folder that stays is kept.
 - **When the library storage refuses an upload, a move or a delete for good, Bunko keeps
   nothing of it.** The request fails, and no copy stays in the outbox and no entry among
   the storage's conflicts. What Bunko writes by itself, such as an OCR result, is still
@@ -250,9 +283,8 @@
   [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
 - **On a WebDAV server that wants a folder's final slash (Apache), moving or renaming a
   folder is reported as done.**
-- **A cloud file whose name is stored in decomposed Unicode is replaced in place.** An
-  upload over such a file (macOS writes names this way) used to put a second file of the
-  same name beside it, and a later delete removed only one of the two.
+- **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
+  is replaced in place.** An upload over it leaves one file of that name.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

@@ -21,7 +21,7 @@ use crate::index::RelPath;
 use crate::names::{
     ROOT_QUEUE_FILE, SERIES_QUEUE_FILE, fold, is_reserved_name, is_series_queue_path,
 };
-use crate::outbox::{BARRIER, Op, OpKind, OpState, unattended};
+use crate::outbox::{BARRIER, Op, OpKind, OpState, unattended, unseen_in};
 use crate::state::{ConflictRow, random_id};
 use crate::status::MARKER_NAME;
 use crate::store::{Core, RemoteStore, berr_to_io};
@@ -394,7 +394,7 @@ impl<B: Backend> RemoteStore<B> {
             return self.open(p);
         }
         self.alive()?;
-        let rel = self.rel(p)?;
+        let rel = self.new_rel(p)?;
         if rel.is_root() {
             return Err(kind_err(io::ErrorKind::IsADirectory, p, "the library root"));
         }
@@ -461,7 +461,7 @@ impl<B: Backend> RemoteStore<B> {
         w: &WriteIntent,
     ) -> io::Result<Published> {
         self.alive()?;
-        let rel = self.rel(dest)?;
+        let rel = self.new_rel(dest)?;
         if rel.is_root() {
             return Err(kind_err(
                 io::ErrorKind::InvalidInput,
@@ -475,6 +475,20 @@ impl<B: Backend> RemoteStore<B> {
         if existing.as_ref().is_some_and(|e| e.is_dir) {
             return Err(kind_err(io::ErrorKind::IsADirectory, dest, "a folder"));
         }
+        // An OCR result where one was refused before is sent now: its job has to hear of
+        // the next refusal, or it would read the volume again with every scan.
+        let refused = || {
+            let state = &self.core.state;
+            state.conflict_at(ConflictRow::FailedOp, &rel.to_string())
+        };
+        let now = WriteIntent {
+            durability: Durability::Sync,
+            ..w.clone()
+        };
+        let w = match &w.origin {
+            Origin::Ocr { .. } if w.durability == Durability::Deferred && refused() => &now,
+            _ => w,
+        };
         // A Deferred write is asked about when it is sent: its writer may run in an async
         // task, and must not wait for the provider. So is a Sync one no person waits for:
         // a refusal is then noted (`Core::give_up`).
@@ -618,7 +632,7 @@ impl<B: Backend> RemoteStore<B> {
     /// `rename` (spec §3.4): a staging file is published; an entry moves by id.
     pub(crate) fn rename_impl(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.alive()?;
-        let (frel, trel) = (self.rel(from)?, self.rel(to)?);
+        let (frel, trel) = (self.rel(from)?, self.new_rel(to)?);
         self.check_target(&frel, from, None)?;
         self.check_target(&trel, to, None)?;
         if frel == trel {
@@ -782,6 +796,21 @@ impl<B: Backend> RemoteStore<B> {
             }
         };
         fits(&e)?;
+        let unseen = |pid: &str| {
+            let (core, pid) = (self.core.clone(), pid.to_string());
+            self.block_on("remove", async move { core.holds_unseen(&pid).await })
+                .map_err(berr_to_io)
+        };
+        if let Some(pid) = e.winner_pid.as_deref().filter(|_| e.is_dir)
+            && unseen(pid)?
+        {
+            // An own write that landed a moment ago and is not in the index yet looks the
+            // same: with it over, the answer counts.
+            self.settle(std::time::Instant::now() + BARRIER)?;
+            if unseen(pid)? {
+                return Err(unseen_in(&rel));
+            }
+        }
         if let Some(local) = staged {
             self.core.staging.lock().remove(&rel);
             self.core.state.local_del(&rel.to_string());
@@ -902,7 +931,7 @@ impl<B: Backend> RemoteStore<B> {
     /// segments.
     pub(crate) fn create_dir_impl(&self, p: &Path, all: bool) -> io::Result<()> {
         self.alive()?;
-        let rel = self.rel(p)?;
+        let rel = self.new_rel(p)?;
         self.check_target(&rel, p, None)?;
         let segs = rel.segments().to_vec();
         if segs.is_empty() {
