@@ -1107,7 +1107,8 @@ Bunko-specific handlers (authoritative semantics):
   DB: for each recorded volume `rename_volume_upload(old, new)`, `rename_ocr_sidecars_under_prefix`,
   `rename_volume_uuids_under_prefix` (if the new prefix is outside the library: `forget_*_under_prefix` instead);
   audit `move`. Pinned by `test_move_series_folder_as_admin_preserves_sidecars_and_owner`.
-* **Folder COPY** (generic): `Depth: infinity` copies the tree pre-order (folders `mkdir -p`, files as File COPY);
+* **Folder COPY** (generic): 0.8 locks `[dst]`, the whole destination folder, until the copy is done.
+  `Depth: infinity` copies the tree pre-order (folders `mkdir -p`, files as File COPY);
   when the destination exists and is a collection too, destination members absent from the source are deleted first
   (RFC 9.8.4 no-merge); `Depth: 0` creates only the destination folder. **0.8:** members pair by name in any
   case, as on a case-insensitive disk, on every host: a destination member is absent only when no source member
@@ -1227,11 +1228,27 @@ Process-local registry `_PATH_WRITE_LOCKS` of held paths, **non-blocking**:
 * `_try_acquire_all(paths)`: sorts by casefolded resolved string, acquires all-or-none (rolls back).
 * `path_write_lock(path)` context manager for non-DAV writers (the metadata compiler writes `series.json`/`catalog.json`
   under the same lock so it cannot interleave with an upload or folder move): raises `DAVError(423)` when busy.
-* Held by: `begin_write` (from first byte until close/abort), file `delete`, folder `delete`, file `handle_move`
-  (`[src, dst]`), file `copy_move_single` (`[dst]` copy / `[src,dst]` move), `move_recursive` (`[src, dst]`).
+* Held by (0.5.2; 0.8 see below): `begin_write` (from first byte until close/abort), file `delete`, folder `delete`,
+  file `handle_move` (`[src, dst]`), file `copy_move_single` (`[dst]` copy / `[src,dst]` move), `move_recursive`
+  (`[src, dst]`).
 * Conflict => `DAVError(423, "Resource is locked by another write operation")` + audit `lock_conflict`; **reads are not
   blocked and see the old file until the atomic replace** (pinned by `TestConcurrentRead`).
 Rust: a `Mutex<Vec<Vec<String>>>` (or tree) with the same prefix/casefold conflict rule; release on drop.
+
+**0.8: DELETE, MKCOL, COPY and MOVE wait** (`methods/write.rs` `answer`, `PathWriteLocks::wait`). Bunko's own writers
+(cover maker, OCR install, metadata compiler) hold a volume's names for a moment, and Mokuro Reader does not repeat
+these requests. All locks of a request are taken at once, before its first change (`hold`): `[src, dst]` for a MOVE and
+for a correction's COPY, `[dst]` for any other COPY. When one is held:
+* the request asks again every 50 ms, for 5 s in all. It holds no lock and no thread meanwhile, and a client that hangs
+  up ends the wait;
+* once it has the locks, the whole request is answered again under them, from the refusals before the method on: source,
+  destination, conditions, owner rules and names count as they are now (404, 405, 409, 412 as for a new request);
+* when a file that would go (the target of a DELETE, the destination of a COPY or MOVE, in a folder every file but what
+  Bunko writes there itself) was uploaded or replaced since the request came, it answers `423` and changes nothing;
+* after 5 s: `423` and one audit `lock_conflict`, as without the wait.
+
+A PUT does not wait: its `423` verdict has `retry: true`. Two locks of one request that exclude each other (a MOVE onto a
+folder above its source) are refused at once.
 
 ### 8.8 Writers (`resources.py:1476-1852`): atomic, verified, digest-checked
 

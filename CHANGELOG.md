@@ -388,6 +388,13 @@
 - **A new file of Bunko's that a cloud library or a library folder refused, for want of space
   or for another reason, is dropped when you delete it,** as one never sent. So is one
   whose upload broke off.
+- **Deleting, moving or renaming a volume or a series no longer fails because Bunko is
+  writing beside it at that moment,** such as a cover or an OCR result. A `DELETE`, `MOVE`,
+  `COPY` or `MKCOL` waits up to five seconds for a write to the same file or folder and is
+  then answered by what is there. When that write takes longer, or a file was uploaded or
+  replaced meanwhile that the request would remove, the answer is 423 as before and nothing
+  is changed. A `COPY` of a folder keeps other writes out of its destination until it is
+  done.
 - **When a volume is deleted while its OCR result is being saved, that result is not
   kept,** also when another volume has the name by then.
 - **A file Bunko could not put in its place is listed once in the storage status,** however

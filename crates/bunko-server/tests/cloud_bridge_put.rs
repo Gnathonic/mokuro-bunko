@@ -1062,6 +1062,48 @@ async fn mkcol_copy_move_and_delete_work_on_a_cloud_library() {
     server.stop().await;
 }
 
+/// A client deletes a series right after its upload, while Bunko still writes beside the
+/// volume: the DELETE waits until that is over, then all of the series goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_series_is_deleted_while_bunko_writes_beside_its_new_volume() {
+    let fake = fake_library(FakeBackend::drive_like());
+    let server = Server::start(&fake, no_lease).await;
+    let locks = server.services.dav.write_locks().clone();
+    locks.set_wait(Duration::from_secs(600));
+    let r = server.dav("MKCOL", "/mokuro-reader/New/", &[], None).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = server
+        .put("/mokuro-reader/New/Vol%201.cbz", &cbz(3, 7), &[])
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    // The lock Bunko's cover worker takes, or has already.
+    let cover = server.services.dav.clone();
+    let cover = cover
+        .physical_path("/mokuro-reader/New/Vol 1.webp", None)
+        .unwrap();
+    let writing = loop {
+        match locks.try_lock(&cover) {
+            Some(writing) => break writing,
+            None => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    };
+    let over = async {
+        while locks.waiting_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(writing);
+    };
+    let delete = server.dav("DELETE", "/mokuro-reader/New/", &[], None);
+    let r = tokio::select! {
+        (r, ()) = async { tokio::join!(delete, over) } => r,
+        () = tokio::time::sleep(Duration::from_secs(120)) => panic!("the DELETE never waited"),
+    };
+    assert_eq!(r.status, 204, "{}", r.text());
+    server.idle().await;
+    assert!(fake.node_at(&format!("{ROOT}/New")).is_none());
+    server.stop().await;
+}
+
 /// The archive goes first: a volume whose archive the storage does not let go keeps its text
 /// and its cover too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
