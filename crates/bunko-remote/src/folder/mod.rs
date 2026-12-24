@@ -145,7 +145,7 @@ pub struct FolderProbe {
 pub struct FolderBackend {
     inner: Arc<Inner>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
-    /// What the index holds, for the next comparison.
+    /// What the index holds and what Bunko removed, for the next comparison.
     told: Told,
     /// cursor → the watcher's event count when its walk started.
     marks: Mutex<VecDeque<(String, u64)>>,
@@ -2143,6 +2143,10 @@ impl Backend for FolderBackend {
             next: cursor,
             more: false,
         })
+    }
+
+    fn removed(&self, pid: &str) {
+        self.told.removed(pid);
     }
 
     /// Returns once the watcher saw a change after the walk behind `c` started and the

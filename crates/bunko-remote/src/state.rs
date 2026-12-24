@@ -473,6 +473,23 @@ impl StateDb {
         Ok(())
     }
 
+    /// Path-id providers: the folder `pid` is gone, and every version below it with it.
+    /// Those rows go: a file that is put there later is not Bunko's for having the path
+    /// and the version of one that was.
+    pub fn ledger_forget_below(&self, pid: &str) -> std::io::Result<()> {
+        self.with("ledger_forget_below", |c| {
+            // Every id that begins with `<pid>/`: `0` is the character after `/`.
+            c.execute(
+                "DELETE FROM ledger WHERE pid >= ?1 || '/' AND pid < ?1 || '0'",
+                [pid],
+            )
+            .map(|_| ())
+        })?;
+        let prefix = format!("{pid}/");
+        self.own.lock().retain(|(p, _)| !p.starts_with(&prefix));
+        Ok(())
+    }
+
     /// `(pid, cver)` is a version Bunko wrote (not an `echo_only` row).
     pub fn is_own(&self, pid: &str, cver: &str) -> bool {
         let own = self.own.lock();
@@ -572,6 +589,18 @@ impl StateDb {
         pid: Option<&str>,
         detail: &str,
     ) -> Option<i64> {
+        self.conflict_note(kind, path, pid, detail)
+            .map(|(id, _)| id)
+    }
+
+    /// [`StateDb::conflict_once`], and whether the row is new.
+    pub(crate) fn conflict_note(
+        &self,
+        kind: ConflictRow,
+        path: &str,
+        pid: Option<&str>,
+        detail: &str,
+    ) -> Option<(i64, bool)> {
         self.with("conflict_once", |c| {
             let found: Option<i64> = c
                 .query_row(
@@ -581,13 +610,13 @@ impl StateDb {
                 )
                 .optional()?;
             if let Some(id) = found {
-                return Ok(id);
+                return Ok((id, false));
             }
             c.execute(
                 "INSERT INTO conflict(kind, path, pid, detail, first_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![kind.as_str(), path, pid, detail, now_ms()],
             )?;
-            Ok(c.last_insert_rowid())
+            Ok((c.last_insert_rowid(), true))
         })
         .ok()
     }
@@ -1073,5 +1102,43 @@ mod tests {
         assert!(db.is_own_delete("S/strong", STRONG));
         assert!(!db.is_own_delete("S/strong", WEAK));
         assert!(!db.is_own("S/weak", STRONG));
+    }
+
+    /// The versions Bunko wrote below a deleted folder are over with it, also after a
+    /// restart; the folder's own row and ids that only begin alike stay.
+    #[test]
+    fn what_was_below_a_deleted_folder_is_not_own_any_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let mut db = StateDb::open(&path).unwrap();
+        for pid in ["S", "S/a", "S/sub/b", "S 2/a", "S.x", "S0"] {
+            db.ledger_put(&LedgerRow {
+                pid: pid.into(),
+                cver: "v".into(),
+                parent_pid: None,
+                name: pid.into(),
+                sha256: None,
+                op_id: None,
+                trashed: false,
+                echo_only: false,
+            })
+            .unwrap();
+        }
+        db.ledger_forget_below("S").unwrap();
+        for _ in 0..2 {
+            for (pid, own) in [
+                ("S", true),
+                ("S/a", false),
+                ("S/sub/b", false),
+                ("S 2/a", true),
+                ("S.x", true),
+                ("S0", true),
+            ] {
+                assert_eq!(db.is_own(pid, "v"), own, "{pid}");
+                assert_eq!(db.ledger_rows(pid).len(), usize::from(own), "{pid}");
+            }
+            drop(db);
+            db = StateDb::open(&path).unwrap();
+        }
     }
 }

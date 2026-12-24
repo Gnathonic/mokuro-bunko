@@ -355,6 +355,11 @@ pub trait Backend: Send + Sync + 'static {
         c: &Cursor,
         max: Duration,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
+    /// Bunko removed `pid`, and its index knows nothing at or below it any more. The next
+    /// change page names what is there by then, also what looks as it did before: needed
+    /// from a driver that finds changes by comparing two listings. A provider's own feed
+    /// names it as it is.
+    fn removed(&self, _pid: &str) {}
     fn stat(&self, pid: &str) -> impl Future<Output = Result<Option<RNode>, BErr>> + Send;
     fn read(
         &self,

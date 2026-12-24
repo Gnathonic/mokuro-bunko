@@ -40,7 +40,7 @@ pub const QUEUE_FILE: &str = ROOT_QUEUE_FILE;
 
 /// A Deferred write of the outbox at or under `rel` (a case merge's steps aside: they
 /// run in their group).
-fn deferred_under(o: &Op, rel: &RelPath) -> bool {
+pub(crate) fn deferred_under(o: &Op, rel: &RelPath) -> bool {
     o.durability == Durability::Deferred
         && o.group.is_none()
         && o.dest.segments().starts_with(rel.segments())
@@ -886,18 +886,8 @@ impl<B: Backend> RemoteStore<B> {
                 let doomed: Vec<Op> = ids.iter().filter_map(|id| ops.remove(id)).collect();
                 (doomed, busy)
             };
-            for mut o in doomed {
-                // Deleting the pending file itself is intended; anything under a deleted
-                // folder is a lost write.
-                if o.dest != *rel {
-                    self.core.state.conflict_add(
-                        ConflictRow::LostWrite,
-                        &o.dest.to_string(),
-                        None,
-                        "its destination was deleted before it was uploaded",
-                    );
-                }
-                self.core.finish(&mut o, OpState::Superseded);
+            for o in doomed {
+                self.core.deleted_unsent(o, rel);
             }
             if !busy {
                 return Ok(());

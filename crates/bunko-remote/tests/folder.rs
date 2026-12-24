@@ -1334,6 +1334,34 @@ async fn what_the_index_holds_is_missed_although_no_walk_showed_it() {
     assert!(items.is_empty(), "{items:?}");
 }
 
+/// A folder Bunko deleted, put back before the next walk with every file as it was: the
+/// walk names it again, and nothing else.
+#[tokio::test]
+async fn a_deleted_folder_put_back_as_it_was_is_named_again() {
+    let lib = Lib::new();
+    let at = SystemTime::now() - Duration::from_secs(3600);
+    let put = |rel: &str| {
+        lib.put(rel, b"zip");
+        lib.stamp(rel, at);
+    };
+    for rel in ["S/v.cbz", "S/sub/w.cbz", "S 2/v.cbz"] {
+        put(rel);
+    }
+    let b = lib.open().await;
+    let c0 = b.start_cursor().await.unwrap();
+    b.trash("S", None).await.unwrap();
+    b.removed("S");
+    put("S/v.cbz");
+    put("S/sub/w.cbz");
+    let (items, c1) = page(&b, &c0).await;
+    let mut ups = upserts(&items);
+    ups.sort();
+    assert_eq!(ups, ["S", "S/sub", "S/sub/w.cbz", "S/v.cbz"]);
+    assert_eq!(removals(&items), Vec::<String>::new());
+    let (items, _) = page(&b, &c1).await;
+    assert!(items.is_empty(), "named once: {items:?}");
+}
+
 #[tokio::test]
 async fn an_unreachable_folder_reports_no_removals() {
     let lib = Lib::new();

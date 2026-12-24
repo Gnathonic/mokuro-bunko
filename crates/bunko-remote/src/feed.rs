@@ -1411,6 +1411,7 @@ impl<B: Backend> Feed<B> {
     /// the store (`Index` is `Send`, not `Sync`).
     pub fn new(backend: Arc<B>, index: Arc<Mutex<Index>>, cfg: FeedConfig) -> Feed<B> {
         let caps = backend.caps();
+        index.lock().set_path_ids(caps.path_ids);
         let (state_tx, _) = watch::channel(EngineState::Init);
         Feed {
             core: Core {

@@ -38,8 +38,10 @@
 //! once) diffs from the same base again.
 //!
 //! What the index holds and no listing has shown yet (a file Bunko just wrote) joins the
-//! snapshot before the comparison (`held.rs`), so that its removal is reported too. With
-//! Depth 1 the folders above it are listed even when their ETags are the old ones.
+//! snapshot before the comparison (`held.rs`), so that its removal is reported too. What
+//! Bunko removed itself ([`Backend::removed`]) counts as changed there: put back with the
+//! ETag it had, it is named again. With Depth 1 the folders above both are listed even when
+//! their ETags are the old ones.
 //!
 //! **Listings cut short.** A server that gives up on a listing part-way has already
 //! sent its 207. Go's `x/net/webdav` (rclone's `serve webdav`, and most Go servers)
@@ -233,7 +235,7 @@ pub struct WebDavBackend {
     /// The roots last located, created or listed (what the snapshot covers).
     roots: Mutex<Vec<Pid>>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
-    /// What the index holds, for the next comparison.
+    /// What the index holds and what Bunko removed, for the next comparison.
     told: Told,
     /// The kinds of names the server keeps, once a new name needed the answer
     /// ([`probe::names`]). Locked while the probe runs: it runs once.
@@ -1293,9 +1295,9 @@ impl WebDavBackend {
         Ok(entries)
     }
 
-    /// What the feed told goes into `base`, which the listing is compared with. A folder
-    /// above it is not taken as unchanged by its ETag then: the snapshot does not know what
-    /// went in it.
+    /// What was told goes into `base`, which the listing is compared with. A folder above it
+    /// is not taken as unchanged by its ETag then: the snapshot does not know what went in
+    /// it, or what came back to it.
     fn take_told(&self, base: &mut Generation) {
         let Generation { roots, entries, .. } = base;
         let covered =
@@ -1646,6 +1648,10 @@ impl Backend for WebDavBackend {
             next: cursor,
             more: false,
         })
+    }
+
+    fn removed(&self, pid: &str) {
+        self.told.removed(pid);
     }
 
     async fn wait_change(&self, _c: &Cursor, _max: Duration) -> Result<(), BErr> {

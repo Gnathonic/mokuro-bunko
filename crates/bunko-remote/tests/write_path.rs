@@ -1775,6 +1775,32 @@ fn a_write_response_with_other_bytes_is_not_own_and_is_retried() {
     assert!(fs::metadata(t.abs("S/v.mokuro")).unwrap().own());
 }
 
+/// A series that is gone from the storage and still listed here: its result is made and
+/// lost again each time its job runs. One conflict says so, and one op stays with it.
+#[test]
+fn a_write_lost_again_and_again_is_noted_once() {
+    let t = T::new(FakeBackend::webdav_cas(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    t.fake.reader_delete(&format!("{FOLDER}/S"));
+    for n in 1..=3 {
+        t.publish("S/v.mokuro", b"sidecar", deferred(ocr(), Mode::CreateNew));
+        t.idle();
+        assert_eq!(
+            t.s().conflicts(),
+            [(
+                "lost-write".to_string(),
+                "S/v.mokuro".to_string(),
+                "the parent folder is gone".to_string()
+            )],
+            "try {n}"
+        );
+        let states: Vec<&str> = t.s().outbox().iter().map(|o| o.state).collect();
+        assert_eq!(states, ["CONFLICT"], "try {n}");
+        assert!(!fs::exists(t.abs("S/v.mokuro")), "try {n}");
+    }
+    assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+}
+
 #[test]
 fn a_queued_write_never_lands_in_a_replacement_folder() {
     let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
@@ -2663,6 +2689,173 @@ fn a_folder_made_anew_while_the_delete_waits_stays() {
     t.fake.set_call_hook(None);
     assert_eq!(t.remote_bytes("S/v2.cbz").as_deref(), Some(&b"new"[..]));
     t.idle();
+}
+
+// ---- A folder deleted and made again (where the path is the id) ------------------
+
+/// The providers whose ids are paths: a new folder has the id of the deleted one.
+fn path_id_profiles() -> [Profile; 4] {
+    [
+        ("webdav_cas", FakeBackend::webdav_cas),
+        ("webdav_plain", FakeBackend::webdav_plain),
+        ("folder_like", FakeBackend::folder_like),
+        ("folder_like_ci", FakeBackend::folder_like_ci),
+    ]
+}
+
+/// Every name the store lists in the folder `rel`, sorted.
+fn listed_in(t: &T, rel: &str) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(t.abs(rel))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A folder deleted and made again before the storage's changes are read is empty: what
+/// was in the deleted one is not listed, read or announced, and a file of an old name is a
+/// new file there. Folders whose names begin alike keep what they have.
+#[test]
+fn a_folder_made_again_after_its_delete_is_empty() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::new(
+            mk(),
+            &[
+                ("S/v.cbz", b"old zip"),
+                ("S/v.mokuro", b"old ocr"),
+                ("S/sub/w.cbz", b"deeper"),
+                ("S 2/v.cbz", b"other"),
+                ("S.x/v.cbz", b"other"),
+            ],
+        );
+        t.wait_steady();
+        assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"old zip");
+        t.events();
+        let gone = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+        let held = t.fake.hold_page_with(&gone);
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        fs::create_dir(t.abs("S")).unwrap();
+
+        assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
+        for old in ["S/v.cbz", "S/v.mokuro", "S/sub", "S/sub/w.cbz"] {
+            assert!(!fs::exists(t.abs(old)), "{name}: {old}");
+        }
+        let e = fs::read(t.abs("S/v.cbz")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+        let ev = t.events();
+        assert!(!ev.contains(&added(t.abs("S/v.cbz"))), "{name}: {ev:?}");
+
+        let new = WriteIntent::new(
+            Mode::CreateNew,
+            Origin::Dav { user: None },
+            Durability::Sync,
+        );
+        t.publish("S/v.cbz", b"new zip", new);
+        assert_eq!(listed_in(&t, "S"), ["v.cbz"], "{name}");
+        held.release();
+        t.sync_feed();
+        assert_eq!(listed_in(&t, "S"), ["v.cbz"], "{name}");
+        assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"new zip", "{name}");
+        for kept in ["S 2/v.cbz", "S.x/v.cbz"] {
+            assert_eq!(fs::read(t.abs(kept)).unwrap(), b"other", "{name}: {kept}");
+        }
+        assert!(t.hooks.removed.lock().is_empty(), "{name}: own deletes");
+        assert_eq!(t.s().health(), Health::Online, "{name}");
+    }
+}
+
+/// A folder renamed to the path of one deleted a moment ago shows its own files.
+#[test]
+fn a_folder_renamed_to_a_deleted_ones_path_shows_its_own_files() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::new(
+            mk(),
+            &[
+                ("T/v.cbz", b"deleted"),
+                ("T/w.cbz", b"deleted"),
+                ("S/v.cbz", b"renamed"),
+            ],
+        );
+        t.wait_steady();
+        let gone = t.fake.node_at(&format!("{FOLDER}/T/v.cbz")).unwrap().pid;
+        let held = t.fake.hold_page_with(&gone);
+        fs::remove_dir_all(t.abs("T")).unwrap();
+        fs::rename(t.abs("S"), t.abs("T")).unwrap();
+        assert!(!fs::exists(t.abs("S")), "{name}");
+        assert_eq!(listed_in(&t, "T"), ["v.cbz"], "{name}");
+        assert_eq!(fs::read(t.abs("T/v.cbz")).unwrap(), b"renamed", "{name}");
+        held.release();
+        t.sync_feed();
+        assert_eq!(listed_in(&t, "T"), ["v.cbz"], "{name}");
+        assert_eq!(fs::read(t.abs("T/v.cbz")).unwrap(), b"renamed", "{name}");
+    }
+}
+
+/// A new folder is empty, also where the index still knows files of an older one at its
+/// path without showing them (a listing begun before the delete brings them after it).
+#[test]
+fn a_new_folder_shows_nothing_the_index_kept_of_an_older_one() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let parent = t.fake.node_at(FOLDER).unwrap().pid;
+        // The store's own connection sees the row too.
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/index.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO node(pid, parent_pid, eid, name_raw, kind, size, base_mtime_ms, \
+             created_ms, version, cver, role, seen_gen) \
+             VALUES(?1 || '/New/old.cbz', ?1 || '/New', NULL, CAST('old.cbz' AS BLOB), 0, 3, 1, \
+             1, 'v', 'v', 0, 1)",
+            [&parent],
+        )
+        .unwrap();
+        fs::create_dir(t.abs("New")).unwrap();
+        assert_eq!(listed_in(&t, "New"), Vec::<String>::new(), "{name}");
+        assert_eq!(listed_in(&t, "S"), ["v.cbz"], "{name}");
+    }
+}
+
+/// A cover whose upload broke off waits for its next try when its series is deleted. The
+/// write is over with the folder: it never lands in one made again at that path.
+#[test]
+fn a_waiting_write_never_lands_in_a_folder_made_again() {
+    fn slow_retries(c: &mut RemoteStoreConfig) {
+        c.retry_base = Duration::from_secs(600);
+    }
+    for (name, mk) in path_id_profiles() {
+        let t = T::with(
+            mk(),
+            &[("S/v.cbz", b"zip"), ("S 2/v.cbz", b"zip")],
+            slow_retries,
+        );
+        t.wait_steady();
+        for rel in ["S/v.webp", "S 2/v.webp"] {
+            t.fake
+                .fail_next(FakeOp::Upload, BErr::Transient("cut off".into()));
+            t.publish(rel, b"a cover", deferred(Origin::Thumbs, Mode::CreateNew));
+            wait_until("the upload broke off", || {
+                t.s()
+                    .outbox()
+                    .iter()
+                    .any(|o| o.dest == rel && o.state == "UPLOADING" && o.last_error.is_some())
+            });
+        }
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        fs::create_dir(t.abs("S")).unwrap();
+        let waiting: Vec<String> = t.s().outbox().into_iter().map(|o| o.dest).collect();
+        assert_eq!(waiting, ["S 2/v.webp"], "{name}: another folder's stays");
+        assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
+        assert_eq!(
+            t.s().conflicts(),
+            [(
+                "lost-write".to_string(),
+                "S/v.webp".to_string(),
+                "its destination was deleted before it was uploaded".to_string()
+            )],
+            "{name}"
+        );
+    }
 }
 
 // ---- A change page cut before an own write and applied after it ------------------

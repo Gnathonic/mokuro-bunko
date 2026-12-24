@@ -12,8 +12,13 @@
 //!   it counts as removed only if it is gone. If it is there all the same (some servers
 //!   hide names), the listing was not cut short for that;
 //! - a file the snapshot has in another version, as changed.
+//!
+//! The other way round, what Bunko removed is gone from the index at once and still in the
+//! snapshot. The driver is told of that too ([`Backend::removed`](crate::backend::Backend::removed)),
+//! and whatever the snapshot has at or below it counts as changed: put back as it was, it
+//! is brought again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use parking_lot::Mutex;
 
@@ -42,23 +47,47 @@ pub(crate) fn outdate(entries: &mut Entries, pid: &str) {
     }
 }
 
-/// What the feed told since the last comparison.
+/// Everything of `entries` at or below the path `pid` counts as changed.
+fn outdate_from(entries: &mut Entries, pid: &str) {
+    outdate(entries, pid);
+    let below = format!("{pid}/");
+    let pids: Vec<Pid> = entries
+        .range(below.clone()..)
+        .map(|(p, _)| p)
+        .take_while(|p| p.starts_with(&below))
+        .cloned()
+        .collect();
+    for p in pids {
+        outdate(entries, &p);
+    }
+}
+
+/// What the driver was told since the last comparison.
 #[derive(Default)]
-pub(crate) struct Told(Mutex<BTreeMap<Pid, Held>>);
+pub(crate) struct Told {
+    held: Mutex<BTreeMap<Pid, Held>>,
+    removed: Mutex<BTreeSet<Pid>>,
+}
 
 impl Told {
     pub fn tell(&self, nodes: Vec<Held>) {
-        self.0
+        self.held
             .lock()
             .extend(nodes.into_iter().map(|n| (n.pid.clone(), n)));
     }
 
-    /// Take it into `base` (only what `covers` says the listing would show) and return
-    /// what `base` did not have, or had in another version. A folder it has stays as it
-    /// is: a write in a folder may change its version.
+    /// Bunko removed `pid`, with everything below it.
+    pub fn removed(&self, pid: &str) {
+        self.removed.lock().insert(pid.to_string());
+    }
+
+    /// Take it into `base` (of what the index holds, only what `covers` says the listing
+    /// would show) and return what Bunko removed and what `base` did not have, or had in
+    /// another version. A folder it has stays as it is: a write in a folder may change its
+    /// version.
     pub fn take_into(&self, base: &mut Entries, covers: impl Fn(&str) -> bool) -> Vec<Pid> {
         let mut news = Vec::new();
-        for (pid, n) in std::mem::take(&mut *self.0.lock()) {
+        for (pid, n) in std::mem::take(&mut *self.held.lock()) {
             if !covers(&pid) {
                 continue;
             }
@@ -74,6 +103,10 @@ impl Told {
                     outdate(base, &pid);
                 }
             }
+            news.push(pid);
+        }
+        for pid in std::mem::take(&mut *self.removed.lock()) {
+            outdate_from(base, &pid);
             news.push(pid);
         }
         news
@@ -134,5 +167,30 @@ mod tests {
         // A snapshot is kept as JSON.
         let kept: Entries = serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
         assert_eq!(kept, base);
+    }
+
+    /// What Bunko removed counts as changed with everything below it, and what no listing
+    /// has shown goes on counting as that.
+    #[test]
+    fn what_bunko_removed_is_outdated_with_all_below_it() {
+        let mut base = Entries::new();
+        for (pid, d) in [
+            ("S", true),
+            ("S 2/a", false),
+            ("S/a", false),
+            ("S/b/c", false),
+        ] {
+            base.insert(pid.into(), ("v1".into(), d));
+        }
+        let told = Told::default();
+        told.tell(vec![held("S/new", "v1", false)]);
+        told.removed("S");
+        assert_eq!(told.take_into(&mut base, |_| true), ["S/new", "S"]);
+        for pid in ["S", "S/a", "S/b/c"] {
+            assert_eq!(base[pid].0, "\0\0v1", "{pid}");
+        }
+        assert!(never_listed(&base["S/new"].0));
+        assert_eq!(base["S 2/a"].0, "v1");
+        assert!(told.take_into(&mut base, |_| true).is_empty());
     }
 }

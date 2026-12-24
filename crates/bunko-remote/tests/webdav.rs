@@ -1741,6 +1741,56 @@ async fn changes_skip_folders_whose_etag_held() {
     assert!(items.is_empty(), "{items:?}");
 }
 
+/// A file on the served disk: where it is, its bytes, its modification time.
+type FileOnDisk = (PathBuf, Vec<u8>, std::time::SystemTime);
+
+fn as_it_is(lib: &Path, files: &[&str]) -> Vec<FileOnDisk> {
+    let read = |f: &&str| {
+        let p = lib.join(f);
+        let at = std::fs::metadata(&p).unwrap().modified().unwrap();
+        (p.clone(), std::fs::read(p).unwrap(), at)
+    };
+    files.iter().map(read).collect()
+}
+
+/// The file has the ETag it had again.
+fn put_back((p, bytes, at): &FileOnDisk) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, bytes).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    f.set_modified(*at).unwrap();
+}
+
+/// A folder Bunko deleted, put back before the next poll with every ETag as it was, those of
+/// the folders above too where they come from what is below: the poll names it again.
+#[tokio::test]
+async fn a_deleted_folder_put_back_as_it_was_is_named_again() {
+    for propagate in [false, true] {
+        let s = Server::start().await;
+        s.flags.refuse_infinity.store(propagate, Ordering::SeqCst);
+        s.flags.propagate.store(propagate, Ordering::SeqCst);
+        std::fs::create_dir(s.lib.join("Other/a 2")).unwrap();
+        std::fs::write(s.lib.join("Other/a 2/c.txt"), b"near").unwrap();
+        let b = s.connect().await;
+        b.locate_roots("mokuro-reader").await.unwrap();
+        let c1 = b.start_cursor().await.unwrap();
+        let (_, c2) = page(b.changes(&c1).await.unwrap());
+        let was = as_it_is(&s.lib, &["Other/a/b.txt"]);
+        b.trash("Other/a", None).await.unwrap();
+        b.removed("Other/a");
+        s.out_of_band(|_| was.iter().for_each(put_back));
+        let (items, c3) = page(b.changes(&c2).await.unwrap());
+        let (up, gone) = split(&items);
+        for p in ["Other/a", "Other/a/b.txt"] {
+            assert!(up.contains(p), "{p}, propagate {propagate}: {up:?}");
+        }
+        assert!(!up.contains("Other/a 2/c.txt"), "{up:?}");
+        assert!(gone.is_empty(), "{gone:?}");
+        let (items, _) = page(b.changes(&c3).await.unwrap());
+        assert!(items.is_empty(), "named once: {items:?}");
+    }
+}
+
 /// The reader root of this server is virtual: no ETag, and a last-modified of *now*.
 /// That must not look like a change on every poll.
 #[tokio::test]
@@ -2065,6 +2115,30 @@ async fn a_name_the_server_hides_is_not_missed_until_it_is_gone() {
     b.held(vec![held(HIDDEN, "v1", false)]);
     let (items, _) = page(b.changes(&c2).await.unwrap());
     assert_eq!(split(&items).1, BTreeSet::from([HIDDEN.to_string()]));
+}
+
+/// A folder Bunko deleted, put back with a name the server never lists: that name says
+/// nothing about the listing here either, and the rest is named again.
+#[tokio::test]
+async fn a_folder_put_back_with_a_hidden_name_is_named_again() {
+    const HIDDEN: &str = "series/.mokuro-series-queue.json";
+    let s = Server::start().await;
+    s.out_of_band(|lib| std::fs::write(lib.join(HIDDEN), b"{}").unwrap());
+    let b = s.connect().await;
+    b.locate_roots("mokuro-reader").await.unwrap();
+    let c1 = b.start_cursor().await.unwrap();
+    let files = ["series/vol1.cbz", "series/vol1.mokuro", HIDDEN];
+    let was = as_it_is(&s.lib, &files);
+    b.held(vec![held(HIDDEN, "v1", false)]);
+    b.trash_folder("series").await.unwrap();
+    b.removed("series");
+    s.out_of_band(|_| was.iter().for_each(put_back));
+    let (items, c2) = page(b.changes(&c1).await.unwrap());
+    let (up, gone) = split(&items);
+    assert!(files[..2].iter().all(|f| up.contains(*f)), "{up:?}");
+    assert!(gone.is_empty(), "{gone:?}");
+    let (items, _) = page(b.changes(&c2).await.unwrap());
+    assert!(items.is_empty(), "named once: {items:?}");
 }
 
 /// The index has a file in another version than the last listing: the listing's is brought,
@@ -2852,6 +2926,27 @@ fn a_file_whose_tag_loses_its_weak_mark_stays_bunkos_own() {
     r.store().feed().poll_now();
     r.wait("the other file is listed", || meta().len() == 15);
     assert!(!meta().own());
+}
+
+/// A series Bunko deleted, put back on the server before the next poll as it was: that poll
+/// lists it again.
+#[test]
+fn a_deleted_folder_put_back_as_it_was_is_listed_again() {
+    use bunko_store::fs;
+    let r = StoreRig::start(68);
+    let files = ["series/vol1.cbz", "series/vol1.mokuro"];
+    let was = as_it_is(&r.s.lib, &files);
+    fs::remove_dir_all(r.root.join("series")).unwrap();
+    assert!(!r.s.lib.join("series").exists());
+    r.s.out_of_band(|_| was.iter().for_each(put_back));
+    r.store().feed().poll_now();
+    r.wait("the series is listed again", || {
+        files.iter().all(|f| fs::exists(r.root.join(f)))
+    });
+    assert_eq!(
+        fs::read(r.root.join("series/vol1.cbz")).unwrap(),
+        b"volume one bytes"
+    );
 }
 
 /// The Status fast path through a store (queue file v2 §6.6, §12.1): a series' queue

@@ -43,7 +43,11 @@
 //! node and trashes anything that is not a proven own version (D16).
 //!
 //! Retries back off exponentially with jitter (`Retry-After` honoured); attempts
-//! count only while the provider answers, the pause grows either way. A permanent error
+//! count only while the provider answers, the pause grows either way. While the storage is
+//! full the waiting writes are not tried at all, except as the governor's next probe; one
+//! it refused has stored nothing and is back at PREFLIGHT, where a delete cancels it. A
+//! delete of a folder on a provider whose ids are paths ends every write that waits below
+//! it, one in doubt too: a folder made again there has the same id. A permanent error
 //! (invalid name, too large, unsupported, fatal) ends a Sync op with its caller, who gets
 //! that error: its bytes go, and no conflict is noted unless only Bunko waited for it
 //! ([`unattended`]). A Deferred op is FAILED then: it keeps its bytes and records a
@@ -79,6 +83,7 @@ use crate::index::{IndexChange, ROOT_EID, RelPath};
 use crate::names::nfc;
 use crate::state::{ConflictRow, LedgerRow};
 use crate::store::{Core, Ver, berr_to_io};
+use crate::write::deferred_under;
 
 /// Decides whether Deferred ops may run (the lease fence, or a caller's gate).
 pub type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -1336,6 +1341,12 @@ impl<B: Backend> Core<B> {
                     // budget (queue file v2 §6.4).
                     self.series_queue_throttled();
                 }
+                if e == BErr::StorageFull && op.kind == OpKind::Put {
+                    // Nothing was stored: a delete of the file cancels the write, as one
+                    // that never left.
+                    op.state = OpState::Preflight;
+                    op.target_pid = None;
+                }
                 Some(self.retry(op, e.to_string(), after))
             }
             Class::Permanent => Some(self.give_up(op, berr_to_io(e))),
@@ -1382,15 +1393,26 @@ impl<B: Backend> Core<B> {
                 None
             }
             _ => {
-                if op.durability == Durability::Deferred {
-                    self.state.conflict_add(
-                        ConflictRow::LostWrite,
-                        &dest,
-                        current.as_ref().map(|n| n.pid.as_str()),
-                        &why,
-                    );
-                }
-                self.finish(op, OpState::Conflict);
+                // One conflict per path, and one op with it: the same result is made and
+                // lost again each time its job runs.
+                let noted = op.durability == Durability::Deferred
+                    && self
+                        .state
+                        .conflict_note(
+                            ConflictRow::LostWrite,
+                            &dest,
+                            current.as_ref().map(|n| n.pid.as_str()),
+                            &why,
+                        )
+                        .is_some_and(|(_, new)| !new);
+                self.finish(
+                    op,
+                    if noted {
+                        OpState::Discarded
+                    } else {
+                        OpState::Conflict
+                    },
+                );
                 Some(Step::Gave(conflict(format!("{dest}: {why}"))))
             }
         }
@@ -2278,6 +2300,11 @@ impl<B: Backend> Core<B> {
             let idx = self.index.lock();
             idx.begin()
                 .and_then(|tx| {
+                    if own && self.caps.path_ids {
+                        // It is empty: what the index still knows below its path was in an
+                        // earlier folder.
+                        idx.forget_below(&tx, &node.pid)?;
+                    }
                     let ch =
                         idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
                     tx.commit()?;
@@ -2557,6 +2584,10 @@ impl<B: Backend> Core<B> {
         } else {
             let _ = self.state.ledger_trash(pid);
         }
+        if self.caps.path_ids {
+            let _ = self.state.ledger_forget_below(pid);
+            self.backend.removed(pid);
+        }
         let (changes, standing) = {
             let idx = self.index.lock();
             let r = idx.begin().and_then(|tx| {
@@ -2580,11 +2611,47 @@ impl<B: Backend> Core<B> {
                 path: self.abs(&op.dest),
                 is_dir,
             });
+            if self.caps.path_ids && op.group.is_none() && (is_dir || op.folder) {
+                self.end_writes_under(&op.dest);
+            }
         }
         op.state = OpState::Committed;
         self.drop_op(op, true);
         self.fail_at("COMMITTED")?;
         Ok(Step::Done(Published::default()))
+    }
+
+    /// The folder `dir` is gone, and the next one made at its path has its id: a Deferred
+    /// write that still waits below it (its last try may have sent something) is over, so
+    /// that it never lands in that one. Under the op lock (`exec`): none of them runs.
+    fn end_writes_under(&self, dir: &RelPath) {
+        let ended: Vec<Op> = {
+            let mut ops = self.ops.lock();
+            let ids: Vec<u64> = ops
+                .values()
+                .filter(|o| deferred_under(o, dir) && o.state.live())
+                .map(|o| o.id)
+                .collect();
+            ids.iter().filter_map(|id| ops.remove(id)).collect()
+        };
+        for o in ended {
+            self.deleted_unsent(o, dir);
+        }
+    }
+
+    /// End the Deferred write `op` (out of the op map already): its destination went with
+    /// a delete of `rel`. Deleting the pending file itself is intended; anything under a
+    /// deleted folder is a lost write.
+    pub(crate) fn deleted_unsent(&self, mut op: Op, rel: &RelPath) {
+        if op.dest != *rel {
+            self.state.conflict_add(
+                ConflictRow::LostWrite,
+                &op.dest.to_string(),
+                None,
+                "its destination was deleted before it was uploaded",
+            );
+        }
+        self.finish(&mut op, OpState::Superseded);
     }
 
     // ---- the worker -----------------------------------------------------------------
@@ -2630,9 +2697,15 @@ impl<B: Backend> Core<B> {
 
     /// The next op the worker may run, by `seq`; live Deferred ops that must wait
     /// are marked HELD on the way.
+    ///
+    /// While the storage is full a write is taken only as its next probe, so that the
+    /// waiting ones ask nothing between two probes. The one tried longest ago goes first: a
+    /// file too large for what is left does not keep back the others.
     fn next_ready(&self) -> Result<Option<u64>, Crash> {
         let now = now_ms();
         let gate = self.gate_open();
+        let full = self.gov.storage_probe_due();
+        let mut probe: Option<(i64, u64)> = None;
         let mut hold = Vec::new();
         let mut ops = self.ops.lock();
         let pick = {
@@ -2660,14 +2733,19 @@ impl<B: Backend> Core<B> {
                     continue;
                 }
                 if gate && self.deps_done(o, &ops) {
-                    if o.next_at <= now {
-                        pick = pick.or(Some(o.id));
+                    match full {
+                        _ if o.next_at > now => {}
+                        None => pick = pick.or(Some(o.id)),
+                        Some(true) if probe.is_none_or(|p| (o.next_at, o.id) < p) => {
+                            probe = Some((o.next_at, o.id));
+                        }
+                        Some(_) => {}
                     }
                 } else if o.state == OpState::Staged {
                     hold.push(o.id);
                 }
             }
-            pick
+            pick.or(probe.map(|(_, id)| id))
         };
         // Under the lock: a newer write may supersede (and drop) these ops the
         // moment it is released, and a HELD row written after that would bring a
