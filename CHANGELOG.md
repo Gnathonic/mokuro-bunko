@@ -5,7 +5,7 @@
 ## [0.8.0-beta.4] - YYYY-MM-DD (date of publishing, to be filled in)
 
 OCR no longer uses more and more memory while it works through a long queue, on a
-library server or on a processor. A new server starts with sign-up closed. A library in
+library server or on a processor. Setup now starts with sign-up closed. A library in
 the cloud, on a WebDAV server or in a folder you chose shows files under nearly any name,
 and Bunko is more careful when it merges, moves and deletes there. The rest is mostly a
 batch of fixes from a search for everything that could grow without a limit: connections
@@ -35,15 +35,19 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
 - If `MOKURO_TORCH_PACK` names a pack, unset it before you update: this release does not
   open an older pack. If you install from a folder (`ocr.install_from`), put this
   release's pack archive there first.
-- Going back to beta.3 by hand downloads beta.3's pack again.
+- Going back to beta.3 by hand downloads beta.3's pack again. If the library is on the
+  server's disk, first copy OCR files that other programs made: at its start, beta.3
+  deletes those it cannot read (in UTF-16, with a byte order mark, or without read
+  permission).
 
 **Known limits** of a library in the cloud, on a WebDAV server or in a folder you chose:
-- When the storage has been full for several minutes, deletes and renames through Bunko
-  are refused until there is room again.
-- In a library in a folder you chose, a folder that Bunko may not write to makes it write
-  that series' OCR queue file again and again. Each try leaves a small copy on Bunko's disk
-  and a line in the storage status. Give Bunko write access, or move that folder out of
-  the library.
+- When the storage has been full for several minutes, deletes and renames through Bunko can
+  be refused until there is room again. Make room in the storage itself, for example on its
+  website or in its own app.
+- In a library in a folder you chose, Bunko goes on trying every few seconds to write the
+  `series.json` and the OCR queue file of a series folder it may not write to. The storage
+  status names each file once. Give Bunko write access, or move that folder out of the
+  library.
 - Do not use a WebDAV library in which one folder appears under two spellings through a
   link: Bunko takes the two for copies, and a merge can delete the only one.
 - On WebDAV, a file that arrives between the storage's last answer and the delete of its
@@ -185,8 +189,9 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
   - A volume whose OCR result is refused, for its name or its size, or because something
     Bunko cannot list has the name already, fails with that reason and is read again only
     after growing pauses. Bunko keeps no copy of the result.
-  - The storage status still names what Bunko writes by itself and could not save. An OCR
-    result or a cover is named once, however often it is made again.
+  - The storage status still names what Bunko writes by itself and the storage refused
+    during the upload, each file once, however often it is made again. If the storage does
+    not take the name at all, the failed volume says so; for a cover, only the log does.
 - **When the library storage fails a request, the answer says what kind of failure it is,**
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
@@ -269,8 +274,9 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
   never tried on that card again.
 - **Nobody can sign up before setup is finished.** Until the server has an admin account,
   sign-up is refused. After that it works the way you chose in setup. The first admin made
-  with `mokuro-bunko admin add-user` finishes setup without asking who may join: set
-  `registration.mode` first, restart, then add the admin.
+  with `mokuro-bunko admin add-user` also finishes setup, and nobody asks you who may join:
+  anyone can sign up then, unless `registration.mode` says otherwise. Set it first,
+  restart, then add the admin.
 - **Setup reports an error when it cannot save your answers** about sign-up, readers, the
   listen address, HTTPS or Dynamic DNS, and stays open. Make the config file and its
   folder writable, then finish setup again.
@@ -309,7 +315,8 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
   folder itself refuses (on OneDrive, the drive's root). If your account can write nowhere
   in the library, new OCR work waits and the storage status says why.
   [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
-- **Apache, nginx, SFTPGo and rclone can be used as WebDAV servers as they come:**
+- **Apache, nginx with its `dav-ext` module, SFTPGo and rclone can be used as WebDAV
+  servers:**
   - On a server that wants a folder's final slash (Apache, nginx), Bunko connects, and
     series are moved, renamed, merged and deleted. Bunko's own test folders do not stay
     behind; a `.bunko-probe-d` that an earlier version left in the library folder goes at
@@ -372,8 +379,8 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
   being looked through.** Mokuro Reader could miss that such a volume's OCR was ready.
 - **When an OCR file can be read again, its text appears,** also when the file's size and
   date are the same.
-- **A series folder the server may not write no longer makes it walk the whole library
-  every few seconds for good.** Bunko now waits longer after each failed try, up to the
+- **In a library on the server's disk, a series folder the server may not write no longer
+  makes it walk the whole library every few seconds for good.** Bunko now waits longer after each failed try, up to the
   regular rescan, and logs each kind of failure once with the reason, then again every
   6 hours while it lasts. A library root it cannot read is still tried every few
   seconds, and logged the same way. Repairs Bunko cannot see, such as fixed permissions,

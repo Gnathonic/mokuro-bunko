@@ -464,9 +464,9 @@ folders may be chosen depends on who chooses:
   cloud folder that disappears is.
 - **Names**: the library's paths are case-insensitive and case-preserving on every
   host, as on Windows. On Windows, Bunko cannot write a name Windows refuses
-  (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): that write shows as failed in
-  the Library overview, and is not retried. A folder made case-insensitive on its own (`chattr +F`) inside a
-  case-sensitive disk is not noticed.
+  (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): a new file or folder with such a
+  name is refused at once (400). A folder made case-insensitive on its own (`chattr +F`)
+  inside a case-sensitive disk is not noticed.
 - **Links**: symbolic links (and junctions on Windows) inside the library are not
   listed and never followed. Nothing Bunko reads, writes, moves, trashes or deletes
   goes through a linked folder, so a link cannot lead it outside the library; a
