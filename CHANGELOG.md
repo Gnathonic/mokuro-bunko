@@ -324,6 +324,9 @@
   [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
 - **On a WebDAV server that wants a folder's final slash (Apache), moving or renaming a
   folder is reported as done.**
+- **A file whose name a WebDAV server takes for another file's no longer holds up the
+  library once it is gone.** Nextcloud does this with a name whose bytes are not UTF-8.
+  Bunko goes on showing what changes on the server.
 - **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
   is replaced in place.** An upload over it leaves one file of that name.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was

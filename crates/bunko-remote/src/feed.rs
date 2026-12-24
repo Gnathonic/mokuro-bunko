@@ -108,7 +108,7 @@ use tokio::time::Instant;
 
 use crate::backend::{BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Pid, RNode};
 use crate::index::{Index, IndexChange, ROOT_EID, RelPath};
-use crate::names::{CONTROL_FILES, is_series_queue_path, mark, nfc};
+use crate::names::{CONTROL_FILES, answers_for, is_series_queue_path, mark, nfc};
 
 /// Consecutive failures before the engine reports [`EngineState::Offline`].
 const OFFLINE_AFTER: u32 = 3;
@@ -1113,16 +1113,17 @@ impl<B: Backend> Core<B> {
 
     /// A path-id provider only: `stale` is what a full listing no longer shows and a
     /// sweep is about to remove. Ask the provider for the top of each such subtree
-    /// ([`Index::removal_tops`]), one call at a time; one that is still there means
-    /// the listing was not the whole tree (a server that cut it short), and nothing
-    /// may be swept on its word.
+    /// ([`Index::removal_tops`]), one call at a time; one that is still there (an answer
+    /// about another entry does not say so, [`answers_for`]) means the listing was not the
+    /// whole tree (a server that cut it short), and nothing may be swept on its word.
     async fn confirm_sweep(&self, stale: &HashSet<Pid>) -> Result<(), BErr> {
         if stale.is_empty() {
             return Ok(());
         }
         let tops = self.index.lock().removal_tops(stale);
         for pid in tops {
-            if self.backend.stat(&pid).await?.is_some_and(|n| !n.trashed) {
+            let node = self.backend.stat(&pid).await?;
+            if node.is_some_and(|n| !n.trashed && answers_for(&n.pid, &pid)) {
                 return Err(BErr::Transient(format!(
                     "the full listing left out {pid:?}, which is still there; nothing is swept"
                 )));

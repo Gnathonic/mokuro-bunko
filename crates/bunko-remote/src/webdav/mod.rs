@@ -38,7 +38,8 @@
 //!   name the listing shows in another spelling, which a server that folds case would
 //!   still answer for). One that is still there means the listing was cut short: it is
 //!   taken again, and after [`LIST_ATTEMPTS`] the call fails as transient with nothing
-//!   reported and the cursor where it was.
+//!   reported and the cursor where it was. An answer about another entry ([`answers_for`])
+//!   is not one that says it is still there.
 //!
 //! A full listing ([`Backend::list_all`]) has nothing to compare against here: the
 //! feed confirms what its sweep would remove the same way (`feed.rs`, FULL_SYNC).
@@ -81,7 +82,7 @@ use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
     RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
-use crate::names::{fold_path_pid, is_path_name, mark, path_name};
+use crate::names::{answers_for, fold_path_pid, is_path_name, mark, path_name};
 
 pub use probe::{Probe, PutEtag};
 use xml::DavEntry;
@@ -1194,7 +1195,7 @@ impl WebDavBackend {
 
     /// `removed` is what `base` held and the listing (`listed`) no longer shows. Ask
     /// the server about the top of each missing subtree, one request at a time; one
-    /// that answers means the listing was cut short ([`cut_short`]).
+    /// that is still there means the listing was cut short ([`cut_short`]).
     ///
     /// Not asked about: what went missing with its folder, and a name the listing
     /// shows in another spelling (a case-only rename on a server that folds case: the
@@ -1219,7 +1220,8 @@ impl WebDavBackend {
                 continue;
             }
             let is_dir = base.entries.get(*pid).is_some_and(|e| e.1);
-            if self.stat_node(pid, is_dir).await?.0.is_some() {
+            let (node, _) = self.stat_node(pid, is_dir).await?;
+            if node.is_some_and(|n| answers_for(&n.pid, pid)) {
                 return Err(cut_short(format!(
                     "it left out {pid:?}, which is still there"
                 )));

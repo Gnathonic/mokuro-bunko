@@ -1746,6 +1746,38 @@ async fn a_case_only_rename_is_a_removal_the_listing_explains() {
     assert_eq!(stats(&s), ["Other/a/b.txt"]);
 }
 
+/// From now on a PROPFIND of `asked` is answered with the entry of `with`.
+fn answer_with(s: &Server, asked: &str, with: &str) {
+    let xml = format!(
+        "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response>\
+         <D:href>/mokuro-reader/{with}</D:href><D:propstat><D:prop><D:resourcetype />\
+         <D:getcontentlength>16</D:getcontentlength><D:getetag>\"x-16\"</D:getetag></D:prop>\
+         <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+    );
+    *s.flags.inject.lock() = Some((format!("/mokuro-reader/{asked}"), xml));
+}
+
+/// Nextcloud takes a name whose bytes are not UTF-8 for the proper one and answers with
+/// that entry. It is not the one asked for, which is gone; one in another spelling is.
+#[tokio::test]
+async fn an_answer_about_another_entry_does_not_keep_a_removed_one() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    b.locate_roots("mokuro-reader").await.unwrap();
+    let c1 = b.start_cursor().await.unwrap();
+    s.out_of_band(|lib| std::fs::remove_file(lib.join("series/vol1.mokuro")).unwrap());
+    answer_with(&s, "series/vol1.mokuro", "series/VOL1.mokuro");
+    let err = b.changes(&c1).await.err();
+    assert!(
+        matches!(&err, Some(BErr::Transient(m)) if m.contains("cut a listing short")),
+        "{err:?}"
+    );
+    answer_with(&s, "series/vol1.mokuro", "series/vol1.cbz");
+    let (items, _) = page(b.changes(&c1).await.unwrap());
+    let gone = BTreeSet::from(["series/vol1.mokuro".to_string()]);
+    assert_eq!(split(&items).1, gone);
+}
+
 /// rclone's `serve webdav` (Go's `x/net/webdav`) cuts a listing short when an entry
 /// vanishes between its readdir and its stat, and the driver's own staged uploads
 /// (PUT to a temporary name, MOVE into place) make exactly that happen. While one
@@ -2220,6 +2252,15 @@ impl StoreRig {
         }
     }
 
+    /// The change feed brings that `rel` is gone.
+    fn wait_gone(&self, rel: &str) {
+        let t0 = std::time::Instant::now();
+        while bunko_store::fs::metadata(self.root.join(rel)).is_ok() {
+            assert!(t0.elapsed().as_secs() < 30, "{rel} is still listed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn landed(&self) {
         assert!(
             self.store()
@@ -2325,6 +2366,22 @@ fn a_withdrawn_sign_in_is_found_at_once() {
         log.iter().any(|l| l == "PROPFIND /mokuro-reader/ 403"),
         "the look at the library folder: {log:?}"
     );
+}
+
+/// The same answer does not keep an entry a full listing no longer shows.
+#[test]
+fn a_full_listing_goes_on_past_an_answer_about_another_entry() {
+    let mut r = StoreRig::start(61);
+    let gone = r.root.join("series/vol1.mokuro");
+    assert!(bunko_store::fs::metadata(&gone).is_ok());
+    r.open = None;
+    r.s.out_of_band(|lib| std::fs::remove_file(lib.join("series/vol1.mokuro")).unwrap());
+    answer_with(&r.s, "series/vol1.mokuro", "series/vol1.cbz");
+    // Without its snapshot the change feed starts anew, with a full listing.
+    std::fs::remove_file(snapshot_path(r.s.state.path())).unwrap();
+    r.restart(62);
+    r.wait_gone("series/vol1.mokuro");
+    assert!(bunko_store::fs::metadata(r.root.join("series/vol1.cbz")).is_ok());
 }
 
 /// The Status fast path through a store (queue file v2 §6.6, §12.1): a series' queue
