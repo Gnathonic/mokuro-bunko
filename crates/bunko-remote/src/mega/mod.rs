@@ -45,6 +45,7 @@ use crate::backend::{
     RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 use crate::names::sort_roots_canonical;
+use crate::ready::Ready;
 
 /// How long one fetched tree serves `locate_roots`/`start_cursor`/`list_all`.
 pub const DEFAULT_SNAPSHOT_TTL: Duration = Duration::from_secs(120);
@@ -643,7 +644,9 @@ fn file_mtime(path: &Path) -> i64 {
 pub struct MegaBackend(Arc<Inner>);
 
 struct Inner {
-    client: Client,
+    /// The resumed session's client ([`Inner::client`]).
+    client: Ready<Client>,
+    blob: SessionBlob,
     cfg: MegaConfig,
     mirror: Mutex<Mirror>,
 }
@@ -651,30 +654,58 @@ struct Inner {
 impl MegaBackend {
     /// Resume a stored session (one `us` call; `AuthRevoked` when MEGA killed it).
     pub async fn resume(blob: &SessionBlob, cfg: MegaConfig) -> Result<MegaBackend, BErr> {
-        let client = Client::resume(cfg.client.clone(), blob.expose())
-            .await
-            .map_err(berr)?;
-        Ok(MegaBackend(Arc::new(Inner {
-            client,
+        let backend = Self::new(blob, cfg);
+        backend.ready().await?;
+        Ok(backend)
+    }
+
+    /// A backend on a stored session. Sends nothing: the session is resumed by
+    /// [`MegaBackend::ready`], or by the first call.
+    pub fn new(blob: &SessionBlob, cfg: MegaConfig) -> MegaBackend {
+        MegaBackend(Arc::new(Inner {
+            client: Ready::default(),
+            blob: blob.clone(),
             cfg,
             mirror: Mutex::new(Mirror::default()),
-        })))
+        }))
+    }
+
+    /// Resume the session, unless it is.
+    pub async fn ready(&self) -> Result<(), BErr> {
+        self.0.client().await.map(|_| ())
     }
 
     /// End Bunko's session at MEGA (Disconnect; the reader's sessions stay).
     pub async fn logout(&self) -> Result<(), BErr> {
-        self.0.client.logout().await.map_err(berr)
+        self.0.client().await?.logout().await.map_err(berr)
     }
 }
 
 impl Inner {
+    /// The client on the resumed session.
+    async fn client(&self) -> Result<&Client, BErr> {
+        if let Some(c) = self.client.get() {
+            return Ok(c);
+        }
+        // Boxed: every call's future would hold it.
+        Box::pin(self.client.get_or_ask(async {
+            Client::resume(self.cfg.client.clone(), self.blob.expose())
+                .await
+                .map_err(berr)
+        }))
+        .await
+    }
+
+    /// The session, once a call has gone through [`Inner::client`].
     fn session(&self) -> Result<&Session, BErr> {
-        self.client.session().ok_or(BErr::AuthRevoked)
+        let client = self.client.get();
+        client.and_then(Client::session).ok_or(BErr::AuthRevoked)
     }
 
     async fn rebuild(&self, m: &mut Mirror, extra: &[H]) -> Result<(), BErr> {
         let snap = self
-            .client
+            .client()
+            .await?
             .fetch_nodes(&self.cfg.state_dir)
             .await
             .map_err(berr)?;
@@ -714,7 +745,7 @@ impl Inner {
         self.ensure_built(m).await?;
         for _ in 0..64 {
             let sn = m.sn.clone().unwrap_or_default();
-            match self.client.poll_events(&sn).await {
+            match self.client().await?.poll_events(&sn).await {
                 Ok(Poll::Idle { .. }) => return Ok(()),
                 Ok(Poll::Batch(b)) => {
                     let mut discard = Vec::new();
@@ -1005,13 +1036,19 @@ impl Inner {
         let state = loop {
             let mut st = match r.state.take() {
                 Some(s) if s.is_consistent() => s,
-                _ => self.client.upload_begin(size).await.map_err(upload_err)?,
+                _ => self
+                    .client()
+                    .await?
+                    .upload_begin(size)
+                    .await
+                    .map_err(upload_err)?,
             };
             r.state = Some(st.clone());
             r.save(op);
             let sent = {
                 let (rr, oo) = (&mut r, &mut *op);
-                self.client
+                self.client()
+                    .await?
                     .upload_send(&mut st, path, self.cfg.upload_post_max, &mut |s| {
                         rr.state = Some(s.clone());
                         rr.save(oo);
@@ -1041,7 +1078,7 @@ impl Inner {
                         return Err(err);
                     }
                     tracing::debug!(error = %err, failures, "mega: upload chunk failed, resuming");
-                    tokio::time::sleep(self.client.config().retry_base * failures).await;
+                    tokio::time::sleep(self.cfg.client.retry_base * failures).await;
                 }
             }
         };
@@ -1050,7 +1087,8 @@ impl Inner {
         r.save(op);
         let fp = file_fingerprint(path, r.mtime).map_err(berr)?;
         let f = self
-            .client
+            .client()
+            .await?
             .upload_complete(&r.parent, &r.name, &state, fp, &r.idem)
             .await
             .map_err(upload_err)?;
@@ -1099,7 +1137,7 @@ impl Backend for MegaBackend {
     }
 
     async fn account(&self) -> Result<AccountInfo, BErr> {
-        let u = self.0.client.user_info().await.map_err(berr)?;
+        let u = self.0.client().await?.user_info().await.map_err(berr)?;
         Ok(AccountInfo {
             id: u.handle,
             label: u.email,
@@ -1132,7 +1170,8 @@ impl Backend for MegaBackend {
             .ok_or_else(|| BErr::Fatal("mega: no cloud drive root".into()))?;
         let f = self
             .0
-            .client
+            .client()
+            .await?
             .create_folder(&hstr(&root), name, &idempotence_id())
             .await
             .map_err(upload_err)?;
@@ -1221,7 +1260,7 @@ impl Backend for MegaBackend {
             .into_iter()
             .filter(|n| n.name_raw == name.as_bytes())
             .collect();
-        Ok((found, ServerTime(self.0.client.server_now_ms())))
+        Ok((found, ServerTime(self.0.client().await?.server_now_ms())))
     }
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
@@ -1231,7 +1270,7 @@ impl Backend for MegaBackend {
             self.0.drain(&mut m).await?;
         }
         let lockstep = m.sn.as_deref() == Some(c.0.as_str());
-        let batch = match self.0.client.poll_events(&c.0).await {
+        let batch = match self.0.client().await?.poll_events(&c.0).await {
             Ok(Poll::Idle { .. }) => {
                 return Ok(ChangePage::Page {
                     items: Vec::new(),
@@ -1272,11 +1311,15 @@ impl Backend for MegaBackend {
     }
 
     async fn wait_change(&self, c: &Cursor, max: Duration) -> Result<(), BErr> {
-        match self.0.client.poll_events(&c.0).await {
+        match self.0.client().await?.poll_events(&c.0).await {
             Ok(Poll::Batch(_)) => Ok(()),
-            Ok(Poll::Idle { wait_url }) => {
-                self.0.client.sc_wait(&wait_url, max).await.map_err(berr)
-            }
+            Ok(Poll::Idle { wait_url }) => self
+                .0
+                .client()
+                .await?
+                .sc_wait(&wait_url, max)
+                .await
+                .map_err(berr),
             // A lost cursor is for `changes` to report.
             Err(e) => sc_err(e),
         }
@@ -1313,11 +1356,18 @@ impl Backend for MegaBackend {
                 _ => return Err(BErr::NotFound),
             }
         };
-        let target = self.0.client.download_target(pid).await.map_err(berr)?;
+        let target = self
+            .0
+            .client()
+            .await?
+            .download_target(pid)
+            .await
+            .map_err(berr)?;
         let (first, last) = range.unwrap_or((0, None));
         let body = self
             .0
-            .client
+            .client()
+            .await?
             .read_range(&key, &target, first, last)
             .await
             .map_err(berr)?;
@@ -1345,7 +1395,8 @@ impl Backend for MegaBackend {
         }
         let f = self
             .0
-            .client
+            .client()
+            .await?
             .create_folder(parent, name, &idempotence_id())
             .await
             .map_err(upload_err)?;
@@ -1393,7 +1444,8 @@ impl Backend for MegaBackend {
             let mut attrs = node.attributes();
             attrs.name = name.to_string();
             self.0
-                .client
+                .client()
+                .await?
                 .set_attributes(pid, &node.key, &attrs, &idempotence_id())
                 .await
                 .map_err(berr)?;
@@ -1403,7 +1455,8 @@ impl Backend for MegaBackend {
         }
         if let Some(hp) = new_parent {
             self.0
-                .client
+                .client()
+                .await?
                 .move_node(pid, &hstr(&hp), &idempotence_id())
                 .await
                 .map_err(berr)?;
@@ -1434,7 +1487,8 @@ impl Backend for MegaBackend {
             .rubbish
             .ok_or_else(|| BErr::Fatal("mega: no rubbish bin".into()))?;
         self.0
-            .client
+            .client()
+            .await?
             .move_node(pid, &hstr(&rubbish), &idempotence_id())
             .await
             .map_err(berr)?;
@@ -1449,7 +1503,8 @@ impl Backend for MegaBackend {
         let h = parse_pid(pid)?;
         let mut m = self.0.mirror.lock().await;
         self.0
-            .client
+            .client()
+            .await?
             .delete_node(pid, &idempotence_id())
             .await
             .map_err(berr)?;
@@ -1460,7 +1515,7 @@ impl Backend for MegaBackend {
     }
 
     async fn quota(&self) -> Result<Option<bunko_store::Capacity>, BErr> {
-        let q = self.0.client.storage_quota().await.map_err(berr)?;
+        let q = self.0.client().await?.storage_quota().await.map_err(berr)?;
         Ok((q.total > 0).then(|| bunko_store::Capacity {
             total: q.total,
             available: q.total.saturating_sub(q.used),

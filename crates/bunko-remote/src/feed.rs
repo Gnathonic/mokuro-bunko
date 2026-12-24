@@ -712,6 +712,8 @@ struct Core<B: Backend> {
     own: Arc<OwnWrites>,
     /// Called when an index write found the disk full ([`Feed::on_disk_full`]).
     on_full: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The error the provider answers with now ([`FeedHandle::failing`]).
+    failing: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -1325,6 +1327,7 @@ impl<B: Backend> Feed<B> {
                 commit_gate: Arc::new(RwLock::new(())),
                 own: Arc::default(),
                 on_full: None,
+                failing: Arc::default(),
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1398,6 +1401,7 @@ impl<B: Backend> Feed<B> {
             push: self.core.caps.push,
             poll: (self.core.cfg.poll_active, self.core.cfg.poll_idle),
             own: self.core.own.clone(),
+            failing: self.core.failing.clone(),
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1451,6 +1455,7 @@ pub struct FeedHandle {
     /// `(active, idle)` poll intervals.
     poll: (Duration, Duration),
     own: Arc<OwnWrites>,
+    failing: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1460,6 +1465,11 @@ impl FeedHandle {
     /// The engine's current state.
     pub fn state(&self) -> EngineState {
         self.state_rx.borrow().clone()
+    }
+
+    /// The provider's last error to the feed, until it answers again.
+    pub fn failing(&self) -> Option<String> {
+        self.failing.lock().clone()
     }
 
     /// A receiver that sees every state change.
@@ -1750,6 +1760,7 @@ impl<B: Backend> Engine<B> {
     fn ok(&mut self) {
         if self.failures != 0 {
             self.failures = 0;
+            *self.core.failing.lock() = None;
             self.publish_state();
         }
     }
@@ -1847,6 +1858,7 @@ impl<B: Backend> Engine<B> {
             Fail::B(BErr::CursorLost) => self.phase = Phase::FullSync,
             Fail::B(e) => {
                 tracing::warn!("feed: {e}");
+                *self.core.failing.lock() = Some(e.to_string());
                 self.backoff().await;
             }
         }

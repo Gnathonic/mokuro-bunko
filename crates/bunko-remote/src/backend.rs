@@ -286,9 +286,21 @@ pub enum BErr {
     Fatal(String),
 }
 
+impl BErr {
+    /// It passes by itself: the provider is away, or wants a pause.
+    pub fn passes(&self) -> bool {
+        matches!(
+            self,
+            BErr::Transient(_) | BErr::Throttled(_) | BErr::TransferQuota(_) | BErr::DailyLimit(_)
+        )
+    }
+}
+
 /// A cloud provider. Ranges are HTTP-style: `(first, Some(last))` with `last`
 /// inclusive, or `(first, None)` to the end.
 pub trait Backend: Send + Sync + 'static {
+    /// What the provider can do. A driver that has to ask (WebDAV) gives the least there
+    /// is until the provider has answered; the CAS, pin and replace flags change then.
     fn caps(&self) -> BackendCaps;
     /// The governor's limits for this provider (§5.11 Defaults).
     fn limits(&self) -> crate::governor::Limits {

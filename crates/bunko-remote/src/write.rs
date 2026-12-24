@@ -820,7 +820,7 @@ impl<B: Backend> RemoteStore<B> {
                 }
             }
             // The op can wait for others: it compares again when it runs.
-            listed = self.core.caps.trash_is_final.then(|| Arc::new(shown));
+            listed = self.core.caps().trash_is_final.then(|| Arc::new(shown));
         }
         if let Some(local) = staged {
             self.core.staging.lock().remove(&rel);

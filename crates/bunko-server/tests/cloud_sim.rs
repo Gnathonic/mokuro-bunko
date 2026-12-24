@@ -5,6 +5,9 @@
 //! the catalog lists a seeded two-volume series, the bridge serves an archive (whole
 //! and ranged), and a sidecar PUT through WebDAV lands in the simulator's account.
 //!
+//! And a server that starts while its storage is away: on MEGA, and on a WebDAV server
+//! played by bunko-dav.
+//!
 //! The variables are process-wide, so the tests take turns.
 
 // Fixtures are checked with std::fs on purpose.
@@ -12,17 +15,21 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::State;
 use bunko_cloudsim::{CloudSim, Provider};
 use bunko_core::config::LibraryBackend;
 use bunko_core::{Config, Role};
 use bunko_db::UserStatus;
 use bunko_remote::auth::{CredentialStore, StoredCredential};
 use bunko_server::app::{ServeOptions, Services, assemble, start_library_services};
-use bunko_server::storage::{pairing_of, store_id, test_cloud};
+use bunko_server::storage::{StoreHandle, pairing_of, store_id, test_cloud};
+use bunko_store::Health;
 use http::{Request, StatusCode};
 use tower::ServiceExt;
 
@@ -359,6 +366,217 @@ async fn a_server_on_onedrive() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_on_mega() {
     run(Provider::Mega).await;
+}
+
+/// A WebDAV server of somebody's (bunko-dav, without the header that names a Bunko).
+struct Nas {
+    _dir: tempfile::TempDir,
+    lib: PathBuf,
+    url: String,
+    state: Arc<NasState>,
+}
+
+struct NasState {
+    dav: bunko_dav::Dav,
+    /// 503 to everything.
+    away: AtomicBool,
+    /// The requests with another password than `secret`: 401.
+    refused: AtomicUsize,
+}
+
+async fn nas(State(st): State<Arc<NasState>>, req: Request<Body>) -> http::Response<Body> {
+    use base64::Engine;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let status = |s: u16| {
+        http::Response::builder()
+            .status(s)
+            .body(Body::empty())
+            .unwrap()
+    };
+    if st.away.load(Ordering::SeqCst) {
+        return status(503);
+    }
+    let auth = req.headers().get("authorization").map(|v| v.as_bytes());
+    if auth != Some(format!("Basic {}", engine.encode("me:secret")).as_bytes()) {
+        st.refused.fetch_add(1, Ordering::SeqCst);
+        return status(401);
+    }
+    let ctx = bunko_dav::DavContext::user("me", Role::Admin, Arc::new(bunko_dav::NoHooks));
+    let mut resp = st.dav.handle(req, ctx).await;
+    resp.headers_mut().remove("x-mokuro-put");
+    resp
+}
+
+impl Nas {
+    async fn start() -> Nas {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("storage");
+        let lib = base.join("library");
+        std::fs::create_dir_all(lib.join("Series")).unwrap();
+        let layout = bunko_core::StorageLayout::new(&base);
+        let state = Arc::new(NasState {
+            dav: bunko_dav::Dav::new(&layout, bunko_dav::DavConfig::default()).unwrap(),
+            away: AtomicBool::new(false),
+            refused: AtomicUsize::new(0),
+        });
+        let app = Router::new().fallback(nas).with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Nas {
+            _dir: dir,
+            lib,
+            url,
+            state,
+        }
+    }
+
+    fn put(&self, rel: &str, data: &[u8]) {
+        std::fs::write(self.lib.join(rel), data).unwrap();
+        self.state.dav.propfind_cache().invalidate();
+    }
+
+    /// The configuration of a server whose library is here, signed in with `password`.
+    fn config(&self, base: &Path, password: &str) -> Config {
+        let mut c = config(base.to_path_buf(), LibraryBackend::WebDav);
+        c.storage.library.webdav.url = Some(self.url.clone());
+        c.storage.library.webdav.username = Some("me".into());
+        let cred = StoredCredential {
+            provider: "webdav".into(),
+            account_id: Some(format!("me@{}", self.url)),
+            webdav_password: Some(password.into()),
+            ..Default::default()
+        };
+        sign_in(base, &c, cred);
+        c
+    }
+}
+
+/// `ready` holds within a minute.
+async fn eventually(what: &str, ready: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(Instant::now() < until, "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A server that starts while its WebDAV storage is away (after a power cut, say) serves
+/// the library as it was last seen and says that the storage is away. Once the storage
+/// answers, the library is current again without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_starts_before_its_webdav_storage_waits_for_it() {
+    let _turn = TURN.lock().await;
+    let nas = Nas::start().await;
+    nas.put("Series/Vol 1.cbz", &cbz(2, 1));
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    test_cloud::register_tune(&base, quick);
+    let opts = ServeOptions::default();
+    let start = || Services::new(nas.config(&base, "secret"), None, &opts).unwrap();
+
+    let services = start();
+    let storage = services.storage.clone().unwrap();
+    let online = |s: &StoreHandle| s.health() == Health::Online;
+    eventually("the first sync", || online(&storage)).await;
+    services
+        .db
+        .create_user("boss", "pass1234", Role::Admin, UserStatus::Active, "")
+        .unwrap();
+    drop((storage, services));
+
+    nas.state.away.store(true, Ordering::SeqCst);
+    let services = start();
+    let storage = services.storage.clone().unwrap();
+    assert!(storage.connected(), "{:?}", storage.problem());
+    let app = assemble(&services, &opts);
+    let list = async || {
+        let url = format!("/{ROOT}/Series/");
+        let depth = [("depth", "1")];
+        let (s, body) = send(&app, "PROPFIND", &url, Some("boss"), &depth, vec![]).await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        String::from_utf8(body).unwrap()
+    };
+    assert!(list().await.contains("Vol%201.cbz"));
+    // 503, not 404: the volume is there, its storage is not.
+    let vol1 = format!("/{ROOT}/Series/Vol%201.cbz");
+    let (s, _) = send(&app, "GET", &vol1, Some("boss"), &[], vec![]).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    eventually("the outage is seen", || storage.health() == Health::Offline).await;
+    let st = bunko_core::mem::block_in_place(|| storage.status_json());
+    let problems = st["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0]["kind"], "storage-offline");
+    assert!(
+        problems[0]["hint"].as_str().unwrap().contains("503"),
+        "{problems:?}"
+    );
+
+    nas.put("Series/Vol 2.cbz", &cbz(2, 2));
+    nas.state.away.store(false, Ordering::SeqCst);
+    let vol2 = services.core.layout.library().join("Series/Vol 2.cbz");
+    eventually("the library is current", || bunko_store::fs::exists(&vol2)).await;
+    assert_eq!(storage.health(), Health::Online);
+    let now = list().await;
+    assert!(
+        now.contains("Vol%201.cbz") && now.contains("Vol%202.cbz"),
+        "{now}"
+    );
+    let (s, body) = send(&app, "GET", &vol1, Some("boss"), &[], vec![]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body == cbz(2, 1));
+    let st = bunko_core::mem::block_in_place(|| storage.status_json());
+    assert_eq!(st["problems"], serde_json::json!([]));
+    drop((app, storage, services));
+    test_cloud::clear_tune(&base);
+}
+
+/// A password the storage refuses at start: the library is not connected, the admin reads
+/// why, and the password is not tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_webdav_password_is_said_and_not_tried_again() {
+    let _turn = TURN.lock().await;
+    let nas = Nas::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let opts = ServeOptions::default();
+    let services = Services::new(nas.config(&base, "wrong"), None, &opts).unwrap();
+    let storage = services.storage.clone().unwrap();
+    assert!(!storage.connected());
+    assert_eq!(storage.health(), Health::NeedsReauth);
+    let st = storage.status_json();
+    assert_eq!(st["problems"][0]["kind"], "storage-auth", "{st}");
+    let hint = st["problems"][0]["hint"].as_str().unwrap();
+    assert!(hint.contains("refused the sign-in"), "{hint}");
+    let library = services.core.layout.library();
+    assert!(bunko_store::fs::File::create(library.join("x")).is_err());
+    assert_eq!(nas.state.refused.load(Ordering::SeqCst), 1);
+}
+
+/// The same for MEGA, whose session is resumed at start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_starts_while_mega_is_away_waits_for_it() {
+    let _turn = TURN.lock().await;
+    let sim = bunko_cloudsim::start().await;
+    seed(&sim, Provider::Mega);
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let config = config(base.clone(), LibraryBackend::Mega);
+    sign_in(&base, &config, mega_credential(&sim).await);
+    let _vars = Vars::set(&sim);
+    test_cloud::register_tune(&base, quick);
+    // -18, temporarily not available: at start, and once more.
+    for _ in 0..2 {
+        sim.mega(ACCOUNT).fail_command("us", -18);
+    }
+    let services = Services::new(config, None, &ServeOptions::default()).unwrap();
+    let storage = services.storage.clone().unwrap();
+    assert!(storage.connected(), "{:?}", storage.problem());
+    eventually("MEGA is back", || storage.health() == Health::Online).await;
+    let library = services.core.layout.library();
+    assert!(bunko_store::fs::exists(library.join("Series/Vol 1.cbz")));
+    drop((storage, services));
+    test_cloud::clear_tune(&base);
 }
 
 /// The connect probe (`storage::connect::LiveOps`, what the admin's Connect runs)

@@ -107,6 +107,10 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
         // Before anything is written there.
         return Err(BErr::Fatal(super::BUNKO_BACKEND_REFUSED.into()));
     }
+    if opts.status().as_u16() == 401 {
+        // Not a second time: servers lock an account after a few refused passwords.
+        return Err(status_err(&opts));
+    }
     match b.stat_node("", true).await? {
         (Some(n), _) if n.is_dir => p.folder_exists = true,
         _ => return Ok(p),

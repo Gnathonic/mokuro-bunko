@@ -20,8 +20,12 @@
 //!   The account id is the path ([`bunko_remote::folder::account_id`]); its
 //!   credentials entry holds no secret and is written when missing ([`folder`]).
 //!
-//! A cloud library that cannot be opened (not signed in, no password, the pairing
-//! changed) is not a startup failure: an [`UnconnectedStore`] is mounted instead, the
+//! A storage that is away when Bunko starts changes nothing about the library: its store is
+//! opened as the index has it, and the change feed goes on by itself once the storage
+//! answers. The start waits [`START_WAIT`] at most for that first answer.
+//!
+//! A cloud library that cannot be opened (not signed in, a refused password, the pairing
+//! changed) is not a startup failure either: an [`UnconnectedStore`] is mounted instead, the
 //! server runs with an empty library, and the admin panel reports why
 //! ([`StoreHandle::status_json`]).
 //!
@@ -50,7 +54,9 @@ use std::time::Duration;
 use bunko_core::config::{GoogleProject, LibraryBackend, LibraryConfig};
 use bunko_core::names::fold_name;
 use bunko_core::{Config, StorageLayout};
-use bunko_remote::{Backend, CacheStats, CloudHooks, EngineState, RemoteStore, RemoteStoreConfig};
+use bunko_remote::{
+    BErr, Backend, CacheStats, CloudHooks, EngineState, RemoteStore, RemoteStoreConfig,
+};
 use bunko_store::{Health, LibraryStore, MountGuard};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -125,6 +131,8 @@ fn poll_intervals(lib: &LibraryConfig) -> (Duration, Duration) {
 pub trait CloudStore: Send + Sync {
     fn health(&self) -> Health;
     fn engine_state(&self) -> EngineState;
+    /// The last error the change feed got from the storage, until it answers again.
+    fn feed_failing(&self) -> Option<String>;
     /// The change feed's poll cadence now (§5.3).
     fn poll_cadence(&self) -> bunko_remote::PollCadence;
     fn cache_stats(&self) -> CacheStats;
@@ -191,6 +199,9 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn engine_state(&self) -> EngineState {
         RemoteStore::engine_state(self)
+    }
+    fn feed_failing(&self) -> Option<String> {
+        self.feed().failing()
     }
     fn poll_cadence(&self) -> bunko_remote::PollCadence {
         RemoteStore::poll_cadence(self)
@@ -1153,7 +1164,11 @@ pub fn open_library_store(
             let (root, rc) = open_remote(&id);
             let mut cfg = *cfg;
             cfg.state_dir = rc.dir.clone();
-            match connect_on_own_runtime(bunko_remote::webdav::WebDavBackend::connect(cfg)) {
+            match connect_on_own_runtime(async move {
+                let backend = bunko_remote::webdav::WebDavBackend::new(cfg)?;
+                first_answer("the WebDAV server", backend.ready()).await?;
+                Ok(backend)
+            }) {
                 Ok((backend, rt)) => {
                     let store = RemoteStore::open(rc, backend)?;
                     let mut h = handle_of(id, root, Some(account));
@@ -1162,7 +1177,10 @@ pub fn open_library_store(
                     (store, h)
                 }
                 Err(e) => {
-                    let problem = format!("could not reach the WebDAV server: {e}");
+                    let problem = match e {
+                        BErr::AuthExpired | BErr::AuthRevoked => "the WebDAV server refused the sign-in: check the username and password, then connect the library again".to_string(),
+                        e => format!("could not open the WebDAV library: {e}"),
+                    };
                     let store = Arc::new(UnconnectedStore::new(unconnected_root.clone(), &problem));
                     (
                         store,
@@ -1216,7 +1234,9 @@ pub fn open_library_store(
             let mut mc = bunko_remote::mega::MegaConfig::new(rc.dir.clone());
             cloud_test.apply_mega(&mut mc);
             match connect_on_own_runtime(async move {
-                bunko_remote::mega::MegaBackend::resume(&session, mc).await
+                let backend = bunko_remote::mega::MegaBackend::new(&session, mc);
+                first_answer("MEGA", backend.ready()).await?;
+                Ok(backend)
             }) {
                 Ok((backend, rt)) => {
                     let store = RemoteStore::open(rc, backend)?;
@@ -1552,7 +1572,6 @@ fn instance_name() -> String {
 fn classify_berr(
     e: &(dyn std::error::Error + Send + Sync + 'static),
 ) -> Option<bunko_store::ErrorClass> {
-    use bunko_remote::BErr;
     use bunko_store::ErrorClass;
     Some(match e.downcast_ref::<BErr>()? {
         BErr::Throttled(after) => ErrorClass::Unavailable {
@@ -1571,33 +1590,53 @@ fn classify_berr(
     })
 }
 
+/// How long a start waits for the storage's first answer: the pages open after it.
+pub const START_WAIT: Duration = Duration::from_secs(10);
+
+/// The first answer of the storage `name` (`ready`), as far as a start needs it. One that
+/// is away is no error: the driver asks again with its next call.
+async fn first_answer(
+    name: &str,
+    ready: impl Future<Output = Result<(), BErr>>,
+) -> Result<(), BErr> {
+    let why = match tokio::time::timeout(START_WAIT, ready).await {
+        Ok(Err(e)) if e.passes() => e.to_string(),
+        Ok(answer) => return answer,
+        Err(_) => format!("no answer in {} s", START_WAIT.as_secs()),
+    };
+    tracing::warn!(
+        "[STORAGE] {name} cannot be reached ({why}): the library is opened as it was last seen, and Bunko keeps trying"
+    );
+    Ok(())
+}
+
 /// Run a driver's connect step (the WebDAV probe, a MEGA session resume) on a runtime
 /// that stays alive with the backend (its pooled connections live there), from a
 /// thread of its own so this works inside or outside an async context.
 fn connect_on_own_runtime<T: Send + 'static>(
-    connect: impl Future<Output = Result<T, bunko_remote::BErr>> + Send + 'static,
-) -> Result<(T, ConnectRuntime), String> {
+    connect: impl Future<Output = Result<T, BErr>> + Send + 'static,
+) -> Result<(T, ConnectRuntime), BErr> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("bunko-store-connect")
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| BErr::Fatal(e.to_string()))?;
     let handle = rt.handle().clone();
     let joined = std::thread::Builder::new()
         .name("bunko-store-connect".into())
         .spawn(move || handle.block_on(connect))
-        .map_err(|e| e.to_string())?
+        .map_err(|e| BErr::Fatal(e.to_string()))?
         .join();
     match joined {
         Ok(Ok(b)) => Ok((b, ConnectRuntime(Some(rt)))),
         Ok(Err(e)) => {
             rt.shutdown_background();
-            Err(e.to_string())
+            Err(e)
         }
         Err(_) => {
             rt.shutdown_background();
-            Err("the connect probe panicked".into())
+            Err(BErr::Fatal("the connect probe panicked".into()))
         }
     }
 }
@@ -1952,10 +1991,10 @@ mod tests {
         }
     }
 
-    /// A WebDAV server that cannot be reached at start: an unconnected library with the
-    /// reason, from inside an async context too (the probe runs on its own runtime).
-    #[tokio::test]
-    async fn an_unreachable_webdav_server_mounts_an_unconnected_library() {
+    /// A WebDAV server that cannot be reached at start: its store is opened all the same,
+    /// from inside an async context too (the probe runs on its own runtime).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreachable_webdav_server_opens_its_store() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = cloud_config(dir.path(), LibraryBackend::WebDav);
         c.storage.library.webdav.url = Some("https://127.0.0.1:9/dav".into());
@@ -1976,16 +2015,37 @@ mod tests {
         let offline = describe_offline(&c);
         assert_eq!(offline["store_id"], id.as_str());
         assert_eq!(offline["problem"], Value::Null);
-        let (_store, _guard, handle) = open_library_store(&c, &layout).unwrap().unwrap();
-        assert!(!handle.connected());
-        assert!(
-            handle
-                .problem()
-                .is_some_and(|p| p.contains("could not reach the WebDAV server")),
-            "{:?}",
-            handle.problem()
+        let (store, _guard, handle) = open_library_store(&c, &layout).unwrap().unwrap();
+        assert!(handle.connected(), "{:?}", handle.problem());
+        assert_eq!(handle.store_id.as_deref(), Some(id.as_str()));
+        assert_eq!(store.root(), layout.cloud_dir().join(&id).join("library"));
+        assert_ne!(handle.health(), Health::NeedsReauth);
+        let status = bunko_core::mem::block_in_place(|| handle.status_json());
+        assert!(!status.to_string().contains("secret"));
+    }
+
+    /// What a start makes of the storage's first answer: one that is away, or silent, is
+    /// asked again later; a refusal is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_waits_for_the_storage_only_so_long() {
+        let answer =
+            |r: Result<(), BErr>| async move { first_answer("the storage", async { r }).await };
+        assert_eq!(answer(Ok(())).await, Ok(()));
+        assert_eq!(answer(Err(BErr::Transient("away".into()))).await, Ok(()));
+        assert_eq!(answer(Err(BErr::Throttled(None))).await, Ok(()));
+        for refusal in [
+            BErr::AuthExpired,
+            BErr::AuthRevoked,
+            BErr::Fatal("no".into()),
+        ] {
+            assert_eq!(answer(Err(refusal.clone())).await, Err(refusal));
+        }
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            first_answer("the storage", std::future::pending()).await,
+            Ok(())
         );
-        assert!(!handle.status_json().to_string().contains("secret"));
+        assert_eq!(t0.elapsed(), START_WAIT);
     }
 
     /// A Drive sign-in on file opens a RemoteStore with that account's store id; a grant
@@ -2117,7 +2177,7 @@ mod tests {
 
     #[test]
     fn provider_errors_classify_for_clients() {
-        use bunko_remote::{BErr, berr_to_io};
+        use bunko_remote::berr_to_io;
         use bunko_store::{ErrorClass, classify};
         bunko_store::register_classifier(classify_berr);
         assert_eq!(

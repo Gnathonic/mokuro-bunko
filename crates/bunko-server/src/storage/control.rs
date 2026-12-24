@@ -356,7 +356,7 @@ impl StorageControl {
             return Ok(0);
         };
         let creds = CredentialStore::open(&self.cloud_dir).map_err(|e| e.to_string())?;
-        // An unreachable WebDAV server can have a saved sign-in but no mount.
+        // A library that could not be opened can have a saved sign-in but no mount.
         let mut id = active.map(str::to_owned);
         if id.is_none() {
             for key in creds.store_ids().map_err(|e| e.to_string())? {
@@ -698,7 +698,10 @@ pub fn storage_problems(
             "storage-offline",
             "warn",
             format!("{name} cannot be reached: Bunko keeps retrying"),
-            None,
+            h.store
+                .as_ref()
+                .and_then(|s| s.feed_failing())
+                .map(|e| format!("The last try: {}", one_line(&e))),
         ),
         Health::Degraded { retry_at } => push(
             "storage-throttled",

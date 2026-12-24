@@ -2149,10 +2149,15 @@ impl StoreRig {
     }
 
     fn restart(&mut self, mount_id: u64) {
+        self.open = None;
+        let be = self.rt.block_on(self.s.connect());
+        self.open_on(mount_id, be);
+        assert!(self.store().wait_steady(std::time::Duration::from_secs(30)));
+    }
+
+    fn open_on(&mut self, mount_id: u64, be: WebDavBackend) {
         use bunko_remote::{RemoteStore, RemoteStoreConfig};
         use std::time::Duration;
-        self.open = None;
-        let be = Arc::new(self.rt.block_on(self.s.connect()));
         let mut cfg =
             RemoteStoreConfig::new(&self.root, self.tmp.path().join("cloud/s"), "mokuro-reader");
         cfg.disk = bunko_remote::disk::DiskProbe::roomy();
@@ -2161,10 +2166,9 @@ impl StoreRig {
         cfg.lease = false;
         cfg.retry_base = Duration::from_millis(5);
         cfg.mount_id = mount_id;
-        let store = RemoteStore::open_shared(cfg, be).unwrap();
+        let store = RemoteStore::open(cfg, be).unwrap();
         store.set_lease_gate(Arc::new(|| true));
         let mount = bunko_store::mount(store.clone() as Arc<dyn bunko_store::LibraryStore>);
-        assert!(store.wait_steady(Duration::from_secs(30)));
         self.open = Some((store, mount));
     }
 
@@ -2325,6 +2329,126 @@ fn a_withdrawn_sign_in_is_found_at_once() {
         log.iter().any(|l| l == "PROPFIND /mokuro-reader/ 403"),
         "the look at the library folder: {log:?}"
     );
+}
+
+/// A driver that has not reached its server yet: every call fails as the server does and
+/// sends nothing but the probe, and the caps are the least there is. The first call after
+/// the server is back finds out what it can do.
+#[tokio::test]
+async fn a_server_that_is_away_is_asked_what_it_can_do_when_it_is_back() {
+    let s = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    answer(&s, |_, _| Some(503));
+    let b = WebDavBackend::new(s.cfg()).unwrap();
+    assert!(take_log(&s).is_empty(), "nothing is sent yet");
+    assert!(matches!(b.ready().await, Err(BErr::Transient(_))));
+    assert!(matches!(
+        b.locate_roots("mokuro-reader").await,
+        Err(BErr::Transient(_))
+    ));
+    let bytes = b"by nobody";
+    assert!(matches!(
+        upload(&b, new_in("series", "x.txt"), tmp.path(), bytes).await,
+        Err(BErr::Transient(_))
+    ));
+    assert!(matches!(
+        b.trash("series/vol1.cbz", None).await,
+        Err(BErr::Transient(_))
+    ));
+    let log = take_log(&s);
+    assert!(
+        !log.is_empty()
+            && log.iter().all(|l| ["OPTIONS", "PROPFIND"]
+                .map(|m| format!("{m} /mokuro-reader/ 503"))
+                .contains(l)),
+        "{log:?}"
+    );
+    let caps = b.caps();
+    assert!(!caps.cas_create && !caps.cas_overwrite && !caps.pinned_read);
+
+    *s.flags.answer.lock() = None;
+    assert_eq!(b.locate_roots("mokuro-reader").await.unwrap().len(), 1);
+    assert_eq!(b.probe(), s.connect().await.probe());
+    assert_eq!(b.caps(), s.connect().await.caps());
+    take_log(&s);
+    assert_eq!(read_all(&b, "series/vol1.cbz").await, b"volume one bytes");
+    assert_eq!(take_log(&s).len(), 1, "the probe has run");
+}
+
+/// A password the server refuses is sent once, whatever is asked for afterwards.
+#[tokio::test]
+async fn a_refused_password_is_not_sent_again() {
+    let s = Server::start().await;
+    answer(&s, |_, _| Some(401));
+    let b = WebDavBackend::new(s.cfg()).unwrap();
+    // `AuthRevoked` stops every call of the store's too (the governor).
+    let root = b.locate_roots("mokuro-reader").await;
+    assert_eq!(root, Err(BErr::AuthRevoked));
+    assert_eq!(b.stat("series/vol1.cbz").await, Err(BErr::AuthRevoked));
+    assert!(b.ready().await.is_err());
+    let log = take_log(&s);
+    assert_eq!(log.len(), 1, "{log:?}");
+}
+
+/// A store opened while its server is away shows what its index holds and starts nothing
+/// on the server. Once the server is back it catches up, and uses all the server can do:
+/// a replace is one PUT with `If-Match`.
+#[test]
+fn a_store_opened_while_its_server_is_away_catches_up() {
+    use bunko_store::{Durability, Mode, Origin, WriteIntent, fs};
+    use std::time::{Duration, Instant};
+    let mut r = StoreRig::start(61);
+    r.open = None;
+    answer(&r.s, |_, _| Some(503));
+    let be = WebDavBackend::new(r.s.cfg()).unwrap();
+    r.open_on(62, be);
+    let t0 = Instant::now();
+    while r.store().feed().failing().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let names = |r: &StoreRig| -> BTreeSet<String> {
+        fs::read_dir(r.root.join("series"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&r),
+        BTreeSet::from(["vol1.cbz".into(), "vol1.mokuro".into()])
+    );
+    let e = fs::remove_file(r.root.join("series/vol1.cbz")).unwrap_err();
+    assert!(
+        matches!(
+            bunko_store::classify(&e),
+            bunko_store::ErrorClass::Unavailable { .. }
+        ),
+        "{e:?}"
+    );
+
+    r.s.out_of_band(|lib| std::fs::write(lib.join("series/vol2.cbz"), b"two").unwrap());
+    *r.s.flags.answer.lock() = None;
+    r.store().feed().poll_now();
+    let t0 = Instant::now();
+    while !names(&r).contains("vol2.cbz") {
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(names(&r).contains("vol1.cbz"));
+    assert_eq!(r.store().feed().failing(), None);
+
+    take_log(&r.s);
+    let src = r.tmp.path().join("src");
+    std::fs::write(&src, b"again").unwrap();
+    let dav = Origin::Dav { user: None };
+    let intent = WriteIntent::new(Mode::Replace { base: None }, dav, Durability::Sync);
+    fs::publish(&src, r.root.join("series/vol1.mokuro"), &intent).unwrap();
+    let log = take_log(&r.s);
+    let sent: Vec<&String> = log
+        .iter()
+        .filter(|l| l.starts_with("PUT ") || l.starts_with("MOVE "))
+        .collect();
+    assert_eq!(sent, ["PUT /mokuro-reader/series/vol1.mokuro -"], "{log:?}");
 }
 
 /// The Status fast path through a store (queue file v2 §6.6, §12.1): a series' queue

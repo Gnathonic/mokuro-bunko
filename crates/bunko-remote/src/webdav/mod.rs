@@ -54,6 +54,11 @@
 //!
 //! A MOVE or DELETE answered 207 is done only when nothing is left where the node was.
 //!
+//! **Before the first request.** A driver made by [`WebDavBackend::new`] has not asked the
+//! server anything. The first request of any call runs the capability probe before it goes
+//! out; while the probe fails, so does every call, with the probe's error, and nothing else
+//! is sent. Until then the caps are the least there is, which every server fits.
+//!
 //! **Refusals.** A 401 is about the sign-in; a 403 is about the item asked for, and a
 //! server gives it for one folder the account may not write to. So a 403 stops the store
 //! ([`BErr::AuthRevoked`]) only when the library folder itself refuses too, which one
@@ -67,6 +72,7 @@ mod xml;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,6 +88,7 @@ use crate::backend::{
     RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 use crate::names::{fold_path_pid, is_path_name, mark, path_name};
+use crate::ready::Ready;
 
 pub use probe::{Probe, PutEtag};
 use xml::DavEntry;
@@ -198,6 +205,8 @@ pub struct WebDavBackend {
     state_dir: PathBuf,
     disable_cas: bool,
     allow_bunko: bool,
+    /// The capability probe has run ([`WebDavBackend::ready`]).
+    ready: Ready<()>,
     probe: RwLock<Probe>,
     caps: RwLock<BackendCaps>,
     /// The roots last located, created or listed (what the snapshot covers).
@@ -209,6 +218,12 @@ pub struct WebDavBackend {
 }
 
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+tokio::task_local! {
+    /// Set while [`WebDavBackend::ready`] runs the probe: its requests are the ones every
+    /// other request waits for.
+    static PROBING: ();
+}
 
 fn unique_token() -> String {
     let t = SystemTime::now()
@@ -456,9 +471,17 @@ pub fn is_loopback_authority(authority: &str) -> bool {
 }
 
 impl WebDavBackend {
-    /// Check the URL, run the capability probe and refuse what the config does not
-    /// allow (`http://`, a Bunko server).
+    /// [`WebDavBackend::new`], and the server's answer to the capability probe: refuses a
+    /// Bunko server too.
     pub async fn connect(cfg: WebDavConfig) -> Result<Self, BErr> {
+        let backend = Self::new(cfg)?;
+        backend.ready().await?;
+        Ok(backend)
+    }
+
+    /// Check the URL and refuse what the config does not allow (`http://`). Sends nothing:
+    /// the server is asked by [`WebDavBackend::ready`], or by the first call.
+    pub fn new(cfg: WebDavConfig) -> Result<Self, BErr> {
         let url = cfg.url.trim();
         let (scheme, rest) = url
             .split_once("://")
@@ -511,7 +534,7 @@ impl WebDavBackend {
             .user_agent(concat!("mokuro-bunko/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| BErr::Fatal(format!("http client: {e}")))?;
-        let backend = WebDavBackend {
+        Ok(WebDavBackend {
             client,
             origin: format!("{}://{authority}", scheme.to_ascii_lowercase()),
             base,
@@ -520,15 +543,25 @@ impl WebDavBackend {
             state_dir: cfg.state_dir,
             disable_cas: cfg.disable_cas,
             allow_bunko: cfg.allow_bunko_backend_for_tests,
+            ready: Ready::default(),
             probe: RwLock::new(Probe::default()),
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
             names: tokio::sync::Mutex::new(None),
-        };
-        let p = probe::run(&backend).await?;
-        backend.set_probe(p);
-        Ok(backend)
+        })
+    }
+
+    /// Run the capability probe, unless the server has answered it before.
+    pub fn ready(&self) -> Pin<Box<dyn Future<Output = Result<(), BErr>> + Send + '_>> {
+        Box::pin(async move {
+            let ask = PROBING.scope((), async {
+                let p = probe::run(self).await?;
+                self.set_probe(p);
+                Ok(())
+            });
+            self.ready.get_or_ask(ask).await.map(|_| ())
+        })
     }
 
     /// What the capability probe found.
@@ -690,6 +723,13 @@ impl WebDavBackend {
         headers: &[(&str, String)],
         body: Option<reqwest::Body>,
     ) -> Result<Response, BErr> {
+        if self.ready.get().is_none() && PROBING.try_with(|_| ()).is_err() {
+            self.ready().await.map_err(|e| match e {
+                // The same password would be sent again with every call: stop them all.
+                BErr::AuthExpired => BErr::AuthRevoked,
+                e => e,
+            })?;
+        }
         let mut req = self
             .client
             .request(method(m), url)
@@ -1792,6 +1832,7 @@ mod tests {
             state_dir: PathBuf::new(),
             disable_cas: false,
             allow_bunko: false,
+            ready: Ready::default(),
             probe: RwLock::new(Probe::default()),
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
