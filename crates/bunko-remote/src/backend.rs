@@ -367,7 +367,7 @@ pub trait Backend: Send + Sync + 'static {
         c: &Cursor,
         max: Duration,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
-    /// Bunko removed `pid`, and its index knows nothing at or below it any more. The next
+    /// Bunko removed `pid` or moved it away: its index knows nothing at or below it any more. The next
     /// change page names what is there by then, also what looks as it did before: needed
     /// from a driver that finds changes by comparing two listings. A provider's own feed
     /// names it as it is.
@@ -427,7 +427,8 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
         op: &OpCtx,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
-    /// Move and/or rename.
+    /// Move and/or rename. For a folder ask [`Backend::update_folder`], as with
+    /// [`Backend::trash`].
     fn update(
         &self,
         pid: &str,
@@ -435,6 +436,15 @@ pub trait Backend: Send + Sync + 'static {
         name: Option<&str>,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
+    /// [`Backend::update`] for what the caller was asked to move as a folder.
+    fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> impl Future<Output = Result<RNode, BErr>> + Send {
+        async move { self.update(pid, parent, name, None).await }
+    }
     /// Server-side copy; `Unsupported` where the provider has none.
     fn copy(
         &self,

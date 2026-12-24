@@ -1334,6 +1334,29 @@ async fn what_the_index_holds_is_missed_although_no_walk_showed_it() {
     assert!(items.is_empty(), "{items:?}");
 }
 
+/// A file Bunko wrote while a walk ran is not missed for that: it is once it is gone, also
+/// where that is before a walk has shown it.
+#[tokio::test]
+async fn what_came_during_a_walk_is_missed_once_it_is_gone() {
+    let lib = Lib::new();
+    lib.put("S/1.cbz", b"one");
+    let b = lib.open().await;
+    let c1 = b.start_cursor().await.unwrap();
+    let held = |pid: &str| Held {
+        pid: pid.into(),
+        version: "v1".into(),
+        is_dir: false,
+    };
+    b.held(vec![held("S/2.cbz"), held("S/gone.cbz")]);
+    let new = lib.abs("S/2.cbz");
+    b.after_next_walk(move || std::fs::write(new, b"two").unwrap());
+    let (items, c2) = page(&b, &c1).await;
+    assert_eq!(removals(&items), ["S/gone.cbz"]);
+    std::fs::remove_file(lib.abs("S/2.cbz")).unwrap();
+    let (items, _) = page(&b, &c2).await;
+    assert_eq!(removals(&items), ["S/2.cbz"]);
+}
+
 /// A folder Bunko deleted, put back before the next walk with every file as it was: the
 /// walk names it again, and nothing else.
 #[tokio::test]

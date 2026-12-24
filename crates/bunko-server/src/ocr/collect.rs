@@ -47,6 +47,21 @@ pub struct CollectRequest {
     pub upgrade: Option<Arc<super::upgrade::Upgrade>>,
 }
 
+impl CollectRequest {
+    /// The archive `cbz` is still the one the claim read.
+    fn archive_stands(&self, cbz: &Path) -> bool {
+        still_the_archive(cbz, self.stamp)
+    }
+}
+
+/// `cbz` is there, and the one `stamp` pinned.
+pub(crate) fn still_the_archive(cbz: &Path, stamp: Option<Stamp>) -> bool {
+    match stamp {
+        Some(stamp) => stamp_of(cbz) == Some(stamp),
+        None => fs::is_file(cbz),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     /// Installed at this path.
@@ -350,11 +365,14 @@ pub fn refused_there(dest: &Path, e: &std::io::Error) -> bool {
     })
 }
 
-/// Try the DAV write lock for a while: a write in flight is short.
-pub fn lock_with_patience(locks: &PathLocks, path: &Path) -> Option<Box<dyn Send>> {
+/// Try the DAV write locks of both paths for a while: a write in flight is short. None is
+/// held while the other is waited for.
+fn lock_both(locks: &PathLocks, a: &Path, b: &Path) -> Option<[Box<dyn Send>; 2]> {
     for _ in 0..50 {
-        if let Some(g) = locks.try_lock(path) {
-            return Some(g);
+        if let Some(first) = locks.try_lock(a)
+            && let Some(second) = locks.try_lock(b)
+        {
+            return Some([first, second]);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -395,11 +413,7 @@ pub fn run(req: CollectRequest) -> CollectDone {
 fn install(req: &CollectRequest) -> Outcome {
     let cbz = req.job.path(&req.library);
     // 1. The archive is still the one the claim read.
-    let current = match req.stamp {
-        Some(stamp) => stamp_of(&cbz) == Some(stamp),
-        None => fs::is_file(&cbz),
-    };
-    if !current {
+    if !req.archive_stands(&cbz) {
         return Outcome::Discarded;
     }
     let row = &req.row;
@@ -511,9 +525,14 @@ fn install(req: &CollectRequest) -> Outcome {
         let Some((plain, gz)) = listed_sidecar_paths(&cbz, &row.sidecar_suffix()) else {
             return Outcome::Superseded(SHADOWED.into());
         };
-        let Some(_guard) = lock_with_patience(&req.locks, &plain) else {
+        // The archive's lock too: a DELETE of the volume holds only that one.
+        let Some([archive, _guard]) = lock_both(&req.locks, &cbz, &plain) else {
             return Outcome::Busy(format!("{} is locked by a WebDAV write", plain.display()));
         };
+        // Whoever held a lock may have deleted the volume, or put another in its place.
+        if !req.archive_stands(&cbz) {
+            return Outcome::Discarded;
+        }
         // Under the lock, from a fresh listing: a client's upload that landed while the
         // lock was awaited (in any spelling) is the volume's sidecar now, and stays.
         match listed_sidecar_paths(&cbz, &row.sidecar_suffix()) {
@@ -554,7 +573,11 @@ fn install(req: &CollectRequest) -> Outcome {
                 }
                 return Outcome::Superseded(SUPERSEDED.into());
             }
-            Existing::Replace(base) => (Mode::Replace { base }, Durability::Sync),
+            Existing::Replace(base) => {
+                // This write can take a while, and a DELETE takes the old file along.
+                drop(archive);
+                (Mode::Replace { base }, Durability::Sync)
+            }
         };
         let dest = plain;
         let intent = WriteIntent::new(
@@ -673,5 +696,95 @@ fn record_written(req: &CollectRequest, cbz: &Path, sidecar: &Path, written: Wri
         .details(details);
     if let Err(e) = db.log_audit_event(&event) {
         tracing::warn!("could not audit {}: {e}", sidecar.display());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // fixtures are written with std::fs
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// The write locks while a client's DELETE is at work when the result comes. It has
+    /// ended (`end`) by the next try.
+    struct Deleting {
+        /// What the DELETE holds.
+        held: Vec<PathBuf>,
+        end: Box<dyn Fn() + Send + Sync>,
+        over: AtomicBool,
+    }
+
+    impl bunko_library::service::PathWriteLocks for Deleting {
+        fn try_lock(&self, path: &Path) -> Option<Box<dyn Send>> {
+            if self.held.iter().any(|h| h == path) && !self.over.swap(true, Ordering::SeqCst) {
+                (self.end)();
+                return None;
+            }
+            Some(Box::new(()))
+        }
+    }
+
+    fn install_during(library: &Path, held: &[&str], end: impl Fn() + Send + Sync + 'static) {
+        let dir = tempfile::tempdir().unwrap();
+        let result = dir.path().join("c-1/result.mokuro");
+        std::fs::create_dir(result.parent().unwrap()).unwrap();
+        std::fs::write(&result, r#"{"version":"0.2.5","pages":[]}"#).unwrap();
+        let row = bunko_core::generations::default_generation("g-1");
+        let done = run(CollectRequest {
+            job: Job::new("S/V.cbz", &row.id),
+            rows: vec![row.clone()],
+            row,
+            library: library.to_path_buf(),
+            inbox: library.join("inbox"),
+            result,
+            expected_sha256: None,
+            stamp: stamp_of(&library.join("S/V.cbz")),
+            machine: "local".into(),
+            account: None,
+            runner_build: None,
+            pages: None,
+            failed_pages: None,
+            generator: "mokuro-bunko test".into(),
+            db: None,
+            facts: Arc::new(super::super::types::FileFacts),
+            locks: Arc::new(Deleting {
+                held: held.iter().map(|p| library.join(p)).collect(),
+                end: Box::new(end),
+                over: AtomicBool::new(false),
+            }),
+            sid: "s-1".into(),
+            claim: "c-1".into(),
+            congestion: None,
+            upgrade: None,
+        });
+        assert_eq!(done.outcome, Outcome::Discarded);
+        let left = std::fs::read_dir(library.join("S")).unwrap();
+        let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+        assert!(!left.contains(&"V.mokuro".into()), "{left:?}");
+    }
+
+    /// A result that waits while its volume is deleted is not written, also when another
+    /// volume has the name by then.
+    #[test]
+    fn a_result_is_not_written_for_a_volume_deleted_while_it_waited() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().canonicalize().unwrap();
+        let cbz = library.join("S/V.cbz");
+        std::fs::create_dir(library.join("S")).unwrap();
+        // A volume's DELETE holds the archive only.
+        std::fs::write(&cbz, "one").unwrap();
+        let gone = cbz.clone();
+        install_during(&library, &["S/V.cbz"], move || {
+            std::fs::remove_file(&gone).unwrap()
+        });
+        // A series' DELETE holds all of it.
+        std::fs::write(&cbz, "one").unwrap();
+        let anew = cbz.clone();
+        install_during(&library, &["S/V.cbz", "S/V.mokuro"], move || {
+            std::fs::remove_dir_all(anew.parent().unwrap()).unwrap();
+            std::fs::create_dir(anew.parent().unwrap()).unwrap();
+            std::fs::write(&anew, "another").unwrap();
+        });
     }
 }

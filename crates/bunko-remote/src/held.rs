@@ -13,8 +13,8 @@
 //!   hide names), the listing was not cut short for that;
 //! - a file the snapshot has in another version, as changed.
 //!
-//! The other way round, what Bunko removed is gone from the index at once and still in the
-//! snapshot. The driver is told of that too ([`Backend::removed`](crate::backend::Backend::removed)),
+//! The other way round, what Bunko removed or moved away is gone from the index at once and
+//! still in the snapshot. The driver is told of that too ([`Backend::removed`](crate::backend::Backend::removed)),
 //! and whatever the snapshot has at or below it counts as changed: put back as it was, it
 //! is brought again.
 
@@ -76,7 +76,7 @@ impl Told {
             .extend(nodes.into_iter().map(|n| (n.pid.clone(), n)));
     }
 
-    /// Bunko removed `pid`, with everything below it.
+    /// Bunko removed `pid` or moved it away, with everything below it.
     pub fn removed(&self, pid: &str) {
         self.removed.lock().insert(pid.to_string());
     }

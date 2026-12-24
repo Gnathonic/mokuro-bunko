@@ -749,6 +749,7 @@ impl<B: Backend> RemoteStore<B> {
         let mut op = Op::new(id, OpKind::Move, trel, Origin::Admin, Durability::Sync);
         op.src = Some(frel);
         op.target_pid = Some(pid);
+        op.folder = src.is_dir;
         op.state = OpState::Staged;
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;
@@ -836,7 +837,9 @@ impl<B: Backend> RemoteStore<B> {
         };
         fits(&e)?;
         let Some(pid) = e.winner_pid.clone() else {
-            // Still pending: an upload whose outcome is in doubt, settled at its next run.
+            // Still pending: an upload whose outcome is in doubt.
+            let core = self.core.clone();
+            self.block_on("remove", async move { core.end_unlanded(&rel).await });
             return Ok(());
         };
         let own = !e.is_dir

@@ -898,3 +898,35 @@ async fn an_edited_main_sidecar_is_never_replaced_and_an_edited_layer_never_swap
     env.row("B/V1.hayai-nova.mokuro", "hayai-nova", "ppocr-manga");
     assert_eq!(env.judge("B/V1.cbz"), Verdict::NeedsOcr);
 }
+
+/// A volume deleted while its new OCR is put in place gets none: not as its main file, and
+/// not as the layer beside a main a reader edited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgrade_writes_nothing_for_a_volume_that_was_deleted() {
+    let env = Env::without_scheduler();
+    env.mkcol("A");
+    let archive = env.lib("A/V1.cbz");
+    std::fs::write(&archive, cbz(3)).unwrap();
+    let gone = archive.clone();
+    env.up().set_swap_hook(Some(Arc::new(move |_: &Path| {
+        std::fs::remove_file(&gone).unwrap();
+    })));
+    let err = env.upgrade_generated("A/V1.cbz", hayai()).unwrap_err();
+    env.up().set_swap_hook(None);
+    assert!(err.contains("is gone"), "{err}");
+    assert_eq!(sidecars(&env.lib("A")), Vec::<String>::new());
+
+    env.volume_on_disk("B", hayai_edited());
+    let result = env._dir.path().join("result.mokuro");
+    std::fs::write(&result, hayai()).unwrap();
+    let archive = env.lib("B/V1.cbz");
+    let stamp = bunko_server::ocr::types::stamp_of(&archive);
+    assert!(stamp.is_some());
+    std::fs::write(&archive, cbz(4)).unwrap();
+    let r = env.up().install_for_edited(&archive, &result, stamp);
+    assert_eq!(r, Err(bunko_server::ocr::collect::Outcome::Discarded));
+    std::fs::remove_file(&archive).unwrap();
+    let r = env.up().install_for_edited(&archive, &result, None);
+    assert_eq!(r, Err(bunko_server::ocr::collect::Outcome::Discarded));
+    assert_eq!(sidecars(&env.lib("B")), ["V1.mokuro"]);
+}

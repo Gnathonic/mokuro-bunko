@@ -280,9 +280,9 @@ pub const TRASHED_SUFFIX: &str = ".bunko-trashed";
 /// driver's staged uploads (`.bunko-<file>-<op>.tmp`, and `.<name>.bunko-<op>.tmp` as
 /// earlier versions named them), the folder driver's (`.bunko-<token>.tmp`) and its
 /// case-rename stops (`.bunko-case-*`), probe leftovers (`.bunko-probe-*`), and the folder
-/// driver's trash (`.mokuro-bunko-trash`, and `*.bunko-trashed` files). Compared folded, because a case-insensitive provider
-/// resolves any spelling to the same node. The store never lists one, and its shim
-/// never creates, moves or removes one.
+/// driver's trash (`.mokuro-bunko-trash`, and `*.bunko-trashed` files). Compared folded,
+/// because a case-insensitive provider resolves any spelling to the same node. The store
+/// never lists one, and its shim never creates, moves or removes one.
 pub fn is_reserved_name(seg: &str) -> bool {
     let s = fold(seg);
     s.starts_with(".bunko-probe-")

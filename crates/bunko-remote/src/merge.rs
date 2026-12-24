@@ -3188,6 +3188,7 @@ impl<B: Backend> RemoteStore<B> {
         };
         // And the file is still where the plan found it: nobody put it elsewhere.
         let there = match there {
+            Ok(Some(_)) if current.is_dir != ex.is_dir => Ok(false),
             Ok(Some(_)) => self.placed(&current, &src),
             Ok(None) => Ok(false),
             Err(e) => Err(e),
@@ -3211,9 +3212,11 @@ impl<B: Backend> RemoteStore<B> {
         let p2 = pid.clone();
         let window = self.block_on("case merge", self.core.commit_window());
         let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-            backend
-                .update(&p2, new_parent.as_deref(), new_name.as_deref(), None)
-                .await
+            let (parent, name) = (new_parent.as_deref(), new_name.as_deref());
+            match current.is_dir {
+                true => backend.update_folder(&p2, parent, name).await,
+                false => backend.update(&p2, parent, name, None).await,
+            }
         });
         match r {
             Ok(n) => {
@@ -3881,7 +3884,7 @@ impl<B: Backend> RemoteStore<B> {
             let p2 = pid.to_string();
             let _window = self.block_on("case merge", self.core.commit_window());
             let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-                backend.update(&p2, None, Some(&name), None).await
+                backend.update_folder(&p2, None, Some(&name)).await
             });
             match r {
                 Ok(n) => {

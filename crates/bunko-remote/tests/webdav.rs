@@ -181,9 +181,7 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     let short_address = *app.flags.short_address.lock();
     if let Some(refusal) = short_address {
         let path = req.uri().path();
-        let name = percent_encoding::percent_decode_str(path)
-            .decode_utf8()
-            .unwrap();
+        let name = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
         let name = name.strip_prefix("/mokuro-reader").unwrap_or(&name);
         let to = req.headers().get("destination");
         let to = to.is_some_and(|d| d.as_bytes().ends_with(b"/"));
@@ -832,7 +830,7 @@ async fn a_server_that_wants_final_slashes_is_probed_like_any_other() {
             let b = b.unwrap_or_else(|e| panic!("{server}, a folder left {left}: {e:?}"));
             assert_eq!(b.probe(), plain, "{server}, a folder left {left}");
             // Asks which names the server keeps, in a folder of its own.
-            let _ = b.accepts_name("Icon␛013", false).await;
+            assert_eq!(b.accepts_name("Icon␛013", false).await, Ok(()), "{server}");
             assert_eq!(dotfiles(&s.lib), Vec::<String>::new(), "{server}");
         }
     }
@@ -846,7 +844,9 @@ async fn a_folder_is_moved_copied_and_deleted_on_a_server_that_wants_its_final_s
     let there = |p: &str| s.lib.join(p).exists();
     for (server, refusal) in [("apache", APACHE), ("nginx", NGINX), ("405", REFUSES_405)] {
         *s.flags.short_address.lock() = Some(refusal);
-        let n = b.update("Other/a", Some("series"), Some("c d"), None).await;
+        let n = b
+            .update_folder("Other/a", Some("series"), Some("c d"))
+            .await;
         assert_eq!(n.expect(server).pid, "series/c d", "{server}");
         assert!(there("series/c d/b.txt") && !there("Other/a"), "{server}");
         let n = b.copy("series/c d", "Other", "a").await;
@@ -854,7 +854,8 @@ async fn a_folder_is_moved_copied_and_deleted_on_a_server_that_wants_its_final_s
         assert!(there("series/c d/b.txt") && there("Other/a/b.txt"));
         // A name that is taken.
         assert_eq!(
-            b.update("series/c d", Some("Other"), Some("a"), None).await,
+            b.update_folder("series/c d", Some("Other"), Some("a"))
+                .await,
             Err(BErr::NameConflict),
             "{server}"
         );
@@ -874,10 +875,31 @@ async fn a_folder_is_moved_copied_and_deleted_on_a_server_that_wants_its_final_s
     }
 }
 
-/// The delete of a file that finds a folder is refused, and never sent again as one of a
-/// folder.
+/// rclone refuses a name that is too long for the disk with a 403. That is about the name:
+/// the write is not tried again and again.
 #[tokio::test]
-async fn the_delete_of_a_file_is_not_repeated_for_a_folder() {
+async fn a_403_for_a_name_no_disk_holds_is_about_the_name() {
+    let s = Server::start().await;
+    let b = WebDavBackend::connect(WebDavConfig {
+        disable_cas: true,
+        ..s.cfg()
+    })
+    .await
+    .unwrap();
+    answer(&s, |m, _| (m == "MOVE").then_some(403));
+    let tmp = tempfile::tempdir().unwrap();
+    let write = async |name: &str| upload(&b, new_in("series", name), tmp.path(), b"x").await;
+    let long = format!("{}.mokuro", "巻".repeat(83));
+    assert_eq!(long.len(), 256);
+    assert_eq!(write(&long).await.err(), Some(BErr::InvalidName));
+    let r = write("vol2.mokuro").await;
+    assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
+}
+
+/// The delete or move of a file that finds a folder is refused, and never sent again as one
+/// of a folder.
+#[tokio::test]
+async fn the_delete_or_move_of_a_file_is_not_repeated_for_a_folder() {
     let s = Server::start().await;
     let b = s.connect().await;
     for refusal in [APACHE, NGINX, REFUSES_405] {
@@ -887,12 +909,15 @@ async fn the_delete_of_a_file_is_not_repeated_for_a_folder() {
         assert_eq!(b.trash("Other/a", None).await, gone);
         assert_eq!(b.trash("Other/a", Some("\"x\"")).await, gone);
         assert_eq!(b.delete_permanent("Other/a").await, gone);
+        let r = b.update("Other/a", None, Some("b"), None).await;
+        assert_eq!(r.unwrap_err(), BErr::PreconditionFailed);
         let log = take_log(&s);
-        assert!(
-            !log.iter()
-                .any(|l| l.starts_with("DELETE /mokuro-reader/Other/a/")),
-            "{log:?}"
-        );
+        let again = |l: &String| {
+            ["DELETE", "MOVE"]
+                .iter()
+                .any(|m| l.starts_with(&format!("{m} /mokuro-reader/Other/a/")))
+        };
+        assert!(!log.iter().any(again), "{log:?}");
         assert!(s.lib.join("Other/a/b.txt").is_file());
     }
 }
@@ -2685,6 +2710,30 @@ impl StoreRig {
 impl Drop for StoreRig {
     fn drop(&mut self) {
         self.open = None;
+    }
+}
+
+/// A reader deletes a volume whose new files the server refuses for now: they are over with
+/// it, and do not come once the server takes files again.
+#[test]
+fn a_refused_file_that_was_deleted_never_comes_later() {
+    use bunko_store::fs;
+    for (status, why, mount_id) in [(403, "403", 81), (405, "405", 82), (500, "500", 83)] {
+        let r = StoreRig::start(mount_id);
+        answer(&r.s, move |m, _| (m == "PUT").then_some(status));
+        r.write_results();
+        r.wait_tried(1, why);
+        for f in ["series/new.mokuro", "series/new.webp"] {
+            fs::remove_file(r.root.join(f)).unwrap();
+            assert!(!fs::exists(r.root.join(f)), "{status}: {f}");
+        }
+        assert_eq!(r.store().outbox().len(), 0, "{status}");
+        answer(&r.s, |_, _| None);
+        assert!(r.store().wait_outbox_idle(Duration::from_secs(30)));
+        for f in ["series/new.mokuro", "series/new.webp"] {
+            assert!(!r.s.lib.join(f).exists(), "{status}: {f}");
+        }
+        assert!(r.store().conflicts().is_empty(), "{status}");
     }
 }
 

@@ -85,9 +85,10 @@
   the storage answers.
   [What to do with such a folder](docs/configuration.md#folders-that-hold-something-bunko-cannot-list)
   is in the documentation.
-- **On a WebDAV server or in a library folder, deleting a file leaves a folder alone that has
-  its place by then, and deleting a folder such a file.** Bunko answers 412 or 409 and lists
-  what is there. A volume whose archive stays keeps its OCR text and its cover.
+- **On a WebDAV server or in a library folder, a delete or a rename touches only the kind it
+  was asked for.** If a folder has taken a file's place by then, or a file a folder's, it
+  stays as it is: Bunko answers 412 or 409 and lists what is there. A volume whose archive
+  stays keeps its OCR text and its cover.
 - **A WebDAV server that moves or deletes only a part of a folder (207) has not done it:** the
   request fails, and Bunko shows what is where.
 - **A volume whose OCR result the library storage refuses for good,** for its name or its
@@ -328,12 +329,14 @@
   Bunko's own test folders do not stay behind. If an earlier version left `.bunko-probe-d`
   in the library folder, it goes at the next start.
 - **A volume whose name is nearly as long as a disk allows can be saved on a WebDAV server,**
-  with its OCR and its cover. It no longer holds up `catalog.json` for the whole library.
+  with its OCR and its cover. It no longer holds up `catalog.json` for the whole library,
+  and neither does a file whose own name gets too long for the disk.
 - **When a WebDAV server refuses to delete something (409), the request fails,** and Bunko
   goes on listing what is there.
 - **A file whose name a WebDAV server takes for another file's no longer holds up the
   library once it is gone.** Nextcloud does this with a name whose bytes are not UTF-8.
-  Bunko goes on showing what changes on the server.
+  Bunko goes on showing what changes on the server. A request to rename or delete such a file
+  is refused, and the other file stays as it is.
 - **A file or folder that Bunko wrote to a WebDAV server or into a library folder is no
   longer listed once somebody else removed it there,** however soon that was, and also when
   Bunko was not running. An entry left from before goes at the next start. Bunko asks the
@@ -361,12 +364,17 @@
   another one.
 - **On a WebDAV server or in a library folder, a folder made or put where a deleted one was
   shows its own files only.** Files put back there from a backup are listed, also when they
-  look to the storage as they did before. An OCR result or a cover that still waited for
+  look to the storage as they did before. So is what Bunko renamed and somebody else put back
+  under its old name. An OCR result or a cover that still waited for
   the deleted folder is not sent into the new one; the storage status names it.
 - **While the library storage is full, the files Bunko has waiting send nothing between two
   tries,** which are 5 to 60 minutes apart. Each try is made with another of them, so one
-  that is too large for the space left does not hold back the rest. A file that was
-  refused for want of space is dropped when you delete it, as one never sent.
+  that is too large for the space left does not hold back the rest. Only the small file that
+  says which Bunko manages the library is still tried as usual.
+- **A new file of Bunko's that a cloud library or a library folder refused, for want of space
+  or for another reason, is dropped when you delete it,** as one never sent.
+- **When a volume is deleted while its OCR result is being saved, no OCR file is left
+  behind.** Nor is one when another volume has the name by then.
 - **A file Bunko could not put in its place is listed once in the storage status,** however
   often it is made again.
 

@@ -171,6 +171,8 @@ struct Knobs {
     spell_exact: std::sync::atomic::AtomicBool,
     /// Runs once in the next replace, after its copy and before its rename.
     before_replace: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the next look for changes, after its walk.
+    after_walk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Inner {
@@ -1839,6 +1841,10 @@ impl FolderBackend {
         self.run(WALK_LIMIT, move |i| {
             let events = i.watch.events();
             let (nodes, mut entries) = i.snapshot(Some(&base))?;
+            #[cfg(feature = "testing")]
+            if let Some(f) = i.knobs.after_walk.lock().take() {
+                f();
+            }
             let mut items: Vec<ChangeItem> = nodes
                 .into_iter()
                 .filter(|n| base.entries.get(&n.pid) != Some(&(n.version.clone(), n.is_dir)))
@@ -1903,6 +1909,11 @@ impl FolderBackend {
     /// they are renamed into place (where a reader's write would land).
     pub fn before_next_replace_rename(&self, f: impl FnOnce() + Send + 'static) {
         *self.inner.knobs.before_replace.lock() = Some(Box::new(f));
+    }
+
+    /// Tests: `f` runs inside the next look for changes, after its walk.
+    pub fn after_next_walk(&self, f: impl FnOnce() + Send + 'static) {
+        *self.inner.knobs.after_walk.lock() = Some(Box::new(f));
     }
 }
 

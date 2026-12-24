@@ -112,8 +112,13 @@ struct DavState {
     raw_hrefs: bool,
     /// A folder is moved or deleted only when it is named with a final `/` (nginx).
     wants_slash: bool,
+    /// A path that is not UTF-8 is read as ISO 8859-1: an answer about another entry, and a
+    /// request that reaches that one (Nextcloud).
+    guesses: bool,
     /// The paths of every DELETE.
     deletes: Vec<Vec<u8>>,
+    /// The paths of every MOVE the server did.
+    moves: Vec<Vec<u8>>,
 }
 
 const DAV_ROOT: &str = "dav/mokuro-reader";
@@ -139,7 +144,14 @@ fn stays_behind(st: &DavState, p: &[u8]) -> BTreeSet<Vec<u8>> {
 }
 
 fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) -> (u16, Vec<u8>) {
-    let p = decode(req.uri.path());
+    let guesses = st.guesses;
+    let read = |path: &str| match decode(path) {
+        p if guesses && std::str::from_utf8(&p).is_err() => {
+            p.into_iter().map(char::from).collect::<String>().into()
+        }
+        p => p,
+    };
+    let p = read(req.uri.path());
     let head = |k: &str| req.headers.get(k).and_then(|v| v.to_str().ok());
     let below = |p: &[u8]| [p, b"/"].concat();
     let parent = |p: &[u8]| p[..p.iter().rposition(|b| *b == b'/').unwrap_or(0)].to_vec();
@@ -183,10 +195,11 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
         "MOVE" if st.fixed.contains(&p) => (403, vec![]),
         "MOVE" => {
             let to = head("destination").unwrap();
-            let to = decode(to.splitn(4, '/').nth(3).unwrap());
+            let to = read(to.splitn(4, '/').nth(3).unwrap());
             if st.tree.contains_key(&to) && head("overwrite") == Some("F") {
                 return (412, vec![]);
             }
+            st.moves.push(p.clone());
             let moved: Vec<Vec<u8>> = st
                 .tree
                 .keys()
@@ -334,6 +347,21 @@ impl Disk {
                 .map(|s| std::ffi::OsStr::from_bytes(s)),
         );
         p
+    }
+
+    fn open(&self, tmp: &TempDir) -> Lib<FolderBackend> {
+        let backend = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(FolderBackend::connect(FolderConfig {
+                path: self.0.clone(),
+                root_name: FOLDER.into(),
+                state_dir: tmp.path().join("cloud/s"),
+                watch: false,
+            }))
+            .unwrap();
+        Lib::open(Arc::new(backend), tmp)
     }
 }
 
@@ -577,21 +605,7 @@ fn a_library_folder_uses_every_name() {
         let tmp = TempDir::new().unwrap();
         let disk = Disk(tmp.path().join("Manga"));
         std::fs::create_dir(&disk.0).unwrap();
-        let open = || {
-            let backend = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(FolderBackend::connect(FolderConfig {
-                    path: disk.0.clone(),
-                    root_name: FOLDER.into(),
-                    state_dir: tmp.path().join("cloud/s"),
-                    watch: false,
-                }))
-                .unwrap();
-            Lib::open(Arc::new(backend), &tmp)
-        };
-        every_use(&disk, &open, raw);
+        every_use(&disk, &|| disk.open(&tmp), raw);
     }
 }
 
@@ -677,12 +691,9 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
             false => fs::remove_file(t.abs("Saga/extras")),
         }
         .unwrap_err();
-        // A file's delete can also find the folder shown by now.
-        let other_kind =
-            bunko_store::is_conflict(&e) || e.kind() == std::io::ErrorKind::IsADirectory;
         match series {
             true => assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}"),
-            false => assert!(other_kind, "{e}"),
+            false => assert!(bunko_store::is_conflict(&e), "{e}"),
         }
         assert_eq!(dav.state.lock().deletes, Vec::<Vec<u8>>::new());
         assert_eq!(
@@ -693,6 +704,196 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
             fs::exists(t.abs("Saga/extras/Vol 9.cbz"))
         });
     }
+}
+
+/// The other way round: a file has the place of a folder Bunko still shows, or of one in the
+/// folder that is deleted. It stays, and is shown.
+#[test]
+fn a_webdav_file_in_the_place_of_a_folder_is_never_deleted() {
+    for (dir, slash) in [
+        ("Saga", false),
+        ("Saga/extras", false),
+        ("Saga", true),
+        ("Saga/extras", true),
+    ] {
+        let dav = Dav::start();
+        dav.state.lock().wants_slash = slash;
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+        dav.make(&[b"Saga"], b"extras");
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        dav.put(&[b"Saga"], b"extras", b"a file");
+        dav.state.lock().deletes.clear(); // the probe's
+        let e = fs::remove_dir_all(t.abs(dir)).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::DirectoryNotEmpty,
+            "{dir}: {e}"
+        );
+        assert_eq!(dav.state.lock().deletes, Vec::<Vec<u8>>::new(), "{dir}");
+        assert_eq!(dav.list(&[b"Saga"]).len(), 2, "{dir}");
+        wait_until("the file is shown", || fs::is_file(t.abs("Saga/extras")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_in_the_place_of_a_folder_in_a_library_folder_is_never_deleted() {
+    for dir in ["Saga", "Saga/extras"] {
+        let tmp = TempDir::new().unwrap();
+        let disk = Disk(tmp.path().join("Manga"));
+        std::fs::create_dir(&disk.0).unwrap();
+        disk.make(&[], b"Saga");
+        disk.make(&[b"Saga"], b"extras");
+        let t = disk.open(&tmp).steady();
+        std::fs::remove_dir(disk.at(&[b"Saga"], b"extras")).unwrap();
+        disk.put(&[b"Saga"], b"extras", b"a file");
+        let e = fs::remove_dir_all(t.abs(dir)).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::DirectoryNotEmpty,
+            "{dir}: {e}"
+        );
+        assert_eq!(disk.list(&[b"Saga"]).len(), 1, "{dir}");
+        wait_until("the file is shown", || fs::is_file(t.abs("Saga/extras")));
+    }
+}
+
+/// Bunko renames `from`, and `back` undoes that in the storage before the next look, with
+/// everything as it was: the look finds `from` again, and nothing under the new name.
+fn renamed_and_put_back<B: Backend + 'static>(
+    t: &Lib<B>,
+    (from, to): (&str, &str),
+    file: &str,
+    back: impl FnOnce(),
+) {
+    fs::rename(t.abs(from), t.abs(to)).unwrap();
+    assert!(!fs::exists(t.abs(from)));
+    back();
+    t.store.feed().poll_now();
+    wait_until(&format!("{from} is shown again"), || {
+        fs::is_file(t.abs(&format!("{from}{file}"))) && !fs::exists(t.abs(to))
+    });
+    assert!(fs::read(t.abs(&format!("{from}{file}"))).is_ok());
+}
+
+#[test]
+fn what_was_renamed_and_put_back_is_shown_on_a_webdav_server() {
+    let dav = Dav::start();
+    for dir in [&b"Saga"[..], b"Tale"] {
+        dav.make(&[], dir);
+        dav.put(&[dir], b"Vol 1.cbz", b"one");
+    }
+    let tmp = TempDir::new().unwrap();
+    let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+    let gone = |p: &[u8]| {
+        dav.state.lock().tree.remove(p).unwrap();
+    };
+    renamed_and_put_back(&t, ("Saga/Vol 1.cbz", "Saga/Vol 2.cbz"), "", || {
+        gone(&dav_path(&[b"Saga"], b"Vol 2.cbz"));
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+    });
+    renamed_and_put_back(&t, ("Tale", "Story"), "/Vol 1.cbz", || {
+        gone(&dav_path(&[b"Story"], b"Vol 1.cbz"));
+        gone(&dav_path(&[], b"Story"));
+        dav.make(&[], b"Tale");
+        dav.put(&[b"Tale"], b"Vol 1.cbz", b"one");
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_was_renamed_and_put_back_is_shown_in_a_library_folder() {
+    let tmp = TempDir::new().unwrap();
+    let disk = Disk(tmp.path().join("Manga"));
+    std::fs::create_dir(&disk.0).unwrap();
+    for dir in [&b"Saga"[..], b"Tale"] {
+        disk.make(&[], dir);
+        disk.put(&[dir], b"Vol 1.cbz", b"one");
+    }
+    let t = disk.open(&tmp).steady();
+    for (from, to, file) in [
+        ("Saga/Vol 1.cbz", "Saga/Vol 2.cbz", ""),
+        ("Tale", "Story", "/Vol 1.cbz"),
+    ] {
+        renamed_and_put_back(&t, (from, to), file, || {
+            std::fs::rename(disk.0.join(to), disk.0.join(from)).unwrap();
+        });
+    }
+}
+
+/// Nor does a rename of that file move the folder, also not on a server that wants a folder
+/// named with a final `/` and so is asked twice.
+#[test]
+fn a_webdav_folder_in_the_place_of_a_file_is_never_renamed() {
+    for slash in [false, true] {
+        let dav = Dav::start();
+        dav.state.lock().wants_slash = slash;
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"extras", b"a file");
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(dav.connect(&tmp));
+        let t = Lib::open(backend.clone(), &tmp).steady();
+        dav.make(&[b"Saga"], b"extras");
+        dav.put(&[b"Saga", b"extras"], b"Vol 9.cbz", b"nine");
+        let (from, to) = (t.abs("Saga/extras"), t.abs("Saga/more"));
+        let e = fs::rename(&from, &to).unwrap_err();
+        assert!(bunko_store::is_conflict(&e), "{e}");
+        if slash {
+            // The driver by itself: what a look before it cannot rule out.
+            let r = backend.update("Saga/extras", None, Some("more"), None);
+            let r = dav.rt.block_on(r);
+            assert!(
+                matches!(r, Err(bunko_remote::BErr::PreconditionFailed)),
+                "{r:?}"
+            );
+        }
+        assert_eq!(dav.state.lock().moves, Vec::<Vec<u8>>::new());
+        wait_until("the folder is shown", || fs::exists(from.join("Vol 9.cbz")));
+        fs::rename(&from, &to).unwrap();
+        assert_eq!(dav.list(&[b"Saga", b"more"]).len(), 1);
+    }
+}
+
+/// A server can take a name that is not UTF-8 for another one, and so do to that entry what
+/// it was asked to do to this one: nothing is renamed or deleted by such a name.
+#[test]
+fn a_webdav_server_never_renames_or_deletes_the_neighbour() {
+    let (stray, meant) = (&b"caf\xe9"[..], "café".as_bytes());
+    let dav = Dav::start();
+    dav.make(&[], b"Saga");
+    for name in [stray, meant] {
+        dav.make(&[], name);
+        dav.put(&[name], b"Vol 1.cbz", b"one");
+        dav.put(&[b"Saga"], name, name);
+    }
+    let tmp = TempDir::new().unwrap();
+    let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+    {
+        let mut st = dav.state.lock();
+        st.guesses = true;
+        st.deletes.clear(); // the probe's
+        st.moves.clear();
+    }
+    let shown = bunko_remote::names::mark(stray);
+    for rel in [shown.clone(), format!("Saga/{shown}")] {
+        let from = t.abs(&rel);
+        fs::rename(&from, t.abs("Saga/more")).expect_err(&rel);
+        match fs::is_dir(&from) {
+            true => fs::remove_dir_all(&from),
+            false => fs::remove_file(&from),
+        }
+        .expect_err(&rel);
+        assert!(fs::exists(&from), "{rel}");
+    }
+    {
+        let st = dav.state.lock();
+        assert_eq!((&st.deletes, &st.moves), (&vec![], &vec![]));
+    }
+    assert_eq!(dav.list(&[b"Saga"]).len(), 2);
+    assert_eq!(dav.list(&[meant]).len(), 1);
+    fs::rename(t.abs("Saga/café"), t.abs("Saga/more")).unwrap();
 }
 
 /// A folder the server shows in its parent and then does not find itself: nothing says what
@@ -890,18 +1091,7 @@ fn a_library_folder_with_a_link_in_it_is_set_aside() {
     disk.make(&[], b"fate");
     disk.put(&[b"fate"], b"Vol 2.cbz", b"two");
     std::os::unix::fs::symlink("/elsewhere", disk.at(&[b"fate"], b"Vol 3.cbz")).unwrap();
-    let backend = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(FolderBackend::connect(FolderConfig {
-            path: disk.0.clone(),
-            root_name: FOLDER.into(),
-            state_dir: tmp.path().join("cloud/s"),
-            watch: false,
-        }))
-        .unwrap();
-    let t = Lib::open(Arc::new(backend), &tmp).steady();
+    let t = disk.open(&tmp).steady();
     t.store.set_case_merge_policy(Arc::new(Merge));
     wait_until("the merge", || merges_done(&t) > 0);
     assert_eq!(t.names(""), set(&["Fate", "fate (not merged)"]));

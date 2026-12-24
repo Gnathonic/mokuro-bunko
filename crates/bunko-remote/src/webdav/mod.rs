@@ -85,9 +85,9 @@
 //! redirects to it, nginx answers 409 or 400), and what the others do with the short
 //! address is theirs. So a DELETE, MOVE or COPY goes out with the short one, and once more
 //! with the `/` (in the `Destination` too) when the server refused the first and shows a
-//! folder there. A DELETE that was asked for as a file's ([`Backend::trash`],
-//! [`Backend::delete_permanent`]) is never sent again like that: it fails, and the folder
-//! stays. A DELETE answered 409 is a refusal, not a missing node.
+//! folder there. A DELETE or MOVE that was asked for as a file's ([`Backend::trash`],
+//! [`Backend::delete_permanent`], [`Backend::update`]) is never sent again like that: it
+//! fails, and the folder stays. A DELETE answered 409 is a refusal, not a missing node.
 //!
 //! **Refusals.** A 401 is about the sign-in; a 403 is about the item asked for, and a
 //! server gives it for one folder the account may not write to. So a 403 stops the store
@@ -382,6 +382,9 @@ fn join_pid(parent: &str, name: &str) -> Pid {
         format!("{parent}/{name}")
     }
 }
+
+/// The bytes a disk allows for a name.
+const LONGEST_NAME: usize = 255;
 
 /// The server's own name behind a shown one.
 fn own_name(name: &str) -> Result<Vec<u8>, BErr> {
@@ -1136,6 +1139,7 @@ impl WebDavBackend {
         from: &str,
         to: &str,
         overwrite: bool,
+        folder: bool,
         if_match: Option<&str>,
     ) -> Result<(), BErr> {
         let ask = async |dir: bool| {
@@ -1151,13 +1155,61 @@ impl WebDavBackend {
         let mut resp = ask(false).await?;
         // Only a staged file goes over something: a folder never does.
         if !overwrite && wants_slash(resp.status()) && self.folder_at(from).await? {
+            if !folder {
+                // It has the file's place by now, and stays.
+                return Err(BErr::PreconditionFailed);
+            }
             resp = ask(true).await?;
         }
-        let resp = self.checked(resp, &format!("{from} -> {to}")).await?;
+        // rclone's answer to a name no disk holds: said of every sign-in, and for good.
+        if resp.status() == StatusCode::FORBIDDEN && own_name(split_pid(to).1)?.len() > LONGEST_NAME
+        {
+            return Err(BErr::InvalidName);
+        }
+        let resp = match self.checked(resp, &format!("{from} -> {to}")).await {
+            Err(BErr::PreconditionFailed) if !overwrite => {
+                // Overwrite: F (the destination exists) or If-Match (the source changed).
+                let taken = if_match.is_none()
+                    || (to.to_lowercase() != from.to_lowercase() && self.stat(to).await?.is_some());
+                return Err(match taken {
+                    true => BErr::NameConflict,
+                    false => BErr::PreconditionFailed,
+                });
+            }
+            r => r?,
+        };
         if m == "MOVE" {
             self.all_gone(resp.status(), from).await?;
         }
         Ok(())
+    }
+
+    /// Move and/or rename `pid`, asked for as a folder or as a file.
+    async fn relocate(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+        folder: bool,
+        if_cver: Option<&str>,
+    ) -> Result<RNode, BErr> {
+        if pid.is_empty() {
+            return Err(BErr::Unsupported);
+        }
+        let (cur_parent, cur_name) = split_pid(pid);
+        let new_name = name.unwrap_or(cur_name);
+        // A move to another folder keeps the name, whatever it is.
+        if new_name != cur_name {
+            self.accepts_name(new_name, false).await?;
+        }
+        let dest = join_pid(parent.unwrap_or(cur_parent), new_name);
+        if dest == pid {
+            return self.stat(pid).await?.ok_or(BErr::NotFound);
+        }
+        let tag = if_cver.filter(|_| self.caps.read().cas_overwrite);
+        self.move_or_copy("MOVE", pid, &dest, false, folder, tag)
+            .await?;
+        self.written(&dest).await
     }
 
     /// DELETE `pid`, asked for as a folder or as a file.
@@ -1251,11 +1303,15 @@ impl WebDavBackend {
             return Err(e);
         }
         if let Err(e) = self
-            .move_or_copy("MOVE", &tmp, &dest, overwrite, None)
+            .move_or_copy("MOVE", &tmp, &dest, overwrite, false, None)
             .await
         {
             self.delete_quietly(&tmp, false).await;
-            return Err(e);
+            return Err(match e {
+                // As a server with conditional requests answers a create.
+                BErr::NameConflict => BErr::PreconditionFailed,
+                e => e,
+            });
         }
         Ok(())
     }
@@ -1844,46 +1900,23 @@ impl Backend for WebDavBackend {
         name: Option<&str>,
         if_cver: Option<&str>,
     ) -> Result<RNode, BErr> {
-        if pid.is_empty() {
-            return Err(BErr::Unsupported);
-        }
-        let (cur_parent, cur_name) = split_pid(pid);
-        let new_name = name.unwrap_or(cur_name);
-        // A move to another folder keeps the name, whatever it is.
-        if new_name != cur_name {
-            self.accepts_name(new_name, false).await?;
-        }
-        let dest = join_pid(parent.unwrap_or(cur_parent), new_name);
-        if dest == pid {
-            return self.stat(pid).await?.ok_or(BErr::NotFound);
-        }
-        let tag = if_cver.filter(|_| self.caps.read().cas_overwrite);
-        match self.move_or_copy("MOVE", pid, &dest, false, tag).await {
-            Ok(()) => {}
-            Err(BErr::PreconditionFailed) => {
-                // Overwrite: F (the destination exists) or If-Match (the source changed).
-                let taken = tag.is_none()
-                    || (dest.to_lowercase() != pid.to_lowercase()
-                        && self.stat(&dest).await?.is_some());
-                return Err(if taken {
-                    BErr::NameConflict
-                } else {
-                    BErr::PreconditionFailed
-                });
-            }
-            Err(e) => return Err(e),
-        }
-        self.written(&dest).await
+        self.relocate(pid, parent, name, false, if_cver).await
+    }
+
+    async fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<RNode, BErr> {
+        self.relocate(pid, parent, name, true, None).await
     }
 
     async fn copy(&self, pid: &str, parent: &str, name: &str) -> Result<RNode, BErr> {
         self.accepts_name(name, false).await?;
         let dest = join_pid(parent, name);
-        match self.move_or_copy("COPY", pid, &dest, false, None).await {
-            Ok(()) => {}
-            Err(BErr::PreconditionFailed) => return Err(BErr::NameConflict),
-            Err(e) => return Err(e),
-        }
+        self.move_or_copy("COPY", pid, &dest, false, true, None)
+            .await?;
         self.written(&dest).await
     }
 

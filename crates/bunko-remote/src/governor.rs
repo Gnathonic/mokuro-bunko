@@ -28,7 +28,8 @@
 //!   [`Governor::reauthorized`]. `StorageFull` → `Blocked(StorageFull)`: uploads,
 //!   folder creation and copies fail at once (the outbox keeps its ops) until a probe
 //!   write, let through every [`Limits::storage_probe`] (doubling to
-//!   [`Limits::storage_probe_max`]), succeeds. `TransferQuota` →
+//!   [`Limits::storage_probe_max`]), succeeds. The lease marker is neither stopped nor a
+//!   probe. `TransferQuota` →
 //!   `Blocked(TransferQuota)`: downloads fail at once until a probe download after the
 //!   provider's delay or [`Limits::transfer_probe`] (30 min, doubling to 6 h).
 //! - **The api log.** Every call is recorded (class, status, ms, units, bytes) in a
@@ -820,7 +821,11 @@ impl Governor {
                     return Err(BErr::AuthRevoked);
                 }
                 let mut probe = None;
+                // The lease marker is a few bytes in the place of as many, and Bunko may
+                // not even delete once it is too old: it is always tried, and proves
+                // nothing for another write.
                 if kind.needs_space()
+                    && class != ApiClass::Lease
                     && let Some(b) = &st.storage
                 {
                     if now < b.probe_at || b.probing {
@@ -993,6 +998,8 @@ impl Governor {
                                 );
                             }
                             st.reauth = true;
+                        }
+                        BErr::StorageFull if p.class == ApiClass::Lease && st.storage.is_some() => {
                         }
                         BErr::StorageFull => {
                             let backoff = match &st.storage {
@@ -1469,6 +1476,22 @@ impl<B: Backend> Backend for Governed<B> {
             .run(
                 CallKind::Update,
                 self.inner.update(pid, parent, name.as_deref(), if_cver),
+            )
+            .await
+            .map(|n| self.shown(n))
+    }
+
+    async fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<RNode, BErr> {
+        let name = name.map(|n| self.own_name(n)).transpose()?;
+        self.gov
+            .run(
+                CallKind::Update,
+                self.inner.update_folder(pid, parent, name.as_deref()),
             )
             .await
             .map(|n| self.shown(n))

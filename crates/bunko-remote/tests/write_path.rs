@@ -2489,10 +2489,15 @@ fn a_delete_never_takes_what_came_in_its_place_as_the_other_kind() {
     let extras = format!("{FOLDER}/S/extras");
     for (name, make) in storages {
         for (folder, own) in [(false, false), (false, true), (true, false)] {
-            for (point, shown) in [("STAGED", false), ("STAGED", true), ("UPLOADING", false)] {
+            for (point, shown) in [
+                ("STAGED", false),
+                ("STAGED", true),
+                ("UPLOADING", false),
+                ("UPLOADING", true),
+            ] {
                 let what = format!("{name}, folder {folder}, own {own}, {point}, shown {shown}");
                 // Seen after the last look of the op, only the storage itself can refuse.
-                if point == "UPLOADING" && !own {
+                if point == "UPLOADING" && !own && !shown {
                     continue;
                 }
                 let t = T::new(make(), &[("S/v1.cbz", b"one")]);
@@ -2542,6 +2547,68 @@ fn a_delete_never_takes_what_came_in_its_place_as_the_other_kind() {
                     false => fs::remove_dir_all(t.abs("S/extras")),
                 }
                 .expect(&what);
+                assert!(t.fake.node_at(&extras).is_none(), "{what}");
+            }
+        }
+    }
+}
+
+/// Nor does a rename move it: a file is asked for under the new name, not a folder.
+#[test]
+fn a_rename_never_moves_what_came_in_its_place_as_the_other_kind() {
+    type Mk = fn() -> FakeBackend;
+    let storages: [(&str, Mk); 2] = [
+        ("webdav", FakeBackend::webdav_plain),
+        ("folder", FakeBackend::folder_like),
+    ];
+    let extras = format!("{FOLDER}/S/extras");
+    for (name, make) in storages {
+        for folder in [false, true] {
+            for (point, shown) in [("", false), ("STAGED", false), ("UPLOADING", true)] {
+                let what = format!("{name}, folder {folder}, {point}, shown {shown}");
+                let t = T::new(make(), &[("S/v1.cbz", b"one")]);
+                t.wait_steady();
+                let (now, later) = match folder {
+                    true => (format!("{extras}/v2.cbz"), extras.clone()),
+                    false => (extras.clone(), format!("{extras}/v9.cbz")),
+                };
+                let here = |path: &str| t.abs(path.strip_prefix(FOLDER).unwrap());
+                t.fake.reader_put(&now, b"before");
+                t.sync_feed();
+                wait_until(&what, || fs::is_file(here(&now)));
+                let (fake, new) = (t.fake.clone(), here(&later));
+                let (store, gone, put) = (Arc::downgrade(t.s()), extras.clone(), later.clone());
+                let swap = move || {
+                    fake.reader_delete(&gone);
+                    fake.reader_put(&put, b"nine");
+                    if shown {
+                        store.upgrade().unwrap().feed().poll_now();
+                        wait_until("the new one is shown", || fs::is_file(&new));
+                    }
+                };
+                if point.is_empty() {
+                    swap(); // before it was asked for, and not shown yet
+                } else {
+                    let once = AtomicBool::new(false);
+                    t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                        if p == point && !once.swap(true, Ordering::AcqRel) {
+                            swap();
+                        }
+                        false
+                    })));
+                }
+                let (from, to) = (t.abs("S/extras"), t.abs("S/more"));
+                let e = fs::rename(&from, &to).expect_err(&what);
+                assert!(bunko_store::is_conflict(&e), "{what}: {e}");
+                let left = t.fake.node_at(&later).expect(&what);
+                assert_eq!(t.fake.content(&left.pid).unwrap(), b"nine"[..], "{what}");
+                assert!(!fs::exists(&to), "{what}");
+                // Whoever asks for what is there now gets it moved.
+                t.s().set_failpoint(None);
+                wait_until(&what, || fs::is_file(here(&later)));
+                fs::rename(&from, &to).expect(&what);
+                let moved = later.replace("/extras", "/more");
+                assert!(t.fake.node_at(&moved).is_some(), "{what}");
                 assert!(t.fake.node_at(&extras).is_none(), "{what}");
             }
         }
@@ -2858,6 +2925,84 @@ fn a_waiting_write_never_lands_in_a_folder_made_again() {
     }
 }
 
+/// A new file whose upload broke off is deleted: with nothing of it in the storage the write
+/// is over. One that landed all the same is still settled by its write.
+#[test]
+fn a_waiting_write_of_a_deleted_file_is_over_unless_it_landed() {
+    fn slow_retries(c: &mut RemoteStoreConfig) {
+        c.retry_base = Duration::from_secs(600);
+    }
+    for (name, mk) in path_id_profiles() {
+        for landed in [false, true] {
+            let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+            t.wait_steady();
+            t.fake
+                .fail_next(FakeOp::Upload, BErr::Transient("cut off".into()));
+            t.publish(
+                "S/v.webp",
+                b"a cover",
+                deferred(Origin::Thumbs, Mode::CreateNew),
+            );
+            wait_until("the upload broke off", || {
+                t.s().outbox().iter().any(|o| o.last_error.is_some())
+            });
+            if landed {
+                t.fake.reader_put(&format!("{FOLDER}/S/v.webp"), b"a cover");
+            }
+            fs::remove_file(t.abs("S/v.webp")).unwrap();
+            assert_eq!(t.s().outbox().len(), usize::from(landed), "{name}");
+            let there = t.fake.node_at(&format!("{FOLDER}/S/v.webp"));
+            assert_eq!(there.is_some(), landed, "{name}: nothing is removed");
+            assert_eq!(fs::exists(t.abs("S/v.webp")), landed, "{name}");
+        }
+    }
+}
+
+/// So it is when the folder was deleted in the storage while Bunko's delete of it began, and
+/// the feed has taken it out of the index by then.
+#[test]
+fn a_waiting_write_is_over_with_a_folder_that_went_by_itself() {
+    fn slow_retries(c: &mut RemoteStoreConfig) {
+        c.retry_base = Duration::from_secs(600);
+    }
+    for (name, mk) in path_id_profiles() {
+        let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+        t.wait_steady();
+        t.fake
+            .fail_next(FakeOp::Upload, BErr::Transient("cut off".into()));
+        t.publish(
+            "S/v.webp",
+            b"a cover",
+            deferred(Origin::Thumbs, Mode::CreateNew),
+        );
+        wait_until("the upload broke off", || {
+            t.s().outbox().iter().any(|o| o.last_error.is_some())
+        });
+        let (fake, volume) = (t.fake.clone(), t.abs("S/v.cbz"));
+        let store = Arc::downgrade(t.s());
+        t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+            if p == "STAGED" {
+                fake.reader_delete(&format!("{FOLDER}/S"));
+                store.upgrade().unwrap().feed().poll_now();
+                wait_until("the folder is gone", || !fs::exists(&volume));
+            }
+            false
+        })));
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        t.s().set_failpoint(None);
+        assert_eq!(t.s().outbox().len(), 0, "{name}: {:?}", t.s().outbox());
+        assert!(!fs::exists(t.abs("S")), "{name}");
+        assert_eq!(
+            t.s().conflicts().len(),
+            1,
+            "{name}: {:?}",
+            t.s().conflicts()
+        );
+        fs::create_dir(t.abs("S")).unwrap();
+        assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
+    }
+}
+
 // ---- A change page cut before an own write and applied after it ------------------
 
 /// A stable-id provider, then two path-id ones (the folder driver, WebDAV).
@@ -3076,7 +3221,8 @@ fn an_echo_cut_before_its_commit_applies_without_a_stat() {
             store.feed().poll_now();
             c2.store(held.wait_cut(WAIT), Ordering::SeqCst);
         })));
-        let stats = t.fake.calls(FakeOp::Stat);
+        // The rename itself looks once where the id is the path.
+        let stats = t.fake.calls(FakeOp::Stat) + usize::from(t.fake.caps().path_ids);
         fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
         t.fake.set_after_hook(None);
         drop(held.lock().take());

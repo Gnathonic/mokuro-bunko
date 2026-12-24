@@ -260,6 +260,34 @@ async fn storage_full_stops_writes_until_a_probe_succeeds() {
     );
 }
 
+/// The lease marker is written all the same, or Bunko could soon not even delete. Refused
+/// too, it makes nothing wait longer; taken, it says nothing about other writes.
+#[tokio::test(start_paused = true)]
+async fn a_full_storage_does_not_stop_the_lease_marker() {
+    let limits = Limits {
+        storage_probe: Duration::from_secs(300),
+        ..Limits::unlimited()
+    };
+    let (fake, g) = governed(FakeBackend::drive_like(), limits);
+    let marker = |name: &'static str| scoped(ApiClass::Lease, upload(&g, &fake, name));
+    let full = Some(Health::Blocked(Blocked::StorageFull));
+    fake.fail_next(FakeOp::Upload, BErr::StorageFull);
+    assert_eq!(upload(&g, &fake, "x").await, Err(BErr::StorageFull));
+    marker("m1").await.unwrap();
+    assert_eq!(g.governor().health(), full);
+    fake.reset_calls();
+    assert_eq!(upload(&g, &fake, "y").await, Err(BErr::StorageFull));
+    assert_eq!(fake.calls(FakeOp::Upload), 0);
+    for _ in 0..3 {
+        fake.fail_next(FakeOp::Upload, BErr::StorageFull);
+        assert_eq!(marker("m2").await, Err(BErr::StorageFull));
+    }
+    assert_eq!(fake.calls(FakeOp::Upload), 3);
+    tokio::time::advance(Duration::from_secs(301)).await;
+    upload(&g, &fake, "z").await.unwrap();
+    assert_eq!(g.governor().health(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_transfer_quota_pauses_downloads_only() {
     let (fake, g) = governed(FakeBackend::mega_like(), Limits::mega());
