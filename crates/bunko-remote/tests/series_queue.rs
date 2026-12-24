@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
@@ -51,6 +51,8 @@ struct Src {
     hold: AtomicBool,
     /// … and this says one was asked for since.
     held: AtomicBool,
+    /// The queue's clock is this many seconds ahead of the wall clock.
+    ahead: AtomicU64,
 }
 
 impl SeriesQueueSource for Src {
@@ -61,7 +63,7 @@ impl SeriesQueueSource for Src {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let mut s = self.snap.lock().clone();
-            s.now = wall();
+            s.now = wall() + self.ahead.load(Ordering::Acquire) as f64;
             Some(s)
         })
     }
@@ -655,6 +657,126 @@ fn foreign_files_are_rewritten_and_leftovers_deleted() {
     t.s().feed().poll_now();
     wait_until("Alpha's file again", || ours(t.file("Alpha")));
     assert_eq!(t.uploads(), n + 1);
+}
+
+/// More leftovers than a window's burst, in folders that refuse the delete: each is tried
+/// once a window and no more, and however long that goes on, a series that owes a file
+/// gets it.
+#[test]
+fn leftovers_that_may_not_be_deleted_keep_no_file_waiting() {
+    const STRAYS: usize = 25;
+    let foreign: &[u8] = br#"{"v":2,"instance_id":"another-bunko","rev":1,"vols":{}}"#;
+    let names: Vec<(String, String)> = (0..STRAYS)
+        .map(|i| (format!("S{i:02}/v.cbz"), format!("S{i:02}/{FILE}")))
+        .collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("Zeta/Zeta 1.cbz", b"zip")];
+    for (cbz, stray) in &names {
+        files.push((cbz, b"zip"));
+        files.push((stray, foreign));
+    }
+    // 20 writes and deletes a window.
+    let t = T::new(FakeBackend::webdav_plain(), &files, no_tune);
+    let folders: Vec<String> = (0..STRAYS).map(|i| format!("{FOLDER}/S{i:02}")).collect();
+    let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+    t.fake.refuse_writes_in(&folders);
+    t.connect();
+    let deletes = || t.fake.calls(FakeOp::Trash);
+    // Hours go by, a few windows at each: what waited that long would be written first.
+    for hours in 1..=4 {
+        let n = deletes();
+        wait_until("a few windows", || deletes() >= n + 2 * STRAYS);
+        t.src.ahead.store(hours * 3700, Ordering::Release);
+    }
+    let n = deletes();
+    wait_until("another window", || deletes() > n + STRAYS);
+    t.src
+        .set(|s| put_series(s, "Zeta", vec![("Zeta 1", queued(None))]));
+    wait_until("the owed file", || t.file("Zeta").is_some());
+    for (_, stray) in &names {
+        assert!(t.fake.node_at(&format!("{FOLDER}/{stray}")).is_some());
+    }
+}
+
+/// A leftover's delete that is refused is not tried again on the spot.
+#[test]
+fn a_refused_delete_of_a_leftover_is_tried_once_a_window() {
+    let foreign = br#"{"v":2,"instance_id":"another-bunko","rev":1,"vols":{}}"#;
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[
+            ("Gamma/Gamma 1.cbz", b"zip"),
+            ("Gamma/.mokuro-series-queue.json", foreign),
+        ],
+        |c| c.queue_floor = Some(Duration::from_secs(3600)),
+    );
+    t.fake.refuse_writes_in(&[&format!("{FOLDER}/Gamma")]);
+    t.connect();
+    let state = || t.s().series_queue().unwrap().status_json();
+    wait_until("the window's burst", || {
+        t.fake.calls(FakeOp::Trash) > 0 && state()["backlog"] == 0
+    });
+    assert_eq!(t.fake.calls(FakeOp::Trash), 1);
+    t.fake.refuse_writes_in(&[]);
+}
+
+/// A server that answers a leftover's delete as one it will never do: window after
+/// window, no conflict row and no failed op is left behind.
+#[test]
+fn a_delete_refused_for_good_leaves_no_row_each_window() {
+    const REFUSED: usize = 5;
+    let foreign = br#"{"v":2,"instance_id":"another-bunko","rev":1,"vols":{}}"#;
+    let stray = "Gamma/.mokuro-series-queue.json";
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[("Gamma/Gamma 1.cbz", b"zip"), (stray, foreign)],
+        no_tune,
+    );
+    for _ in 0..REFUSED {
+        t.fake.fail_next(
+            FakeOp::Trash,
+            bunko_remote::BErr::Fatal("not allowed (405)".into()),
+        );
+    }
+    t.connect();
+    wait_until("the leftover gone", || {
+        t.fake.node_at(&format!("{FOLDER}/{stray}")).is_none()
+    });
+    assert_eq!(t.fake.calls(FakeOp::Trash), REFUSED + 1, "one try a window");
+    t.idle();
+    assert_eq!(t.s().conflicts(), []);
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+}
+
+/// The same for Bunko's own file, due to go once its series owes nothing.
+#[test]
+fn a_refused_delete_of_an_expired_file_does_not_wait_first_in_line() {
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[("Alpha/Alpha 1.cbz", b"zip")],
+        no_tune,
+    );
+    t.src
+        .set(|s| put_series(s, "Alpha", vec![("Alpha 1", queued(None))]));
+    t.connect();
+    wait_until("Alpha's file", || t.file("Alpha").is_some());
+    t.idle();
+    t.src.set(|s| put_series(s, "Alpha", vec![]));
+    wait_until("nothing owed in it", || {
+        t.file("Alpha").is_some_and(|f| f["vols"] == json!({}))
+    });
+    t.idle();
+    t.fake.refuse_writes_in(&[&format!("{FOLDER}/Alpha")]);
+    // Past the time a finished volume stays listed.
+    t.src.ahead.store(30 * 86400, Ordering::Release);
+    let deletes = || t.fake.calls(FakeOp::DeletePermanent);
+    wait_until("the refused delete", || deletes() > 0);
+    let state = || t.s().series_queue().unwrap().status_json();
+    wait_until("no mark left over", || state()["backlog"] == 0);
+    let n = deletes();
+    wait_until("a try in a later window", || deletes() > n);
+    assert!(t.file("Alpha").is_some());
+    t.fake.refuse_writes_in(&[]);
+    wait_until("the file gone", || t.file("Alpha").is_none());
 }
 
 #[test]

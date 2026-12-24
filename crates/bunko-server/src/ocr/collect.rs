@@ -57,8 +57,8 @@ pub enum Outcome {
     Discarded,
     /// The destination is locked by a WebDAV write: retry the job this scan.
     Busy(String),
-    /// A remote library store did not take the result (offline, refused, or a write
-    /// it cannot do yet): not a failure of the volume; the job goes back to the queue
+    /// A remote library store did not take the result (offline, or a write it cannot
+    /// do yet): not a failure of the volume; the job goes back to the queue
     /// and is tried again next scan (spec §3.5: the queue holds, nothing is recorded).
     Held(String),
     /// A sidecar arrived at the destination while the job ran (a reader's rename, a
@@ -319,6 +319,26 @@ pub fn refused_now(e: &std::io::Error) -> bool {
     )
 }
 
+/// A remote store that works (a health the scheduler claims in), and holds the library,
+/// did not take the file at `dest` after all its tries: a folder that refuses writes,
+/// not a store that cannot write now.
+/// Running the job again at once would only be refused again, so it is a failure, with
+/// its record and growing back-off.
+pub fn refused_there(dest: &Path, e: &std::io::Error) -> bool {
+    use bunko_store::{ErrorClass, Health};
+    matches!(
+        bunko_store::classify(e),
+        ErrorClass::Unavailable { retry_after: None }
+    ) && bunko_store::store_for(dest).is_some_and(|s| {
+        s.caps().remote
+            && matches!(
+                s.health(),
+                Health::Online | Health::Syncing { .. } | Health::Suspect
+            )
+            && !s.claiming()
+    })
+}
+
 /// Try the DAV write lock for a while: a write in flight is short.
 pub fn lock_with_patience(locks: &PathLocks, path: &Path) -> Option<Box<dyn Send>> {
     for _ in 0..50 {
@@ -521,7 +541,9 @@ fn install(req: &CollectRequest) -> Outcome {
             durability,
         );
         if let Err(e) = move_into_place(&req.result, &dest, &intent) {
-            if bunko_store::store_for(&dest).is_some_and(|s| s.caps().remote) {
+            if bunko_store::store_for(&dest).is_some_and(|s| s.caps().remote)
+                && !refused_there(&dest, &e)
+            {
                 return Outcome::Held(format!(
                     "the cloud library did not take the {} sidecar: {e}",
                     row.name

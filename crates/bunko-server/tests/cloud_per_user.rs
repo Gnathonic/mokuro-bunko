@@ -968,6 +968,47 @@ async fn the_cause_of_a_4xx_is_logged_and_said_to_an_admin_only() {
     assert!(lines[0].contains("answered 412") && !cause.is_empty());
 }
 
+/// An upload to a folder that refuses writes is a 503 to try again later. Only an admin's
+/// answer says what the storage answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_to_a_refusing_folder_says_the_storages_answer_to_an_admin_only() {
+    let fake = Arc::new(FakeBackend::webdav_plain());
+    fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), b"volume");
+    let e = env_tuned(LibraryBackend::WebDav, Some(fake.clone()), |c| {
+        no_poll(c);
+        c.retry_base = std::time::Duration::from_millis(1);
+    })
+    .await;
+    e.services
+        .db
+        .create_user("editor", "pass1234", Role::Editor, UserStatus::Active, "")
+        .unwrap();
+    bridge_polled(&e, &fake).await;
+    fake.refuse_writes_in(&[&format!("{ROOT}/Series")]);
+    for user in ["editor", "boss"] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/mokuro-reader/Series/notes.txt")
+            .header("host", "localhost:8080")
+            .header("authorization", basic(user))
+            .header("content-length", 4)
+            .body(Body::from("mine"))
+            .unwrap();
+        let resp = e.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 503, "{user}");
+        assert!(resp.headers().contains_key("retry-after"), "{user}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let verdict: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(verdict["retry"], true, "{user}: {verdict}");
+        let detail = verdict["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("The upload was not stored: the library storage is unavailable"),
+            "{user}: {detail}"
+        );
+        assert_eq!(detail.contains("(403)"), user == "boss", "{user}: {detail}");
+    }
+}
+
 /// A COPY whose source changed behind the index is the same retry as a GET: the client
 /// sent no precondition, so it answers 503 with a short Retry-After, never 412, and
 /// copies the new bytes once Bunko has listed the library again.

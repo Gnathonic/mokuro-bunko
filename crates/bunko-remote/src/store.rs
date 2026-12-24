@@ -76,8 +76,8 @@ use crate::outbox::{Failpoint, Gate, Op, OpSummary};
 use crate::series_queue::{SeriesQueueSink, SeriesQueueSource, SeriesQueueTiming};
 use crate::state::StateDb;
 use crate::status::{
-    DEFAULT_TTL, Fence, Lease, LeaseConfig, LeaseEvent, LeaseHandle, LeaseRecord, LeaseStore,
-    MEGA_TTL, SqliteLeaseStore,
+    DEFAULT_TTL, Fence, Lease, LeaseConfig, LeaseEvent, LeaseFault, LeaseHandle, LeaseRecord,
+    LeaseStore, MEGA_TTL, SqliteLeaseStore,
 };
 
 thread_local! {
@@ -1529,17 +1529,58 @@ impl<B: Backend> RemoteStore<B> {
 
     /// Why new OCR work waits though the store is reachable (the scheduler's hold
     /// reason): the disk is under the free-space floor and evicting the spool and the
-    /// blobs could not lift it (`storage-disk-low`), or Deferred writes waiting in the
-    /// outbox exceed `outbox_hold_mb` (`storage-outbox-full`). Evicts nothing (the
+    /// blobs could not lift it (`storage-disk-low`), another Bunko holds the library,
+    /// whatever the change feed's state (`storage-lease`), the library did not take this
+    /// Bunko's marker, so no result could land ([`Self::claim_refused`],
+    /// `storage-not-writable`), its markers could not be read ([`Self::claim_unread`],
+    /// `storage-offline`), or Deferred writes waiting in the outbox exceed
+    /// `outbox_hold_mb` (`storage-outbox-full`). Evicts nothing (the
     /// floor acts when the store writes: a claim's spool does). Checked on every
     /// scheduler tick, so claims resume within a second of space returning.
     pub fn claims_held(&self) -> Option<&'static str> {
         if !self.core.room.could_clear_floor() {
             Some("storage-disk-low")
+        } else if matches!(
+            self.lease.get().map(LeaseHandle::event),
+            Some(LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. })
+        ) {
+            Some("storage-lease")
+        } else if self.claim_refused().is_some() {
+            Some("storage-not-writable")
+        } else if self.claim_unread().is_some() {
+            Some("storage-offline")
         } else if self.outbox_bytes() > self.core.budgets.outbox_hold {
             Some("storage-outbox-full")
         } else {
             None
+        }
+    }
+
+    /// The error the library gave this Bunko's marker, while nothing may be written
+    /// because of it: the last claim (or heartbeat, once its lease ran out) was not
+    /// taken, whoever held the library before. The lease tries again by itself. A claim
+    /// that failed on a lost sign-in or a throttle does not count: the store's health
+    /// says so while it lasts. Nor does a library this Bunko releases.
+    pub fn claim_refused(&self) -> Option<String> {
+        self.claim_failed(LeaseFault::NotWritten)
+    }
+
+    /// The error of the last look at the library's markers, while nothing may be written
+    /// because of it: whether another Bunko uses the library is not known. The lease
+    /// looks again by itself.
+    pub fn claim_unread(&self) -> Option<String> {
+        self.claim_failed(LeaseFault::NotRead)
+    }
+
+    fn claim_failed(&self, by: LeaseFault) -> Option<String> {
+        let lease = self.lease.get()?;
+        match lease.event() {
+            LeaseEvent::HeartbeatFailed { error, fault }
+                if fault == by && !self.core.fence_open() && !lease.fence().is_shut() =>
+            {
+                Some(error)
+            }
+            _ => None,
         }
     }
 

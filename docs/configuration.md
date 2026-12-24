@@ -276,6 +276,35 @@ All the numbers must be above 0. Passwords and tokens are never kept in
 `storage.library` keys are set in the file or with
 `mokuro-bunko config set storage.library.<key> <value>`.
 
+#### Folders Bunko may not write to
+
+Bunko's account should be able to write to the whole library. On WebDAV and OneDrive,
+one folder that refuses it does not stop the rest: what Bunko made for that folder waits
+on this machine and is tried again at least every five minutes. After three refusals the
+storage status says how many files wait and names the first one, with the storage's last
+answer. Tries made while the storage is offline do not count toward the three. If the
+account cannot write to the library at all, new OCR work waits (the queue says
+`storage-not-writable`). Known limits:
+
+- `catalog.json`, the list of all series, stays as it is until the folder takes writes,
+  also for series in other folders. The folder's own `series.json` does too.
+- The waiting files count toward `outbox_hold_mb`. A few hundred of them can keep newer
+  results for other folders waiting for a long time.
+- A new OCR result that must replace an outdated sidecar there does not wait: it is thrown
+  away, and Bunko reads the volume again after a pause that grows to an hour, then six
+  hours, a day and a week. Once the folder takes writes, **Retry failed volumes** in the
+  admin panel starts these volumes at once.
+- A merge of two spellings of one series that needs a change in such a folder waits, and
+  the merges after it wait too. Until the folder takes writes, neither spelling takes
+  uploads or OCR, also where one of the two can be written to. The storage status shows
+  that merge as "in progress" under **Recent merges**; its list of problems does not name
+  it.
+- If the account may not even list the folder, Bunko cannot follow changes in the library:
+  the status says the storage cannot be reached, and new OCR work waits. On WebDAV, the
+  log says which folder it is.
+
+Give the account write access, or move the folder out of the library.
+
 #### Signing in to Google Drive or OneDrive
 
 The setup wizard, the admin panel's Library overview and

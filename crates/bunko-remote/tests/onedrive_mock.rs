@@ -991,8 +991,9 @@ async fn errors_map_to_backend_errors() {
     assert!(matches!(e.be.stat(&l.v1).await, Err(BErr::Transient(_))));
     e.mock.fault(None, &path, 500, "generalException");
     assert!(matches!(e.be.stat(&l.v1).await, Err(BErr::Transient(_))));
+    // One item refused (`a_refused_item_is_not_a_lost_sign_in`).
     e.mock.fault(None, &path, 403, "accessDenied");
-    assert_eq!(e.be.stat(&l.v1).await, Err(BErr::AuthRevoked));
+    assert!(matches!(e.be.stat(&l.v1).await, Err(BErr::Transient(_))));
     e.mock.fault(None, &path, 423, "resourceLocked");
     assert!(matches!(
         e.be.update(&l.v1, None, Some("z"), None).await,
@@ -1015,6 +1016,80 @@ async fn errors_map_to_backend_errors() {
     assert_eq!(e.be.stat("missing").await, Ok(None));
     // Everything still works afterwards.
     assert!(e.be.stat(&l.v1).await.unwrap().is_some());
+}
+
+/// `accessDenied` is about the item ("the caller doesn't have permission to perform the
+/// action"); a sign-in that is gone answers 401. So it means a lost sign-in only when the
+/// drive's root refuses too, and a fault during that look says neither.
+#[tokio::test]
+async fn a_refused_item_is_not_a_lost_sign_in() {
+    let e = env().await;
+    let l = library(&e.mock);
+    const DRIVE_ROOT: &str = "/me/drive/root";
+    let refuse = |method, path: &str| e.mock.fault(Some(method), path, 403, "accessDenied");
+    let item = format!("/me/drive/items/{}", l.v1m);
+    let refused_here = |r: Result<(), BErr>, what: &str| match r {
+        Err(BErr::Transient(m)) if m.contains("accessDenied") => {}
+        r => panic!("{what}: {r:?}"),
+    };
+
+    refuse("PUT", ":/new.webp:/content");
+    let looks = e.mock.count("GET", DRIVE_ROOT);
+    let r = new_file(&e.be, &l.a, "new.webp", b"x").await;
+    refused_here(r.map(drop), "a new file");
+    assert_eq!(e.mock.count("GET", DRIVE_ROOT), looks + 1, "one look");
+    let s = src(b"{\"n\":1}");
+    refuse("POST", "createUploadSession");
+    let to = UploadTarget::Replace {
+        pid: &l.v1m,
+        if_cver: None,
+    };
+    let r = e.be.upload(to, s.source(), &mut op()).await;
+    refused_here(r.map(drop), "a replace");
+    refuse("PUT", &item);
+    let r = e.be.overwrite(&l.v1m, None, s.source(), &mut op()).await;
+    refused_here(r.map(drop), "an overwrite");
+    refuse("DELETE", &item);
+    refused_here(e.be.trash(&l.v1m, None).await, "a delete");
+    refuse("POST", "/permanentDelete");
+    refused_here(e.be.delete_permanent(&l.v1m).await, "a permanent delete");
+    refuse("PATCH", &item);
+    let r = e.be.update(&l.v1m, None, Some("z.mokuro"), None).await;
+    refused_here(r.map(drop), "a rename");
+    refuse("POST", "/children");
+    let r = e.be.mkdir(&l.a, "d", &op()).await;
+    refused_here(r.map(drop), "a new folder");
+    assert!(e.be.stat(&l.v1m).await.unwrap().is_some());
+
+    // The root refuses as well: the sign-in is gone.
+    refuse("DELETE", &item);
+    refuse("GET", DRIVE_ROOT);
+    assert_eq!(e.be.trash(&l.v1m, None).await, Err(BErr::AuthRevoked));
+    // So it is when the look finds the token refused (twice: it is refreshed once).
+    refuse("DELETE", &item);
+    e.mock
+        .fault(Some("GET"), DRIVE_ROOT, 401, "unauthenticated");
+    e.mock
+        .fault(Some("GET"), DRIVE_ROOT, 401, "unauthenticated");
+    assert_eq!(e.be.trash(&l.v1m, None).await, Err(BErr::AuthRevoked));
+    // A fault during the look is neither; a throttle is heeded.
+    refuse("DELETE", &item);
+    e.mock
+        .fault(Some("GET"), DRIVE_ROOT, 500, "generalException");
+    refused_here(e.be.trash(&l.v1m, None).await, "a fault during the look");
+    refuse("DELETE", &item);
+    e.mock.fault_ra(
+        Some("GET"),
+        DRIVE_ROOT,
+        429,
+        "activityLimitReached",
+        Some(7),
+    );
+    assert_eq!(
+        e.be.trash(&l.v1m, None).await,
+        Err(BErr::Throttled(Some(Duration::from_secs(7))))
+    );
+    assert!(e.be.stat(&l.v1m).await.unwrap().is_some());
 }
 
 #[tokio::test]

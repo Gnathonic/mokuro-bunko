@@ -614,9 +614,13 @@ fn hhmm(t: std::time::SystemTime) -> String {
     format!("{:02}:{:02} UTC", t.hour(), t.minute())
 }
 
+/// A waiting write that failed this often while the library answered is a problem to show.
+const REFUSED_AFTER: u32 = 3;
+
 /// The store's `problems[]` (§11): kinds `storage-auth`, `storage-offline`,
 /// `storage-throttled`, `storage-full`, `storage-transfer-quota`, `storage-conflict`,
-/// `storage-lease`. Each `{kind, severity, text, hint}`.
+/// `storage-lease`, `storage-not-writable`, `storage-refused`. Each
+/// `{kind, severity, text, hint}`.
 pub fn storage_problems(
     h: &StoreHandle,
     health: &Health,
@@ -731,6 +735,54 @@ pub fn storage_problems(
             Some("Check the folder, then apply the removals in Storage.".into()),
         ),
         _ => {}
+    }
+    // The library answers, and still something of Bunko's cannot go on.
+    let answers = matches!(
+        health,
+        Health::Online | Health::Syncing { .. } | Health::Suspect
+    );
+    if let Some(store) = h.store.as_ref().filter(|_| answers) {
+        if let Some(error) = store.claim_refused() {
+            push(
+                "storage-not-writable",
+                "fail",
+                "Bunko cannot write to this library: new OCR work waits".into(),
+                Some(format!(
+                    "Bunko keeps trying. If this stays, its account needs write access to the library folder. The last answer: {error}"
+                )),
+            );
+        }
+        if let Some(error) = store.claim_unread() {
+            push(
+                "storage-offline",
+                "warn",
+                "Bunko could not check whether another Bunko uses this library: new OCR work waits"
+                    .into(),
+                Some(format!(
+                    "Bunko tries again by itself. The last answer: {error}"
+                )),
+            );
+        }
+        let refused: Vec<_> = store
+            .outbox()
+            .into_iter()
+            .filter(|o| matches!(o.state, "PREFLIGHT" | "UPLOADING") && o.attempts >= REFUSED_AFTER)
+            .collect();
+        if let Some(first) = refused.first() {
+            push(
+                "storage-refused",
+                "warn",
+                format!(
+                    "The library does not take {} of Bunko's files ({}): they wait and are tried again",
+                    refused.len(),
+                    first.dest
+                ),
+                Some(format!(
+                    "Bunko's account needs write access to the folder, and the storage needs room. The last answer: {}",
+                    first.last_error.as_deref().unwrap_or("none")
+                )),
+            );
+        }
     }
     // The disk under Bunko's own data (its caches, index and outbox), not the
     // provider's storage.

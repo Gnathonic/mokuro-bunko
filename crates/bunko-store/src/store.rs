@@ -259,8 +259,11 @@ pub trait LibraryStore: Send + Sync + 'static {
         false
     }
     /// Why a remote store that is reachable still wants no new OCR work claimed: its
-    /// outbox holds more than its hold (`storage-outbox-full`), or its disk is under
-    /// the free-space floor with nothing left to evict (`storage-disk-low`). Running
+    /// outbox holds more than its hold (`storage-outbox-full`), its disk is under the
+    /// free-space floor with nothing left to evict (`storage-disk-low`), another Bunko
+    /// holds the library (`storage-lease`), or this one's claim failed: its marker was not
+    /// taken (`storage-not-writable`), or who holds the library could not be read
+    /// (`storage-offline`). Running
     /// work finishes either way. Default: none.
     fn claims_held(&self) -> Option<&'static str> {
         None

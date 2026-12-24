@@ -240,6 +240,8 @@ struct State {
     /// A misbehaving provider: `list_all` leaves these nodes and what is below them
     /// out, and still answers `Ok`.
     unlisted: HashSet<Pid>,
+    /// Writes to these nodes and to what is directly in them are refused.
+    refusing: HashSet<Pid>,
 }
 
 /// The in-memory provider.
@@ -538,6 +540,20 @@ impl FakeBackend {
     pub fn leave_out_of_listings(&self, paths: &[&str]) {
         let mut st = self.state.lock();
         st.unlisted = paths
+            .iter()
+            .map(|p| {
+                st.resolve(&self.profile, p)
+                    .unwrap_or_else(|| panic!("no node at {p}"))
+            })
+            .collect();
+    }
+
+    /// Uploads and deletes of the nodes at `paths`, and of anything directly in them, are
+    /// refused the way a driver answers for one folder the account may not write to; reads
+    /// go on. An empty `paths` ends it.
+    pub fn refuse_writes_in(&self, paths: &[&str]) {
+        let mut st = self.state.lock();
+        st.refusing = paths
             .iter()
             .map(|p| {
                 st.resolve(&self.profile, p)
@@ -1050,6 +1066,15 @@ impl State {
 
     fn live(&self, pid: &str) -> Option<&FNode> {
         self.nodes.get(pid).filter(|n| !n.trashed)
+    }
+
+    /// [`FakeBackend::refuse_writes_in`]: may `pid`, or something new in it, be written?
+    fn may_write(&self, pid: &str) -> Result<(), BErr> {
+        let parent = self.nodes.get(pid).and_then(|n| n.parent.as_deref());
+        if self.refusing.contains(pid) || parent.is_some_and(|p| self.refusing.contains(p)) {
+            return Err(BErr::Transient("refused here (403)".into()));
+        }
+        Ok(())
     }
 
     fn live_dir(&self, pid: &str) -> Result<(), BErr> {
@@ -1735,6 +1760,10 @@ impl Backend for FakeBackend {
                 st.mangle_uploads -= 1;
                 data = data.slice(..data.len() - 1);
             }
+            st.may_write(match &to {
+                UploadTarget::New { parent, .. } => parent,
+                UploadTarget::Replace { pid, .. } => pid,
+            })?;
             let pid = match to {
                 UploadTarget::New { parent, name } => {
                     st.live_dir(parent)?;
@@ -1859,6 +1888,7 @@ impl Backend for FakeBackend {
         self.enter(FakeOp::Trash).await?;
         self.mutate(FakeOp::Trash, |st, prof, _now| {
             st.live(pid).ok_or(BErr::NotFound)?;
+            st.may_write(pid)?;
             st.check_cas(prof, pid, if_cver)?;
             st.trash(prof, pid);
             st.trashed_log.push(pid.to_string());
@@ -1872,6 +1902,7 @@ impl Backend for FakeBackend {
             if !st.nodes.contains_key(pid) {
                 return Err(BErr::NotFound);
             }
+            st.may_write(pid)?;
             st.remove_subtree(pid);
             st.deleted_log.push(pid.to_string());
             Ok(())

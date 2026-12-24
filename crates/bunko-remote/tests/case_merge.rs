@@ -505,6 +505,33 @@ fn an_identical_copy_in_the_loser_goes_to_the_trash() {
     }
 }
 
+/// A step in a folder that refuses writes: the merge stays open under the recent merges,
+/// with no conflict, and ends once the folder takes writes.
+#[test]
+fn a_merge_that_waits_for_a_refusing_folder_stays_open() {
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[
+            ("Kingdom/Vol 1.cbz", b"same"),
+            ("kingdom/Vol 1.cbz", b"same"),
+        ],
+    );
+    t.steady();
+    t.fake.refuse_writes_in(&[&format!("{FOLDER}/kingdom")]);
+    t.policy();
+    wait_until("the step to be tried again", || {
+        t.fake.calls(FakeOp::Trash) >= 3
+    });
+    let merges = t.s().recent_merges();
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(merges[0].state, "open", "{merges:?}");
+    assert!(t.blocked().is_empty());
+    assert_eq!(t.names("kingdom"), ["Vol 1.cbz"]);
+    t.fake.refuse_writes_in(&[]);
+    t.wait_merges(1);
+    assert!(t.at("kingdom").is_none());
+}
+
 #[test]
 fn a_different_copy_blocks_its_group_and_keeps_the_loser() {
     for (name, make) in profiles() {

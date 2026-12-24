@@ -1176,6 +1176,9 @@ impl SeriesQueueSink {
                             }
                         }
                         Err(e) => {
+                            // Marked anew at the next look, so that it never ages past
+                            // the files a series needs.
+                            st.backlog.unmark(&task);
                             tracing::info!("series queue: an expired file stays for now: {e}")
                         }
                     }
@@ -1192,6 +1195,8 @@ impl SeriesQueueSink {
                             self.st.lock().backlog.unmark(&task);
                         }
                         Err(e) => {
+                            // As for an expired file: marked anew at the next look.
+                            self.st.lock().backlog.unmark(&task);
                             tracing::info!(%path, "series queue: a stray queue file stays for now: {e}")
                         }
                     }

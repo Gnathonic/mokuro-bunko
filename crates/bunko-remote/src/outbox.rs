@@ -43,7 +43,7 @@
 //! node and trashes anything that is not a proven own version (D16).
 //!
 //! Retries back off exponentially with jitter (`Retry-After` honoured); attempts
-//! count only while the feed is steady. FAILED is for permanent errors only
+//! count only while the provider answers, the pause grows either way. FAILED is for permanent errors only
 //! (invalid name, too large, unsupported, fatal): the op keeps its bytes and records
 //! a `failed-op` conflict. An op whose staged bytes are gone can never be sent: a
 //! Status file's is dropped (its writer writes it again), any other is a `lost-write`
@@ -252,6 +252,9 @@ pub(crate) struct Op {
     pub reconcile_only: bool,
     /// Not persisted: overwrites of foreign versions so far.
     pub overwrites: u32,
+    /// Not persisted: tries in a row while the feed failed. They do not count as
+    /// `attempts`, and the pause between two of them grows with them.
+    pub offline_tries: u32,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
     pub group: Option<String>,
@@ -290,6 +293,7 @@ impl Op {
             created_at: now_ms(),
             reconcile_only: false,
             overwrites: 0,
+            offline_tries: 0,
             group: None,
             extra: None,
         }
@@ -514,6 +518,17 @@ fn rebase_pid(pid: &str, old: &str, new: &str) -> Option<String> {
 
 // ---- persistence ------------------------------------------------------------------
 
+/// The pause before an op's next try: up to five minutes by its counted `attempts`. Tries
+/// made while the feed failed add up to a minute, so that a write does not wait long once
+/// an outage ends; they never make the pause shorter.
+fn pause(base: Duration, attempts: u32, offline_tries: u32) -> Duration {
+    let grown = |n: u32, most: u64| {
+        base.saturating_mul(2u32.pow(n.min(10)))
+            .min(Duration::from_secs(most))
+    };
+    grown(attempts, 300).max(grown(attempts.saturating_add(offline_tries), 60))
+}
+
 impl<B: Backend> Core<B> {
     /// The shared side of the commit window ([`Core::commit_gate`]): taken just
     /// before a provider call that changes a node, held through its COMMITTED
@@ -683,6 +698,7 @@ impl<B: Backend> Core<B> {
                         created_at: created,
                         reconcile_only: false,
                         overwrites: 0,
+                        offline_tries: 0,
                         group,
                         extra,
                     });
@@ -872,9 +888,13 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    /// The feed is steady (retries count only then, §5.7 Retries).
-    fn online(&self) -> bool {
-        self.feed.state() == EngineState::Steady && self.gov.health().is_none()
+    /// The provider answers (retries count only then, §5.7 Retries). While removals wait
+    /// for the admin, or the library is listed again, writes are sent all the same.
+    fn answers(&self) -> bool {
+        matches!(
+            self.feed.state(),
+            EngineState::Steady | EngineState::Suspect { .. } | EngineState::FullSync { .. }
+        ) && self.gov.health().is_none()
     }
 
     /// Bytes of Deferred writes still owed to the provider (§5.11 outbox limits).
@@ -1060,8 +1080,15 @@ impl<B: Backend> Core<B> {
             self.finish(&mut op, OpState::Discarded);
             return Err(self.fence_refusal());
         }
+        // A status file's delete gets one try: its sink looks again next window, and the
+        // op lock is not held through the back-off of one after another that is refused.
+        let tries = if op.origin == Origin::Status {
+            1
+        } else {
+            SYNC_ATTEMPTS
+        };
         let mut last = String::new();
-        for attempt in 0..SYNC_ATTEMPTS {
+        for attempt in 0..tries {
             match self.drive(&mut op).await? {
                 Step::Done(p) => return Ok(p),
                 Step::Gave(e) => return Err(e),
@@ -1077,6 +1104,9 @@ impl<B: Backend> Core<B> {
                 }
                 Step::Retry(msg, after) => {
                     last = msg;
+                    if attempt + 1 == tries {
+                        break;
+                    }
                     let d = after
                         .unwrap_or(self.retry_base * 2u32.pow(attempt))
                         .min(Duration::from_secs(5));
@@ -1132,13 +1162,14 @@ impl<B: Backend> Core<B> {
     }
 
     fn retry(&self, op: &mut Op, msg: String, after: Option<Duration>) -> Step {
-        if self.online() {
+        if self.answers() {
             op.attempts += 1;
+            op.offline_tries = 0;
+        } else if self.gov.health().is_none() {
+            // The governor's own pauses (a throttle, a full storage) time the others.
+            op.offline_tries = op.offline_tries.saturating_add(1);
         }
-        let exp = self
-            .retry_base
-            .saturating_mul(2u32.saturating_pow(op.attempts.min(10)))
-            .min(Duration::from_secs(300));
+        let exp = pause(self.retry_base, op.attempts, op.offline_tries);
         let jitter = Duration::from_millis(
             crate::names::version_salt(&op.op_id(), &op.attempts.to_string()) % 250,
         );
@@ -1153,13 +1184,20 @@ impl<B: Backend> Core<B> {
         Step::Retry(msg, after)
     }
 
-    /// The op fails for good, its bytes kept. Not while the store closes: its runtime
-    /// cancels the tasks a write waits for (hashing or reading the staged file, the
-    /// credentials), and that error says nothing about the write. It stays as it was
-    /// saved, and the next start sends it.
+    /// The op fails for good, its bytes kept: FAILED, with a `failed-op` conflict.
+    /// Not while the store closes: its runtime cancels the tasks a write waits for
+    /// (hashing or reading the staged file, the credentials), and that error says
+    /// nothing about the write. It stays as it was saved, and the next start sends it.
+    ///
+    /// A status file's delete is dropped instead, as in [`Self::bytes_lost`]: its sink
+    /// tries again at its next look, and would leave a FAILED op and a conflict each time.
     fn give_up(&self, op: &mut Op, msg: String) -> Step {
         if self.closing.load(Ordering::Acquire) {
             return Step::Blocked;
+        }
+        if op.origin == Origin::Status && matches!(op.kind, OpKind::Trash | OpKind::Delete) {
+            self.finish(op, OpState::Discarded);
+            return Step::Gave(io::Error::other(msg));
         }
         tracing::warn!(op = op.id, dest = %op.dest, "outbox op failed: {msg}");
         op.last_error = Some(msg.clone());
@@ -2547,6 +2585,21 @@ impl<B: Backend> Core<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tries made while the feed failed make the pause grow to a minute, and never cut
+    /// short the one the counted tries give.
+    #[test]
+    fn the_pause_grows_with_counted_and_with_offline_tries() {
+        let secs = |attempts, offline| pause(Duration::from_secs(1), attempts, offline).as_secs();
+        assert_eq!(
+            [1, 2, 5, 8, 9, 40].map(|n| secs(n, 0)),
+            [2, 4, 32, 256, 300, 300]
+        );
+        assert_eq!([1, 2, 5, 6, 40].map(|n| secs(0, n)), [2, 4, 32, 60, 60]);
+        assert_eq!(secs(2, 2), 16);
+        assert_eq!(secs(8, 3), 256);
+        assert_eq!(secs(u32::MAX, u32::MAX), 300);
+    }
 
     /// Only a Status write of the root queue file is a pre-release's (dropped at
     /// startup): not a deletion of it (the series-file sink's leftover rule), not

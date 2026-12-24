@@ -322,8 +322,9 @@ enum Install<'a> {
 
 /// Why a swap did not happen: its text, and whether the library's cloud store refused
 /// the write for now ([`super::collect::refused_now`]: this Bunko is still claiming the
-/// library, another one holds it, the provider is out). A refusal is not the volume's
-/// failure: its job waits and runs again.
+/// library, another one holds it, the provider is out). Such a refusal is not the volume's
+/// failure: its job waits and runs again. One file refused by a store that works is
+/// ([`super::collect::refused_there`]).
 #[derive(Debug)]
 struct SwapError {
     text: String,
@@ -618,7 +619,9 @@ impl Upgrade {
         if let Err(e) = super::collect::move_into_place(result, &plain, &intent) {
             let what = format!("could not install {}: {e}", plain.display());
             return Err(
-                if bunko_store::store_for(&plain).is_some_and(|s| s.caps().remote) {
+                if bunko_store::store_for(&plain).is_some_and(|s| s.caps().remote)
+                    && !super::collect::refused_there(&plain, &e)
+                {
                     Outcome::Held(what)
                 } else {
                     Outcome::Failed(what)
@@ -1194,6 +1197,7 @@ impl Upgrade {
         };
         installed.map_err(|e| SwapError {
             refused: super::collect::refused_now(&e)
+                && !super::collect::refused_there(bare, &e)
                 && bunko_store::store_for(bare).is_some_and(|s| s.caps().remote),
             text: format!("could not install {}: {e}", bare.display()),
             edited: false,
