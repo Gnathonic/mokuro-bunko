@@ -47,6 +47,8 @@ pub mod names;
 #[cfg(feature = "onedrive")]
 pub mod onedrive;
 pub mod outbox;
+#[cfg(any(feature = "mega", feature = "webdav"))]
+mod ready;
 pub mod room;
 pub mod series_queue;
 pub mod state;

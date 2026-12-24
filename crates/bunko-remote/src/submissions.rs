@@ -182,7 +182,7 @@ impl<B: Backend> Core<B> {
                     &tx,
                     n,
                     idx.generation(),
-                    self.caps.mtime_granularity_ns,
+                    self.caps().mtime_granularity_ns,
                 )?);
                 tx.commit()?;
                 Ok(cleared)

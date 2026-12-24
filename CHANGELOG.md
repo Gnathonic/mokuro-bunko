@@ -344,6 +344,13 @@
   sent soon after, not only at the next start.
 - **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
   is replaced in place.** An upload over it leaves one file of that name.
+- **Bunko can start while the WebDAV server or MEGA cannot be reached.** The library is
+  shown as Bunko last saw it, the storage status says that the storage cannot be reached
+  and gives the last error, and Bunko keeps trying. Once the storage answers, the library
+  is current again without a restart. The start waits up to 10 seconds for the storage
+  before the web pages open. A password the WebDAV server refuses is still named as the
+  problem and is not tried again: connect the library again with the right one. The same
+  goes for a MEGA session that has ended.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

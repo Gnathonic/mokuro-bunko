@@ -1495,7 +1495,7 @@ impl<B: Backend> Core<B> {
                 None => return Err(BErr::NotFound),
                 Some(n) if n.trashed => return Ok(false),
                 // Asked for a file Bunko wrote: a folder has its path by now.
-                Some(n) if n.is_dir && self.caps.path_ids => {
+                Some(n) if n.is_dir && self.caps().path_ids => {
                     return Err(BErr::PreconditionFailed);
                 }
                 Some(n) if !n.is_dir && self.state.is_own_proven(pid, &n.cver) => {
@@ -1504,7 +1504,7 @@ impl<B: Backend> Core<B> {
                 }
                 Some(n) => {
                     tracing::info!(pid, "not Bunko's proven version: trashed, not deleted");
-                    let cas = (self.caps.cas_overwrite && !n.is_dir).then_some(n.cver);
+                    let cas = (self.caps().cas_overwrite && !n.is_dir).then_some(n.cver);
                     return self
                         .backend
                         .trash(pid, cas.as_deref().or(if_cver))
@@ -1550,7 +1550,7 @@ impl<B: Backend> Core<B> {
                 at += 1;
             }
         }
-        if !bare && !self.caps.trash_is_final {
+        if !bare && !self.caps().trash_is_final {
             return Ok(false);
         }
         // What the answers about the folders above showed.
@@ -1671,7 +1671,7 @@ impl<B: Backend> Core<B> {
         // queued for (deleted and recreated while Bunko was down, say): never land
         // in a stranger's folder. Path-id providers cannot tell, and their pids
         // follow renames, so this holds for opaque ids only.
-        if !self.caps.path_ids
+        if !self.caps().path_ids
             && let Some(was) = &op.parent_pid
             && *was != parent
         {
@@ -1830,7 +1830,7 @@ impl<B: Backend> Core<B> {
         let sha = digest.sha256;
         let if_cver = target
             .as_ref()
-            .filter(|_| self.caps.cas_overwrite)
+            .filter(|_| self.caps().cas_overwrite)
             .map(|n| n.cver.clone());
         let to = match &target {
             None => UploadTarget::New {
@@ -1867,7 +1867,7 @@ impl<B: Backend> Core<B> {
                 let step = self.commit_put(op, node.clone(), &parent)?;
                 if let Some(old) = &target
                     && old.pid != node.pid
-                    && !self.caps.atomic_replace
+                    && !self.caps().atomic_replace
                 {
                     self.supersede(op, old).await;
                 }
@@ -2017,7 +2017,7 @@ impl<B: Backend> Core<B> {
         op.target_pid = Some(known.pid.clone());
         let _ = self.save_op(op);
         self.fail_at("UPLOADING")?;
-        let if_cver = self.caps.cas_overwrite.then(|| known.cver.clone());
+        let if_cver = self.caps().cas_overwrite.then(|| known.cver.clone());
         let mut ctx = OpCtx {
             op_id: op.op_id(),
             resume: None,
@@ -2064,7 +2064,7 @@ impl<B: Backend> Core<B> {
                     return Ok(Some(Some(self.corrupt_upload(op, node, false).await)));
                 }
                 let step = self.commit_put(op, node.clone(), parent)?;
-                if node.pid != known.pid && !self.caps.atomic_replace {
+                if node.pid != known.pid && !self.caps().atomic_replace {
                     self.supersede(op, &known).await;
                 }
                 Ok(Some(Some(step)))
@@ -2132,8 +2132,12 @@ impl<B: Backend> Core<B> {
         let rel = {
             let idx = self.index.lock();
             let r = idx.begin().and_then(|tx| {
-                let ch =
-                    idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
+                let ch = idx.upsert(
+                    &tx,
+                    &node,
+                    idx.generation(),
+                    self.caps().mtime_granularity_ns,
+                )?;
                 tx.commit()?;
                 Ok(ch)
             });
@@ -2300,13 +2304,17 @@ impl<B: Backend> Core<B> {
             let idx = self.index.lock();
             idx.begin()
                 .and_then(|tx| {
-                    if own && self.caps.path_ids {
+                    if own && self.caps().path_ids {
                         // It is empty: what the index still knows below its path was in an
                         // earlier folder.
                         idx.forget_below(&tx, &node.pid)?;
                     }
-                    let ch =
-                        idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
+                    let ch = idx.upsert(
+                        &tx,
+                        &node,
+                        idx.generation(),
+                        self.caps().mtime_granularity_ns,
+                    )?;
                     tx.commit()?;
                     Ok(ch)
                 })
@@ -2385,7 +2393,7 @@ impl<B: Backend> Core<B> {
             self.feed.own_write(&node.pid, node.is_dir);
         }
         let name = nfc(&node.name_raw);
-        let rebased = self.caps.path_ids && node.pid != old_pid;
+        let rebased = self.caps().path_ids && node.pid != old_pid;
         if rebased {
             let _ = self.state.ledger_rebase(old_pid, &node.pid);
         }
@@ -2412,8 +2420,12 @@ impl<B: Backend> Core<B> {
                 if rebased {
                     idx.rebase_pids(&tx, old_pid, &node.pid)?;
                 }
-                let ch =
-                    idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
+                let ch = idx.upsert(
+                    &tx,
+                    &node,
+                    idx.generation(),
+                    self.caps().mtime_granularity_ns,
+                )?;
                 tx.commit()?;
                 Ok(ch)
             });
@@ -2492,7 +2504,7 @@ impl<B: Backend> Core<B> {
         // be gone by now, and another one have its path, also one of the other kind, which
         // the feed can have brought into the index by then.
         let kind = match &node {
-            Some(n) if !self.caps.path_ids || n.is_dir && self.caps.trash_is_final => {
+            Some(n) if !self.caps().path_ids || n.is_dir && self.caps().trash_is_final => {
                 Some(n.is_dir)
             }
             _ => match self.backend.stat(&pid).await {
@@ -2501,7 +2513,7 @@ impl<B: Backend> Core<B> {
                 Err(e) => return Ok(self.on_error(op, e, None).await),
             },
         };
-        if self.caps.path_ids && kind.is_some_and(|folder| folder != op.folder) {
+        if self.caps().path_ids && kind.is_some_and(|folder| folder != op.folder) {
             return Ok(Some(self.leave_other_kind(op)));
         }
         let folder = kind == Some(true);
@@ -2524,12 +2536,12 @@ impl<B: Backend> Core<B> {
         self.fail_at("UPLOADING")?;
         let if_cver = node
             .as_ref()
-            .filter(|n| self.caps.cas_overwrite && !n.is_dir)
+            .filter(|n| self.caps().cas_overwrite && !n.is_dir)
             .map(|n| n.cver.clone());
         let window = self.commit_window().await;
         // The feed can have had the gate until now.
         let now = self.index.lock().node(&pid);
-        if self.caps.path_ids && now.is_some_and(|n| n.is_dir != op.folder) {
+        if self.caps().path_ids && now.is_some_and(|n| n.is_dir != op.folder) {
             drop(window);
             return Ok(Some(self.leave_other_kind(op)));
         }
@@ -2584,7 +2596,7 @@ impl<B: Backend> Core<B> {
         } else {
             let _ = self.state.ledger_trash(pid);
         }
-        if self.caps.path_ids {
+        if self.caps().path_ids {
             let _ = self.state.ledger_forget_below(pid);
             self.backend.removed(pid);
         }
@@ -2611,7 +2623,7 @@ impl<B: Backend> Core<B> {
                 path: self.abs(&op.dest),
                 is_dir,
             });
-            if self.caps.path_ids && op.group.is_none() && (is_dir || op.folder) {
+            if self.caps().path_ids && op.group.is_none() && (is_dir || op.folder) {
                 self.end_writes_under(&op.dest);
             }
         }
