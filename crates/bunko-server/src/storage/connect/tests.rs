@@ -1270,6 +1270,7 @@ async fn the_check_reports_another_bunkos_lease() {
         dedup: false,
         curated: false,
         took_over_from: None,
+        sidecar_rule: 2,
         per_user_files: vec![],
         series_queue: None,
     };
@@ -1312,6 +1313,7 @@ fn pairings_and_providers_read_well() {
     ));
     assert!(!is_webview("Mozilla/5.0 (X11; Linux x86_64)"));
     assert!(is_volume(b"Vol 1.CBZ"));
+    assert!(is_volume("Vol 1.cb\u{200B}z".as_bytes()));
     assert!(!is_volume(b"Vol 1.mokuro"));
     let mut r = CheckReport {
         folder: "mokuro-reader".into(),

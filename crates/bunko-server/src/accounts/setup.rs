@@ -676,7 +676,7 @@ fn gate_of(deps: &AccountsDeps, client: &Client, parts: &Parts) -> Gate {
 }
 
 /// Blocking `needs_setup`; a DB failure answers 500.
-async fn needs_setup(deps: &AccountsDeps) -> Result<bool, Response> {
+pub(super) async fn needs_setup(deps: &AccountsDeps) -> Result<bool, Response> {
     let (flag, db) = (deps.setup.clone(), deps.db.clone());
     match blocking(move || flag.needs_setup(&db)).await? {
         Ok(v) => Ok(v),
@@ -1210,12 +1210,25 @@ async fn complete(
             _ => c.server.serve_readers,
         }
     };
+    // What the next start has if this setup cannot save: the file as it is, with the
+    // environment's variables (None: it cannot be read). The running configuration may
+    // hold the answers of an attempt whose browser went away.
+    let on_file = match d.core.config_path.clone() {
+        Some(path) => blocking(move || bunko_core::config::load_config(Some(&path)))
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => Some(d.core.config.read().clone()),
+    };
+    let kept = |same: &dyn Fn(&bunko_core::Config) -> bool| on_file.as_ref().is_some_and(same);
     // The simple setup from this computer: the server listens on this computer only
     // from its restart (None: it already does, or it stays as it is).
+    let local_host = |c: &bunko_core::Config| super::local::loopback_host(&c.server.host);
     let listen = (purpose == Purpose::Simple
         && !client.in_app
         && simple_access(&d, &client, &parts.headers).is_ok()
-        && !super::local::loopback_host(&d.core.config.read().server.host))
+        && !(local_host(&d.core.config.read())
+            && (d.setup_env.listen_pinned_by.is_some() || kept(&local_host))))
     .then(|| super::local::loopback_for(&parts.headers));
     // The simple setup: nobody registers.
     let mode = match purpose {
@@ -1282,7 +1295,7 @@ async fn complete(
     } else {
         None
     };
-    let applied = {
+    let mut applied = {
         let mut c = d.core.config.write();
         if let Some(mode) = mode {
             c.registration.mode = mode.to_string();
@@ -1318,18 +1331,41 @@ async fn complete(
         }
     };
     if let Err(e) = save(d.core.clone()).await {
-        if listen.is_some() || app_simple {
+        // Answers the next start would not have. An answer the environment gives is kept
+        // whatever the file says.
+        let mode_lost = mode.is_some_and(|m| !kept(&|c| c.registration.mode == m))
+            && env_pin("MOKURO_REGISTRATION_MODE").is_none();
+        let readers_lost = !kept(&|c| c.server.serve_readers == readers);
+        let others_lost = listen.is_some() || app_simple || applied.ssl || applied.dyndns;
+        if mode_lost || readers_lost || others_lost {
             *d.core.config.write() = before;
             warn!("setup: could not save the config: {e}");
+            // A variable does for the file where it gives the only answer not kept.
+            let instead = match (mode_lost, readers_lost) {
+                _ if others_lost => "",
+                (true, false) => ", or set MOKURO_REGISTRATION_MODE,",
+                (false, true) => ", or set MOKURO_SERVE_READERS,",
+                _ => ", or set MOKURO_REGISTRATION_MODE and MOKURO_SERVE_READERS,",
+            };
             return json_error(
                 500,
                 &format!(
-                    "Setup could not save the configuration ({e}): nothing was set up. Make the config file writable and finish setup again."
+                    "Setup could not save the configuration ({e}): nothing was set up. Make the config file and its folder writable{instead} and finish setup again."
                 ),
             );
         }
-        // Nothing waits on the file: the setup goes on (0.5.2 answered 500 here, leaving
+        // Otherwise the setup goes on without the file (0.5.2 answered 500 here, leaving
         // the wizard stuck on "Setup already completed" for a retry).
+        let running = d.core.config.read().clone();
+        if !kept(&|c| {
+            c.ocr.local_processing == running.ocr.local_processing
+                && c.ocr.backend == running.ocr.backend
+                && c.cors.allowed_origins == running.cors.allowed_origins
+        }) {
+            applied.notes.push(
+                "Bunko could not save its config file: your OCR and website answers last until its next start. Make the config file and its folder writable, then set them again in the admin panel.".into(),
+            );
+        }
         warn!("setup: could not save the config: {e}");
     }
     let db = d.db.clone();

@@ -3427,3 +3427,59 @@ async fn the_admin_reads_the_order_in_force() {
     e.stop.cancel();
     e.ocr.stop().await;
 }
+
+/// The assembled server while a processor reads a volume: the catalog's OCR status is that
+/// volume and its progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalogs_ocr_status_while_a_volume_is_read() {
+    use bunko_server::app::{ServeOptions, Services, assemble};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.storage.base_path = dir.path().join("storage");
+    config.catalog.enabled = true;
+    config.ocr.autobench = false;
+    let archive = config.storage.layout().library().join("Series/V1.cbz");
+    ocr_common::write_cbz(&archive, 3);
+    let opts = ServeOptions {
+        bcrypt_cost: Some(4),
+        ..Default::default()
+    };
+    let services = Services::new(config, Some(dir.path().join("config.yaml")), &opts).unwrap();
+    services
+        .db
+        .create_user(
+            "boss",
+            "boss-password-1",
+            Role::Admin,
+            UserStatus::Active,
+            "",
+        )
+        .unwrap();
+    services.library.recompile_all_now().await;
+    let app = assemble(&services, &opts);
+    let stop = services.stop.clone();
+    services.ocr.start(stop.child_token());
+    services.ocr.archive_arrived(&archive);
+    let _ops = fake_processor(&services.ocr, "p1").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while services.ocr.running_jobs().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "no job started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let req = Request::builder()
+        .uri("/catalog/api/ocr-status")
+        .header(header::HOST, "localhost:8080")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(&app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"active": true, "series": "Series", "volume": "V1", "percent": 0,
+               "eta_seconds": null})
+    );
+    assert_eq!(services.ocr.running_jobs().len(), 1, "it ran all the while");
+    stop.cancel();
+    services.ocr.stop().await;
+}

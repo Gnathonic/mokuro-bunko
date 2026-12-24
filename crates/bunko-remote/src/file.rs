@@ -183,7 +183,7 @@ impl<B: Backend> ArchiveFile<B> {
     /// does. An unpinned download's bytes are the indexed version only once the
     /// re-stat after the whole download passes, so its readers wait for all of it.
     fn spool_is_progressive(&self) -> bool {
-        self.store.core.caps.pinned_read && self.v.pin.is_some()
+        self.store.core.caps().pinned_read && self.v.pin.is_some()
     }
 
     /// The end of the declared span, while the current run is the one declared: it

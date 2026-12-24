@@ -8,15 +8,15 @@
 //! free; when it is taken the orphan is a stale second copy and goes. Anything else
 //! that looks numbered stays where it is, counted.
 //!
-//! Names follow sidecar names rule v1 ([`sidecar_names`]): only a `.cbz` anchors, and a
+//! Names follow sidecar names rule 2 ([`sidecar_names`]): only a `.cbz` anchors, and a
 //! numbered name that is itself any archive's stem (`Vol_1.cbz`) is a volume, never an
 //! orphan.
 //!
 //! Whether the canonical name is taken is read from the folder listing, never by
-//! opening the name, so every host does the same: taken when rule v1 already gives the
+//! opening the name, so every host does the same: taken when rule 2 already gives the
 //! volume that file (the orphan is a stale copy and goes); left in place, counted, when
-//! the folder lists the name only in another spelling rule v1 does not give the volume
-//! (`Vol.FAST.mokuro` for `Vol.fast.mokuro`: moving the orphan there would make a second
+//! the folder lists the name only in a spelling rule 2 does not give the volume (another
+//! archive's file in a fold group: moving the orphan there would make a second
 //! spelling, removing it would lose the OCR), and when a case-variant group freezes the
 //! orphan, its canonical name, its volume or a folder above them
 //! ([`bunko_core::fold_groups`]).
@@ -53,9 +53,9 @@ impl<'a> OrphanStems<'a> {
             }
             if let Some(stem) = sidecar_names::ARCHIVE_EXTENSIONS
                 .iter()
-                .find_map(|ext| sidecar_names::strip_suffix_ci(name, ext))
+                .find_map(|ext| sidecar_names::strip_suffix_folded(name, ext))
             {
-                stems.archives.insert(sidecar_names::stem_fold(stem));
+                stems.archives.insert(sidecar_names::fold(stem));
             }
         }
         stems
@@ -75,7 +75,7 @@ fn orphan_of<'n>(name: &'n str, stems: &OrphanStems<'_>) -> Option<(String, &'n 
     let (base, n) = numbered.rsplit_once('_')?;
     // `unique_path` counted from 1, never with a leading zero.
     let counted = n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() && !n.starts_with('0');
-    if base.is_empty() || !counted || stems.archives.contains(&sidecar_names::stem_fold(numbered)) {
+    if base.is_empty() || !counted || stems.archives.contains(&sidecar_names::fold(numbered)) {
         return None;
     }
     let canonical = format!("{base}{}", &name[numbered.len()..]);
@@ -292,7 +292,7 @@ fn sweep_one(
     {
         return Ok(Swept::Left);
     }
-    // From the listing: rule v1 gives the volume that file already (a stale copy), or
+    // From the listing: rule 2 gives the volume that file already (a stale copy), or
     // the name is listed in another spelling that is not the volume's, or a folder
     // takes it (left: no second spelling, nothing lost). Never by opening `target`,
     // which a host that folds names would answer with that other file.
@@ -376,6 +376,10 @@ mod tests {
         // `Vol_1` is a volume of its own, in any archive format.
         assert_eq!(target("Vol_1.mokuro", &["Vol.cbz", "Vol_1.cbz"]), None);
         assert_eq!(target("Vol_1.mokuro", &["Vol.cbz", "vol_1.CBR"]), None);
+        assert_eq!(
+            target("Vol_1.mokuro", &["Vol.cbz", "vol_1.cb\u{200B}r"]),
+            None
+        );
         // Not the collector's numbering: a leading zero, no number, no archive.
         assert_eq!(target("Vol_01.mokuro", &["Vol.cbz"]), None);
         assert_eq!(target("Vol_0.mokuro", &["Vol.cbz"]), None);
@@ -384,7 +388,7 @@ mod tests {
         assert_eq!(target("Other_1.mokuro", &["Vol.cbz"]), None);
         assert_eq!(target("Vol.mokuro", &["Vol.cbz"]), None);
         assert_eq!(target("Vol_1.webp", &["Vol.cbz"]), None);
-        // Only `.cbz` anchors (rule v1 #2); the collector numbered the archive's own stem.
+        // Only `.cbz` anchors (rule 2, R2); the collector numbered the archive's own stem.
         assert_eq!(target("Vol_1.mokuro", &["Vol.zip"]), None);
         assert_eq!(target("vol_1.mokuro", &["Vol.cbz"]), None);
         // A layer id the rule does not allow.
@@ -431,11 +435,10 @@ mod tests {
     }
 
     /// Whether the canonical name is free is read from the listing, the same on every
-    /// host: `Vol.FAST.mokuro` is listed (not the volume's `fast` layer by rule v1, which
-    /// matches ids exactly), so the sealed `Vol.fast_1.mokuro` neither moves to
-    /// `Vol.fast.mokuro` (a second spelling, on a case-sensitive disk) nor goes (its OCR
-    /// lost, where a case-insensitive disk opened `Vol.FAST.mokuro` for that name): it
-    /// is left. And nothing moves in a frozen case-variant group.
+    /// host: `Vol.FAST.mokuro` is listed, and sidecar names rule 2 (ids folded) makes it
+    /// the volume's `fast` layer, so the canonical name is taken and the sealed
+    /// `Vol.fast_1.mokuro` is a stale second copy that goes, exactly as beside a listed
+    /// `Vol.fast.mokuro`. And nothing moves in a frozen case-variant group.
     #[test]
     fn a_canonical_name_listed_in_another_spelling_leaves_the_orphan() {
         // unmounted: a plain temp library.
@@ -456,7 +459,7 @@ mod tests {
         let report = sweep(lib, None, &locks, &orphans, Duration::ZERO);
         assert_eq!(
             (report.moved, report.removed, report.left),
-            (0, 0, 1),
+            (0, 1, 0),
             "{report:?}"
         );
         let mut names: Vec<String> = std::fs::read_dir(lib.join("A"))
@@ -464,11 +467,12 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["Vol.FAST.mokuro", "Vol.cbz", "Vol.fast_1.mokuro"]);
+        assert_eq!(names, ["Vol.FAST.mokuro", "Vol.cbz"]);
         assert_eq!(
-            std::fs::read_to_string(lib.join("A/Vol.fast_1.mokuro")).unwrap(),
-            sealed
+            std::fs::read_to_string(lib.join("A/Vol.FAST.mokuro")).unwrap(),
+            "{\"pages\":[]}"
         );
+        std::fs::write(lib.join("A/Vol.fast_1.mokuro"), &sealed).unwrap();
 
         // A frozen group: `Vol.cbz` beside `vol.cbz` (where the disk lists both).
         std::fs::remove_file(lib.join("A/Vol.FAST.mokuro")).unwrap();

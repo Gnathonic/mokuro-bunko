@@ -131,6 +131,11 @@ async fn register(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    // Asked before the mode is read: setup saves the owner's mode, then makes the admin.
+    let setup_owed = match super::setup::needs_setup(&d).await {
+        Ok(owed) => owed,
+        Err(resp) => return resp,
+    };
     let (mode, default_role) = {
         let c = d.core.config.read();
         (
@@ -140,6 +145,9 @@ async fn register(
     };
     if mode == "disabled" {
         return json_error(403, "Registration is disabled");
+    }
+    if setup_owed {
+        return json_error(403, "Finish setting up this server first");
     }
     let data = match read_body(&headers, body).await {
         JsonBody::TooLarge => return json_error(413, "Request body too large"),

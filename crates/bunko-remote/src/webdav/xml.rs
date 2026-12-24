@@ -34,7 +34,8 @@ pub const PROPFIND_QUOTA: &str = concat!(
 /// One `<D:response>`, with only the properties from 2xx propstats.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DavEntry {
-    /// The raw `<D:href>` text (entity-unescaped, still percent-encoded).
+    /// The raw `<D:href>` text (entity-unescaped, still percent-encoded). Empty when the
+    /// response names nothing.
     pub href: String,
     pub is_dir: bool,
     pub size: Option<u64>,
@@ -236,6 +237,9 @@ pub async fn parse_multistatus<R: AsyncBufRead + Unpin + Send>(
                 {
                     p.is_dir = true;
                 }
+                if t == Tag::Response && stack.last() == Some(&Tag::Multistatus) {
+                    on_entry(DavEntry::default());
+                }
                 if t == Tag::Multistatus && stack.is_empty() {
                     saw_root = true;
                 }
@@ -316,9 +320,7 @@ pub async fn parse_multistatus<R: AsyncBufRead + Unpin + Send>(
                         }
                     }
                     Tag::Response if parent == Some(Tag::Multistatus) => {
-                        if let Some(e) = entry.take()
-                            && !e.href.is_empty()
-                        {
+                        if let Some(e) = entry.take() {
                             on_entry(e);
                         }
                     }

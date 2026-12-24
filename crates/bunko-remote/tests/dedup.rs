@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::merge::DEDUP_RECREATE_LIMIT;
 use bunko_remote::{
-    Backend, CaseMergePolicy, CloudHooks, EngineState, MergeChoice, Pid, RemoteStore,
+    BErr, Backend, CaseMergePolicy, CloudHooks, EngineState, MergeChoice, Pid, RemoteStore,
     RemoteStoreConfig, SubmissionResult,
 };
 use bunko_store::{Health, LibraryStore, MountGuard, WatchEvent, fs};
@@ -263,6 +263,12 @@ impl T {
             .filter(|(n, _, d)| n == name && !*d)
             .map(|(_, p, _)| self.fake.content(&p).unwrap())
             .collect()
+    }
+
+    fn live(&self, pid: &str) -> bool {
+        rt().block_on(self.fake.stat(pid))
+            .unwrap()
+            .is_some_and(|n| !n.trashed)
     }
 
     fn done_merges(&self) -> usize {
@@ -827,6 +833,58 @@ fn a_merge_that_made_no_progress_waits_for_a_change() {
     wait_until("planned again", || dedups("S") >= 2);
 }
 
+/// An emptied duplicate that still holds a file no listing shows is set aside: it gets a
+/// name of its own beside the folder that stays. A second library folder keeps its name,
+/// which is how it is found, and nothing is journaled for it again and again.
+#[test]
+fn a_duplicate_folder_with_an_unlisted_file_is_set_aside() {
+    for (name, make) in dup_profiles() {
+        let f = make();
+        let (root, second) = (top_root(&f), top_root(&f));
+        let sa = mkdir(&f, &root, "S");
+        let sb = mkdir(&f, &root, "S");
+        put(&f, &sa, "v1.cbz", b"one");
+        put(&f, &sb, "v2.cbz", b"two");
+        put(&f, &second, "a.txt", b"a");
+        let t = T::new(f);
+        // The two folders have one path, which names the first.
+        let hide = |dir: &str| {
+            let pid = t.fake.reader_put_sealed("elsewhere/v3.cbz", b"unseen");
+            t.fake.reader_move(&pid, dir);
+            pid
+        };
+        let (in_s, in_second) = (hide(&sb), hide(&second));
+        t.steady();
+        t.policy();
+        wait_until(&format!("{name}: set aside"), || {
+            t.names(&root) == ["S", "S (not merged)", "a.txt"]
+        });
+        assert_eq!(t.dir(&root, "S (not merged)"), sb, "{name}");
+        assert_eq!(t.names(&sa), ["v1.cbz", "v2.cbz"], "{name}");
+        assert_eq!(t.fake.trashed_log(), Vec::<Pid>::new(), "{name}");
+        assert_eq!(t.fake.deleted_log(), Vec::<Pid>::new(), "{name}");
+        for pid in [&in_s, &in_second] {
+            assert_eq!(t.fake.content(pid).unwrap(), b"unseen", "{name}");
+        }
+        assert_eq!(t.top_roots(), [root.clone(), second.clone()], "{name}");
+        // S keeps its path, so its readers hear of no removal.
+        wait_until("the merges to end", || {
+            t.s().recent_merges().iter().all(|m| m.state == "done")
+        });
+        assert_eq!(t.removed_events(), vec![], "{name}");
+        assert!(fs::is_file(t.abs("S/v2.cbz")), "{name}");
+        std::thread::sleep(QUIET * 2);
+        let merges = t.s().recent_merges().len();
+        for _ in 0..3 {
+            t.s().expire_merge_memos();
+            std::thread::sleep(QUIET);
+        }
+        assert_eq!(t.s().recent_merges().len(), merges, "{name}");
+        t.sync_feed();
+        t.never_suspect();
+    }
+}
+
 /// The memo only waits an hour: past it, a set that can never progress is planned
 /// again. An unchanged plan of a group that made no progress journals nothing new, so
 /// however often the memo expires there is one record (no audit row, no "Recent
@@ -858,8 +916,11 @@ fn a_stuck_merge_journals_once_however_often_its_memo_expires() {
     let lists = || t.fake.calls(FakeOp::ListDir);
     for _ in 0..5 {
         let before = lists();
-        t.s().expire_merge_memos();
-        wait_until("planned again", || lists() > before);
+        // Again and again: a group is done a moment before its memo is made.
+        wait_until("planned again", || {
+            t.s().expire_merge_memos();
+            lists() > before
+        });
         // A few merge intervals for the pass to finish.
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -903,8 +964,11 @@ fn a_stuck_merge_listed_in_another_order_journals_nothing_new() {
     for i in 0..4 {
         t.fake.reverse_listings(i % 2 == 0);
         let before = lists();
-        t.s().expire_merge_memos();
-        wait_until("planned again", || lists() > before);
+        // Again and again: a group is done a moment before its memo is made.
+        wait_until("planned again", || {
+            t.s().expire_merge_memos();
+            lists() > before
+        });
         std::thread::sleep(Duration::from_millis(300));
     }
     assert_eq!((dedups(""), dedups("S")), (roots, 1));
@@ -1351,4 +1415,242 @@ fn status_file_writes_leave_the_roots_quiet() {
         merged,
         "the roots merged while the queue file kept changing"
     );
+}
+
+// ---- the copy that is meant to stay ---------------------------------------------------
+
+/// Two folders `S` in one root, the first the canonical one.
+fn two_folders(make: fn() -> FakeBackend) -> (FakeBackend, Pid, Pid) {
+    let f = make();
+    let root = top_root(&f);
+    let (a, b) = (mkdir(&f, &root, "S"), mkdir(&f, &root, "S"));
+    (f, a, b)
+}
+
+/// The merge meets an outage at its first trash; `meanwhile` happens before it goes on.
+fn pause_at_the_first_trash(t: &T, meanwhile: impl FnOnce()) {
+    pause_at_the_first_trash_told(t, true, meanwhile);
+}
+
+/// The same; `told`: the feed brings what happened before the merge goes on.
+fn pause_at_the_first_trash_told(t: &T, told: bool, meanwhile: impl FnOnce()) {
+    let open = Arc::new(AtomicBool::new(true));
+    let (gate, shut) = (open.clone(), open.clone());
+    t.s()
+        .set_lease_gate(Arc::new(move || gate.load(Ordering::Acquire)));
+    let (fake, n) = (Arc::downgrade(&t.fake), AtomicUsize::new(0));
+    t.fake.set_call_hook(Some(Arc::new(move |op| {
+        if op == FakeOp::Trash
+            && n.fetch_add(1, Ordering::SeqCst) == 0
+            && let Some(f) = fake.upgrade()
+        {
+            shut.store(false, Ordering::Release);
+            f.fail_next(FakeOp::Trash, BErr::Transient("the provider is out".into()));
+        }
+    })));
+    t.policy();
+    wait_until("the merge to pause", || {
+        !open.load(Ordering::Acquire)
+            && t.s()
+                .outbox()
+                .iter()
+                .any(|o| o.kind == "trash" && o.last_error.is_some())
+    });
+    meanwhile();
+    if told {
+        t.sync_feed();
+    }
+    open.store(true, Ordering::Release);
+    t.s().merge_now();
+    wait_until("every merge group to close", || {
+        t.s().recent_merges().iter().all(|m| m.state == "done")
+    });
+}
+
+#[test]
+fn an_older_copy_stays_when_the_newer_one_went_away_during_a_pause() {
+    for (name, make) in dup_profiles() {
+        // The newer copy is the canonical folder's (the older one is trashed at the end),
+        // or the other folder's (the older one is trashed before the newer moves in).
+        for newer_is_canonical in [true, false] {
+            let (f, a, b) = two_folders(make);
+            let (first, second) = if newer_is_canonical {
+                (&b, &a)
+            } else {
+                (&a, &b)
+            };
+            let older = put(&f, first, "v.cbz", b"older");
+            let newer = put(&f, second, "v.cbz", b"newer");
+            let t = T::new(f);
+            t.steady();
+            pause_at_the_first_trash(&t, || t.fake.reader_trash_pid(&newer));
+            assert!(
+                t.live(&older),
+                "{name}, {newer_is_canonical}: the last copy was trashed"
+            );
+            wait_until(&format!("{name}: one folder"), || !t.live(&b));
+            assert_eq!(t.bytes_in(&a, "v.cbz"), [b"older".to_vec()], "{name}");
+            t.never_suspect();
+        }
+    }
+}
+
+/// The older copy is moved out of the series during a pause: it stays where it was put.
+#[test]
+fn an_older_copy_that_was_moved_away_during_a_pause_stays() {
+    for (name, make) in dup_profiles() {
+        for told in [false, true] {
+            let (f, a, b) = two_folders(make);
+            let older = put(&f, &b, "v.cbz", b"older");
+            put(&f, &a, "v.cbz", b"newer");
+            let other = mkdir(&f, &f.node_at(FOLDER).unwrap().pid, "Omnibus");
+            let t = T::new(f);
+            t.steady();
+            pause_at_the_first_trash_told(&t, told, || {
+                t.fake.reader_move(&older, &other);
+            });
+            wait_until(&format!("{name}: one folder"), || {
+                t.sync_feed();
+                !t.live(&b)
+            });
+            assert!(t.live(&older), "{name}, told {told}");
+            assert_eq!(t.bytes_in(&other, "v.cbz"), [b"older".to_vec()], "{name}");
+            assert_eq!(t.bytes_in(&a, "v.cbz"), [b"newer".to_vec()], "{name}");
+        }
+    }
+}
+
+/// The canonical library folder is renamed during a pause, and the feed has not brought it
+/// yet: nothing moves into it, and the other one stays.
+#[test]
+fn nothing_moves_into_a_library_folder_that_was_renamed_unseen() {
+    let f = FakeBackend::drive_like();
+    let (a, b) = (top_root(&f), top_root(&f));
+    put(&f, &a, "old.cbz", b"older");
+    f.set_times(&f.node_at(&format!("{FOLDER}/old.cbz")).unwrap().pid, 1, 1);
+    put(&f, &b, "old.cbz", b"newer");
+    let s = mkdir(&f, &b, "Kingdom");
+    let only = put(&f, &s, "Vol 1.cbz", b"the only one");
+    let t = T::new(f);
+    t.steady();
+    pause_at_the_first_trash_told(&t, false, || {
+        t.fake.reader_rename(FOLDER, "old library");
+    });
+    assert!(t.live(&b), "the other library folder stays");
+    assert!(t.live(&only));
+    assert_eq!(t.names(&b), ["Kingdom", "old.cbz"]);
+    assert!(!t.names(&a).contains(&"Kingdom".to_string()));
+}
+
+/// The copy an older one gave way to gives way itself, in the same merge: the look follows.
+#[test]
+fn three_copies_leave_the_newest_in_one_merge() {
+    for (name, make) in dup_profiles() {
+        let f = make();
+        let root = top_root(&f);
+        let dirs: Vec<Pid> = (0..3).map(|_| mkdir(&f, &root, "S")).collect();
+        put(&f, &dirs[1], "v.cbz", b"oldest");
+        put(&f, &dirs[0], "v.cbz", b"older");
+        put(&f, &dirs[2], "v.cbz", b"newest");
+        let t = T::new(f);
+        t.steady();
+        t.policy();
+        t.wait_merges(1);
+        assert_eq!(t.kids(&root).len(), 1, "{name}: {:?}", t.kids(&root));
+        assert_eq!(
+            t.bytes_in(&dirs[0], "v.cbz"),
+            [b"newest".to_vec()],
+            "{name}"
+        );
+        assert_eq!(t.done_merges(), 1, "{name}");
+    }
+}
+
+/// A losing `series.json` the server refuses is trashed because the other one stays.
+#[test]
+fn a_refused_series_json_stays_when_the_other_one_went_away() {
+    for (name, make) in dup_profiles() {
+        let (f, a, b) = two_folders(make);
+        let refused = br#"{"refuse":true}"#;
+        let older = put(&f, &b, "series.json", refused);
+        let newer = put(&f, &a, "series.json", br#"{"newer":true}"#);
+        let t = T::new(f);
+        t.steady();
+        pause_at_the_first_trash(&t, || t.fake.reader_trash_pid(&newer));
+        assert!(t.live(&older), "{name}: the last copy was trashed");
+        wait_until(&format!("{name}: one folder"), || !t.live(&b));
+        assert_eq!(t.bytes_in(&a, "series.json"), [refused.to_vec()], "{name}");
+    }
+}
+
+/// The canonical folder went to the bin during a pause, and the feed has not brought it
+/// yet. Drive lists it as empty: the other folder's files must not be moved into it.
+#[test]
+fn nothing_moves_into_a_canonical_folder_in_the_bin() {
+    for (name, make) in dup_profiles() {
+        let (f, a, b) = two_folders(make);
+        put(&f, &a, "v.cbz", b"newer");
+        let v = put(&f, &b, "v.cbz", b"older");
+        let w = put(&f, &b, "w.cbz", b"only here");
+        f.set_times(&v, 1, 1);
+        let t = T::new(f);
+        t.steady();
+        t.fake.reader_trash_pid(&a);
+        let lists = t.fake.calls(FakeOp::ListDir);
+        t.policy();
+        // MEGA's push may bring the change first: then there is nothing to merge.
+        wait_until("a plan, or the change", || {
+            (t.fake.calls(FakeOp::ListDir) > lists && !t.s().merge_busy(&t.abs("S/v.cbz")))
+                || t.fake.caps().push
+        });
+        assert!(t.live(&v) && t.live(&w), "{name}: moved into the bin");
+        t.sync_feed();
+        assert!(t.live(&v) && t.live(&w), "{name}: moved into the bin");
+        assert_eq!(t.names(&b), ["v.cbz", "w.cbz"], "{name}");
+        assert_eq!(t.fake.calls(FakeOp::Update), 0, "{name}");
+    }
+}
+
+/// The newer copy is in the provider's listing and not in the index yet: the merge runs
+/// once the feed brought it.
+#[test]
+fn a_merge_waits_for_a_newer_copy_the_index_does_not_know_yet() {
+    for (name, make) in dup_profiles() {
+        for newer_is_canonical in [true, false] {
+            let (f, a, b) = two_folders(make);
+            let (first, second) = if newer_is_canonical {
+                (&b, &a)
+            } else {
+                (&a, &b)
+            };
+            put(&f, first, "v.cbz", b"older");
+            let t = T::new(f);
+            t.steady();
+            t.sync_feed();
+            put(&t.fake, second, "v.cbz", b"newer");
+            let lists = t.fake.calls(FakeOp::ListDir);
+            t.policy();
+            wait_until("a plan", || {
+                t.fake.calls(FakeOp::ListDir) >= lists + 2 && !t.s().merge_busy(&t.abs("S/v.cbz"))
+            });
+            t.sync_feed();
+            wait_until(&format!("{name}: one folder"), || !t.live(&b));
+            assert_eq!(t.bytes_in(&a, "v.cbz"), [b"newer".to_vec()], "{name}");
+        }
+    }
+}
+
+/// One Drive file with two parents, one in each folder: it is no copy of itself.
+#[test]
+fn one_file_in_both_folders_stays() {
+    let (f, a, b) = two_folders(FakeBackend::drive_like);
+    let v = put(&f, &a, "v.cbz", b"one file");
+    put(&f, &b, "w.cbz", b"another");
+    f.also_in(&v, &b);
+    let t = T::new(f);
+    t.steady();
+    t.policy();
+    t.wait_merges(1);
+    assert!(t.live(&v), "the only file was trashed");
+    assert_eq!(t.names(&a), ["v.cbz", "w.cbz"]);
 }

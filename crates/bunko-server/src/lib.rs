@@ -12,6 +12,8 @@ pub mod auth;
 pub mod backend;
 pub mod core;
 pub mod davhooks;
+#[cfg(test)]
+mod destination_tests;
 pub mod fs_browse;
 pub mod glue;
 pub mod http;

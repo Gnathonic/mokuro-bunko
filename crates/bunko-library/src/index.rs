@@ -2,7 +2,7 @@
 //! series/volumes exist, their covers and OCR layers, what still needs OCR or
 //! a thumbnail. Feeds the catalog, home/health counts and the OCR queue.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,6 @@ use bunko_core::sidecar_names::{self, Folder, LayerClass};
 use parking_lot::Mutex;
 
 use crate::fsutil;
-use crate::sidecar::split_layer_sidecar;
 
 /// A scan faster than this is simply redone after an invalidation.
 pub const SLOW_SCAN: Duration = Duration::from_millis(100);
@@ -112,7 +111,7 @@ fn scan_dir(
         return Vec::new();
     };
     // Folders and archives another listed spelling shadows are never reached: not
-    // walked, not volumes. Their sidecars stay in the listing rule v1 reads.
+    // walked, not volumes. Their sidecars stay in the listing rule 2 reads.
     let losers = fsutil::case_losers(dir, entries.iter().map(|(n, ..)| n.as_str()));
     let mut subdirs = Vec::new();
     let mut filenames: HashSet<String> = HashSet::with_capacity(entries.len());
@@ -133,30 +132,17 @@ fn scan_dir(
     sorted_names.sort();
     let volume_names: BTreeSet<String> = sorted_names
         .iter()
-        .filter(|name| crate::sidecar::is_cbz_name(name) && !losers.contains(**name))
-        .map(|name| name[..name.len() - 4].to_owned())
+        .filter(|name| !losers.contains(**name))
+        .filter_map(|name| sidecar_names::cbz_stem(name).map(str::to_owned))
         .collect();
-    let mut layers_by_stem: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for name in &filenames {
-        let Some((stem, layer)) = split_layer_sidecar(name) else {
-            continue;
-        };
-        // A personal correction is one account's own, never the volume's (D27).
-        if volume_names.contains(&format!("{stem}.{layer}"))
-            || sidecar_names::layer_class(layer) == LayerClass::Personal
-        {
-            continue;
-        }
-        layers_by_stem.entry(stem).or_default().insert(layer);
-    }
 
-    // Stems with an archive, its extension in any case (`Vol 1.CBZ`), to its name.
+    // Stems with an archive, its extension in any spelling (`Vol 1.CBZ`), to its name.
     let archive_stems: HashMap<&str, &str> = filenames
         .iter()
-        .filter(|name| crate::sidecar::is_cbz_name(name) && !losers.contains(*name))
-        .map(|name| (&name[..name.len() - 4], name.as_str()))
+        .filter(|name| !losers.contains(*name))
+        .filter_map(|name| Some((sidecar_names::cbz_stem(name)?, name.as_str())))
         .collect();
-    // What rule v1 reads: the names a request reaches, and every shadowed archive. A
+    // What rule 2 reads: the names a request reaches, and every shadowed archive. A
     // shadowed archive is no volume here, but the files its exact stem names stay its
     // own (as the OCR walk and the writers read them), never the volume's that shadows
     // it.
@@ -166,6 +152,10 @@ fn scan_dir(
         .filter(|name| !losers.contains(*name) || crate::sidecar::is_cbz_name(name))
         .collect();
     let folder = Folder::new(&listed);
+    // Most folders hold no layer: only one that does is asked for every volume's files.
+    let any_layer = listed
+        .iter()
+        .any(|name| sidecar_names::split_layer(name).is_some());
     let mut volumes = Vec::with_capacity(volume_names.len());
     let mut series_cover = None;
     let mut probe = String::new();
@@ -180,7 +170,7 @@ fn scan_dir(
         };
         let mut has_mokuro = has_exact(&mut probe, ".mokuro");
         let mut has_mokuro_gz = has_exact(&mut probe, ".mokuro.gz");
-        // Rule v1: the primary in another spelling of the stem (`V.MOKURO` on a
+        // Rule 2: the primary in another spelling of the stem (`V.MOKURO` on a
         // case-sensitive disk) is the volume's too; the OCR walk agrees.
         if !has_mokuro
             && !has_mokuro_gz
@@ -191,7 +181,7 @@ fn scan_dir(
                 _ => has_mokuro = true,
             }
         }
-        // The cover and the marker in any spelling of the stem (rule v1: `V.WEBP`), as
+        // The cover and the marker in any spelling of the stem (rule 2: `V.WEBP`), as
         // the thumbnail worker finds them: listed under their own names. Compute
         // `folder.volume_files` lazily only when an exact suffix lookup misses.
         let mut lazy_files: Option<Vec<(&str, sidecar_names::VolumeFile)>> = None;
@@ -222,6 +212,24 @@ fn scan_dir(
                 .any(|(_, f)| matches!(f, sidecar_names::VolumeFile::NoCover))
         };
         let cover = cover_name.map(|name| format!("{series_name}/{name}"));
+        // The layers rule 2 gives the volume, by their folded ids. A personal correction
+        // is one account's own, never the volume's (D27).
+        let mut layers: BTreeSet<&str> = BTreeSet::new();
+        if any_layer {
+            let files = lazy_files.get_or_insert_with(|| {
+                archive
+                    .map(|name| folder.volume_files(name))
+                    .unwrap_or_default()
+            });
+            layers.extend(files.iter().filter_map(|(_, f)| match f {
+                sidecar_names::VolumeFile::Layer { id, .. }
+                    if sidecar_names::layer_class(id) != LayerClass::Personal =>
+                {
+                    Some(id.as_ref())
+                }
+                _ => None,
+            }));
+        }
         if series_cover.is_none() {
             series_cover.clone_from(&cover);
         }
@@ -239,10 +247,7 @@ fn scan_dir(
             has_mokuro,
             has_mokuro_gz,
             cover,
-            sidecars: layers_by_stem
-                .get(volume_name.as_str())
-                .map(|set| set.iter().map(|s| (*s).to_owned()).collect())
-                .unwrap_or_default(),
+            sidecars: layers.into_iter().map(str::to_owned).collect(),
         });
     }
     if !volumes.is_empty() {
@@ -633,7 +638,7 @@ mod tests {
         assert_eq!(names, [("A", vec!["v1", "v3"]), ("A/Inner", vec!["v2"])]);
     }
 
-    /// Sidecar names rule v1: a primary in another spelling of the stem (`V.MOKURO`,
+    /// Sidecar names rule 2: a primary in another spelling of the stem (`V.MOKURO`,
     /// `v.mokuro.gz`) means the volume is not pending OCR. (Two archives whose stems fold
     /// alike are bunko-core's synthetic-listing vectors.)
     #[test]
@@ -668,6 +673,32 @@ mod tests {
         assert_eq!(flags("B"), (false, true));
         assert_eq!(flags("C"), (false, false));
         assert_eq!(flags("D"), (true, false));
+    }
+
+    /// An archive whose suffix only the fold shows (`A.cb\u{200B}z`) is a volume, as
+    /// rule 2 reads it, and its sidecars are its own.
+    #[test]
+    fn an_archive_suffix_the_fold_shows_is_a_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        for name in ["A.cb\u{200B}z", "A.mokuro", "A.x.mokuro", "B.cb\u{200B}z"] {
+            bunko_store::fs::write(series.join(name), b"{}").unwrap();
+        }
+        let snapshot = scan_library(dir.path());
+        let volumes: Vec<(&str, bool, &[String])> = snapshot.series[0]
+            .volumes
+            .iter()
+            .map(|v| (v.name.as_str(), v.has_mokuro, v.sidecars.as_slice()))
+            .collect();
+        assert_eq!(
+            volumes,
+            [
+                ("A", true, ["x".to_string()].as_slice()),
+                ("B", false, [].as_slice())
+            ]
+        );
+        assert_eq!(snapshot.pending_ocr, [("S".to_string(), "B".to_string())]);
     }
 
     /// A cover or a no-cover marker in another spelling of the stem (`a.WEBP`) is the
@@ -712,6 +743,48 @@ mod tests {
         assert_eq!(
             snapshot.series[0].volumes[0].sidecars,
             ["curated", "hayai", "mine"]
+        );
+    }
+
+    /// A layer is the volume's however its name is spelled (rule 2): the id read folded,
+    /// the stem and the suffix in any spelling, as OCR and WebDAV read it.
+    #[test]
+    fn sidecars_are_the_layers_rule_2_gives_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        for name in [
+            "Stra\u{df}e.cbz",
+            "STRASSE.x.mokuro",
+            "V.cbz",
+            "V.GCV.mokuro",
+            "v.hayai.MOKURO.GZ",
+            "V.EDIT.mokuro",
+            "V 1.5.zip",
+            "V 1.5.mokuro",
+            "V 1.cbz",
+        ] {
+            bunko_store::fs::write(series.join(name), b"{}").unwrap();
+        }
+        let snapshot = scan_library(dir.path());
+        let got: Vec<(&str, Vec<&str>)> = snapshot.series[0]
+            .volumes
+            .iter()
+            .map(|v| {
+                (
+                    v.name.as_str(),
+                    v.sidecars.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Stra\u{df}e", vec!["x"]),
+                ("V", vec!["gcv", "hayai"]),
+                // `V 1.5.mokuro` is the file of the listed `V 1.5.zip`.
+                ("V 1", vec![]),
+            ]
         );
     }
 }

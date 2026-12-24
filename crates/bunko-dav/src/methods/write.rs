@@ -133,15 +133,19 @@ fn delete_file(
     primary_leaving(inner, req, phys);
     // Only a library archive is a volume with sidecars and records.
     let cbz = rel.is_some() && is_cbz(phys);
-    if cbz {
-        for sidecar in sidecars::siblings(phys) {
-            let _ = fs::remove_file(&sidecar);
-        }
-    }
+    let siblings = if cbz {
+        sidecars::siblings(phys)
+    } else {
+        Vec::new()
+    };
     match fs::remove_file(phys) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
+    }
+    // Only now: an archive that stays keeps them.
+    for sidecar in siblings {
+        let _ = fs::remove_file(&sidecar);
     }
     if cbz {
         effects.note_removed(inner, phys);
@@ -440,7 +444,8 @@ fn other_spelling_listed(dir: &Path, top: bool) -> bool {
     crate::path_case::spelled_otherwise(parent, name, top)
 }
 
-/// The `Destination` header as a decoded path (WsgiDAV rules; spec §8.3.7).
+/// The `Destination` header as a decoded path (split first, decoded after:
+/// [`paths::Destination`]), with the host check of spec §8.3.7.
 pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
     let raw = req.header("destination").ok_or_else(|| {
         DavError::new(
@@ -448,19 +453,8 @@ pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
             "Missing required Destination header.",
         )
     })?;
-    let (netloc, path) = match raw.find("://") {
-        Some(i) => {
-            let rest = &raw[i + 3..];
-            match rest.find('/') {
-                Some(j) => (Some(&rest[..j]), &rest[j..]),
-                None => (Some(rest), "/"),
-            }
-        }
-        None => (None, raw),
-    };
-    // Query and fragment are not part of the path.
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    if let Some(netloc) = netloc {
+    let dest = paths::Destination::split(raw);
+    if let Some(netloc) = dest.authority {
         let netloc = netloc.to_ascii_lowercase();
         let host = req
             .header("host")
@@ -474,8 +468,8 @@ pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
             ));
         }
     }
-    let decoded = paths::decode_request_path(path)
-        .filter(|p| !p.split(['/', '\\']).any(|seg| seg == ".."))
+    let decoded = dest
+        .decoded_path()
         .ok_or_else(|| DavError::new(StatusCode::BAD_REQUEST, "Invalid Destination header."))?;
     if !decoded.starts_with('/') {
         return Err(DavError::new(
@@ -666,7 +660,7 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
         }
         // Stored under the one spelling a PUT takes: a plain `.mokuro` (critique C18).
         if dest_kind == FileKind::Personal {
-            if sidecar_names::strip_suffix_ci(&dest_name, ".gz").is_some() {
+            if sidecar_names::strip_suffix_folded(&dest_name, ".gz").is_some() {
                 return Err(DavError::new(
                     StatusCode::FORBIDDEN,
                     "Corrections are saved as plain .mokuro files.",
@@ -708,6 +702,12 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                 ..
             } => {
                 if let Some(d) = &dest {
+                    // As for a library file or folder: the account may own the cloud
+                    // folder, and its corrections are files there.
+                    if !is_move || phys.file_name() != dest_phys.file_name() {
+                        fs::takes_name(&dest_phys)?;
+                    }
+                    fs::still_there(phys)?;
                     delete_resource(&inner2, &req2, d, &mut effects)?;
                 }
                 move_personal(
@@ -740,16 +740,14 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                     StatusCode::NO_CONTENT
                 } else {
                     if let Some(d) = &dest {
+                        // The copy is a new file under that name: a store that does not
+                        // take it, or has no original any more, says so while the old one
+                        // is still there.
+                        fs::takes_name(&dest_phys)?;
+                        fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
-                    copy_file(
-                        &inner2,
-                        &req2,
-                        phys,
-                        (&dest_norm, &dest_phys),
-                        dest_exists,
-                        &mut effects,
-                    )?;
+                    copy_file(&inner2, &req2, phys, &dest_norm, &dest_phys, &mut effects)?;
                     if dest_exists {
                         StatusCode::NO_CONTENT
                     } else {
@@ -760,6 +758,11 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
             Resource::Folder { path, phys, .. } => {
                 if is_move {
                     if let Some(d) = &dest {
+                        // As for a copy; a folder that keeps its name brings it along.
+                        if phys.file_name() != dest_phys.file_name() {
+                            fs::takes_name(&dest_phys)?;
+                        }
+                        fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
                     move_folder(
@@ -851,7 +854,6 @@ fn move_file(
         return Err(write_lock_conflict(req, target, "move", Some(dest_v)));
     };
     dest_spelling_allowed(inner, req, Some(src), dest)?;
-    let _publish = archive_name_held(inner, dest, Some(src))?;
     let old_rel = inner.roots.library_rel(src);
     let new_rel = inner.roots.library_rel(dest);
     primary_leaving(inner, req, src);
@@ -887,27 +889,6 @@ fn move_file(
     effects.touch(dest_v, Some(dest));
     audit(req, "move", target, Some(json!({ "destination": dest_v })));
     Ok(())
-}
-
-/// One volume name per fold, asked again right before a COPY or MOVE puts an archive at
-/// `dest` in a library folder ([`super::archive_name_check`]), under that folder's
-/// archive publish lock, which the returned guard holds until the rename is done: an
-/// archive that landed since dispatch judged the listing keeps its volume name (409).
-fn archive_name_held(
-    inner: &Inner,
-    dest: &Path,
-    source: Option<&Path>,
-) -> DavResult<Option<crate::AccountWriteGuard>> {
-    if !super::lands_library_archive(inner, dest) {
-        return Ok(None);
-    }
-    let held = inner
-        .archive_publishes
-        .blocking_lock(super::archive_publish_key(dest));
-    match super::archive_name_check(dest, source) {
-        Some(detail) => Err(DavError::new(StatusCode::CONFLICT, &detail)),
-        None => Ok(Some(held)),
-    }
 }
 
 /// MOVE or COPY of the caller's own correction to another of its correction names
@@ -947,15 +928,12 @@ fn move_personal(
 
 /// 0.5.2 file `copy_move_single(is_move=False)`: the copy is untracked (no owner row);
 /// sidecars are not copied. Written to a staging file and renamed (never a torn file).
-///
-/// `replacing`: the destination was a listed file, deleted just before (an archive's
-/// name already listed is never refused by one volume name per fold).
 fn copy_file(
     inner: &Inner,
     req: &Req,
     src: &Path,
-    (dest_v, dest): (&str, &Path),
-    replacing: bool,
+    dest_v: &str,
+    dest: &Path,
     effects: &mut Effects,
 ) -> DavResult<()> {
     let target = file_audit_target(inner, dest_v, dest);
@@ -963,11 +941,6 @@ fn copy_file(
         return Err(write_lock_conflict(req, target, "copy", Some(dest_v)));
     };
     dest_spelling_allowed(inner, req, None, dest)?;
-    let _publish = if replacing {
-        None
-    } else {
-        archive_name_held(inner, dest, None)?
-    };
     copy_one(src, dest)?;
     effects.note_arrived(inner, dest);
     forget_ocr_records(req, inner.roots.library_rel(dest).as_deref(), false);
@@ -1131,10 +1104,11 @@ fn copy_folder(
         }
     };
     not_frozen_now(inner, &[src_phys, dest_phys])?;
-    if let Some(existing) = dest
-        && infinity
-    {
-        prune_unmatched(inner, req, existing, src_phys, dest_phys, effects)?;
+    if infinity {
+        takes_names_below(inner, src_phys, dest_phys)?;
+        if let Some(existing) = dest {
+            prune_unmatched(inner, req, existing, src_phys, dest_phys, effects)?;
+        }
     }
     fs::create_dir_all(dest_phys)?;
     drop(made);
@@ -1175,21 +1149,64 @@ fn copy_folder(
             let (f, t, v) = (e.path(), to.join(&at), format!("{vto}/{at}"));
             match fs::metadata(&f) {
                 Ok(m) if m.is_dir() => {
-                    // Never descend into a symlink leading out of the library.
-                    if fs::canonicalize(&f).is_ok_and(|c| {
-                        c.starts_with(&inner.roots.library) && !dest_phys.starts_with(&c)
-                    }) {
+                    if copies_folder(inner, &f, dest_phys) {
                         fs::create_dir_all(&t)?;
                         stack.push((f, t, v));
                     }
                 }
                 Ok(_) => {
                     if exists {
+                        fs::takes_name(&t)?;
                         delete_file(inner, req, &v, &t, effects)?;
                     }
-                    copy_file(inner, req, &f, (&v, &t), exists, effects)?;
+                    copy_file(inner, req, &f, &v, &t, effects)?;
                 }
                 Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Does a COPY onto `dest` go into the folder `f` of its source? Never into a symlink
+/// leading out of the library, nor into a folder that holds `dest`.
+fn copies_folder(inner: &Inner, f: &Path, dest: &Path) -> bool {
+    fs::canonicalize(f).is_ok_and(|c| c.starts_with(&inner.roots.library) && !dest.starts_with(&c))
+}
+
+/// Does the store take the name of every file and folder that a COPY of `src` makes below
+/// `dest`? Asked before anything there goes or is made, so that a refusal leaves all as it
+/// is. A folder that is there already is not made: it keeps its name.
+fn takes_names_below(inner: &Inner, src: &Path, dest: &Path) -> DavResult<()> {
+    if !bunko_store::mount::is_remote(dest) {
+        return Ok(());
+    }
+    let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&from) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let f = e.path();
+            let Ok(is_dir) = fs::metadata(&f).map(|m| m.is_dir()) else {
+                continue;
+            };
+            if paths::is_staging_name(&name) || (is_dir && !copies_folder(inner, &f, dest)) {
+                continue;
+            }
+            // The entry it is copied onto. One of the other kind goes first
+            // ([`prune_unmatched`]).
+            let onto = crate::path_case::on_disk_name(&to, &name, false)
+                .map(|listed| to.join(listed))
+                .filter(|t| fs::metadata(t).is_ok_and(|m| m.is_dir() == is_dir));
+            let there = is_dir && onto.is_some();
+            let t = onto.unwrap_or_else(|| to.join(&name));
+            if !there {
+                fs::takes_name(&t)?;
+            }
+            if is_dir {
+                stack.push((f, t));
             }
         }
     }

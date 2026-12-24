@@ -3,19 +3,18 @@
 //! (archive, primary OCR, OCR layers, cover, series file) with size and
 //! modification time, built from ONE directory listing.
 //!
-//! A file belongs to the LONGEST archive stem it starts with plus `.`:
+//! Which files are the volume's is sidecar names rule 2 ([`Folder::volume_files`]):
 //! `Vol 1.5.mokuro` is the primary OCR of `Vol 1.5` when `Vol 1.5.cbz` is there.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use bunko_core::sidecar_names::{LayerClass, layer_class};
+use bunko_core::sidecar_names::{Folder, LayerClass, VolumeFile, cbz_stem, layer_class};
 use bunko_store::{Meta, fs};
 
 use crate::fsutil::{self, py_mtime, size_of};
 use crate::isodate;
 use crate::pyjson::{JsonObject, JsonValue};
-use crate::sidecar::split_layer_sidecar;
 
 pub const MANIFEST_VERSION: i64 = 1;
 
@@ -88,10 +87,18 @@ pub fn build_volume_manifest(
     volume: &str,
     layer_order: &[String],
 ) -> Option<JsonObject> {
-    let entries: HashMap<String, PathBuf> = fsutil::list_dir_reachable(series_dir)
-        .ok()?
-        .into_iter()
+    let mut entries: HashMap<String, PathBuf> =
+        fsutil::list_dir(series_dir).ok()?.into_iter().collect();
+    let losers = fsutil::case_losers(series_dir, entries.keys().map(String::as_str));
+    // What rule 2 reads (as the catalog index, `scan_dir`): the names a request reaches,
+    // and every shadowed archive, whose own files are never the volume's.
+    let mut listed: Vec<String> = entries
+        .keys()
+        .filter(|n| !losers.contains(*n) || cbz_stem(n).is_some())
+        .cloned()
         .collect();
+    listed.sort_unstable();
+    entries.retain(|n, _| !losers.contains(n));
     // The archive in any spelling (`kingdom/v` for `Kingdom/V.CBZ`): one name is one
     // entry on every host. Its listed stem is what its files are matched by.
     let wanted = format!("{volume}.cbz");
@@ -101,49 +108,32 @@ pub fn build_volume_manifest(
         let fold = bunko_core::sidecar_names::fold(&wanted);
         entries
             .keys()
-            .filter(|n| crate::sidecar::is_cbz_name(n))
-            .filter(|n| {
-                bunko_core::sidecar_names::fold(&format!("{}.cbz", &n[..n.len() - 4])) == fold
-            })
+            .filter(|n| cbz_stem(n).is_some() && bunko_core::sidecar_names::fold(n) == fold)
             .min()?
             .clone()
     };
     let archive_meta = file_meta(entries.get(&archive_name)?)?;
-    let stem = &archive_name[..archive_name.len() - 4];
-    let prefix = format!("{stem}.");
-    let longer: Vec<String> = entries
-        .keys()
-        .filter(|name| {
-            crate::sidecar::is_cbz_name(name) && name.starts_with(&prefix) && **name != archive_name
-        })
-        .map(|name| format!("{}.", &name[..name.len() - 4]))
-        .collect();
-
+    // Rule 2 over the listing: the primary, the cover and the layers in any spelling
+    // (`V.MOKURO`, `v.webp`, `V.GCV.mokuro`) are the volume's; one listed as `.mokuro`
+    // and as `.mokuro.gz` is its plain file.
+    let names: Vec<&str> = listed.iter().map(String::as_str).collect();
+    let volume_files = Folder::new(&names).volume_files(&archive_name);
     let mut plain_ocr: Option<&str> = None;
     let mut gz_ocr: Option<&str> = None;
     let mut cover: Option<&str> = None;
     let mut layers: HashMap<&str, &str> = HashMap::new();
-    for name in entries.keys() {
-        if !name.starts_with(&prefix) || *name == archive_name {
-            continue;
-        }
-        if longer.iter().any(|p| name.starts_with(p.as_str())) {
-            continue;
-        }
-        match &name[prefix.len()..] {
-            "mokuro" => plain_ocr = Some(name),
-            "mokuro.gz" => gz_ocr = Some(name),
-            "webp" => cover = Some(name),
-            _ => {
-                let Some((owner, layer_id)) = split_layer_sidecar(name) else {
-                    continue;
-                };
+    for (name, file) in &volume_files {
+        match file {
+            VolumeFile::Primary { gz: false } => plain_ocr = Some(name),
+            VolumeFile::Primary { gz: true } => gz_ocr = Some(name),
+            VolumeFile::Cover => cover = Some(name),
+            VolumeFile::NoCover => {}
+            VolumeFile::Layer { id, gz } => {
                 // Anonymous-capable: never anyone's personal corrections (D27).
-                if owner != stem || layer_class(layer_id) == LayerClass::Personal {
-                    continue;
-                }
-                if !layers.contains_key(layer_id) || name.ends_with(".mokuro") {
-                    layers.insert(layer_id, name);
+                if layer_class(id) != LayerClass::Personal
+                    && (!gz || !layers.contains_key(id.as_ref()))
+                {
+                    layers.insert(id, name);
                 }
             }
         }
@@ -166,34 +156,6 @@ pub fn build_volume_manifest(
     rest.sort_unstable();
     ordered.extend(rest);
 
-    // Rule v1 over the listing: the primary or cover in another spelling of the stem
-    // (`V.MOKURO`, `v.webp`) is the volume's too. Only build `Folder` when an exact hit
-    // did not already find both.
-    let need_ocr = plain_ocr.is_none() && gz_ocr.is_none();
-    let need_cover = cover.is_none();
-    if need_ocr || need_cover {
-        let mut names: Vec<&str> = entries.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        let folder = bunko_core::sidecar_names::Folder::new(&names);
-        if need_ocr {
-            match folder.primary_of(&archive_name) {
-                Some(name)
-                    if name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(".gz") =>
-                {
-                    gz_ocr = Some(name);
-                }
-                Some(name) => plain_ocr = Some(name),
-                None => {}
-            }
-        }
-        if need_cover {
-            cover = folder
-                .volume_files(&archive_name)
-                .into_iter()
-                .find(|(_, f)| matches!(f, bunko_core::sidecar_names::VolumeFile::Cover))
-                .map(|(name, _)| name);
-        }
-    }
     let ocr = with_meta(&entries, plain_ocr).or_else(|| with_meta(&entries, gz_ocr));
     let cover = with_meta(&entries, cover);
     let series_file = entries
@@ -315,6 +277,106 @@ mod tests {
             url("series_file")
         );
         assert!(build_volume_manifest(d, "Kingdom", "w", &[]).is_none());
+    }
+
+    /// An archive or a sidecar whose suffix only the fold shows is the volume's too
+    /// (sidecar names rule 2), and a gzipped one is told by its fold.
+    #[test]
+    fn suffixes_the_fold_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for name in ["V.cb\u{200B}z", "V.mokuro.g\u{200D}z", "V.x.cb\u{200B}z"] {
+            fs::write(d.join(name), b"{}").unwrap();
+        }
+        let m = build_volume_manifest(d, "S", "v", &[]).expect("found");
+        for (key, name) in [("archive", "V.cb\u{200B}z"), ("ocr", "V.mokuro.g\u{200D}z")] {
+            let Some(JsonValue::Object(entry)) = m.get(key) else {
+                panic!("{key}: {:?}", m.get(key));
+            };
+            assert_eq!(
+                entry.get("url").and_then(JsonValue::as_str),
+                Some(reader_file_url("S", name).as_str())
+            );
+        }
+    }
+
+    /// A layer in any spelling (its id, its stem, its suffix) is in the volume's
+    /// manifest, the id folded and the file under its listed name; a correction in none.
+    #[test]
+    fn layers_in_any_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for name in [
+            "Stra\u{df}e.cbz",
+            "Stra\u{df}e.GCV.mokuro",
+            "STRASSE.x.mokuro",
+            "strasse.X.mokuro.gz",
+            "stra\u{df}e.hayai.MOKURO.GZ",
+            "STRASSE.EDIT.mokuro",
+            "Stra\u{df}e.y.cbz",
+            "STRASSE.y.mokuro",
+        ] {
+            fs::write(d.join(name), b"{}").unwrap();
+        }
+        let m = build_volume_manifest(d, "S", "Stra\u{df}e", &["x".to_string()]).expect("found");
+        let Some(JsonValue::Array(layers)) = m.get("layers") else {
+            panic!("{:?}", m.get("layers"));
+        };
+        let got: Vec<(&str, &str)> = layers
+            .iter()
+            .map(|l| {
+                let field = |k| l.as_object().unwrap().get(k).unwrap().as_str().unwrap();
+                (field("id"), field("url"))
+            })
+            .collect();
+        let url = |name| reader_file_url("S", name);
+        assert_eq!(
+            got,
+            [
+                // The plain file of a layer before its `.gz`.
+                ("x", url("STRASSE.x.mokuro").as_str()),
+                ("gcv", url("Stra\u{df}e.GCV.mokuro").as_str()),
+                ("hayai", url("stra\u{df}e.hayai.MOKURO.GZ").as_str()),
+            ]
+        );
+    }
+
+    /// The files of an archive that another spelling of its name hides stay its own, as
+    /// the catalog index and a request read them: the volume that hides it lists none of
+    /// them. (Two archives there only on a case-sensitive disk.)
+    #[test]
+    fn a_hidden_archives_files_are_in_no_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for name in [
+            "V.cbz",
+            "v.cbz",
+            "v.mokuro",
+            "v.webp",
+            "v.gcv.mokuro",
+            "V.hayai.mokuro",
+        ] {
+            fs::write(d.join(name), b"{}").unwrap();
+        }
+        if fs::read_dir(d).unwrap().count() < 6 {
+            return;
+        }
+        let m = build_volume_manifest(d, "S", "V", &[]).expect("found");
+        let Some(JsonValue::Array(layers)) = m.get("layers") else {
+            panic!("{:?}", m.get("layers"));
+        };
+        let ids: Vec<_> = layers
+            .iter()
+            .map(|l| l.as_object().unwrap().get("id").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["hayai"]);
+        for key in ["ocr", "cover"] {
+            assert!(
+                matches!(m.get(key), Some(JsonValue::Null)),
+                "{key}: {:?}",
+                m.get(key)
+            );
+        }
     }
 
     #[test]

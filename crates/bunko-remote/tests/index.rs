@@ -804,6 +804,76 @@ fn sweep_removes_only_older_generations_and_respects_keep() {
     assert_eq!(f.idx.roots(), ["root-1"]);
 }
 
+/// Where ids are paths, a folder that is removed takes the nodes below it along: another
+/// one at that path starts empty. Ids that only begin alike stay, and so does the other
+/// member of a merged folder with what is in it. Any other id is the node's own: a folder
+/// that comes back (an untrash) has its children again.
+#[test]
+fn a_removed_folder_takes_what_is_below_it_along_where_ids_are_paths() {
+    for path_ids in [true, false] {
+        let f = fx();
+        f.idx.set_path_ids(path_ids);
+        let put = |pid: &str, is_dir: bool| {
+            let (parent, name) = pid.rsplit_once('/').unwrap_or(("root-1", pid));
+            f.up(&node(pid, parent, name, is_dir, 1));
+        };
+        for d in [
+            "Caf\u{e9}",
+            "Caf\u{e9}/sub",
+            "Cafe\u{301}",
+            "Caf\u{e9} 2",
+            "caf\u{e9}",
+        ] {
+            put(d, true);
+        }
+        for v in [
+            "Caf\u{e9}/a",
+            "Caf\u{e9}/sub/b",
+            "Cafe\u{301}/other",
+            "Caf\u{e9} 2/c",
+            "caf\u{e9}/d",
+        ] {
+            put(v, false);
+        }
+        // Two spellings of one name are one folder here.
+        assert_eq!(f.names("Caf\u{e9}"), ["a", "other", "sub"]);
+        f.rm("Caf\u{e9}");
+        assert_eq!(f.names("Caf\u{e9}"), ["other"]);
+        put("Caf\u{e9}", true);
+        let kept: &[&str] = if path_ids {
+            &["other"]
+        } else {
+            &["a", "other", "sub"]
+        };
+        assert_eq!(f.names("Caf\u{e9}"), kept, "path ids: {path_ids}");
+        assert_eq!(f.idx.node("Caf\u{e9}/sub/b").is_none(), path_ids);
+        assert_eq!(f.names("Caf\u{e9} 2"), ["c"]);
+        assert_eq!(f.names("caf\u{e9}"), ["d"]);
+    }
+}
+
+/// A move to a path below which the index still knows nodes without showing them (they
+/// came without their folder): they were in an earlier folder, and the moved one shows
+/// its own.
+#[test]
+fn a_path_id_move_replaces_what_was_known_below_the_new_path() {
+    let f = fx();
+    f.up(&dir("S", "root-1", "S", 1));
+    f.up(&file("S/v", "S", "v", 1));
+    f.up(&file("T/v", "T", "v", 1));
+    f.up(&file("T/w", "T", "w", 1));
+    f.up(&file("T 2/w", "T 2", "w", 1));
+    let tx = f.idx.begin().unwrap();
+    f.idx.rebase_pids(&tx, "S", "T").unwrap();
+    f.idx
+        .upsert(&tx, &dir("T", "root-1", "T", 1), f.idx.generation(), G_S)
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(f.names("T"), ["v"]);
+    assert!(f.idx.lookup(&rel("S")).is_none());
+    assert!(f.idx.node("T 2/w").is_some());
+}
+
 #[test]
 fn merged_roots_and_nested_roots() {
     let d = tempfile::tempdir().unwrap();
@@ -1090,4 +1160,45 @@ fn an_index_from_before_the_ignorable_fold_is_refolded() {
         .map(|e| e.name)
         .collect();
     assert_eq!(v, ["Vol1", "Vol\u{200B}1"]);
+}
+
+/// Fold v2 (rule 4) replaced the UCD 15 tables and the runtime uppercase step: an index
+/// folded under rule 3 is refolded when it is opened, whatever its stored folds say.
+#[test]
+fn an_index_from_fold_rule_3_is_refolded() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("index.sqlite");
+    {
+        let idx = Index::open(&path).unwrap();
+        idx.set_roots(&[dir("root-1", "top", "mokuro-reader", 10)])
+            .unwrap();
+        let f = Fx {
+            _dir: tempfile::tempdir().unwrap(),
+            idx,
+        };
+        f.up(&dir("a", "root-1", "Caf\u{e9}", 100));
+        f.up(&dir("b", "root-1", "CAF\u{c9}", 200));
+    }
+    // As some older table left them: two folds, under rule 3.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE entry SET fold = 'stale' WHERE name = 'CAF\u{c9}'",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE meta SET v = '3' WHERE k = 'fold_rule'", [])
+        .unwrap();
+    drop(conn);
+    let idx = Index::open(&path).unwrap();
+    let v: Vec<String> = idx
+        .variants(ROOT_EID, &fold("caf\u{e9}"))
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(v, ["Caf\u{e9}", "CAF\u{c9}"]);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let rule: String = conn
+        .query_row("SELECT v FROM meta WHERE k = 'fold_rule'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rule, "4");
 }

@@ -166,3 +166,18 @@ async fn the_chosen_library_is_offered_again_until_setup_ends() {
     assert_eq!(r.status, 201, "{}", r.text());
     assert!(!base.join(DRAFT_FILE).exists());
 }
+
+/// "Who may join" starts at Nobody: a new server's accounts are made by its admins
+/// unless its owner picks another answer (interop/e2e/onboarding.mjs drives the page).
+#[test]
+fn who_may_join_starts_at_nobody() {
+    let page = bunko_server::http::static_files::WebAssets::get("setup/index.html").unwrap();
+    let page = String::from_utf8_lossy(&page.data);
+    let picked: Vec<&str> = page
+        .split("<input ")
+        .filter_map(|input| input.split('>').next())
+        .filter(|input| input.contains("name=\"reg-mode\"") && input.contains(" checked"))
+        .collect();
+    assert_eq!(picked.len(), 1, "{picked:?}");
+    assert!(picked[0].contains("value=\"disabled\""), "{picked:?}");
+}

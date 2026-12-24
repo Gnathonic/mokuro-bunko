@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use bunko_core::Role;
 use bunko_store::{Durability, Mode, Origin, WriteIntent, afs, fs};
 use parking_lot::Mutex;
 use rand::Rng;
@@ -136,6 +137,10 @@ pub struct Rejection {
     pub retry: bool,
     /// `Retry-After` seconds (a 503 from the library storage).
     pub retry_after: Option<u64>,
+    /// The error's own message (the store's, or the operating system's for a file on this
+    /// disk), for the log and for an admin's answer
+    /// ([`Rejection::said_to`]); anyone else's says `detail` alone.
+    pub cause: Option<String>,
 }
 
 impl Rejection {
@@ -151,13 +156,15 @@ impl Rejection {
             detail: detail.into(),
             retry,
             retry_after: None,
+            cause: None,
         }
     }
 
     /// An I/O error while staging or publishing. A library store's own errors keep
     /// their class (spec §3.5): not now (an outage, the lease, a sign-in, a quota) is
     /// 503 with `Retry-After`, a precondition 412, a full store 507, a refused name
-    /// 400; anything else is the server's own failure (500).
+    /// 400; anything else is the server's own failure (500). The error's own message is
+    /// the `cause`.
     pub fn from_io(e: &io::Error, doing: &str) -> Self {
         // An OS error (a local disk) carries no payload; a full cloud account comes
         // from the library store with its provider's error inside.
@@ -165,45 +172,62 @@ impl Rejection {
         let cloud_full = e.get_ref().is_some()
             && !bunko_store::is_local_disk_full(e)
             && bunko_store::classify(e) == bunko_store::ErrorClass::StorageFull;
+        let cause = Some(match e.get_ref() {
+            Some(_) => bunko_store::error_message(e),
+            None => strerror(e),
+        });
         if cloud_full {
-            return Rejection::new(
-                507,
-                "disk-full",
-                "The library storage is full; the upload was not stored.",
-                false,
-            );
+            return Rejection {
+                cause,
+                ..Rejection::new(
+                    507,
+                    "disk-full",
+                    "The library storage is full; the upload was not stored.",
+                    false,
+                )
+            };
         }
         if is_disk_full(e) {
-            return Rejection::new(
-                507,
-                "disk-full",
-                "The server's disk is full; the upload was not stored.",
-                false,
-            );
+            return Rejection {
+                cause,
+                ..Rejection::new(
+                    507,
+                    "disk-full",
+                    "The server's disk is full; the upload was not stored.",
+                    false,
+                )
+            };
         }
         // An OS error (a local library, the staging disk) carries no payload and stays
         // the server's own failure, as it always was; a library store's errors do.
         if e.get_ref().is_none() {
-            return Rejection::new(
-                500,
-                "server-error",
-                format!("The server failed {doing}: {}.", strerror(e)),
-                true,
-            );
+            return Rejection {
+                cause,
+                ..Rejection::new(
+                    500,
+                    "server-error",
+                    format!("The server failed {doing}."),
+                    true,
+                )
+            };
         }
         if bunko_store::classify(e) == bunko_store::ErrorClass::AlreadyExists {
             // A create-only publish (If-None-Match: *) found the name taken.
-            return Rejection::new(
-                412,
-                "server-error",
-                "The upload was not stored: the file was created meanwhile.",
-                false,
-            );
+            return Rejection {
+                cause,
+                ..Rejection::new(
+                    412,
+                    "server-error",
+                    "The upload was not stored: the file was created meanwhile.",
+                    false,
+                )
+            };
         }
         let d = crate::response::DavError::from_io(e);
         match d.status.as_u16() {
             503 | 412 | 400 => Rejection {
                 retry_after: d.retry_after,
+                cause: d.cause,
                 ..Rejection::new(
                     d.status.as_u16(),
                     "server-error",
@@ -211,13 +235,31 @@ impl Rejection {
                     d.status.as_u16() == 503,
                 )
             },
-            _ => Rejection::new(
-                500,
-                "server-error",
-                format!("The server failed {doing}: {}.", strerror(e)),
-                true,
-            ),
+            _ => Rejection {
+                cause,
+                ..Rejection::new(
+                    500,
+                    "server-error",
+                    format!("The server failed {doing}."),
+                    true,
+                )
+            },
         }
+    }
+
+    /// As an answer to `role` says it: an admin's `detail` has the error's own message too,
+    /// and `true` says so.
+    pub(crate) fn said_to(mut self, role: Role) -> (Self, bool) {
+        let own = self.cause.is_some() && crate::response::reads_causes(role);
+        if own {
+            self.detail = format!("{}.", self.log_text().trim_end_matches('.'));
+        }
+        (self, own)
+    }
+
+    /// What the log says of it: the answer's text, and the error's own message.
+    pub(crate) fn log_text(&self) -> String {
+        crate::response::with_cause(self.detail.trim_end_matches('.'), self.cause.as_deref())
     }
 }
 
@@ -255,10 +297,6 @@ pub type BeforePublish = Box<dyn FnOnce(&Path) + Send>;
 /// What [`Staging::recheck_before_publish`] asks: may the write still land? Blocking.
 pub type Recheck = Box<dyn FnOnce() -> Result<(), crate::Refusal> + Send>;
 
-/// What [`Staging::check_name_before_publish`] asks under its lock: is the name still
-/// the write's to take (`Some`: the refusal)? Blocking.
-pub type NameCheck = Box<dyn FnOnce() -> Option<Rejection> + Send>;
-
 /// One body being staged at `<dest dir>/.<name>.upload-<random>.tmp`. Dropping it before
 /// [`Staging::commit`] discards the staged bytes (an aborted or rejected upload never
 /// touches the destination).
@@ -277,8 +315,6 @@ pub struct Staging {
     before_publish: Option<BeforePublish>,
     /// Asked once the body is checked, right before it is compared and published.
     recheck: Option<Recheck>,
-    /// Asked last, under the lock of its key, held through the publish.
-    name_check: Option<(crate::AccountWriteLocks, PathBuf, NameCheck)>,
 }
 
 impl Drop for Staging {
@@ -358,7 +394,6 @@ impl Staging {
                         mode: Mode::Replace { base: None },
                         before_publish: None,
                         recheck: None,
-                        name_check: None,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -392,18 +427,6 @@ impl Staging {
     /// may refuse the write after all (a 403 with the refusal's detail).
     pub fn recheck_before_publish(&mut self, f: Recheck) {
         self.recheck = Some(f);
-    }
-
-    /// At commit, last before the publish: `check` asked under `locks`' lock of `key`,
-    /// which is held until the file is published, so writers holding one key are
-    /// checked and published one at a time. A refusal discards the staged body.
-    pub fn check_name_before_publish(
-        &mut self,
-        locks: crate::AccountWriteLocks,
-        key: PathBuf,
-        check: NameCheck,
-    ) {
-        self.name_check = Some((locks, key, check));
     }
 
     /// The publish's precondition (default: replace whatever is there).
@@ -488,7 +511,7 @@ impl Staging {
             }
             digest_verified = Some(algo.name());
         }
-        let is_cbz = paths::py_suffix(&paths::file_name(&self.dest)).eq_ignore_ascii_case(".cbz");
+        let is_cbz = crate::methods::is_cbz(&self.dest);
         if is_cbz {
             let temp = self.temp.clone();
             let result = bunko_core::mem::spawn_blocking(move || verify_staged(&temp))
@@ -534,27 +557,6 @@ impl Staging {
                 ));
             }
         }
-        let _held = match self.name_check.take() {
-            Some((locks, key, check)) => {
-                let held = locks.lock(key).await;
-                let refused =
-                    bunko_core::mem::spawn_blocking(move || bunko_store::interactive(check))
-                        .await
-                        .map_err(|_| {
-                            Rejection::new(
-                                500,
-                                "server-error",
-                                "The server failed checking the upload: name check panicked.",
-                                true,
-                            )
-                        })?;
-                if let Some(rejection) = refused {
-                    return Err(rejection);
-                }
-                Some(held)
-            }
-            None => None,
-        };
         if self.keep_identical {
             let (temp, dest) = (self.temp.clone(), self.dest.clone());
             let same = bunko_core::mem::spawn_blocking(move || same_bytes(&temp, &dest))
@@ -1098,6 +1100,14 @@ mod tests {
             "x",
         );
         assert_eq!((r.status, r.retry_after), (503, Some(7)));
+        // The store's own message is for the log and an admin.
+        assert_eq!(
+            (r.detail.as_str(), r.cause.as_deref()),
+            (
+                "The upload was not stored: the library storage is unavailable.",
+                Some("throttled")
+            )
+        );
         let r = Rejection::from_io(&bunko_store::conflict("the base changed"), "x");
         assert_eq!((r.status, r.retry), (412, false));
         let r = Rejection::from_io(
@@ -1105,19 +1115,37 @@ mod tests {
             "x",
         );
         assert_eq!(r.status, 412);
+        assert_eq!(r.cause.as_deref(), Some("S/v.cbz: exists"));
+        for full in [
+            io::Error::new(io::ErrorKind::StorageFull, "own"),
+            bunko_store::local_disk_full("own"),
+        ] {
+            let r = Rejection::from_io(&full, "x");
+            assert_eq!((r.status, r.cause.as_deref()), (507, Some("own")));
+        }
         let r = Rejection::from_io(&io::Error::from(io::ErrorKind::StorageFull), "x");
         assert_eq!((r.status, r.reason), (507, "disk-full"));
         let r = Rejection::from_io(&io::Error::other("boom"), "saving the upload");
         assert_eq!((r.status, r.retry, r.retry_after), (500, true, None));
-        assert_eq!(r.detail, "The server failed saving the upload: boom.");
+        assert_eq!(r.detail, "The server failed saving the upload.");
+        assert_eq!(r.cause.as_deref(), Some("boom"));
+        assert_eq!(r.clone().said_to(Role::Editor), (r.clone(), false));
+        let (admins, own) = r.said_to(Role::Admin);
+        assert_eq!(
+            (admins.detail.as_str(), own),
+            ("The server failed saving the upload: boom.", true)
+        );
         // OS errors (a local library) are the server's own, whatever their kind.
         for errno in [
             107, /* ENOTCONN */
             17,  /* EEXIST */
             13,  /* EACCES */
         ] {
-            let r = Rejection::from_io(&io::Error::from_raw_os_error(errno), "x");
+            let e = io::Error::from_raw_os_error(errno);
+            let r = Rejection::from_io(&e, "x");
             assert_eq!((r.status, r.reason), (500, "server-error"), "errno {errno}");
+            assert_eq!(r.detail, "The server failed x.");
+            assert_eq!(r.cause, Some(strerror(&e)), "errno {errno}");
         }
     }
 

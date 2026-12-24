@@ -410,8 +410,9 @@ pub fn run(a: &RigArgs) -> Result<()> {
             &paths.out.join("reader-build.log"),
         )?;
         playwright::ensure_installed(&interop)?;
-        let port = super::server::free_port()?;
-        let preview = reader::Preview::start(&co.dir, port, &paths.out.join("reader-preview.log"))?;
+        let preview = super::server::on_a_free_port("the reader's preview", |port| {
+            reader::Preview::start(&co.dir, port, &paths.out.join("reader-preview.log"))
+        })?;
         eprintln!("reader {} at {}", co.reader_sha(), preview.url);
         served = Some((co, preview));
     }

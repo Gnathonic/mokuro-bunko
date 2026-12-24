@@ -20,6 +20,8 @@ use axum::body::Body;
 use bunko_core::{Config, Role};
 use bunko_db::{AuditDetails, NewAuditEvent, OcrSidecar, UserStatus};
 use bunko_server::app::{ServeOptions, Services, assemble};
+use bunko_server::ocr::collect::{CollectRequest, Outcome};
+use bunko_server::ocr::types::{FileFacts, Job, stamp_of};
 use bunko_server::ocr::upgrade::{Upgrade, Verdict};
 use http::{Request, StatusCode};
 use serde_json::Value;
@@ -239,6 +241,44 @@ impl Env {
         self.up().swap(&self.lib(rel), &out, "generated")
     }
 
+    /// An upgrade job's result, handed to the collector with the archive as it is now.
+    fn collect_upgrade(&self, rel: &str) -> Outcome {
+        let layout = self.services.core.layout.clone();
+        let spool = self.storage.join(".processing/s-1/c-1");
+        std::fs::create_dir_all(&spool).unwrap();
+        let result = spool.join("result.mokuro");
+        std::fs::write(&result, hayai()).unwrap();
+        let rows = self.up().rows.lock().clone();
+        let row = rows.iter().find(|r| r.primary).unwrap().clone();
+        let stamp = stamp_of(&self.lib(rel));
+        assert!(stamp.is_some());
+        let locks = self.services.dav.write_locks().clone();
+        bunko_server::ocr::collect::run(CollectRequest {
+            job: Job::upgrade(rel, &row.id),
+            rows,
+            row,
+            library: layout.library(),
+            inbox: layout.inbox(),
+            result,
+            expected_sha256: None,
+            stamp,
+            machine: "local".into(),
+            account: None,
+            runner_build: None,
+            pages: Some(3),
+            failed_pages: Some(0),
+            generator: "mokuro-bunko test".into(),
+            db: Some(self.services.db.clone()),
+            facts: Arc::new(FileFacts),
+            locks: Arc::new(DavLocks(locks)),
+            sid: "s-1".into(),
+            claim: "c-1".into(),
+            congestion: None,
+            upgrade: Some(self.up().clone()),
+        })
+        .outcome
+    }
+
     /// The details of every `ocr_sidecar_upgraded` audit row, newest first.
     fn upgrade_audits(&self) -> Vec<Value> {
         self.services
@@ -282,14 +322,27 @@ impl Env {
     }
 }
 
+/// The locks the server's WebDAV writes take.
+struct DavLocks(bunko_dav::PathWriteLocks);
+
+impl bunko_library::service::PathWriteLocks for DavLocks {
+    fn try_lock(&self, path: &Path) -> Option<Box<dyn Send>> {
+        self.0.try_lock(path).map(|g| Box::new(g) as Box<dyn Send>)
+    }
+}
+
 async fn put_via(app: &Router, path: &str, body: &[u8]) -> StatusCode {
+    send_via(app, "PUT", path, body).await
+}
+
+async fn send_via(app: &Router, method: &str, path: &str, body: &[u8]) -> StatusCode {
     use base64::Engine;
     let auth = format!(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode("admin:pass1234")
     );
     let req = Request::builder()
-        .method("PUT")
+        .method(method)
         .uri(path)
         .header("host", "localhost:8080")
         .header("authorization", auth)
@@ -897,4 +950,109 @@ async fn an_edited_main_sidecar_is_never_replaced_and_an_edited_layer_never_swap
     .unwrap();
     env.row("B/V1.hayai-nova.mokuro", "hayai-nova", "ppocr-manga");
     assert_eq!(env.judge("B/V1.cbz"), Verdict::NeedsOcr);
+}
+
+/// A volume deleted while its new OCR is put in place gets none: not as its main file, and
+/// not as the layer beside a main a reader edited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgrade_writes_nothing_for_a_volume_that_was_deleted() {
+    let env = Env::without_scheduler();
+    env.mkcol("A");
+    let archive = env.lib("A/V1.cbz");
+    std::fs::write(&archive, cbz(3)).unwrap();
+    let gone = archive.clone();
+    env.up().set_swap_hook(Some(Arc::new(move |_: &Path| {
+        std::fs::remove_file(&gone).unwrap();
+    })));
+    let err = env.upgrade_generated("A/V1.cbz", hayai()).unwrap_err();
+    env.up().set_swap_hook(None);
+    assert!(err.contains("is gone"), "{err}");
+    assert_eq!(sidecars(&env.lib("A")), Vec::<String>::new());
+
+    env.volume_on_disk("B", &sealed_then_edited(BUNKO_OLD));
+    let result = env._dir.path().join("result.mokuro");
+    std::fs::write(&result, hayai()).unwrap();
+    let archive = env.lib("B/V1.cbz");
+    let stamp = stamp_of(&archive);
+    assert!(stamp.is_some());
+    std::fs::write(&archive, cbz(4)).unwrap();
+    let r = env.up().install_for_edited(&archive, &result, stamp);
+    assert_eq!(r, Err(Outcome::Discarded));
+    std::fs::remove_file(&archive).unwrap();
+    let r = env.up().install_for_edited(&archive, &result, None);
+    assert_eq!(r, Err(Outcome::Discarded));
+    assert_eq!(sidecars(&env.lib("B")), ["V1.mokuro"]);
+}
+
+/// So does an upgrade job's result that the collector hands over, also when another volume
+/// has the name by then: that one's own file stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgrade_result_is_discarded_with_the_archive_it_was_read_from() {
+    let env = Env::without_scheduler();
+    for (folder, another) in [("A", None), ("B", Some(cbz(4)))] {
+        env.volume_on_disk(folder, LEGACY);
+        let archive = env.lib(&format!("{folder}/V1.cbz"));
+        env.up()
+            .set_swap_hook(Some(Arc::new(move |_: &Path| match &another {
+                None => std::fs::remove_file(&archive).unwrap(),
+                Some(bytes) => std::fs::write(&archive, bytes).unwrap(),
+            })));
+        let done = env.collect_upgrade(&format!("{folder}/V1.cbz"));
+        env.up().set_swap_hook(None);
+        assert_eq!(done, Outcome::Discarded, "{folder}");
+        let main = std::fs::read_to_string(env.lib(&format!("{folder}/V1.mokuro")));
+        assert_eq!(main.unwrap(), LEGACY, "{folder}");
+        assert_eq!(sidecars(&env.lib(folder)), ["V1.mokuro"], "{folder}");
+    }
+}
+
+/// A volume is not deleted while its new OCR is put in place, neither its archive nor its
+/// file: whatever order a client deletes them in, nothing is written after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_is_not_deleted_while_its_new_ocr_is_put_in_place() {
+    let env = Env::without_scheduler();
+    env.volume_on_disk("A", LEGACY);
+    let (app, handle) = (env.app.clone(), tokio::runtime::Handle::current());
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let answers = seen.clone();
+    env.up().set_swap_hook(Some(Arc::new(move |_: &Path| {
+        for name in ["V1.mokuro", "V1.cbz"] {
+            let path = format!("/mokuro-reader/A/{name}");
+            let status = handle.block_on(send_via(&app, "DELETE", &path, b""));
+            answers.lock().push(status);
+        }
+    })));
+    let done = bunko_core::mem::block_in_place(|| env.collect_upgrade("A/V1.cbz"));
+    env.up().set_swap_hook(None);
+    assert_eq!(*seen.lock(), [StatusCode::LOCKED; 2]);
+    assert_eq!(done, Outcome::Installed(env.lib("A/V1.mokuro")));
+    let r = send_via(&env.app, "DELETE", "/mokuro-reader/A/V1.cbz", b"").await;
+    assert_eq!(r, StatusCode::NO_CONTENT);
+    assert_eq!(sidecars(&env.lib("A")), Vec::<String>::new());
+}
+
+/// While a client writes the archive its result waits for the next scan (the archive would
+/// be read again and again meanwhile); while one writes the sidecar, for a moment only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_waits_while_a_client_writes_the_volume() {
+    let env = Env::without_scheduler();
+    let locks = env.services.dav.write_locks().clone();
+    let edited = sealed_then_edited(BUNKO_OLD);
+    for (folder, main) in [("A", LEGACY), ("B", &edited)] {
+        env.volume_on_disk(folder, main);
+        let rel = format!("{folder}/V1.cbz");
+        let writing = locks.try_lock(&env.lib(&rel)).unwrap();
+        let done = env.collect_upgrade(&rel);
+        assert!(matches!(done, Outcome::Held(_)), "{folder}: {done:?}");
+        drop(writing);
+        let writing = locks.try_lock(&env.lib(&format!("{folder}/V1.mokuro")));
+        let done = env.collect_upgrade(&rel);
+        assert!(matches!(done, Outcome::Busy(_)), "{folder}: {done:?}");
+        drop(writing);
+        assert_eq!(sidecars(&env.lib(folder)), ["V1.mokuro"], "{folder}");
+        let kept = std::fs::read_to_string(env.lib(&format!("{folder}/V1.mokuro")));
+        assert_eq!(kept.unwrap(), main, "{folder}");
+        let done = env.collect_upgrade(&rel);
+        assert!(matches!(done, Outcome::Installed(_)), "{folder}: {done:?}");
+    }
 }

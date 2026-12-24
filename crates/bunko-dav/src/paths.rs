@@ -36,6 +36,73 @@ pub fn decode_request_path(raw: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// May a request name this decoded path? Not with a NUL byte or a `..` segment, and on
+/// Windows not with a `\`: no name there has one, and `/` separates the folders of a
+/// request.
+pub fn is_clean_path(decoded: &str) -> bool {
+    !decoded.contains('\0')
+        && !(cfg!(windows) && decoded.contains('\\'))
+        && !decoded.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// A `Destination` header value, still encoded, in its parts (`prefix`, `path` and
+/// `suffix` follow each other in it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Destination<'a> {
+    /// `http://host` of a full address, empty for a bare path.
+    pub prefix: &'a str,
+    /// The `host[:port]` of a full address.
+    pub authority: Option<&'a str>,
+    pub path: &'a str,
+    /// The query and the fragment, which are not part of the path.
+    pub suffix: &'a str,
+}
+
+impl<'a> Destination<'a> {
+    /// Split a header value: an address, or a path when it starts with `/` (a `://` in
+    /// it is part of the path). Nothing is decoded before the split, so an escaped `#` or
+    /// `?` belongs to a name, and an escaped `/` starts no address: it separates folders,
+    /// as in a request's own path.
+    pub fn split(raw: &'a str) -> Self {
+        let (address, suffix) = raw.split_at(raw.find(['?', '#']).unwrap_or(raw.len()));
+        let host = (!address.starts_with('/'))
+            .then(|| address.find("://"))
+            .flatten()
+            .map(|i| i + 3);
+        let Some(host) = host else {
+            return Self {
+                prefix: "",
+                authority: None,
+                path: address,
+                suffix,
+            };
+        };
+        let (prefix, path) = match address[host..].find('/') {
+            Some(i) => address.split_at(host + i),
+            None => (address, "/"),
+        };
+        Self {
+            prefix,
+            authority: Some(&prefix[host..]),
+            path,
+            suffix,
+        }
+    }
+
+    /// The path, decoded once. `None` when it is not UTF-8 or not [`is_clean_path`]: such
+    /// a request is refused.
+    pub fn decoded_path(&self) -> Option<String> {
+        decode_request_path(self.path).filter(|p| is_clean_path(p))
+    }
+}
+
+/// The decoded path a `Destination` header names. Everything that reads the header
+/// (authorization and WebDAV above all) takes the path from here, so that all of them get
+/// the same decoded one. `None`: WebDAV refuses the request (400).
+pub fn destination_path(raw: &str) -> Option<String> {
+    Destination::split(raw).decoded_path()
+}
+
 /// `"/" + path.strip("/")`, the normalisation every 0.5.2 path helper applies.
 pub fn normalize(path: &str) -> String {
     let trimmed = path.trim_matches('/');

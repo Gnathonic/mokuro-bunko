@@ -104,6 +104,45 @@ async fn pinned_answers_and_the_admin_password_variable() {
         options.text()
     );
     assert_eq!(r.status, 201, "{}", r.text());
+    // The variable names the mode at every start: a config that cannot be saved does not
+    // hold hosting up.
+    let env = Env::with_config(|c| c.registration.mode = "disabled".into());
+    std::fs::create_dir(env.dir.path().join("config.yaml.tmp")).unwrap();
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete"),
+            json!({"purpose": "host",
+                   "admin": {"username": "admin", "password": "password123"},
+                   "library": {"serve_readers": true},
+                   "registration": {"mode": "invite"}}),
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    // It says nothing about readers: that answer is the file's to keep.
+    let env = Env::with_config(|c| c.registration.mode = "disabled".into());
+    std::fs::create_dir(env.dir.path().join("config.yaml.tmp")).unwrap();
+    let no_readers = || {
+        json_body(
+            req("POST", "/setup/api/complete"),
+            json!({"purpose": "host",
+                   "admin": {"username": "admin", "password": "password123"},
+                   "library": {"serve_readers": false},
+                   "registration": {"mode": "disabled"}}),
+        )
+    };
+    let r = env.send(no_readers()).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(
+        r.text().contains("or set MOKURO_SERVE_READERS,"),
+        "{}",
+        r.text()
+    );
+    // With both variables set, as the error says, setup finishes.
+    unsafe { std::env::set_var("MOKURO_SERVE_READERS", "false") };
+    env.config().server.serve_readers = false;
+    let r = env.send(no_readers()).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    unsafe { std::env::remove_var("MOKURO_SERVE_READERS") };
     unsafe { std::env::remove_var("MOKURO_REGISTRATION_MODE") };
 
     // MOKURO_SERVE_READERS=true serves readers whatever the answer.

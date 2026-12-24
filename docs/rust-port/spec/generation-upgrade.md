@@ -206,10 +206,12 @@ For each candidate, in this order:
 
 ## 5. The swap
 
-With the volume's per-path write lock held, and with the new content already
-validated and normalized in the workspace. The bare file must still be the
-version the census judged (its stat, and on a remote store its content
-version); if it changed, the swap skips and the next census judges it again.
+With the write locks of the bare file and of the archive held until the new
+file is in place, and with the new content already validated and normalized in
+the workspace. The archive must still be the one the new content was read from,
+or the result is discarded. The bare file must still be the version the census
+judged (its stat, and on a remote store its content version); if it changed,
+the swap skips and the next census judges it again.
 
 1. **No copy (owner decision, 2026-11-01).** The old bare file is replaced
    outright, whoever wrote it: nothing is published beside it, and no

@@ -297,7 +297,7 @@ pub(crate) fn listing(rng: &mut Rng) -> Vec<(String, bool)> {
         .map(|_| *rng.pick(TEMPLATES))
         .collect();
     // Half the folders also hold a whole volume family (an archive, its sidecars and
-    // layers), so rule v1's hidden files and the personal layers come up.
+    // layers), so rule 2's hidden files and the personal layers come up.
     if rng.below(2) == 0 {
         pool.extend_from_slice(rng.pick(FAMILIES));
     }

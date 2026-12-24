@@ -34,6 +34,8 @@ pub mod reading;
 pub use aside::{MovedAside, moved_aside};
 pub use gauges::Gauges;
 pub use layer::layer;
+#[cfg(test)]
+pub(crate) use layer::per_user_destination;
 
 use crate::core::{Core, RequestCtx};
 use bunko_core::Role;

@@ -170,6 +170,10 @@ async fn a_local_library_gives_each_correction_to_its_last_writer() {
     // Its writer's account is disabled: nobody to give it to.
     write(&lib.join("S/Y.edit-2.mokuro"), &layer("bob"));
     e.audit("upload", "bob", "library", "S/Y.edit-2.mokuro");
+    // Named otherwise than its volume: given the name every reader pairs with it.
+    write(&lib.join("S/Stra\u{df}e.cbz"), b"volume");
+    write(&lib.join("S/STRASSE.EDIT.mokuro"), &layer("carol"));
+    e.audit("upload", "carol", "library", "S/STRASSE.EDIT.mokuro");
     // A dotted volume's own primary is no correction.
     write(&lib.join("S/D.edit.cbz"), b"volume");
     write(&lib.join("S/D.edit.mokuro"), &layer("primary"));
@@ -192,6 +196,16 @@ async fn a_local_library_gives_each_correction_to_its_last_writer() {
         std::fs::read(e.overlay("alice", "S/X.edit-2.mokuro")).unwrap(),
         layer("alice-older")
     );
+    eventually("the respelled correction", || {
+        !lib.join("S/STRASSE.EDIT.mokuro").exists()
+    })
+    .await;
+    let mut carols: Vec<String> = std::fs::read_dir(e.overlay("carol", "S"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    carols.sort();
+    assert_eq!(carols, ["Stra\u{df}e.edit.mokuro"]);
     for kept in ["S/W.edit.mokuro", "S/Y.edit-2.mokuro", "S/D.edit.mokuro"] {
         assert!(lib.join(kept).exists(), "{kept}");
     }

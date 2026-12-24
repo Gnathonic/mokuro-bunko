@@ -874,6 +874,8 @@ impl Scheduler {
                         "too many results are still waiting to be uploaded to the library storage",
                     "storage-disk-low" =>
                         "the disk under the library's local store is short of free space",
+                    "storage-not-writable" =>
+                        "the library storage does not take this Bunko's writes",
                     _ => "the library storage is unavailable",
                 }
             )),

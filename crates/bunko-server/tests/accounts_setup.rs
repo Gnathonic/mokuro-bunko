@@ -2411,6 +2411,186 @@ async fn a_failed_save_leaves_setup_open() {
     assert_eq!(r.json(), json!({"needs_setup": true}));
 }
 
+/// Hosting: a registration mode that could not be saved would be another one after the
+/// next start. Setup reports the error and stays open; with the file writable again the
+/// same answers finish it.
+#[tokio::test]
+async fn hosting_reports_a_mode_it_cannot_save() {
+    let env = Env::new();
+    let config = env.dir.path().join("config.yaml");
+    std::fs::write(&config, "server:\n  port: 8080\n").unwrap();
+    // The new file is written here first: a directory in its place stops the save.
+    let blocked = env.dir.path().join("config.yaml.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let finish = |mode: &str| {
+        json_body(
+            req("POST", "/setup/api/complete"),
+            json!({"purpose": "host",
+                   "admin": {"username": "admin", "password": "password123"},
+                   "library": {"serve_readers": true},
+                   "registration": {"mode": mode}}),
+        )
+    };
+    let r = env.send(finish("disabled")).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    let error = r.json()["error"].as_str().unwrap().to_string();
+    assert!(error.contains("could not write"), "{error}");
+    assert!(
+        error.contains(
+            "Make the config file and its folder writable, or set MOKURO_REGISTRATION_MODE, and finish setup again."
+        ),
+        "{error}"
+    );
+    assert!(env.db.list_users(None).unwrap().is_empty());
+    assert_eq!(env.deps.core.config.read().registration.mode, "self");
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "server:\n  port: 8080\n"
+    );
+    let r = env.send(empty(req("GET", "/setup/api/status"))).await;
+    assert_eq!(r.json(), json!({"needs_setup": true}));
+
+    std::fs::remove_dir(&blocked).unwrap();
+    let r = env.send(finish("disabled")).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let saved = bunko_core::config::load_config(Some(&config)).unwrap();
+    assert_eq!(saved.registration.mode, "disabled");
+
+    // The mode the server has already: nothing is lost, setup goes on as before.
+    let env = Env::new();
+    std::fs::create_dir(env.dir.path().join("config.yaml.tmp")).unwrap();
+    let r = env.send(finish("self")).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// What the next start would not have is an error; what the owner can set again in the
+/// admin panel is a note.
+#[tokio::test]
+async fn hosting_reports_the_answers_it_cannot_save() {
+    const RETRY: &str = "Make the config file and its folder writable";
+    let readers = |on: bool| json!({"serve_readers": on});
+    let ddns = json!({"access": "dyndns",
+        "dyndns": {"provider": "duckdns", "domain": "x.duckdns.org", "token": "tok"}});
+    for (what, file, library, mode, remote, refused) in [
+        (
+            "no readers",
+            "registration: {mode: disabled}",
+            readers(false),
+            "disabled",
+            json!({}),
+            Some(", or set MOKURO_SERVE_READERS, and"),
+        ),
+        (
+            "no readers, another mode",
+            "server: {port: 8080}",
+            readers(false),
+            "disabled",
+            json!({}),
+            Some(", or set MOKURO_REGISTRATION_MODE and MOKURO_SERVE_READERS, and"),
+        ),
+        (
+            "HTTPS",
+            "server: {port: 8080}",
+            readers(true),
+            "self",
+            json!({"ssl": {"mode": "self-signed"}}),
+            Some(" and finish"),
+        ),
+        (
+            "Dynamic DNS",
+            "server: {port: 8080}",
+            readers(true),
+            "self",
+            ddns,
+            Some(" and finish"),
+        ),
+        (
+            "an unreadable file",
+            "server: [",
+            readers(true),
+            "self",
+            json!({}),
+            Some(", or set MOKURO_REGISTRATION_MODE and MOKURO_SERVE_READERS, and"),
+        ),
+        (
+            "web apps",
+            "server: {port: 8080}",
+            readers(true),
+            "self",
+            json!({"cors_origins": ["https://reader.example"]}),
+            None,
+        ),
+    ] {
+        let env = Env::new();
+        std::fs::write(env.dir.path().join("config.yaml"), file).unwrap();
+        std::fs::create_dir(env.dir.path().join("config.yaml.tmp")).unwrap();
+        let r = env
+            .send(json_body(
+                req("POST", "/setup/api/complete"),
+                json!({"purpose": "host",
+                       "admin": {"username": "admin", "password": "password123"},
+                       "library": library, "remote": remote,
+                       "registration": {"mode": mode}}),
+            ))
+            .await;
+        let users = env.db.list_users(None).unwrap().len();
+        if let Some(instead) = refused {
+            assert_eq!((r.status, users), (500, 0), "{what}: {}", r.text());
+            let error = r.json()["error"].as_str().unwrap().to_string();
+            assert!(
+                error.contains(&format!("{RETRY}{instead}")),
+                "{what}: {error}"
+            );
+        } else {
+            assert_eq!((r.status, users), (201, 1), "{what}: {}", r.text());
+            assert!(r.text().contains(RETRY), "{what}: {}", r.text());
+        }
+    }
+}
+
+/// An attempt that was cut off (the browser went away during the save) leaves its answers
+/// in the running configuration only. The next attempt goes by the file.
+#[tokio::test]
+async fn the_answers_of_an_attempt_that_was_cut_off_are_not_saved_ones() {
+    let file = "server: {host: 0.0.0.0}\nregistration: {mode: self}\n";
+    let env = Env::with_config(|c| c.registration.mode = "disabled".into());
+    std::fs::write(env.dir.path().join("config.yaml"), file).unwrap();
+    std::fs::create_dir(env.dir.path().join("config.yaml.tmp")).unwrap();
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete"),
+            json!({"purpose": "host",
+                   "admin": {"username": "admin", "password": "password123"},
+                   "library": {"serve_readers": true},
+                   "registration": {"mode": "disabled"}}),
+        ))
+        .await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(env.db.list_users(None).unwrap().is_empty());
+
+    // The simple setup from this computer: its listen address as well, and the restart
+    // onto it.
+    let (env, restarts) = simple_env(|c| {
+        c.server.host = "127.0.0.1".into();
+        c.server.serve_readers = false;
+        c.registration.mode = "disabled".into();
+    });
+    let blocked = env.dir.path().join("config.yaml.tmp");
+    std::fs::write(
+        env.dir.path().join("config.yaml"),
+        "server: {host: 0.0.0.0, serve_readers: false}\nregistration: {mode: disabled}\n",
+    )
+    .unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    let r = simple_here(&env).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    std::fs::remove_dir(&blocked).unwrap();
+    let r = simple_here(&env).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(r.json()["listen"], "127.0.0.1");
+    assert_eq!(restarts_after_the_answer(&restarts).await, 1);
+}
+
 /// A browser at `http://[::1]:…` keeps reaching the server: it listens on `::1`.
 #[tokio::test]
 async fn a_browser_at_the_ipv6_loopback_keeps_it() {

@@ -28,15 +28,25 @@ export function signIn(reader, rig) {
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-/** Every file below `dir` on disk, as `[path relative to it, bytes]`. */
-function walk(dir, rel = '') {
-    const out = [];
-    for (const e of readdirSync(path.join(dir, rel), { withFileTypes: true })) {
-        const r = rel ? `${rel}/${e.name}` : e.name;
-        if (e.isDirectory()) out.push(...walk(dir, r));
-        else out.push([r, readFileSync(path.join(dir, r))]);
+/**
+ * Every file below `dir` on disk, as `[path relative to it, bytes]`. A file or folder
+ * that goes away between its listing and its read (Bunko and the reader move and delete
+ * meanwhile) means the whole listing is taken again, `tries` times at most: left out, a
+ * file that is being replaced would look absent. A missing `dir` throws at once.
+ */
+export function walk(dir, { tries = 5, list = readdirSync, read = readFileSync } = {}) {
+    const below = (rel) =>
+        list(path.join(dir, rel), { withFileTypes: true }).flatMap((e) => {
+            const r = rel ? `${rel}/${e.name}` : e.name;
+            return e.isDirectory() ? below(r) : [[r, read(path.join(dir, r))]];
+        });
+    for (let left = tries - 1; ; left--) {
+        try {
+            return below('');
+        } catch (e) {
+            if (e.code !== 'ENOENT' || e.path === path.join(dir, '') || left <= 0) throw e;
+        }
     }
-    return out;
 }
 
 /** Bunko's trash in a folder library (`.mokuro-bunko-trash`): no reader lists it. */

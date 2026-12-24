@@ -562,7 +562,6 @@ impl MetadataService {
         let mut files: Vec<String> = Vec::new();
         let mut dirs: Vec<String> = Vec::new();
         for (name, path) in entries {
-            let lower = crate::pyunicode::lower(&name);
             let Some(meta) = fsutil::stat(&path) else {
                 continue;
             };
@@ -572,7 +571,7 @@ impl MetadataService {
                 }
                 continue;
             }
-            if lower.ends_with(".cbz") {
+            if crate::sidecar::is_cbz_name(&name) {
                 latest = latest.max(fsutil::py_mtime(&meta));
             }
             files.push(name);
@@ -581,7 +580,7 @@ impl MetadataService {
         let listed = crate::sidecar::Listed { files, dirs };
         let files = &listed.files;
         // The first volume's cover as the thumbnail worker writes it: in the spelling
-        // the folder lists (`v.webp` for `V.cbz`, rule v1, never a shadowed archive's).
+        // the folder lists (`v.webp` for `V.cbz`, rule 2, never a shadowed archive's).
         let cover_path = volumes
             .iter()
             .find_map(|volume| {

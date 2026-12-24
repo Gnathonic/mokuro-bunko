@@ -112,6 +112,53 @@ impl OcrStatusSource for Progress {
     }
 }
 
+/// A source whose progress document is this one.
+struct Source(Value);
+
+impl OcrStatusSource for Source {
+    fn progress(&self) -> Option<Map<String, Value>> {
+        self.0.as_object().cloned()
+    }
+}
+
+/// `/catalog/api/ocr-status` carries what the page shows, whatever else the source's
+/// document has. A field the source leaves out is left out, and a null stays one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reading_status_carries_what_the_page_shows() {
+    let mut env = catalog_env(|_| {}).await;
+    let shown = json!({"active": true, "series": "Dr Stone", "volume": "Volume 02",
+                       "percent": 40, "eta_seconds": 12, "updated_at": 1_790_000_000.5});
+    let mut source = shown.clone();
+    for (key, value) in [
+        ("status", json!("ocr")),
+        ("engine", json!("hayai-nova")),
+        ("slot", json!(3)),
+        ("a_field_of_tomorrow", json!({"percent": 1})),
+        ("jobs", json!([shown.clone(), shown.clone()])),
+    ] {
+        source[key] = value;
+    }
+    env.deps.ocr_status = Some(Arc::new(Source(source)));
+    let status = env.send(get("/catalog/api/ocr-status")).await;
+    assert_eq!((status.status, status.json()), (200, shown));
+
+    env.deps.ocr_status = Some(Arc::new(Source(json!({
+        "active": true, "series": "Aria", "volume": "Aria 01", "percent": 0,
+        "eta_seconds": null, "status": "starting"
+    }))));
+    assert_eq!(
+        env.send(get("/catalog/api/ocr-status")).await.json(),
+        json!({"active": true, "series": "Aria", "volume": "Aria 01", "percent": 0,
+               "eta_seconds": null})
+    );
+
+    env.deps.ocr_status = Some(Arc::new(Source(json!({"active": false, "series": "Aria"}))));
+    assert_eq!(
+        env.send(get("/catalog/api/ocr-status")).await.text(),
+        r#"{"active": false}"#
+    );
+}
+
 /// Volume 02 keeps failing: nothing in it could be decoded.
 struct Failing;
 

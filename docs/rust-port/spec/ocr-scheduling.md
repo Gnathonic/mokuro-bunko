@@ -970,6 +970,8 @@ submit**, so a rename only affects later submits.
    one recorded at claim/restamp, or file gone; no recorded stamp ⇒ only existence
    matters, `watcher.py:2236-2243`) → audit rejection `_DISCARDED`, rmtree,
    `release_ocr_job(reason=_DISCARDED, retry_this_scan=True)`.
+   **0.8:** checked again before step 3's move, under the write locks of the
+   archive and of the sidecar. Both are held until the file is in place.
 3. Read sidecar facts (provenance) **before** normalising; compute destination;
    `error = install_session_sidecar(...)` (`processor.py:1861-1886`):
    - not valid JSON (gz-aware) → "the <row> sidecar it wrote is not readable
@@ -1563,8 +1565,9 @@ card's own `eta_seconds` is used only as a hint by EFT lanes.
   open) refuses every row, so its lanes take no waiting job: priced on its idle
   lanes at "now + run time", those jobs' ETAs would move with the clock while the
   others' stay put, and the queue file's 300 s buckets would reorder. Its running
-  cards stay priced. A row only such machines can run is held, `hold_for` naming
-  them. When every machine is held nothing is refused (the queue hold below).
+  cards stay priced. A row only such machines can run is held, `hold_for` saying
+  "Waiting for a machine that takes no new work now". When every machine is held
+  nothing is refused (the queue hold below).
 
 ### 20.2 Running jobs → lanes (`lanes_from_running`, `eta.py:902-993`)
 

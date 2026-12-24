@@ -68,7 +68,7 @@ Unzip the release anywhere and double-click **`mokuro-bunko.exe`**: a tray icon 
 
 ### macOS
 
-Open the disk image and drag **Mokuro Bunko** to Applications (Apple silicon). Opening it puts an icon in the menu bar and the first time opens its setup in Bunko's own window. The app is not notarized: if macOS says it cannot be opened, right-click it and choose Open once (macOS 15 and later: try once, then System Settings → Privacy & Security → Open Anyway); if it says the app is damaged, run `xattr -dr com.apple.quarantine "/Applications/Mokuro Bunko.app"`. The command line is `/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko`. Intel Macs have no build: use the Docker image.
+For Macs with Apple silicon only. Open the disk image and drag **Mokuro Bunko** to Applications. Opening it puts an icon in the menu bar and the first time opens its setup in Bunko's own window. The app is not notarized: if macOS says it cannot be opened, right-click it and choose Open once (macOS 15 and later: try once, then System Settings → Privacy & Security → Open Anyway); if it says the app is damaged, run `xattr -dr com.apple.quarantine "/Applications/Mokuro Bunko.app"`. The command line is `/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko`. Intel Macs have no build: use the Docker image.
 
 ### Docker
 
@@ -110,7 +110,7 @@ docker run -d --name mokuro-bunko --device /dev/kfd --device /dev/dri -p 8080:80
 
 The server keeps the groups that own those devices when it switches to `PUID:PGID`; with `docker run --user`, add them yourself (`--group-add`).
 
-**Compose**: [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (CPU, with commented NVIDIA and AMD lines), [`deploy/docker-compose.unraid-cuda.yml`](deploy/docker-compose.unraid-cuda.yml) (NVIDIA, `gpus: all`), [`deploy/docker-compose.lite.yml`](deploy/docker-compose.lite.yml), [`deploy/docker-compose.processor.yml`](deploy/docker-compose.processor.yml) (a GPU processor for a library elsewhere): `docker compose -f deploy/docker-compose.yml up -d`.
+**Compose**: [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (CPU, with commented NVIDIA and AMD lines), [`deploy/docker-compose.unraid-cuda.yml`](deploy/docker-compose.unraid-cuda.yml) (NVIDIA, `gpus: all`), [`deploy/docker-compose.lite.yml`](deploy/docker-compose.lite.yml), [`deploy/docker-compose.processor.yml`](deploy/docker-compose.processor.yml) (a GPU processor for a library elsewhere). Upgrading from an older `docker-compose.yml` or `docker-compose.lite.yml`? Keep your `MOKURO_REGISTRATION_MODE` line, or sign-up closes, even if `config.yaml` says `self`. Start: `docker compose -f deploy/docker-compose.yml up -d`.
 
 **Unraid**: add the template [`deploy/unraid/mokuro-bunko.xml`](deploy/unraid/mokuro-bunko.xml) (`--runtime=nvidia` for an NVIDIA GPU with the Nvidia-Driver plugin, driver ≥ 580; for AMD replace it with `--device=/dev/kfd --device=/dev/dri`; PUID 99 / PGID 100, `/data` and `/config` under `/mnt/user/appdata/mokuro-bunko/`) or [`mokuro-bunko-lite.xml`](deploy/unraid/mokuro-bunko-lite.xml). The templates update themselves from `main` and default to the `latest` / `latest-lite` image; the first admin is created at `/setup` with the setup code from the container's log.
 

@@ -24,7 +24,7 @@ use crate::paths::SERIES_FILE_NAME;
 use crate::pyjson::{self, DumpOptions, JsonNum, JsonObject, JsonValue};
 use crate::pyunicode;
 use crate::schema::{VolumeEntry, missing_page_count};
-use crate::sidecar::{self, py_stem};
+use crate::sidecar::{self, is_cbz_name, py_stem};
 use crate::store::{CachedEntryWrite, MetadataStore, StoreResult, identity_from_entry};
 
 /// A top-level library folder that holds at least one archive.
@@ -37,10 +37,6 @@ pub struct SeriesFolder {
 /// Library-relative key of a volume's archive — the entry cache's key.
 pub fn volume_key_for(series_title: &str, volume_title: &str) -> String {
     format!("{series_title}/{volume_title}.cbz")
-}
-
-fn is_cbz_name(name: &str) -> bool {
-    pyunicode::lower(name).ends_with(".cbz")
 }
 
 /// `iter_series_folders`: top-level, non-hidden directories (symlinks
@@ -533,23 +529,19 @@ fn cached_object(
         return Ok(None);
     }
     let object = pyjson::load_json_object(Some(&row.entry_json));
-    if object.is_empty() || compiled_before_bom_tolerance(&object, stats) {
+    if object.is_empty() || compiled_without_its_sidecar(&object, stats) {
         return Ok(None);
     }
     Ok(Some(object))
 }
 
-/// The row recorded a BOM sidecar as unreadable (no version, no hash), as every
-/// compile before sidecar names rule v1 did: compiled again once, so the sidecar's
-/// pages count without its stamp having to change.
-fn compiled_before_bom_tolerance(object: &JsonObject, stats: &VolumeStats) -> bool {
-    let unread = matches!(object.get("mokuro_version"), Some(JsonValue::Str(v)) if v.is_empty())
-        && matches!(object.get("mokuro_sha256"), None | Some(JsonValue::Null));
-    unread
-        && stats
-            .sidecar
-            .as_deref()
-            .is_some_and(sidecar::starts_with_bom)
+/// The volume has a sidecar the row was compiled without (no version, no hash): it could
+/// not be read, or is no OCR file. Never a hit: the file's stamp does not say whether it
+/// can be read now (a repaired permission changes neither size nor time).
+fn compiled_without_its_sidecar(object: &JsonObject, stats: &VolumeStats) -> bool {
+    stats.sidecar.is_some()
+        && matches!(object.get("mokuro_version"), Some(JsonValue::Str(v)) if v.is_empty())
+        && matches!(object.get("mokuro_sha256"), None | Some(JsonValue::Null))
 }
 
 /// Cache a compiled entry. `frozen`: the volume is in a case-variant group

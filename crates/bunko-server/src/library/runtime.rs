@@ -839,7 +839,7 @@ impl LibraryRuntime {
         let is_cbz = |path: &Path| {
             path.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| bunko_library::pyunicode::lower(n).ends_with(".cbz"))
+                .is_some_and(bunko_library::sidecar::is_cbz_name)
         };
         match event {
             WatchEvent::Added {

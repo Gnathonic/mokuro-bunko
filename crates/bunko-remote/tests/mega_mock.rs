@@ -10,8 +10,8 @@ use bunko_cloudsim::CloudSim;
 use bunko_cloudsim::mega::{MegaHandle, ROOT, RUBBISH};
 use bunko_mega::ClientConfig;
 use bunko_remote::backend::{
-    BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, UploadSource, UploadTarget,
-    read_to_vec,
+    BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, Unlisted, UploadSource,
+    UploadTarget, read_to_vec,
 };
 use bunko_remote::mega::{MegaBackend, MegaConfig, SessionBlob};
 use sha2::{Digest, Sha256};
@@ -122,6 +122,23 @@ fn src(path: &std::path::Path) -> (u64, [u8; 32]) {
     (data.len() as u64, Sha256::digest(&data).into())
 }
 
+/// A node this account cannot decrypt has no name to list, but it is there.
+#[tokio::test]
+async fn a_folder_with_a_node_that_does_not_decrypt_is_not_empty() {
+    let e = env().await;
+    let empty = e.mock.mkdir(&e.root, "series a");
+    let dir = e.mock.mkdir(&e.root, "Series B");
+    let sealed = e.mock.put(&dir, "Vol 1.cbz", b"zip");
+    e.mock.put(&dir, "Vol 2.cbz", b"zip");
+    e.mock.seal(&sealed);
+    let mut got = Vec::new();
+    let left = e.be.contents(&dir, &mut |n| got.push(n)).await.unwrap();
+    assert_eq!(names(&got), ["Vol 2.cbz"]);
+    assert_eq!((left.young, left.other), (false, true));
+    let left = e.be.contents(&empty, &mut |n| panic!("{n:?}")).await;
+    assert_eq!(left, Ok(Unlisted::default()));
+}
+
 #[tokio::test]
 async fn locates_exact_roots_and_lists_only_the_subtree() {
     let e = env().await;
@@ -158,6 +175,14 @@ async fn locates_exact_roots_and_lists_only_the_subtree() {
     e.be.list_dir(&e.series, &mut |n| kids.push(n))
         .await
         .unwrap();
+    // A merge looks a listed copy up again by id before it trashes the other one.
+    for n in &kids {
+        let s = e.be.stat(&n.pid).await.unwrap().unwrap();
+        assert_eq!(
+            (&s.parent, &s.name_raw, &s.cver, s.is_dir, s.trashed),
+            (&n.parent, &n.name_raw, &n.cver, n.is_dir, false)
+        );
+    }
     assert_eq!(names(&kids), vec!["Vol 1.cbz", "Vol 1.mokuro"]);
     let (found, t) = e.be.find_named(&e.series, "Vol 1.mokuro").await.unwrap();
     assert_eq!(found.len(), 1);
@@ -682,6 +707,33 @@ async fn a_sign_in_after_a_killed_session_opens_a_new_one() {
         MegaBackend::resume(&killed, c).await.err(),
         Some(BErr::AuthRevoked)
     );
+}
+
+/// A session MEGA could not be asked about is resumed by the first call after MEGA is back;
+/// one it has killed is asked about once.
+#[tokio::test]
+async fn a_session_is_resumed_when_mega_is_back() {
+    let sim = bunko_cloudsim::start().await;
+    let mock = sim.mega("default");
+    mock.set_account("me@example.com", "pw-pw-pw", None);
+    let tmp = tempfile::tempdir().unwrap();
+    let c = cfg(&mock, tmp.path());
+    let blob = SessionBlob::new(mock.session_blob());
+    // -18: temporarily not available.
+    for _ in 0..2 {
+        mock.fail_command("us", -18);
+    }
+    let be = MegaBackend::new(&blob, c.clone());
+    assert!(matches!(be.ready().await, Err(BErr::Transient(_))));
+    assert!(matches!(be.account().await, Err(BErr::Transient(_))));
+    assert_eq!(be.account().await.unwrap().label, "me@example.com");
+
+    mock.kill_session();
+    let be = MegaBackend::new(&blob, c);
+    assert_eq!(be.account().await, Err(BErr::AuthRevoked));
+    // A session of that id would be taken now: the refusal stands all the same.
+    mock.fail_command("us", -18);
+    assert_eq!(be.account().await, Err(BErr::AuthRevoked));
 }
 
 #[tokio::test]

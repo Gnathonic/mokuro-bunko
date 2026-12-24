@@ -203,11 +203,11 @@ Assets: shared.css, `/register/styles.css`, nav.js, `/register/register.js`. Def
 | Call | Auth | Reads | Handling |
 |---|---|---|---|
 | `GET /api/register/config` | none | `mode` (`self`\|`invite`\|`approval`\|`disabled`, default `self`) | non-ok/throw: stay `self`. `disabled` hides form; `invite` shows invite field (`required`) |
-| `POST /api/register` JSON `{username, password, invite_code?}` (`invite_code` only sent when mode=invite and non-empty) | none | success = `response.ok`: `status` (`"pending"` -> pending-approval screen, else success screen) | 409 -> "Username already taken" on username field; 400 + `error` -> routed by case-insensitive substring: contains `invite` -> invite field, `username` -> username field, `password` -> password field, else banner; **Rust error texts must keep those words** (see below); 403 -> "Registration is not available."; other -> `error` or generic; network error -> banner |
+| `POST /api/register` JSON `{username, password, invite_code?}` (`invite_code` only sent when mode=invite and non-empty) | none | success = `response.ok`: `status` (`"pending"` -> pending-approval screen, else success screen) | 409 -> "Username already taken" on username field; 400 + `error` -> routed by case-insensitive substring: contains `invite` -> invite field, `username` -> username field, `password` -> password field, else banner; **Rust error texts must keep those words** (see below); 403 -> `error` (0.5.2: "Registration is not available.", kept when there is none); other -> `error` or generic; network error -> banner |
 
 Python: `GET /api/register` and `GET /api/register/config` both -> `{mode, enabled:(mode!="disabled"),
 requires_invite:true (only in invite mode)}`. `POST /api/register`: 403 `Registration is
-disabled`; 413; 400 `Invalid JSON body`; username/password validated (`Username is required`,
+disabled` (Rust also `Finish setting up this server first`, until there is an admin); 413; 400 `Invalid JSON body`; username/password validated (`Username is required`,
 `Username must be 3-32 characters and contain only letters, numbers, underscores, and hyphens`,
 `Password is required`, `Password must be at least 8 characters`, `Password must be at most N
 characters`); self/invite -> 201 `{success:true, message:"Registration successful", username}`;

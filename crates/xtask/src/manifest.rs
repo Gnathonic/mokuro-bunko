@@ -351,8 +351,8 @@ mod tests {
             ("mokuro-bunko-0.7.0-beta.3-linux-x64.tar.gz", b"x64"),
             ("mokuro-bunko-0.7.0-beta.3-windows.zip", b"win"),
             // The archive the disk image is made from: the image wins.
-            ("mokuro-bunko-0.7.0-beta.3-macos.tar.gz", b"mac-tgz"),
-            ("mokuro-bunko-0.7.0-beta.3-macos.dmg", b"dmg"),
+            ("mokuro-bunko-0.7.0-beta.3-macos-arm64.tar.gz", b"mac-tgz"),
+            ("mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg", b"dmg"),
             // Not this release's.
             (
                 "mokuro-bunko-0.7.0-beta.2-x86_64-unknown-linux-gnu-full.tar.gz",
@@ -389,13 +389,17 @@ mod tests {
         let mac = m.artifact("aarch64-apple-darwin", "full").unwrap();
         assert_eq!(
             mac.url,
-            "https://example.test/dl/mokuro-bunko-0.7.0-beta.3-macos.dmg"
+            "https://example.test/dl/mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg"
         );
         assert_eq!((mac.size, mac.binary.as_str()), (3, "mokuro-bunko"));
         let win = m.artifact("x86_64-pc-windows-msvc", "full").unwrap();
         assert_eq!(win.binary, "mokuro-bunko.exe");
         // SHA256SUMS: what the manifest names (not the archive behind the image).
-        std::fs::remove_file(dir.path().join("mokuro-bunko-0.7.0-beta.3-macos.tar.gz")).unwrap();
+        std::fs::remove_file(
+            dir.path()
+                .join("mokuro-bunko-0.7.0-beta.3-macos-arm64.tar.gz"),
+        )
+        .unwrap();
         write_sha256sums(dir.path(), &m, &[]).unwrap();
         let sums = std::fs::read_to_string(dir.path().join("SHA256SUMS")).unwrap();
         let names: Vec<&str> = sums
@@ -403,7 +407,7 @@ mod tests {
             .map(|l| l.split_once("  ").unwrap().1)
             .collect();
         assert_eq!(names.len(), 4, "{sums}");
-        assert!(names.contains(&"mokuro-bunko-0.7.0-beta.3-macos.dmg"));
+        assert!(names.contains(&"mokuro-bunko-0.7.0-beta.3-macos-arm64.dmg"));
         assert_eq!(
             m.docker["full-cuda"],
             "ghcr.io/gnathonic/mokuro-bunko:0.7.0-beta.3-cuda"

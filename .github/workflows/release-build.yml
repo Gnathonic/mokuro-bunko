@@ -104,8 +104,9 @@ jobs:
           # window: Bunko's window (mokuro-bunko-window, docs/rust-port/GUI.md §8) beside
           # the program; WebView2 and WKWebView need nothing installed to build.
           - { name: windows, os: windows-latest, target: x86_64-pc-windows-msvc, flavor: full, artifact: dist, window: true }
-          # macOS: the disk image mokuro-bunko-<ver>-macos.dmg (what people, install.sh and
-          # the updater take), made from the archive xtask dist writes (not uploaded).
+          # macOS: the disk image mokuro-bunko-<ver>-macos-arm64.dmg (what people,
+          # install.sh and the updater take), made from the archive xtask dist writes (not
+          # uploaded).
           - { name: macos, os: macos-latest, target: aarch64-apple-darwin, flavor: full, artifact: dist, window: true }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -154,8 +155,8 @@ jobs:
           set -eux
           python3 -m venv "$RUNNER_TEMP/dmgbuild"
           "$RUNNER_TEMP/dmgbuild/bin/pip" install -q --disable-pip-version-check "dmgbuild==$DMGBUILD_VERSION"
-          archive="dist/mokuro-bunko-$VERSION-macos.tar.gz"
-          dmg="dist/mokuro-bunko-$VERSION-macos.dmg"
+          archive="dist/mokuro-bunko-$VERSION-macos-arm64.tar.gz"
+          dmg="dist/mokuro-bunko-$VERSION-macos-arm64.dmg"
           # hdiutil on hosted runners sometimes fails with "Resource busy": retry.
           for attempt in 1 2 3; do
             if DMGBUILD="$RUNNER_TEMP/dmgbuild/bin/dmgbuild" packaging/macos/make-dmg.sh "$archive" "$dmg"; then

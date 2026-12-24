@@ -142,6 +142,9 @@ pub struct Services {
     /// Connect / Disconnect a cloud library (setup wizard, admin Storage panel, the
     /// local control API).
     pub storage_control: Arc<crate::storage::StorageControl>,
+    /// The time between two looks for OCR files Bunko cannot use ([`SidecarWatch`]).
+    /// Tests shorten it before [`start_library_services`].
+    pub sidecar_look_every: Duration,
     /// Stops the auth backend holding additions for series folder adoption
     /// ([`DbAuthBackend::adoption_waiver`]).
     adoption_waiver: Arc<std::sync::atomic::AtomicBool>,
@@ -279,6 +282,23 @@ impl Services {
                 }
             };
         let db = Arc::new(Database::open_with(layout.database(), &db_options)?);
+        // The first 0.8 start of a 0.7 library (its series folders not adopted yet): the
+        // volume files released readers read otherwise than rule 2, and those spelled
+        // unlike their archive, are logged once (doctor lists them any time). A cloud
+        // library's are read from its index once it is in sync: doctor cannot see them.
+        if storage.is_none() && db.series_folder_adoption_pending().unwrap_or(false) {
+            let library = layout.library();
+            std::thread::spawn(move || {
+                for r in crate::storage::doctor::name_reading_rows(&library) {
+                    tracing::info!(
+                        "[STORAGE] {}: {}. {}",
+                        r.label,
+                        r.detail,
+                        r.hint.unwrap_or_default()
+                    );
+                }
+            });
+        }
         let dyndns = DynDnsService::new(config.dyndns.clone());
         let config = Arc::new(RwLock::new(config));
         let backend = Arc::new(DbAuthBackend::new(db.clone(), layout.clone()));
@@ -409,6 +429,7 @@ impl Services {
         Ok(Services {
             storage,
             storage_control,
+            sidecar_look_every: crate::ocr::unusable::LOOK_EVERY,
             adoption_waiver,
             _listing_watch: listing_watch,
             core,
@@ -996,11 +1017,11 @@ pub const CLOUD_ADOPTION_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Start the library runtime (watcher, metadata timers), the cover loop and the OCR
 /// scheduler. The returned task ends with the cover loop (at `stop`).
 ///
-/// On a library on this disk they start at once, after 0.5.2's one-shot corrupt-sidecar
-/// sweep. On a cloud library the queue answers immediately, and its first scan
-/// waits for the complete listing. The covers can start after [`CLOUD_STEADY_WAIT`]
-/// even with a partial listing. The sweep is skipped (D13: report-only on remote)
-/// and covers are made as archives arrive, not by a periodic walk.
+/// On a library on this disk they start at once. On a cloud library the queue answers
+/// immediately, and its first scan waits for the complete listing. The covers can start
+/// after [`CLOUD_STEADY_WAIT`] even with a partial listing, and are made as archives
+/// arrive, not by a periodic walk. The OCR files Bunko cannot use are looked for on both
+/// ([`SidecarWatch`]; D13: report-only on remote).
 pub fn start_library_services(
     services: &Services,
     stop: CancellationToken,
@@ -1011,23 +1032,27 @@ pub fn start_library_services(
         services.library.start();
         {
             // The series folders that existed before 0.8 get their owners first: until
-            // then uploaders' additions wait (auth answers 503). Then 0.5.2's one-shot
-            // corrupt-sidecar sweep, off the request path, and the corrections written
-            // into the shared folder before 0.8 go to their writers (after: the two
-            // sweeps would race for the same files). The same pass lets JPEG XL volumes
-            // an older server marked `.nocover` get their cover.
+            // then uploaders' additions wait (auth answers 503). Then the first look for
+            // OCR files Bunko cannot use, off the request path, and the corrections
+            // written into the shared folder before 0.8 go to their writers (after: the
+            // two sweeps would race for the same files). The same pass lets JPEG XL
+            // volumes an older server marked `.nocover` get their cover.
             let (lib, db) = (library_dir.clone(), services.db.clone());
             let corrections = CorrectionSweeper::of(services);
+            let mut sidecars = SidecarWatch::of(services);
             let first = bunko_core::mem::spawn_blocking(move || {
                 crate::library::adopt_series_folder_owners(&db, &lib);
-                crate::thumbs::remove_corrupt_sidecars(&lib, Some(&db));
+                sidecars.look(true);
                 crate::thumbs::clear_jxl_nocovers(&lib);
                 corrections.run(true);
+                sidecars
             });
             // A first try that could not adopt is tried again (F4).
             let (lib, db, stop) = (library_dir.clone(), services.db.clone(), stop.clone());
             tokio::spawn(async move {
-                let _ = first.await;
+                if let Ok(sidecars) = first.await {
+                    tokio::spawn(sidecars.run(stop.clone()));
+                }
                 crate::library::adopt_series_folder_owners_until_done(
                     db,
                     lib,
@@ -1049,6 +1074,7 @@ pub fn start_library_services(
         services.ocr.clone(),
     );
     let corrections = CorrectionSweeper::of(services);
+    let mut sidecars = SidecarWatch::of(services);
     ocr.start_waiting_for_library(stop.child_token());
     let (db, owners_root) = (services.db.clone(), library_dir.clone());
     let adoption_waiver = services.adoption_waiver.clone();
@@ -1057,7 +1083,7 @@ pub fn start_library_services(
         let steady = loop {
             let h = storage.clone();
             let wait =
-                bunko_core::mem::spawn_blocking(move || h.wait_steady(CLOUD_STEADY_LOG_EVERY));
+                bunko_core::mem::spawn_blocking(move || h.wait_synced(CLOUD_STEADY_LOG_EVERY));
             let steady = tokio::select! {
                 _ = stop.cancelled() => return,
                 r = wait => r.unwrap_or(false),
@@ -1113,7 +1139,7 @@ pub fn start_library_services(
                     loop {
                         let h = h.clone();
                         let wait = bunko_core::mem::spawn_blocking(move || {
-                            h.wait_steady(CLOUD_STEADY_LOG_EVERY)
+                            h.wait_synced(CLOUD_STEADY_LOG_EVERY)
                         });
                         tokio::select! {
                             _ = stop.cancelled() => return,
@@ -1121,6 +1147,19 @@ pub fn start_library_services(
                         }
                     }
                     ocr.send(crate::ocr::sched::Msg::LibraryReady);
+                }
+                if db.series_folder_adoption_pending().unwrap_or(false) {
+                    let library = owners_root.clone();
+                    bunko_core::mem::spawn_blocking(move || {
+                        for r in crate::storage::doctor::name_reading_rows(&library) {
+                            tracing::info!(
+                                "[STORAGE] {}: {}. {}",
+                                r.label,
+                                r.detail,
+                                r.hint.unwrap_or_default()
+                            );
+                        }
+                    });
                 }
                 crate::library::adopt_series_folder_owners_until_done(
                     db,
@@ -1181,6 +1220,13 @@ pub fn start_library_services(
             }
         }
         library.start();
+        let first = bunko_core::mem::spawn_blocking(move || {
+            sidecars.look(true);
+            sidecars
+        });
+        if let Ok(sidecars) = first.await {
+            tokio::spawn(sidecars.run(stop));
+        }
         let _ = covers.await;
     })
 }
@@ -1207,6 +1253,80 @@ impl CorrectionSweeper {
     fn run(&self, adopt: bool) {
         let sweep = crate::library::adopt_unowned_corrections(&self.db, &self.overlays, adopt);
         self.control.set_unowned_corrections(sweep.unowned);
+    }
+}
+
+/// The looks for OCR files Bunko cannot use ([`crate::ocr::unusable`]). What they find
+/// goes to the storage status.
+pub struct SidecarWatch {
+    core: Core,
+    db: Arc<Database>,
+    library: Arc<crate::library::LibraryRuntime>,
+    locks: crate::ocr::types::PathLocks,
+    control: Arc<crate::storage::StorageControl>,
+    looks: crate::ocr::unusable::Looks,
+    every: Duration,
+}
+
+impl SidecarWatch {
+    pub fn of(services: &Services) -> Self {
+        Self {
+            core: services.core.clone(),
+            db: services.db.clone(),
+            library: services.library.clone(),
+            locks: Arc::new(DavPathLocks(services.dav.write_locks().clone())),
+            control: services.storage_control.clone(),
+            looks: Default::default(),
+            every: services.sidecar_look_every,
+        }
+    }
+
+    /// One look. In a connected folder or cloud library only while its store is online:
+    /// what cannot be read while it is away says nothing about the file. Blocking.
+    pub fn look(&mut self, start: bool) {
+        let rows = self.core.config.read().ocr.generations.clone();
+        let at = crate::ocr::unusable::At {
+            library: &self.core.layout.library(),
+            db: Some(&self.db),
+            locks: &self.locks,
+            rows: &rows,
+            changed: &|path| self.library.on_library_change(path),
+            check: &crate::ocr::unusable::read,
+        };
+        let online = |s: &crate::storage::StoreHandle| s.health() == bunko_store::Health::Online;
+        match self.control.handle() {
+            None => {
+                self.looks.look(&at, start);
+            }
+            Some(store) => {
+                if !online(store) {
+                    return;
+                }
+                self.looks.report(&at);
+                if !online(store) {
+                    return;
+                }
+            }
+        }
+        self.control.set_ocr_files(self.looks.problems());
+    }
+
+    /// A look every [`Services::sidecar_look_every`], until `stop`.
+    async fn run(mut self, stop: CancellationToken) {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(self.every) => {}
+            }
+            let look = bunko_core::mem::spawn_blocking(move || {
+                self.look(false);
+                self
+            });
+            match look.await {
+                Ok(looked) => self = looked,
+                Err(e) => return tracing::warn!("Looking for unusable sidecars: {e}"),
+            }
+        }
     }
 }
 

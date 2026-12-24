@@ -1,5 +1,6 @@
-//! Provider names are untrusted: a name that cannot be one path segment never becomes
-//! an index entry or a `RelPath` segment (no `..` escape, no `a/b` aliasing).
+//! Provider names are untrusted: the index takes clean names only (the store shows a
+//! provider's own by their mark, `Governed`), so one that cannot be one path segment never
+//! becomes an index entry or a `RelPath` segment (no `..` escape, no `a/b` aliasing).
 
 use bunko_remote::backend::{Backend, OpCtx, RNode, UploadSource, UploadTarget};
 use bunko_remote::fake::FakeBackend;
@@ -25,6 +26,9 @@ fn windows_device_names_are_recognised() {
         "aux ",
         "CONIN$",
         "prn.tar.gz",
+        "COM¹",
+        "LPT².cbz",
+        "com³.txt",
     ] {
         assert!(is_windows_device_name(dev), "{dev:?}");
     }
@@ -33,14 +37,17 @@ fn windows_device_names_are_recognised() {
         "console.cbz",
         "COM",
         "COM10",
+        "COM⁴",
+        "COMé",
         "LPTX",
         "Nullpunkt",
         "Why?",
     ] {
         assert!(!is_windows_device_name(ok), "{ok:?}");
     }
-    // refused as a segment only on Windows
-    assert_eq!(is_safe_segment("CON"), !cfg!(windows));
+    // One library shows the same names on every host: no part of a path in Bunko, and
+    // the local copies of such a name are written another way.
+    assert!(is_safe_segment("CON") && is_safe_segment("dot. "));
 }
 
 #[test]
@@ -55,6 +62,10 @@ fn safe_segment_rule() {
         "C:x",
         "C:",
         "x:",
+        ".x:1",
+        "\u{212A}:1",
+        "a\u{241B}",
+        "\u{241B}097",
     ]) {
         assert!(!is_safe_segment(bad), "{bad:?}");
     }
@@ -66,6 +77,11 @@ fn safe_segment_rule() {
         "ガ",
         "\u{fffd}",
         "a.b c",
+        "Re:Zero 1.cbz",
+        "a\u{85}b",
+        "\u{241B}",
+        "Ranma 1\u{241B}\u{FF0F}2",
+        "Icon\u{241B}013",
     ] {
         assert!(is_safe_segment(good), "{good:?}");
     }
@@ -74,7 +90,16 @@ fn safe_segment_rule() {
 #[test]
 fn rel_path_constructors_refuse_unsafe_segments() {
     for s in [
-        "../x", "./x", "a/../b", "a/./b", "..", "a\\b", "x\0y", "a/\u{7}",
+        "../x",
+        "./x",
+        "a/../b",
+        "a/./b",
+        "..",
+        "a\\b",
+        "x\0y",
+        "a/\u{7}",
+        "C:x/y",
+        "\u{241B}x",
     ] {
         assert_eq!(RelPath::parse(s), None, "{s:?}");
     }

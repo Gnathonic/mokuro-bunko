@@ -153,6 +153,9 @@ impl Roots {
                 continue;
             }
             let phys = entry.path();
+            if self.is_marker(&phys) {
+                continue;
+            }
             let Ok(meta) = fs::metadata(&phys) else {
                 continue;
             };

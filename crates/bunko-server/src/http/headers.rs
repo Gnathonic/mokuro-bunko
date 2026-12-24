@@ -83,9 +83,10 @@ pub async fn request_log(req: Request, next: Next) -> Response {
     resp
 }
 
-/// Refuse request paths whose percent-decoded form has a `..` segment, a NUL byte or
-/// invalid UTF-8 (400). Authorisation and WebDAV then always see the same normalised
-/// path; no client sends such paths legitimately.
+/// Refuse request paths whose percent-decoded form has a `..` segment, a NUL byte,
+/// invalid UTF-8 or, on Windows, a `\` (400, [`bunko_dav::is_clean_path`]).
+/// Authorisation and WebDAV then always see the same normalised path; no client sends
+/// such paths legitimately.
 ///
 /// The same rule covers the `Destination` of a MOVE/COPY: it names a second path the
 /// request writes to (a `..` there let `COPY x` with `Destination: d/../x` resolve onto
@@ -107,25 +108,15 @@ pub async fn path_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// [`path_is_clean`] for a `Destination` header value: an absolute URL or a path; the
-/// path part (before any query or fragment) must be clean.
+/// [`path_is_clean`] for the path of a `Destination` header value.
 pub fn destination_is_clean(raw: &str) -> bool {
-    let path = match raw.find("://") {
-        Some(i) => raw[i + 3..].find('/').map_or("/", |j| &raw[i + 3 + j..]),
-        None => raw,
-    };
-    path_is_clean(path.split(['?', '#']).next().unwrap_or(""))
+    bunko_dav::destination_path(raw).is_some()
 }
 
 pub fn path_is_clean(raw: &str) -> bool {
-    if !raw.contains('%') {
-        return !raw.contains('\0')
-            && (!raw.contains("..") || !raw.split(['/', '\\']).any(|seg| seg == ".."));
-    }
-    let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8() else {
-        return false;
-    };
-    !decoded.contains('\0') && !decoded.split(['/', '\\']).any(|seg| seg == "..")
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .is_ok_and(|decoded| bunko_dav::is_clean_path(&decoded))
 }
 
 #[cfg(test)]
@@ -142,6 +133,14 @@ mod tests {
         assert!(!path_is_clean("/mokuro-reader/x/..%5cVol.cbz"));
         assert!(!path_is_clean("/a%00b"));
         assert!(!path_is_clean("/a%ff"));
+        // Windows separates folders at a `\` too; elsewhere it is part of a name.
+        for path in [
+            "/mokuro-reader/S/.%5C/series.json",
+            "/mokuro-reader/S/.\\/series.json",
+            "/mokuro-reader/S/a%5cb.cbz",
+        ] {
+            assert_eq!(path_is_clean(path), !cfg!(windows), "{path}");
+        }
     }
 
     /// Regression (review finding): MOVE/COPY destinations with `..` reached WebDAV.

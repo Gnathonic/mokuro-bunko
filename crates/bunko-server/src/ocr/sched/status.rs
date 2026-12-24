@@ -170,7 +170,7 @@ impl Scheduler {
     // --- cards and lists -----------------------------------------------------------------------
 
     /// Volumes whose primary row has a live failure record (not made void by a replaced
-    /// archive) → the public text of its kind, keyed by the casefolded library-relative
+    /// archive) → the public text of its kind, keyed by the folded library-relative
     /// archive path. What the catalog's "OCR failed" badge says; never the error itself.
     pub fn failing_volumes(&self) -> std::collections::HashMap<String, String> {
         let Some(primary) = self.settings.rows.iter().find(|r| r.primary) else {
@@ -197,7 +197,7 @@ impl Scheduler {
             let error = record.get("error").and_then(Value::as_str).unwrap_or("");
             let kind = bunko_sched::failures::FailureKind::of(error);
             out.insert(
-                bunko_library::pyunicode::casefold(key),
+                bunko_core::names::fold_name(key),
                 kind.public_text().to_string(),
             );
         }
@@ -451,21 +451,13 @@ impl Scheduler {
                 return Some(hold_reason(&row.precision));
             }
             // Only machines that take no new work now could run it.
-            let mut waiting_for: Vec<&str> = stalled
+            stalled
                 .iter()
-                .copied()
-                .filter(|name| {
+                .any(|name| {
                     self.machine_by_name(name)
                         .is_some_and(|m| self.refusal(&m.pid, row).is_none())
                 })
-                .collect();
-            waiting_for.sort_unstable();
-            (!waiting_for.is_empty()).then(|| {
-                format!(
-                    "Waiting for {}, which takes no new work now",
-                    waiting_for.join(", ")
-                )
-            })
+                .then(|| "Waiting for a machine that takes no new work now".to_string())
         };
         let inputs = PlanInputs {
             lane_count: lane_machines.len().max(1),

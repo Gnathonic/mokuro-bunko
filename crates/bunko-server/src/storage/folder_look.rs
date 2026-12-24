@@ -362,10 +362,10 @@ struct Scan {
 }
 
 fn is_volume(name: &str) -> bool {
-    let n = name.to_lowercase();
-    bunko_core::sidecar_names::ARCHIVE_EXTENSIONS
+    use bunko_core::sidecar_names::{ARCHIVE_EXTENSIONS, strip_suffix_folded};
+    ARCHIVE_EXTENSIONS
         .iter()
-        .any(|ext| n.ends_with(ext))
+        .any(|ext| strip_suffix_folded(name, ext).is_some())
 }
 
 /// The bounded walk: every entry read counts against [`MAX_ENTRIES`] and the deadline

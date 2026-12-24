@@ -9,10 +9,10 @@ use crate::paths;
 
 /// Every sidecar of the archive `cbz`, as its folder lists them: every file
 /// [`sidecar_names::sweep_set`] gives that volume (`<stem>.mokuro[.gz]`, `<stem>.webp`,
-/// `<stem>.nocover` in any spelling rule v1 gives it, its layers). Only listed names:
+/// `<stem>.nocover` in any spelling rule 2 gives it, its layers). Only listed names:
 /// a constructed `<stem>.mokuro` is never deleted on the chance that it exists, since a
-/// host that folds names would open another file there (`STRASSE.mokuro` for
-/// `Straße.mokuro` on Linux casefold), one rule v1 does not give the volume. Folders
+/// host that folds names would open whatever spelling the folder holds, and a fold
+/// group's other spelling is not this archive's (rule 2, R6). Folders
 /// are no sidecars and archive nothing (rule 2). Nothing when the folder cannot be
 /// listed.
 ///
@@ -87,7 +87,8 @@ mod tests {
         assert!(got.contains(&"Vol 01.hayai-nova.mokuro.gz".to_string()));
         assert!(!got.contains(&"Vol 01.5.mokuro".to_string()));
         assert!(!got.contains(&"Vol 01.backup.2024.mokuro".to_string()));
-        assert!(!got.contains(&"Vol 01.Upper.mokuro".to_string()));
+        // Rule 2 reads ids folded: layer `upper`.
+        assert!(got.contains(&"Vol 01.Upper.mokuro".to_string()));
         assert!(!got.contains(&"Vol 02.hayai.mokuro".to_string()));
         assert!(!got.contains(&"Vol 01.cbz".to_string()));
         assert_eq!(primary_sidecar_stem("V.MOKURO"), Some("V"));
@@ -95,7 +96,7 @@ mod tests {
         assert_eq!(primary_sidecar_stem("V.cbz"), None);
     }
 
-    /// Rule v1's sweep: a folded stem is the archive's only while no archive here
+    /// Rule 2's sweep: a folded stem is the archive's only while no archive here
     /// has that exact spelling (a case-sensitive store can hold both).
     #[test]
     fn folded_stems_only_without_an_exact_archive() {
@@ -115,7 +116,7 @@ mod tests {
         assert!(got.contains(&"VOL 01.MOKURO".to_string()));
 
         // Archives that differ only in case: a listing only a case-sensitive store can
-        // hold. Rule v1 is a function of the listing, so it is checked on the listing
+        // hold. Rule 2 is a function of the listing, so it is checked on the listing
         // itself, the same on every host.
         let listing = [
             "Vol 01.cbz",
@@ -177,9 +178,8 @@ mod tests {
     }
 
     /// Only listed names go with an archive: `Straße.mokuro` is not built and deleted
-    /// on the chance it exists (Linux casefold would open, and delete, the
-    /// `STRASSE.mokuro` beside it, which rule v1 does not give `Straße.cbz`; a
-    /// case-sensitive disk would not).
+    /// on the chance it exists. The listed `STRASSE.mokuro` beside it is one entry with
+    /// it on every host, and rule 2 gives it to `Straße.cbz`.
     #[test]
     fn only_listed_names_go_with_an_archive() {
         let dir = tempfile::tempdir().unwrap();
@@ -191,8 +191,12 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        let straße = siblings(&d.join("Stra\u{df}e.cbz"));
-        assert!(straße.is_empty(), "{straße:?}");
+        let straße: Vec<String> = siblings(&d.join("Stra\u{df}e.cbz"))
+            .iter()
+            .map(|p| paths::file_name(p))
+            .collect();
+        assert_eq!(straße, ["STRASSE.mokuro"]);
+        assert!(straße.iter().all(|n| listed.contains(n)));
         let v: Vec<String> = siblings(&d.join("V.cbz"))
             .iter()
             .map(|p| paths::file_name(p))

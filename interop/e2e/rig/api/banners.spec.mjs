@@ -106,7 +106,7 @@ test('503: the library storage waiting fails the sync and keeps the session', as
                       'retry-after': '30',
                       'access-control-allow-origin': origin,
                   },
-                  body: 'the library storage is unavailable: rig outage',
+                  body: 'the library storage is unavailable',
               });
     await page.route(`${server.url}/mokuro-reader/**`, outage);
     await page.route(`${server.url}/mokuro-reader`, outage);

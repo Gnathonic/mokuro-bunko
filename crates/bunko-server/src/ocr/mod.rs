@@ -10,7 +10,8 @@
 //!   [`busy`] — the volumes OCR work touches now (the case merge waits for them);
 //!   [`sidecar_facts`] — what each sidecar says, read once per version of the file;
 //!   [`orphans`] — sweeping the `<stem>_<n>.mokuro` files older collectors wrote;
-//!   [`provenance`] — keeping a sealed block through an older reader's rewrite.
+//!   [`provenance`] — keeping a sealed block through an older reader's rewrite;
+//!   [`unusable`] — the OCR files Bunko cannot use, which would block OCR.
 //! * [`api`] — `/_processor/*` (protocol v3); [`queue_api`] + [`shape`] — `/queue`;
 //!   [`queue_file`] — `/mokuro-reader/.mokuro-queue.json` (and, through it, each
 //!   series' queue file v2, [`series_queue`]); [`admin`] — `OcrAdmin`.
@@ -33,6 +34,7 @@ pub mod series_queue;
 pub mod shape;
 pub mod sidecar_facts;
 pub mod types;
+pub mod unusable;
 pub mod upgrade;
 
 pub use control::*;

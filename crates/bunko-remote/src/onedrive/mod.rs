@@ -18,6 +18,9 @@
 //! - Downloads follow the 302 to the pre-authenticated URL by hand, without the
 //!   `Authorization` header; upload fragments and copy monitors are pre-authenticated
 //!   too and never get the token.
+//! - A 401 is about the sign-in, `accessDenied` about the item asked for. It stops the
+//!   store ([`BErr::AuthRevoked`]) only when the drive's root refuses too; otherwise it is
+//!   a transient failure of that call alone.
 //! - Requests carry the `ISV|Mokuro|Bunko/<version>` User-Agent, and each adds its
 //!   resource-unit cost ([`api::units`]) to [`OneDriveBackend::units_used`].
 
@@ -492,7 +495,33 @@ impl Inner {
 
     async fn fail(&self, resp: reqwest::Response) -> BErr {
         let (e, ra) = Self::api_error(resp).await;
-        self.classify(&e, ra)
+        self.meaning(&e, ra).await
+    }
+
+    /// [`Self::classify`], but an item that refuses (`accessDenied`) is a lost sign-in only
+    /// when the drive's root refuses too. A fault during that look says nothing about the
+    /// sign-in.
+    async fn meaning(&self, e: &ApiError, ra: Option<Duration>) -> BErr {
+        match self.classify(e, ra) {
+            BErr::AuthRevoked => {}
+            err => return err,
+        }
+        let look = Call::new(Method::GET, self.url("/me/drive/root"), units::GET);
+        match self.send_raw(&look).await {
+            Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => return BErr::AuthRevoked,
+            Ok(resp) if !resp.status().is_success() => {
+                let (e, ra) = Self::api_error(resp).await;
+                if let err @ BErr::Throttled(_) = self.classify(&e, ra) {
+                    return err;
+                }
+            }
+            Err(BErr::AuthExpired | BErr::AuthRevoked) => return BErr::AuthRevoked,
+            Ok(_) | Err(_) => {}
+        }
+        BErr::Transient(format!(
+            "onedrive {}: accessDenied for this item: {}",
+            e.status, e.message
+        ))
     }
 
     async fn send_ok(&self, c: &Call) -> Result<reqwest::Response, BErr> {
@@ -1166,6 +1195,7 @@ impl Backend for OneDriveBackend {
             duplicate_names: false,
             // `cTag`: the item's content tag, new with every content change.
             content_versions: true,
+            trash_is_final: false,
         }
     }
 
@@ -1380,6 +1410,10 @@ impl Backend for OneDriveBackend {
         self.0.overwrite(pid, if_cver, src, op).await
     }
 
+    async fn accepts_name(&self, name: &str, _at_root: bool) -> Result<(), BErr> {
+        check_name(name)
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
         check_name(name)?;
         let c = Call::new(
@@ -1455,7 +1489,7 @@ impl Backend for OneDriveBackend {
                 _ if e.has("notSupported") => {
                     self.0.no_permanent_delete.store(true, Ordering::Relaxed);
                 }
-                _ => return Err(self.0.classify(&e, ra)),
+                _ => return Err(self.0.meaning(&e, ra).await),
             }
         }
         self.trash(pid, None).await

@@ -21,10 +21,10 @@ use crate::index::RelPath;
 use crate::names::{
     ROOT_QUEUE_FILE, SERIES_QUEUE_FILE, fold, is_reserved_name, is_series_queue_path,
 };
-use crate::outbox::{BARRIER, Op, OpKind, OpState};
+use crate::outbox::{BARRIER, Op, OpKind, OpState, unattended, unseen_in};
 use crate::state::{ConflictRow, random_id};
 use crate::status::MARKER_NAME;
-use crate::store::{Core, RemoteStore};
+use crate::store::{Core, RemoteStore, berr_to_io};
 
 /// What a remove may remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub const QUEUE_FILE: &str = ROOT_QUEUE_FILE;
 
 /// A Deferred write of the outbox at or under `rel` (a case merge's steps aside: they
 /// run in their group).
-fn deferred_under(o: &Op, rel: &RelPath) -> bool {
+pub(crate) fn deferred_under(o: &Op, rel: &RelPath) -> bool {
     o.durability == Durability::Deferred
         && o.group.is_none()
         && o.dest.segments().starts_with(rel.segments())
@@ -119,7 +119,11 @@ impl<B: Backend> Core<B> {
         op.sha256 = Some(sha);
         self.save_op(&op)?;
         op.state = OpState::Staged;
-        self.save_op(&op)?;
+        if op.durability == Durability::Deferred {
+            self.save_staged(&op)?;
+        } else {
+            self.save_op(&op)?;
+        }
         Ok(op)
     }
 
@@ -250,6 +254,37 @@ impl<B: Backend> RemoteStore<B> {
         Ok(())
     }
 
+    /// The provider takes a new file or folder at `rel` under this name
+    /// ([`Backend::accepts_name`]): asked before any byte of it is taken, so that a
+    /// refusal (`InvalidName`: 400) leaves nothing behind. Only the last name counts,
+    /// the folders above it exist; and only a new one: what the index lists keeps its
+    /// name and what may be done with it.
+    ///
+    /// Nothing is asked while this Bunko does not hold the library (§9.2): on WebDAV the
+    /// answer takes a few files in it. The write is refused for that when it is made.
+    pub(crate) fn check_new_name(&self, rel: &RelPath) -> io::Result<()> {
+        if !self.core.fence_open() || self.core.index.lock().lookup(rel).is_some() {
+            return Ok(());
+        }
+        self.check_name_anew(rel)
+    }
+
+    /// [`Self::check_new_name`], whatever is listed at `rel` now: another entry is about
+    /// to get this name, and the one that has it goes first. Only while this Bunko holds
+    /// the library; a caller that removes an entry next refuses that otherwise, and does
+    /// not leave it to the write: the library may be this Bunko's by then.
+    pub(crate) fn check_name_anew(&self, rel: &RelPath) -> io::Result<()> {
+        let segs = rel.segments();
+        let Some(name) = segs.last() else {
+            return Ok(());
+        };
+        self.block_on(
+            "accepts_name",
+            self.core.backend.accepts_name(name, segs.len() == 1),
+        )
+        .map_err(berr_to_io)
+    }
+
     /// A local file outside the store may be published or copied into it only from
     /// the folders Bunko stages files in ([`RemoteStoreConfig::local_sources`]): a
     /// regular file (no symlink, no extra hard link), owned by the user that owns
@@ -363,7 +398,7 @@ impl<B: Backend> RemoteStore<B> {
             return self.open(p);
         }
         self.alive()?;
-        let rel = self.rel(p)?;
+        let rel = self.new_rel(p)?;
         if rel.is_root() {
             return Err(kind_err(io::ErrorKind::IsADirectory, p, "the library root"));
         }
@@ -380,6 +415,11 @@ impl<B: Backend> RemoteStore<B> {
         }
         if !(exists || o.create || o.create_new) {
             return Err(kind_err(io::ErrorKind::NotFound, p, "no such file"));
+        }
+        // A temporary name never reaches the provider: the name it is published under
+        // is checked then.
+        if !exists && !is_temp_name(&rel) {
+            self.check_new_name(&rel)?;
         }
         let (local, fresh) = match staged {
             Some(l) => (l, false),
@@ -425,7 +465,7 @@ impl<B: Backend> RemoteStore<B> {
         w: &WriteIntent,
     ) -> io::Result<Published> {
         self.alive()?;
-        let rel = self.rel(dest)?;
+        let rel = self.new_rel(dest)?;
         if rel.is_root() {
             return Err(kind_err(
                 io::ErrorKind::InvalidInput,
@@ -438,6 +478,26 @@ impl<B: Backend> RemoteStore<B> {
         let existing = self.core.index.lock().lookup(&rel);
         if existing.as_ref().is_some_and(|e| e.is_dir) {
             return Err(kind_err(io::ErrorKind::IsADirectory, dest, "a folder"));
+        }
+        // An OCR result where one was refused before is sent now: its job has to hear of
+        // the next refusal, or it would read the volume again with every scan.
+        let refused = || {
+            let state = &self.core.state;
+            state.conflict_at(ConflictRow::FailedOp, &rel.to_string())
+        };
+        let now = WriteIntent {
+            durability: Durability::Sync,
+            ..w.clone()
+        };
+        let w = match &w.origin {
+            Origin::Ocr { .. } if w.durability == Durability::Deferred && refused() => &now,
+            _ => w,
+        };
+        // A Deferred write is asked about when it is sent: its writer may run in an async
+        // task, and must not wait for the provider. So is a Sync one no person waits for:
+        // a refusal is then noted (`Core::give_up`).
+        if w.durability == Durability::Sync && existing.is_none() && !unattended(&w.origin) {
+            self.check_new_name(&rel)?;
         }
         // The bytes: a staging file of this store, or a local file elsewhere.
         let staging_rel = staged
@@ -576,7 +636,7 @@ impl<B: Backend> RemoteStore<B> {
     /// `rename` (spec §3.4): a staging file is published; an entry moves by id.
     pub(crate) fn rename_impl(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.alive()?;
-        let (frel, trel) = (self.rel(from)?, self.rel(to)?);
+        let (frel, trel) = (self.rel(from)?, self.new_rel(to)?);
         self.check_target(&frel, from, None)?;
         self.check_target(&trel, to, None)?;
         if frel == trel {
@@ -600,6 +660,15 @@ impl<B: Backend> RemoteStore<B> {
                 to,
                 "a folder cannot move into itself",
             ));
+        }
+        // A move to another folder keeps the name, and with it the right to it. Any other
+        // is asked about, also where an entry is listed under it: that one goes first.
+        if frel.segments().last() != trel.segments().last() {
+            if self.core.fence_open() {
+                self.check_name_anew(&trel)?;
+            } else if self.core.index.lock().lookup(&trel).is_some() {
+                return Err(self.core.fence_refusal());
+            }
         }
         let deadline = std::time::Instant::now() + BARRIER;
         let src = loop {
@@ -633,7 +702,8 @@ impl<B: Backend> RemoteStore<B> {
                 continue;
             };
             let Some(mut op) = taken else {
-                break src;
+                // Its write has ended since the lookup: the entry as it stands now.
+                break self.lookup(from)?;
             };
             let cleared = self.core.index.lock().clear_pending(&op.op_id());
             let ch = match cleared {
@@ -646,7 +716,7 @@ impl<B: Backend> RemoteStore<B> {
             };
             self.core.emit_changes(&ch);
             op.dest = trel;
-            if let Err(e) = self.core.save_op(&op) {
+            if let Err(e) = self.core.save_staged(&op) {
                 // Not lost for this run: it is sent to the new name all the same.
                 self.core.ops.lock().insert(op.id, op);
                 return Err(e);
@@ -665,7 +735,12 @@ impl<B: Backend> RemoteStore<B> {
             if !d.is_dir && src.is_dir {
                 return Err(kind_err(io::ErrorKind::NotADirectory, to, "a file"));
             }
-            // Replacing the destination: it goes to the trash first (one group, §3.4).
+            // Replacing the destination: it goes to the trash first (one group, §3.4), and
+            // only while there is something to put in its place.
+            let (core, rel, pid) = (self.core.clone(), frel.clone(), pid.clone());
+            self.block_on("rename", async move {
+                core.still_there(&rel, &pid, src.is_dir).await
+            })?;
             self.remove_impl(
                 to,
                 if d.is_dir {
@@ -679,6 +754,7 @@ impl<B: Backend> RemoteStore<B> {
         let mut op = Op::new(id, OpKind::Move, trel, Origin::Admin, Durability::Sync);
         op.src = Some(frel);
         op.target_pid = Some(pid);
+        op.folder = src.is_dir;
         op.state = OpState::Staged;
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;
@@ -731,6 +807,27 @@ impl<B: Backend> RemoteStore<B> {
             }
         };
         fits(&e)?;
+        let unseen = |pid: &str| {
+            let (core, pid) = (self.core.clone(), pid.to_string());
+            self.block_on("remove", async move { core.holds_unseen(&pid).await })
+                .map_err(berr_to_io)
+        };
+        let mut listed = None;
+        if let Some(pid) = e.winner_pid.as_deref().filter(|_| e.is_dir) {
+            let shown = self.core.files_under(pid);
+            if unseen(pid)? {
+                // An own write that landed a moment ago and is not in the index yet looks the
+                // same: with it over, the answer counts. The feed can have brought what was
+                // unseen by then: only an own write is no reason to refuse.
+                self.settle(std::time::Instant::now() + BARRIER)?;
+                if unseen(pid)? || self.core.brought(pid, &shown) {
+                    self.core.feed.poll_now();
+                    return Err(unseen_in(&rel));
+                }
+            }
+            // The op can wait for others: it compares again when it runs.
+            listed = self.core.caps().trash_is_final.then(|| Arc::new(shown));
+        }
         if let Some(local) = staged {
             self.core.staging.lock().remove(&rel);
             self.core.state.local_del(&rel.to_string());
@@ -745,7 +842,13 @@ impl<B: Backend> RemoteStore<B> {
         };
         fits(&e)?;
         let Some(pid) = e.winner_pid.clone() else {
-            // Still pending: an upload whose outcome is in doubt, settled at its next run.
+            // Still pending: an upload whose outcome is in doubt.
+            let (core, before) = (self.core.clone(), self.core.next_seq());
+            self.block_on("remove", async move {
+                if let Ok(_g) = tokio::time::timeout(BARRIER, core.exec.lock()).await {
+                    core.end_unlanded(&rel, before).await;
+                }
+            });
             return Ok(());
         };
         let own = !e.is_dir
@@ -756,6 +859,8 @@ impl<B: Backend> RemoteStore<B> {
         let id = self.core.next_seq();
         let mut op = Op::new(id, kind, rel, Origin::Admin, Durability::Sync);
         op.target_pid = Some(pid);
+        op.shown = listed;
+        op.folder = e.is_dir;
         op.state = OpState::Staged;
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;
@@ -793,18 +898,8 @@ impl<B: Backend> RemoteStore<B> {
                 let doomed: Vec<Op> = ids.iter().filter_map(|id| ops.remove(id)).collect();
                 (doomed, busy)
             };
-            for mut o in doomed {
-                // Deleting the pending file itself is intended; anything under a deleted
-                // folder is a lost write.
-                if o.dest != *rel {
-                    self.core.state.conflict_add(
-                        ConflictRow::LostWrite,
-                        &o.dest.to_string(),
-                        None,
-                        "its destination was deleted before it was uploaded",
-                    );
-                }
-                self.core.finish(&mut o, OpState::Superseded);
+            for o in doomed {
+                self.core.deleted_unsent(o, rel);
             }
             if !busy {
                 return Ok(());
@@ -851,7 +946,7 @@ impl<B: Backend> RemoteStore<B> {
     /// segments.
     pub(crate) fn create_dir_impl(&self, p: &Path, all: bool) -> io::Result<()> {
         self.alive()?;
-        let rel = self.rel(p)?;
+        let rel = self.new_rel(p)?;
         self.check_target(&rel, p, None)?;
         let segs = rel.segments().to_vec();
         if segs.is_empty() {
@@ -865,9 +960,11 @@ impl<B: Backend> RemoteStore<B> {
                 ))
             };
         }
+        let upto =
+            |k: usize| RelPath::from_segments(segs[..k].iter().cloned()).expect("checked segments");
+        let mut asked = false;
         for k in 1..=segs.len() {
-            let prefix =
-                RelPath::from_segments(segs[..k].iter().cloned()).expect("checked segments");
+            let prefix = upto(k);
             match self.core.index.lock().lookup(&prefix) {
                 Some(e) if e.is_dir => {
                     if k == segs.len() && !all {
@@ -890,6 +987,11 @@ impl<B: Backend> RemoteStore<B> {
                     ));
                 }
                 None => {}
+            }
+            // Every name to be made, before the first is: no half of a path stays.
+            if !asked {
+                (k..=segs.len()).try_for_each(|k| self.check_new_name(&upto(k)))?;
+                asked = true;
             }
             let id = self.core.next_seq();
             let mut op = Op::new(id, OpKind::Mkdir, prefix, Origin::Admin, Durability::Sync);

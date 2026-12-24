@@ -263,7 +263,7 @@ mod tests {
         assert!(update.volume_offsets.is_empty());
     }
 
-    /// Rule v1: a BOM a Windows editor left in front of the PUT body is not a reason
+    /// Rule 2: a BOM a Windows editor left in front of the PUT body is not a reason
     /// to refuse it.
     #[test]
     fn a_bom_prefixed_body_parses() {

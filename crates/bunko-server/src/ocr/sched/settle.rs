@@ -162,17 +162,17 @@ impl Scheduler {
         self.save_failures();
     }
 
-    /// An admin's "retry": drop the failure records of `rel` (every row's, any case) or
+    /// An admin's "retry": drop the failure records of `rel` (every row's, any spelling) or
     /// of every volume, so they are offered again at once, parked or not. Returns how
     /// many volumes it cleared.
     pub fn retry_failed(&mut self, rel: Option<&str>) -> usize {
-        let wanted = rel.map(bunko_library::pyunicode::casefold);
+        let wanted = rel.map(bunko_core::names::fold_name);
         let keys: Vec<String> = self
             .failures
             .keys()
             .filter(|key| {
                 let Some(want) = &wanted else { return true };
-                let k = bunko_library::pyunicode::casefold(key);
+                let k = bunko_core::names::fold_name(key);
                 k == *want || k.starts_with(&format!("{want}@"))
             })
             .cloned()
@@ -799,7 +799,7 @@ impl Scheduler {
             }
             return;
         };
-        let is_archive = rel.to_lowercase().ends_with(".cbz");
+        let is_archive = bunko_core::sidecar_names::cbz_stem(&rel).is_some();
         let prefix = format!("{rel}/");
         let gone = |r: &str| {
             if is_archive {

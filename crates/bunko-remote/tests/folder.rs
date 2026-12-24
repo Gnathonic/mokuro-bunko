@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_remote::backend::{
-    BErr, Backend, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, RNode, UploadSource,
+    BErr, Backend, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx, RNode, UploadSource,
     UploadTarget, read_to_vec,
 };
 use bunko_remote::folder::{EMPTY_SETTLE, FolderBackend, FolderConfig, account_id, snapshot_path};
@@ -401,6 +401,14 @@ async fn listings_hide_internal_names_swap_files_and_links() {
 async fn shown(b: &FolderBackend, pid: &str) -> bool {
     let (dir, name) = pid.rsplit_once('/').unwrap_or(("", pid));
     let in_all = pids(b).await.iter().any(|p| p == pid);
+    // A merge looks a listed copy up again by id before it trashes the other one.
+    for n in &list_dir(b, dir).await.unwrap() {
+        let s = b.stat(&n.pid).await.unwrap().unwrap();
+        assert_eq!(
+            (&s.parent, &s.name_raw, &s.cver, s.is_dir, s.trashed),
+            (&n.parent, &n.name_raw, &n.cver, n.is_dir, false)
+        );
+    }
     let in_dir = list_dir(b, dir).await.unwrap().iter().any(|n| n.pid == pid);
     let named = !b.find_named(dir, name).await.unwrap().0.is_empty();
     let stat = b.stat(pid).await.unwrap().is_some();
@@ -596,8 +604,7 @@ async fn a_file_that_settled_before_the_wait_is_looked_for_at_once() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn links_are_not_followed_and_unsafe_names_are_reported() {
-    use std::os::unix::ffi::OsStrExt;
+async fn links_are_not_followed() {
     let lib = Lib::new();
     lib.put("S/Vol 1.cbz", b"zip");
     let outside = lib.tmp.path().join("outside");
@@ -605,20 +612,72 @@ async fn links_are_not_followed_and_unsafe_names_are_reported() {
     std::fs::write(outside.join("secret.cbz"), b"x").unwrap();
     std::os::unix::fs::symlink(&outside, lib.abs("S/link")).unwrap();
     std::os::unix::fs::symlink(lib.abs("S/Vol 1.cbz"), lib.abs("S/alias.cbz")).unwrap();
-    // A name the index refuses is still the driver's to report.
-    lib.put("S/a:b.cbz", b"colon");
-    if cfg!(target_os = "linux") {
-        let bad = std::ffi::OsStr::from_bytes(b"bad\xff.cbz");
-        std::fs::write(lib.abs("S").join(bad), b"latin-1").unwrap();
-    }
     let b = lib.open().await;
-    assert_eq!(pids(&b).await, ["S", "S/Vol 1.cbz", "S/a:b.cbz"]);
+    assert_eq!(pids(&b).await, ["S", "S/Vol 1.cbz"]);
     assert_eq!(b.stat("S/link").await.unwrap(), None);
     assert_eq!(b.stat("S/alias.cbz").await.unwrap(), None);
     assert!(matches!(
         read_all(&b, "S/alias.cbz", None).await,
         Err(BErr::NotFound)
     ));
+}
+
+/// What a listing leaves out still counts when a folder is about to be removed as empty: a
+/// leftover once it is old enough does not, a younger one or a file still being written
+/// makes it wait, and everything else stays.
+#[tokio::test]
+async fn a_folder_holds_what_a_listing_leaves_out() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let lib = Lib::new();
+    let (nothing, young, other) = ((false, false), (true, false), (false, true));
+    lib.mkdir("Empty");
+    let mut dirs = vec![("Empty", nothing)];
+    for (dir, name, age, is) in [
+        ("Staged", ".bunko-0123456789abcdef.tmp", 25 * HOUR, nothing),
+        ("Uploading", ".bunko-0123456789abcdef.tmp", 23 * HOUR, young),
+        (
+            "Stop",
+            ".bunko-case-0123456789abcdef.tmp",
+            1000 * HOUR,
+            other,
+        ),
+        ("Swap", "v1.cbz.crswap", HOUR, nothing),
+        ("Browser", "v1.cbz.crswap", HOUR / 60, young),
+        ("Trashed", "v1.cbz.bunko-trashed", 1000 * HOUR, other),
+    ] {
+        lib.put(&format!("{dir}/{name}"), b"half");
+        lib.age(&format!("{dir}/{name}"), age);
+        dirs.push((dir, is));
+    }
+    // An empty file just made is a write in progress, held back from listings.
+    lib.put("New/v1.cbz", b"");
+    dirs.push(("New", young));
+    #[cfg(unix)]
+    {
+        lib.mkdir("Link");
+        std::os::unix::fs::symlink(lib.tmp.path(), lib.abs("Link/out")).unwrap();
+        lib.mkdir("Named like one");
+        std::os::unix::fs::symlink("gone", lib.abs("Named like one/v1.cbz.crswap")).unwrap();
+        dirs.extend([("Link", other), ("Named like one", other)]);
+    }
+    #[cfg(windows)]
+    for (dir, name) in [
+        ("Dot", "x.cbz."),
+        ("Space", "x.cbz "),
+        ("Device", "nul.cbz"),
+    ] {
+        lib.mkdir(dir);
+        let exact = format!(r"\\?\{}\{name}", lib.abs(dir).display());
+        std::fs::write(exact, b"x").unwrap();
+        dirs.push((dir, other));
+    }
+    let b = lib.open().await;
+    for (dir, is) in dirs {
+        let left = b.contents(dir, &mut |n| panic!("{dir}: {n:?}")).await;
+        assert_eq!(left.map(|l| (l.young, l.other)), Ok(is), "{dir}");
+    }
+    let gone = b.contents("Gone", &mut |n| panic!("{n:?}")).await;
+    assert_eq!(gone, Err(BErr::NotFound));
 }
 
 /// A folder link inside the library that leads out of it (a symbolic link on Unix, a
@@ -892,7 +951,16 @@ async fn a_create_never_replaces() {
             Err(BErr::InvalidName),
             "{bad:?}"
         );
+        assert_eq!(b.accepts_name(bad, false).await, Err(BErr::InvalidName));
     }
+    // Hidden at the top of the library only.
+    assert_eq!(
+        b.accepts_name("lost+found", true).await,
+        Err(BErr::InvalidName)
+    );
+    assert_eq!(b.accepts_name("lost+found", false).await, Ok(()));
+    let odd = b.accepts_name("Re:Zero 1?.cbz", false).await;
+    assert_eq!(odd.is_ok(), !cfg!(windows), "{odd:?}");
     assert!(lib.temps().is_empty(), "{:?}", lib.temps());
 }
 
@@ -1235,6 +1303,86 @@ async fn changes_report_what_happened_outside() {
     lib.put("late.cbz", b"l");
     let (items, _) = page(&b, &c1).await;
     assert_eq!(upserts(&items), ["late.cbz"]);
+}
+
+/// What the index holds is missed although no walk has shown it, until the caller moves on.
+#[tokio::test]
+async fn what_the_index_holds_is_missed_although_no_walk_showed_it() {
+    let lib = Lib::new();
+    lib.put("S/1.cbz", b"one");
+    let b = lib.open().await;
+    let c1 = b.start_cursor().await.unwrap();
+    let held = |pid: &str, is_dir: bool| Held {
+        pid: pid.into(),
+        version: "v1".into(),
+        is_dir,
+    };
+    b.held(vec![
+        held("S", true),
+        held("S/new.mokuro", false),
+        held("Made", true),
+        held("Made/1.cbz", false),
+    ]);
+    let want = ["Made/1.cbz", "S/new.mokuro", "Made"];
+    let (items, _) = page(&b, &c1).await;
+    assert!(upserts(&items).is_empty(), "{items:?}");
+    assert_eq!(removals(&items), want);
+    // The page was lost on its way.
+    let (items, c2) = page(&b, &c1).await;
+    assert_eq!(removals(&items), want);
+    let (items, _) = page(&b, &c2).await;
+    assert!(items.is_empty(), "{items:?}");
+}
+
+/// A file Bunko wrote while a walk ran is not missed for that: it is once it is gone, also
+/// where that is before a walk has shown it.
+#[tokio::test]
+async fn what_came_during_a_walk_is_missed_once_it_is_gone() {
+    let lib = Lib::new();
+    lib.put("S/1.cbz", b"one");
+    let b = lib.open().await;
+    let c1 = b.start_cursor().await.unwrap();
+    let held = |pid: &str| Held {
+        pid: pid.into(),
+        version: "v1".into(),
+        is_dir: false,
+    };
+    b.held(vec![held("S/2.cbz"), held("S/gone.cbz")]);
+    let new = lib.abs("S/2.cbz");
+    b.after_next_walk(move || std::fs::write(new, b"two").unwrap());
+    let (items, c2) = page(&b, &c1).await;
+    assert_eq!(removals(&items), ["S/gone.cbz"]);
+    std::fs::remove_file(lib.abs("S/2.cbz")).unwrap();
+    let (items, _) = page(&b, &c2).await;
+    assert_eq!(removals(&items), ["S/2.cbz"]);
+}
+
+/// A folder Bunko deleted, put back before the next walk with every file as it was: the
+/// walk names it again, and nothing else.
+#[tokio::test]
+async fn a_deleted_folder_put_back_as_it_was_is_named_again() {
+    let lib = Lib::new();
+    let at = SystemTime::now() - Duration::from_secs(3600);
+    let put = |rel: &str| {
+        lib.put(rel, b"zip");
+        lib.stamp(rel, at);
+    };
+    for rel in ["S/v.cbz", "S/sub/w.cbz", "S 2/v.cbz"] {
+        put(rel);
+    }
+    let b = lib.open().await;
+    let c0 = b.start_cursor().await.unwrap();
+    b.trash("S", None).await.unwrap();
+    b.removed("S");
+    put("S/v.cbz");
+    put("S/sub/w.cbz");
+    let (items, c1) = page(&b, &c0).await;
+    let mut ups = upserts(&items);
+    ups.sort();
+    assert_eq!(ups, ["S", "S/sub", "S/sub/w.cbz", "S/v.cbz"]);
+    assert_eq!(removals(&items), Vec::<String>::new());
+    let (items, _) = page(&b, &c1).await;
+    assert!(items.is_empty(), "named once: {items:?}");
 }
 
 #[tokio::test]
@@ -1770,7 +1918,149 @@ async fn bunkos_own_versions_carry_their_hash() {
     assert_eq!(found[0].hash, None);
 }
 
-// ---- 17. Windows ----------------------------------------------------------------------------
+// ---- 17. names that cannot travel as they are ------------------------------------------------
+
+/// Names on disk, and as Bunko shows them. The last one is no text at all, which only
+/// Linux lets a folder hold.
+#[cfg(unix)]
+fn odd_names() -> Vec<(std::ffi::OsString, &'static str)> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut names: Vec<(&[u8], &'static str)> = vec![
+        (b"a:b.cbz", "a␛：b.cbz"),
+        (b"a\\b.cbz", "a␛＼b.cbz"),
+        (b"Icon\r", "Icon␛013"),
+        ("␛＼.cbz".as_bytes(), "␛␛＼.cbz"),
+    ];
+    if cfg!(target_os = "linux") {
+        names.push((b"caf\xe9.cbz", "caf␛233.cbz"));
+    }
+    names
+        .into_iter()
+        .map(|(raw, shown)| (std::ffi::OsString::from_vec(raw.to_vec()), shown))
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_that_cannot_travel_is_listed_and_used_under_its_mark() {
+    for (raw, shown) in odd_names() {
+        let lib = Lib::new();
+        lib.mkdir("S");
+        lib.mkdir("T");
+        let on_disk = |dir: &str| lib.abs(dir).join(&raw);
+        std::fs::write(on_disk("S"), b"theirs").unwrap();
+        let b = lib.open().await;
+        let pid = format!("S/{shown}");
+        assert_eq!(pids(&b).await, ["S", pid.as_str(), "T"], "{shown}");
+        let listed = list_dir(&b, "S").await.unwrap();
+        assert_eq!(listed[0].name_raw, shown.as_bytes(), "{shown}");
+        assert_eq!(read_all(&b, &pid, None).await.unwrap(), b"theirs");
+        assert_eq!(b.stat(&pid).await.unwrap().unwrap().pid, pid);
+        assert_eq!(b.find_named("S", shown).await.unwrap().0.len(), 1);
+        // Written anew, and moved away and back: the name on disk stays its own.
+        replace(&lib, &b, &pid, b"ours").await.unwrap();
+        assert_eq!(std::fs::read(on_disk("S")).unwrap(), b"ours", "{shown}");
+        let moved = b.update(&pid, Some("T"), None, None).await.unwrap();
+        assert_eq!(moved.pid, format!("T/{shown}"));
+        assert_eq!(std::fs::read(on_disk("T")).unwrap(), b"ours", "{shown}");
+        let moved = b.update(&moved.pid, Some("S"), None, None).await.unwrap();
+        // Another name, and the marked one again: that is what it is called on disk.
+        let plain = b
+            .update(&moved.pid, None, Some("plain.cbz"), None)
+            .await
+            .unwrap();
+        assert!(!on_disk("S").exists(), "{shown}");
+        let back = b.update(&plain.pid, None, Some(shown), None).await.unwrap();
+        assert_eq!(back.pid, pid);
+        assert_eq!(std::fs::read(on_disk("S")).unwrap(), b"ours", "{shown}");
+        b.trash(&pid, None).await.unwrap();
+        assert!(!on_disk("S").exists(), "{shown}");
+        // A new file gets the name the mark stands for, not the mark.
+        upload_new(&lib, &b, "S", shown, b"new").await.unwrap();
+        assert_eq!(std::fs::read(on_disk("S")).unwrap(), b"new", "{shown}");
+        assert_eq!(std::fs::read_dir(lib.abs("S")).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_cannot_travel_is_walked_under_its_mark() {
+    for (raw, shown) in odd_names() {
+        let lib = Lib::new();
+        let dir = lib.root.join(&raw);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Vol 1.cbz"), b"x").unwrap();
+        let b = lib.open().await;
+        let file = format!("{shown}/Vol 1.cbz");
+        assert_eq!(pids(&b).await, [shown, file.as_str()]);
+        upload_new(&lib, &b, shown, "Vol 1.mokuro", b"{}")
+            .await
+            .unwrap();
+        assert!(dir.join("Vol 1.mokuro").exists(), "{shown}");
+        b.mkdir(shown, "sub", &op()).await.unwrap();
+        assert!(dir.join("sub").is_dir(), "{shown}");
+        let moved = b.update(shown, None, Some("Plain"), None).await.unwrap();
+        assert_eq!(moved.pid, "Plain");
+        assert!(lib.abs("Plain/Vol 1.mokuro").exists(), "{shown}");
+        b.trash("Plain", None).await.unwrap();
+        assert!(!lib.abs("Plain").exists(), "{shown}");
+    }
+}
+
+/// A mark is only a mark where it stands for a name a folder can hold.
+#[tokio::test]
+async fn no_path_is_made_of_a_mark_that_leads_elsewhere() {
+    let lib = Lib::new();
+    lib.put("S/x.cbz", b"x");
+    std::fs::write(lib.root.parent().unwrap().join("outside.cbz"), b"no").unwrap();
+    let b = lib.open().await;
+    for bad in [
+        "␛／",
+        "..␛／outside.cbz",
+        "S␛／x.cbz",
+        "␛",
+        "␛000",
+        "␛046",
+        "␛046␛046",
+        "␛046.",
+        "..",
+        ".",
+        "a␛",
+        "..␛＼outside.cbz",
+        "a␛＼..␛＼b",
+        "a/b",
+        "a\\b",
+        "a:b",
+    ] {
+        assert_eq!(
+            b.stat(bad).await.unwrap_or(None),
+            None,
+            "{bad:?} names nothing"
+        );
+        assert!(read_all(&b, bad, None).await.is_err(), "{bad:?}");
+        assert_eq!(b.trash(bad, None).await, Err(BErr::NotFound), "{bad:?}");
+        assert_eq!(
+            upload_new(&lib, &b, "S", bad, b"mine").await,
+            Err(BErr::InvalidName),
+            "{bad:?}"
+        );
+        assert_eq!(
+            b.mkdir("S", bad, &op()).await,
+            Err(BErr::InvalidName),
+            "{bad:?}"
+        );
+        assert_eq!(
+            b.update("S/x.cbz", None, Some(bad), None).await,
+            Err(BErr::InvalidName),
+            "{bad:?}"
+        );
+        assert!(b.accepts_name(bad, false).await.is_err(), "{bad:?}");
+    }
+    assert_eq!(pids(&b).await, ["S", "S/x.cbz"]);
+    assert!(lib.root.parent().unwrap().join("outside.cbz").exists());
+}
+
+// ---- 18. Windows ----------------------------------------------------------------------------
 
 #[cfg(windows)]
 #[tokio::test]
@@ -1790,6 +2080,19 @@ async fn windows_names_and_sharing_violations() {
             Err(BErr::InvalidName),
             "{bad:?}"
         );
+    }
+    assert_eq!(pids(&b).await, ["S", "S/x.cbz"]);
+    // Other programs can make such names; an ordinary path would open another entry (or
+    // a device), so they are not listed and nothing reaches them by name.
+    for odd in ["x.cbz.", "x.cbz ", "CON", "nul.cbz"] {
+        let raw = format!(r"\\?\{}\{odd}", lib.abs("S").display());
+        std::fs::write(&raw, b"theirs").unwrap();
+        let pid = format!("S/{odd}");
+        assert_eq!(b.stat(&pid).await.unwrap(), None, "{odd:?}");
+        assert!(read_all(&b, &pid, None).await.is_err(), "{odd:?}");
+        assert!(b.trash(&pid, None).await.is_err(), "{odd:?}");
+        assert_eq!(std::fs::read(&raw).unwrap(), b"theirs", "{odd:?}");
+        assert_eq!(std::fs::read(lib.abs("S/x.cbz")).unwrap(), b"x");
     }
     assert_eq!(pids(&b).await, ["S", "S/x.cbz"]);
     // Held open without FILE_SHARE_DELETE: a rename waits for it.

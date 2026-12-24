@@ -229,6 +229,39 @@ fn eft_never_leaves_a_volume_to_a_lane_that_cannot_read_it() {
     );
 }
 
+/// A volume only held machines could run says why it waits in one fixed text, however
+/// many of them there are, in the plan and on the queue page.
+#[test]
+fn a_volume_that_waits_for_held_machines_says_so_in_a_fixed_text() {
+    use bunko_server::ocr::shape::shape_status;
+    const WAITS: &str = "Waiting for a machine that takes no new work now";
+    let mut h = harness(vec![primary()]);
+    h.add("A/V1.cbz", 2);
+    h.run(|s| {
+        s.hold_queue("able");
+        s.hold_queue("able-too");
+    });
+    h.at(0.0);
+    let _able = h.connect("able", 1);
+    let _other = h.connect_with("other", 1, serde_json::json!(["ppocr-manga"]));
+    let check = |h: &mut H| {
+        let raw = h.s.raw_status();
+        let row = &raw["pending_ocr"][0];
+        assert_eq!(row["reason"], WAITS, "{row}");
+        assert_eq!(row["held"], true, "{row}");
+        assert_eq!(row["eta_at"], serde_json::Value::Null, "{row}");
+        for level in ["normal", "detailed"] {
+            for admin in [false, true] {
+                let page = shape_status(&raw, level, admin, &mut h.s.public_names);
+                assert_eq!(page["pending"][0]["reason"], WAITS, "{level} {page}");
+            }
+        }
+    };
+    check(&mut h);
+    let _able_too = h.connect("able-too", 1);
+    check(&mut h);
+}
+
 /// Regression: a row's last volume was left to a warm session on a faster machine whose
 /// release cannot read it.
 #[test]
@@ -546,6 +579,33 @@ fn an_admin_retry_brings_a_parked_volume_back() {
     h.at(86401.0);
     assert_eq!(names(&volumes(&p.drain())), vec!["A/V1.cbz"]);
     assert_eq!(h.s.retry_failed(None), 1);
+    assert!(h.s.failures.is_empty());
+}
+
+/// "Retry" and the "OCR failed" badge find a volume by the filename fold, as the library
+/// does: `STRASSE/v1.cbz` is `Straße/V1.cbz`, and the two Unicode forms of `é` are one.
+#[test]
+fn a_failure_is_found_by_the_filename_fold() {
+    let mut h = harness(vec![primary()]);
+    let rel = "Straße/Cafe\u{301} 1.cbz";
+    h.add(rel, 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let claim = volumes(&ops)[0].1.clone();
+    h.event(&p, ready(&sid));
+    h.event(
+        &p,
+        Event::VolumeFailed {
+            sid,
+            id: claim,
+            error: "no page images found".into(),
+        },
+    );
+    let key = bunko_core::names::fold_name("STRASSE/Café 1.CBZ");
+    assert!(h.s.failing_volumes().contains_key(&key));
+    assert_eq!(h.s.retry_failed(Some("STRASSE/Café 1.CBZ")), 1);
     assert!(h.s.failures.is_empty());
 }
 

@@ -3,10 +3,10 @@
 // it, what the cloud stores of a file, and every file the reader itself wrote to the
 // cloud. Bunko writes to the same folder all along, so "the reader wrote X" is read off
 // the browser's own requests, never off the cloud's files.
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect } from '../fixtures.mjs';
 import { LIBRARY_FOLDER, cloudFile, signIn } from '../cloud-direct.mjs';
+import { readWhole } from '../whole.mjs';
 
 export { recordReaderWrites } from '../reader-writes.mjs';
 
@@ -70,14 +70,10 @@ export async function bunkoSeenAlive(reader) {
     return (await reader.controlState()).marker.holder;
 }
 
-/** A file's bytes under the library folder as the cloud stores them, or null. */
+/** A file's bytes under the library folder as the cloud stores them (whole), or null. */
 export async function cloudBytes(rig, rel) {
     if (rig.provider === 'rclone') {
-        try {
-            return readFileSync(path.join(rig.workdir, 'rclone-root', LIBRARY_FOLDER, rel));
-        } catch {
-            return null;
-        }
+        return readWhole(path.join(rig.workdir, 'rclone-root', LIBRARY_FOLDER, rel), rel);
     }
     const f = await cloudFile(rig, rel);
     if (!f) return null;

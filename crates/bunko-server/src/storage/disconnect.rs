@@ -26,6 +26,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bunko_core::local_names::library_name;
 use bunko_remote::auth::CredentialStore;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -521,8 +522,8 @@ fn export_name(op: Option<u64>, dest: &str) -> String {
 }
 
 /// Which op wrote each staged file `rel` (the path `export_outbox` gave it under the
-/// staging folder: the op's destination, or `<stem> (<op id>)<ext>` beside it when two
-/// ops share one).
+/// staging folder, read back as the library's: the op's destination, or
+/// `<stem> (<op id>)<ext>` beside it when two ops share one).
 fn ops_of(rels: &[String], owed: &[(u64, String)]) -> Vec<Option<u64>> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut by_dest: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
@@ -616,7 +617,7 @@ fn export_owed(
                 p.strip_prefix(&staging)
                     .map(|r| {
                         r.components()
-                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .map(|c| library_name(&c.as_os_str().to_string_lossy()).into_owned())
                             .collect::<Vec<_>>()
                             .join("/")
                     })
