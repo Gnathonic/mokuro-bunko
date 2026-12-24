@@ -3163,6 +3163,40 @@ fn a_refusing_folder_is_among_the_storage_problems() {
     assert_eq!(p.problems(), Vec::<String>::new());
 }
 
+/// The page keeps the line breaks of a problem, so the storage's own answer is put on one
+/// line of it.
+#[test]
+fn a_storages_answer_of_several_lines_is_shown_on_one() {
+    use bunko_remote::fake::FakeOp;
+    let (fake, _lib) = fake_library();
+    let again = Arc::downgrade(&fake);
+    fake.set_call_hook(Some(Arc::new(move |op| {
+        if op == FakeOp::Upload
+            && let Some(fake) = again.upgrade()
+        {
+            let answer = "<html>\n  <h1>Busy</h1>\r\n</html>\n";
+            fake.fail_next(op, bunko_remote::BErr::Transient(answer.into()));
+        }
+    })));
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.retry_base = Duration::from_millis(1);
+        },
+        vec![primary()],
+        false,
+    );
+    p.tick(1.0);
+    p.tick(1.0);
+    eventually_sync("the problem", || p.problems() == ["storage-refused"]);
+    let shown =
+        bunko_server::storage::storage_problems(&p.handle, &p.handle.health(), 0, None).remove(0);
+    let hint = shown["hint"].as_str().unwrap();
+    assert!(hint.contains("<html> <h1>Busy</h1> </html>"), "{hint}");
+    assert!(!hint.contains('\n'), "{hint}");
+}
+
 /// The same while many removals wait for the admin (`Suspect`), and while the whole
 /// library is listed again: the pause between two tries grows, and the status names the
 /// folder.

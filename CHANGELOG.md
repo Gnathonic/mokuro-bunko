@@ -118,8 +118,6 @@
   Mokuro Reader up to 1.12 does not show (`V.Curated.mokuro`), a save under the usual
   name is refused (409, `case-variant`), and the answer says which rename helps and who
   can do it.
-- **The check for damaged OCR files at the start** also looks at names in capitals
-  (`V.MOKURO`), and keeps a file that starts with a byte order mark.
 - **The `ambiguous-name` refusals are gone.** One kind of new name is still refused (409,
   `unsupported-name`): one whose `.cbz`, `.mokuro`, `.mokuro.gz`, `.webp` or `.nocover`
   ending is spelled with a character that shows nothing or only looks like the letter.
@@ -128,6 +126,36 @@
   these files as part of their volume; `doctor` says which, with a rename that helps.
   `/login/api/me` and the marker file of a cloud library say which rule the server
   follows (`sidecar_rule: 2`).
+- **The admin panel names the OCR files that Bunko cannot use and that keep a volume from
+  getting its text,** with the reason, under Overview; the log does too. Bunko looks at
+  start and every five minutes. What it then does in a library on the server's disk:
+  - A file it cannot read, for example for want of permission, is renamed to
+    `<name>.unreadable` after 15 minutes, when the volume's archive can be read, and OCR
+    makes the text again. The renamed file keeps any corrections. Bunko never deletes it
+    or puts it back, and says when it can be read again.
+  - A damaged file is deleted, and OCR makes the text again: at start if the file has not
+    changed for ten minutes, else once it has stayed the same for 15 minutes. At start this
+    goes for every damaged `.mokuro` file, corrections, files made by hand and names in
+    capitals (`V.MOKURO`) too; the log names each, and OCR makes only its own again. One
+    byte order mark at the start of a file is no damage.
+  - A file whose text is still there stays: one with the wrong name (compressed without
+    `.gz`, or `.gz` and not compressed), compressed more than once, not saved as
+    UTF-8 (but as UTF-16 or Shift_JIS, for example) or with a few wrong characters, or
+    with other data behind the text.
+  - When more than five files that block OCR cannot be read, none is renamed. No damaged
+    file is deleted while more than five OCR files of any kind cannot be read. A folder
+    that cannot be listed counts as one. Nor is a file renamed while five renamed ones are
+    in the library.
+
+  In a connected folder or a cloud library Bunko renames and deletes nothing. There it
+  checks the main file (`<volume>.mokuro`) of each volume that is directly in a series'
+  folder, and names folders that have an OCR file's name.
+  [Troubleshooting](docs/troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)
+  says what to do about them and how to put one back.
+- **When an OCR file can be read again, its text appears,** also when the file's size and
+  date are the same.
+- **The log names an archive that cannot be read when its cover is to be made.** Bunko
+  tries again later, at the latest after a restart.
 
 ### Fixed
 - **Renaming a volume with `#` or `?` in its name**, such as `Vol #2`, **takes your

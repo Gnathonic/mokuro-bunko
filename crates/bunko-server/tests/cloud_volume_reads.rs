@@ -165,7 +165,7 @@ fn a_cloud_cover_costs_the_directory_and_one_member() {
     );
     match got {
         Cover::Image(b) => assert!(b == cover, "the first sorted image"),
-        Cover::None(why) => panic!("no cover: {why}"),
+        other => panic!("no cover: {other:?}"),
     }
     assert!(
         bytes < 3 * MIB + cover.len() as u64,

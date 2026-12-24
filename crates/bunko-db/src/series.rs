@@ -388,6 +388,23 @@ impl Database {
         })
     }
 
+    /// `(volume_key, sidecar_key)` of each cached entry whose sidecar the compile could not
+    /// use: the entry has the sidecar's size, but neither a hash nor a version from it.
+    pub fn entries_without_their_sidecar(&self) -> Result<Vec<(String, String)>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT volume_key, sidecar_key FROM series_entry_cache \
+                 WHERE json_valid(entry_json) \
+                 AND json_extract(entry_json, '$.mokuro_size') IS NOT NULL \
+                 AND json_extract(entry_json, '$.mokuro_sha256') IS NULL \
+                 AND json_extract(entry_json, '$.mokuro_version') = '' \
+                 ORDER BY volume_key",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((text(r, 0)?, text(r, 1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Drop cache rows for volumes not in `keep`; how many.
     pub fn prune_series_entry_cache(&self, keep: &HashSet<String>) -> Result<usize> {
         self.prune_keyed("series_entry_cache", "volume_key", keep)
@@ -870,6 +887,30 @@ mod tests {
             db.get_cached_volume_entry("S/V1.cbz", 100, 1.5, "k")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    /// Only the entries whose sidecar gave nothing: not one of a volume without a sidecar,
+    /// nor one from before the hash was kept (it has a version).
+    #[test]
+    fn entries_whose_sidecar_was_not_used() {
+        let (_dir, db) = temp_db();
+        for (volume, size, sha, version) in [
+            ("good", json!(9), json!("abc"), "0.2.1"),
+            ("no version", json!(9), json!("abc"), ""),
+            ("older", json!(9), Value::Null, "0.2.1"),
+            ("no sidecar", Value::Null, Value::Null, ""),
+            ("unread", json!(9), Value::Null, ""),
+        ] {
+            let entry = json!({"volume_uuid": "u", "mokuro_size": size, "mokuro_sha256": sha,
+                               "mokuro_version": version});
+            let (key, side) = (format!("S/{volume}.cbz"), format!("{volume}.mokuro:9:1.5"));
+            db.put_cached_volume_entry(&key, "s", entry.as_object().unwrap(), 1, 2.0, &side)
+                .unwrap();
+        }
+        assert_eq!(
+            db.entries_without_their_sidecar().unwrap(),
+            [("S/unread.cbz".into(), "unread.mokuro:9:1.5".into())]
         );
     }
 

@@ -148,16 +148,13 @@ pub fn listed_sidecar_paths_in(
 /// alone, never by opening a built name, so every host answers alike; the writer
 /// ([`listed_sidecar_paths`]) declines what rule 2 does not give the archive (another
 /// archive's file in a fold group), so a row is never owed for a file that cannot be
-/// its own.
+/// its own. Nor is it asked whether the file can be used: that is [`super::unusable`]'s.
 /// `folder`: the archive's folder when a walk has listed it; else it is listed here.
 pub fn row_done(cbz: &Path, row: &Generation, folder: Option<&Folder>) -> bool {
-    let listed_in = |folder: &Folder| {
-        if row.primary {
-            sidecar::primary_sidecar_in(cbz, folder).is_some()
-        } else {
-            sidecar::layer_sidecar_in(cbz, &row.name, folder).is_some()
-        }
+    let Some(name) = cbz.file_name().and_then(|n| n.to_str()) else {
+        return false;
     };
+    let listed_in = |folder: &Folder| done_by(name, row, folder).is_some();
     match folder {
         Some(folder) => listed_in(folder),
         None => {
@@ -166,6 +163,15 @@ pub fn row_done(cbz: &Path, row: &Generation, folder: Option<&Folder>) -> bool {
             let names: Vec<&str> = listed.iter().map(String::as_str).collect();
             listed_in(&Folder::new(&names))
         }
+    }
+}
+
+/// The listed file that makes `row` count as done ([`row_done`]) for the archive `name`.
+pub(super) fn done_by<'a>(name: &str, row: &Generation, folder: &Folder<'a>) -> Option<&'a str> {
+    if row.primary {
+        folder.primary_of(name)
+    } else {
+        folder.layer_of(name, &row.name)
     }
 }
 
@@ -769,6 +775,30 @@ mod tests {
         assert!(!still_owed(lib, "S/V1.cbz", &rows()[0], false));
         assert!(!still_owed(lib, "S/V2.cbz", &rows()[1], false));
         assert!(still_owed(lib, "S/X.cbz", &rows()[0], false));
+    }
+
+    /// Done is asked of the listing alone: a link whose target is gone holds the name, so
+    /// a result could only be discarded, at every walk. (Once it is out of the way,
+    /// the row is owed: `ocr::unusable`.)
+    #[cfg(unix)]
+    #[test]
+    fn a_link_without_a_target_is_not_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().join("S");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("V.cbz"), b"PK").unwrap();
+        for name in ["V.mokuro", "V.fast.mokuro.gz"] {
+            std::os::unix::fs::symlink("gone", s.join(name)).unwrap();
+        }
+        let index = walk(dir.path(), &rows(), &FileFacts, None, &KnownPages::new());
+        assert!(index.volumes.is_empty(), "{:?}", index.volumes);
+        for row in &rows() {
+            assert!(!still_owed(dir.path(), "S/V.cbz", row, false));
+        }
+        std::fs::remove_file(s.join("V.mokuro")).unwrap();
+        let index = walk(dir.path(), &rows(), &FileFacts, None, &KnownPages::new());
+        assert_eq!(index.volumes["S/V.cbz"].rows, [Arc::from("g-1")]);
+        assert!(still_owed(dir.path(), "S/V.cbz", &rows()[0], false));
     }
 
     /// A layer file whose id is spelled in another case (`Vol.FAST.mokuro.gz`) is that

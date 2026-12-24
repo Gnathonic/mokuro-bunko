@@ -142,6 +142,82 @@ fn hooks_fire_outside_and_after_the_work() {
     assert!(!service.apply_series_update("Dr Stone", PUT, None).unwrap());
 }
 
+/// A sidecar the compile could not use (no permission, a failed read) is read again at
+/// the next pass, though its size and time are the same: its text appears once it can be
+/// read, and an entry stored without it does not outlive the repair. The volume keeps the
+/// id its sidecar last gave.
+#[test]
+fn a_sidecar_that_could_not_be_used_is_read_again() {
+    const KEY: &str = "Dr Stone/Dr Stone 01.cbz";
+    let (_temp, root) = fixture_library();
+    let store = Arc::new(SqliteStore::new(&schema()));
+    let service = MetadataService::new(
+        &root,
+        store.clone(),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let sha = |store: &SqliteStore| {
+        let row = store.cached_volume_entry(KEY).unwrap().unwrap();
+        let entry = bunko_library::pyjson::load_json_object(Some(&row.entry_json));
+        entry
+            .get("mokuro_sha256")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    };
+    let remembered = |store: &SqliteStore| -> String {
+        let conn = store.conn.lock();
+        let sql = "SELECT volume_uuid FROM volume_identities WHERE volume_key = ?";
+        conn.query_row(sql, [KEY], |r| r.get(0)).unwrap()
+    };
+    service.recompile_all().unwrap();
+    let read = sha(&store);
+    assert!(read.is_some());
+    let uuid = remembered(&store);
+    let series = std::fs::read_to_string(root.join("Dr Stone/series.json")).unwrap();
+
+    // The entry of a sidecar that could not be read: its size and time, no hash, no version.
+    {
+        let conn = store.conn.lock();
+        let sql = "UPDATE series_entry_cache SET entry_json = json_set(entry_json, \
+                   '$.mokuro_sha256', NULL, '$.mokuro_version', '', '$.page_count', 0) \
+                   WHERE volume_key = ?";
+        assert_eq!(conn.execute(sql, [KEY]).unwrap(), 1);
+    }
+    assert_eq!(sha(&store), None);
+    service.recompile_all().unwrap();
+    assert_eq!(sha(&store), read);
+    assert_eq!(remembered(&store), uuid);
+    assert_eq!(
+        std::fs::read_to_string(root.join("Dr Stone/series.json")).unwrap(),
+        series
+    );
+
+    // The same with the file itself, whose permission is taken away and given back.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sidecar = root.join("Dr Stone/Dr Stone 01.mokuro");
+        let mode = |bits| {
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o000);
+        if std::fs::File::open(&sidecar).is_ok() {
+            eprintln!("skipped: this user (root) reads every file");
+            return;
+        }
+        let sql = "DELETE FROM series_entry_cache WHERE volume_key = ?";
+        store.conn.lock().execute(sql, [KEY]).unwrap();
+        service.recompile_all().unwrap();
+        assert_eq!(sha(&store), None);
+        assert_eq!(remembered(&store), uuid);
+        mode(0o644);
+        service.recompile_all().unwrap();
+        assert_eq!(sha(&store), read);
+    }
+}
+
 #[test]
 fn a_cloud_submission_keeps_the_facts_of_a_folder_without_volumes() {
     let (_temp, root) = fixture_library();

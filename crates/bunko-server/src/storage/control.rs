@@ -53,6 +53,8 @@ pub struct StorageControl {
     busy: Mutex<()>,
     /// Physical correction files nobody owns, from the startup sweep (D27).
     unowned_corrections: AtomicUsize,
+    /// The notices about OCR files Bunko cannot use, from the last look at them.
+    ocr_files: Mutex<Vec<Value>>,
     /// The folder field's looks: one at a time per client.
     pub looks: super::folder_look::OneLook,
 }
@@ -96,6 +98,7 @@ impl StorageControl {
             restart_pending: AtomicBool::new(false),
             busy: Mutex::new(()),
             unowned_corrections: AtomicUsize::new(0),
+            ocr_files: Mutex::default(),
             looks: Default::default(),
         });
         // "Use this account's library instead": the old store's Disconnect, drained.
@@ -188,10 +191,9 @@ impl StorageControl {
             }),
         };
         let lib = &config.storage.library;
-        if let Some(p) = self.unowned_problem(lib)
-            && let Some(problems) = v["problems"].as_array_mut()
-        {
-            problems.push(p);
+        if let Some(problems) = v["problems"].as_array_mut() {
+            problems.extend(self.ocr_files.lock().iter().cloned());
+            problems.extend(self.unowned_problem(lib));
         }
         v["connect"] = self.connector.status().as_json();
         v["restart_pending"] = json!(self.restart_pending());
@@ -206,6 +208,11 @@ impl StorageControl {
     /// The startup sweep's count of physical correction files nobody owns (D27).
     pub fn set_unowned_corrections(&self, n: usize) {
         self.unowned_corrections.store(n, Ordering::SeqCst);
+    }
+
+    /// The notices of a look at the OCR files (`crate::ocr::unusable`).
+    pub fn set_ocr_files(&self, problems: Vec<Value>) {
+        *self.ocr_files.lock() = problems;
     }
 
     /// The `unowned-corrections` problem: physical correction files nobody sees. In a
@@ -614,6 +621,12 @@ fn hhmm(t: std::time::SystemTime) -> String {
     format!("{:02}:{:02} UTC", t.hour(), t.minute())
 }
 
+/// A storage's answer as one line of a hint: the page keeps line breaks, and an answer can be
+/// a whole page of HTML or JSON.
+fn one_line(answer: &str) -> String {
+    answer.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A waiting write that failed this often while the library answered is a problem to show.
 const REFUSED_AFTER: u32 = 3;
 
@@ -748,7 +761,8 @@ pub fn storage_problems(
                 "fail",
                 "Bunko cannot write to this library: new OCR work waits".into(),
                 Some(format!(
-                    "Bunko keeps trying. If this stays, its account needs write access to the library folder. The last answer: {error}"
+                    "Bunko keeps trying. If this stays, its account needs write access to the library folder. The last answer: {}",
+                    one_line(&error)
                 )),
             );
         }
@@ -759,7 +773,8 @@ pub fn storage_problems(
                 "Bunko could not check whether another Bunko uses this library: new OCR work waits"
                     .into(),
                 Some(format!(
-                    "Bunko tries again by itself. The last answer: {error}"
+                    "Bunko tries again by itself. The last answer: {}",
+                    one_line(&error)
                 )),
             );
         }
@@ -779,7 +794,7 @@ pub fn storage_problems(
                 ),
                 Some(format!(
                     "Bunko's account needs write access to the folder, and the storage needs room. The last answer: {}",
-                    first.last_error.as_deref().unwrap_or("none")
+                    one_line(first.last_error.as_deref().unwrap_or("none"))
                 )),
             );
         }

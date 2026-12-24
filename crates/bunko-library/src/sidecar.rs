@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::pyjson::{self, JsonObject, JsonValue};
 pub use crate::sidecar_stream::{
-    CompiledPages, CompiledSidecar, compile_sidecar, compile_sidecar_capped,
+    CompiledPages, CompiledSidecar, JsonText, compile_sidecar, compile_sidecar_capped,
+    compile_sidecar_from, judge_text,
 };
 
 /// Archive extensions a volume can have (`VOLUME_ARCHIVE_EXTENSIONS`). Only `.cbz`
@@ -426,16 +427,6 @@ pub fn primary_sidecar_in(cbz_path: &Path, folder: &sidecar_names::Folder) -> Op
     listed_file(cbz_path, |name| folder.primary_of(name))
 }
 
-/// The archive's layer `id`: `<stem>.<id>.mokuro[.gz]` in any spelling of the stem the
-/// folder lists (rule 2, [`sidecar_names::Folder::layer_of`]), the listed name.
-pub fn layer_sidecar_in(
-    cbz_path: &Path,
-    id: &str,
-    folder: &sidecar_names::Folder,
-) -> Option<PathBuf> {
-    listed_file(cbz_path, |name| folder.layer_of(name, id))
-}
-
 /// The listed name `find` gives for the archive's name, when it is a file.
 fn listed_file<'a>(cbz_path: &Path, find: impl FnOnce(&str) -> Option<&'a str>) -> Option<PathBuf> {
     let found = cbz_path.with_file_name(find(cbz_path.file_name()?.to_str()?)?);
@@ -476,6 +467,11 @@ fn too_large(cap: u64) -> io::Error {
 pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     let declared = file.metadata()?.len();
+    read_capped_from(file, declared, cap)
+}
+
+/// [`read_capped`] of an open file whose metadata says it is `declared` bytes long.
+pub fn read_capped_from(file: impl Read, declared: u64, cap: u64) -> io::Result<Vec<u8>> {
     if declared > cap {
         return Err(too_large(cap));
     }
@@ -507,8 +503,9 @@ impl Sink<'_> {
 /// members, zero padding between/after members tolerated, anything else after
 /// a member is an error. More than `limit` inflated bytes is
 /// [`io::ErrorKind::FileTooLarge`]: inflation stops there and a kept buffer never grows
-/// past `limit` (no doubling on the way).
-fn gunzip_members(mut data: &[u8], limit: u64, sink: &mut Sink<'_>) -> io::Result<()> {
+/// past `limit` (no doubling on the way). `data` is left at the first thing that is no whole
+/// member.
+fn gunzip_members(data: &mut &[u8], limit: u64, sink: &mut Sink<'_>) -> io::Result<()> {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         if data.is_empty() {
@@ -520,7 +517,7 @@ fn gunzip_members(mut data: &[u8], limit: u64, sink: &mut Sink<'_>) -> io::Resul
                 "Not a gzipped file",
             ));
         }
-        let mut decoder = flate2::bufread::GzDecoder::new(data);
+        let mut decoder = flate2::bufread::GzDecoder::new(*data);
         loop {
             let n = match decoder.read(&mut chunk) {
                 Ok(0) => break,
@@ -541,7 +538,7 @@ fn gunzip_members(mut data: &[u8], limit: u64, sink: &mut Sink<'_>) -> io::Resul
         while let Some((&0, tail)) = rest.split_first() {
             rest = tail;
         }
-        data = rest;
+        *data = rest;
     }
 }
 
@@ -549,8 +546,9 @@ fn gunzip_members(mut data: &[u8], limit: u64, sink: &mut Sink<'_>) -> io::Resul
 /// size: the gzip trailer's size is trusted as a first guess (one pass for an honest
 /// single-member file); when it is wrong (several members, or a lie) the output is
 /// counted first, without keeping it, and inflated again into an exact buffer. A bomb
-/// therefore costs CPU up to the cap, never memory.
-fn gunzip_python(data: &[u8], cap: u64) -> io::Result<Vec<u8>> {
+/// therefore costs CPU up to the cap, never memory. `data` is the whole file, so every
+/// error but [`io::ErrorKind::FileTooLarge`] means the gzip data is damaged.
+pub fn gunzip_python(data: &[u8], cap: u64) -> io::Result<Vec<u8>> {
     let trailer = data.len().checked_sub(4).map(|at| {
         u64::from(u32::from_le_bytes([
             data[at],
@@ -561,17 +559,30 @@ fn gunzip_python(data: &[u8], cap: u64) -> io::Result<Vec<u8>> {
     });
     if let Some(hint) = trailer.filter(|h| *h <= cap) {
         let mut out = Vec::with_capacity(hint as usize);
-        match gunzip_members(data, hint, &mut Sink::Keep(&mut out)) {
+        match gunzip_members(&mut &data[..], hint, &mut Sink::Keep(&mut out)) {
             Ok(()) => return Ok(out),
             Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {}
             Err(e) => return Err(e),
         }
     }
     let mut counted = Sink::Count(0);
-    gunzip_members(data, cap, &mut counted)?;
+    gunzip_members(&mut &data[..], cap, &mut counted)?;
     let mut out = Vec::with_capacity(counted.len() as usize);
-    gunzip_members(data, cap, &mut Sink::Keep(&mut out))?;
+    gunzip_members(&mut &data[..], cap, &mut Sink::Keep(&mut out))?;
     Ok(out)
+}
+
+/// [`gunzip_python`] of the whole members `data` starts with (an error when there is none),
+/// and whether anything else is behind them.
+pub fn gunzip_whole_members(data: &[u8], cap: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut rest = data;
+    match gunzip_members(&mut rest, cap, &mut Sink::Count(0)) {
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge || rest.len() == data.len() => Err(e),
+        _ => {
+            let members = &data[..data.len() - rest.len()];
+            Ok((gunzip_python(members, cap)?, !rest.is_empty()))
+        }
+    }
 }
 
 /// Read the raw JSON bytes of a sidecar (gunzipped when the name ends `.gz`), at most
@@ -612,21 +623,6 @@ pub fn load_sidecar(path: &Path) -> LoadedSidecar {
     }
 }
 
-/// The sidecar's JSON starts with a UTF-8 BOM (after gunzip). Reads only the head: a
-/// compile asks it of cache rows that recorded the sidecar as unreadable.
-pub fn starts_with_bom(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut head = [0u8; 3];
-    let read = if is_gz(path) {
-        flate2::read::GzDecoder::new(file).read_exact(&mut head)
-    } else {
-        file.take(3).read_exact(&mut head)
-    };
-    read.is_ok() && head == *b"\xef\xbb\xbf"
-}
-
 /// `mokuro_sha256` of a sidecar if it parses as a JSON object.
 pub fn sidecar_sha256(path: &Path) -> Option<String> {
     compile_sidecar(path).map(|compiled| compiled.sha256)
@@ -649,7 +645,6 @@ mod tests {
         io::Write::write_all(&mut gz, raw).unwrap();
         fs::write(&path, gz.finish().unwrap()).unwrap();
         assert_eq!(read_sidecar_bytes(&path).unwrap(), raw);
-        assert!(starts_with_bom(&path));
         assert_eq!(
             sidecar_sha256(&path),
             Some(hex::encode(Sha256::digest(raw)))
@@ -770,24 +765,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_bom_is_seen_through_gzip() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path();
-        fs::write(d.join("a.mokuro"), "\u{feff}{}").unwrap();
-        fs::write(d.join("b.mokuro"), "{}").unwrap();
-        fs::write(d.join("c.mokuro"), "").unwrap();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all("\u{feff}{}".as_bytes()).unwrap();
-        fs::write(d.join("d.mokuro.gz"), gz.finish().unwrap()).unwrap();
-        assert!(starts_with_bom(&d.join("a.mokuro")));
-        assert!(!starts_with_bom(&d.join("b.mokuro")));
-        assert!(!starts_with_bom(&d.join("c.mokuro")));
-        assert!(!starts_with_bom(&d.join("missing.mokuro")));
-        assert!(starts_with_bom(&d.join("d.mokuro.gz")));
-    }
-
     /// A listed folder answers like a fresh listing, and a layer is found in any
     /// spelling of its stem (its id exact).
     #[test]
@@ -813,16 +790,10 @@ mod tests {
             Some(d.join("W.mokuro"))
         );
         assert_eq!(primary_sidecar_in(&d.join("X.cbz"), &folder), None);
-        assert_eq!(
-            layer_sidecar_in(&d.join("V.cbz"), "gcv", &folder),
-            Some(d.join("v.gcv.mokuro.gz"))
-        );
+        assert_eq!(folder.layer_of("V.cbz", "gcv"), Some("v.gcv.mokuro.gz"));
         // Rule 2 compares ids folded.
-        assert_eq!(
-            layer_sidecar_in(&d.join("V.cbz"), "GCV", &folder),
-            Some(d.join("v.gcv.mokuro.gz"))
-        );
-        assert_eq!(layer_sidecar_in(&d.join("W.cbz"), "gcv", &folder), None);
+        assert_eq!(folder.layer_of("V.cbz", "GCV"), Some("v.gcv.mokuro.gz"));
+        assert_eq!(folder.layer_of("W.cbz", "gcv"), None);
     }
 
     #[test]
