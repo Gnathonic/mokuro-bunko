@@ -1289,6 +1289,15 @@ impl Index {
         })
     }
 
+    /// Every op some entry is marked with.
+    pub(crate) fn pending_ops(&self) -> Vec<String> {
+        let ops = self
+            .conn
+            .prepare("SELECT DISTINCT pending_op FROM entry WHERE pending_op IS NOT NULL")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect());
+        soft(ops, "pending_ops").unwrap_or_default()
+    }
+
     /// Where the entry marked with op `op` is now (it moves with its folder).
     pub fn pending_path(&self, op: &str) -> Option<RelPath> {
         let eid: i64 = soft(

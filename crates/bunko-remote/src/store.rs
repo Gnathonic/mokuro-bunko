@@ -555,6 +555,9 @@ pub(crate) struct Core<B: Backend> {
     /// The id of the op the worker took (0: none); set and read under `ops`, so a
     /// newer write never supersedes the op being sent (outbox.rs `stage_deferred`).
     pub running: AtomicU64,
+    /// Deferred ops staged but not yet shown in the index ([`Core::save_staged`]): the
+    /// worker leaves them alone. Lock order: the index, `ops`, this.
+    pub unshown: Mutex<HashSet<u64>>,
     /// One op runs at a time: the worker's, or a Sync caller's (the barrier).
     pub exec: tokio::sync::Mutex<()>,
     /// The commit window, shared with the feed ([`Feed::with_commit_gate`]): an op
@@ -1167,6 +1170,7 @@ impl<B: Backend> RemoteStore<B> {
             ops,
             seq: AtomicU64::new(0),
             running: AtomicU64::new(0),
+            unshown: Mutex::new(HashSet::new()),
             exec: tokio::sync::Mutex::new(()),
             commit_gate,
             wake: tokio::sync::Notify::new(),

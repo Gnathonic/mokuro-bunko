@@ -135,7 +135,7 @@ type Again = Arc<dyn Fn(PathBuf) + Send + Sync>;
 struct MovingName {
     /// Moves to it still on their way.
     moves: usize,
-    /// The cover worker came for it meanwhile.
+    /// The cover worker came for it meanwhile, or the move's hook gave its cover up.
     passed: bool,
     since: Instant,
 }
@@ -160,7 +160,8 @@ impl Moving {
 }
 
 /// A MOVE's notice ([`MadeCovers::moving`]): withdrawn when dropped, and then the cover
-/// worker is sent back to the archive if it came for it meanwhile.
+/// worker is sent back to the archive if it came for it meanwhile or the move's hook gave
+/// its cover up.
 pub struct MoveGuard {
     made: Arc<MadeCovers>,
     key: PathBuf,
@@ -319,13 +320,7 @@ impl MadeCovers {
         // case variant's own cover). Then the made cover goes: a second spelling is
         // never made beside that file.
         let Some(dest) = bunko_library::sidecar::sibling(to, ".webp") else {
-            if let Err(e) = fs::remove_file(&cover) {
-                warn!(
-                    "could not remove the cover of a moved archive {}: {e}",
-                    cover.display()
-                );
-            }
-            return;
+            return self.give_up(&cover, to);
         };
         // A case-only rename (`vol 1.cbz` to `Vol 1.cbz`): the cover is the one the new
         // name resolves to. It is respelled like the archive, never removed.
@@ -343,13 +338,7 @@ impl MadeCovers {
         // spelling (as a cover is published): a client's PUT of it in any spelling cannot
         // interleave. Held, a client is writing that cover, and the client's wins.
         let Ok(_guard) = self.write_lock(&dest) else {
-            if let Err(e) = fs::remove_file(&cover) {
-                warn!(
-                    "could not remove the cover of a moved archive {}: {e}",
-                    cover.display()
-                );
-            }
-            return;
+            return self.give_up(&cover, to);
         };
         // A cover Bunko made at `to`, still as made, gives way; under the lock the name
         // is looked up again from the listing (one listed since is the cover's name).
@@ -357,28 +346,56 @@ impl MadeCovers {
         let dest = bunko_library::sidecar::sibling(to, ".webp");
         if let Some(dest) = dest
             && !listed_exactly(&dest)
-            && fs::rename(&cover, &dest).is_ok()
         {
-            made.insert(Self::key(&dest), (size, Instant::now()));
-            return;
+            match fs::rename(&cover, &dest) {
+                Ok(()) => {
+                    made.insert(Self::key(&dest), (size, Instant::now()));
+                    return;
+                }
+                Err(e) => warn!(
+                    "could not move the cover {} along with its archive: {e}",
+                    cover.display()
+                ),
+            }
         }
-        if let Err(e) = fs::remove_file(&cover) {
+        self.give_up(&cover, to);
+    }
+
+    /// The made cover of an archive moved to `to` cannot go along: it goes, and the cover
+    /// worker looks at `to` once the move is over, in case that leaves it without one.
+    /// A client still writing the cover's name then keeps the worker off, as ever.
+    fn give_up(&self, cover: &Path, to: &Path) {
+        if let Err(e) = fs::remove_file(cover) {
             warn!(
                 "could not remove the cover of a moved archive {}: {e}",
                 cover.display()
             );
         }
+        let key = Self::key(to);
+        if let Some(n) = self.1.names.lock().get_mut(&key) {
+            n.passed = true;
+        }
     }
 
     /// Archives a DELETE or MOVE took away: the covers made for them go too.
     pub fn archives_removed(&self, paths: &[PathBuf]) {
+        self.archives_removed_with(paths, &|| {});
+    }
+
+    /// [`Self::archives_removed`], calling `before_remove` between the look at a cover
+    /// and its removal (tests land a MOVE there).
+    fn archives_removed_with(&self, paths: &[PathBuf], before_remove: &dyn Fn()) {
         for cbz in paths {
             if crate::ocr::owed::merge_busy(cbz) {
                 continue;
             }
-            let Some((cover, _)) = Self::take_left(&mut self.0.lock(), cbz) else {
+            // Held until the file is gone: a MOVE may bring another archive in under this
+            // name meanwhile, and its hook takes a cover without a record for the reader's.
+            let mut made = self.0.lock();
+            let Some((cover, _)) = Self::take_left(&mut made, cbz) else {
                 continue;
             };
+            before_remove();
             if let Err(e) = fs::remove_file(&cover) {
                 warn!(
                     "could not remove the cover of a removed archive {}: {e}",
@@ -1854,6 +1871,43 @@ mod tests {
         }
     }
 
+    /// A covered archive is announced as gone while a MOVE brings another one in under
+    /// its name. The move's hook waits until the gone archive's cover is removed, and
+    /// brings its own.
+    #[test]
+    fn a_move_over_an_archive_whose_cover_is_being_removed_keeps_its_cover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let series = tmp.path().join("Series");
+        std::fs::create_dir_all(&series).unwrap();
+        let (from, to) = (series.join("Vol 1.cbz"), series.join("Vol 2.cbz"));
+        let made = Arc::new(MadeCovers::default());
+        for (cbz_path, width) in [(&from, 10), (&to, 20)] {
+            cbz(cbz_path, &[("a.png", &png(width, 10))]);
+            let webp =
+                bunko_thumb::make_thumbnail_limited(&png(width, 10), MAX_DECODE_BYTES, MAX_SIDE)
+                    .unwrap();
+            assert!(publish_cover(cbz_path, &webp, &|_| false, &made).unwrap());
+        }
+        let picture = std::fs::read(cover_of(&from)).unwrap();
+        std::fs::remove_file(&to).unwrap();
+        let hook = Mutex::new(None);
+        let before_remove = || {
+            std::fs::rename(&from, &to).unwrap();
+            let (made, from, to) = (made.clone(), from.clone(), to.clone());
+            let (done, finished) = std::sync::mpsc::channel();
+            *hook.lock() = Some(std::thread::spawn(move || {
+                made.archive_moved(&from, &to);
+                let _ = done.send(());
+            }));
+            // The hook is given time to run now; it has to wait for the removal.
+            let _ = finished.recv_timeout(Duration::from_millis(200));
+        };
+        made.archives_removed_with(std::slice::from_ref(&to), &before_remove);
+        hook.lock().take().unwrap().join().unwrap();
+        assert_eq!(names_in(&series), ["Vol 2.cbz", "Vol 2.webp"]);
+        assert_eq!(std::fs::read(cover_of(&to)).unwrap(), picture);
+    }
+
     /// The archive's arrival under its new name woke the cover worker, which covered
     /// it before the move's hook ran: a move seen in the cloud, whose notice comes only
     /// with its hooks (a WebDAV MOVE's comes before its rename, and the worker waits:
@@ -1946,6 +2000,40 @@ mod tests {
             worker,
             "nothing at the locked name was touched"
         );
+    }
+
+    /// A cover that cannot go along with its archive (here a client is writing the cover's
+    /// new name) goes, and the worker is sent to the archive once the move is over. The
+    /// name is free by then (the client's write came to nothing), and it is covered.
+    #[test]
+    fn the_worker_looks_again_at_an_archive_whose_cover_was_given_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let series = tmp.path().join("Series");
+        std::fs::create_dir_all(&series).unwrap();
+        let (from, to) = (series.join("Vol 1.cbz"), series.join("Vol 2.cbz"));
+        cbz(&from, &[("a.png", &png(10, 10))]);
+        let locks = bunko_dav::PathWriteLocks::new();
+        let made = Arc::new(MadeCovers::default());
+        let _ = made
+            .2
+            .set(Arc::new(crate::ocr::types::DavLocks(locks.clone())));
+        let again = Arc::new(Mutex::new(Vec::new()));
+        *made.1.again.lock() = Some({
+            let again = again.clone();
+            Arc::new(move |p: PathBuf| again.lock().push(p))
+        });
+        assert!(publish_cover(&from, &thumb(10), &|_| false, &made).unwrap());
+        let notice = made.moving(&to);
+        std::fs::rename(&from, &to).unwrap();
+        let client = locks.try_lock(&cover_of(&to)).unwrap();
+        made.archive_moved(&from, &to);
+        assert_eq!(names_in(&series), ["Vol 2.cbz"]);
+        drop(client);
+        assert!(again.lock().is_empty(), "not before the move is over");
+        drop(notice);
+        assert_eq!(*again.lock(), std::slice::from_ref(&to));
+        assert!(ensure_cover(&to, None, &|_| false, &made).unwrap());
+        assert_eq!(names_in(&series), ["Vol 2.cbz", "Vol 2.webp"]);
     }
 
     fn thumb(w: u32) -> Vec<u8> {

@@ -3062,6 +3062,57 @@ fn a_folder_with_an_unlisted_file_is_set_aside() {
     }
 }
 
+/// A cover on its way into the losing folder, not shown yet, while that folder is set aside:
+/// it lands beside its volume in the winner, once, and can be removed there for good.
+#[test]
+fn a_write_being_staged_does_not_go_with_a_folder_that_is_set_aside() {
+    let t = T::new(
+        FakeBackend::drive_like(),
+        &[("Kingdom/v1.cbz", b"one"), ("kingdom/v2.cbz", b"two")],
+    );
+    t.fake
+        .reader_put_sealed(&format!("{FOLDER}/kingdom/v3.cbz"), b"unseen");
+    t.steady();
+    let src = t.tmp.path().join("cover");
+    std::fs::write(&src, b"cover").unwrap();
+    let half = Arc::new(Mutex::new(None));
+    let (store, dest, half2) = (
+        Arc::downgrade(t.s()),
+        t.abs("kingdom/v2.webp"),
+        half.clone(),
+    );
+    t.fake.set_call_hook(Some(Arc::new(move |op| {
+        // Only its first step, while v2.cbz moves.
+        if op == FakeOp::Update
+            && half2.lock().is_none()
+            && let Some(s) = store.upgrade()
+        {
+            let w = bunko_store::WriteIntent::new(
+                bunko_store::Mode::CreateNew,
+                bunko_store::Origin::Thumbs,
+                bunko_store::Durability::Deferred,
+            );
+            *half2.lock() = Some(s.stage_half(&src, &dest, &w).unwrap());
+        }
+    })));
+    t.policy();
+    t.wait_merges(1);
+    t.fake.set_call_hook(None);
+    let half = half.lock().take().expect("staged during the merge");
+    t.s().stage_rest(half).unwrap();
+    wait_until("the cover beside its volume", || {
+        t.bytes("Kingdom/v2.webp").as_deref() == Some(b"cover")
+    });
+    t.sync_feed();
+    assert_eq!(t.shown(), ["Kingdom", "kingdom (not merged)"]);
+    assert!(t.at("kingdom (not merged)/v2.webp").is_none());
+    wait_until("nothing left to send", || t.s().outbox().is_empty());
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    let cover = t.abs("Kingdom/v2.webp");
+    fs::remove_file(&cover).unwrap();
+    assert!(!fs::exists(&cover), "listed after its removal");
+}
+
 /// The same one level down: the folder below is set aside, then moves into the winner with
 /// what is in it, and the emptied losing folder goes.
 #[test]

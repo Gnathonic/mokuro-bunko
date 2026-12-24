@@ -119,7 +119,11 @@ impl<B: Backend> Core<B> {
         op.sha256 = Some(sha);
         self.save_op(&op)?;
         op.state = OpState::Staged;
-        self.save_op(&op)?;
+        if op.durability == Durability::Deferred {
+            self.save_staged(&op)?;
+        } else {
+            self.save_op(&op)?;
+        }
         Ok(op)
     }
 
@@ -698,7 +702,8 @@ impl<B: Backend> RemoteStore<B> {
                 continue;
             };
             let Some(mut op) = taken else {
-                break src;
+                // Its write has ended since the lookup: the entry as it stands now.
+                break self.lookup(from)?;
             };
             let cleared = self.core.index.lock().clear_pending(&op.op_id());
             let ch = match cleared {
@@ -711,7 +716,7 @@ impl<B: Backend> RemoteStore<B> {
             };
             self.core.emit_changes(&ch);
             op.dest = trel;
-            if let Err(e) = self.core.save_op(&op) {
+            if let Err(e) = self.core.save_staged(&op) {
                 // Not lost for this run: it is sent to the new name all the same.
                 self.core.ops.lock().insert(op.id, op);
                 return Err(e);

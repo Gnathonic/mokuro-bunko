@@ -1964,6 +1964,119 @@ fn a_write_superseded_while_it_was_staged_stays_superseded() {
     }
 }
 
+/// A write is sent only once its writer has shown it in the library (both staging steps
+/// done), and its file is no longer listed once it is removed, also after a restart.
+#[test]
+fn a_write_being_staged_is_not_sent_before_it_shows() {
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/S 1.cbz", b"zip")]);
+    t.wait_steady();
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    let cover = t.abs("S/S 1.webp");
+    let half = t
+        .s()
+        .stage_half(&t.local("cover", b"cover"), &cover, &w)
+        .unwrap();
+    // The worker takes writes in order: the half staged one had its turn.
+    t.publish("S/S 2.webp", b"another", w);
+    wait_until("the later write", || t.remote_bytes("S/S 2.webp").is_some());
+    t.s().stage_rest(half).unwrap();
+    t.idle();
+    assert_eq!(t.remote_bytes("S/S 1.webp").as_deref(), Some(&b"cover"[..]));
+    fs::remove_file(&cover).unwrap();
+    assert!(t.remote_bytes("S/S 1.webp").is_none());
+    let listed = fs::exists(&cover);
+    t.stop();
+    t.start();
+    t.wait_steady();
+    assert_eq!(
+        (listed, fs::exists(&cover)),
+        (false, false),
+        "listed after its removal, and after a restart"
+    );
+}
+
+/// A pending marker whose op is gone, or has ended in a conflict, goes at the next start;
+/// the marker of a write still waiting stays.
+#[test]
+fn a_pending_marker_without_a_waiting_op_goes_at_the_next_start() {
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/S 1.cbz", b"zip")]);
+    t.wait_steady();
+    let w = deferred(Origin::Thumbs, Mode::CreateNew);
+    t.publish("S/gone.webp", b"cover", w.clone());
+    t.publish("S/ended.webp", b"cover", w.clone());
+    t.idle();
+    t.gate(false);
+    t.publish("S/other.webp", b"never sent", w.clone());
+    t.publish("S/waiting.webp", b"waiting", w);
+    t.stop();
+    let db =
+        |name: &str| rusqlite::Connection::open(t.tmp.path().join("cloud/s").join(name)).unwrap();
+    let state = db("state.sqlite");
+    let ended: String = state
+        .query_row(
+            "UPDATE outbox SET state = 'CONFLICT' WHERE name = 'other.webp' RETURNING op_id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let index = db("index.sqlite");
+    for (name, op) in [("gone.webp", "999"), ("ended.webp", ended.as_str())] {
+        let marked = index
+            .execute(
+                "UPDATE entry SET pending_op = ?1 WHERE name = ?2",
+                [op, name],
+            )
+            .unwrap();
+        assert_eq!(marked, 1, "{name}");
+    }
+    drop((state, index));
+    t.start();
+    t.wait_steady();
+    for name in ["S/gone.webp", "S/ended.webp"] {
+        fs::remove_file(t.abs(name)).unwrap();
+        assert!(!fs::exists(t.abs(name)), "{name}");
+    }
+    assert_eq!(fs::read(t.abs("S/waiting.webp")).unwrap(), b"waiting");
+}
+
+/// Several writers publish, rename and remove files of their own while the worker sends:
+/// no removed file stays listed, and no pending marker is left.
+#[test]
+fn files_written_renamed_and_removed_at_once_leave_nothing_listed() {
+    let mut t = T::new(FakeBackend::drive_like(), &[("S/", b"")]);
+    t.wait_steady();
+    let until = Instant::now() + Duration::from_secs(2);
+    std::thread::scope(|s| {
+        for n in 0..8 {
+            let t = &t;
+            s.spawn(move || {
+                for i in 0.. {
+                    if Instant::now() > until {
+                        break;
+                    }
+                    let (a, b) = (format!("S/{n}-{i}.webp"), format!("S/{n}-{i} b.webp"));
+                    t.publish(&a, b"cover", deferred(Origin::Thumbs, Mode::CreateNew));
+                    fs::rename(t.abs(&a), t.abs(&b)).unwrap();
+                    fs::remove_file(t.abs(&b)).unwrap();
+                    assert!(!fs::exists(t.abs(&a)), "{a} is still listed");
+                    assert!(!fs::exists(t.abs(&b)), "{b} is still listed");
+                }
+            });
+        }
+    });
+    t.idle();
+    t.stop();
+    let index = rusqlite::Connection::open(t.tmp.path().join("cloud/s/index.sqlite")).unwrap();
+    let marked: i64 = index
+        .query_row(
+            "SELECT count(*) FROM entry WHERE pending_op IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marked, 0);
+}
+
 /// An op whose staged bytes are gone can never be sent. A Status file is dropped (its
 /// writer stages it again); any other write is a lost write, reported with its path as
 /// a `lost-write` conflict. None sits FAILED with attempts 0 for good.
