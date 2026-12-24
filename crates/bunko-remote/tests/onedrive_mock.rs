@@ -288,9 +288,16 @@ async fn list_all_walks_children_with_paging() {
     assert_eq!(a.pin, None);
 
     let mut kids = Vec::new();
-    e.be.list_dir(&l.root, &mut |n| kids.push(name(&n)))
-        .await
-        .unwrap();
+    e.be.list_dir(&l.root, &mut |n| kids.push(n)).await.unwrap();
+    // A merge looks a listed copy up again by id before it trashes the other one.
+    for n in &kids {
+        let s = e.be.stat(&n.pid).await.unwrap().unwrap();
+        assert_eq!(
+            (&s.parent, &s.name_raw, &s.cver, s.is_dir, s.trashed),
+            (&n.parent, &n.name_raw, &n.cver, n.is_dir, false)
+        );
+    }
+    let mut kids: Vec<String> = kids.iter().map(name).collect();
     kids.sort();
     assert_eq!(kids, ["A", "B", "catalog.json"]);
 

@@ -50,6 +50,11 @@ struct Flags {
     drop_put_etag: AtomicBool,
     /// Answer some requests with this instead (method and path given).
     answer: Mutex<Option<Answer>>,
+    /// Redirect a PROPFIND of a folder without its final `/` to the one with it (Apache).
+    redirect_folders: AtomicBool,
+    /// Answer every PROPFIND of a path with a final `/` with this status; `Some(0)` closes
+    /// the connection without an answer.
+    slash_answer: Mutex<Option<u16>>,
 }
 
 /// What a server answers instead of doing the request: a status, or [`DROPPED`].
@@ -135,6 +140,30 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
         if let Some(c) = slot.as_mut().filter(|c| c.times > 0) {
             c.times -= 1;
             cut = Some(c.clone());
+        }
+    }
+    if propfind && app.flags.redirect_folders.load(Ordering::SeqCst) {
+        let path = req.uri().path();
+        let rel = path.strip_prefix("/mokuro-reader").unwrap_or(path);
+        if !path.ends_with('/') && app.lib.join(rel.trim_matches('/')).is_dir() {
+            return Response::builder()
+                .status(301)
+                .header("location", format!("{path}/"))
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
+    if propfind && req.uri().path().ends_with('/') {
+        let status = *app.flags.slash_answer.lock();
+        match status {
+            Some(0) => std::panic::resume_unwind(Box::new("dropped")),
+            Some(status) => {
+                return Response::builder()
+                    .status(status)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            None => {}
         }
     }
     if propfind {
@@ -629,6 +658,80 @@ async fn list_all_with_recursive_depth_1() {
     let s = Server::start().await;
     s.flags.refuse_infinity.store(true, Ordering::SeqCst);
     check_listing(&s).await;
+}
+
+/// A merge looks at folders by id: at the one it moves into, and at the one it emptied.
+#[tokio::test]
+async fn a_folder_is_found_on_a_server_that_wants_its_final_slash() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    let mut listed = Vec::new();
+    b.list_dir("Other", &mut |n| listed.push(n)).await.unwrap();
+    s.flags.redirect_folders.store(true, Ordering::SeqCst);
+    for pid in ["Other/a", "series"] {
+        let n = b.stat(pid).await.unwrap().unwrap();
+        assert!(n.is_dir && n.pid == pid, "{n:?}");
+    }
+    assert_eq!(b.stat("Other/a").await.unwrap().as_ref(), Some(&listed[0]));
+    // Files and absent names cost one request, as before.
+    take_log(&s);
+    assert!(!b.stat("series/vol1.cbz").await.unwrap().unwrap().is_dir);
+    assert_eq!(b.stat("nope").await.unwrap(), None);
+    assert_eq!(take_log(&s).len(), 2);
+}
+
+/// An error of the look with the final slash is not hidden behind the redirect: a merge
+/// waits for one that may pass, and gives up on the redirect.
+#[tokio::test]
+async fn a_failed_look_at_a_redirected_folder_says_why() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    s.flags.redirect_folders.store(true, Ordering::SeqCst);
+    let look = async |status: u16| {
+        *s.flags.slash_answer.lock() = Some(status);
+        b.stat("Other/a").await.unwrap_err()
+    };
+    for status in [0, 500, 503] {
+        let e = look(status).await;
+        assert!(matches!(e, BErr::Transient(_)), "{status}: {e:?}");
+    }
+    assert_eq!(look(429).await, BErr::Throttled(None));
+    assert_eq!(look(401).await, BErr::AuthExpired);
+    // Nothing better to say: the first answer.
+    for status in [400, 404] {
+        let e = look(status).await;
+        assert!(
+            matches!(&e, BErr::Fatal(m) if m.contains("redirected (301)")),
+            "{status}: {e:?}"
+        );
+    }
+    *s.flags.slash_answer.lock() = None;
+    assert!(b.stat("Other/a").await.unwrap().unwrap().is_dir);
+}
+
+/// A folder that was moved or renamed there is reported as done, with its new id.
+#[tokio::test]
+async fn a_folder_moves_on_a_server_that_wants_its_final_slash() {
+    let s = Server::start().await;
+    let b = s.connect().await;
+    s.flags.redirect_folders.store(true, Ordering::SeqCst);
+    let moved = b.update("Other/a", Some("series"), None, None).await;
+    let moved = moved.unwrap();
+    assert!(moved.is_dir && moved.pid == "series/a", "{moved:?}");
+    assert_eq!(moved.parent.as_deref(), Some("series"));
+    assert!(s.lib.join("series/a/b.txt").is_file() && !s.lib.join("Other/a").exists());
+    let renamed = b.update("series/a", None, Some("c"), None).await.unwrap();
+    assert!(renamed.is_dir && renamed.pid == "series/c", "{renamed:?}");
+    assert!(s.lib.join("series/c/b.txt").is_file() && !s.lib.join("series/a").exists());
+    // Nothing to change.
+    let same = b.update("series/c", None, Some("c"), None).await.unwrap();
+    assert_eq!(same, renamed);
+    // A folder that has the name already.
+    let f = b.stat("series/vol1.cbz").await.unwrap().unwrap();
+    assert_eq!(
+        b.update(&f.pid, None, Some("c"), Some(&f.cver)).await.err(),
+        Some(BErr::NameConflict)
+    );
 }
 
 #[tokio::test]
@@ -1871,15 +1974,22 @@ async fn a_405_on_a_put_is_a_name_conflict_only_where_a_folder_is() {
         ));
         *s.flags.answer.lock() = None;
     }
-    // A folder holds the name.
+    // A folder holds the name, also on a server that wants its final slash (Apache), and
+    // whichever way the server refuses the file.
     let b = s.connect().await;
-    answer(&s, |m, _| (m == "PUT").then_some(405));
-    assert_eq!(
-        upload(&b, new_in("Other", "a"), tmp.path(), b"x")
-            .await
-            .err(),
-        Some(BErr::NameConflict)
-    );
+    for slash in [false, true] {
+        s.flags.redirect_folders.store(slash, Ordering::SeqCst);
+        for refusal in [405, 412] {
+            answer(&s, move |m, _| (m == "PUT").then_some(refusal));
+            assert_eq!(
+                upload(&b, new_in("Other", "a"), tmp.path(), b"x")
+                    .await
+                    .err(),
+                Some(BErr::NameConflict),
+                "{refusal}, final slash wanted: {slash}"
+            );
+        }
+    }
 }
 
 /// A store on the test server, opened again on the same folder by [`StoreRig::restart`].

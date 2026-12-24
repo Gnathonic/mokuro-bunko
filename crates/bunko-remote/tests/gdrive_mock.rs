@@ -213,6 +213,12 @@ async fn locate_roots_finds_every_exact_visible_folder_oldest_first() {
     assert_eq!(e.be.units_used(), lists as u64 * units::LIST);
     assert_eq!(e.mock.count_path("GET", "/drive/v3/files/root", None), 0);
 
+    // A merge looks at the root by id, and compares its folder and name.
+    for r in &roots {
+        let s = e.be.stat(&r.pid).await.unwrap().unwrap();
+        assert_eq!((&s.parent, &s.name_raw), (&r.parent, &r.name_raw));
+    }
+
     let made = e.be.create_root("mokuro-reader").await.unwrap();
     assert_eq!(made.parent.as_deref(), Some("root"));
     assert_eq!(e.be.locate_roots("mokuro-reader").await.unwrap().len(), 3);
@@ -331,6 +337,19 @@ async fn list_all_keeps_descendants_only_buffering_orphans_across_pages() {
     let sa = &by[&lib.inside[0]];
     assert!(sa.is_dir);
     assert_eq!(sa.cver, sa.version, "a folder's cver is its version");
+    let mut kids = Vec::new();
+    for dir in [&lib.roots[0], &lib.inside[0]] {
+        e.be.list_dir(dir, &mut |n| kids.push(n)).await.unwrap();
+    }
+    assert!(kids.len() > 2, "{kids:?}");
+    // A merge looks a listed copy up again by id before it trashes the other one.
+    for n in &kids {
+        let s = e.be.stat(&n.pid).await.unwrap().unwrap();
+        assert_eq!(
+            (&s.parent, &s.name_raw, &s.cver, s.is_dir, s.trashed),
+            (&n.parent, &n.name_raw, &n.cver, n.is_dir, false)
+        );
+    }
     // 12 owned live files at 2 per page.
     let q = e.mock.requests();
     let pages: Vec<_> = q

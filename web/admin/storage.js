@@ -248,7 +248,7 @@ async function loadStorage(signal) {
             const what = m.origin === 'admin' ? 'Kept one copy in ' + m.winner
                 : m.origin === 'dedup' ? 'Merged duplicate folders: ' + (m.winner || 'library root')
                 : (m.losers || []).join(', ') + ' → ' + m.winner;
-            const counts = m.moved + ' moved, ' + m.trashed + ' to the trash' + (m.blocked ? ', ' + m.blocked + ' left (see Conflicts)' : '');
+            const counts = m.moved + ' moved, ' + m.trashed + ' removed' + (m.blocked ? ', ' + m.blocked + ' left (see Conflicts)' : '');
             li.textContent = what + ': ' + (m.state === 'done' ? counts : 'in progress (' + counts + ')') + (when ? ' · ' + when : '');
             return li;
         }));
@@ -601,13 +601,40 @@ async function storagePairingChange() {
     showToast('Disconnected. Connect with ' + stPairing(other) + ' once the server is back.', 'info');
 }
 
-async function storageKeepCopy(k, choice) {
+// The `detail` of two kinds of conflict (`RECREATING` and `FILE_VS_FOLDER` in merge.rs,
+// where a test compares them).
+const ST_FOLDER_AGAIN = 'Mokuro Reader keeps recreating this folder';
+const ST_FILE_VS_FOLDER = 'a file and a folder whose names differ only in case';
+
+// The question before "Keep this copy" / "Keep that copy": what goes, and what stays.
+function storageKeepQuestion(k, choice) {
     const keep = choice === 'this' ? (k.this || []) : (k.that || []);
     const gone = choice === 'this' ? (k.that || []) : (k.this || []);
-    if (!confirm('Keep ' + keep.join(', ') + '? ' + gone.join(', ') + ' goes to the provider\'s trash (restorable there).')) return;
+    const ask = 'Keep ' + keep.join(', ') + '? ';
+    if (k.detail === ST_FOLDER_AGAIN) {
+        return ask + 'The folder ' + gone.join(', ') + ' is removed with everything in it, '
+            + 'to the provider\'s trash where it has one.';
+    }
+    // As the server decides it: a file goes when the kept side has one of its name, or the
+    // archive (a folder is none, whatever its name). With neither it is the only one there
+    // is, and stays.
+    const name = (p) => p.split('/').pop().toLowerCase();
+    const besideFolder = k.detail === ST_FILE_VS_FOLDER;
+    const goes = gone.filter((p) => (keep.length === 1 && gone.length === 1)
+        || keep.some((q) => name(q) === name(p) || (!besideFolder && /\.(cbz|zip)$/i.test(q))));
+    const stays = gone.filter((p) => !goes.includes(p));
+    return ask + 'The other copy (' + goes.join(', ') + ') is removed, to the provider\'s trash where it has one.'
+        + (stays.length ? ' Not removed, as there is no other copy: ' + stays.join(', ') + '.' : '')
+        + (besideFolder ? ' A folder with something in it is not removed for a file.'
+            // The page cannot tell a folder from a file without an extension.
+            : goes.some((p) => !/\.[^./ ]+$/.test(p)) ? ' If that is a folder, everything in it goes too.' : '');
+}
+
+async function storageKeepCopy(k, choice) {
+    if (!confirm(storageKeepQuestion(k, choice))) return;
     try {
         await apiPost('/storage/conflicts/' + encodeURIComponent(k.id) + '/resolve', { choice: choice });
-        showToast('Bunko will move the other copy to the trash and finish merging.', 'success');
+        showToast('Bunko will remove the other copy and finish merging.', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }

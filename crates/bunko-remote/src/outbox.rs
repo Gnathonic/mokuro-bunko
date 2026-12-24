@@ -608,6 +608,27 @@ impl<B: Backend> Core<B> {
         self.ops.lock().remove(&op.id);
     }
 
+    /// Forget several ops at once. Their rows go in one transaction: a process that ends
+    /// in between leaves all of them or none. Bytes go only after their row.
+    pub(crate) fn drop_ops(&self, ops: &[Op]) {
+        let gone = self.state.with("drop_ops", |c| {
+            let tx = c.transaction()?;
+            for op in ops {
+                tx.execute("DELETE FROM outbox WHERE op_id = ?1", [op.op_id()])?;
+            }
+            tx.commit()
+        });
+        if gone.is_ok() {
+            for p in ops.iter().filter_map(|op| self.staged_path(op)) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let mut live = self.ops.lock();
+        for op in ops {
+            live.remove(&op.id);
+        }
+    }
+
     /// Every persisted op, by `seq`, and whether that is all of them (`false`: the table or
     /// a row of it could not be read).
     pub(crate) fn load_ops(&self) -> (Vec<Op>, bool) {
