@@ -3420,7 +3420,8 @@ impl<B: Backend> RemoteStore<B> {
             Ok(false) | Err(_) => return Ok(self.replan(gid, op)),
         }
         let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-            core.discard_node(&p2, false, if_cver.as_deref()).await
+            core.discard_node(&p2, is_dir, false, if_cver.as_deref())
+                .await
         });
         match r {
             Ok(_) | Err(BErr::NotFound) => {
@@ -3652,7 +3653,7 @@ impl<B: Backend> RemoteStore<B> {
             let core = self.core.clone();
             let o2 = old_pid.to_string();
             let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-                core.discard_node(&o2, false, None).await
+                core.discard_node(&o2, false, false, None).await
             });
             match r {
                 Ok(_) | Err(BErr::NotFound) => {

@@ -411,13 +411,19 @@ pub trait Backend: Send + Sync + 'static {
         parent: &str,
         name: &str,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
-    /// Move to the provider's trash (D16).
+    /// Move to the provider's trash (D16). For a folder ask [`Backend::trash_folder`]: where
+    /// the id is the path, a folder can have taken the place of the file `pid` by now, and
+    /// this never asks a server a second time for one it refused.
     fn trash(
         &self,
         pid: &str,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
-    /// Permanent delete: Bunko's own ledger versions only (D16).
+    /// [`Backend::trash`] for what the caller was asked to remove as a folder.
+    fn trash_folder(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send {
+        async move { self.trash(pid, None).await }
+    }
+    /// Permanent delete of a file: Bunko's own ledger versions only (D16).
     fn delete_permanent(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send;
     fn quota(&self) -> impl Future<Output = Result<Option<bunko_store::Capacity>, BErr>> + Send;
 }

@@ -54,6 +54,14 @@
 //!
 //! A MOVE or DELETE answered 207 is done only when nothing is left where the node was.
 //!
+//! **Folders and their final `/`.** Some servers want it in a folder's address (Apache
+//! redirects to it, nginx answers 409 or 400), and what the others do with the short
+//! address is theirs. So a DELETE, MOVE or COPY goes out with the short one, and once more
+//! with the `/` (in the `Destination` too) when the server refused the first and shows a
+//! folder there. A DELETE that was asked for as a file's ([`Backend::trash`],
+//! [`Backend::delete_permanent`]) is never sent again like that: it fails, and the folder
+//! stays. A DELETE answered 409 is a refusal, not a missing node.
+//!
 //! **Refusals.** A 401 is about the sign-in; a 403 is about the item asked for, and a
 //! server gives it for one folder the account may not write to. So a 403 stops the store
 //! ([`BErr::AuthRevoked`]) only when the library folder itself refuses too, which one
@@ -265,7 +273,8 @@ fn status_err(resp: &Response) -> BErr {
         401 => BErr::AuthExpired,
         403 => BErr::AuthRevoked,
         404 | 410 => BErr::NotFound,
-        // A missing parent (MKCOL, PUT, MOVE destination).
+        // A missing parent (MKCOL, PUT, MOVE destination). [`WebDavBackend::delete`] has its
+        // own answer for it.
         409 => BErr::NotFound,
         412 => BErr::PreconditionFailed,
         413 => BErr::TooLarge,
@@ -310,6 +319,11 @@ fn rfc3339_ms(s: &str) -> Option<i64> {
     let t = time::OffsetDateTime::parse(s.trim(), &time::format_description::well_known::Rfc3339)
         .ok()?;
     Some((t.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+/// May a server answer this for a folder only because its address has no final `/`?
+fn wants_slash(s: StatusCode) -> bool {
+    s.is_redirection() || matches!(s.as_u16(), 400 | 405 | 409)
 }
 
 /// `a/b/c` -> (`a/b`, `c`); `c` -> (``, `c`).
@@ -834,6 +848,22 @@ impl WebDavBackend {
         }
     }
 
+    /// The node at `pid`, a file or a folder ([`Self::stat_node`]).
+    async fn look(&self, pid: &str) -> Result<(Option<RNode>, ServerTime), BErr> {
+        let r = self.stat_node(pid, false).await;
+        // Apache answers a folder asked for without its final `/` with a redirect to it.
+        // Only a folder found there counts, or an error that says more than the redirect
+        // (a pause, a lost connection, a refused sign-in): else the first answer stays.
+        if let Err(BErr::Fatal(_)) = &r {
+            match self.stat_node(pid, true).await {
+                Ok((Some(n), t)) if n.is_dir => return Ok((Some(n), t)),
+                Ok(_) | Err(BErr::Fatal(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        r
+    }
+
     /// Stream `root`'s subtree (the root itself when `include_root`). With `prune`, a
     /// folder whose version equals `prune`'s is not listed again: its subtree is copied
     /// from there into `copied` instead.
@@ -1008,8 +1038,9 @@ impl WebDavBackend {
         }
     }
 
-    async fn delete_quietly(&self, pid: &str) {
-        let r = match self.url(pid, false) {
+    /// Remove a file (`dir`: a folder) of Bunko's own.
+    async fn delete_quietly(&self, pid: &str, dir: bool) {
+        let r = match self.url(pid, dir) {
             Ok(url) => self.send("DELETE", &url, &[], None).await,
             Err(e) => Err(e),
         };
@@ -1032,21 +1063,90 @@ impl WebDavBackend {
         overwrite: bool,
         if_match: Option<&str>,
     ) -> Result<(), BErr> {
-        let mut headers = vec![
-            ("destination", self.url(to, false)?),
-            ("overwrite", if overwrite { "T" } else { "F" }.to_string()),
-        ];
-        if let Some(t) = if_match {
-            headers.push(("if-match", quote_tag(t)));
+        let ask = async |dir: bool| {
+            let mut headers = vec![
+                ("destination", self.url(to, dir)?),
+                ("overwrite", if overwrite { "T" } else { "F" }.to_string()),
+            ];
+            if let Some(t) = if_match {
+                headers.push(("if-match", quote_tag(t)));
+            }
+            self.send(m, &self.url(from, dir)?, &headers, None).await
+        };
+        let mut resp = ask(false).await?;
+        // Only a staged file goes over something: a folder never does.
+        if !overwrite && wants_slash(resp.status()) && self.folder_at(from).await? {
+            resp = ask(true).await?;
         }
-        let resp = self
-            .send(m, &self.url(from, false)?, &headers, None)
-            .await?;
         let resp = self.checked(resp, &format!("{from} -> {to}")).await?;
         if m == "MOVE" {
             self.all_gone(resp.status(), from).await?;
         }
         Ok(())
+    }
+
+    /// DELETE `pid`, asked for as a folder or as a file.
+    async fn delete(&self, pid: &str, folder: bool, if_cver: Option<&str>) -> Result<(), BErr> {
+        if pid.is_empty() {
+            return Err(BErr::Unsupported);
+        }
+        let mut headers = Vec::new();
+        if let Some(t) = if_cver.filter(|_| self.caps.read().cas_overwrite) {
+            headers.push(("if-match", quote_tag(t)));
+        }
+        let mut resp = self
+            .send("DELETE", &self.url(pid, false)?, &headers, None)
+            .await?;
+        if wants_slash(resp.status()) && self.folder_at(pid).await? {
+            if !folder {
+                // It has the file's place by now, and stays.
+                return Err(BErr::PreconditionFailed);
+            }
+            resp = self
+                .send("DELETE", &self.url(pid, true)?, &headers, None)
+                .await?;
+        }
+        if resp.status() == StatusCode::CONFLICT {
+            return Err(match self.missing(pid).await? {
+                true => BErr::NotFound,
+                false => BErr::Fatal(format!("the server refused to delete {pid:?} (409)")),
+            });
+        }
+        let status = self.checked(resp, pid).await?.status();
+        self.all_gone(status, pid).await
+    }
+
+    /// Does the server show a folder at `pid`? An error only when it says more than the
+    /// refusal that led here (a pause, a lost connection, a refused sign-in).
+    async fn folder_at(&self, pid: &str) -> Result<bool, BErr> {
+        match self.stat_node(pid, true).await {
+            Ok((n, _)) => {
+                Ok(n.is_some_and(|n| n.is_dir && fold_path_pid(&n.pid) == fold_path_pid(pid)))
+            }
+            Err(BErr::Fatal(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Does the server say that nothing is at `pid`, whether as a file or as a folder?
+    async fn missing(&self, pid: &str) -> Result<bool, BErr> {
+        for dir in [false, true] {
+            let headers = [
+                ("depth", "0".into()),
+                ("content-type", "application/xml; charset=utf-8".into()),
+            ];
+            let body = Some(xml::PROPFIND_NODE.into());
+            let resp = self
+                .send("PROPFIND", &self.url(pid, dir)?, &headers, body)
+                .await?;
+            if !matches!(resp.status().as_u16(), 404 | 410) {
+                return match self.checked(resp, pid).await {
+                    Ok(_) | Err(BErr::Fatal(_) | BErr::NotFound) => Ok(false),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+        Ok(true)
     }
 
     /// A MOVE or DELETE of `pid` that took only a part of it is answered 207, with what
@@ -1075,14 +1175,14 @@ impl WebDavBackend {
         let tmp = join_pid(parent, &mark(&tmp));
         let dest = join_pid(parent, name);
         if let Err(e) = self.put_file(&tmp, src, &[]).await {
-            self.delete_quietly(&tmp).await;
+            self.delete_quietly(&tmp, false).await;
             return Err(e);
         }
         if let Err(e) = self
             .move_or_copy("MOVE", &tmp, &dest, overwrite, None)
             .await
         {
-            self.delete_quietly(&tmp).await;
+            self.delete_quietly(&tmp, false).await;
             return Err(e);
         }
         Ok(())
@@ -1413,7 +1513,7 @@ impl Backend for WebDavBackend {
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
         own_name(name)?;
         let pid = join_pid(parent, name);
-        let (node, t) = self.stat_node(&pid, false).await?;
+        let (node, t) = self.look(&pid).await?;
         match node {
             Some(n) => Ok((
                 (n.name_raw == name.as_bytes() && n.parent.as_deref() == Some(parent))
@@ -1485,18 +1585,7 @@ impl Backend for WebDavBackend {
     }
 
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
-        let r = self.stat_node(pid, false).await;
-        // Apache answers a folder asked for without its final `/` with a redirect to it.
-        // Only a folder found there counts, or an error that says more than the redirect
-        // (a pause, a lost connection, a refused sign-in): else the first answer stays.
-        if let Err(BErr::Fatal(_)) = &r {
-            match self.stat_node(pid, true).await {
-                Ok((Some(n), _)) if n.is_dir => return Ok(Some(n)),
-                Ok(_) | Err(BErr::Fatal(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(r?.0)
+        Ok(self.look(pid).await?.0)
     }
 
     async fn read(
@@ -1687,29 +1776,15 @@ impl Backend for WebDavBackend {
     }
 
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
-        if pid.is_empty() {
-            return Err(BErr::Unsupported);
-        }
-        let mut headers = Vec::new();
-        if let Some(t) = if_cver.filter(|_| self.caps.read().cas_overwrite) {
-            headers.push(("if-match", quote_tag(t)));
-        }
-        let resp = self
-            .send("DELETE", &self.url(pid, false)?, &headers, None)
-            .await?;
-        let status = self.checked(resp, pid).await?.status();
-        self.all_gone(status, pid).await
+        self.delete(pid, false, if_cver).await
+    }
+
+    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+        self.delete(pid, true, None).await
     }
 
     async fn delete_permanent(&self, pid: &str) -> Result<(), BErr> {
-        if pid.is_empty() {
-            return Err(BErr::Unsupported);
-        }
-        let resp = self
-            .send("DELETE", &self.url(pid, false)?, &[], None)
-            .await?;
-        let status = self.checked(resp, pid).await?.status();
-        self.all_gone(status, pid).await
+        self.delete(pid, false, None).await
     }
 
     async fn quota(&self) -> Result<Option<bunko_store::Capacity>, BErr> {

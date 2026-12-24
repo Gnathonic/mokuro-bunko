@@ -115,7 +115,7 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
         return Ok(p);
     }
     let r = write_probes(b, &mut p).await;
-    b.delete_quietly(DIR).await;
+    b.delete_quietly(DIR, true).await;
     r?;
     Ok(p)
 }
@@ -127,7 +127,7 @@ async fn make_dir(b: &WebDavBackend, dir: &str) -> Result<reqwest::Response, BEr
         return Ok(resp);
     }
     // A leftover from an interrupted probe.
-    b.delete_quietly(dir).await;
+    b.delete_quietly(dir, true).await;
     mkcol(b, dir).await
 }
 
@@ -169,15 +169,15 @@ async fn put_tagged(
     Ok((resp.status().as_u16(), tag))
 }
 
-/// The ETag the server reports for `pid` (no fallback).
-async fn etag(b: &WebDavBackend, pid: &str) -> Result<Option<String>, BErr> {
-    Ok(raw_entry(b, pid).await?.and_then(|e| e.etag))
+/// The ETag the server reports for the file (`dir`: the folder) `pid` (no fallback).
+async fn etag(b: &WebDavBackend, pid: &str, dir: bool) -> Result<Option<String>, BErr> {
+    Ok(raw_entry(b, pid, dir).await?.and_then(|e| e.etag))
 }
 
-async fn raw_entry(b: &WebDavBackend, pid: &str) -> Result<Option<xml::DavEntry>, BErr> {
+async fn raw_entry(b: &WebDavBackend, pid: &str, dir: bool) -> Result<Option<xml::DavEntry>, BErr> {
     let mut first = None;
     match b
-        .propfind(pid, false, "0", xml::PROPFIND_NODE, &mut |e| {
+        .propfind(pid, dir, "0", xml::PROPFIND_NODE, &mut |e| {
             if first.is_none() {
                 first = Some(e);
             }
@@ -204,7 +204,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         return Ok(());
     }
     p.writable = true;
-    let Some(entry) = raw_entry(b, &file).await? else {
+    let Some(entry) = raw_entry(b, &file, false).await? else {
         return Ok(());
     };
     let tag = entry.etag.clone();
@@ -237,7 +237,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     .await?;
     if wrong == 412
         && p.strong_etags
-        && let Some(cur) = etag(b, &file).await?
+        && let Some(cur) = etag(b, &file, false).await?
     {
         let (right, put_tag) = put_tagged(
             b,
@@ -248,7 +248,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         .await?;
         p.if_match = (200..300).contains(&right);
         if p.if_match {
-            let listed = etag(b, &file).await?;
+            let listed = etag(b, &file, false).await?;
             p.put_etag = PutEtag::judge(put_tag.as_deref(), listed.as_deref());
         }
     }
@@ -287,11 +287,11 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     let nested = format!("{DIR}/n");
     if mkcol(b, &nested).await?.status().as_u16() == 201 {
         let f = format!("{nested}/f");
-        let e0 = etag(b, DIR).await?;
+        let e0 = etag(b, DIR, true).await?;
         let created = put(b, &f, b"one", &[]).await?;
-        let e1 = etag(b, DIR).await?;
+        let e1 = etag(b, DIR, true).await?;
         let rewritten = put(b, &f, b"two!", &[]).await?;
-        let e2 = etag(b, DIR).await?;
+        let e2 = etag(b, DIR, true).await?;
         p.nested_propagation = (200..300).contains(&created)
             && (200..300).contains(&rewritten)
             && e0.is_some()
@@ -383,7 +383,7 @@ pub(super) async fn names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
         s => return Err(no_probe(s)),
     }
     let r = write_names(b).await;
-    b.delete_quietly(NAMES_DIR).await;
+    b.delete_quietly(NAMES_DIR, true).await;
     if let Ok(kept) = &r {
         tracing::info!(?kept, "webdav name probe");
     }

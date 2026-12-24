@@ -1460,10 +1460,11 @@ impl<B: Backend> Core<B> {
     /// content proof ([`StateDb::is_own_proven`](crate::state::StateDb::is_own_proven));
     /// anything else (a foreign file, a folder, a version a reader replaced since
     /// it was judged) goes to the provider trash, guarded by `if_cver` where the
-    /// provider has CAS. `Ok(true)`: deleted permanently.
+    /// provider has CAS. `folder`: it was asked for as one. `Ok(true)`: deleted permanently.
     pub(crate) async fn discard_node(
         &self,
         pid: &str,
+        folder: bool,
         permanent: bool,
         if_cver: Option<&str>,
     ) -> Result<bool, BErr> {
@@ -1490,7 +1491,11 @@ impl<B: Backend> Core<B> {
                 }
             }
         }
-        self.backend.trash(pid, if_cver).await.map(|_| false)
+        match folder {
+            true => self.backend.trash_folder(pid).await,
+            false => self.backend.trash(pid, if_cver).await,
+        }
+        .map(|_| false)
     }
 
     /// Whether something would go with the folder `pid` that nobody was shown: the storage
@@ -2171,7 +2176,7 @@ impl<B: Backend> Core<B> {
         // An upgrade swap always trashes (D4); otherwise only a proven own version
         // is deleted permanently (D16, decided by `discard_node`).
         match self
-            .discard_node(&old.pid, op.origin != Origin::Upgrade, None)
+            .discard_node(&old.pid, false, op.origin != Origin::Upgrade, None)
             .await
         {
             Ok(_) => {
@@ -2502,7 +2507,7 @@ impl<B: Backend> Core<B> {
             return Ok(Some(self.leave_other_kind(op)));
         }
         let r = self
-            .discard_node(&pid, op.kind == OpKind::Delete, if_cver.as_deref())
+            .discard_node(&pid, folder, op.kind == OpKind::Delete, if_cver.as_deref())
             .await;
         match r {
             Ok(_) | Err(BErr::NotFound) => {

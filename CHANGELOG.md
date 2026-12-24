@@ -322,8 +322,12 @@
   folder itself refuses (on OneDrive, the drive's root). If your account can write nowhere
   in the library, new OCR work waits and the storage status says why.
   [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
-- **On a WebDAV server that wants a folder's final slash (Apache), moving or renaming a
-  folder is reported as done.**
+- **A WebDAV server that wants a folder's final slash can be used as it comes** (Apache,
+  nginx). Bunko connects to it, series are moved, renamed, merged and deleted there, and
+  Bunko's own test folders do not stay behind. If an earlier version left `.bunko-probe-d`
+  in the library folder, it goes at the next start.
+- **When a WebDAV server refuses to delete something (409), the request fails,** and Bunko
+  goes on listing what is there.
 - **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
   is replaced in place.** An upload over it leaves one file of that name.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
