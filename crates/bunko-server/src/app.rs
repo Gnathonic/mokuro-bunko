@@ -1083,7 +1083,7 @@ pub fn start_library_services(
         let steady = loop {
             let h = storage.clone();
             let wait =
-                bunko_core::mem::spawn_blocking(move || h.wait_steady(CLOUD_STEADY_LOG_EVERY));
+                bunko_core::mem::spawn_blocking(move || h.wait_synced(CLOUD_STEADY_LOG_EVERY));
             let steady = tokio::select! {
                 _ = stop.cancelled() => return,
                 r = wait => r.unwrap_or(false),
@@ -1139,7 +1139,7 @@ pub fn start_library_services(
                     loop {
                         let h = h.clone();
                         let wait = bunko_core::mem::spawn_blocking(move || {
-                            h.wait_steady(CLOUD_STEADY_LOG_EVERY)
+                            h.wait_synced(CLOUD_STEADY_LOG_EVERY)
                         });
                         tokio::select! {
                             _ = stop.cancelled() => return,

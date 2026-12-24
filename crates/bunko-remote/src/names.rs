@@ -194,6 +194,14 @@ pub fn fold_path_pid(pid: &str) -> String {
     pid.split('/').map(fold).collect::<Vec<_>>().join("/")
 }
 
+/// Whether an answer about the pid `got` is one about `asked`: the same path, in whatever
+/// spelling a server that folds spelling gives it. Some servers take the bytes of a name for
+/// another one and answer with that entry (Nextcloud reads `caf%E9` as `café`): that says
+/// nothing about the one asked for.
+pub fn answers_for(got: &str, asked: &str) -> bool {
+    got == asked || fold_path_pid(got) == fold_path_pid(asked)
+}
+
 /// `H(pid‖cver)`: the first 8 bytes (big-endian) of `sha256(pid ‖ 0x00 ‖ cver)`.
 pub fn version_salt(pid: &str, cver: &str) -> u64 {
     let mut h = Sha256::new();
@@ -269,12 +277,12 @@ pub const FOLDER_TRASH_DIR: &str = ".mokuro-bunko-trash";
 pub const TRASHED_SUFFIX: &str = ".bunko-trashed";
 
 /// A name Bunko reserves on the provider for its own transient files: the WebDAV
-/// driver's staged uploads (`.<name>.bunko-<op>.tmp`), the folder driver's
-/// (`.bunko-<op>.tmp`) and its case-rename stops (`.bunko-case-*`), probe leftovers
-/// (`.bunko-probe-*`), and the folder driver's trash (`.mokuro-bunko-trash`, and
-/// `*.bunko-trashed` files). Compared folded, because a case-insensitive provider
-/// resolves any spelling to the same node. The store never lists one, and its shim
-/// never creates, moves or removes one.
+/// driver's staged uploads (`.bunko-<file>-<op>.tmp`, and `.<name>.bunko-<op>.tmp` as
+/// earlier versions named them), the folder driver's (`.bunko-<token>.tmp`) and its
+/// case-rename stops (`.bunko-case-*`), probe leftovers (`.bunko-probe-*`), and the folder
+/// driver's trash (`.mokuro-bunko-trash`, and `*.bunko-trashed` files). Compared folded,
+/// because a case-insensitive provider resolves any spelling to the same node. The store
+/// never lists one, and its shim never creates, moves or removes one.
 pub fn is_reserved_name(seg: &str) -> bool {
     let s = fold(seg);
     s.starts_with(".bunko-probe-")
@@ -285,10 +293,9 @@ pub fn is_reserved_name(seg: &str) -> bool {
 }
 
 /// How old a plain file called `name` must be to be junk: a leftover nobody comes back
-/// to. A staged upload of Bunko's own (`.<name>.bunko-<op>.tmp` on WebDAV,
-/// `.bunko-<op>.tmp` in a library folder) after a day, a browser's swap file after ten
-/// minutes. `None` for any other name, a case-rename stop (`.bunko-case-*`) above all: it
-/// can be the only name a file of the owner's has.
+/// to. A staged upload of Bunko's own ([`is_reserved_name`] has the forms) after a day, a
+/// browser's swap file after ten minutes. `None` for any other name, a case-rename stop
+/// (`.bunko-case-*`) above all: it can be the only name a file of the owner's has.
 #[cfg(any(feature = "folder", feature = "webdav", feature = "testing", test))]
 pub(crate) fn junk_after(name: &str) -> Option<std::time::Duration> {
     use std::time::Duration;
@@ -567,6 +574,28 @@ mod tests {
             ("caf␛233", b"caf\xe9"),
         ] {
             assert_eq!(path_name(ok).as_deref(), Some(raw), "{ok}");
+        }
+    }
+
+    #[test]
+    fn an_answer_is_for_its_own_path_in_any_spelling() {
+        for (got, asked) in [
+            ("S/v1.cbz", "S/v1.cbz"),
+            ("s/V1.CBZ", "S/v1.cbz"),
+            ("Caf\u{e9}/1.cbz", "Cafe\u{301}/1.cbz"),
+            ("", ""),
+        ] {
+            assert!(answers_for(got, asked), "{got} for {asked}");
+        }
+        for (got, asked) in [
+            // What Nextcloud makes of a byte that is not UTF-8.
+            ("S/caf\u{e9}.cbz", "S/caf␛233.cbz"),
+            ("S/v1.cbz", "S/v1.mokuro"),
+            ("S", "S/v1.cbz"),
+            ("T/v1.cbz", "S/v1.cbz"),
+            ("", "S"),
+        ] {
+            assert!(!answers_for(got, asked), "{got} for {asked}");
         }
     }
 

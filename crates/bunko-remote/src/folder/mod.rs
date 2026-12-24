@@ -13,7 +13,8 @@
 //! **Versions.** Files: `version` = `cver` = `<mtime_ns>-<size>`; folders: `"dir"`.
 //!
 //! **Change feed.** A persisted snapshot diff (`<state_dir>/folder-snapshot.json`), as
-//! WebDAV's; a filesystem watcher only wakes the feed early ([`watch`]).
+//! WebDAV's (what the index holds and no walk has shown yet joins it, `held.rs`); a
+//! filesystem watcher only wakes the feed early ([`watch`]).
 //!
 //! **Hidden.** Bunko's internal names (`names::is_reserved_name`: staged uploads,
 //! probe and case-rename leftovers, the trash), Chromium's `*.crswap` swap files, a
@@ -55,14 +56,15 @@ use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx,
+    Pid, RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 use crate::governor::Limits;
+use crate::held::{Entries, Told, never_listed};
 use crate::names::{fold, fold_path_pid, nfc};
 
 use fsops::{Act, io_err};
-use snap::{Entries, Generation, SnapFile};
+use snap::{Generation, SnapFile};
 
 /// A folder's version (its mtime moves on every child change; the index bumps folder
 /// mtimes itself).
@@ -143,6 +145,8 @@ pub struct FolderProbe {
 pub struct FolderBackend {
     inner: Arc<Inner>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
+    /// What the index holds and what Bunko removed, for the next comparison.
+    told: Told,
     /// cursor → the watcher's event count when its walk started.
     marks: Mutex<VecDeque<(String, u64)>>,
 }
@@ -167,6 +171,8 @@ struct Knobs {
     spell_exact: std::sync::atomic::AtomicBool,
     /// Runs once in the next replace, after its copy and before its rename.
     before_replace: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the next look for changes, after its walk.
+    after_walk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Inner {
@@ -1061,10 +1067,17 @@ impl Inner {
 
     /// `removed` is what `base` held and the walk (`listed`) no longer shows: the top
     /// of each missing subtree must really be gone. Not asked about: what went with
-    /// its folder, and a name the walk shows in another spelling.
-    fn confirm_removed(&self, listed: &Entries, removed: &[Pid]) -> Result<(), BErr> {
+    /// its folder, and a name the walk shows in another spelling. What is there although no
+    /// walk has ever shown it is returned (it can have come during this one).
+    fn confirm_removed(
+        &self,
+        base: &Entries,
+        listed: &Entries,
+        removed: &[Pid],
+    ) -> Result<HashSet<Pid>, BErr> {
+        let mut hidden = HashSet::new();
         if removed.is_empty() {
-            return Ok(());
+            return Ok(hidden);
         }
         let shown: HashSet<String> = listed.keys().map(|p| fold_path_pid(p)).collect();
         let unexplained: BTreeSet<&str> = removed
@@ -1072,17 +1085,23 @@ impl Inner {
             .map(String::as_str)
             .filter(|p| !shown.contains(&fold_path_pid(p)))
             .collect();
-        for pid in &unexplained {
-            if !pid.is_empty() && unexplained.contains(split_pid(pid).0) {
+        // Folders come before what is in them.
+        for pid in unexplained.iter().copied() {
+            let parent = split_pid(pid).0;
+            if !pid.is_empty() && unexplained.contains(parent) && !hidden.contains(parent) {
                 continue;
             }
-            if self.exact(pid)?.is_some() {
+            if self.exact(pid)?.is_none() {
+                continue;
+            }
+            if !base.get(pid).is_some_and(|e| never_listed(&e.0)) {
                 return Err(cut_short(format!(
                     "it left out {pid:?}, which is still there"
                 )));
             }
+            hidden.insert(pid.to_string());
         }
-        Ok(())
+        Ok(hidden)
     }
 
     /// The node just created as `name` in `parent` (at `made`), in its on-disk spelling
@@ -1743,6 +1762,7 @@ impl FolderBackend {
         let b = FolderBackend {
             inner,
             snap: tokio::sync::Mutex::new(None),
+            told: Told::default(),
             marks: Mutex::new(VecDeque::new()),
         };
         let r = b
@@ -1820,7 +1840,11 @@ impl FolderBackend {
     async fn diff(&self, base: Arc<Generation>) -> Result<(Vec<ChangeItem>, Entries, u64), BErr> {
         self.run(WALK_LIMIT, move |i| {
             let events = i.watch.events();
-            let (nodes, entries) = i.snapshot(Some(&base))?;
+            let (nodes, mut entries) = i.snapshot(Some(&base))?;
+            #[cfg(feature = "testing")]
+            if let Some(f) = i.knobs.after_walk.lock().take() {
+                f();
+            }
             let mut items: Vec<ChangeItem> = nodes
                 .into_iter()
                 .filter(|n| base.entries.get(&n.pid) != Some(&(n.version.clone(), n.is_dir)))
@@ -1832,8 +1856,11 @@ impl FolderBackend {
                 .filter(|p| !entries.contains_key(*p))
                 .cloned()
                 .collect();
-            i.confirm_removed(&entries, &removed)?;
-            let mut order: Vec<&Pid> = removed.iter().collect();
+            let hidden = i.confirm_removed(&base.entries, &entries, &removed)?;
+            let mut order: Vec<&Pid> = removed.iter().filter(|p| !hidden.contains(*p)).collect();
+            // Looked for again in the next walk.
+            let missed = base.entries.iter().filter(|(p, _)| hidden.contains(*p));
+            entries.extend(missed.map(|(p, e)| (p.clone(), e.clone())));
             snap::children_first(&mut order);
             items.extend(
                 order
@@ -1882,6 +1909,11 @@ impl FolderBackend {
     /// they are renamed into place (where a reader's write would land).
     pub fn before_next_replace_rename(&self, f: impl FnOnce() + Send + 'static) {
         *self.inner.knobs.before_replace.lock() = Some(Box::new(f));
+    }
+
+    /// Tests: `f` runs inside the next look for changes, after its walk.
+    pub fn after_next_walk(&self, f: impl FnOnce() + Send + 'static) {
+        *self.inner.knobs.after_walk.lock() = Some(Box::new(f));
     }
 }
 
@@ -2056,6 +2088,10 @@ impl Backend for FolderBackend {
         Ok((nodes, ServerTime(now_ms())))
     }
 
+    fn held(&self, nodes: Vec<Held>) {
+        self.told.tell(nodes);
+    }
+
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
         let mut slot = self.snap.lock().await;
         if slot.is_none() {
@@ -2076,6 +2112,8 @@ impl Backend for FolderBackend {
         } else if snap.base.gen_no != gen_no {
             return Ok(ChangePage::CursorLost);
         }
+        self.told
+            .take_into(&mut snap.base.entries, |pid| !pid.is_empty());
         let base = Arc::new(snap.base.clone());
         let mut attempt = 1;
         let (items, entries, events) = loop {
@@ -2116,6 +2154,10 @@ impl Backend for FolderBackend {
             next: cursor,
             more: false,
         })
+    }
+
+    fn removed(&self, pid: &str) {
+        self.told.removed(pid);
     }
 
     /// Returns once the watcher saw a change after the walk behind `c` started and the
@@ -2367,6 +2409,41 @@ mod tests {
             snapshot_path(Path::new("state")),
             Path::new("state").join("folder-snapshot.json")
         );
+    }
+
+    /// A walk can leave out what comes while it runs. Where no walk has shown it, that is no
+    /// reason to take the walk again, and what is in it is asked about for itself.
+    #[tokio::test]
+    async fn what_came_during_the_walk_is_not_missed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lib");
+        std::fs::create_dir_all(path.join("S")).unwrap();
+        std::fs::write(path.join("S/1.cbz"), b"one").unwrap();
+        let b = FolderBackend::connect(FolderConfig {
+            path,
+            root_name: "mokuro-reader".into(),
+            state_dir: tmp.path().join("state"),
+            watch: false,
+        })
+        .await
+        .unwrap();
+        let told = Told::default();
+        told.tell(
+            ["S", "S/1.cbz", "S/2.cbz"]
+                .map(|pid| Held {
+                    pid: pid.into(),
+                    version: "v1".into(),
+                    is_dir: pid == "S",
+                })
+                .into(),
+        );
+        let mut base = Entries::new();
+        let missing = told.take_into(&mut base, |_| true);
+        let ask = |base: &Entries| b.inner.confirm_removed(base, &Entries::new(), &missing);
+        let there = HashSet::from(["S".to_string(), "S/1.cbz".to_string()]);
+        assert_eq!(ask(&base).unwrap(), there);
+        base.insert("S/1.cbz".into(), ("v1".into(), false));
+        assert!(is_cut_short(&ask(&base).unwrap_err()));
     }
 
     #[tokio::test]

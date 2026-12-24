@@ -28,7 +28,8 @@
 //!   [`Governor::reauthorized`]. `StorageFull` → `Blocked(StorageFull)`: uploads,
 //!   folder creation and copies fail at once (the outbox keeps its ops) until a probe
 //!   write, let through every [`Limits::storage_probe`] (doubling to
-//!   [`Limits::storage_probe_max`]), succeeds. `TransferQuota` →
+//!   [`Limits::storage_probe_max`]), succeeds. The lease marker is neither stopped nor a
+//!   probe. `TransferQuota` →
 //!   `Blocked(TransferQuota)`: downloads fail at once until a probe download after the
 //!   provider's delay or [`Limits::transfer_probe`] (30 min, doubling to 6 h).
 //! - **The api log.** Every call is recorded (class, status, ms, units, bytes) in a
@@ -53,8 +54,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
-    RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Held, OpCtx, Pid,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 use crate::names::{mark, unmark};
 
@@ -739,6 +740,14 @@ impl Governor {
             .map(|t| t - now)
     }
 
+    /// While the storage is full: whether its next probe is due, so that a write sent now
+    /// would be let through as that. `None`: it is not full.
+    pub fn storage_probe_due(&self) -> Option<bool> {
+        let st = self.st.lock();
+        let b = st.storage.as_ref()?;
+        Some(!b.probing && Instant::now() >= b.probe_at)
+    }
+
     /// Wait (without taking anything) until a call of `class` costing `units` would
     /// not wait for a pause or the budget. Hard stops do not wait: their calls fail
     /// at once.
@@ -812,7 +821,11 @@ impl Governor {
                     return Err(BErr::AuthRevoked);
                 }
                 let mut probe = None;
+                // The lease marker is a few bytes in the place of as many, and Bunko may
+                // not even delete once it is too old: it is always tried, and proves
+                // nothing for another write.
                 if kind.needs_space()
+                    && class != ApiClass::Lease
                     && let Some(b) = &st.storage
                 {
                     if now < b.probe_at || b.probing {
@@ -985,6 +998,8 @@ impl Governor {
                                 );
                             }
                             st.reauth = true;
+                        }
+                        BErr::StorageFull if p.class == ApiClass::Lease && st.storage.is_some() => {
                         }
                         BErr::StorageFull => {
                             let backoff = match &st.storage {
@@ -1305,6 +1320,10 @@ impl<B: Backend> Backend for Governed<B> {
         self.gov.run(CallKind::Get, self.inner.start_cursor()).await
     }
 
+    fn held(&self, nodes: Vec<Held>) {
+        self.inner.held(nodes)
+    }
+
     async fn list_all(
         &self,
         roots: &[Pid],
@@ -1356,6 +1375,10 @@ impl<B: Backend> Backend for Governed<B> {
             }
         }
         Ok(page)
+    }
+
+    fn removed(&self, pid: &str) {
+        self.inner.removed(pid);
     }
 
     async fn wait_change(&self, c: &Cursor, max: Duration) -> Result<(), BErr> {
@@ -1458,6 +1481,22 @@ impl<B: Backend> Backend for Governed<B> {
             .map(|n| self.shown(n))
     }
 
+    async fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<RNode, BErr> {
+        let name = name.map(|n| self.own_name(n)).transpose()?;
+        self.gov
+            .run(
+                CallKind::Update,
+                self.inner.update_folder(pid, parent, name.as_deref()),
+            )
+            .await
+            .map(|n| self.shown(n))
+    }
+
     async fn copy(&self, pid: &str, parent: &str, name: &str) -> Result<RNode, BErr> {
         let name = self.own_name(name)?;
         self.gov
@@ -1469,6 +1508,12 @@ impl<B: Backend> Backend for Governed<B> {
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
         self.gov
             .run(CallKind::Delete, self.inner.trash(pid, if_cver))
+            .await
+    }
+
+    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+        self.gov
+            .run(CallKind::Delete, self.inner.trash_folder(pid))
             .await
     }
 

@@ -709,6 +709,33 @@ async fn a_sign_in_after_a_killed_session_opens_a_new_one() {
     );
 }
 
+/// A session MEGA could not be asked about is resumed by the first call after MEGA is back;
+/// one it has killed is asked about once.
+#[tokio::test]
+async fn a_session_is_resumed_when_mega_is_back() {
+    let sim = bunko_cloudsim::start().await;
+    let mock = sim.mega("default");
+    mock.set_account("me@example.com", "pw-pw-pw", None);
+    let tmp = tempfile::tempdir().unwrap();
+    let c = cfg(&mock, tmp.path());
+    let blob = SessionBlob::new(mock.session_blob());
+    // -18: temporarily not available.
+    for _ in 0..2 {
+        mock.fail_command("us", -18);
+    }
+    let be = MegaBackend::new(&blob, c.clone());
+    assert!(matches!(be.ready().await, Err(BErr::Transient(_))));
+    assert!(matches!(be.account().await, Err(BErr::Transient(_))));
+    assert_eq!(be.account().await.unwrap().label, "me@example.com");
+
+    mock.kill_session();
+    let be = MegaBackend::new(&blob, c);
+    assert_eq!(be.account().await, Err(BErr::AuthRevoked));
+    // A session of that id would be taken now: the refusal stands all the same.
+    mock.fail_command("us", -18);
+    assert_eq!(be.account().await, Err(BErr::AuthRevoked));
+}
+
 #[tokio::test]
 async fn login_helper_produces_a_resumable_blob() {
     let sim = bunko_cloudsim::start().await;

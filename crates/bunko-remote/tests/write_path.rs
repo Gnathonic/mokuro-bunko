@@ -1775,6 +1775,32 @@ fn a_write_response_with_other_bytes_is_not_own_and_is_retried() {
     assert!(fs::metadata(t.abs("S/v.mokuro")).unwrap().own());
 }
 
+/// A series that is gone from the storage and still listed here: its result is made and
+/// lost again each time its job runs. One conflict says so, and one op stays with it.
+#[test]
+fn a_write_lost_again_and_again_is_noted_once() {
+    let t = T::new(FakeBackend::webdav_cas(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    t.fake.reader_delete(&format!("{FOLDER}/S"));
+    for n in 1..=3 {
+        t.publish("S/v.mokuro", b"sidecar", deferred(ocr(), Mode::CreateNew));
+        t.idle();
+        assert_eq!(
+            t.s().conflicts(),
+            [(
+                "lost-write".to_string(),
+                "S/v.mokuro".to_string(),
+                "the parent folder is gone".to_string()
+            )],
+            "try {n}"
+        );
+        let states: Vec<&str> = t.s().outbox().iter().map(|o| o.state).collect();
+        assert_eq!(states, ["CONFLICT"], "try {n}");
+        assert!(!fs::exists(t.abs("S/v.mokuro")), "try {n}");
+    }
+    assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+}
+
 #[test]
 fn a_queued_write_never_lands_in_a_replacement_folder() {
     let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);
@@ -2463,10 +2489,15 @@ fn a_delete_never_takes_what_came_in_its_place_as_the_other_kind() {
     let extras = format!("{FOLDER}/S/extras");
     for (name, make) in storages {
         for (folder, own) in [(false, false), (false, true), (true, false)] {
-            for (point, shown) in [("STAGED", false), ("STAGED", true), ("UPLOADING", false)] {
+            for (point, shown) in [
+                ("STAGED", false),
+                ("STAGED", true),
+                ("UPLOADING", false),
+                ("UPLOADING", true),
+            ] {
                 let what = format!("{name}, folder {folder}, own {own}, {point}, shown {shown}");
                 // Seen after the last look of the op, only the storage itself can refuse.
-                if point == "UPLOADING" && !own {
+                if point == "UPLOADING" && !own && !shown {
                     continue;
                 }
                 let t = T::new(make(), &[("S/v1.cbz", b"one")]);
@@ -2518,6 +2549,108 @@ fn a_delete_never_takes_what_came_in_its_place_as_the_other_kind() {
                 .expect(&what);
                 assert!(t.fake.node_at(&extras).is_none(), "{what}");
             }
+        }
+    }
+}
+
+/// Nor does a rename move it: a file is asked for under the new name, not a folder.
+#[test]
+fn a_rename_never_moves_what_came_in_its_place_as_the_other_kind() {
+    type Mk = fn() -> FakeBackend;
+    let storages: [(&str, Mk); 2] = [
+        ("webdav", FakeBackend::webdav_plain),
+        ("folder", FakeBackend::folder_like),
+    ];
+    let extras = format!("{FOLDER}/S/extras");
+    for (name, make) in storages {
+        for folder in [false, true] {
+            for (point, shown) in [("STAGED", false), ("STAGED", true), ("UPLOADING", true)] {
+                let what = format!("{name}, folder {folder}, {point}, shown {shown}");
+                let t = T::new(make(), &[("S/v1.cbz", b"one")]);
+                t.wait_steady();
+                let (now, later) = match folder {
+                    true => (format!("{extras}/v2.cbz"), extras.clone()),
+                    false => (extras.clone(), format!("{extras}/v9.cbz")),
+                };
+                let here = |path: &str| t.abs(path.strip_prefix(FOLDER).unwrap());
+                t.fake.reader_put(&now, b"before");
+                t.sync_feed();
+                wait_until(&what, || fs::is_file(here(&now)));
+                let (fake, new) = (t.fake.clone(), here(&later));
+                let (store, gone, put) = (Arc::downgrade(t.s()), extras.clone(), later.clone());
+                let once = AtomicBool::new(false);
+                t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                    if p == point && !once.swap(true, Ordering::AcqRel) {
+                        fake.reader_delete(&gone);
+                        fake.reader_put(&put, b"nine");
+                        if shown {
+                            store.upgrade().unwrap().feed().poll_now();
+                            wait_until("the new one is shown", || fs::is_file(&new));
+                        }
+                    }
+                    false
+                })));
+                let (from, to) = (t.abs("S/extras"), t.abs("S/more"));
+                let e = fs::rename(&from, &to).expect_err(&what);
+                assert!(bunko_store::is_conflict(&e), "{what}: {e}");
+                let left = t.fake.node_at(&later).expect(&what);
+                assert_eq!(t.fake.content(&left.pid).unwrap(), b"nine"[..], "{what}");
+                assert!(!fs::exists(&to), "{what}");
+                // Whoever asks for what is there now gets it moved.
+                t.s().set_failpoint(None);
+                wait_until(&what, || fs::is_file(here(&later)));
+                fs::rename(&from, &to).expect(&what);
+                let moved = later.replace("/extras", "/more");
+                assert!(t.fake.node_at(&moved).is_some(), "{what}");
+                assert!(t.fake.node_at(&extras).is_none(), "{what}");
+            }
+        }
+    }
+}
+
+/// A rename that the storage would refuse, as what it is about is gone there or is another
+/// thing by now, leaves what has the new name.
+#[test]
+fn a_refused_rename_leaves_what_has_the_new_name() {
+    let drive: Profile = ("drive_like", FakeBackend::drive_like);
+    let files: &[(&str, &[u8])] = &[
+        ("S/a.cbz", b"one"),
+        ("S/b.cbz", b"two"),
+        ("From/v.cbz", b"three"),
+        ("To/v.cbz", b"four"),
+    ];
+    for (name, mk) in path_id_profiles().into_iter().chain([drive]) {
+        for another in [false, true] {
+            if another && name == "drive_like" {
+                continue; // an id is one thing for ever there
+            }
+            let t = T::new(mk(), files);
+            t.wait_steady();
+            // The feed has not brought it when the rename is asked for.
+            let (a, from) = (format!("{FOLDER}/S/a.cbz"), format!("{FOLDER}/From"));
+            let held = [&a, &from].map(|p| t.fake.hold_page_with(&t.fake.node_at(p).unwrap().pid));
+            t.fake.reader_delete(&a);
+            t.fake.reader_delete(&from);
+            if another {
+                t.fake.reader_put(&format!("{a}/x.cbz"), b"in a folder");
+                t.fake.reader_put(&from, b"a file");
+            }
+            let what = format!("{name}, another {another}");
+            for (from, to) in [("S/a.cbz", "S/b.cbz"), ("From", "To")] {
+                let e = fs::rename(t.abs(from), t.abs(to)).expect_err(&what);
+                assert!(bunko_store::is_conflict(&e), "{what}: {from}: {e}");
+            }
+            for (rel, bytes) in [("S/b.cbz", &b"two"[..]), ("To/v.cbz", b"four")] {
+                assert_eq!(t.remote_bytes(rel).as_deref(), Some(bytes), "{what}");
+                assert_eq!(fs::read(t.abs(rel)).unwrap(), bytes, "{what}: {rel}");
+            }
+            assert_eq!(t.fake.trashed_log(), Vec::<String>::new(), "{what}");
+            assert_eq!(t.fake.deleted_log(), Vec::<String>::new(), "{what}");
+            // Bunko looks at what is there now, unasked.
+            drop(held);
+            wait_until(&what, || {
+                !fs::is_file(t.abs("S/a.cbz")) && !fs::is_dir(t.abs("From"))
+            });
         }
     }
 }
@@ -2663,6 +2796,518 @@ fn a_folder_made_anew_while_the_delete_waits_stays() {
     t.fake.set_call_hook(None);
     assert_eq!(t.remote_bytes("S/v2.cbz").as_deref(), Some(&b"new"[..]));
     t.idle();
+}
+
+// ---- A folder deleted and made again (where the path is the id) ------------------
+
+/// The providers whose ids are paths: a new folder has the id of the deleted one.
+fn path_id_profiles() -> [Profile; 4] {
+    [
+        ("webdav_cas", FakeBackend::webdav_cas),
+        ("webdav_plain", FakeBackend::webdav_plain),
+        ("folder_like", FakeBackend::folder_like),
+        ("folder_like_ci", FakeBackend::folder_like_ci),
+    ]
+}
+
+/// Every name the store lists in the folder `rel`, sorted.
+fn listed_in(t: &T, rel: &str) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(t.abs(rel))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A folder deleted and made again before the storage's changes are read is empty: what
+/// was in the deleted one is not listed, read or announced, and a file of an old name is a
+/// new file there. Folders whose names begin alike keep what they have.
+#[test]
+fn a_folder_made_again_after_its_delete_is_empty() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::new(
+            mk(),
+            &[
+                ("S/v.cbz", b"old zip"),
+                ("S/v.mokuro", b"old ocr"),
+                ("S/sub/w.cbz", b"deeper"),
+                ("S 2/v.cbz", b"other"),
+                ("S.x/v.cbz", b"other"),
+            ],
+        );
+        t.wait_steady();
+        assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"old zip");
+        t.events();
+        let gone = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+        let held = t.fake.hold_page_with(&gone);
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        fs::create_dir(t.abs("S")).unwrap();
+
+        assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
+        for old in ["S/v.cbz", "S/v.mokuro", "S/sub", "S/sub/w.cbz"] {
+            assert!(!fs::exists(t.abs(old)), "{name}: {old}");
+        }
+        let e = fs::read(t.abs("S/v.cbz")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+        let ev = t.events();
+        assert!(!ev.contains(&added(t.abs("S/v.cbz"))), "{name}: {ev:?}");
+
+        let new = WriteIntent::new(
+            Mode::CreateNew,
+            Origin::Dav { user: None },
+            Durability::Sync,
+        );
+        t.publish("S/v.cbz", b"new zip", new);
+        assert_eq!(listed_in(&t, "S"), ["v.cbz"], "{name}");
+        held.release();
+        t.sync_feed();
+        assert_eq!(listed_in(&t, "S"), ["v.cbz"], "{name}");
+        assert_eq!(fs::read(t.abs("S/v.cbz")).unwrap(), b"new zip", "{name}");
+        for kept in ["S 2/v.cbz", "S.x/v.cbz"] {
+            assert_eq!(fs::read(t.abs(kept)).unwrap(), b"other", "{name}: {kept}");
+        }
+        assert!(t.hooks.removed.lock().is_empty(), "{name}: own deletes");
+        assert_eq!(t.s().health(), Health::Online, "{name}");
+    }
+}
+
+/// A folder renamed to the path of one deleted a moment ago shows its own files.
+#[test]
+fn a_folder_renamed_to_a_deleted_ones_path_shows_its_own_files() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::new(
+            mk(),
+            &[
+                ("T/v.cbz", b"deleted"),
+                ("T/w.cbz", b"deleted"),
+                ("S/v.cbz", b"renamed"),
+            ],
+        );
+        t.wait_steady();
+        let gone = t.fake.node_at(&format!("{FOLDER}/T/v.cbz")).unwrap().pid;
+        let held = t.fake.hold_page_with(&gone);
+        fs::remove_dir_all(t.abs("T")).unwrap();
+        fs::rename(t.abs("S"), t.abs("T")).unwrap();
+        assert!(!fs::exists(t.abs("S")), "{name}");
+        assert_eq!(listed_in(&t, "T"), ["v.cbz"], "{name}");
+        assert_eq!(fs::read(t.abs("T/v.cbz")).unwrap(), b"renamed", "{name}");
+        held.release();
+        t.sync_feed();
+        assert_eq!(listed_in(&t, "T"), ["v.cbz"], "{name}");
+        assert_eq!(fs::read(t.abs("T/v.cbz")).unwrap(), b"renamed", "{name}");
+    }
+}
+
+/// A new folder is empty, also where the index still knows files of an older one at its
+/// path without showing them (a listing begun before the delete brings them after it).
+#[test]
+fn a_new_folder_shows_nothing_the_index_kept_of_an_older_one() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let parent = t.fake.node_at(FOLDER).unwrap().pid;
+        // The store's own connection sees the row too.
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/index.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO node(pid, parent_pid, eid, name_raw, kind, size, base_mtime_ms, \
+             created_ms, version, cver, role, seen_gen) \
+             VALUES(?1 || '/New/old.cbz', ?1 || '/New', NULL, CAST('old.cbz' AS BLOB), 0, 3, 1, \
+             1, 'v', 'v', 0, 1)",
+            [&parent],
+        )
+        .unwrap();
+        // The feed brings the new folder after it.
+        let held = t.fake.hold_page_with(&format!("{parent}/New"));
+        fs::create_dir(t.abs("New")).unwrap();
+        held.release();
+        assert_eq!(listed_in(&t, "New"), Vec::<String>::new(), "{name}");
+        assert_eq!(listed_in(&t, "S"), ["v.cbz"], "{name}");
+    }
+}
+
+/// A cover whose upload broke off waits for its next try when its series is deleted. The
+/// write is over with the folder: it never lands in one made again at that path.
+#[test]
+fn a_waiting_write_never_lands_in_a_folder_made_again() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::with(
+            mk(),
+            &[("S/v.cbz", b"zip"), ("S 2/v.cbz", b"zip")],
+            slow_retries,
+        );
+        t.wait_steady();
+        for rel in ["S/v.webp", "S 2/v.webp"] {
+            t.fake
+                .fail_next(FakeOp::Upload, BErr::Transient("cut off".into()));
+            t.publish(rel, b"a cover", deferred(Origin::Thumbs, Mode::CreateNew));
+            wait_until("the upload broke off", || {
+                t.s()
+                    .outbox()
+                    .iter()
+                    .any(|o| o.dest == rel && o.state == "UPLOADING" && o.last_error.is_some())
+            });
+        }
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        fs::create_dir(t.abs("S")).unwrap();
+        let waiting: Vec<String> = t.s().outbox().into_iter().map(|o| o.dest).collect();
+        assert_eq!(waiting, ["S 2/v.webp"], "{name}: another folder's stays");
+        assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
+        assert_eq!(
+            t.s().conflicts(),
+            [(
+                "lost-write".to_string(),
+                "S/v.webp".to_string(),
+                "its destination was deleted before it was uploaded".to_string()
+            )],
+            "{name}"
+        );
+    }
+}
+
+/// Too many folders went from the storage at once, and the library shows them until it is
+/// confirmed. What Bunko writes there waits meanwhile and asks the storage nothing, and the
+/// rest of the library is written as ever.
+#[test]
+fn a_write_into_a_folder_whose_removal_is_held_back_waits() {
+    fn tune(c: &mut RemoteStoreConfig) {
+        c.suspect_min_removals = 3;
+    }
+    let files: Vec<String> = (0..5).map(|i| format!("S/sub/v{i}.cbz")).collect();
+    let mut files: Vec<(&str, &[u8])> = files.iter().map(|f| (f.as_str(), &b"zip"[..])).collect();
+    files.push(("S 2/v.cbz", b"zip"));
+    let drive: Profile = ("drive_like", FakeBackend::drive_like);
+    let all = path_id_profiles().into_iter().chain([drive]);
+    let runs = all.map(|p| (p, false));
+    for ((name, mk), back) in runs.chain(path_id_profiles().map(|p| (p, true))) {
+        let t = T::with(mk(), &files, tune);
+        t.wait_steady();
+        wait_until("adoption", || t.s().adopted());
+        t.fake.reader_delete(&format!("{FOLDER}/S"));
+        t.s().feed().poll_now();
+        wait_until("the removals are held back", || {
+            t.s().health() == Health::Suspect
+        });
+        let by_bunko = || deferred(Origin::Compiler, Mode::Replace { base: None });
+        let lookups = t.fake.calls(FakeOp::FindNamed);
+        t.publish("S/series.json", b"{}", by_bunko());
+        t.publish(
+            "S/sub/v1.webp",
+            b"cover",
+            deferred(Origin::Thumbs, Mode::CreateNew),
+        );
+        t.publish("catalog.json", b"{}", by_bunko());
+        wait_until("the catalog is written", || {
+            t.fake.node_at(&format!("{FOLDER}/catalog.json")).is_some()
+        });
+        assert_eq!(t.fake.calls(FakeOp::FindNamed), lookups + 1, "{name}");
+        let waiting = |rel: &str| {
+            t.s()
+                .outbox()
+                .iter()
+                .any(|o| o.dest == rel && o.attempts == 0)
+        };
+        assert!(
+            waiting("S/series.json") && waiting("S/sub/v1.webp"),
+            "{name}"
+        );
+        assert!(t.s().conflicts().is_empty(), "{name}");
+
+        if back {
+            // It was away for a while (a share that was not mounted).
+            t.fake.reader_put(&format!("{FOLDER}/S/sub/v0.cbz"), b"zip");
+            t.s().feed().poll_now();
+            wait_until("the waiting writes land", || {
+                ["S/series.json", "S/sub/v1.webp"]
+                    .iter()
+                    .all(|f| t.fake.node_at(&format!("{FOLDER}/{f}")).is_some())
+            });
+            continue;
+        }
+        t.s().feed().confirm_suspect();
+        wait_until("the folder is gone", || !fs::exists(t.abs("S/sub/v1.cbz")));
+        assert!(t.s().wait_outbox_idle(WAIT), "{name}: {:?}", t.s().outbox());
+        assert!(!fs::exists(t.abs("S")), "{name}");
+        assert!(t.fake.node_at(&format!("{FOLDER}/S")).is_none(), "{name}");
+        t.publish("S 2/series.json", b"{}", by_bunko());
+        assert!(t.s().wait_outbox_idle(WAIT), "{name}: {:?}", t.s().outbox());
+    }
+}
+
+fn suspect_early(c: &mut RemoteStoreConfig) {
+    c.suspect_min_removals = 3;
+}
+
+/// Six volumes of `S`, five of them in the folder `S/sub`, and a series next to it.
+fn a_series_with_a_folder() -> Vec<(String, &'static [u8])> {
+    let sub = (0..5).map(|i| format!("S/sub/v{i}.cbz"));
+    sub.chain(["S/v.cbz".into(), "S 2/v.cbz".into()])
+        .map(|f| (f, &b"zip"[..]))
+        .collect()
+}
+
+fn as_files<'a>(files: &'a [(String, &'static [u8])]) -> Vec<(&'a str, &'static [u8])> {
+    files.iter().map(|(f, b)| (f.as_str(), *b)).collect()
+}
+
+/// `rel` went from the storage, and its removal is held back, whether a change says so or
+/// (`listed`) the listing of a store that has lost its place in the changes.
+fn hold_back(t: &mut T, rel: &str, listed: bool) {
+    if listed {
+        t.stop();
+    }
+    t.fake.reader_delete(&format!("{FOLDER}/{rel}"));
+    if listed {
+        t.fake.lose_cursor();
+        t.start();
+    } else {
+        t.s().feed().poll_now();
+    }
+    wait_until("the removals are held back", || {
+        t.s().health() == Health::Suspect
+    });
+}
+
+/// The writes that are not over, each with its tries. A file is in the storage a moment
+/// before its write is.
+fn unsent(t: &T) -> Vec<(String, u32)> {
+    let ops = t.s().outbox().into_iter();
+    ops.filter(|o| o.state != "COMMITTED")
+        .map(|o| (o.dest, o.attempts))
+        .collect()
+}
+
+/// Where only a folder inside a series is gone, what waits to be written into it holds up
+/// neither the series' own files nor the catalog.
+#[test]
+fn a_held_back_folder_inside_a_series_holds_up_nothing_else() {
+    let files = a_series_with_a_folder();
+    let drive: Profile = ("drive_like", FakeBackend::drive_like);
+    let runs = path_id_profiles().into_iter().chain([drive]);
+    for ((name, mk), listed) in runs.flat_map(|p| [(p, false), (p, true)]) {
+        let mut t = T::with(mk(), &as_files(&files), suspect_early);
+        t.wait_steady();
+        wait_until("adoption", || t.s().adopted());
+        hold_back(&mut t, "S/sub", listed);
+        let by_bunko = || deferred(Origin::Compiler, Mode::Replace { base: None });
+        let queue = "S/.mokuro-series-queue.json";
+        t.publish("S/sub/v1.mokuro", b"ocr", deferred(ocr(), Mode::CreateNew));
+        t.publish("S/series.json", b"{}", by_bunko());
+        t.publish("catalog.json", b"{}", by_bunko());
+        t.publish(
+            queue,
+            b"{}",
+            deferred(Origin::Status, Mode::Replace { base: None }),
+        );
+        for rel in ["S/series.json", "catalog.json", queue] {
+            wait_until(rel, || t.remote_bytes(rel).is_some());
+        }
+        wait_until("only one waits", || unsent(&t).len() == 1);
+        let one = [("S/sub/v1.mokuro".to_string(), 0)];
+        assert_eq!(unsent(&t), one, "{name}, listed {listed}");
+        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+        assert_eq!(t.s().health(), Health::Suspect, "{name}");
+    }
+}
+
+/// A folder whose removal is held back is deleted through Bunko and made again: that one is
+/// another, and what is written into it goes at once.
+#[test]
+fn a_folder_made_again_while_its_removal_is_held_back_is_written_to() {
+    let files = a_series_with_a_folder();
+    let drive: Profile = ("drive_like", FakeBackend::drive_like);
+    for (name, mk) in path_id_profiles().into_iter().chain([drive]) {
+        let mut t = T::with(mk(), &as_files(&files), suspect_early);
+        t.wait_steady();
+        hold_back(&mut t, "S", false);
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        fs::create_dir(t.abs("S")).unwrap();
+        t.publish("S/v.webp", b"a cover", cover());
+        wait_until(name, || t.remote_bytes("S/v.webp").is_some());
+        assert_eq!(listed_in(&t, "S"), ["v.webp"], "{name}");
+    }
+}
+
+/// Bunko is started again while removals are held back: they stay so, what goes into such a
+/// folder waits, and the rest of the library is written as ever, by clients too.
+#[test]
+fn a_restart_while_removals_are_held_back_leaves_the_library_writable() {
+    fn tune(c: &mut RemoteStoreConfig) {
+        suspect_early(c);
+        lease_quick(c);
+    }
+    let files = a_series_with_a_folder();
+    let drive: Profile = ("drive_like", FakeBackend::drive_like);
+    for (name, mk) in path_id_profiles().into_iter().chain([drive]) {
+        let mut t = T::with(mk(), &as_files(&files), tune);
+        t.wait_steady();
+        wait_holder(t.s());
+        hold_back(&mut t, "S", false);
+        t.stop();
+        t.start();
+        wait_holder(t.s());
+        assert_eq!(t.s().health(), Health::Suspect, "{name}");
+        t.publish("S/sub/v1.webp", b"a cover", cover());
+        let by_client = WriteIntent::new(
+            Mode::CreateNew,
+            Origin::Dav { user: None },
+            Durability::Sync,
+        );
+        t.publish("S 2/w.cbz", b"zip", by_client);
+        assert_eq!(t.remote_bytes("S 2/w.cbz").unwrap(), b"zip", "{name}");
+        t.publish("S 2/w.webp", b"a cover", cover());
+        wait_until(name, || t.remote_bytes("S 2/w.webp").is_some());
+        wait_until("only one waits", || unsent(&t).len() == 1);
+        assert_eq!(unsent(&t), [("S/sub/v1.webp".to_string(), 0)], "{name}");
+        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+        assert_eq!(t.s().health(), Health::Suspect, "{name}");
+        assert!(fs::exists(t.abs("S/sub/v1.cbz")), "{name}: still shown");
+    }
+}
+
+/// The next try of a write that broke off is far away.
+fn slow_retries(c: &mut RemoteStoreConfig) {
+    c.retry_base = Duration::from_secs(600);
+}
+
+/// `bytes` are written to `rel` and the upload breaks off: the write waits for its next try
+/// ([`slow_retries`]), and whether it landed is in doubt.
+fn broken_off(t: &T, rel: &str, bytes: &[u8], w: WriteIntent) {
+    let tried = || {
+        let ops = t.s().outbox().into_iter();
+        ops.filter(|o| o.dest == rel && o.last_error.is_some())
+            .count()
+    };
+    let before = tried();
+    t.fake
+        .fail_next(FakeOp::Upload, BErr::Transient("cut off".into()));
+    t.publish(rel, bytes, w);
+    wait_until("the upload broke off", || tried() > before);
+}
+
+fn cover() -> WriteIntent {
+    deferred(Origin::Thumbs, Mode::CreateNew)
+}
+
+/// A new file whose upload broke off is deleted: with nothing of it in the storage the write
+/// is over. One that landed all the same, and that the feed has not brought yet, is still
+/// settled by its write.
+#[test]
+fn a_waiting_write_of_a_deleted_file_is_over_unless_it_landed() {
+    for (name, mk) in path_id_profiles() {
+        for landed in [false, true] {
+            let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+            t.wait_steady();
+            broken_off(&t, "S/v.webp", b"a cover", cover());
+            let folder = t.fake.node_at(&format!("{FOLDER}/S")).unwrap().pid;
+            let held = t.fake.hold_page_with(&format!("{folder}/v.webp"));
+            if landed {
+                t.fake.reader_put(&format!("{FOLDER}/S/v.webp"), b"a cover");
+            }
+            fs::remove_file(t.abs("S/v.webp")).unwrap();
+            assert_eq!(t.s().outbox().len(), usize::from(landed), "{name}");
+            let there = t.fake.node_at(&format!("{FOLDER}/S/v.webp"));
+            assert_eq!(there.is_some(), landed, "{name}: nothing is removed");
+            assert_eq!(fs::exists(t.abs("S/v.webp")), landed, "{name}");
+            drop(held);
+        }
+    }
+}
+
+/// So it is where the folder of the file is gone from the storage too.
+#[test]
+fn a_waiting_write_of_a_deleted_file_is_over_where_its_folder_is_gone() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+        t.wait_steady();
+        broken_off(&t, "S/v.webp", b"a cover", cover());
+        let folder = t.fake.node_at(&format!("{FOLDER}/S")).unwrap().pid;
+        let held = t.fake.hold_page_with(&folder);
+        t.fake.reader_delete(&format!("{FOLDER}/S"));
+        fs::remove_file(t.abs("S/v.webp")).unwrap();
+        assert_eq!(t.s().outbox().len(), 0, "{name}: {:?}", t.s().outbox());
+        assert!(!fs::exists(t.abs("S/v.webp")), "{name}");
+        drop(held);
+    }
+}
+
+/// Where the feed has listed the file while the write still waited, the delete takes the file
+/// and ends the write: the next try would bring the file back.
+#[test]
+fn a_waiting_write_is_over_with_its_file_once_that_is_listed() {
+    let drive: Profile = ("drive_like", FakeBackend::drive_like);
+    for (name, mk) in path_id_profiles().into_iter().chain([drive]) {
+        let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+        t.wait_steady();
+        broken_off(&t, "S/v.webp", b"a cover", cover());
+        broken_off(&t, "S/w.webp", b"a cover", cover());
+        t.fake.reader_put(&format!("{FOLDER}/S/v.webp"), b"a cover");
+        t.settle_feed();
+        fs::remove_file(t.abs("S/v.webp")).unwrap();
+        let waiting: Vec<String> = t.s().outbox().into_iter().map(|o| o.dest).collect();
+        assert_eq!(waiting, ["S/w.webp"], "{name}: another file's stays");
+        assert!(t.remote_bytes("S/v.webp").is_none(), "{name}");
+        assert!(!fs::exists(t.abs("S/v.webp")), "{name}");
+    }
+}
+
+/// Every write of the file that waits is over with it, not only the first.
+#[test]
+fn every_waiting_write_of_a_deleted_file_is_over() {
+    let by_bunko = || deferred(Origin::Compiler, Mode::Replace { base: None });
+    for (name, mk) in path_id_profiles() {
+        let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+        t.wait_steady();
+        wait_until("adoption", || t.s().adopted());
+        broken_off(&t, "S/series.json", b"{}", by_bunko());
+        broken_off(&t, "S/series.json", b"{\"a\":1}", by_bunko());
+        assert_eq!(t.s().outbox().len(), 2, "{name}: {:?}", t.s().outbox());
+        fs::remove_file(t.abs("S/series.json")).unwrap();
+        assert_eq!(t.s().outbox().len(), 0, "{name}: {:?}", t.s().outbox());
+        assert!(!fs::exists(t.abs("S/series.json")), "{name}");
+    }
+}
+
+/// So it is when the folder was deleted in the storage while Bunko's delete of it began, and
+/// the feed has taken it out of the index by then.
+#[test]
+fn a_waiting_write_is_over_with_a_folder_that_went_by_itself() {
+    for (name, mk) in path_id_profiles() {
+        let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+        t.wait_steady();
+        t.fake
+            .fail_next(FakeOp::Upload, BErr::Transient("cut off".into()));
+        t.publish(
+            "S/v.webp",
+            b"a cover",
+            deferred(Origin::Thumbs, Mode::CreateNew),
+        );
+        wait_until("the upload broke off", || {
+            t.s().outbox().iter().any(|o| o.last_error.is_some())
+        });
+        let (fake, volume) = (t.fake.clone(), t.abs("S/v.cbz"));
+        let store = Arc::downgrade(t.s());
+        t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+            if p == "STAGED" {
+                fake.reader_delete(&format!("{FOLDER}/S"));
+                store.upgrade().unwrap().feed().poll_now();
+                wait_until("the folder is gone", || !fs::exists(&volume));
+            }
+            false
+        })));
+        fs::remove_dir_all(t.abs("S")).unwrap();
+        t.s().set_failpoint(None);
+        assert_eq!(t.s().outbox().len(), 0, "{name}: {:?}", t.s().outbox());
+        assert!(!fs::exists(t.abs("S")), "{name}");
+        assert_eq!(
+            t.s().conflicts().len(),
+            1,
+            "{name}: {:?}",
+            t.s().conflicts()
+        );
+        fs::create_dir(t.abs("S")).unwrap();
+        assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
+    }
 }
 
 // ---- A change page cut before an own write and applied after it ------------------
@@ -2883,7 +3528,8 @@ fn an_echo_cut_before_its_commit_applies_without_a_stat() {
             store.feed().poll_now();
             c2.store(held.wait_cut(WAIT), Ordering::SeqCst);
         })));
-        let stats = t.fake.calls(FakeOp::Stat);
+        // The rename itself looks once where the id is the path.
+        let stats = t.fake.calls(FakeOp::Stat) + usize::from(t.fake.caps().path_ids);
         fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
         t.fake.set_after_hook(None);
         drop(held.lock().take());

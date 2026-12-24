@@ -7,7 +7,7 @@
 
 use percent_encoding::{percent_decode_str, percent_encode};
 
-use super::{SEGMENT, WebDavBackend, status_err, xml};
+use super::{LONGEST_NAME, SEGMENT, WebDavBackend, status_err, xml};
 use crate::backend::{BErr, HashKind};
 
 /// What a WebDAV server can do.
@@ -107,17 +107,34 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
         // Before anything is written there.
         return Err(BErr::Fatal(super::BUNKO_BACKEND_REFUSED.into()));
     }
+    if opts.status().as_u16() == 401 {
+        // Not a second time: servers lock an account after a few refused passwords.
+        return Err(status_err(&opts));
+    }
     match b.stat_node("", true).await? {
         (Some(n), _) if n.is_dir => p.folder_exists = true,
         _ => return Ok(p),
     }
-    if !make_dir(b, DIR).await?.status().is_success() {
-        return Ok(p);
+    let made = make_dir(b, DIR).await?;
+    match made.status().as_u16() {
+        // 405: a leftover the server does not delete, or not now. Its files are written again.
+        200..=299 | 405 => {}
+        _ => return unwritten(&made).map(|()| p),
     }
     let r = write_probes(b, &mut p).await;
-    b.delete_quietly(DIR).await;
+    b.delete_quietly(DIR, true).await;
     r?;
     Ok(p)
+}
+
+/// What a refused write says about the server: nothing when it is the answer of one that is
+/// busy, or starts, or that a proxy cannot reach. Then the probe has not run, and runs again
+/// with the next call. Anything else is the answer (a read-only folder, a full storage).
+fn unwritten(resp: &reqwest::Response) -> Result<(), BErr> {
+    match resp.status().as_u16() {
+        408 | 423 | 429 | 502 | 503 | 504 => Err(status_err(resp)),
+        _ => Ok(()),
+    }
 }
 
 /// The probe folder `dir`, made new: the answer of its MKCOL.
@@ -127,7 +144,7 @@ async fn make_dir(b: &WebDavBackend, dir: &str) -> Result<reqwest::Response, BEr
         return Ok(resp);
     }
     // A leftover from an interrupted probe.
-    b.delete_quietly(dir).await;
+    b.delete_quietly(dir, true).await;
     mkcol(b, dir).await
 }
 
@@ -152,6 +169,21 @@ async fn put_tagged(
     body: &'static [u8],
     headers: &[(&str, String)],
 ) -> Result<(u16, Option<String>), BErr> {
+    let resp = put_answer(b, pid, body, headers).await?;
+    let tag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok((resp.status().as_u16(), tag))
+}
+
+async fn put_answer(
+    b: &WebDavBackend,
+    pid: &str,
+    body: &'static [u8],
+    headers: &[(&str, String)],
+) -> Result<reqwest::Response, BErr> {
     let mut h: Vec<(&str, String)> = vec![("content-length", body.len().to_string())];
     h.extend(headers.iter().cloned());
     let resp = b
@@ -161,23 +193,18 @@ async fn put_tagged(
         // Bunko answers .cbz PUTs with it; harmless to notice on any PUT.
         tracing::debug!("webdav probe: X-Mokuro-Put on PUT");
     }
-    let tag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    Ok((resp.status().as_u16(), tag))
+    Ok(resp)
 }
 
-/// The ETag the server reports for `pid` (no fallback).
-async fn etag(b: &WebDavBackend, pid: &str) -> Result<Option<String>, BErr> {
-    Ok(raw_entry(b, pid).await?.and_then(|e| e.etag))
+/// The ETag the server reports for the file (`dir`: the folder) `pid` (no fallback).
+async fn etag(b: &WebDavBackend, pid: &str, dir: bool) -> Result<Option<String>, BErr> {
+    Ok(raw_entry(b, pid, dir).await?.and_then(|e| e.etag))
 }
 
-async fn raw_entry(b: &WebDavBackend, pid: &str) -> Result<Option<xml::DavEntry>, BErr> {
+async fn raw_entry(b: &WebDavBackend, pid: &str, dir: bool) -> Result<Option<xml::DavEntry>, BErr> {
     let mut first = None;
     match b
-        .propfind(pid, false, "0", xml::PROPFIND_NODE, &mut |e| {
+        .propfind(pid, dir, "0", xml::PROPFIND_NODE, &mut |e| {
             if first.is_none() {
                 first = Some(e);
             }
@@ -200,11 +227,12 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         && n >= 1;
 
     let file = format!("{DIR}/.bunko-probe-Aa");
-    if !(200..300).contains(&put(b, &file, b"bunko-probe", &[]).await?) {
-        return Ok(());
+    let first = put_answer(b, &file, b"bunko-probe", &[]).await?;
+    if !first.status().is_success() {
+        return unwritten(&first);
     }
     p.writable = true;
-    let Some(entry) = raw_entry(b, &file).await? else {
+    let Some(entry) = raw_entry(b, &file, false).await? else {
         return Ok(());
     };
     let tag = entry.etag.clone();
@@ -237,7 +265,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     .await?;
     if wrong == 412
         && p.strong_etags
-        && let Some(cur) = etag(b, &file).await?
+        && let Some(cur) = etag(b, &file, false).await?
     {
         let (right, put_tag) = put_tagged(
             b,
@@ -248,7 +276,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         .await?;
         p.if_match = (200..300).contains(&right);
         if p.if_match {
-            let listed = etag(b, &file).await?;
+            let listed = etag(b, &file, false).await?;
             p.put_etag = PutEtag::judge(put_tag.as_deref(), listed.as_deref());
         }
     }
@@ -256,13 +284,15 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     // If-None-Match: * must refuse an existing name and accept a new one.
     let existing = put(b, &file, b"bunko-probe-4", &[("if-none-match", "*".into())]).await?;
     if existing == 412 {
-        let fresh = put(
-            b,
-            &format!("{DIR}/.bunko-probe-new"),
-            b"bunko-probe",
-            &[("if-none-match", "*".into())],
-        )
-        .await?;
+        let new = format!("{DIR}/.bunko-probe-new");
+        let if_new = [("if-none-match", "*".to_string())];
+        let create = || put(b, &new, b"bunko-probe", &if_new);
+        let mut fresh = create().await?;
+        if fresh == 412 {
+            // It can be there from an interrupted probe.
+            b.delete_quietly(&new, false).await;
+            fresh = create().await?;
+        }
         p.if_none_match = (200..300).contains(&fresh);
     }
 
@@ -285,23 +315,25 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
 
     // Nested and in-place change propagation to the folder's ETag.
     let nested = format!("{DIR}/n");
-    if mkcol(b, &nested).await?.status().as_u16() == 201 {
+    if make_dir(b, &nested).await?.status().as_u16() == 201 {
         let f = format!("{nested}/f");
-        let e0 = etag(b, DIR).await?;
+        let e0 = etag(b, DIR, true).await?;
         let created = put(b, &f, b"one", &[]).await?;
-        let e1 = etag(b, DIR).await?;
+        let e1 = etag(b, DIR, true).await?;
         let rewritten = put(b, &f, b"two!", &[]).await?;
-        let e2 = etag(b, DIR).await?;
+        let e2 = etag(b, DIR, true).await?;
         p.nested_propagation = (200..300).contains(&created)
             && (200..300).contains(&rewritten)
             && e0.is_some()
             && e0 != e1
             && e1 != e2;
     }
-    Ok(())
+
+    // It takes a plain file still: a refusal above was no passing trouble.
+    unwritten(&put_answer(b, &file, b"bunko-probe", &[]).await?)
 }
 
-/// The kinds of characters that some servers do not keep in a name: what a name holds
+/// What some servers do not keep in a name, or not take at all: what a name holds
 /// ([`NameKinds::of`]), or what a server was seen to keep ([`names`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct NameKinds {
@@ -313,6 +345,8 @@ pub(super) struct NameKinds {
     control: bool,
     /// Bytes that are not UTF-8.
     stray_byte: bool,
+    /// More bytes than most disks allow ([`LONGEST_NAME`]).
+    long: bool,
 }
 
 impl NameKinds {
@@ -323,6 +357,7 @@ impl NameKinds {
             backslash: name.contains(&b'\\'),
             control: name.iter().any(u8::is_ascii_control),
             stray_byte: std::str::from_utf8(name).is_err(),
+            long: name.len() > LONGEST_NAME,
         }
     }
 
@@ -337,6 +372,7 @@ impl NameKinds {
             && (!self.backslash || kept.backslash)
             && (!self.control || kept.control)
             && (!self.stray_byte || kept.stray_byte)
+            && (!self.long || kept.long)
     }
 
     fn add(&mut self, other: NameKinds) {
@@ -344,18 +380,28 @@ impl NameKinds {
         self.backslash |= other.backslash;
         self.control |= other.control;
         self.stray_byte |= other.stray_byte;
+        self.long |= other.long;
     }
 }
 
 /// The files of the name probe, one of each kind. More than one letter stands before
 /// the `:` (`C:` names a drive), and the control characters are the ones servers
-/// treat differently: the first, tab, carriage return, the last, and DEL.
+/// treat differently: the first, tab, carriage return, the last, and DEL. None starts with
+/// a `.`: some servers list no such file.
 const NAMES: [&[u8]; 4] = [
-    b".bunko-probe-colon:x",
-    b".bunko-probe-back\\x",
-    b".bunko-probe-control\x01\t\r\x1f\x7fx",
-    b".bunko-probe-byte\xffx",
+    b"bunko-probe-colon:x",
+    b"bunko-probe-back\\x",
+    b"bunko-probe-control\x01\t\r\x1f\x7fx",
+    b"bunko-probe-byte\xffx",
 ];
+
+/// One byte more than most disks allow, in 98 letters: a server on Windows or macOS counts
+/// those.
+const LONG: &str = concat!(
+    "bunko-probe-long-xx",
+    "巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻",
+    "巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻巻",
+);
 
 /// A name every server takes: while it does, a failure is about the odd name.
 const PLAIN: &[u8] = b"plain";
@@ -365,10 +411,10 @@ const TRIES: usize = 3;
 
 /// Which kinds of names the server gives back exactly as they were sent.
 ///
-/// A kind whose file the server refuses is one it does not have; the others may still
-/// be fine. A server that takes a file and then lists it under another name, or not at
-/// all, or whose listing the files break, is trusted with none: there a name can lead
-/// to another file or folder, or hide the rest of its folder.
+/// Each kind is judged by its own file. One that the server refuses, or takes and then
+/// lists under another name or not at all, is not kept: there a name can lead to another
+/// file or folder. The others may still be fine. A server whose listing the files break
+/// is trusted with none: a name can hide the rest of its folder.
 ///
 /// An error means that the server could not be asked: it takes no file at all now, a
 /// plain one included, or the request failed. It is a passing one, and the next new name
@@ -383,7 +429,7 @@ pub(super) async fn names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
         s => return Err(no_probe(s)),
     }
     let r = write_names(b).await;
-    b.delete_quietly(NAMES_DIR).await;
+    b.delete_quietly(NAMES_DIR, true).await;
     if let Ok(kept) = &r {
         tracing::info!(?kept, "webdav name probe");
     }
@@ -413,10 +459,18 @@ async fn write_names(b: &WebDavBackend) -> Result<NameKinds, BErr> {
     }
     let mut kept = NameKinds::default();
     for name in taken {
-        if !listed.iter().any(|l| l == name) {
-            return Ok(NameKinds::default());
+        if listed.iter().any(|l| l == name) {
+            kept.add(NameKinds::of(name));
         }
-        kept.add(NameKinds::of(name));
+    }
+    // The long one last, and a PUT: a MOVE to one makes some servers break off every listing
+    // of the folder for a while. What it does to the listing is not laid on the others.
+    let long = LONG.as_bytes();
+    if matches!(settled(b, || put_name(b, long)).await?, Some(200..=299))
+        && let Some(listed) = settled(b, || list_names(b)).await?
+        && listed.iter().any(|l| l == long)
+    {
+        kept.add(NameKinds::of(long));
     }
     Ok(kept)
 }
@@ -497,7 +551,7 @@ fn last_segment(href: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NAMES, NameKinds, PutEtag, last_segment};
+    use super::{LONG, NAMES, NameKinds, PutEtag, last_segment};
 
     #[test]
     fn a_put_etag_is_used_only_in_the_form_the_listing_has() {
@@ -534,15 +588,17 @@ mod tests {
         assert!(of(b"a\\b").backslash);
         assert!(of(b"Icon\r").control && of(b"\x7f").control);
         assert!(of(b"caf\xe9").stray_byte);
+        assert_eq!(LONG.len(), 256);
+        assert!(of(&LONG.as_bytes()[..255 - 2]).is_empty());
         // Each file of the probe stands for one kind, and together for all of them.
         let mut all = NameKinds::default();
-        for n in NAMES {
+        for n in NAMES.into_iter().chain([LONG.as_bytes()]) {
             let k = of(n);
-            let count = [k.colon, k.backslash, k.control, k.stray_byte];
+            let count = [k.colon, k.backslash, k.control, k.stray_byte, k.long];
             assert_eq!(count.iter().filter(|x| **x).count(), 1, "{k:?}");
             all.add(k);
         }
-        assert!(all.colon && all.backslash && all.control && all.stray_byte);
+        assert!(all.colon && all.backslash && all.control && all.stray_byte && all.long);
         assert!(of(b"a:\\\r\xff").within(all));
         assert!(!of(b"a:\\").within(colon));
         assert!(NameKinds::default().within(NameKinds::default()));

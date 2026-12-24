@@ -40,7 +40,7 @@ pub const QUEUE_FILE: &str = ROOT_QUEUE_FILE;
 
 /// A Deferred write of the outbox at or under `rel` (a case merge's steps aside: they
 /// run in their group).
-fn deferred_under(o: &Op, rel: &RelPath) -> bool {
+pub(crate) fn deferred_under(o: &Op, rel: &RelPath) -> bool {
     o.durability == Durability::Deferred
         && o.group.is_none()
         && o.dest.segments().starts_with(rel.segments())
@@ -735,7 +735,12 @@ impl<B: Backend> RemoteStore<B> {
             if !d.is_dir && src.is_dir {
                 return Err(kind_err(io::ErrorKind::NotADirectory, to, "a file"));
             }
-            // Replacing the destination: it goes to the trash first (one group, §3.4).
+            // Replacing the destination: it goes to the trash first (one group, §3.4), and
+            // only while there is something to put in its place.
+            let (core, rel, pid) = (self.core.clone(), frel.clone(), pid.clone());
+            self.block_on("rename", async move {
+                core.still_there(&rel, &pid, src.is_dir).await
+            })?;
             self.remove_impl(
                 to,
                 if d.is_dir {
@@ -749,6 +754,7 @@ impl<B: Backend> RemoteStore<B> {
         let mut op = Op::new(id, OpKind::Move, trel, Origin::Admin, Durability::Sync);
         op.src = Some(frel);
         op.target_pid = Some(pid);
+        op.folder = src.is_dir;
         op.state = OpState::Staged;
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;
@@ -820,7 +826,7 @@ impl<B: Backend> RemoteStore<B> {
                 }
             }
             // The op can wait for others: it compares again when it runs.
-            listed = self.core.caps.trash_is_final.then(|| Arc::new(shown));
+            listed = self.core.caps().trash_is_final.then(|| Arc::new(shown));
         }
         if let Some(local) = staged {
             self.core.staging.lock().remove(&rel);
@@ -836,7 +842,13 @@ impl<B: Backend> RemoteStore<B> {
         };
         fits(&e)?;
         let Some(pid) = e.winner_pid.clone() else {
-            // Still pending: an upload whose outcome is in doubt, settled at its next run.
+            // Still pending: an upload whose outcome is in doubt.
+            let (core, before) = (self.core.clone(), self.core.next_seq());
+            self.block_on("remove", async move {
+                if let Ok(_g) = tokio::time::timeout(BARRIER, core.exec.lock()).await {
+                    core.end_unlanded(&rel, before).await;
+                }
+            });
             return Ok(());
         };
         let own = !e.is_dir
@@ -886,18 +898,8 @@ impl<B: Backend> RemoteStore<B> {
                 let doomed: Vec<Op> = ids.iter().filter_map(|id| ops.remove(id)).collect();
                 (doomed, busy)
             };
-            for mut o in doomed {
-                // Deleting the pending file itself is intended; anything under a deleted
-                // folder is a lost write.
-                if o.dest != *rel {
-                    self.core.state.conflict_add(
-                        ConflictRow::LostWrite,
-                        &o.dest.to_string(),
-                        None,
-                        "its destination was deleted before it was uploaded",
-                    );
-                }
-                self.core.finish(&mut o, OpState::Superseded);
+            for o in doomed {
+                self.core.deleted_unsent(o, rel);
             }
             if !busy {
                 return Ok(());

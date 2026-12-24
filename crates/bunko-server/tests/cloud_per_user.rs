@@ -703,6 +703,8 @@ async fn a_correction_keeps_its_place_when_the_cloud_refuses_another_its_name() 
         ("Series/Who*.edit.mokuro", "first"),
         ("Series/Who*.edit-2.mokuro", "second"),
         ("Other/Who*.edit.mokuro", "third"),
+        ("Series/Vol 2.edit.mokuro", "fourth"),
+        ("Other/Vol 2.edit.mokuro", "fifth"),
     ] {
         fake.reader_put(&format!("{ROOT}/{rel}"), &correction(text));
     }
@@ -731,6 +733,21 @@ async fn a_correction_keeps_its_place_when_the_cloud_refuses_another_its_name() 
     assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
     assert_eq!(e.get("owner", third).await, (200, correction("first")));
     assert_eq!(e.get("owner", first).await.0, 404);
+
+    // One that is gone from the cloud, and that the library shows still, replaces nothing.
+    let path = format!("{ROOT}/Series/Vol 2.edit.mokuro");
+    let _unread = fake.hold_page_with(&fake.node_at(&path).unwrap().pid);
+    fake.reader_delete(&path);
+    let onto = "/mokuro-reader/Other/Vol%202.edit.mokuro";
+    let headers = [("destination", onto), ("overwrite", "T")];
+    for method in ["MOVE", "COPY"] {
+        let from = "/mokuro-reader/Series/Vol%202.edit.mokuro";
+        let (status, body) = e.req(Some("owner"), method, from, &headers, b"").await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, 412, "{method}: {body}");
+        let kept = cloud_bytes(&fake, "Other/Vol 2.edit.mokuro");
+        assert_eq!(kept, Some(correction("fifth")), "{method}");
+    }
 }
 
 /// A volume in the cloud may have a name Windows does not take for a file. Another

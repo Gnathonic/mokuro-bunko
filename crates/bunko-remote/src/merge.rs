@@ -1154,7 +1154,7 @@ impl<B: Backend> RemoteStore<B> {
                 // Of two folders one goes with everything in it: where that is for good,
                 // only with what Bunko shows.
                 if p.is_dir
-                    && self.core.caps.trash_is_final
+                    && self.core.caps().trash_is_final
                     && self.holds_unseen(&p.pid).map_err(berr_to_io)?
                 {
                     return Err(unseen_in(folder));
@@ -1257,7 +1257,7 @@ impl<B: Backend> RemoteStore<B> {
     /// Duplicate merges run here: the store's setting, on a provider that allows two
     /// nodes of one name.
     pub(crate) fn dedup_on(&self) -> bool {
-        self.cfg.dedup && self.core.caps.duplicate_names
+        self.cfg.dedup && self.core.caps().duplicate_names
     }
 
     /// One pass: resume open groups, then merge the duplicate sets and the variant
@@ -2991,7 +2991,7 @@ impl<B: Backend> RemoteStore<B> {
                 at = parent_of(&at);
             }
         }
-        if self.core.caps.path_ids {
+        if self.core.caps().path_ids {
             return Ok(true);
         }
         for f in &above {
@@ -3188,6 +3188,7 @@ impl<B: Backend> RemoteStore<B> {
         };
         // And the file is still where the plan found it: nobody put it elsewhere.
         let there = match there {
+            Ok(Some(_)) if current.is_dir != ex.is_dir => Ok(false),
             Ok(Some(_)) => self.placed(&current, &src),
             Ok(None) => Ok(false),
             Err(e) => Err(e),
@@ -3211,9 +3212,11 @@ impl<B: Backend> RemoteStore<B> {
         let p2 = pid.clone();
         let window = self.block_on("case merge", self.core.commit_window());
         let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-            backend
-                .update(&p2, new_parent.as_deref(), new_name.as_deref(), None)
-                .await
+            let (parent, name) = (new_parent.as_deref(), new_name.as_deref());
+            match current.is_dir {
+                true => backend.update_folder(&p2, parent, name).await,
+                false => backend.update(&p2, parent, name, None).await,
+            }
         });
         match r {
             Ok(n) => {
@@ -3274,7 +3277,7 @@ impl<B: Backend> RemoteStore<B> {
                 is_dir,
             ));
         }
-        if !self.core.caps.path_ids && !ex.expect_dup {
+        if !self.core.caps().path_ids && !ex.expect_dup {
             match self.list(&parent) {
                 Ok(kids) => {
                     let same = kids.iter().filter(|k| nfc(&k.name_raw) == name).count();
@@ -3395,7 +3398,7 @@ impl<B: Backend> RemoteStore<B> {
         let _ = self.core.save_op(op);
         self.core.fail_at("MERGE_TRASH")?;
         let if_cver =
-            (self.core.caps.cas_overwrite && !current.is_dir).then(|| current.cver.clone());
+            (self.core.caps().cas_overwrite && !current.is_dir).then(|| current.cver.clone());
         let core = self.core.clone();
         let p2 = pid.to_string();
         let _window = self.block_on("case merge", self.core.commit_window());
@@ -3403,7 +3406,7 @@ impl<B: Backend> RemoteStore<B> {
             None => self.left_in(pid).map(|l| l == Left::Nothing),
             Some((ex, _)) if folder_for_a_file(ex.is_dir, ex.stay.as_ref()) => self.is_empty(pid),
             // Of two folders one was chosen: the other goes with what Bunko shows in it.
-            Some(_) if is_dir && self.core.caps.trash_is_final => {
+            Some(_) if is_dir && self.core.caps().trash_is_final => {
                 self.holds_unseen(pid).map(|unseen| !unseen)
             }
             Some(_) => Ok(true),
@@ -3420,7 +3423,8 @@ impl<B: Backend> RemoteStore<B> {
             Ok(false) | Err(_) => return Ok(self.replan(gid, op)),
         }
         let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-            core.discard_node(&p2, false, if_cver.as_deref()).await
+            core.discard_node(&p2, is_dir, false, if_cver.as_deref())
+                .await
         });
         match r {
             Ok(_) | Err(BErr::NotFound) => {
@@ -3532,7 +3536,7 @@ impl<B: Backend> RemoteStore<B> {
             self.core.drop_op(op, false);
             return Ok(StepEnd::Done);
         };
-        let if_cver = self.core.caps.cas_overwrite.then(|| base.clone());
+        let if_cver = self.core.caps().cas_overwrite.then(|| base.clone());
         let backend = self.core.backend.clone();
         let (p2, s2, oid) = (pid.clone(), staged.clone(), op.op_id());
         // Held through `replaced` (its trash of a superseded node included).
@@ -3592,7 +3596,7 @@ impl<B: Backend> RemoteStore<B> {
     /// file of that name, proven to be what was sent. An error is one that may pass.
     fn landed_beside(&self, op: &Op, old: &str) -> Result<Option<RNode>, BErr> {
         let (OpState::Uploading, false, Some(parent)) =
-            (op.state, self.core.caps.atomic_replace, &op.parent_pid)
+            (op.state, self.core.caps().atomic_replace, &op.parent_pid)
         else {
             return Ok(None);
         };
@@ -3652,7 +3656,7 @@ impl<B: Backend> RemoteStore<B> {
             let core = self.core.clone();
             let o2 = old_pid.to_string();
             let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-                core.discard_node(&o2, false, None).await
+                core.discard_node(&o2, false, false, None).await
             });
             match r {
                 Ok(_) | Err(BErr::NotFound) => {
@@ -3880,7 +3884,7 @@ impl<B: Backend> RemoteStore<B> {
             let p2 = pid.to_string();
             let _window = self.block_on("case merge", self.core.commit_window());
             let r = self.block_on_as("case merge", Some(ApiClass::Background), async move {
-                backend.update(&p2, None, Some(&name), None).await
+                backend.update_folder(&p2, None, Some(&name)).await
             });
             match r {
                 Ok(n) => {
@@ -3919,7 +3923,7 @@ impl<B: Backend> RemoteStore<B> {
             Err(BErr::NotFound) => None,
             r => r?.filter(|n| !n.trashed),
         };
-        if !self.core.caps.path_ids || now.is_some() {
+        if !self.core.caps().path_ids || now.is_some() {
             return Ok(now.filter(|n| nfc(&n.name_raw) == *name));
         }
         // Where the id is the path, the old one is gone: nothing had the new name before.

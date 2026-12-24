@@ -528,7 +528,6 @@ pub(crate) struct Core<B: Backend> {
     pub gov: Arc<Governor>,
     /// Deferred writes above this many outbox bytes fail with `StorageFull`.
     pub outbox_max: u64,
-    pub caps: BackendCaps,
     pub index: Arc<Mutex<Index>>,
     pub blobs: Arc<BlobCache>,
     pub zipdir: Arc<ZipDirCache>,
@@ -567,7 +566,8 @@ pub(crate) struct Core<B: Backend> {
     /// this, then the index.
     pub commit_gate: Arc<tokio::sync::RwLock<()>>,
     pub wake: tokio::sync::Notify,
-    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED).
+    /// `(pid, cver)`, as the ledger has it, of the echoes the feed delivered
+    /// (COMMITTED → CONFIRMED).
     pub echoed: Arc<Mutex<HashSet<(String, String)>>>,
     pub gate: Mutex<Option<Gate>>,
     pub fence: OnceLock<Fence>,
@@ -648,13 +648,15 @@ impl FeedState for LedgerFeed {
     }
 
     fn is_own_echo(&self, pid: &str, parent_pid: Option<&str>, name: &str, cver: &str) -> bool {
-        let echo = self.state.is_echo(pid, parent_pid, name, cver);
-        if echo {
-            self.echoed
-                .lock()
-                .insert((pid.to_string(), cver.to_string()));
+        let rows = self.state.echo_of(pid, parent_pid, name, cver);
+        if rows.is_empty() {
+            return false;
         }
-        echo
+        // As the write recorded it: its op waits for that version.
+        self.echoed
+            .lock()
+            .extend(rows.into_iter().map(|cver| (pid.to_string(), cver)));
+        true
     }
 
     fn is_own_delete(&self, pid: &str, cver: &str) -> bool {
@@ -697,13 +699,18 @@ impl LeaseStore for StateLease {
 }
 
 impl<B: Backend> Core<B> {
+    /// What the provider can do, as the driver knows it now.
+    pub(crate) fn caps(&self) -> BackendCaps {
+        self.backend.caps()
+    }
+
     /// One read of `v` pinned to the indexed version (D24): `range` is inclusive.
     pub(crate) async fn read_pinned(
         &self,
         v: &Ver,
         range: Option<(u64, u64)>,
     ) -> Result<Vec<u8>, BErr> {
-        let pinned = self.caps.pinned_read && v.pin.is_some();
+        let pinned = self.caps().pinned_read && v.pin.is_some();
         let pin = if pinned { v.pin.as_deref() } else { None };
         // The bound comes first: never ask for, or buffer, more than the indexed
         // version holds.
@@ -763,7 +770,7 @@ impl<B: Backend> Core<B> {
     pub(crate) async fn download(self: Arc<Self>, entry: SpoolPinGuard, v: Ver) {
         let e = entry.entry.clone();
         let mut r = self.download_inner(&e, &v).await;
-        let pinned = self.caps.pinned_read && v.pin.is_some();
+        let pinned = self.caps().pinned_read && v.pin.is_some();
         if !pinned && matches!(r, Err(BErr::Transient(_))) && self.check_version(&v).await.is_err()
         {
             r = Err(BErr::PreconditionFailed);
@@ -809,7 +816,7 @@ impl<B: Backend> Core<B> {
             .room
             .attempt("spool create", v.size, || std::fs::File::create(&e.path))
             .map_err(local)?;
-        let pinned = self.caps.pinned_read && v.pin.is_some();
+        let pinned = self.caps().pinned_read && v.pin.is_some();
         let pin = if pinned { v.pin.as_deref() } else { None };
         let mut body = self.backend.read(&v.pid, pin, None).await?;
         let mut h = Hasher::new(v.hash.as_ref().map(|x| x.0));
@@ -1138,7 +1145,6 @@ impl<B: Backend> RemoteStore<B> {
             backend,
             gov,
             outbox_max: budgets.outbox_max,
-            caps,
             index,
             blobs,
             zipdir: zipdir.clone(),
@@ -1236,7 +1242,7 @@ impl<B: Backend> RemoteStore<B> {
             handle.spawn(start_lease(core.clone(), cfg.clone(), lease.clone()));
         }
         // The merge thread also runs duplicate merges where the provider has them.
-        let merges = cfg.case_merge || (cfg.dedup && core.caps.duplicate_names);
+        let merges = cfg.case_merge || (cfg.dedup && core.caps().duplicate_names);
         let store = Arc::new_cyclic(|me| RemoteStore {
             me: me.clone(),
             cfg,
@@ -1498,6 +1504,15 @@ impl<B: Backend> RemoteStore<B> {
     pub fn wait_steady(&self, timeout: Duration) -> bool {
         self.block_on("wait_steady", self.core.feed.wait_steady(timeout))
             .is_ok()
+    }
+
+    /// Wait (as [`Self::wait_steady`]) until the first sync of this run is over. The index
+    /// is whole then, also while removals from before are held back.
+    pub fn wait_synced(&self, timeout: Duration) -> bool {
+        self.block_on("wait_synced", async {
+            let synced = self.core.feed.wait_synced();
+            matches!(tokio::time::timeout(timeout, synced).await, Ok(Ok(())))
+        })
     }
 
     pub fn config(&self) -> &RemoteStoreConfig {
@@ -1791,7 +1806,7 @@ impl<B: Backend> RemoteStore<B> {
                 size: op.size,
                 mtime_ns: crate::names::effective_mtime_ns(
                     op.created_at,
-                    self.core.caps.mtime_granularity_ns,
+                    self.core.caps().mtime_granularity_ns,
                     &op.op_id(),
                     &sha,
                 ),
@@ -1929,8 +1944,7 @@ async fn start_lease<B: Backend>(
     if adopted.wait_for(|a| *a).await.is_err() {
         return;
     }
-    let mut rx = core.feed.subscribe();
-    if rx.wait_for(|s| *s == EngineState::Steady).await.is_err() {
+    if core.feed.wait_synced().await.is_err() {
         return;
     }
     let root = loop {
@@ -1970,12 +1984,12 @@ async fn start_lease<B: Backend>(
         .cloned()
         .collect();
     lc.per_user_files = cfg.per_user_files.clone();
-    let mega = core.caps.push && !core.caps.atomic_replace;
+    let mega = core.caps().push && !core.caps().atomic_replace;
     lc.ttl = cfg
         .lease_ttl
         .unwrap_or(if mega { MEGA_TTL } else { DEFAULT_TTL });
     lc.heartbeat_new_node = mega;
-    lc.dedup = cfg.dedup && core.caps.duplicate_names;
+    lc.dedup = cfg.dedup && core.caps().duplicate_names;
     // The marker follows the canonical root: readers look in `roots()[0]`.
     let index = core.index.clone();
     let mut lease = Lease::new(core.backend.clone(), root, lc, store, cfg.dir.join("lease"))
@@ -2068,10 +2082,10 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
             remote: true,
             symlinks: false,
             local_paths: false,
-            atomic_replace: self.core.caps.atomic_replace,
-            server_copy: self.core.caps.server_copy,
+            atomic_replace: self.core.caps().atomic_replace,
+            server_copy: self.core.caps().server_copy,
             trash_on_delete: true,
-            content_versions: self.core.caps.content_versions,
+            content_versions: self.core.caps().content_versions,
         }
     }
 
@@ -2340,6 +2354,18 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         } else {
             Err(self.core.fence_refusal())
         }
+    }
+
+    /// A write that waits to be sent moves as it is; anything else the provider is asked for.
+    fn still_there(&self, p: &Path) -> io::Result<()> {
+        let (rel, e) = (self.rel(p)?, self.lookup(p)?);
+        let Some(pid) = e.winner_pid else {
+            return Ok(());
+        };
+        let core = self.core.clone();
+        self.block_on("move", async move {
+            core.still_there(&rel, &pid, e.is_dir).await
+        })
     }
 
     /// Room for `len` bytes above the free-space floor, after evicting the spool and

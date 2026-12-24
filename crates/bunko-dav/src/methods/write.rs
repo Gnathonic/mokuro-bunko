@@ -707,6 +707,7 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                     if !is_move || phys.file_name() != dest_phys.file_name() {
                         fs::takes_name(&dest_phys)?;
                     }
+                    fs::still_there(phys)?;
                     delete_resource(&inner2, &req2, d, &mut effects)?;
                 }
                 move_personal(
@@ -740,8 +741,10 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                 } else {
                     if let Some(d) = &dest {
                         // The copy is a new file under that name: a store that does not
-                        // take it says so while the old one is still there.
+                        // take it, or has no original any more, says so while the old one
+                        // is still there.
                         fs::takes_name(&dest_phys)?;
+                        fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
                     copy_file(&inner2, &req2, phys, &dest_norm, &dest_phys, &mut effects)?;
@@ -759,6 +762,7 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                         if phys.file_name() != dest_phys.file_name() {
                             fs::takes_name(&dest_phys)?;
                         }
+                        fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
                     move_folder(

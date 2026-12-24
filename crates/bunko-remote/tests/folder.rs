@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_remote::backend::{
-    BErr, Backend, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, RNode, UploadSource,
+    BErr, Backend, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx, RNode, UploadSource,
     UploadTarget, read_to_vec,
 };
 use bunko_remote::folder::{EMPTY_SETTLE, FolderBackend, FolderConfig, account_id, snapshot_path};
@@ -1303,6 +1303,86 @@ async fn changes_report_what_happened_outside() {
     lib.put("late.cbz", b"l");
     let (items, _) = page(&b, &c1).await;
     assert_eq!(upserts(&items), ["late.cbz"]);
+}
+
+/// What the index holds is missed although no walk has shown it, until the caller moves on.
+#[tokio::test]
+async fn what_the_index_holds_is_missed_although_no_walk_showed_it() {
+    let lib = Lib::new();
+    lib.put("S/1.cbz", b"one");
+    let b = lib.open().await;
+    let c1 = b.start_cursor().await.unwrap();
+    let held = |pid: &str, is_dir: bool| Held {
+        pid: pid.into(),
+        version: "v1".into(),
+        is_dir,
+    };
+    b.held(vec![
+        held("S", true),
+        held("S/new.mokuro", false),
+        held("Made", true),
+        held("Made/1.cbz", false),
+    ]);
+    let want = ["Made/1.cbz", "S/new.mokuro", "Made"];
+    let (items, _) = page(&b, &c1).await;
+    assert!(upserts(&items).is_empty(), "{items:?}");
+    assert_eq!(removals(&items), want);
+    // The page was lost on its way.
+    let (items, c2) = page(&b, &c1).await;
+    assert_eq!(removals(&items), want);
+    let (items, _) = page(&b, &c2).await;
+    assert!(items.is_empty(), "{items:?}");
+}
+
+/// A file Bunko wrote while a walk ran is not missed for that: it is once it is gone, also
+/// where that is before a walk has shown it.
+#[tokio::test]
+async fn what_came_during_a_walk_is_missed_once_it_is_gone() {
+    let lib = Lib::new();
+    lib.put("S/1.cbz", b"one");
+    let b = lib.open().await;
+    let c1 = b.start_cursor().await.unwrap();
+    let held = |pid: &str| Held {
+        pid: pid.into(),
+        version: "v1".into(),
+        is_dir: false,
+    };
+    b.held(vec![held("S/2.cbz"), held("S/gone.cbz")]);
+    let new = lib.abs("S/2.cbz");
+    b.after_next_walk(move || std::fs::write(new, b"two").unwrap());
+    let (items, c2) = page(&b, &c1).await;
+    assert_eq!(removals(&items), ["S/gone.cbz"]);
+    std::fs::remove_file(lib.abs("S/2.cbz")).unwrap();
+    let (items, _) = page(&b, &c2).await;
+    assert_eq!(removals(&items), ["S/2.cbz"]);
+}
+
+/// A folder Bunko deleted, put back before the next walk with every file as it was: the
+/// walk names it again, and nothing else.
+#[tokio::test]
+async fn a_deleted_folder_put_back_as_it_was_is_named_again() {
+    let lib = Lib::new();
+    let at = SystemTime::now() - Duration::from_secs(3600);
+    let put = |rel: &str| {
+        lib.put(rel, b"zip");
+        lib.stamp(rel, at);
+    };
+    for rel in ["S/v.cbz", "S/sub/w.cbz", "S 2/v.cbz"] {
+        put(rel);
+    }
+    let b = lib.open().await;
+    let c0 = b.start_cursor().await.unwrap();
+    b.trash("S", None).await.unwrap();
+    b.removed("S");
+    put("S/v.cbz");
+    put("S/sub/w.cbz");
+    let (items, c1) = page(&b, &c0).await;
+    let mut ups = upserts(&items);
+    ups.sort();
+    assert_eq!(ups, ["S", "S/sub", "S/sub/w.cbz", "S/v.cbz"]);
+    assert_eq!(removals(&items), Vec::<String>::new());
+    let (items, _) = page(&b, &c1).await;
+    assert!(items.is_empty(), "named once: {items:?}");
 }
 
 #[tokio::test]

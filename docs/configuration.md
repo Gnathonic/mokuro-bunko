@@ -327,7 +327,8 @@ Any other name is shown as it is, `Re:Zero 1` too.
   `X␛： 1`, not `X: 1`, which is refused (400).
 - A new file with a `:`, a `\`, a control character or a byte that is not UTF-8 in its name
   needs a storage that takes it. A WebDAV server is asked once, with five small files in a
-  folder of Bunko's own; OneDrive and a library folder on Windows take none of them. If the
+  folder of Bunko's own, and may take some of the four and not the others; OneDrive and a
+  library folder on Windows take none of them. If the
   storage does not take the name, a volume of that name can be read, moved and deleted, but
   gets no cover, and its OCR result cannot be saved: the OCR of the volume fails with that
   reason. It is tried again after pauses that grow to a week, or when you choose **Retry

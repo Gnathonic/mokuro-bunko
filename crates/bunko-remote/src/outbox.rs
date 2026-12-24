@@ -40,10 +40,18 @@
 //! destination folder was replaced by another folder of the same name (an opaque
 //! id changed) is a conflict, never an upload into the stranger's folder.
 //! Permanent deletes go through one helper, `discard_node`, which re-stats the
-//! node and trashes anything that is not a proven own version (D16).
+//! node and trashes anything that is not a proven own version (D16). Where the id is the
+//! path, a move or delete looks at it once more: something of the other kind, or the
+//! answer about another entry, is left alone.
 //!
 //! Retries back off exponentially with jitter (`Retry-After` honoured); attempts
-//! count only while the provider answers, the pause grows either way. A permanent error
+//! count only while the provider answers, the pause grows either way. While the storage is
+//! full the waiting writes are not tried at all, except as the governor's next probe; one
+//! it refused has stored nothing and is back at PREFLIGHT, where a delete cancels it. One
+//! in doubt for another reason is over with a delete of its file when the storage has
+//! nothing there. A delete of a folder on a provider whose ids are paths ends every write
+//! that waits below it, one in doubt too: a folder made again there has the same id. A
+//! permanent error
 //! (invalid name, too large, unsupported, fatal) ends a Sync op with its caller, who gets
 //! that error: its bytes go, and no conflict is noted unless only Bunko waited for it
 //! ([`unattended`]). A Deferred op is FAILED then: it keeps its bytes and records a
@@ -76,9 +84,10 @@ use crate::cache::{SMALL_MAX, now_ms};
 use crate::feed::EngineState;
 use crate::governor::{self, ApiClass};
 use crate::index::{IndexChange, ROOT_EID, RelPath};
-use crate::names::nfc;
+use crate::names::{answers_for, nfc};
 use crate::state::{ConflictRow, LedgerRow};
 use crate::store::{Core, Ver, berr_to_io};
+use crate::write::deferred_under;
 
 /// Decides whether Deferred ops may run (the lease fence, or a caller's gate).
 pub type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -260,7 +269,7 @@ pub(crate) struct Op {
     /// Not persisted: the files ([`Core::files_under`]) the folder this op removes for good
     /// showed when that was asked for. Another one that is there by now stops the delete.
     pub shown: Option<Arc<HashMap<String, String>>>,
-    /// Not persisted: this op removes a folder, else a file. Where the id is the path, the
+    /// Not persisted: this op removes or moves a folder, else a file. Where the id is the path, the
     /// other kind can have taken its place by the time it runs: that one is left alone.
     pub folder: bool,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
@@ -540,12 +549,15 @@ pub(crate) fn unseen_in(dir: &RelPath) -> io::Error {
     )
 }
 
-/// Why `rel` was not removed: it was asked for as the other kind.
-fn other_kind(rel: &RelPath, folder: bool) -> io::Error {
-    let now = if folder { "folder" } else { "file" };
-    conflict(format!(
-        "{rel}: this is a {now} by now, so it was not removed"
-    ))
+/// Why `rel` was neither removed nor moved: it was asked for as a folder (`asked`) or as a
+/// file, and this is what is there.
+fn other_there(rel: &RelPath, asked: bool, folder: bool) -> io::Error {
+    let now = match folder {
+        _ if asked == folder => "another one",
+        true => "a folder",
+        false => "a file",
+    };
+    conflict(format!("{rel}: this is {now} by now, so it was left alone"))
 }
 
 // ---- persistence ------------------------------------------------------------------
@@ -1000,12 +1012,18 @@ impl<B: Backend> Core<B> {
     /// the earlier OCR and Compiler ops in its folder (queue file v2 §6.6). The
     /// `series.json` rule leaves Status ops out: the queue file waits for it, so the
     /// two would otherwise wait for each other.
+    ///
+    /// Any op waits while the removal of the folder it writes into is held back (D19), and
+    /// none waits for such a one.
     fn deps_done(&self, op: &Op, ops: &BTreeMap<u64, Op>) -> bool {
         let others = || {
             ops.values().filter(move |o| {
                 o.id != op.id && o.durability == Durability::Deferred && o.state.live()
             })
         };
+        if self.feed.holds_back(&op.dest) {
+            return false;
+        }
         let name = last_name(&op.dest);
         match (&op.origin, name) {
             // INGEST_FACTS first (§9.4): no compile write before the adoption.
@@ -1017,10 +1035,13 @@ impl<B: Backend> Core<B> {
                     && !others().any(|o| {
                         !matches!(o.origin, Origin::Compiler | Origin::Status)
                             && under(&o.dest, &series)
+                            && !self.feed.holds_back(&o.dest)
                     })
             }
             (Origin::Compiler, "catalog.json") if op.dest.segments().len() == 1 => {
-                !others().any(|o| crate::submissions::is_series_json(&o.dest))
+                !others().any(|o| {
+                    crate::submissions::is_series_json(&o.dest) && !self.feed.holds_back(&o.dest)
+                })
             }
             (Origin::Status, _) if is_series_queue_op(op) => {
                 let series = parent_of(&op.dest);
@@ -1028,6 +1049,7 @@ impl<B: Backend> Core<B> {
                     o.id < op.id
                         && matches!(o.origin, Origin::Ocr { .. } | Origin::Compiler)
                         && under(&o.dest, &series)
+                        && !self.feed.holds_back(&o.dest)
                 })
             }
             _ => true,
@@ -1336,6 +1358,12 @@ impl<B: Backend> Core<B> {
                     // budget (queue file v2 §6.4).
                     self.series_queue_throttled();
                 }
+                if e == BErr::StorageFull && op.kind == OpKind::Put {
+                    // Nothing was stored: a delete of the file cancels the write, as one
+                    // that never left.
+                    op.state = OpState::Preflight;
+                    op.target_pid = None;
+                }
                 Some(self.retry(op, e.to_string(), after))
             }
             Class::Permanent => Some(self.give_up(op, berr_to_io(e))),
@@ -1382,15 +1410,26 @@ impl<B: Backend> Core<B> {
                 None
             }
             _ => {
-                if op.durability == Durability::Deferred {
-                    self.state.conflict_add(
-                        ConflictRow::LostWrite,
-                        &dest,
-                        current.as_ref().map(|n| n.pid.as_str()),
-                        &why,
-                    );
-                }
-                self.finish(op, OpState::Conflict);
+                // One conflict per path, and one op with it: the same result is made and
+                // lost again each time its job runs.
+                let noted = op.durability == Durability::Deferred
+                    && self
+                        .state
+                        .conflict_note(
+                            ConflictRow::LostWrite,
+                            &dest,
+                            current.as_ref().map(|n| n.pid.as_str()),
+                            &why,
+                        )
+                        .is_some_and(|(_, new)| !new);
+                self.finish(
+                    op,
+                    if noted {
+                        OpState::Discarded
+                    } else {
+                        OpState::Conflict
+                    },
+                );
                 Some(Step::Gave(conflict(format!("{dest}: {why}"))))
             }
         }
@@ -1460,10 +1499,11 @@ impl<B: Backend> Core<B> {
     /// content proof ([`StateDb::is_own_proven`](crate::state::StateDb::is_own_proven));
     /// anything else (a foreign file, a folder, a version a reader replaced since
     /// it was judged) goes to the provider trash, guarded by `if_cver` where the
-    /// provider has CAS. `Ok(true)`: deleted permanently.
+    /// provider has CAS. `folder`: it was asked for as one. `Ok(true)`: deleted permanently.
     pub(crate) async fn discard_node(
         &self,
         pid: &str,
+        folder: bool,
         permanent: bool,
         if_cver: Option<&str>,
     ) -> Result<bool, BErr> {
@@ -1471,8 +1511,8 @@ impl<B: Backend> Core<B> {
             match self.backend.stat(pid).await? {
                 None => return Err(BErr::NotFound),
                 Some(n) if n.trashed => return Ok(false),
-                // Asked for a file Bunko wrote: a folder has its path by now.
-                Some(n) if n.is_dir && self.caps.path_ids => {
+                // Asked for a file Bunko wrote: something else has its path by now.
+                Some(n) if self.caps().path_ids && (n.is_dir || !answers_for(&n.pid, pid)) => {
                     return Err(BErr::PreconditionFailed);
                 }
                 Some(n) if !n.is_dir && self.state.is_own_proven(pid, &n.cver) => {
@@ -1481,7 +1521,7 @@ impl<B: Backend> Core<B> {
                 }
                 Some(n) => {
                     tracing::info!(pid, "not Bunko's proven version: trashed, not deleted");
-                    let cas = (self.caps.cas_overwrite && !n.is_dir).then_some(n.cver);
+                    let cas = (self.caps().cas_overwrite && !n.is_dir).then_some(n.cver);
                     return self
                         .backend
                         .trash(pid, cas.as_deref().or(if_cver))
@@ -1490,7 +1530,38 @@ impl<B: Backend> Core<B> {
                 }
             }
         }
-        self.backend.trash(pid, if_cver).await.map(|_| false)
+        match folder {
+            true => self.backend.trash_folder(pid).await,
+            false => self.backend.trash(pid, if_cver).await,
+        }
+        .map(|_| false)
+    }
+
+    /// `rel` (`pid`, a folder or not) is in the storage as the index shows it, so a move of
+    /// it finds it. Asked before what has the destination is removed. The error is the one
+    /// the move would end with.
+    pub(crate) async fn still_there(
+        &self,
+        rel: &RelPath,
+        pid: &str,
+        folder: bool,
+    ) -> io::Result<()> {
+        let now = match self.backend.stat(pid).await {
+            Ok(n) => n.filter(|n| !n.trashed),
+            Err(BErr::NotFound) => None,
+            Err(e) => return Err(berr_to_io(e)),
+        };
+        let gone = match now {
+            None => conflict(format!("{rel}: it is gone from the storage")),
+            Some(n)
+                if self.caps().path_ids && (n.is_dir != folder || !answers_for(&n.pid, pid)) =>
+            {
+                other_there(rel, folder, n.is_dir)
+            }
+            Some(_) => return Ok(()),
+        };
+        self.feed.poll_now();
+        Err(gone)
     }
 
     /// Whether something would go with the folder `pid` that nobody was shown: the storage
@@ -1523,7 +1594,7 @@ impl<B: Backend> Core<B> {
                 at += 1;
             }
         }
-        if !bare && !self.caps.trash_is_final {
+        if !bare && !self.caps().trash_is_final {
             return Ok(false);
         }
         // What the answers about the folders above showed.
@@ -1538,6 +1609,16 @@ impl<B: Backend> Core<B> {
                         return Ok(true);
                     }
                     continue;
+                }
+                // A file has its place by now, or the server takes the name for another one.
+                Err(e) if self.caps().path_ids && matches!(classify(&e), Class::Permanent) => {
+                    match self.backend.stat(d).await? {
+                        Some(n) if !n.is_dir || !answers_for(&n.pid, d) => {
+                            self.feed.poll_now();
+                            return Ok(true);
+                        }
+                        _ => return Err(e),
+                    }
                 }
                 Err(e) => return Err(e),
             };
@@ -1644,7 +1725,7 @@ impl<B: Backend> Core<B> {
         // queued for (deleted and recreated while Bunko was down, say): never land
         // in a stranger's folder. Path-id providers cannot tell, and their pids
         // follow renames, so this holds for opaque ids only.
-        if !self.caps.path_ids
+        if !self.caps().path_ids
             && let Some(was) = &op.parent_pid
             && *was != parent
         {
@@ -1803,7 +1884,7 @@ impl<B: Backend> Core<B> {
         let sha = digest.sha256;
         let if_cver = target
             .as_ref()
-            .filter(|_| self.caps.cas_overwrite)
+            .filter(|_| self.caps().cas_overwrite)
             .map(|n| n.cver.clone());
         let to = match &target {
             None => UploadTarget::New {
@@ -1840,7 +1921,7 @@ impl<B: Backend> Core<B> {
                 let step = self.commit_put(op, node.clone(), &parent)?;
                 if let Some(old) = &target
                     && old.pid != node.pid
-                    && !self.caps.atomic_replace
+                    && !self.caps().atomic_replace
                 {
                     self.supersede(op, old).await;
                 }
@@ -1990,7 +2071,7 @@ impl<B: Backend> Core<B> {
         op.target_pid = Some(known.pid.clone());
         let _ = self.save_op(op);
         self.fail_at("UPLOADING")?;
-        let if_cver = self.caps.cas_overwrite.then(|| known.cver.clone());
+        let if_cver = self.caps().cas_overwrite.then(|| known.cver.clone());
         let mut ctx = OpCtx {
             op_id: op.op_id(),
             resume: None,
@@ -2037,7 +2118,7 @@ impl<B: Backend> Core<B> {
                     return Ok(Some(Some(self.corrupt_upload(op, node, false).await)));
                 }
                 let step = self.commit_put(op, node.clone(), parent)?;
-                if node.pid != known.pid && !self.caps.atomic_replace {
+                if node.pid != known.pid && !self.caps().atomic_replace {
                     self.supersede(op, &known).await;
                 }
                 Ok(Some(Some(step)))
@@ -2105,8 +2186,12 @@ impl<B: Backend> Core<B> {
         let rel = {
             let idx = self.index.lock();
             let r = idx.begin().and_then(|tx| {
-                let ch =
-                    idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
+                let ch = idx.upsert(
+                    &tx,
+                    &node,
+                    idx.generation(),
+                    self.caps().mtime_granularity_ns,
+                )?;
                 tx.commit()?;
                 Ok(ch)
             });
@@ -2171,7 +2256,7 @@ impl<B: Backend> Core<B> {
         // An upgrade swap always trashes (D4); otherwise only a proven own version
         // is deleted permanently (D16, decided by `discard_node`).
         match self
-            .discard_node(&old.pid, op.origin != Origin::Upgrade, None)
+            .discard_node(&old.pid, false, op.origin != Origin::Upgrade, None)
             .await
         {
             Ok(_) => {
@@ -2273,8 +2358,17 @@ impl<B: Backend> Core<B> {
             let idx = self.index.lock();
             idx.begin()
                 .and_then(|tx| {
-                    let ch =
-                        idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
+                    if own && self.caps().path_ids {
+                        // It is empty: what the index still knows below its path was in an
+                        // earlier folder.
+                        idx.forget_below(&tx, &node.pid)?;
+                    }
+                    let ch = idx.upsert(
+                        &tx,
+                        &node,
+                        idx.generation(),
+                        self.caps().mtime_granularity_ns,
+                    )?;
                     tx.commit()?;
                     Ok(ch)
                 })
@@ -2316,6 +2410,16 @@ impl<B: Backend> Core<B> {
                 .on_conflict(op, "the source is gone".into(), None)
                 .await);
         };
+        // Asked again, as for a delete.
+        if self.caps().path_ids {
+            match self.backend.stat(&pid).await {
+                Ok(Some(n)) if n.is_dir != op.folder || !answers_for(&n.pid, &pid) => {
+                    return Ok(Some(self.leave_other(op, &src, n.is_dir)));
+                }
+                Ok(_) | Err(BErr::NotFound) => {}
+                Err(e) => return Ok(self.on_error(op, e, None).await),
+            }
+        }
         op.state = OpState::Uploading;
         op.parent_pid = Some(parent.clone());
         let _ = self.save_op(op);
@@ -2324,7 +2428,17 @@ impl<B: Backend> Core<B> {
             (node.parent.as_deref() != Some(parent.as_str())).then_some(parent.as_str());
         let new_name = (nfc(&node.name_raw) != name).then_some(name.as_str());
         let window = self.commit_window().await;
-        match self.backend.update(&pid, new_parent, new_name, None).await {
+        // The feed can have had the gate until now.
+        let now = self.index.lock().node(&pid);
+        if self.caps().path_ids && now.is_some_and(|n| n.is_dir != op.folder) {
+            drop(window);
+            return Ok(Some(self.leave_other(op, &src, !op.folder)));
+        }
+        let moved = match op.folder {
+            true => self.backend.update_folder(&pid, new_parent, new_name).await,
+            false => self.backend.update(&pid, new_parent, new_name, None).await,
+        };
+        match moved {
             Ok(n) => {
                 self.fail_at("uploaded")?;
                 let step = self.commit_move(op, &src, &pid, n).map(Some);
@@ -2333,6 +2447,9 @@ impl<B: Backend> Core<B> {
             }
             Err(e) => {
                 drop(window);
+                if matches!(e, BErr::PreconditionFailed | BErr::NameConflict) {
+                    self.feed.poll_now(); // something else is there than the index shows
+                }
                 Ok(self.on_error(op, e, None).await)
             }
         }
@@ -2353,9 +2470,10 @@ impl<B: Backend> Core<B> {
             self.feed.own_write(&node.pid, node.is_dir);
         }
         let name = nfc(&node.name_raw);
-        let rebased = self.caps.path_ids && node.pid != old_pid;
+        let rebased = self.caps().path_ids && node.pid != old_pid;
         if rebased {
             let _ = self.state.ledger_rebase(old_pid, &node.pid);
+            self.backend.removed(old_pid);
         }
         if self.state.ledger_rows(old_pid).is_empty() {
             let _ = self.state.ledger_put(&LedgerRow {
@@ -2380,8 +2498,12 @@ impl<B: Backend> Core<B> {
                 if rebased {
                     idx.rebase_pids(&tx, old_pid, &node.pid)?;
                 }
-                let ch =
-                    idx.upsert(&tx, &node, idx.generation(), self.caps.mtime_granularity_ns)?;
+                let ch = idx.upsert(
+                    &tx,
+                    &node,
+                    idx.generation(),
+                    self.caps().mtime_granularity_ns,
+                )?;
                 tx.commit()?;
                 Ok(ch)
             });
@@ -2447,8 +2569,10 @@ impl<B: Backend> Core<B> {
         let node = self.index.lock().node(&pid);
         if op.state == OpState::Uploading {
             match self.backend.stat(&pid).await {
-                Ok(None) => return self.commit_trash(op, &pid, node).map(Some),
-                Ok(Some(n)) if n.trashed => return self.commit_trash(op, &pid, node).map(Some),
+                Ok(None) => return self.trashed(op, &pid, node, None).await.map(Some),
+                Ok(Some(n)) if n.trashed => {
+                    return self.trashed(op, &pid, node, None).await.map(Some);
+                }
                 _ if op.reconcile_only => {
                     self.finish(op, OpState::Discarded);
                     return Ok(Some(Step::Done(Published::default())));
@@ -2460,17 +2584,20 @@ impl<B: Backend> Core<B> {
         // be gone by now, and another one have its path, also one of the other kind, which
         // the feed can have brought into the index by then.
         let kind = match &node {
-            Some(n) if !self.caps.path_ids || n.is_dir && self.caps.trash_is_final => {
+            Some(n) if !self.caps().path_ids || n.is_dir && self.caps().trash_is_final => {
                 Some(n.is_dir)
             }
             _ => match self.backend.stat(&pid).await {
+                Ok(Some(n)) if self.caps().path_ids && !answers_for(&n.pid, &pid) => {
+                    return Ok(Some(self.leave_other(op, &op.dest.clone(), n.is_dir)));
+                }
                 Ok(n) => n.filter(|n| !n.trashed).map(|n| n.is_dir),
                 Err(BErr::NotFound) => None,
                 Err(e) => return Ok(self.on_error(op, e, None).await),
             },
         };
-        if self.caps.path_ids && kind.is_some_and(|folder| folder != op.folder) {
-            return Ok(Some(self.leave_other_kind(op)));
+        if self.caps().path_ids && kind.is_some_and(|folder| folder != op.folder) {
+            return Ok(Some(self.leave_other(op, &op.dest.clone(), !op.folder)));
         }
         let folder = kind == Some(true);
         if folder {
@@ -2492,24 +2619,22 @@ impl<B: Backend> Core<B> {
         self.fail_at("UPLOADING")?;
         let if_cver = node
             .as_ref()
-            .filter(|n| self.caps.cas_overwrite && !n.is_dir)
+            .filter(|n| self.caps().cas_overwrite && !n.is_dir)
             .map(|n| n.cver.clone());
         let window = self.commit_window().await;
         // The feed can have had the gate until now.
         let now = self.index.lock().node(&pid);
-        if self.caps.path_ids && now.is_some_and(|n| n.is_dir != op.folder) {
+        if self.caps().path_ids && now.is_some_and(|n| n.is_dir != op.folder) {
             drop(window);
-            return Ok(Some(self.leave_other_kind(op)));
+            return Ok(Some(self.leave_other(op, &op.dest.clone(), !op.folder)));
         }
         let r = self
-            .discard_node(&pid, op.kind == OpKind::Delete, if_cver.as_deref())
+            .discard_node(&pid, folder, op.kind == OpKind::Delete, if_cver.as_deref())
             .await;
         match r {
             Ok(_) | Err(BErr::NotFound) => {
                 self.fail_at("uploaded")?;
-                let step = self.commit_trash(op, &pid, node).map(Some);
-                drop(window);
-                step
+                self.trashed(op, &pid, node, Some(window)).await.map(Some)
             }
             Err(e) => {
                 drop(window);
@@ -2521,11 +2646,29 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    /// The delete `op` found the other kind at its path: nothing goes.
-    fn leave_other_kind(&self, op: &mut Op) -> Step {
+    /// The delete or move `op` found something else (`folder`: a folder) at `rel` than it
+    /// was asked for: nothing happens to it.
+    fn leave_other(&self, op: &mut Op, rel: &RelPath, folder: bool) -> Step {
         self.finish(op, OpState::Discarded);
         self.feed.poll_now();
-        Step::Gave(other_kind(&op.dest, !op.folder))
+        Step::Gave(other_there(rel, op.folder, folder))
+    }
+
+    /// The delete `op` is done. The feed can have listed a file while a write of it still
+    /// waited: that one goes with it.
+    async fn trashed(
+        &self,
+        op: &mut Op,
+        pid: &str,
+        node: Option<RNode>,
+        window: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    ) -> Result<Step, Crash> {
+        let step = self.commit_trash(op, pid, node)?;
+        drop(window);
+        if !op.folder && op.group.is_none() {
+            self.end_unlanded(&op.dest, op.id).await;
+        }
+        Ok(step)
     }
 
     pub(crate) fn commit_trash(
@@ -2552,6 +2695,10 @@ impl<B: Backend> Core<B> {
         } else {
             let _ = self.state.ledger_trash(pid);
         }
+        if self.caps().path_ids {
+            let _ = self.state.ledger_forget_below(pid);
+            self.backend.removed(pid);
+        }
         let (changes, standing) = {
             let idx = self.index.lock();
             let r = idx.begin().and_then(|tx| {
@@ -2571,15 +2718,90 @@ impl<B: Backend> Core<B> {
             // shadowed copy, or the feed got there first) nothing.
             self.emit_changes(&changes);
         } else {
+            if is_dir {
+                self.feed.folder_removed(&op.dest);
+            }
             (self.emit)(WatchEvent::Removed {
                 path: self.abs(&op.dest),
                 is_dir,
             });
+            if self.caps().path_ids && op.group.is_none() && (is_dir || op.folder) {
+                self.end_writes_under(&op.dest);
+            }
         }
         op.state = OpState::Committed;
         self.drop_op(op, true);
         self.fail_at("COMMITTED")?;
         Ok(Step::Done(Published::default()))
+    }
+
+    /// The folder `dir` is gone, and the next one made at its path has its id: a Deferred
+    /// write that still waits below it (its last try may have sent something) is over, so
+    /// that it never lands in that one. Under the op lock (`exec`): none of them runs.
+    fn end_writes_under(&self, dir: &RelPath) {
+        let ended: Vec<Op> = {
+            let mut ops = self.ops.lock();
+            let ids: Vec<u64> = ops
+                .values()
+                .filter(|o| deferred_under(o, dir) && o.state.live())
+                .map(|o| o.id)
+                .collect();
+            ids.iter().filter_map(|id| ops.remove(id)).collect()
+        };
+        for o in ended {
+            self.deleted_unsent(o, dir);
+        }
+    }
+
+    /// The file `rel` was deleted while Deferred writes of it (older than the op `before`)
+    /// wait for another try, the last one's outcome in doubt. With nothing at `rel` in the
+    /// storage they are over, so that none lands there afterwards. One that landed, or that
+    /// nobody can ask about now, is settled at its next run. Under the op lock (`exec`):
+    /// none of them runs.
+    pub(crate) async fn end_unlanded(&self, rel: &RelPath, before: u64) {
+        let mut over: Vec<Op> = {
+            let ops = self.ops.lock();
+            let sent = |o: &&Op| {
+                o.id < before
+                    && o.durability == Durability::Deferred
+                    && o.group.is_none()
+                    && o.state == OpState::Uploading
+            };
+            ops.values().filter(sent).cloned().collect()
+        };
+        over.retain(|o| self.current_dest(o) == *rel);
+        if over.is_empty() {
+            return;
+        }
+        let Some(parent) = self.parent_pid_of(rel) else {
+            return;
+        };
+        match self.backend.find_named(&parent, last_name(rel)).await {
+            Ok((found, _)) if found.is_empty() => {}
+            Err(BErr::NotFound) => {}
+            _ => return,
+        }
+        for o in over {
+            let op = self.ops.lock().remove(&o.id);
+            if let Some(op) = op {
+                self.deleted_unsent(op, rel);
+            }
+        }
+    }
+
+    /// End the Deferred write `op` (out of the op map already): its destination went with
+    /// a delete of `rel`. Deleting the pending file itself is intended; anything under a
+    /// deleted folder is a lost write.
+    pub(crate) fn deleted_unsent(&self, mut op: Op, rel: &RelPath) {
+        if op.dest != *rel {
+            self.state.conflict_add(
+                ConflictRow::LostWrite,
+                &op.dest.to_string(),
+                None,
+                "its destination was deleted before it was uploaded",
+            );
+        }
+        self.finish(&mut op, OpState::Superseded);
     }
 
     // ---- the worker -----------------------------------------------------------------
@@ -2625,9 +2847,15 @@ impl<B: Backend> Core<B> {
 
     /// The next op the worker may run, by `seq`; live Deferred ops that must wait
     /// are marked HELD on the way.
+    ///
+    /// While the storage is full a write is taken only as its next probe, so that the
+    /// waiting ones ask nothing between two probes. The one tried longest ago goes first: a
+    /// file too large for what is left does not keep back the others.
     fn next_ready(&self) -> Result<Option<u64>, Crash> {
         let now = now_ms();
         let gate = self.gate_open();
+        let full = self.gov.storage_probe_due();
+        let mut probe: Option<(i64, u64)> = None;
         let mut hold = Vec::new();
         let mut ops = self.ops.lock();
         let pick = {
@@ -2655,14 +2883,19 @@ impl<B: Backend> Core<B> {
                     continue;
                 }
                 if gate && self.deps_done(o, &ops) {
-                    if o.next_at <= now {
-                        pick = pick.or(Some(o.id));
+                    match full {
+                        _ if o.next_at > now => {}
+                        None => pick = pick.or(Some(o.id)),
+                        Some(true) if probe.is_none_or(|p| (o.next_at, o.id) < p) => {
+                            probe = Some((o.next_at, o.id));
+                        }
+                        Some(_) => {}
                     }
                 } else if o.state == OpState::Staged {
                     hold.push(o.id);
                 }
             }
-            pick
+            pick.or(probe.map(|(_, id)| id))
         };
         // Under the lock: a newer write may supersede (and drop) these ops the
         // moment it is released, and a HELD row written after that would bring a

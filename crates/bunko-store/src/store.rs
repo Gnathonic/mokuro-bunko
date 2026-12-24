@@ -252,6 +252,12 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn takes_name(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
+    /// Does the storage still have what is listed at `p`? Asked before something is removed
+    /// to make room for it (a MOVE of a folder over another). `Err` is the error the move
+    /// of `p` would fail with. Default: yes.
+    fn still_there(&self, _p: &Path) -> io::Result<()> {
+        Ok(())
+    }
     /// Is there room to take in a `len`-byte write at `p` now (a remote store's
     /// free-space floor)? `Err` is the error its publish would fail with (507), so a
     /// client that states its length hears it before it sends the body. Default: yes.

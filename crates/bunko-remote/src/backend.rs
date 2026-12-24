@@ -286,9 +286,29 @@ pub enum BErr {
     Fatal(String),
 }
 
+/// A node as the index holds it ([`Backend::held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub pid: Pid,
+    pub version: String,
+    pub is_dir: bool,
+}
+
+impl BErr {
+    /// It passes by itself: the provider is away, or wants a pause.
+    pub fn passes(&self) -> bool {
+        matches!(
+            self,
+            BErr::Transient(_) | BErr::Throttled(_) | BErr::TransferQuota(_) | BErr::DailyLimit(_)
+        )
+    }
+}
+
 /// A cloud provider. Ranges are HTTP-style: `(first, Some(last))` with `last`
 /// inclusive, or `(first, None)` to the end.
 pub trait Backend: Send + Sync + 'static {
+    /// What the provider can do. A driver that has to ask (WebDAV) gives the least there
+    /// is until the provider has answered; the CAS, pin and replace flags change then.
     fn caps(&self) -> BackendCaps;
     /// The governor's limits for this provider (§5.11 Defaults).
     fn limits(&self) -> crate::governor::Limits {
@@ -335,12 +355,23 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
     ) -> impl Future<Output = Result<(Vec<RNode>, ServerTime), BErr>> + Send;
     fn changes(&self, c: &Cursor) -> impl Future<Output = Result<ChangePage, BErr>> + Send;
+    /// Nodes the index holds, told by the feed of a path-id provider before it asks for
+    /// changes: all of them after a start or a full listing, then what Bunko wrote. A
+    /// driver that compares listings reports the removal of these too, although no listing
+    /// may have shown them. The same node may be told again. By default a driver has no use
+    /// for it.
+    fn held(&self, _nodes: Vec<Held>) {}
     /// Push backends: return when the feed has moved past `c`, or after `max`.
     fn wait_change(
         &self,
         c: &Cursor,
         max: Duration,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
+    /// Bunko removed `pid` or moved it away: its index knows nothing at or below it any
+    /// more. The next change page names what is there by then, also what looks as it did
+    /// before: needed from a driver that finds changes by comparing two listings. A
+    /// provider's own feed names it as it is.
+    fn removed(&self, _pid: &str) {}
     fn stat(&self, pid: &str) -> impl Future<Output = Result<Option<RNode>, BErr>> + Send;
     fn read(
         &self,
@@ -396,7 +427,8 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
         op: &OpCtx,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
-    /// Move and/or rename.
+    /// Move and/or rename. For a folder ask [`Backend::update_folder`], as with
+    /// [`Backend::trash`].
     fn update(
         &self,
         pid: &str,
@@ -404,6 +436,15 @@ pub trait Backend: Send + Sync + 'static {
         name: Option<&str>,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
+    /// [`Backend::update`] for what the caller was asked to move as a folder.
+    fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> impl Future<Output = Result<RNode, BErr>> + Send {
+        async move { self.update(pid, parent, name, None).await }
+    }
     /// Server-side copy; `Unsupported` where the provider has none.
     fn copy(
         &self,
@@ -411,13 +452,19 @@ pub trait Backend: Send + Sync + 'static {
         parent: &str,
         name: &str,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
-    /// Move to the provider's trash (D16).
+    /// Move to the provider's trash (D16). For a folder ask [`Backend::trash_folder`]: where
+    /// the id is the path, a folder can have taken the place of the file `pid` by now, and
+    /// this never asks a server a second time for one it refused.
     fn trash(
         &self,
         pid: &str,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
-    /// Permanent delete: Bunko's own ledger versions only (D16).
+    /// [`Backend::trash`] for what the caller was asked to remove as a folder.
+    fn trash_folder(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send {
+        async move { self.trash(pid, None).await }
+    }
+    /// Permanent delete of a file: Bunko's own ledger versions only (D16).
     fn delete_permanent(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send;
     fn quota(&self) -> impl Future<Output = Result<Option<bunko_store::Capacity>, BErr>> + Send;
 }
