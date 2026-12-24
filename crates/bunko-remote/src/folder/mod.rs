@@ -1755,8 +1755,8 @@ impl FolderBackend {
         }
         let memo_dir = state_dir.clone();
         let (memo, held) = bunko_core::mem::spawn_blocking(move || {
-            let held = snap::load(&memo_dir)
-                .is_some_and(|s| s.held.unwrap_or_else(|| s.holds_something()));
+            let held =
+                snap::load(&memo_dir).is_some_and(|s| s.held.unwrap_or_else(|| s.held(true)));
             (memo::Memo::open(&memo_dir), held)
         })
         .await

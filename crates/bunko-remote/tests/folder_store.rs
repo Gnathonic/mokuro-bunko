@@ -353,10 +353,10 @@ fn a_library_folder_that_becomes_empty_is_left_alone() {
 }
 
 /// The folder itself goes for a moment, as one a system makes and removes with the share, and
-/// is there and empty then: still away, also after a restart in between.
+/// is there and empty then: still away, also after a restart or an update in between.
 #[test]
 fn a_library_folder_that_is_gone_and_then_empty_is_left_alone() {
-    for restart in [false, true] {
+    for (restart, by_beta3) in [(false, false), (true, false), (true, true)] {
         let mut t = T::with(
             &[("S/Vol 1.cbz", b"zip"), ("T/Vol 1.cbz", b"zip")],
             lease_quick,
@@ -368,15 +368,28 @@ fn a_library_folder_that_is_gone_and_then_empty_is_left_alone() {
         t.look();
         if restart {
             t.stop();
+            if by_beta3 {
+                // What an earlier version left: it does not say whether the folder held files.
+                let at = bunko_remote::folder::snapshot_path(&t.state_dir());
+                let mut snap: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+                assert!(snap["next"]["entries"].as_object().unwrap().is_empty());
+                assert!(snap.as_object_mut().unwrap().remove("held").is_some());
+                std::fs::write(&at, snap.to_string()).unwrap();
+            }
             t.open();
         }
         std::fs::create_dir(&t.lib).unwrap();
         for _ in 0..4 {
             t.look();
         }
-        assert_eq!(std::fs::read_dir(&t.lib).unwrap().count(), 0, "{restart}");
+        assert_eq!(
+            std::fs::read_dir(&t.lib).unwrap().count(),
+            0,
+            "{restart} {by_beta3}"
+        );
         for rel in ["S/Vol 1.cbz", "T/Vol 1.cbz"] {
-            assert!(fs::exists(t.abs(rel)), "{restart}: {rel}");
+            assert!(fs::exists(t.abs(rel)), "{restart} {by_beta3}: {rel}");
         }
         move_all(&aside, &t.lib);
         // Bunko may hold back the removals it saw until its next full listing.
@@ -386,7 +399,11 @@ fn a_library_folder_that_is_gone_and_then_empty_is_left_alone() {
         });
         t.look();
         for rel in ["S/Vol 1.cbz", "T/Vol 1.cbz"] {
-            assert_eq!(fs::read(t.abs(rel)).unwrap(), b"zip", "{restart}: {rel}");
+            assert_eq!(
+                fs::read(t.abs(rel)).unwrap(),
+                b"zip",
+                "{restart} {by_beta3}: {rel}"
+            );
         }
     }
 }

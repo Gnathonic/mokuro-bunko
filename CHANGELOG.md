@@ -393,8 +393,9 @@
   `COPY` or `MKCOL` waits up to five seconds for a write to the same file or folder and is
   then answered by what is there. When that write takes longer, or a volume or another file
   was uploaded or replaced meanwhile that the request would remove, the answer is 423 as
-  before and nothing is changed. The text, cover and corrections of a volume go with it. A
-  `COPY` of a folder keeps other writes out of its destination until it is done.
+  before and nothing is changed. The text and cover of a volume, and its corrections when
+  the volume goes, are deleted also when they are newer. A `COPY` of a folder keeps other
+  writes out of its destination until it is done.
 - **A folder is not copied or moved onto a folder it is in** (403).
 - **When a volume is deleted while its OCR result is being saved, that result is not
   kept,** also when another volume has the name by then.
