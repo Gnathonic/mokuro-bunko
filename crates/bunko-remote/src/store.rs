@@ -1861,6 +1861,11 @@ impl<B: Backend> RemoteStore<B> {
     /// The bytes of a small file version and their sha256: the blob cache, else one
     /// pinned read (provider hash verified) that fills it.
     pub(crate) fn small_bytes(&self, v: &Ver) -> io::Result<(Vec<u8>, [u8; 32])> {
+        self.small_version(v).map_err(berr_to_io)
+    }
+
+    /// [`Self::small_bytes`] with the provider's own error.
+    pub(crate) fn small_version(&self, v: &Ver) -> Result<(Vec<u8>, [u8; 32]), BErr> {
         let cached = |s: &Self| {
             let sha = s.core.blobs.lookup(&v.pid, &v.cver)?;
             s.core.blobs.read(&sha).map(|d| (d, sha))
@@ -1872,12 +1877,10 @@ impl<B: Backend> RemoteStore<B> {
         if let Some(hit) = cached(self) {
             return Ok(hit);
         }
-        let data = self
-            .block_on("open", self.core.read_pinned(v, None))
-            .map_err(berr_to_io)?;
+        let data = self.block_on("open", self.core.read_pinned(v, None))?;
         let mut h = Hasher::new(v.hash.as_ref().map(|x| x.0));
         h.update(&data);
-        let sha = h.finish(v.hash.as_ref()).map_err(berr_to_io)?;
+        let sha = h.finish(v.hash.as_ref())?;
         if let Err(e) = self.core.blobs.insert(&v.pid, &v.cver, &data, sha) {
             tracing::warn!("blob cache insert: {e}");
         }

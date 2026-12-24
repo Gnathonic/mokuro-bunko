@@ -1451,6 +1451,32 @@ fn a_queue_file_in_each_spelling_ends_as_one() {
     }
 }
 
+/// The same when Bunko starts again before the merge.
+#[test]
+fn a_queue_file_in_each_spelling_ends_as_one_after_a_restart() {
+    for (name, fake) in two_spellings() {
+        let mut t = T::a_file_in_each_spelling(fake, name);
+        t.stop();
+        t.start();
+        t.connect();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+        // Then the sink writes on in it.
+        t.src.set(|s| {
+            let vols = vec![("Vol 1", queued(None)), ("Vol 3", queued(None))];
+            put_series(s, "Kingdom", vols)
+        });
+        wait_until(&format!("{name}: Vol 3 in the file"), || {
+            t.file("Kingdom")
+                .is_some_and(|k| k["vols"].get("Vol 3").is_some())
+        });
+        t.idle();
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["done"].get("Vol 2").is_some(), "{name}: {k}");
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+    }
+}
+
 /// The losing spelling has the only queue file: it moves in and stays the sink's own.
 #[test]
 fn the_only_queue_file_moves_in_with_the_volumes() {

@@ -382,7 +382,7 @@ This fixes finding 1 (the cloud copy was rewritten on every floor tick because `
 - the index, compiler, OCR walk and cover loop;
 - the orphan sweep. A folder that holds only it (with or without `series.json`) counts as empty.
 
-A duplicate-folder merge trashes the loser's copy, because the file can be regenerated; this is not keep-both. A case merge leaves one copy in the winner, the one a reader would trust: this Bunko's, about this series, with the highest `rev`; the loser's goes to the provider trash once that one is there, and a write that lands meanwhile stays. The feed treats this sink's own commits as its own writes.
+A duplicate-folder merge trashes the loser's copy, because the file can be regenerated; this is not keep-both. A case merge leaves one copy in the winner, the one a reader would trust: this Bunko's, about this series, with the highest `rev` (one that cannot be read for good counts as one no reader trusts, and one that only the loser has moves in unread); the loser's goes to the provider trash once that one is there, and a write that lands meanwhile stays. The feed treats this sink's own commits as its own writes.
 
 **Status fast path** (`drive_put`, separate PR B3):
 - When the index has a `winner_pid` for the destination and that node's parent equals the destination parent, skip `find_named` and the `same_content` probe, and upload `Replace{pid, if_cver when cas_overwrite}`.

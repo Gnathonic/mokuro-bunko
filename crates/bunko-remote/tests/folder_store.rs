@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use bunko_remote::folder::{FolderBackend, FolderConfig};
 use bunko_remote::series_queue::{SeriesQueueSource, SnapshotFuture};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker};
+#[cfg(target_os = "linux")]
+use bunko_remote::{CaseMergePolicy, MergeChoice};
 use bunko_remote::{RemoteStore, RemoteStoreConfig};
 use bunko_store::{Durability, LibraryStore, Mode, MountGuard, Origin, WriteIntent, fs};
 use tempfile::TempDir;
@@ -491,4 +493,53 @@ fn an_own_delete_stays_deleted_when_a_walk_from_before_it_applies() {
     t.s().feed().set_page_hook(None);
     assert!(!fs::exists(t.abs("S/v.cbz")));
     assert!(fs::exists(t.abs("S/keep.cbz")));
+}
+
+/// A queue file Bunko may not read, in the losing one of two spellings of a series: the
+/// volumes and the file move in, and the folder goes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queue_file_without_read_permission_does_not_hold_a_merge_back() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Merge;
+    impl CaseMergePolicy for Merge {
+        fn prefer_main(&self, _: &std::path::Path, _: &std::path::Path) -> MergeChoice {
+            MergeChoice::Block
+        }
+    }
+    const FILE: &str = ".mokuro-series-queue.json";
+    for in_both in [false, true] {
+        let file = format!("kingdom/{FILE}");
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("Kingdom/Vol 1.cbz", b"one"),
+            ("kingdom/Vol 2.cbz", b"two"),
+            (&file, b"{}"),
+        ];
+        let other = format!("Kingdom/{FILE}");
+        if in_both {
+            files.push((&other, b"{\"v\":2}"));
+        }
+        let t = T::with(&files, |c| {
+            c.quiet = Duration::from_millis(100);
+            c.merge_interval = Duration::from_millis(50);
+        });
+        let none = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(t.disk(&file), none).unwrap();
+        t.s().set_case_merge_policy(Arc::new(Merge));
+        // Either spelling may be the winner here.
+        let there = |rel: &str| t.disk(rel).exists();
+        wait_until("one folder", || there("Kingdom") != there("kingdom"));
+        let one = if there("Kingdom") {
+            "Kingdom"
+        } else {
+            "kingdom"
+        };
+        for name in ["Vol 1.cbz", "Vol 2.cbz", FILE] {
+            assert!(there(&format!("{one}/{name}")), "{in_both}: {name}");
+        }
+        wait_until("the merge to end", || {
+            !t.s().merge_busy(&t.abs(&format!("{one}/Vol 1.cbz")))
+        });
+        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    }
 }

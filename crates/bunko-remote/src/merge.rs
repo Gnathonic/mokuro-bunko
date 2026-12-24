@@ -2600,23 +2600,33 @@ impl<B: Backend> RemoteStore<B> {
         Ok(())
     }
 
-    /// How a queue file counts for the series folder `dir`: `None` for one no reader goes by
-    /// (another Bunko's, another series', or none at all), else its revision. Of the files
-    /// this Bunko wrote for a series, the last one says all there is to say.
-    fn queue_file_rev(&self, n: &RNode, dir: &RelPath) -> Result<Option<u64>, Defer> {
+    /// The queue file `n` as a reader of the series folder `dir` takes it: its revision and
+    /// its bytes, or `None` for one no reader goes by (another Bunko's, another series', or
+    /// one that does not parse or that the storage does not give out). Of the files this
+    /// Bunko wrote for a series, the last one says all there is to say. An error is one that
+    /// may pass.
+    fn queue_file_of(&self, n: &RNode, dir: &RelPath) -> Result<Option<(u64, Vec<u8>)>, Defer> {
         if n.is_dir || n.size > SMALL_MAX {
             return Ok(None);
         }
-        let body: serde_json::Value =
-            serde_json::from_slice(&self.bytes_of(n)?).unwrap_or_default();
+        let bytes = match self.small_version(&ver(n)) {
+            Ok((bytes, _)) => bytes,
+            Err(e) if retryable(&e) => return Err(defer(e)),
+            Err(e) => {
+                tracing::info!(%dir, "case merge: the queue file there cannot be read: {e}");
+                return Ok(None);
+            }
+        };
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         let ours = body["instance_id"].as_str() == Some(&self.core.instance_id)
             && body["series"].as_str().map(fold) == Some(fold(last_name(dir)));
-        Ok(body["rev"].as_u64().filter(|_| ours))
+        let rev = body["rev"].as_u64().filter(|_| ours);
+        Ok(rev.map(|r| (r, bytes)))
     }
 
     /// The OCR queue file of a series, in both folders: they never block each other, as
     /// Bunko writes them. The one readers go by stays, in the winner; the loser's goes to the
-    /// trash once it does. One that only the loser has moves in.
+    /// trash once it does. One that only the loser has moves in, unread.
     #[allow(clippy::too_many_arguments)]
     fn pair_queue_files(
         &self,
@@ -2633,41 +2643,44 @@ impl<B: Backend> RemoteStore<B> {
             // one that is not its own.
             return Ok(());
         }
-        let best =
-            |files: &[Named], dir: &RelPath| -> Result<Option<(Option<u64>, Named)>, Defer> {
-                let mut best: Option<(Option<u64>, Named)> = None;
-                for f in files {
-                    let rev = self.queue_file_rev(&f.node, dir)?;
-                    if best.as_ref().is_none_or(|(b, _)| rev > *b) {
-                        best = Some((rev, f.clone()));
-                    }
-                }
-                Ok(best)
-            };
-        let Some((l_rev, lf)) = best(lg, l)? else {
-            return Ok(());
-        };
-        let Some(lrel) = l.join(lf.name.clone()) else {
-            return Ok(());
-        };
-        let Some((w_rev, wf)) = best(wg, w)? else {
+        if wg.is_empty() {
             // Another copy in the loser waits for the next pass.
-            if let Some(dest) = w.join(lf.name.clone()) {
+            if let Some(lf) = lg.first()
+                && let (Some(lrel), Some(dest)) = (l.join(lf.name.clone()), w.join(lf.name.clone()))
+            {
                 plan.steps
                     .push(Planned::mv(&vg, &lf.node, lrel, dest, target));
             }
+            return Ok(());
+        }
+        type Best = Option<(Option<(u64, Vec<u8>)>, Named)>;
+        let rev = |f: &Option<(u64, Vec<u8>)>| f.as_ref().map(|(rev, _)| *rev);
+        let best = |files: &[Named], dir: &RelPath| -> Result<Best, Defer> {
+            let mut best: Best = None;
+            for f in files {
+                let file = self.queue_file_of(&f.node, dir)?;
+                if best.as_ref().is_none_or(|(b, _)| rev(&file) > rev(b)) {
+                    best = Some((file, f.clone()));
+                }
+            }
+            Ok(best)
+        };
+        let (Some((l_file, lf)), Some((w_file, wf))) = (best(lg, l)?, best(wg, w)?) else {
+            return Ok(());
+        };
+        let Some(lrel) = l.join(lf.name.clone()) else {
             return Ok(());
         };
         let Some(wrel) = w.join(wf.name.clone()) else {
             return Ok(());
         };
         let mut stay = Stay::of(&wf.node, &wrel);
-        if l_rev > w_rev {
+        if rev(&l_file) > rev(&w_file) {
             // The version to rely on is the one the replace makes.
             stay.cver = None;
             plan.steps.push(Planned {
                 kind: StepKind::Replace,
-                bytes: Some(self.bytes_of(&lf.node)?),
+                bytes: l_file.map(|(_, bytes)| bytes),
                 ..Planned::mv(&vg, &wf.node, lrel, wrel, target)
             });
         }
@@ -3462,6 +3475,15 @@ impl<B: Backend> RemoteStore<B> {
             self.core.drop_op(op, false);
             return Ok(StepEnd::Done);
         }
+        match self.landed_beside(op, &pid) {
+            Ok(Some(n)) => return self.replaced(gid, op, &src, &pid, n, hooks),
+            Ok(None) => {}
+            Err(e) => {
+                op.last_error = Some(e.to_string());
+                let _ = self.core.save_op(op);
+                return Ok(StepEnd::Pause);
+            }
+        }
         let current = match self.stat(&pid) {
             Ok(Some(n)) if !n.trashed => n,
             Ok(_) | Err(BErr::NotFound) => {
@@ -3564,6 +3586,31 @@ impl<B: Backend> RemoteStore<B> {
                 Ok(StepEnd::Done)
             }
         }
+    }
+
+    /// The node an interrupted replace of `old` made, where a replace makes a new one: a
+    /// file of that name, proven to be what was sent. An error is one that may pass.
+    fn landed_beside(&self, op: &Op, old: &str) -> Result<Option<RNode>, BErr> {
+        let (OpState::Uploading, false, Some(parent)) =
+            (op.state, self.core.caps.atomic_replace, &op.parent_pid)
+        else {
+            return Ok(None);
+        };
+        let (core, op, old) = (self.core.clone(), op.clone(), old.to_string());
+        let (parent, name) = (parent.clone(), last_name(&op.dest).to_string());
+        self.block_on_as("case merge", Some(ApiClass::Background), async move {
+            let found = match core.backend.find_named(&parent, &name).await {
+                Ok((found, _)) => found,
+                Err(e) if retryable(&e) => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            for n in found.into_iter().filter(|n| n.pid != old) {
+                if core.content_proof(&n, &op).await == Proof::Proven {
+                    return Ok(Some(n));
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// COMMITTED for an in-place replace of the winner's main sidecar; then, where
@@ -3909,14 +3956,21 @@ impl<B: Backend> RemoteStore<B> {
 
     /// Resolve the entries of [`Self::not_aside`] and [`Self::deferred`] whose folder is gone
     /// or has another path, or is by now, like every folder above it, the only one of its name.
-    /// An entry about a series' queue file (0.8.0-beta.3 made some) is over in any case.
+    /// An entry about two queue files of a series (0.8.0-beta.3 made some) is over in any
+    /// case; one about a queue file against a folder of its name stands while that is there.
     fn settle_not_aside(&self) {
         for c in self.core.state.conflict_rows() {
             if c.kind != ConflictRow::CaseMergeBlocked.as_str() {
                 continue;
             }
             if RelPath::parse(&c.path).is_some_and(|p| is_series_queue_path(&p)) {
-                self.resolve_without_copies(&c);
+                let folder = c.that.iter().filter_map(|p| RelPath::parse(p)).any(|p| {
+                    let idx = self.core.index.lock();
+                    idx.lookup(&p).is_some_and(|e| e.is_dir)
+                });
+                if !folder {
+                    self.resolve_without_copies(&c);
+                }
                 continue;
             }
             if !c.this.is_empty() {

@@ -96,7 +96,11 @@
 - **When two spellings of a series in a cloud library are merged, one OCR queue file
   (`.mokuro-series-queue.json`) stays,** the one readers go by, and the other goes to the
   trash. Two of them do not hold the emptied folder back, and the storage status does not
-  ask which one to keep; such a question that is there already goes away.
+  ask which one to keep; such a question that is there already goes away. One the storage
+  does not let Bunko read does not hold the volumes back either.
+- **A stop while a merge of a MEGA library's folders replaces a file leaves one file of that
+  name.** The next start finds the new one that was sent, and the replaced one goes to the
+  trash.
 - **When the library storage refuses an upload, a move or a delete for good, Bunko keeps
   nothing of it.** The request fails, and no copy stays in the outbox and no entry among
   the storage's conflicts. What Bunko writes by itself, such as an OCR result, is still
