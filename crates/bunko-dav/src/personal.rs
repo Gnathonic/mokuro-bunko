@@ -1,7 +1,7 @@
 //! Personal correction layers (D27): `<Vol>.edit[-n].mokuro` is one account's own.
 //!
-//! A library path whose name reads as a personal layer (exact id, sidecar names rule
-//! v1) and is no listed archive's primary resolves per caller: the cloud-root owner's
+//! A library path whose name reads as a personal layer (its id folded, sidecar names rule
+//! 2) and is no listed archive's primary resolves per caller: the cloud-root owner's
 //! is the physical file beside the archive (a cloud-direct reader shares it), any other
 //! account's is its overlay `users/<u>/edits/<library rel>`. Nobody sees another
 //! account's copy, anonymous sees none. A listing shows one only beside its `.cbz`.
@@ -15,11 +15,13 @@
 //! the disk does not take is written another way ([`bunko_core::local_names`]). Every
 //! name read from `users/` is turned back into the library's before it is compared.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use bunko_core::local_names::{library_name, local_name};
 use bunko_core::reader_tree;
+use bunko_core::sidecar_names::legacy::{Reading, Released, released_reading};
 use bunko_core::sidecar_names::{self, LayerClass, SidecarClass};
 use bunko_store::fs;
 
@@ -32,10 +34,50 @@ pub const EDITS_DIR: &str = "edits";
 /// A correction (or curated) layer PUT is at most this big.
 pub const MAX_LAYER_BYTES: u64 = 32 << 20;
 
-/// `(stem, id, gz)` when `name` reads as a personal layer, listing-free.
-pub(crate) fn personal_name(name: &str) -> Option<(&str, &str, bool)> {
+/// `(stem, id, gz)` when `name` reads as a personal layer, listing-free; the id folded
+/// (rule 2: `V.EDIT.mokuro` is layer `edit`).
+pub(crate) fn personal_name(name: &str) -> Option<(&str, Cow<'_, str>, bool)> {
     sidecar_names::split_layer(name)
         .filter(|(_, id, _)| sidecar_names::layer_class(id) == LayerClass::Personal)
+}
+
+/// The name a new layer file `name` of a library folder listing `names` is given
+/// (sidecar names rule 2, R9): `<listed archive stem>.<folded id>.mokuro[.gz]`, so
+/// `V.EDIT.mokuro` and `V.ed\u{200B}it.mokuro` are written as `V.edit.mokuro` (the
+/// archive's own stem when one is listed, else the name's): the one spelling released
+/// Mokuro Readers pair with the volume too, whatever else the folder lists.
+pub(crate) fn canonical_name<'a>(name: &'a str, names: &[String]) -> Cow<'a, str> {
+    let Some((raw_stem, id, gz)) = sidecar_names::split_layer(name) else {
+        return Cow::Borrowed(name);
+    };
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let stem = sidecar_names::Folder::new(&refs)
+        .display_archive(name)
+        .and_then(sidecar_names::cbz_stem)
+        .unwrap_or(raw_stem);
+    let written = format!("{stem}.{id}.mokuro{}", if gz { ".gz" } else { "" });
+    if written == name {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(written)
+    }
+}
+
+/// Does the folder listing `names` list `name` in some spelling?
+fn lists(names: &[String], name: &str) -> bool {
+    let folded = crate::fold_name(name);
+    names.iter().any(|n| crate::fold_name(n) == folded)
+}
+
+/// The spelling of the cloud-root owner's physical correction `name` in a library folder
+/// listing `names`: a listed one keeps its own (the request path has it already,
+/// [`crate::path_case`]), a new one takes its [`canonical_name`].
+pub(crate) fn physical_name<'a>(name: &'a str, names: &[String]) -> Cow<'a, str> {
+    if lists(names, name) {
+        Cow::Borrowed(name)
+    } else {
+        canonical_name(name, names)
+    }
 }
 
 /// The names of a library folder's FILES (through the store: an index read on a cloud
@@ -178,7 +220,7 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
         } else {
             Vec::new()
         };
-        // The correction file itself: an overlay spelled otherwise that rule v1 gives
+        // The correction file itself: an overlay spelled otherwise that rule 2 gives
         // to another archive of the library folder (a hidden case variant's own
         // correction, named by its exact stem) is that archive's, never this one's.
         let others_file = |n: &String| {
@@ -207,7 +249,7 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Does rule v1, over the library folder `dir`'s files, give the overlay name `other` to
+/// Does rule 2, over the library folder `dir`'s files, give the overlay name `other` to
 /// an archive that `segment` (a correction name) is not the correction of? Then `other`
 /// is that archive's correction (`v.edit.mokuro` is the hidden `v.cbz`'s beside a
 /// reachable `V.cbz`), however alike the two names fold.
@@ -226,19 +268,45 @@ fn owned_by_another(dir: &Path, segment: &str, other: &str) -> bool {
 }
 
 /// A library file that is a personal correction.
+///
+/// Both paths are library-relative, the folder as resolved on disk. Its archive may be
+/// missing: such a correction is never listed nor written, but it is still the caller's.
 #[derive(Debug, Clone)]
 pub(crate) struct PersonalFile {
-    /// Library-relative, the folder as resolved on disk. Its archive may be missing:
-    /// such a correction is never listed nor written, but it is still the caller's.
+    /// The cloud-root owner's, a physical file of the folder ([`physical_name`]).
     pub rel: String,
+    /// Any other account's, below its `edits/` ([`canonical_name`]): a file made by hand
+    /// in the shared folder (`V.EDIT.mokuro`) never lends it its spelling. One the
+    /// overlay folder lists already keeps its own ([`overlay_path`]).
+    pub overlay: String,
 }
 
-/// What a PUT of `name` into the library folder `names` must pass (D27, plan §1
-/// "Overlay and curated PUT"): `None` for a file the rules do not cover.
-pub(crate) fn layer_put_rule(name: &str, names: &[String]) -> Option<Result<(), LayerRefusal>> {
+/// The listed file that is one name with the layer `name`, `name` itself not listed,
+/// when Mokuro Reader 1.11 and 1.12 pair it with no volume (`V.EDIT.mokuro`,
+/// `STRASSE.curated.mokuro` beside `Straße.cbz`): a client that asks for `name` does not
+/// see that file, and neither would anyone else on such a reader.
+fn unpaired_spelling<'n>(name: &str, names: &'n [String]) -> Option<&'n str> {
+    if names.iter().any(|n| n == name) {
+        return None;
+    }
+    let folded = crate::fold_name(name);
+    let listed = names.iter().find(|n| crate::fold_name(n) == folded)?;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    (released_reading(Released::Rule1, listed, &refs) == Reading::Orphan).then_some(listed)
+}
+
+/// What a PUT of `name` (as the client spelled it) into the library folder `names` must
+/// pass (D27, plan §1 "Overlay and curated PUT"): `None` for a file the rules do not
+/// cover. `owner`: the caller is the cloud-root owner, whose correction is a file of the
+/// folder itself, as the curated layer is everyone's.
+pub(crate) fn layer_put_rule(
+    name: &str,
+    names: &[String],
+    owner: bool,
+) -> Option<Result<(), LayerRefusal>> {
     let (_, id, gz) = sidecar_names::split_layer(name)?;
     if !matches!(
-        sidecar_names::layer_class(id),
+        sidecar_names::layer_class(&id),
         LayerClass::Personal | LayerClass::Curated
     ) {
         return None;
@@ -248,17 +316,34 @@ pub(crate) fn layer_put_rule(name: &str, names: &[String]) -> Option<Result<(), 
         // A dotted volume's own primary (rule 4).
         SidecarClass::Primary { .. } => return None,
         _ if gz => Err(LayerRefusal::Gzip),
-        // Stored as written: one spelling per account and volume (critique C18).
-        _ if !name.ends_with(".mokuro") => Err(LayerRefusal::NoVolume),
-        SidecarClass::Layer { .. } => Ok(()),
+        // A new one has the plain suffix (critique C18).
+        _ if !name.ends_with(".mokuro") && !names.iter().any(|n| n == name) => {
+            Err(LayerRefusal::NoVolume)
+        }
+        SidecarClass::Layer { id, .. } => {
+            let shared = owner || sidecar_names::layer_class(&id) == LayerClass::Curated;
+            match unpaired_spelling(name, names).filter(|_| shared) {
+                Some(listed) => Err(LayerRefusal::Respell {
+                    listed: listed.to_string(),
+                    to: canonical_name(name, names).into_owned(),
+                }),
+                None => Ok(()),
+            }
+        }
         SidecarClass::Orphan => Err(LayerRefusal::NoVolume),
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LayerRefusal {
     Gzip,
     NoVolume,
+    /// The shared folder lists the file as `listed`, which the client does not see as
+    /// this layer: to be renamed to `to` first ([`unpaired_spelling`]).
+    Respell {
+        listed: String,
+        to: String,
+    },
 }
 
 /// Is this body a correction layer: a JSON object with a `pages` array and no
@@ -384,7 +469,7 @@ impl PersonalOverlays {
     }
 
     /// The files in `dir` (of overlays, or of the library) that are corrections of the
-    /// archive `cbz_name` of the library folder `folder_rel`, as rule v1 sweeps them: an
+    /// archive `cbz_name` of the library folder `folder_rel`, as rule 2 sweeps them: an
     /// exact stem, or a folded one when no other archive there has that spelling. Each
     /// is its path and its layer id.
     fn owned(&self, dir: &Path, folder_rel: &str, cbz_name: &str) -> Vec<(PathBuf, String)> {
@@ -409,7 +494,7 @@ impl PersonalOverlays {
             .filter(|n| {
                 sidecar_names::ARCHIVE_EXTENSIONS
                     .iter()
-                    .any(|e| sidecar_names::strip_suffix_ci(n, e).is_some())
+                    .any(|e| sidecar_names::strip_suffix_folded(n, e).is_some())
             })
             .collect();
         // The archive itself may already have gone (a delete) or moved (a rename).
@@ -490,7 +575,7 @@ impl PersonalOverlays {
     /// layer and are no listed archive's primary (rule 4). On a library on this disk,
     /// and in a cloud library with no progress user, nobody sees them. Nothing a
     /// case-variant group freezes is among them ([`bunko_core::fold_groups`]: a member,
-    /// the winner included, a file rule v1 gives an archive of the group, anything
+    /// the winner included, a file rule 2 gives an archive of the group, anything
     /// inside a member folder): adopting one would move it out of the group. Blocking
     /// (an index walk on a cloud library).
     pub fn physical_corrections(&self) -> Vec<String> {
@@ -551,7 +636,8 @@ impl PersonalOverlays {
             return false;
         }
         let (folder, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        let Some((stem, id, false)) = personal_name(name) else {
+        let name = canonical_name(name, &names_in(&self.library.join(folder)));
+        let Some((stem, id, false)) = personal_name(&name) else {
             return false;
         };
         let Some(base) = edits_base(&self.users, username) else {
@@ -565,7 +651,7 @@ impl PersonalOverlays {
                 None => return false,
             }
         };
-        self.move_one(&self.library.join(rel), &to_dir, stem, id)
+        self.move_one(&self.library.join(rel), &to_dir, stem, &id)
             .is_some()
     }
 
@@ -781,7 +867,7 @@ impl PersonalOverlays {
                     .unwrap_or_else(|| local_name(&name).into_owned());
                 self.merge_dir(&path, &to.join(into));
             } else if let Some((stem, id, _)) = personal_name(&name) {
-                self.move_one(&path, to, stem, id);
+                self.move_one(&path, to, stem, &id);
             }
         }
         let _ = fs::remove_dir(from);
@@ -948,6 +1034,7 @@ mod tests {
     fn put_rules() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let here = names(&["V.cbz", "D.edit.cbz", "Z.zip"]);
+        let layer_put_rule = |name, names: &[String]| super::layer_put_rule(name, names, false);
         assert_eq!(layer_put_rule("V.edit.mokuro", &here), Some(Ok(())));
         assert_eq!(layer_put_rule("v.edit-3.mokuro", &here), Some(Ok(())));
         assert_eq!(layer_put_rule("V.curated.mokuro", &here), Some(Ok(())));
@@ -963,9 +1050,53 @@ mod tests {
             layer_put_rule("Z.edit.mokuro", &here),
             Some(Err(LayerRefusal::NoVolume))
         );
-        // Not a correction: a dotted volume's primary, another id, the exact-case rule.
+        // Not a correction: a dotted volume's primary, another id.
         assert_eq!(layer_put_rule("D.edit.mokuro", &here), None);
         assert_eq!(layer_put_rule("V.hayai.mokuro", &here), None);
-        assert_eq!(layer_put_rule("V.EDIT.mokuro", &here), None);
+        // Sidecar names rule 2 reads ids folded: `V.EDIT.mokuro` is the correction.
+        assert_eq!(layer_put_rule("V.EDIT.mokuro", &here), Some(Ok(())));
+    }
+
+    /// A layer the shared folder lists under a name Mokuro Reader 1.11 and 1.12 pair with
+    /// no volume is not written by a client that asks for another spelling: the curated
+    /// layer for everyone, a correction for the cloud-root owner alone. The listed
+    /// spelling, whatever its suffix, is.
+    #[test]
+    fn put_rule_beside_a_spelling_readers_do_not_pair() {
+        let here: Vec<String> = [
+            "Stra\u{df}e.cbz",
+            "STRASSE.curated.mokuro",
+            "V.cbz",
+            "V.EDIT.mokuro",
+            "v.curated.MOKURO",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let respell = |listed: &str, to: &str| {
+            Some(Err(LayerRefusal::Respell {
+                listed: listed.into(),
+                to: to.into(),
+            }))
+        };
+        for owner in [false, true] {
+            assert_eq!(
+                layer_put_rule("stra\u{df}e.curated.mokuro", &here, owner),
+                respell("STRASSE.curated.mokuro", "Stra\u{df}e.curated.mokuro")
+            );
+            for name in [
+                "STRASSE.curated.mokuro",
+                "V.curated.mokuro",
+                "v.curated.MOKURO",
+                "V.EDIT.mokuro",
+                "V.edit-2.mokuro",
+            ] {
+                assert_eq!(layer_put_rule(name, &here, owner), Some(Ok(())), "{name}");
+            }
+        }
+        assert_eq!(
+            layer_put_rule("V.edit.mokuro", &here, true),
+            respell("V.EDIT.mokuro", "V.edit.mokuro")
+        );
+        assert_eq!(layer_put_rule("V.edit.mokuro", &here, false), Some(Ok(())));
     }
 }

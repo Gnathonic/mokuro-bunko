@@ -582,6 +582,33 @@ fn an_admin_retry_brings_a_parked_volume_back() {
     assert!(h.s.failures.is_empty());
 }
 
+/// "Retry" and the "OCR failed" badge find a volume by the filename fold, as the library
+/// does: `STRASSE/v1.cbz` is `Straße/V1.cbz`, and the two Unicode forms of `é` are one.
+#[test]
+fn a_failure_is_found_by_the_filename_fold() {
+    let mut h = harness(vec![primary()]);
+    let rel = "Straße/Cafe\u{301} 1.cbz";
+    h.add(rel, 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let claim = volumes(&ops)[0].1.clone();
+    h.event(&p, ready(&sid));
+    h.event(
+        &p,
+        Event::VolumeFailed {
+            sid,
+            id: claim,
+            error: "no page images found".into(),
+        },
+    );
+    let key = bunko_core::names::fold_name("STRASSE/Café 1.CBZ");
+    assert!(h.s.failing_volumes().contains_key(&key));
+    assert_eq!(h.s.retry_failed(Some("STRASSE/Café 1.CBZ")), 1);
+    assert!(h.s.failures.is_empty());
+}
+
 /// A failure record stays while its archive is listed in any letter case, as on a
 /// disk that ignores case: the series and volume in another case (and `.CBZ`) are the
 /// one the library lists, the same on every host. Gone in every spelling, it goes.

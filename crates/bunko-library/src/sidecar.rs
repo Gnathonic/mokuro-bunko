@@ -16,19 +16,25 @@ pub use crate::sidecar_stream::{
 };
 
 /// Archive extensions a volume can have (`VOLUME_ARCHIVE_EXTENSIONS`). Only `.cbz`
-/// anchors sidecars (rule v1, [`sidecar_names`]).
+/// anchors sidecars (rule 2, [`sidecar_names`]).
 pub const VOLUME_ARCHIVE_EXTENSIONS: &[&str] = &sidecar_names::ARCHIVE_EXTENSIONS;
 
 /// Suffixes of the files that belong to a volume besides layers.
 pub const VOLUME_SIDE_SUFFIXES: &[&str] = &[".mokuro", ".mokuro.gz", ".webp", ".nocover"];
 
-/// A volume archive's file name: ends `.cbz` in any case (`Vol 1.CBZ` is one too).
-/// Everything that recognises archives (covers, the catalog index, OCR, uploads) asks
+/// A volume archive's file name: its fold ends `.cbz` (`Vol 1.CBZ` is one too;
+/// [`sidecar_names::cbz_stem`] gives the stem). Everything that recognises archives (covers, the catalog index, OCR, uploads) asks
 /// this; 0.5's directory walks (`rglob("*.cbz")`) were case-sensitive by accident while
 /// its other checks lowered the name first.
 pub fn is_cbz_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".cbz")
+    sidecar_names::cbz_stem(name).is_some()
+}
+
+/// Is `path` read through gzip: its name's fold ends `.gz`?
+pub fn is_gz(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| sidecar_names::strip_suffix_folded(name, ".gz").is_some())
 }
 
 /// `pathlib.PurePath.suffix` (3.12) of a file name.
@@ -75,7 +81,7 @@ fn listed_own_file(cbz_path: &Path, suffix: &str) -> Option<PathBuf> {
 }
 
 /// The archive's `<stem><suffix>` when `listed` lists it ([`listed_sibling_in`]: in
-/// any spelling, rule v1 giving it to this archive), `None` otherwise: whether such a
+/// any spelling, rule 2 giving it to this archive), `None` otherwise: whether such a
 /// file exists, decided from the listing alone.
 pub fn listed_file_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<PathBuf> {
     listed_file_in_with(cbz_path, suffix, listed, None)
@@ -140,7 +146,7 @@ impl<'a> ListedContext<'a> {
         }
     }
 
-    /// The rule-v1 [`sidecar_names::Folder`] constructed from this listing's files.
+    /// The rule-2 [`sidecar_names::Folder`] constructed from this listing's files.
     pub fn folder(&self) -> &sidecar_names::Folder<'a> {
         &self.folder
     }
@@ -167,7 +173,7 @@ impl<'a> ListedContext<'a> {
     }
 }
 
-/// One listing of a folder: the names of its files, sorted (what rule v1 and a
+/// One listing of a folder: the names of its files, sorted (what rule 2 and a
 /// [`sidecar_names::Folder`] read: a folder is never an archive nor a sidecar, rule 2),
 /// and the names of its folders (a folder spelled like a sidecar or a cover still takes
 /// that name: nothing is written beside it in another spelling).
@@ -220,12 +226,11 @@ impl Listed {
 ///
 /// `None` when nothing may be written for it: the folder's case-variant groups freeze
 /// the archive or the name ([`bunko_core::fold_groups`]: the archive is a member of a
-/// group, its own files hold one, or the name is a file rule v1 gives a frozen
-/// archive), a folder there takes the name in some spelling, or every listed spelling
-/// of the name belongs to another archive (rule v1: an exact stem is that archive's, a
-/// shadowed archive's included), so writing it would overwrite that volume's file.
-/// Such a volume is owed nothing until the case variants are merged by hand (doctor
-/// reports them). The freeze of a folder above this one is the walk's
+/// group, its own files hold one, or the name is a file rule 2 gives a frozen
+/// archive), a folder there takes the name in some spelling, or the listed spelling of
+/// the name is another archive's file (rule 2: a nested archive's primary, or in a fold
+/// group an exact stem's, a shadowed archive's included), so writing it would overwrite
+/// that volume's file. The freeze of a folder above this one is the walk's
 /// ([`crate::fsutil::frozen`]).
 pub fn sibling(cbz_path: &Path, suffix: &str) -> Option<PathBuf> {
     let directory = cbz_path.parent().unwrap_or_else(|| Path::new(""));
@@ -262,15 +267,17 @@ pub fn sibling_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<Path
 
 /// [`listed_sibling`] over `listed`.
 ///
-/// The listed names that are `<stem><suffix>` by the filename fold
+/// The listed names that are `<stem><suffix>` by the one filename fold
 /// ([`sidecar_names::fold`]) are that one name: a new file there would be a second
-/// spelling of it. A folder among them takes the name: `None`. Of the files, only those
-/// rule v1 gives to this archive ([`Folder::volume_files`] over the whole listing,
-/// shadowed archives included) are its own; of several, the one a request reaches (the
-/// store's case winner, else the byte-smallest). When every listed spelling is another
-/// archive's, or no archive's by rule v1 (`V.FAST.mokuro`, whose layer id rule v1
-/// matches exactly; `STRASSE.mokuro` beside `Straße.cbz`, whose stems rule v1 tells
-/// apart), nothing may be written for it: `None`.
+/// spelling of it, so the listed spelling is returned (sidecar names rule 2 reads every
+/// name by its fold, so a listed `STRASSE.mokuro` beside `Straße.cbz`, or
+/// `V.FAST.mokuro` for layer `fast`, is that volume's file). A folder among them takes
+/// the name: `None`. Of the files, only those rule 2 gives to this archive
+/// ([`Folder::volume_files`] over the whole listing, shadowed archives included) are
+/// its own; of several, the one a request reaches (the store's case winner, else the
+/// byte-smallest). The one listed spelling that is not is another archive's file (the
+/// primary of a nested `V.gcv.cbz`, or the other spelling's in a fold group, which is
+/// frozen until merged): nothing is written over it, `None`.
 ///
 /// [`Folder::volume_files`]: sidecar_names::Folder::volume_files
 pub fn listed_sibling_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<PathBuf> {
@@ -333,7 +340,7 @@ pub fn listed_sibling_in_with(
             .map(|&c| c.to_owned())
             .collect()
     } else {
-        // Rule v1 over the whole listing (the archive itself counted even when a caller
+        // Rule 2 over the whole listing (the archive itself counted even when a caller
         // asks for one that is not listed yet).
         let mut listing: Vec<&str> = names.iter().map(String::as_str).collect();
         if !listing.contains(&name) {
@@ -348,28 +355,6 @@ pub fn listed_sibling_in_with(
             .collect()
     };
     crate::fsutil::pick_winner(directory, &fold, ours).map(|c| directory.join(c))
-}
-
-/// `split_layer_sidecar`: `("Vol 1", "hayai-nova")` for
-/// `Vol 1.hayai-nova.mokuro[.gz]`; `None` for the primary, non-sidecars and
-/// postfixes that are not reader layer ids. Splits on the LAST dot.
-///
-/// The 0.5.2 listing-free split, suffixes exact as Python had them (the golden
-/// vectors pin it); the catalog index's layer lists and the manifest still pair
-/// through it. Anything that decides what a listed file IS goes through
-/// [`sidecar_names::classify`].
-pub fn split_layer_sidecar(file_name: &str) -> Option<(&str, &str)> {
-    let name = file_name.strip_suffix(".gz").unwrap_or(file_name);
-    let middle = name.strip_suffix(".mokuro")?;
-    let cut = middle.rfind('.')?;
-    if cut == 0 {
-        return None;
-    }
-    let layer = &middle[cut + 1..];
-    if !bunko_core::generations::is_layer_id(layer) {
-        return None;
-    }
-    Some((&middle[..cut], layer))
 }
 
 /// The names of the FILES in `directory` (`None` when it cannot be listed), sorted:
@@ -421,7 +406,7 @@ pub fn sidecar_siblings(cbz_path: &Path) -> Vec<PathBuf> {
     siblings
 }
 
-/// `_sidecar_for`: the archive's primary sidecar as the folder lists it, by rule v1
+/// `_sidecar_for`: the archive's primary sidecar as the folder lists it, by rule 2
 /// ([`sidecar_names::primary_of`]: an exact stem before a folded one, `.mokuro` before
 /// `.mokuro.gz`, so `V.MOKURO` for `V.cbz`). Always resolved from the listing, never by
 /// opening a constructed name: a case-insensitive disk would find `V.mokuro` and hand
@@ -442,7 +427,7 @@ pub fn primary_sidecar_in(cbz_path: &Path, folder: &sidecar_names::Folder) -> Op
 }
 
 /// The archive's layer `id`: `<stem>.<id>.mokuro[.gz]` in any spelling of the stem the
-/// folder lists (rule v1, [`sidecar_names::Folder::layer_of`]), the listed name.
+/// folder lists (rule 2, [`sidecar_names::Folder::layer_of`]), the listed name.
 pub fn layer_sidecar_in(
     cbz_path: &Path,
     id: &str,
@@ -598,11 +583,7 @@ pub fn read_sidecar_bytes(path: &Path) -> io::Result<Vec<u8>> {
 /// [`read_sidecar_bytes`] with an explicit cap (tests, callers with a tighter budget).
 pub fn read_sidecar_bytes_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     let raw = read_capped(path, cap)?;
-    let gz = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| crate::pyunicode::lower(name).ends_with(".gz"));
-    if gz {
+    if is_gz(path) {
         gunzip_python(&raw, cap)
     } else {
         Ok(raw)
@@ -637,12 +618,8 @@ pub fn starts_with_bom(path: &Path) -> bool {
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
-    let gz = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| crate::pyunicode::lower(name).ends_with(".gz"));
     let mut head = [0u8; 3];
-    let read = if gz {
+    let read = if is_gz(path) {
         flate2::read::GzDecoder::new(file).read_exact(&mut head)
     } else {
         file.take(3).read_exact(&mut head)
@@ -659,19 +636,24 @@ pub fn sidecar_sha256(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A suffix is read on the one fold (rule 2): `V.cb\u{200B}z` is an archive, and
+    /// the bytes of `V.mokuro.g\u{200D}z` are gunzipped.
     #[test]
-    fn layer_names() {
+    fn suffixes_are_read_on_the_fold() {
+        assert!(is_cbz_name("V.CBZ") && is_cbz_name("V.cb\u{200B}z"));
+        assert!(!is_cbz_name("V.cb7") && !is_cbz_name("Vcbz"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("V.mokuro.g\u{200D}z");
+        let raw = "\u{feff}{\"version\":\"0.2.1\",\"pages\":[]}".as_bytes();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut gz, raw).unwrap();
+        fs::write(&path, gz.finish().unwrap()).unwrap();
+        assert_eq!(read_sidecar_bytes(&path).unwrap(), raw);
+        assert!(starts_with_bom(&path));
         assert_eq!(
-            split_layer_sidecar("Vol 1.hayai-nova.mokuro"),
-            Some(("Vol 1", "hayai-nova"))
+            sidecar_sha256(&path),
+            Some(hex::encode(Sha256::digest(raw)))
         );
-        assert_eq!(
-            split_layer_sidecar("Vol 1.hayai-nova.mokuro.gz"),
-            Some(("Vol 1", "hayai-nova"))
-        );
-        assert_eq!(split_layer_sidecar("Vol 1.mokuro"), None);
-        assert_eq!(split_layer_sidecar("Vol 1.Bad.mokuro"), None);
-        assert_eq!(split_layer_sidecar(".x.mokuro"), None);
     }
 
     #[test]
@@ -694,7 +676,7 @@ mod tests {
             .collect()
     }
 
-    /// Rule v1 over the listing: the primary is found in any spelling, the exact stem
+    /// Rule 2 over the listing: the primary is found in any spelling, the exact stem
     /// first, then `.mokuro` before `.mokuro.gz`, and the listed name comes back. Only
     /// one spelling of each name is ever written, so every host lists the same thing
     /// (listings only a case-sensitive store can hold are bunko-core's vectors).
@@ -735,10 +717,10 @@ mod tests {
         assert_eq!(cover_path(&d.join("W.cbz")), None);
     }
 
-    /// A cover or marker is read only from a name the folder lists for the archive:
-    /// `STRASSE 1.webp` beside `Straße 1.cbz`, `Vol2\u{FE0F}.webp` beside `Vol2.cbz`
-    /// (one name by the filename fold, another archive's stem by rule v1) are no
-    /// covers, on a host that would open them for the built name too.
+    /// A cover or marker is read from the name the folder lists for the archive, in the
+    /// listed spelling: `STRASSE 1.webp` beside `Straße 1.cbz`, `Vol2\u{FE0F}.webp`
+    /// beside `Vol2.cbz` are one name with the archive's own by the fold, and rule 2
+    /// gives them to it. Nothing is written beside them in another spelling.
     #[test]
     fn covers_and_markers_are_listed_names_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -754,14 +736,17 @@ mod tests {
                 "Vol1\u{200B}.nocover",
             ],
         );
-        for (cbz, suffix) in [
-            ("Straße 1.cbz", ".webp"),
-            ("Vol2.cbz", ".webp"),
-            ("Vol1.cbz", ".nocover"),
+        for (cbz, suffix, listed) in [
+            ("Straße 1.cbz", ".webp", "STRASSE 1.webp"),
+            ("Vol2.cbz", ".webp", "Vol2\u{FE0F}.webp"),
+            ("Vol1.cbz", ".nocover", "Vol1\u{200B}.nocover"),
         ] {
-            assert_eq!(listed_own_file(&d.join(cbz), suffix), None, "{cbz}");
-            // Nothing is written beside them either: the name is taken.
-            assert_eq!(sibling(&d.join(cbz), suffix), None, "{cbz}");
+            assert_eq!(
+                listed_own_file(&d.join(cbz), suffix),
+                Some(d.join(listed)),
+                "{cbz}"
+            );
+            assert_eq!(sibling(&d.join(cbz), suffix), Some(d.join(listed)), "{cbz}");
         }
     }
 
@@ -832,12 +817,16 @@ mod tests {
             layer_sidecar_in(&d.join("V.cbz"), "gcv", &folder),
             Some(d.join("v.gcv.mokuro.gz"))
         );
-        assert_eq!(layer_sidecar_in(&d.join("V.cbz"), "GCV", &folder), None);
+        // Rule 2 compares ids folded.
+        assert_eq!(
+            layer_sidecar_in(&d.join("V.cbz"), "GCV", &folder),
+            Some(d.join("v.gcv.mokuro.gz"))
+        );
         assert_eq!(layer_sidecar_in(&d.join("W.cbz"), "gcv", &folder), None);
     }
 
     #[test]
-    fn siblings_follow_rule_v1() {
+    fn siblings_follow_rule_2() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         touch(
@@ -860,19 +849,21 @@ mod tests {
                 "Vol 1.webp",
                 "Vol 1.nocover",
                 "Vol 1.2024.mokuro",
+                // Rule 2 reads ids folded: layer `upper`.
+                "Vol 1.Upper.mokuro",
                 "vol 1.gcv.MOKURO",
             ]
         );
-        // Rule v1 reads `Vol 1.5.mokuro` as layer `5` here (a .zip defines no stem),
+        // Rule 2 reads `Vol 1.5.mokuro` as layer `5` here (a .zip defines no stem),
         // but a sweep never takes a file whose base is any archive's stem.
         let stems = bunko_core::sidecar_names::volume_stems(["Vol 1.cbz", "Vol 1.5.zip"]);
         assert!(matches!(
             bunko_core::sidecar_names::classify("Vol 1.5.mokuro", &stems),
-            bunko_core::sidecar_names::SidecarClass::Layer { id: "5", .. }
+            bunko_core::sidecar_names::SidecarClass::Layer { id, .. } if id == "5"
         ));
     }
 
-    /// Rule v1: a leading BOM is tolerated on read and the hash still covers the
+    /// Rule 2: a leading BOM is tolerated on read and the hash still covers the
     /// stored bytes, BOM included (what the reader hashes).
     #[test]
     fn a_bom_sidecar_loads_and_hashes_its_raw_bytes() {

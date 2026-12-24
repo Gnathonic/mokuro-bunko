@@ -620,11 +620,12 @@ function storageKeepQuestion(k, choice) {
     }
     // As the server decides it: a file goes when the kept side has one of its name, or the
     // archive (a folder is none, whatever its name). With neither it is the only one there
-    // is, and stays.
-    const name = (p) => p.split('/').pop().toLowerCase();
+    // is, and stays. The names to compare come from the server, folded.
+    const keepNames = (choice === 'this' ? k.this_names : k.that_names) || [];
+    const goneNames = (choice === 'this' ? k.that_names : k.this_names) || [];
     const besideFolder = k.detail === ST_FILE_VS_FOLDER;
-    const goes = gone.filter((p) => (keep.length === 1 && gone.length === 1)
-        || keep.some((q) => name(q) === name(p) || (!besideFolder && /\.(cbz|zip)$/i.test(q))));
+    const goes = gone.filter((p, i) => (keep.length === 1 && gone.length === 1)
+        || keepNames.some((q) => q === goneNames[i] || (!besideFolder && /\.(cbz|zip)$/.test(q))));
     const stays = gone.filter((p) => !goes.includes(p));
     return ask([...keep, ...stays.map((p) => p + ' (there is no other copy)')], goes,
         besideFolder ? 'A folder with something in it is not removed for a file.'

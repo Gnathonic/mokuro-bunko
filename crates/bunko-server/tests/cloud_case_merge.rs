@@ -287,8 +287,8 @@ async fn a_case_merge_carries_the_db_rows_per_volume_and_holds_the_queue() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keep_that_copy_resolves_a_blocked_merge_through_the_admin_api() {
     let fake = Arc::new(FakeBackend::drive_like());
-    fake.reader_put(&format!("{ROOT}/Kingdom/Vol 1.cbz"), b"winner");
-    fake.reader_put(&format!("{ROOT}/kingdom/Vol 1.cbz"), b"loser!");
+    fake.reader_put(&format!("{ROOT}/Kingdom/Straße 1.cbz"), b"winner");
+    fake.reader_put(&format!("{ROOT}/kingdom/STRASSE 1.cbz"), b"loser!");
     let e = env(fake.clone()).await;
     let mut conflict = Value::Null;
     let until = Instant::now() + Duration::from_secs(30);
@@ -304,8 +304,12 @@ async fn keep_that_copy_resolves_a_blocked_merge_through_the_admin_api() {
         }
     }
     assert_eq!(conflict["resolvable"], true, "{conflict}");
-    assert_eq!(conflict["this"][0], "kingdom/Vol 1.cbz");
-    assert_eq!(conflict["that"][0], "Kingdom/Vol 1.cbz");
+    assert_eq!(conflict["this"][0], "kingdom/STRASSE 1.cbz");
+    assert_eq!(conflict["that"][0], "Kingdom/Straße 1.cbz");
+    // What the page compares, by the one fold.
+    for names in ["this_names", "that_names"] {
+        assert_eq!(conflict[names], serde_json::json!(["strasse 1.cbz"]));
+    }
     let id = conflict["id"].as_i64().unwrap();
     let (status, body) = e
         .call(
@@ -328,7 +332,9 @@ async fn keep_that_copy_resolves_a_blocked_merge_through_the_admin_api() {
         f2.node_at(&format!("{ROOT}/kingdom")).is_none()
     })
     .await;
-    let w = fake.node_at(&format!("{ROOT}/Kingdom/Vol 1.cbz")).unwrap();
+    let w = fake
+        .node_at(&format!("{ROOT}/Kingdom/Straße 1.cbz"))
+        .unwrap();
     assert_eq!(fake.content(&w.pid).unwrap(), b"winner");
     let (_, st) = e.call("GET", "/_admin/api/storage", None).await;
     assert!(

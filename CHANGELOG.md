@@ -62,6 +62,39 @@
   nothing of it.** The request fails, and no copy stays in the outbox and no entry among
   the storage's conflicts. What Bunko writes by itself, such as an OCR result, is still
   listed there; a result that was to replace an older one is listed once, without a copy.
+- **Which names are one name is decided by one rule everywhere, shared with Mokuro Reader.**
+  Capitals, accents written in either Unicode form, `ß` and `ss`, `ı` and `i`, and
+  characters that show nothing (a zero width space) no longer make two names, wherever
+  Bunko compares names: files and series folders, owners, OCR, covers, the catalog, a cloud
+  library's index (updated in place at the first start, nothing is downloaded again) and
+  `doctor`. Which names of plain English letters are the same does not change.
+- **Which files belong to a volume is decided by the same rule.** `STRASSE.mokuro` beside
+  `Straße.cbz` is its OCR file, `V.WEBP` the cover of `V.cbz`, and an OCR layer's id may be
+  in capitals (`V.GCV.mokuro` is layer `gcv`, `V.EDIT.mokuro` an account's own correction
+  `edit`). The catalog lists such layers too. Bunko writes to the spelling already there.
+  No file is renamed or moved for this, but for a `V.EDIT.mokuro` in a library on the
+  server's disk: like `V.edit.mokuro`, it goes to the account that last wrote it. For such a
+  library `mokuro-bunko doctor` lists the files concerned. Two series folders that this rule
+  makes one (`Straße/` and `STRASSE/`) have one owner, the one recorded last. If their
+  names also differ in spaces and each has its own owner, the series is shared: nobody
+  owns it, and each account keeps control of its own volumes. `doctor` names the records
+  that went. More in [the migration page](docs/MIGRATING-0.7.md).
+- **An account's own correction is always listed as `<volume>.edit.mokuro`,** the name
+  every Mokuro Reader shows, whatever else the folder holds. Shared corrections
+  (`V.curated.mokuro`) are one file for everyone: if the folder has it under a name that
+  Mokuro Reader up to 1.12 does not show (`V.Curated.mokuro`), a save under the usual
+  name is refused (409, `case-variant`), and the answer says which rename helps and who
+  can do it.
+- **The check for damaged OCR files at the start** also looks at names in capitals
+  (`V.MOKURO`), and keeps a file that starts with a byte order mark.
+- **The `ambiguous-name` refusals are gone.** One kind of new name is still refused (409,
+  `unsupported-name`): one whose `.cbz`, `.mokuro`, `.mokuro.gz`, `.webp` or `.nocover`
+  ending is spelled with a character that shows nothing or only looks like the letter.
+  Mokuro Reader would not see such a file. One that is there already keeps working.
+- **Mokuro Reader up to 1.12 compares names more strictly,** so it does not show a few of
+  these files as part of their volume; `doctor` says which, with a rename that helps.
+  `/login/api/me` and the marker file of a cloud library say which rule the server
+  follows (`sidecar_rule: 2`).
 
 ### Fixed
 - **Renaming a volume with `#` or `?` in its name**, such as `Vol #2`, **takes your
@@ -217,6 +250,9 @@
   [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
 - **On a WebDAV server that wants a folder's final slash (Apache), moving or renaming a
   folder is reported as done.**
+- **A cloud file whose name is stored in decomposed Unicode is replaced in place.** An
+  upload over such a file (macOS writes names this way) used to put a second file of the
+  same name beside it, and a later delete removed only one of the two.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

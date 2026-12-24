@@ -11,7 +11,6 @@ use bunko_library::compat;
 use bunko_library::pyjson::{self, DumpOptions, JsonNum, JsonObject, JsonValue};
 use bunko_library::pyunicode;
 use bunko_library::schema::{SeriesFacts, SeriesIndexData};
-use bunko_library::sidecar::split_layer_sidecar;
 use bunko_library::update::{StoredSeries, merge_series_update, parse_series_update};
 
 const COMPACT_NAN: DumpOptions = DumpOptions {
@@ -227,19 +226,6 @@ fn system_files_and_extensions_match_python() {
             matches!(get(case, "image"), JsonValue::Bool(true)),
             "{path:?}"
         );
-    }
-}
-
-#[test]
-fn layer_split_matches_python() {
-    let v = vectors();
-    for case in list(v.get("layers").unwrap()) {
-        let name = s(get(case, "name"));
-        let expected = get(case, "split")
-            .as_array()
-            .map(|pair| (s(&pair[0]).to_owned(), s(&pair[1]).to_owned()));
-        let actual = split_layer_sidecar(name).map(|(a, b)| (a.to_owned(), b.to_owned()));
-        assert_eq!(actual, expected, "{name:?}");
     }
 }
 

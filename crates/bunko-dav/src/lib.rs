@@ -177,11 +177,6 @@ pub(crate) struct Inner {
     pub roots: Roots,
     pub write_locks: PathWriteLocks,
     pub history_writers: AccountWriteLocks,
-    /// One archive publish per library folder at a time, from the last check of its
-    /// name against the folder's archives to the publish
-    /// ([`methods::archive_name_check`]): two archives the filename fold makes one
-    /// volume name never both land. Keyed by the folder's physical path, folded.
-    pub archive_publishes: AccountWriteLocks,
     pub locks: LockManager,
     pub dead: DeadProps,
     pub damage: DamageMemory,
@@ -229,7 +224,6 @@ impl Dav {
                 roots,
                 write_locks: PathWriteLocks::new(),
                 history_writers: AccountWriteLocks::default(),
-                archive_publishes: AccountWriteLocks::default(),
                 locks: LockManager::new(),
                 dead: DeadProps::default(),
                 damage: DamageMemory::default(),
@@ -271,7 +265,7 @@ impl Dav {
             paths::Target::Library(rel) => {
                 let roots = &self.inner.roots;
                 match roots.personal(&rel) {
-                    Some(file) => roots.personal_path(&file.rel, caller?),
+                    Some(file) => roots.personal_path(&file, caller?),
                     None => roots.library_member(&roots.library, &rel),
                 }
             }

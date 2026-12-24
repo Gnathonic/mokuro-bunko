@@ -95,7 +95,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use bunko_core::sidecar_names::{self, LayerClass, SidecarClass, strip_suffix_ci as strip_ci};
+use bunko_core::sidecar_names::{self, LayerClass, SidecarClass, strip_suffix_folded};
 use bunko_store::{Durability, Health, LibraryStore, Mode, Origin, WatchEvent};
 use parking_lot::{Condvar, Mutex};
 use rusqlite::{OptionalExtension, params};
@@ -199,8 +199,8 @@ pub trait CaseMergePolicy: Send + Sync {
 }
 
 /// `edit`, `curated` and their `-<n>` copies: layers whose content shows a human,
-/// never Bunko's model output (D4, D27). Exact-case, like every layer id (sidecar
-/// names rule v1).
+/// never Bunko's model output (D4, D27). Read on the folded id, like every layer id
+/// (sidecar names rule 2).
 pub fn is_unstamped_layer_id(id: &str) -> bool {
     matches!(
         sidecar_names::layer_class(strip_counter(id)),
@@ -798,18 +798,19 @@ struct Named {
 }
 
 /// The folded stems of the `.cbz` archives among `names`: only they anchor sidecars
-/// (rule v1). A `.zip` is still an [`Part::Archive`] for grouping moves.
+/// (rule 2). A `.zip` is still an [`Part::Archive`] for grouping moves.
 fn archive_stems<'a>(names: impl Iterator<Item = &'a str>) -> HashSet<String> {
     sidecar_names::volume_stems(names)
 }
 
 /// `(stem, suffix, part)` of a file name, given the folder's archive stems.
 fn split_name(name: &str, stems: &HashSet<String>) -> (String, String, Part) {
-    if let Some(s) = strip_ci(name, ".cbz").or_else(|| strip_ci(name, ".zip")) {
+    if let Some(s) = strip_suffix_folded(name, ".cbz").or_else(|| strip_suffix_folded(name, ".zip"))
+    {
         return (s.to_string(), name[s.len()..].to_string(), Part::Archive);
     }
     if let Some((base, _)) = sidecar_names::split_mokuro(name) {
-        // The listing is at hand, so rule v1 decides: all-digit ids are layers.
+        // The listing is at hand, so rule 2 decides: all-digit ids are layers.
         if let SidecarClass::Layer { stem, id, .. } = sidecar_names::classify(name, stems) {
             return (
                 stem.to_string(),
@@ -819,7 +820,7 @@ fn split_name(name: &str, stems: &HashSet<String>) -> (String, String, Part) {
         }
         return (base.to_string(), name[base.len()..].to_string(), Part::Main);
     }
-    if let Some(s) = strip_ci(name, ".webp") {
+    if let Some(s) = strip_suffix_folded(name, ".webp") {
         return (s.to_string(), name[s.len()..].to_string(), Part::Cover);
     }
     (name.to_string(), String::new(), Part::Other)
@@ -3380,7 +3381,7 @@ impl<B: Backend> RemoteStore<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FILE_VS_FOLDER, RECREATING};
+    use super::*;
 
     /// The admin page words its question before "Keep this copy" by these two details.
     #[test]
@@ -3388,6 +3389,23 @@ mod tests {
         let page = include_str!("../../../web/admin/storage.js");
         for detail in [RECREATING, FILE_VS_FOLDER] {
             assert!(page.contains(&format!("'{detail}'")), "{detail}");
+        }
+    }
+
+    /// Suffixes are read on the one fold: a volume's archive and cover pair with their
+    /// other spellings whichever characters spell them.
+    #[test]
+    fn suffixes_are_read_on_the_fold() {
+        let stems = archive_stems(["V.cb\u{200B}z"].into_iter());
+        for (name, suffix, part) in [
+            ("v.CBZ", ".CBZ", Part::Archive),
+            ("V.cb\u{200B}z", ".cb\u{200B}z", Part::Archive),
+            ("V.WEBP", ".WEBP", Part::Cover),
+            ("V.web\u{200D}p", ".web\u{200D}p", Part::Cover),
+        ] {
+            let (stem, got, got_part) = split_name(name, &stems);
+            assert_eq!((fold(&stem).as_str(), got.as_str()), ("v", suffix));
+            assert!(got_part == part, "{name:?}");
         }
     }
 }

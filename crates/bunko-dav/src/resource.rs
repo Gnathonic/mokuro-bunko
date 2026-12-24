@@ -1,5 +1,6 @@
 //! Resources of the DAV tree and their live properties (spec §8.1–8.2).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -521,7 +522,7 @@ impl Roots {
             }
             Target::Library(rel) => {
                 if let Some(file) = self.personal(&rel) {
-                    let phys = self.personal_path(&file.rel, caller?)?;
+                    let phys = self.personal_path(&file, caller?)?;
                     if !self.listed_as_spelled(&phys) {
                         return None;
                     }
@@ -586,14 +587,20 @@ impl Roots {
     }
 
     /// The checks a PUT to the library path `rel` owes as a correction or curated
-    /// layer (D27), `None` for any other file. Blocking (lists the folder, only for
-    /// such names).
-    pub(crate) fn layer_put_rule(&self, rel: &str) -> Option<Result<(), personal::LayerRefusal>> {
-        let rel = rel.trim_matches('/');
-        let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    /// layer (D27), `None` for any other file. `name`: its last segment as the client
+    /// spelled it. Blocking (lists the folder, only for such names).
+    pub(crate) fn layer_put_rule(
+        &self,
+        rel: &str,
+        name: &str,
+        caller: Option<Caller<'_>>,
+    ) -> Option<Result<(), personal::LayerRefusal>> {
         sidecar_names::split_layer(name)?;
+        let rel = rel.trim_matches('/');
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
         let folder = self.library_member(&self.library, parent)?;
-        personal::layer_put_rule(name, &personal::names_in(&folder))
+        let owner = caller.is_some_and(|c| c.owns_cloud_root);
+        personal::layer_put_rule(name, &personal::names_in(&folder), owner)
     }
 
     /// [`Roots::personal`] for `name` in the library folder `folder` listing `names`.
@@ -605,21 +612,26 @@ impl Roots {
             return None;
         }
         let folder_rel = self.library_rel(folder)?;
-        let rel = if folder_rel.is_empty() {
-            name.to_string()
-        } else {
-            format!("{folder_rel}/{name}")
+        let at = |name: Cow<'_, str>| {
+            if folder_rel.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{folder_rel}/{name}")
+            }
         };
-        Some(PersonalFile { rel })
+        Some(PersonalFile {
+            rel: at(personal::physical_name(name, names)),
+            overlay: at(personal::canonical_name(name, names)),
+        })
     }
 
-    /// Where `caller`'s copy of the personal library file `rel` is: the physical file
+    /// Where `caller`'s copy of the personal library file `file` is: the physical file
     /// for the cloud-root owner, else the account's overlay.
-    pub(crate) fn personal_path(&self, rel: &str, caller: Caller<'_>) -> Option<PathBuf> {
+    pub(crate) fn personal_path(&self, file: &PersonalFile, caller: Caller<'_>) -> Option<PathBuf> {
         if caller.owns_cloud_root {
-            self.library_member(&self.library, rel)
+            self.library_member(&self.library, &file.rel)
         } else {
-            personal::overlay_path(&self.library, &self.users, caller.username, rel)
+            personal::overlay_path(&self.library, &self.users, caller.username, &file.overlay)
         }
     }
 
@@ -672,7 +684,7 @@ impl Roots {
                 if reader_tree::is_per_user_root_name(name) {
                     Some((self.user_path(caller?, name)?, FileKind::Progress))
                 } else if let Some(file) = self.personal_member(&self.library, name) {
-                    Some((self.personal_path(&file.rel, caller?)?, FileKind::Personal))
+                    Some((self.personal_path(&file, caller?)?, FileKind::Personal))
                 } else {
                     Some((self.library_member(&self.library, name)?, FileKind::Library))
                 }
@@ -692,7 +704,7 @@ impl Roots {
             }
             // The folder is inside the library; its member must stay there too.
             Resource::Folder { phys, .. } => match self.personal_member(phys, name) {
-                Some(file) => Some((self.personal_path(&file.rel, caller?)?, FileKind::Personal)),
+                Some(file) => Some((self.personal_path(&file, caller?)?, FileKind::Personal)),
                 None => self
                     .library_member(phys, name)
                     .map(|p| (p, FileKind::Library)),
@@ -750,7 +762,7 @@ impl Roots {
         // A correction moves to the caller's copy, archive or not (X10: the reader
         // moves layers before the archive).
         if let Some(file) = self.personal_member(dir, name) {
-            return Some((self.personal_path(&file.rel, caller?)?, FileKind::Personal));
+            return Some((self.personal_path(&file, caller?)?, FileKind::Personal));
         }
         let candidate = dir.join(name);
         let rel = self.library_rel(&candidate)?;
@@ -882,7 +894,7 @@ impl Roots {
     }
 
     /// `caller`'s overlays of the library folder `folder_rel` (virtual folder `vpath`,
-    /// physical `folder`) that rule v1, over the folder's whole listing, gives to an
+    /// physical `folder`) that rule 2, over the folder's whole listing, gives to an
     /// archive a request reaches: never a hidden case variant's (named by its exact
     /// stem), nor one beside no archive.
     fn overlays_in(
@@ -1026,7 +1038,7 @@ impl Roots {
             raw.push((name, utf8, is_dir, is_symlink, entry));
         }
         // Another spelling of a listed name (only a case-sensitive disk or a remote
-        // store holds one) is shadowed, and so are the files rule v1 gives to a
+        // store holds one) is shadowed, and so are the files rule 2 gives to a
         // shadowed archive: no request reaches them, so they are not listed.
         let shadowed = if bunko_core::names::has_fold_collision(
             raw.iter()
@@ -1369,7 +1381,25 @@ mod tests {
             rel("S/Nope.edit.mokuro").as_deref(),
             Some("S/Nope.edit.mokuro")
         );
-        assert_eq!(rel("S/Vol.EDIT.mokuro"), None);
+        // Rule 2 reads ids folded: `Vol.EDIT.mokuro` is the caller's correction too,
+        // kept as `<archive stem>.<folded id>.mokuro` (R9), as is a padded id.
+        assert_eq!(
+            rel("S/Vol.EDIT.mokuro").as_deref(),
+            Some("S/Vol.edit.mokuro")
+        );
+        assert_eq!(
+            rel("S/VOL.ed\u{200B}it-2.mokuro.gz").as_deref(),
+            Some("S/Vol.edit-2.mokuro.gz")
+        );
+        // A spelling the folder lists is kept for the cloud-root owner, whose file it is,
+        // and for nobody else.
+        std::fs::write(base.join("library/S/Vol.Edit.mokuro"), b"{}").unwrap();
+        let file = roots.personal("S/Vol.Edit.mokuro").unwrap();
+        assert_eq!(
+            (file.rel.as_str(), file.overlay.as_str()),
+            ("S/Vol.Edit.mokuro", "S/Vol.edit.mokuro")
+        );
+        std::fs::remove_file(base.join("library/S/Vol.Edit.mokuro")).unwrap();
         assert_eq!(rel("S/Vol.edited.mokuro"), None);
         assert_eq!(rel("S/D.edit.mokuro"), None);
         assert_eq!(
@@ -1384,19 +1414,20 @@ mod tests {
             owns_cloud_root: true,
             ..alice
         };
+        let file = roots.personal("S/Vol.edit.mokuro").unwrap();
         assert_eq!(
-            roots.personal_path("S/Vol.edit.mokuro", alice),
+            roots.personal_path(&file, alice),
             Some(base.join("users/alice/edits/S/Vol.edit.mokuro"))
         );
         assert_eq!(
-            roots.personal_path("S/Vol.edit.mokuro", owner),
+            roots.personal_path(&file, owner),
             Some(base.join("library/S/Vol.edit.mokuro"))
         );
         let nobody = Caller {
             username: "..",
             owns_cloud_root: false,
         };
-        assert_eq!(roots.personal_path("S/Vol.edit.mokuro", nobody), None);
+        assert_eq!(roots.personal_path(&file, nobody), None);
     }
 
     #[test]

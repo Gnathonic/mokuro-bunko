@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bunko_core::config::{GoogleProject, LibraryBackend, LibraryConfig};
+use bunko_core::names::fold_name;
 use bunko_core::{Config, StorageLayout};
 use bunko_remote::{Backend, CacheStats, CloudHooks, EngineState, RemoteStore, RemoteStoreConfig};
 use bunko_store::{Health, LibraryStore, MountGuard};
@@ -491,8 +492,14 @@ impl StoreHandle {
             .map(|c| {
                 // A blocked case merge offers "Keep this copy" / "Keep that copy".
                 let resolvable = c.kind == "case-merge-blocked" && !c.this.is_empty();
+                // The file names as the merge compares them, for the page's question.
+                let folded = |paths: &[String]| -> Vec<String> {
+                    let name = |p: &String| fold_name(p.rsplit('/').next().unwrap_or(p));
+                    paths.iter().map(name).collect()
+                };
                 json!({"id": c.id, "kind": c.kind, "path": c.path, "detail": c.detail,
                        "first_seen": c.first_seen, "this": c.this, "that": c.that,
+                       "this_names": folded(&c.this), "that_names": folded(&c.that),
                        "resolvable": resolvable})
             })
             .collect();

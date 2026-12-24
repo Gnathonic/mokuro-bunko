@@ -24,6 +24,7 @@ use crate::upload::{self, Rejection, Staging, Stored};
 use crate::{Inner, paths};
 use bunko_core::Role;
 use bunko_core::reader_tree::{self, HistoryShape};
+use bunko_core::sidecar_names::{LayerClass, Suffix, layer_class, split_layer, suffix_of};
 
 enum PutError {
     /// The writer's own verdict (truncated, corrupted-in-transit, archive-*, disk-full,
@@ -87,7 +88,7 @@ pub(crate) async fn put(inner: &Arc<Inner>, req: &Req, body: Body) -> Resp {
         }
         Err(PutError::Dav(e)) => e.into_response_for(role),
     };
-    if req.path.to_lowercase().ends_with(".cbz") {
+    if suffix_of(&req.path) == Some(Suffix::Cbz) {
         response::set_header(&mut resp, "x-mokuro-put", "verified");
     }
     resp
@@ -125,7 +126,7 @@ fn set_retry_after(resp: &mut Resp, secs: Option<u64>) {
 
 /// See [`crate::put_refusal_verdict`].
 pub(crate) fn refusal_verdict(path: &str, mut resp: Resp) -> Resp {
-    let cbz = path.to_lowercase().ends_with(".cbz");
+    let cbz = suffix_of(path) == Some(Suffix::Cbz);
     if crate::put_gives_verdict(path) && !resp.status().is_success() {
         let (status, reason, mut detail, retry) =
             upload::failure_for_status(resp.status().as_u16());
@@ -183,8 +184,9 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     // `.mokuro` with an edit's body, checked before anything is staged.
     let layer_rule = match paths::classify(&req.path) {
         paths::Target::Library(rel) => {
-            let inner2 = inner.clone();
-            super::blocking(move || inner2.roots.layer_put_rule(&rel)).await?
+            let sent = paths::uri_name(req.sent.as_deref().unwrap_or(&req.path)).to_string();
+            let (inner2, ctx) = (inner.clone(), req.ctx.clone());
+            super::blocking(move || inner2.roots.layer_put_rule(&rel, &sent, ctx.caller())).await?
         }
         _ => None,
     };
@@ -206,6 +208,31 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
                 "no-volume",
                 "No volume for these corrections: a .cbz of that name must be beside them, \
                  and the name must end in .mokuro.",
+                false,
+            )
+            .into());
+        }
+        Some(Err(LayerRefusal::Respell { listed, to })) => {
+            // The curated layer is everyone's, and an account that may publish it need not
+            // be one that may rename files; a correction is the caller's own.
+            let curated =
+                split_layer(&to).is_some_and(|(_, id, _)| layer_class(&id) == LayerClass::Curated);
+            let settle = if curated {
+                format!(
+                    "An editor or admin can rename that file to {to:?}; they can be saved \
+                     again after that."
+                )
+            } else {
+                format!("Rename that file to {to:?}, then save them again.")
+            };
+            return Err(Rejection::new(
+                409,
+                "case-variant",
+                format!(
+                    "The folder lists this file as {listed:?}, a name Mokuro Reader up to 1.12 \
+                     does not show with the volume: nobody using it would see these \
+                     corrections. {settle}"
+                ),
                 false,
             )
             .into());
@@ -408,22 +435,6 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     if let Some(recheck) = req.ctx.ownership_recheck.clone() {
         staging.recheck_before_publish(Box::new(move || recheck()));
     }
-    // One volume name per fold, asked again from the folder as it is when this archive
-    // lands, for every account: an archive that landed while this body was read (dispatch
-    // judged the listing before it) and that the fold makes one volume name with this
-    // one keeps it. One archive publish per folder at a time, so of two such uploads only
-    // the first to land is published.
-    if super::lands_library_archive(inner, &dest) {
-        let dest2 = dest.clone();
-        staging.check_name_before_publish(
-            inner.archive_publishes.clone(),
-            super::archive_publish_key(&dest),
-            Box::new(move || {
-                super::archive_name_check(&dest2, None)
-                    .map(|detail| Rejection::new(409, "ambiguous-name", detail, false))
-            }),
-        );
-    }
     // The client's precondition travels with the publish (spec §10 PUT): a remote
     // store checks it against the provider's version, so a change made in the cloud
     // since the client's If-Match (or a file created since its If-None-Match: *) is a
@@ -437,7 +448,7 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     }
     // A history file or a correction is the account's own bytes, never a library OCR
     // file to re-seal.
-    if history.is_none() && !personal && paths::file_name(&dest).to_lowercase().ends_with(".mokuro")
+    if history.is_none() && !personal && suffix_of(&paths::file_name(&dest)) == Some(Suffix::Mokuro)
     {
         let (hooks, dest) = (req.ctx.hooks.clone(), dest.clone());
         staging.before_publish(Box::new(move |staged| {
@@ -649,8 +660,10 @@ async fn history_caps(
 
 /// A `.mokuro` / `.mokuro.gz` OCR file.
 fn is_ocr_sidecar(path: &Path) -> bool {
-    let name = paths::file_name(path).to_lowercase();
-    name.ends_with(".mokuro") || name.ends_with(".mokuro.gz")
+    matches!(
+        suffix_of(&paths::file_name(path)),
+        Some(Suffix::Mokuro | Suffix::MokuroGz)
+    )
 }
 
 /// 0.5.2 `_on_write_committed` + `UploadMiddleware._archive_arrived`. Blocking.

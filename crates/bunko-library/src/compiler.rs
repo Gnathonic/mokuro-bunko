@@ -24,7 +24,7 @@ use crate::paths::SERIES_FILE_NAME;
 use crate::pyjson::{self, DumpOptions, JsonNum, JsonObject, JsonValue};
 use crate::pyunicode;
 use crate::schema::{VolumeEntry, missing_page_count};
-use crate::sidecar::{self, py_stem};
+use crate::sidecar::{self, is_cbz_name, py_stem};
 use crate::store::{CachedEntryWrite, MetadataStore, StoreResult, identity_from_entry};
 
 /// A top-level library folder that holds at least one archive.
@@ -37,10 +37,6 @@ pub struct SeriesFolder {
 /// Library-relative key of a volume's archive — the entry cache's key.
 pub fn volume_key_for(series_title: &str, volume_title: &str) -> String {
     format!("{series_title}/{volume_title}.cbz")
-}
-
-fn is_cbz_name(name: &str) -> bool {
-    pyunicode::lower(name).ends_with(".cbz")
 }
 
 /// `iter_series_folders`: top-level, non-hidden directories (symlinks

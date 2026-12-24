@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use bunko_core::generations::Generation;
-use bunko_core::sidecar_names::Folder;
+use bunko_core::sidecar_names::{Folder, strip_suffix_folded};
 use bunko_library::sidecar;
 use bunko_store::fs;
 
@@ -131,7 +131,7 @@ pub fn listed_sidecar_paths_in(
     Some(match (listed(&plain), listed(&gz)) {
         (false, true) => {
             let name = gz.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            let base = name.get(..name.len().saturating_sub(3)).unwrap_or(name);
+            let base = strip_suffix_folded(name, ".gz").unwrap_or(name);
             (directory.join(base), gz)
         }
         (true, false) => {
@@ -142,12 +142,13 @@ pub fn listed_sidecar_paths_in(
     })
 }
 
-/// `needs_sidecar`, the other way round: rule v1 finds the row's sidecar or its `.gz`
-/// in the archive's folder listing, in any spelling of the volume's stem (`V.MOKURO`,
-/// `v.fast.mokuro` on a case-sensitive disk), the layer id exact. Decided from the
-/// listing alone, never by opening a built name, so every host answers alike; the
-/// writer ([`listed_sidecar_paths`]) declines what rule v1 does not give the archive, so
-/// a row is never owed for a file that cannot be its own (`V.FAST.mokuro`).
+/// `needs_sidecar`, the other way round: rule 2 finds the row's sidecar or its `.gz`
+/// in the archive's folder listing, in any spelling of the volume's stem and layer id
+/// (`V.MOKURO`, `v.FAST.mokuro`: rule 2 reads them folded). Decided from the listing
+/// alone, never by opening a built name, so every host answers alike; the writer
+/// ([`listed_sidecar_paths`]) declines what rule 2 does not give the archive (another
+/// archive's file in a fold group), so a row is never owed for a file that cannot be
+/// its own.
 /// `folder`: the archive's folder when a walk has listed it; else it is listed here.
 pub fn row_done(cbz: &Path, row: &Generation, folder: Option<&Folder>) -> bool {
     let listed_in = |folder: &Folder| {
@@ -220,7 +221,7 @@ fn compute_in(
         return None;
     }
     // Nothing is owed that could not be written: a sidecar whose every listed spelling
-    // is another archive's (rule v1, a shadowed archive's included). Such a volume is
+    // is another archive's (rule 2, a shadowed archive's included). Such a volume is
     // left as it is until its case variants are merged by hand (doctor reports them).
     let own_names;
     let names: &sidecar::Listed = match listed {
@@ -304,7 +305,7 @@ fn compute_in(
 /// Every `library/**/*.cbz` (any case), sorted. The per-user names at the root (a cloud
 /// progress user's `history/`, a series spelled like one) are not walked, nor is
 /// anything a case-variant group freezes ([`bunko_core::fold_groups`]): the members of
-/// a group, the winner included, the files rule v1 gives their archives, and everything
+/// a group, the winner included, the files rule 2 gives their archives, and everything
 /// inside a member folder. Volumes there are owed nothing until the group is merged.
 pub fn list_archives(library: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
@@ -731,7 +732,7 @@ mod tests {
         assert!(still_owed(lib, "S/V1.CBZ", &rows()[0], false));
     }
 
-    /// Sidecar names rule v1: a sidecar in another spelling of the volume's stem
+    /// Sidecar names rule 2: a sidecar in another spelling of the volume's stem
     /// (`V.MOKURO`, `v2.fast.mokuro.gz`) is the volume's, so the
     /// walk does not OCR it again and write a second primary beside it.
     #[test]
@@ -770,14 +771,16 @@ mod tests {
         assert!(still_owed(lib, "S/X.cbz", &rows()[0], false));
     }
 
-    /// A layer file whose id is spelled in another case (`Vol.FAST.mokuro.gz`) is no
-    /// layer of the volume by rule v1 (the id exact), and it is the layer's name by the
-    /// filename fold: the walk owes nothing a write could not fill (it would be a second
-    /// spelling of that file), so the row is neither done nor owed again and again, and
-    /// the same on every host (decided from the listing, never by opening a built name).
+    /// A layer file whose id is spelled in another case (`Vol.FAST.mokuro.gz`) is that
+    /// layer: sidecar names rule 2 reads ids folded. The row is done, nothing is owed,
+    /// and a result would go to the listed spelling (never a second one), the same on
+    /// every host (decided from the listing, never by opening a built name).
     #[test]
-    fn a_layer_id_in_another_case_is_never_owed() {
-        for other in ["Vol.FAST.mokuro.gz", "Vol.Fast.mokuro"] {
+    fn a_layer_id_in_another_case_is_that_layer() {
+        for (other, plain) in [
+            ("Vol.FAST.mokuro.gz", "Vol.FAST.mokuro"),
+            ("Vol.Fast.mokuro", "Vol.Fast.mokuro"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let lib = dir.path();
             let s = lib.join("S");
@@ -787,8 +790,12 @@ mod tests {
             }
             let cbz = s.join("Vol.cbz");
             let layer = &rows()[1];
-            assert!(!row_done(&cbz, layer, None), "{other}");
-            assert_eq!(listed_sidecar_paths(&cbz, ".fast.mokuro"), None, "{other}");
+            assert!(row_done(&cbz, layer, None), "{other}");
+            assert_eq!(
+                listed_sidecar_paths(&cbz, ".fast.mokuro"),
+                Some((s.join(plain), s.join(format!("{plain}.gz")))),
+                "{other}"
+            );
             let index = walk(lib, &rows(), &FileFacts, None, &KnownPages::new());
             assert!(index.volumes.is_empty(), "{other}: {:?}", index.volumes);
             assert!(!still_owed(lib, "S/Vol.cbz", layer, false), "{other}");
@@ -826,6 +833,13 @@ mod tests {
             pair("v.mokuro", "v.mokuro.gz")
         );
         std::fs::remove_file(s.join("v.mokuro.gz")).unwrap();
+        // A `.gz` only the fold shows is cut off whole: never one path for both.
+        std::fs::write(s.join("v.mokuro.g\u{200D}z"), b"{}").unwrap();
+        assert_eq!(
+            listed_sidecar_paths(&s.join("V.cbz"), ".mokuro"),
+            pair("v.mokuro", "v.mokuro.g\u{200D}z")
+        );
+        std::fs::remove_file(s.join("v.mokuro.g\u{200D}z")).unwrap();
         std::fs::write(s.join("v.mokuro"), b"{\"pages\":[]}").unwrap();
         let (plain, gz) = listed_sidecar_paths(&s.join("V.cbz"), ".mokuro").unwrap();
         assert_eq!(
@@ -844,7 +858,7 @@ mod tests {
         );
     }
 
-    /// A shadowed archive keeps the files its exact stem names (rule v1 over the whole
+    /// A shadowed archive keeps the files its exact stem names (rule 2 over the whole
     /// listing, as the walk reads it): the archive that shadows it is never given
     /// `v.mokuro` or `v.webp` to overwrite, and is owed nothing until the two are merged
     /// by hand. Where the host folds `V.cbz` and `v.cbz` into one entry, that one entry

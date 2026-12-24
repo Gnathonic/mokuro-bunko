@@ -419,7 +419,7 @@ pub(crate) fn old_on_disk_name_for_measure(parent: &Path, name: &str, top: bool)
 
 /// A request may spell a sidecar's suffix with a character the filename fold joins to
 /// it (`.mo\u{212A}uro`, a Kelvin sign): it still reaches `kingdom.edit.mokuro`, which
-/// rule v1 gives the hidden `kingdom.cbz` (`KıNgdom.cbZ` is its group's byte-smallest
+/// rule 2 gives the hidden `kingdom.cbz` (`KıNgdom.cbZ` is its group's byte-smallest
 /// winner), so it must be hidden for that spelling too, not only for `.mokuro` (seen on
 /// macOS, where the generated listings differ from Linux).
 #[test]
@@ -446,6 +446,36 @@ fn a_sidecar_suffix_spelled_by_the_fold_is_still_hidden() {
         on_disk_name(&dir, "\u{212A}ıngdom.cbz", false).as_deref(),
         Some("KıNgdom.cbZ")
     );
+}
+
+/// The files of a hidden archive are hidden however their own suffix is spelled in the
+/// listing: the cover and the no-cover marker of a shadowed `kingdom.cbz` too.
+#[test]
+fn a_hidden_archives_cover_and_marker_are_hidden_in_every_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("kingdom");
+    let own = [
+        "kingdom.web\u{200B}p",
+        "kingdom.no\u{200B}cover",
+        "kingdom.mo\u{200B}kuro",
+    ];
+    let names = [&["KIngdom.cbZ", "kingdom.cbz"][..], &own[..]].concat();
+    if create(
+        &dir,
+        &names
+            .iter()
+            .map(|n| (n.to_string(), false))
+            .collect::<Vec<_>>(),
+    ) > 0
+    {
+        eprintln!("this file system files the two archive spellings as one: nothing to check");
+        return;
+    }
+    for name in own {
+        for top in [false, true] {
+            assert_eq!(on_disk_name(&dir, name, top), None, "{name:?} top={top}");
+        }
+    }
 }
 
 pub(crate) static TEST_MOUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

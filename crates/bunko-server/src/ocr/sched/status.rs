@@ -170,7 +170,7 @@ impl Scheduler {
     // --- cards and lists -----------------------------------------------------------------------
 
     /// Volumes whose primary row has a live failure record (not made void by a replaced
-    /// archive) → the public text of its kind, keyed by the casefolded library-relative
+    /// archive) → the public text of its kind, keyed by the folded library-relative
     /// archive path. What the catalog's "OCR failed" badge says; never the error itself.
     pub fn failing_volumes(&self) -> std::collections::HashMap<String, String> {
         let Some(primary) = self.settings.rows.iter().find(|r| r.primary) else {
@@ -197,7 +197,7 @@ impl Scheduler {
             let error = record.get("error").and_then(Value::as_str).unwrap_or("");
             let kind = bunko_sched::failures::FailureKind::of(error);
             out.insert(
-                bunko_library::pyunicode::casefold(key),
+                bunko_core::names::fold_name(key),
                 kind.public_text().to_string(),
             );
         }

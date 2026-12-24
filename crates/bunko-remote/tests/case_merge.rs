@@ -1078,7 +1078,7 @@ fn identical_archives_move_a_loser_only_layer_in_under_the_winners_stem() {
     )));
 }
 
-/// Rule v1: with no `vol 1.5.cbz` listed, `vol 1.5.mokuro` is layer `5` of `vol 1`
+/// Rule 2: with no `vol 1.5.cbz` listed, `vol 1.5.mokuro` is layer `5` of `vol 1`
 /// (all-digit ids are layers when the listing says so), and moves in with it.
 #[test]
 fn a_digit_only_layer_id_groups_as_a_layer() {
@@ -1094,6 +1094,30 @@ fn a_digit_only_layer_id_groups_as_a_layer() {
     t.policy();
     t.wait_merges(1);
     assert_eq!(t.names("Kingdom"), ["Vol 1.5.mokuro", "Vol 1.cbz"]);
+    assert!(t.at("kingdom").is_none());
+}
+
+/// Rule 2 reads layer ids folded: the loser's `Vol 1.GCV.mokuro` is the winner's layer
+/// `gcv`, so an identical copy merges as one layer (the loser's goes to the trash).
+#[test]
+fn a_miscased_layer_id_merges_as_the_same_layer() {
+    let t = T::new(
+        FakeBackend::drive_like(),
+        &[
+            ("Kingdom/Vol 1.cbz", b"same"),
+            ("Kingdom/Vol 1.gcv.mokuro", &mokuro("layer")),
+            ("kingdom/Vol 1.cbz", b"same"),
+            ("kingdom/Vol 1.GCV.mokuro", &mokuro("layer")),
+        ],
+    );
+    t.steady();
+    t.policy();
+    t.wait_merges(1);
+    assert_eq!(t.names("Kingdom"), ["Vol 1.cbz", "Vol 1.gcv.mokuro"]);
+    assert_eq!(
+        t.bytes("Kingdom/Vol 1.gcv.mokuro").unwrap(),
+        mokuro("layer")
+    );
     assert!(t.at("kingdom").is_none());
 }
 
@@ -1161,21 +1185,14 @@ fn a_differing_curated_layer_moves_in_as_curated_2() {
 }
 
 #[test]
-fn unstamped_layer_ids_are_exact() {
+fn unstamped_layer_ids_are_read_folded() {
     use bunko_remote::merge::is_unstamped_layer_id;
-    for id in ["edit", "edit-2", "curated", "curated-3"] {
+    // Ids are read folded (sidecar names rule 2): `EDIT` is `edit`.
+    for id in ["edit", "edit-2", "curated", "curated-3", "EDIT", "Curated"] {
         assert!(is_unstamped_layer_id(id), "{id}");
     }
-    // Ids match as written (rule v1): `EDIT` is no layer at all. `pre-upgrade` and
-    // `previous-ocr` are hand-made ids like any other.
-    for id in [
-        "EDIT",
-        "Curated",
-        "hayai-nova",
-        "editor",
-        "pre-upgrade",
-        "previous-ocr",
-    ] {
+    // `pre-upgrade` and `previous-ocr` are hand-made ids like any other.
+    for id in ["hayai-nova", "editor", "pre-upgrade", "previous-ocr"] {
         assert!(!is_unstamped_layer_id(id), "{id}");
     }
 }

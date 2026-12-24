@@ -66,11 +66,7 @@ pub fn compile_sidecar_capped(path: &Path, cap: u64) -> Option<CompiledSidecar> 
     // ahead immediately when the spool is full) instead of sixteen 256 KiB probes.
     // No-op on local files.
     file.will_read(0, u64::MAX);
-    let gz = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| pyunicode::lower(name).ends_with(".gz"));
-    if gz {
+    if crate::sidecar::is_gz(path) {
         let raw = CappedReader::new(file, cap);
         let reader = PythonGzReader::new(BufReader::with_capacity(BUF_CAP, raw));
         compile_sidecar_reader(reader, cap)
