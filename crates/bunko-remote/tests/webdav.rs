@@ -112,6 +112,9 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
             if status == 429 {
                 r = r.header("retry-after", "7");
             }
+            // Read the request to its end first, as real servers do: with bytes left
+            // unread the connection is reset, and Windows then drops the answer too.
+            let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
             return r.body(Body::empty()).unwrap();
         }
         None => {}
