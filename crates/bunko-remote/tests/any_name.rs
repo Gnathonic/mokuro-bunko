@@ -663,7 +663,12 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
             false => fs::remove_file(t.abs("Saga/extras")),
         }
         .unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}");
+        // A file's delete can also find the folder shown by now.
+        let folder = !series && e.kind() == std::io::ErrorKind::IsADirectory;
+        assert!(
+            folder || e.kind() == std::io::ErrorKind::DirectoryNotEmpty,
+            "{e}"
+        );
         assert_eq!(dav.state.lock().deletes, Vec::<Vec<u8>>::new());
         assert_eq!(
             dav.list(&[b"Saga", b"extras"]),

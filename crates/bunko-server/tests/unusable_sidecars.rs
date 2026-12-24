@@ -2101,6 +2101,13 @@ mod server {
             named(&notices[0]),
             "them.\nRanma 1\u{241B}／2/Ranma 1\u{241B}／2 1.mokuro: damaged.\nRe:Zero/Re:Zero 1.mokuro: damaged."
         );
+        // The next upload has to be this one: what the look at the library wrote is up.
+        let storage = server.services.storage.as_ref().unwrap();
+        let t0 = std::time::Instant::now();
+        while storage.owed().pending > 0 {
+            assert!(t0.elapsed() < Duration::from_secs(20), "uploads still owed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         // Refused for good: an entry among the storage's conflicts.
         fake.fail_next(FakeOp::Upload, bunko_remote::BErr::TooLarge);
         let staged = server.dir.path().join("result");

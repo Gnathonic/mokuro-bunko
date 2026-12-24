@@ -3329,7 +3329,7 @@ fn the_entry_about_a_folder_that_stays_comes_back() {
         t.wait_closed();
 
         silent.store(true, Ordering::SeqCst);
-        t.s().expire_merge_memos();
+        t.plan_again(1);
         entry("no answer", "not described");
         silent.store(false, Ordering::SeqCst);
         entry("an answer again", "did not rename it");

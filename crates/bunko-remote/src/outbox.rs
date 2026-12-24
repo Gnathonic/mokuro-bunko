@@ -259,6 +259,7 @@ pub(crate) struct Op {
     pub offline_tries: u32,
     /// Not persisted: the files ([`Core::files_under`]) the folder this op removes for good
     /// showed when that was asked for. Another one that is there by now stops the delete.
+    /// None for the delete of a file: one that finds a folder there leaves it alone.
     pub shown: Option<Arc<HashMap<String, String>>>,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
@@ -533,6 +534,14 @@ pub(crate) fn unseen_in(dir: &RelPath) -> io::Error {
     io::Error::new(
         io::ErrorKind::DirectoryNotEmpty,
         format!("{dir}: the folder holds something Bunko does not show, so it was not removed"),
+    )
+}
+
+/// Why the file `rel` was not removed: a folder has its path by now.
+fn folder_now(rel: &RelPath) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::DirectoryNotEmpty,
+        format!("{rel}: this is a folder by now, so it was not removed"),
     )
 }
 
@@ -2451,6 +2460,13 @@ impl<B: Backend> Core<B> {
                 Err(e) => return Ok(self.on_error(op, e, None).await),
             },
         };
+        // Asked for as a file's delete ([`Op::shown`] is a folder's): the folder stays, also
+        // where the feed has brought it into the index since, with all that is in it.
+        if folder && by_path && op.shown.is_none() {
+            self.finish(op, OpState::Discarded);
+            self.feed.poll_now();
+            return Ok(Some(Step::Gave(folder_now(&op.dest))));
+        }
         if folder {
             // The index last: it can have got a file while the storage was asked.
             let unseen = self.holds_unseen(&pid).await;

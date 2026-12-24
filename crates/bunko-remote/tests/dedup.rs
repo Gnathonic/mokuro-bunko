@@ -916,8 +916,11 @@ fn a_stuck_merge_journals_once_however_often_its_memo_expires() {
     let lists = || t.fake.calls(FakeOp::ListDir);
     for _ in 0..5 {
         let before = lists();
-        t.s().expire_merge_memos();
-        wait_until("planned again", || lists() > before);
+        // Again and again: a group is done a moment before its memo is made.
+        wait_until("planned again", || {
+            t.s().expire_merge_memos();
+            lists() > before
+        });
         // A few merge intervals for the pass to finish.
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -961,8 +964,11 @@ fn a_stuck_merge_listed_in_another_order_journals_nothing_new() {
     for i in 0..4 {
         t.fake.reverse_listings(i % 2 == 0);
         let before = lists();
-        t.s().expire_merge_memos();
-        wait_until("planned again", || lists() > before);
+        // Again and again: a group is done a moment before its memo is made.
+        wait_until("planned again", || {
+            t.s().expire_merge_memos();
+            lists() > before
+        });
         std::thread::sleep(Duration::from_millis(300));
     }
     assert_eq!((dedups(""), dedups("S")), (roots, 1));

@@ -2449,6 +2449,38 @@ fn a_folder_with_a_file_the_index_does_not_show_yet_is_not_deleted_for_good() {
     assert_eq!(t.fake.calls(FakeOp::Contents), 0);
 }
 
+/// The delete of a file is not one of a folder: where a folder has taken its place, and the
+/// feed has brought it into the library before the delete runs, it stays with all in it.
+#[test]
+fn the_delete_of_a_file_never_takes_a_folder_that_came_in_its_place() {
+    for inside in ["extras/v9.cbz", "extras/sub/v9.cbz"] {
+        let files: &[(&str, &[u8])] = &[("S/v1.cbz", b"one"), ("S/extras", b"a file")];
+        let t = T::new(FakeBackend::webdav_plain(), files);
+        t.wait_steady();
+        let (fake, new) = (t.fake.clone(), t.abs(&format!("S/{inside}")));
+        let store = Arc::downgrade(t.s());
+        let path = format!("{FOLDER}/S/{inside}");
+        let once = AtomicBool::new(false);
+        t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+            if p == "STAGED" && !once.swap(true, Ordering::AcqRel) {
+                fake.reader_delete(&format!("{FOLDER}/S/extras"));
+                fake.reader_put(&path, b"nine");
+                store.upgrade().unwrap().feed().poll_now();
+                wait_until("the folder is shown", || fs::exists(&new));
+            }
+            false
+        })));
+        let e = fs::remove_file(t.abs("S/extras")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}");
+        assert_eq!(t.fake.deleted_log(), Vec::<String>::new());
+        assert!(fs::is_file(t.abs(&format!("S/{inside}"))));
+        // Whoever asks for the folder itself gets it deleted.
+        t.s().set_failpoint(None);
+        fs::remove_dir_all(t.abs("S/extras")).unwrap();
+        assert!(t.fake.node_at(&format!("{FOLDER}/S/extras")).is_none());
+    }
+}
+
 /// The feed can bring such a file while the delete still waits for Bunko's own writes. The
 /// client was not shown it, so the folder stays all the same, and the next delete takes it.
 #[test]

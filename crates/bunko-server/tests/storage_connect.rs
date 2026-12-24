@@ -630,7 +630,7 @@ impl Cloud {
     fn publish(&self, rel: &str, bytes: &[u8]) {
         let staged = self
             .base
-            .join(format!("staged-{}", rel.replace(['/', '?'], "_")));
+            .join(format!("staged-{}", rel.replace(['/', '?', ':'], "_")));
         std::fs::write(&staged, bytes).unwrap();
         let w = WriteIntent::new(
             Mode::CreateNew,
