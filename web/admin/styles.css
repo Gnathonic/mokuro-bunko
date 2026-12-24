@@ -2237,6 +2237,15 @@ details[open] > .bench-res__summary::before {
     word-break: break-word;
 }
 
+/* "Keep this copy (…)": the paths are what tells the two apart, so they wrap. */
+.storage-list .btn {
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+}
+
 #storage-problems .alert { margin-bottom: 0.75rem; }
 
 /* Classes such as .btn set display, which beats the hidden attribute. */

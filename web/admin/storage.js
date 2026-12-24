@@ -224,7 +224,7 @@ async function loadStorage(signal) {
             ['dup-file', 'dup-recreated', 'case-merge-blocked'].includes(kind));
         stEl('so-conflicts').replaceChildren(...conflicts.map((k) => {
             const li = document.createElement('li');
-            li.textContent = k.kind + ': ' + k.path + (k.detail ? ' — ' + k.detail : '');
+            li.textContent = (k.kind === 'case-merge-blocked' ? 'Not merged' : k.kind) + ': ' + k.path + (k.detail ? ' — ' + k.detail : '');
             if (k.resolvable) {
                 const row = document.createElement('div');
                 row.className = 'connectivity-section__actions';
@@ -606,14 +606,17 @@ async function storagePairingChange() {
 const ST_FOLDER_AGAIN = 'Mokuro Reader keeps recreating this folder';
 const ST_FILE_VS_FOLDER = 'a file and a folder whose names differ only in case';
 
-// The question before "Keep this copy" / "Keep that copy": what goes, and what stays.
+// The question before "Keep this copy" / "Keep that copy": what is kept and what goes, one
+// path to a line, as the two may differ in a single capital letter.
 function storageKeepQuestion(k, choice) {
     const keep = choice === 'this' ? (k.this || []) : (k.that || []);
     const gone = choice === 'this' ? (k.that || []) : (k.this || []);
-    const ask = 'Keep ' + keep.join(', ') + '? ';
+    const ask = (kept, removed, note) => (choice === 'this' ? 'Keep this copy?' : 'Keep that copy?')
+        + '\n\nKept:\n' + kept.join('\n')
+        + '\n\nRemoved, to the provider\'s trash where it has one:\n' + (removed.join('\n') || 'nothing')
+        + (note ? '\n\n' + note : '');
     if (k.detail === ST_FOLDER_AGAIN) {
-        return ask + 'The folder ' + gone.join(', ') + ' is removed with everything in it, '
-            + 'to the provider\'s trash where it has one.';
+        return ask(keep, gone.map((p) => p + ' (the folder, with everything in it)'));
     }
     // As the server decides it: a file goes when the kept side has one of its name, or the
     // archive (a folder is none, whatever its name). With neither it is the only one there
@@ -623,11 +626,10 @@ function storageKeepQuestion(k, choice) {
     const goes = gone.filter((p) => (keep.length === 1 && gone.length === 1)
         || keep.some((q) => name(q) === name(p) || (!besideFolder && /\.(cbz|zip)$/i.test(q))));
     const stays = gone.filter((p) => !goes.includes(p));
-    return ask + 'The other copy (' + goes.join(', ') + ') is removed, to the provider\'s trash where it has one.'
-        + (stays.length ? ' Not removed, as there is no other copy: ' + stays.join(', ') + '.' : '')
-        + (besideFolder ? ' A folder with something in it is not removed for a file.'
+    return ask([...keep, ...stays.map((p) => p + ' (there is no other copy)')], goes,
+        besideFolder ? 'A folder with something in it is not removed for a file.'
             // The page cannot tell a folder from a file without an extension.
-            : goes.some((p) => !/\.[^./ ]+$/.test(p)) ? ' If that is a folder, everything in it goes too.' : '');
+            : goes.some((p) => !/\.[^./ ]+$/.test(p)) ? 'If what is removed is a folder, everything in it goes too.' : '');
 }
 
 async function storageKeepCopy(k, choice) {
