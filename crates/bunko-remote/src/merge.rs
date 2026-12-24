@@ -2870,7 +2870,7 @@ impl<B: Backend> RemoteStore<B> {
             }
             o.dest = dest;
             o.parent_pid = self.core.parent_pid_of(&o.dest);
-            if self.core.save_op(&o).is_ok()
+            if self.core.save_staged(&o).is_ok()
                 && let Err(e) = self.core.stage_deferred(o)
             {
                 tracing::warn!("case merge: re-queueing a write: {e}");

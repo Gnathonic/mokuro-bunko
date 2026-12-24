@@ -537,6 +537,16 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
+    /// [`Core::save_op`] for a Deferred op that [`Core::stage_deferred`] shows in the
+    /// index next. The worker leaves it alone until then: the op's commit clears the
+    /// pending marker, so the marker is set first.
+    pub(crate) fn save_staged(&self, op: &Op) -> io::Result<()> {
+        self.unshown.lock().insert(op.id);
+        self.save_op(op).inspect_err(|_| {
+            self.unshown.lock().remove(&op.id);
+        })
+    }
+
     /// Write `op`'s row only (the caller mirrors it, under `ops` when it must not
     /// race a supersede).
     fn persist_op(&self, op: &Op) -> io::Result<()> {
@@ -968,6 +978,7 @@ impl<B: Backend> Core<B> {
             let (older, saved) = {
                 let mut ops = self.ops.lock();
                 if !ops.contains_key(&op.id) {
+                    self.unshown.lock().remove(&op.id);
                     tracing::debug!(
                         op = op.id,
                         dest = %op.dest,
@@ -1008,13 +1019,21 @@ impl<B: Backend> Core<B> {
                 old.state = OpState::Superseded;
                 self.drop_op(&old, false);
             }
-            saved?;
+            saved.inspect_err(|_| {
+                self.unshown.lock().remove(&op.id);
+            })?;
         }
-        let change = self
-            .index
-            .lock()
-            .set_pending(&op.dest, &op.op_id())
-            .map_err(crate::disk::sql_io)?;
+        let change = {
+            // The worker may take it from here on: its commit waits for the index.
+            let idx = self.index.lock();
+            let staged = self.ops.lock().contains_key(&op.id);
+            if !self.unshown.lock().remove(&op.id) || !staged {
+                // Its file was removed meanwhile, or a case merge showed it already.
+                return Ok(op);
+            }
+            idx.set_pending(&op.dest, &op.op_id())
+                .map_err(crate::disk::sql_io)?
+        };
         if let Some(c) = change {
             self.emit_changes(&[c]);
         }
@@ -2285,9 +2304,11 @@ impl<B: Backend> Core<B> {
         let mut ops = self.ops.lock();
         let pick = {
             let mut pick = None;
+            let unshown = self.unshown.lock();
             for o in ops.values() {
-                // Case-merge steps run in their journal group (merge.rs).
-                if o.group.is_some() {
+                // Case-merge steps run in their journal group (merge.rs); a write its
+                // writer is still staging waits for it.
+                if o.group.is_some() || unshown.contains(&o.id) {
                     continue;
                 }
                 if o.reconcile_only {
@@ -2357,7 +2378,8 @@ impl<B: Backend> Core<B> {
             // Taken under the lock a newer write supersedes under (stage_deferred).
             let claimed = {
                 let ops = self.ops.lock();
-                let op = ops.get(&id).cloned();
+                let unshown = self.unshown.lock().contains(&id);
+                let op = ops.get(&id).filter(|_| !unshown).cloned();
                 if op.is_some() {
                     self.running.store(id, Ordering::Release);
                 }
@@ -2489,6 +2511,16 @@ impl<B: Backend> Core<B> {
             );
             return;
         }
+        // A pending marker stands only for a write still to be sent: one whose op is gone
+        // or has ended would keep its file listed after a removal.
+        let idx = self.index.lock();
+        for id in idx.pending_ops() {
+            let live = |id| self.ops.lock().get(&id).is_some_and(|o| o.state.live());
+            if !id.parse().is_ok_and(live) {
+                let _ = idx.clear_pending(&id);
+            }
+        }
+        drop(idx);
         if let Ok(rd) = std::fs::read_dir(self.outbox_dir()) {
             for f in rd.flatten() {
                 let name = f.file_name().to_string_lossy().into_owned();
