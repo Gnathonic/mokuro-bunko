@@ -993,7 +993,7 @@ impl PathCase {
         }
     }
 
-    /// Canonicalize the `Destination` header, split the way the DAV layer reads it.
+    /// Canonicalize the path of the `Destination` header.
     fn rewrite_destination(&self, parts: &mut Parts, keep: Option<&str>) {
         let Some(header) = parts
             .headers
@@ -1002,17 +1002,8 @@ impl PathCase {
         else {
             return;
         };
-        let path_start = match header.find("://") {
-            Some(i) => match header[i + 3..].find('/') {
-                Some(j) => i + 3 + j,
-                None => return,
-            },
-            None => 0,
-        };
-        let path_end = header[path_start..]
-            .find(['?', '#'])
-            .map_or(header.len(), |k| path_start + k);
-        let Some(path) = paths::decode_request_path(&header[path_start..path_end]) else {
+        let dest = paths::Destination::split(header);
+        let Some(path) = dest.decoded_path() else {
             return;
         };
         let canonical = self.canonical_path(&path, keep);
@@ -1021,9 +1012,9 @@ impl PathCase {
         }
         let rewritten = format!(
             "{}{}{}",
-            &header[..path_start],
+            dest.prefix,
             paths::quote_path(&canonical),
-            &header[path_end..]
+            dest.suffix
         );
         if let Ok(value) = http::HeaderValue::from_str(&rewritten) {
             parts.headers.insert("destination", value);

@@ -51,8 +51,14 @@
   copy you keep has no archive, the other archive stays. A folder with something in it is
   not removed for a file of the same name; the message says what to do instead. Between
   two folders, the question says that the other one goes with everything in it.
+- **With Bunko on Windows, a path with a backslash in it is refused** (400), in a request
+  and in the `Destination` of a `MOVE` or `COPY`. No file there can have one in its name;
+  folders are separated by `/`.
 
 ### Fixed
+- **Renaming a volume with `#` or `?` in its name**, such as `Vol #2`, **takes your
+  corrections along.** A `MOVE` or `COPY` onto `series.json`, a queue file or the marker
+  file is refused in every series, whatever characters its name has.
 - **A series' queue file no longer misses a volume that finished while the library was
   being looked through.** When that look ended just as the volume's OCR result was put in
   place, the volume could be missing from the file's list of finished volumes, and Mokuro

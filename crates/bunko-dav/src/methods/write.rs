@@ -440,7 +440,8 @@ fn other_spelling_listed(dir: &Path, top: bool) -> bool {
     crate::path_case::spelled_otherwise(parent, name, top)
 }
 
-/// The `Destination` header as a decoded path (WsgiDAV rules; spec §8.3.7).
+/// The `Destination` header as a decoded path (split first, decoded after:
+/// [`paths::Destination`]), with the host check of spec §8.3.7.
 pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
     let raw = req.header("destination").ok_or_else(|| {
         DavError::new(
@@ -448,19 +449,8 @@ pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
             "Missing required Destination header.",
         )
     })?;
-    let (netloc, path) = match raw.find("://") {
-        Some(i) => {
-            let rest = &raw[i + 3..];
-            match rest.find('/') {
-                Some(j) => (Some(&rest[..j]), &rest[j..]),
-                None => (Some(rest), "/"),
-            }
-        }
-        None => (None, raw),
-    };
-    // Query and fragment are not part of the path.
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    if let Some(netloc) = netloc {
+    let dest = paths::Destination::split(raw);
+    if let Some(netloc) = dest.authority {
         let netloc = netloc.to_ascii_lowercase();
         let host = req
             .header("host")
@@ -474,8 +464,8 @@ pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
             ));
         }
     }
-    let decoded = paths::decode_request_path(path)
-        .filter(|p| !p.split(['/', '\\']).any(|seg| seg == ".."))
+    let decoded = dest
+        .decoded_path()
         .ok_or_else(|| DavError::new(StatusCode::BAD_REQUEST, "Invalid Destination header."))?;
     if !decoded.starts_with('/') {
         return Err(DavError::new(

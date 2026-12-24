@@ -38,7 +38,7 @@ fn header_text(headers: &HeaderMap, name: header::HeaderName) -> Option<String> 
 }
 
 /// A MOVE's `Destination` in the caller's own tree: its per-user-relative path.
-fn per_user_destination(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn per_user_destination(headers: &HeaderMap) -> Option<String> {
     let dest = headers.get("destination")?.to_str().ok()?;
     let path = crate::auth::paths::destination_path(dest)?;
     match bunko_dav::dav_target_of(&path) {
