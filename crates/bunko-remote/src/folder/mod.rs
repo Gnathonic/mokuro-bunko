@@ -56,7 +56,7 @@ use sha2::{Digest, Sha256};
 
 use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget, unsure_from,
 };
 use crate::governor::Limits;
 use crate::names::{fold, fold_path_pid, nfc};
@@ -143,6 +143,8 @@ pub struct FolderProbe {
 pub struct FolderBackend {
     inner: Arc<Inner>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
+    /// What Bunko removed since the last `changes` call began ([`Backend::removed`]).
+    gone: Mutex<Vec<Pid>>,
     /// cursor → the watcher's event count when its walk started.
     marks: Mutex<VecDeque<(String, u64)>>,
 }
@@ -1743,6 +1745,7 @@ impl FolderBackend {
         let b = FolderBackend {
             inner,
             snap: tokio::sync::Mutex::new(None),
+            gone: Mutex::default(),
             marks: Mutex::new(VecDeque::new()),
         };
         let r = b
@@ -2076,6 +2079,9 @@ impl Backend for FolderBackend {
         } else if snap.base.gen_no != gen_no {
             return Ok(ChangePage::CursorLost);
         }
+        for pid in std::mem::take(&mut *self.gone.lock()) {
+            unsure_from(&mut snap.base.entries, &pid);
+        }
         let base = Arc::new(snap.base.clone());
         let mut attempt = 1;
         let (items, entries, events) = loop {
@@ -2116,6 +2122,10 @@ impl Backend for FolderBackend {
             next: cursor,
             more: false,
         })
+    }
+
+    fn removed(&self, pid: &str) {
+        self.gone.lock().push(pid.to_string());
     }
 
     /// Returns once the watcher saw a change after the walk behind `c` started and the

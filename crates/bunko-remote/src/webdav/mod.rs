@@ -22,7 +22,8 @@
 //! that nested and in-place writes propagate to ancestor ETags, else every folder) and
 //! diffs against the snapshot. The snapshot of the cursor passed in is kept until the
 //! caller moves on to the returned cursor, so a repeated call (delivery is at least
-//! once) diffs from the same base again.
+//! once) diffs from the same base again. What Bunko removed itself ([`Backend::removed`])
+//! counts as changed there: put back with the ETag it had, it is named again.
 //!
 //! **Listings cut short.** A server that gives up on a listing part-way has already
 //! sent its 207. Go's `x/net/webdav` (rclone's `serve webdav`, and most Go servers)
@@ -79,7 +80,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
-    RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
+    RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget, unsure_from,
 };
 use crate::names::{fold_path_pid, is_path_name, mark, path_name};
 
@@ -203,6 +204,8 @@ pub struct WebDavBackend {
     /// The roots last located, created or listed (what the snapshot covers).
     roots: Mutex<Vec<Pid>>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
+    /// What Bunko removed since the last `changes` call began ([`Backend::removed`]).
+    gone: Mutex<Vec<Pid>>,
     /// The kinds of names the server keeps, once a new name needed the answer
     /// ([`probe::names`]). Locked while the probe runs: it runs once.
     names: tokio::sync::Mutex<Option<probe::NameKinds>>,
@@ -524,6 +527,7 @@ impl WebDavBackend {
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
+            gone: Mutex::default(),
             names: tokio::sync::Mutex::new(None),
         };
         let p = probe::run(&backend).await?;
@@ -1452,6 +1456,17 @@ impl Backend for WebDavBackend {
         } else if snap.base.gen_no != gen_no {
             return Ok(ChangePage::CursorLost);
         }
+        for pid in std::mem::take(&mut *self.gone.lock()) {
+            unsure_from(&mut snap.base.entries, &pid);
+            // A folder that looks unchanged is not listed at all: neither are those above.
+            let mut above = pid.as_str();
+            while !above.is_empty() {
+                above = split_pid(above).0;
+                if let Some(e) = snap.base.entries.get_mut(above) {
+                    e.0.clear();
+                }
+            }
+        }
         let base = snap.base.clone();
         let mut attempt = 1;
         let (items, entries) = loop {
@@ -1478,6 +1493,10 @@ impl Backend for WebDavBackend {
             next: cursor,
             more: false,
         })
+    }
+
+    fn removed(&self, pid: &str) {
+        self.gone.lock().push(pid.to_string());
     }
 
     async fn wait_change(&self, _c: &Cursor, _max: Duration) -> Result<(), BErr> {
@@ -1796,6 +1815,7 @@ mod tests {
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
+            gone: Mutex::default(),
             names: tokio::sync::Mutex::new(None),
         }
     }

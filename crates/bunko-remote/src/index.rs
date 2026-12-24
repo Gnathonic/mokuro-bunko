@@ -274,6 +274,8 @@ pub struct Index {
     /// Folders created during this full sync: their children's arrival is not a
     /// change, so their listed mtime stands.
     fresh: RefCell<HashSet<i64>>,
+    /// The provider's ids are paths ([`Index::set_path_ids`]).
+    path_ids: Cell<bool>,
     /// A test's injected "no space" ([`IndexFault`]).
     fault: Option<IndexFault>,
 }
@@ -402,6 +404,7 @@ impl Index {
             granularity_ns: Cell::new(DEFAULT_GRANULARITY_NS),
             full_sync: Cell::new(false),
             fresh: RefCell::new(HashSet::new()),
+            path_ids: Cell::new(false),
             fault: fault.cloned(),
         };
         if let Some(g) = idx.meta_get("generation").and_then(|v| v.parse().ok()) {
@@ -657,8 +660,19 @@ impl Index {
         Ok(out)
     }
 
+    /// Whether the provider's ids are paths ([`BackendCaps::path_ids`]), which says what
+    /// becomes of the nodes below a removed one ([`remove`](Self::remove)).
+    ///
+    /// [`BackendCaps::path_ids`]: crate::backend::BackendCaps::path_ids
+    pub fn set_path_ids(&self, on: bool) {
+        self.path_ids.set(on);
+    }
+
     /// Forget a node (gone from the provider). Its children stay known but unplaced
-    /// until it comes back (an untrash) or a sweep drops them.
+    /// until it comes back (an untrash) or a sweep drops them. Not where ids are paths:
+    /// a folder that comes to have this id is another one, and the feed names what is in
+    /// it, so everything below goes too. The root's children stay in any case: a full
+    /// listing follows its removal.
     pub fn remove(&self, tx: &Transaction<'_>, pid: &str) -> rusqlite::Result<Vec<IndexChange>> {
         let c: &Connection = tx;
         let mut out = Vec::new();
@@ -669,6 +683,9 @@ impl Index {
             self.detach(c, pid, &mut out)?;
         }
         c.execute("DELETE FROM node WHERE pid = ?1", [pid])?;
+        if self.path_ids.get() && row.eid != Some(ROOT_EID) {
+            self.forget_below(tx, pid)?;
+        }
         if row.eid == Some(ROOT_EID) {
             let roots: Vec<Pid> = self.roots().into_iter().filter(|p| p != pid).collect();
             self.set_pid_list(c, "roots_json", &roots)?;
@@ -680,6 +697,17 @@ impl Index {
             self.set_pid_list(c, "nested_roots_json", &nested)?;
         }
         Ok(out)
+    }
+
+    /// Path-id providers: forget the unplaced nodes below the path `pid`, where nothing of
+    /// an earlier folder is any more.
+    pub fn forget_below(&self, tx: &Transaction<'_>, pid: &str) -> rusqlite::Result<()> {
+        // Every id that begins with `<pid>/`: `0` is the character after `/`.
+        tx.prepare_cached(
+            "DELETE FROM node WHERE pid >= ?1 || '/' AND pid < ?1 || '0' AND eid IS NULL",
+        )?
+        .execute([pid])?;
+        Ok(())
     }
 
     /// End of a full sync: remove every node not seen since `generation`, except the
@@ -1313,13 +1341,15 @@ impl Index {
 
     /// Path-id providers (WebDAV): a move of `old` to `new` renamed every pid in its
     /// subtree. Rewrite the subtree's pids so the entries (and pending markers under
-    /// them) stay put; the moved node's own upsert then relocates it. Nothing is done
-    /// when `new` is already indexed (the feed got there first).
+    /// them) stay put; the moved node's own upsert then relocates it. Nodes still known
+    /// below `new` are an earlier folder's: they go. Nothing is done when `new` is already
+    /// indexed (the feed got there first).
     pub fn rebase_pids(&self, tx: &Transaction<'_>, old: &str, new: &str) -> rusqlite::Result<()> {
         let c: &Connection = tx;
         if old == new || self.node_row(c, new)?.is_some() {
             return Ok(());
         }
+        self.forget_below(tx, new)?;
         let n = old.chars().count() as i64;
         let under = "(pid = ?1 OR substr(pid, 1, ?3 + 1) = ?1 || '/')";
         c.execute(

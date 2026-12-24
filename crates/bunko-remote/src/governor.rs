@@ -1358,6 +1358,10 @@ impl<B: Backend> Backend for Governed<B> {
         Ok(page)
     }
 
+    fn removed(&self, pid: &str) {
+        self.inner.removed(pid);
+    }
+
     async fn wait_change(&self, c: &Cursor, max: Duration) -> Result<(), BErr> {
         self.gov
             .run(CallKind::Wait, self.inner.wait_change(c, max))

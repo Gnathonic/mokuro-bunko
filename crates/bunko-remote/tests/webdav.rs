@@ -1553,6 +1553,56 @@ async fn changes_skip_folders_whose_etag_held() {
     assert!(items.is_empty(), "{items:?}");
 }
 
+/// A file on the served disk: where it is, its bytes, its modification time.
+type FileOnDisk = (PathBuf, Vec<u8>, std::time::SystemTime);
+
+fn as_it_is(lib: &Path, files: &[&str]) -> Vec<FileOnDisk> {
+    let read = |f: &&str| {
+        let p = lib.join(f);
+        let at = std::fs::metadata(&p).unwrap().modified().unwrap();
+        (p.clone(), std::fs::read(p).unwrap(), at)
+    };
+    files.iter().map(read).collect()
+}
+
+/// The file has the ETag it had again.
+fn put_back((p, bytes, at): &FileOnDisk) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, bytes).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    f.set_modified(*at).unwrap();
+}
+
+/// A folder Bunko deleted, put back before the next poll with every ETag as it was, those of
+/// the folders above too where they come from what is below: the poll names it again.
+#[tokio::test]
+async fn a_deleted_folder_put_back_as_it_was_is_named_again() {
+    for propagate in [false, true] {
+        let s = Server::start().await;
+        s.flags.refuse_infinity.store(propagate, Ordering::SeqCst);
+        s.flags.propagate.store(propagate, Ordering::SeqCst);
+        std::fs::create_dir(s.lib.join("Other/a 2")).unwrap();
+        std::fs::write(s.lib.join("Other/a 2/c.txt"), b"near").unwrap();
+        let b = s.connect().await;
+        b.locate_roots("mokuro-reader").await.unwrap();
+        let c1 = b.start_cursor().await.unwrap();
+        let (_, c2) = page(b.changes(&c1).await.unwrap());
+        let was = as_it_is(&s.lib, &["Other/a/b.txt"]);
+        b.trash("Other/a", None).await.unwrap();
+        b.removed("Other/a");
+        s.out_of_band(|_| was.iter().for_each(put_back));
+        let (items, c3) = page(b.changes(&c2).await.unwrap());
+        let (up, gone) = split(&items);
+        for p in ["Other/a", "Other/a/b.txt"] {
+            assert!(up.contains(p), "{p}, propagate {propagate}: {up:?}");
+        }
+        assert!(!up.contains("Other/a 2/c.txt"), "{up:?}");
+        assert!(gone.is_empty(), "{gone:?}");
+        let (items, _) = page(b.changes(&c3).await.unwrap());
+        assert!(items.is_empty(), "named once: {items:?}");
+    }
+}
+
 /// The reader root of this server is virtual: no ETag, and a last-modified of *now*.
 /// That must not look like a change on every poll.
 #[tokio::test]
@@ -2324,6 +2374,29 @@ fn a_withdrawn_sign_in_is_found_at_once() {
     assert!(
         log.iter().any(|l| l == "PROPFIND /mokuro-reader/ 403"),
         "the look at the library folder: {log:?}"
+    );
+}
+
+/// A series Bunko deleted, put back on the server before the next poll as it was: that poll
+/// lists it again.
+#[test]
+fn a_deleted_folder_put_back_as_it_was_is_listed_again() {
+    use bunko_store::fs;
+    let r = StoreRig::start(61);
+    let files = ["series/vol1.cbz", "series/vol1.mokuro"];
+    let was = as_it_is(&r.s.lib, &files);
+    fs::remove_dir_all(r.root.join("series")).unwrap();
+    assert!(!r.s.lib.join("series").exists());
+    r.s.out_of_band(|_| was.iter().for_each(put_back));
+    r.store().feed().poll_now();
+    let t0 = std::time::Instant::now();
+    while !files.iter().all(|f| fs::exists(r.root.join(f))) {
+        assert!(t0.elapsed().as_secs() < 30, "listed again");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        fs::read(r.root.join("series/vol1.cbz")).unwrap(),
+        b"volume one bytes"
     );
 }
 

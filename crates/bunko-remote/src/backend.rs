@@ -4,6 +4,7 @@
 //! The trait uses `impl Future + Send` returns (RPITIT) rather than `async fn` so that a
 //! `RemoteStore<B>` can `tokio::spawn` the futures; it is generic, never `dyn`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
@@ -286,6 +287,22 @@ pub enum BErr {
     Fatal(String),
 }
 
+/// For a driver that finds changes by comparing listings (id → version, is_dir): Bunko
+/// removed `pid` ([`Backend::removed`]), so whatever a listing shows at or below it counts
+/// as changed. No listing shows an empty version.
+pub(crate) fn unsure_from(entries: &mut BTreeMap<Pid, (String, bool)>, pid: &str) {
+    if let Some(e) = entries.get_mut(pid) {
+        e.0.clear();
+    }
+    let below = format!("{pid}/");
+    for (p, e) in entries.range_mut(below.clone()..) {
+        if !p.starts_with(&below) {
+            break;
+        }
+        e.0.clear();
+    }
+}
+
 /// A cloud provider. Ranges are HTTP-style: `(first, Some(last))` with `last`
 /// inclusive, or `(first, None)` to the end.
 pub trait Backend: Send + Sync + 'static {
@@ -341,6 +358,11 @@ pub trait Backend: Send + Sync + 'static {
         c: &Cursor,
         max: Duration,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
+    /// Bunko removed `pid`, and its index knows nothing at or below it any more. The next
+    /// change page names what is there by then, also what looks as it did before: needed
+    /// from a driver that finds changes by comparing two listings. A provider's own feed
+    /// names it as it is.
+    fn removed(&self, _pid: &str) {}
     fn stat(&self, pid: &str) -> impl Future<Output = Result<Option<RNode>, BErr>> + Send;
     fn read(
         &self,

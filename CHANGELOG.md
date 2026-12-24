@@ -334,6 +334,10 @@
   left from before goes at the next start. Renaming a file Bunko has just written always
   works, and a cover Bunko made stays with its volume when the volume is moved over
   another one.
+- **On a WebDAV server or in a library folder, a folder made or put where a deleted one was
+  shows its own files only.** Files put back there from a backup are listed, also when they
+  look to the storage as they did before. An OCR result or a cover that still waited for
+  the deleted folder is not sent into the new one; the storage status names it.
 
 ## [0.8.0-beta.3] - 2026-12-17
 
