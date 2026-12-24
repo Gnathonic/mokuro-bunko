@@ -367,7 +367,7 @@
   library folder at once, what it has to write into their folders waits.** It is not made
   again every few seconds, and the rest of the library is written meanwhile, also after a
   restart. Once the folders are back, those files are written. What Bunko itself wrote
-  within the last hour stays listed until the hour is over.
+  within the last hour can stay listed until Bunko lists the whole library again.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

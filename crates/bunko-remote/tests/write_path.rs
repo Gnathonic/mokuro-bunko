@@ -3068,6 +3068,15 @@ fn hold_back(t: &mut T, rel: &str, listed: bool) {
     });
 }
 
+/// The writes that are not over, each with its tries. A file is in the storage a moment
+/// before its write is.
+fn unsent(t: &T) -> Vec<(String, u32)> {
+    let ops = t.s().outbox().into_iter();
+    ops.filter(|o| o.state != "COMMITTED")
+        .map(|o| (o.dest, o.attempts))
+        .collect()
+}
+
 /// Where only a folder inside a series is gone, what waits to be written into it holds up
 /// neither the series' own files nor the catalog.
 #[test]
@@ -3093,14 +3102,9 @@ fn a_held_back_folder_inside_a_series_holds_up_nothing_else() {
         for rel in ["S/series.json", "catalog.json", queue] {
             wait_until(rel, || t.remote_bytes(rel).is_some());
         }
-        let waiting = t
-            .s()
-            .outbox()
-            .into_iter()
-            .filter(|o| o.state != "COMMITTED");
-        let waiting: Vec<(String, u32)> = waiting.map(|o| (o.dest, o.attempts)).collect();
+        wait_until("only one waits", || unsent(&t).len() == 1);
         let one = [("S/sub/v1.mokuro".to_string(), 0)];
-        assert_eq!(waiting, one, "{name}, listed {listed}");
+        assert_eq!(unsent(&t), one, "{name}, listed {listed}");
         assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
         assert_eq!(t.s().health(), Health::Suspect, "{name}");
     }
@@ -3153,13 +3157,8 @@ fn a_restart_while_removals_are_held_back_leaves_the_library_writable() {
         assert_eq!(t.remote_bytes("S 2/w.cbz").unwrap(), b"zip", "{name}");
         t.publish("S 2/w.webp", b"a cover", cover());
         wait_until(name, || t.remote_bytes("S 2/w.webp").is_some());
-        let waiting = t
-            .s()
-            .outbox()
-            .into_iter()
-            .filter(|o| o.state != "COMMITTED");
-        let waiting: Vec<(String, u32)> = waiting.map(|o| (o.dest, o.attempts)).collect();
-        assert_eq!(waiting, [("S/sub/v1.webp".to_string(), 0)], "{name}");
+        wait_until("only one waits", || unsent(&t).len() == 1);
+        assert_eq!(unsent(&t), [("S/sub/v1.webp".to_string(), 0)], "{name}");
         assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
         assert_eq!(t.s().health(), Health::Suspect, "{name}");
         assert!(fs::exists(t.abs("S/sub/v1.cbz")), "{name}: still shown");
