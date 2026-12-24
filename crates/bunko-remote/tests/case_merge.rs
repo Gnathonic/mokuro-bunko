@@ -3636,8 +3636,12 @@ fn only_old_leftovers_go_with_a_folder() {
         // A day later.
         for (dir, pid) in young {
             t.fake.set_times(&pid, 1, t.fake.now_ms() + hours(25));
-            t.s().expire_merge_memos();
-            wait_until(&format!("{name}: {dir} goes"), || t.at(&dir).is_none());
+            // Asked again until it goes: a pass that looked at the folder just before its
+            // file aged notes afterwards that there was nothing to do.
+            wait_until(&format!("{name}: {dir} goes"), || {
+                t.s().expire_merge_memos();
+                t.at(&dir).is_none()
+            });
         }
     }
 }

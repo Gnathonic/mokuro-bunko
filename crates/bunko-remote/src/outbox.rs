@@ -1537,6 +1537,22 @@ impl<B: Backend> Core<B> {
         Ok(false)
     }
 
+    /// The files the index has in the folder `pid` and below it: their versions by id.
+    pub(crate) fn files_under(&self, pid: &str) -> HashMap<String, String> {
+        let idx = self.index.lock();
+        let (mut dirs, mut files) = (vec![pid.to_string()], HashMap::new());
+        while let Some(d) = dirs.pop() {
+            for n in idx.nodes_under(&d) {
+                if n.is_dir {
+                    dirs.push(n.pid);
+                } else {
+                    files.insert(n.pid, n.cver);
+                }
+            }
+        }
+        files
+    }
+
     /// Whether the storage lists the folder `pid` in the one it is in.
     async fn parent_shows(&self, pid: &str) -> Result<bool, BErr> {
         let node = self.index.lock().node(pid);

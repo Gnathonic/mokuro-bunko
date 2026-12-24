@@ -146,9 +146,9 @@ impl T {
     /// the running one, the second then starts after it.
     fn settle_feed(&self) {
         for _ in 0..2 {
-            let n = self.fake.calls(FakeOp::Changes);
+            let n = self.fake.change_pages();
             self.s().feed().poll_now();
-            wait_until("a feed poll", || self.fake.calls(FakeOp::Changes) > n);
+            wait_until("a feed poll", || self.fake.change_pages() > n);
         }
     }
 
@@ -2447,6 +2447,33 @@ fn a_folder_with_a_file_the_index_does_not_show_yet_is_not_deleted_for_good() {
     t.fake.reader_put(&format!("{FOLDER}/S/sub/v3.cbz"), b"new");
     fs::remove_dir_all(t.abs("S")).unwrap();
     assert_eq!(t.fake.calls(FakeOp::Contents), 0);
+}
+
+/// The feed can bring such a file while the delete still waits for Bunko's own writes. The
+/// client was not shown it, so the folder stays all the same, and the next delete takes it.
+#[test]
+fn a_file_the_feed_brings_during_a_delete_keeps_the_folder() {
+    let files: &[(&str, &[u8])] = &[("S/v1.cbz", b"one"), ("S/sub/v2.cbz", b"two")];
+    let t = T::new(FakeBackend::webdav_plain(), files);
+    t.wait_steady();
+    let new = t.abs("S/sub/v3.cbz");
+    let shown = Arc::new(AtomicBool::new(false));
+    let seen = shown.clone();
+    t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+        if p == "settle" {
+            wait_until("the new file is shown", || fs::exists(&new));
+            seen.store(true, Ordering::Release);
+        }
+        false
+    })));
+    t.fake.reader_put(&format!("{FOLDER}/S/sub/v3.cbz"), b"new");
+    let e = fs::remove_dir_all(t.abs("S")).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}");
+    assert!(shown.load(Ordering::Acquire));
+    assert_eq!(t.fake.deleted_log(), Vec::<String>::new());
+    t.s().set_failpoint(None);
+    fs::remove_dir_all(t.abs("S")).unwrap();
+    assert!(t.fake.node_at(&format!("{FOLDER}/S")).is_none());
 }
 
 /// A write of Bunko's own that has landed and is not in the index yet is no such file: the

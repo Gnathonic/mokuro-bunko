@@ -806,14 +806,19 @@ impl<B: Backend> RemoteStore<B> {
             self.block_on("remove", async move { core.holds_unseen(&pid).await })
                 .map_err(berr_to_io)
         };
-        if let Some(pid) = e.winner_pid.as_deref().filter(|_| e.is_dir)
-            && unseen(pid)?
-        {
-            // An own write that landed a moment ago and is not in the index yet looks the
-            // same: with it over, the answer counts.
-            self.settle(std::time::Instant::now() + BARRIER)?;
+        if let Some(pid) = e.winner_pid.as_deref().filter(|_| e.is_dir) {
+            let shown = self.core.files_under(pid);
             if unseen(pid)? {
-                return Err(unseen_in(&rel));
+                // An own write that landed a moment ago and is not in the index yet looks the
+                // same: with it over, the answer counts. The feed can have brought what was
+                // unseen by then: only an own write is no reason to refuse.
+                self.settle(std::time::Instant::now() + BARRIER)?;
+                let brought = |(pid, cver): (&String, &String)| {
+                    !shown.contains_key(pid) && !self.core.state.is_own(pid, cver)
+                };
+                if unseen(pid)? || self.core.files_under(pid).iter().any(brought) {
+                    return Err(unseen_in(&rel));
+                }
             }
         }
         if let Some(local) = staged {
