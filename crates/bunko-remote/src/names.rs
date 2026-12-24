@@ -269,10 +269,10 @@ pub const FOLDER_TRASH_DIR: &str = ".mokuro-bunko-trash";
 pub const TRASHED_SUFFIX: &str = ".bunko-trashed";
 
 /// A name Bunko reserves on the provider for its own transient files: the WebDAV
-/// driver's staged uploads (`.<name>.bunko-<op>.tmp`), the folder driver's
-/// (`.bunko-<op>.tmp`) and its case-rename stops (`.bunko-case-*`), probe leftovers
-/// (`.bunko-probe-*`), and the folder driver's trash (`.mokuro-bunko-trash`, and
-/// `*.bunko-trashed` files). Compared folded, because a case-insensitive provider
+/// driver's staged uploads (`.bunko-<file>-<op>.tmp`, and `.<name>.bunko-<op>.tmp` as
+/// earlier versions named them), the folder driver's (`.bunko-<token>.tmp`) and its
+/// case-rename stops (`.bunko-case-*`), probe leftovers (`.bunko-probe-*`), and the folder
+/// driver's trash (`.mokuro-bunko-trash`, and `*.bunko-trashed` files). Compared folded, because a case-insensitive provider
 /// resolves any spelling to the same node. The store never lists one, and its shim
 /// never creates, moves or removes one.
 pub fn is_reserved_name(seg: &str) -> bool {
@@ -285,10 +285,9 @@ pub fn is_reserved_name(seg: &str) -> bool {
 }
 
 /// How old a plain file called `name` must be to be junk: a leftover nobody comes back
-/// to. A staged upload of Bunko's own (`.<name>.bunko-<op>.tmp` on WebDAV,
-/// `.bunko-<op>.tmp` in a library folder) after a day, a browser's swap file after ten
-/// minutes. `None` for any other name, a case-rename stop (`.bunko-case-*`) above all: it
-/// can be the only name a file of the owner's has.
+/// to. A staged upload of Bunko's own ([`is_reserved_name`] has the forms) after a day, a
+/// browser's swap file after ten minutes. `None` for any other name, a case-rename stop
+/// (`.bunko-case-*`) above all: it can be the only name a file of the owner's has.
 #[cfg(any(feature = "folder", feature = "webdav", feature = "testing", test))]
 pub(crate) fn junk_after(name: &str) -> Option<std::time::Duration> {
     use std::time::Duration;

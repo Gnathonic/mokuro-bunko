@@ -45,7 +45,7 @@
 //!
 //! **Writes.** With the probe's blessing, a create sends `If-None-Match: *` and a
 //! replace with `if_cver` sends `If-Match`; otherwise the bytes go to
-//! `.<name>.bunko-<op>.tmp` first and a MOVE (`Overwrite: T` for a replace, `F` for a
+//! a temporary name ([`temp_name`]) first and a MOVE (`Overwrite: T` for a replace, `F` for a
 //! create) puts them in place. Every write ends with a PROPFIND Depth 0 of the target
 //! (a PUT response may lack an ETag), except the Status fast path
 //! ([`Backend::overwrite`], queue file v2 §6.6): a PUT with `If-Match` whose answer's
@@ -84,6 +84,7 @@ use parking_lot::{Mutex, RwLock};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::backend::{
     AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
@@ -370,6 +371,14 @@ fn sanitize_op(op: &str) -> String {
         .take(64)
         .collect();
     if s.is_empty() { unique_token() } else { s }
+}
+
+/// The name an upload to `dest` (a pid) has on the server until it is whole. It does not
+/// grow with the file's own name, which may be as long as a name can be there. Each file
+/// has another one, whichever Bunko counts the ops, and a new try of an op the same.
+fn temp_name(dest: &str, op: &str) -> String {
+    let file = hex::encode(&Sha256::digest(dest.as_bytes())[..8]);
+    format!(".bunko-{file}-{}.tmp", sanitize_op(op))
 }
 
 /// Skip `skip` bytes, then pass at most `take` (a server that answered a Range request
@@ -1161,7 +1170,7 @@ impl WebDavBackend {
         Ok(())
     }
 
-    /// The bytes to `.<name>.bunko-<op>.tmp`, then MOVE into place.
+    /// The bytes to a temporary name ([`temp_name`]) beside it, then MOVE into place.
     async fn put_via_temp(
         &self,
         parent: &str,
@@ -1170,10 +1179,9 @@ impl WebDavBackend {
         op: &OpCtx,
         overwrite: bool,
     ) -> Result<(), BErr> {
-        let tail = format!(".bunko-{}.tmp", sanitize_op(&op.op_id));
-        let tmp = [b".", &own_name(name)?[..], tail.as_bytes()].concat();
-        let tmp = join_pid(parent, &mark(&tmp));
+        own_name(name)?; // before a byte is sent
         let dest = join_pid(parent, name);
+        let tmp = join_pid(parent, &temp_name(&dest, &op.op_id));
         if let Err(e) = self.put_file(&tmp, src, &[]).await {
             self.delete_quietly(&tmp, false).await;
             return Err(e);
@@ -2019,6 +2027,17 @@ mod tests {
     fn internal_names_and_paths() {
         assert!(is_internal(".bunko-probe-d/x"));
         assert!(is_internal("S/.v.cbz.bunko-op1.tmp"));
+        // An upload on its way: known as one whatever the file and the op are called.
+        let long = "巻".repeat(82);
+        for (pid, op) in [("S/v.cbz", "17"), (&long, &"o".repeat(200)), ("x", "")] {
+            let name = temp_name(pid, op);
+            assert!(name.len() <= 100 && is_internal(&name), "{name}");
+            assert!(crate::names::is_reserved_name(&name), "{name}");
+            assert!(crate::names::junk_after(&name).is_some(), "{name}");
+        }
+        assert_eq!(temp_name("S/v.cbz", "17"), temp_name("S/v.cbz", "17"));
+        assert_ne!(temp_name("S/v.cbz", "17"), temp_name("S/w.cbz", "17"));
+        assert_ne!(temp_name("S/v.cbz", "17"), temp_name("S/v.cbz", "18"));
         assert!(!is_internal("S/.hidden"));
         assert!(under("a/b", "a"));
         assert!(!under("ab", "a"));

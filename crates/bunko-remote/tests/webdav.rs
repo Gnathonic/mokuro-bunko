@@ -1108,8 +1108,8 @@ async fn overwrite_without_cas_goes_through_a_temporary_name() {
         .unwrap();
     let log = take_log(&s);
     assert_eq!(log.len(), 3, "{log:?}");
-    assert!(log[0].starts_with("PUT /mokuro-reader/series/.queue.json.bunko-"));
-    assert!(log[1].starts_with("MOVE /mokuro-reader/series/.queue.json.bunko-"));
+    assert!(log[0].starts_with("PUT /mokuro-reader/series/.bunko-"));
+    assert!(log[1].starts_with("MOVE /mokuro-reader/series/.bunko-"));
     assert_eq!(log[2], "PROPFIND /mokuro-reader/series/queue.json 0");
     assert_eq!(read_all(&b, &n2.pid).await, b"second!");
 }

@@ -327,6 +327,8 @@
   nginx). Bunko connects to it, series are moved, renamed, merged and deleted there, and
   Bunko's own test folders do not stay behind. If an earlier version left `.bunko-probe-d`
   in the library folder, it goes at the next start.
+- **A volume whose name is nearly as long as a disk allows can be saved on a WebDAV server,**
+  with its OCR and its cover. It no longer holds up `catalog.json` for the whole library.
 - **When a WebDAV server refuses to delete something (409), the request fails,** and Bunko
   goes on listing what is there.
 - **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)

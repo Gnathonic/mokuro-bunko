@@ -159,6 +159,8 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
             Some(Some(bytes)) => (200, bytes.clone()),
             _ => (404, vec![]),
         },
+        // What a disk allows (NAME_MAX).
+        "PUT" if p.split(|b| *b == b'/').any(|n| n.len() > 255) => (500, vec![]),
         "PUT" if st.tree.get(&parent(&p)) != Some(&None) => (409, vec![]),
         "PUT" => {
             st.tree.insert(p, Some(body.to_vec()));
@@ -725,6 +727,30 @@ fn a_webdav_folder_that_only_its_parent_shows_is_never_deleted() {
     dav.state.lock().tree.remove(&dav_path(&[], b"Gone"));
     fs::remove_dir_all(t.abs("Gone")).unwrap();
     assert!(!fs::exists(t.abs("Gone")));
+}
+
+/// A name that is nearly as long as a disk allows is written and replaced like any other:
+/// what Bunko calls the file on its way does not depend on it.
+#[test]
+fn a_long_name_is_uploaded_to_a_webdav_server() {
+    let dav = Dav::start();
+    let title = "巻".repeat(82);
+    let tmp = TempDir::new().unwrap();
+    dav.make(&[], b"Saga");
+    let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+    for (ext, len) in [("cbz", 250), ("mokuro", 253)] {
+        let name = format!("{title}.{ext}");
+        assert_eq!(name.len(), len);
+        for bytes in [&b"one"[..], b"another"] {
+            fs::write(t.abs(&format!("Saga/{name}")), bytes).expect(ext);
+            assert!(
+                dav.list(&[b"Saga"])
+                    .contains(&(name.clone().into_bytes(), Some(bytes.to_vec()))),
+                "{ext}"
+            );
+        }
+    }
+    assert_eq!(dav.list(&[b"Saga"]).len(), 2, "no file on its way is left");
 }
 
 /// A merge on a server that wants a folder's final `/` takes the subfolder along and removes
