@@ -338,6 +338,10 @@
   shows its own files only.** Files put back there from a backup are listed, also when they
   look to the storage as they did before. An OCR result or a cover that still waited for
   the deleted folder is not sent into the new one; the storage status names it.
+- **While the library storage is full, the files Bunko has waiting send nothing between two
+  tries,** which are 5 to 60 minutes apart. Each try is made with another of them, so one
+  that is too large for the space left does not hold back the rest. A file that was
+  refused for want of space is dropped when you delete it, as one never sent.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

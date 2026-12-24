@@ -491,6 +491,104 @@ fn a_full_provider_keeps_deferred_writes_in_the_outbox_and_recovers() {
     assert_eq!(s.store.health(), Health::Online);
 }
 
+/// Probes of a full storage every `probe`.
+fn probe_every(probe: Duration) -> impl FnOnce(&mut RemoteStoreConfig) {
+    move |c| {
+        c.limits = Some(Limits {
+            storage_probe: probe,
+            storage_probe_max: probe,
+            ..Limits::unlimited()
+        });
+    }
+}
+
+/// Queue a cover and wait until the storage refused it for want of space.
+fn refused_for_space(s: &S) {
+    let w = WriteIntent::new(Mode::CreateNew, Origin::Thumbs, Durability::Deferred);
+    let src = s.local("refused", b"a cover larger than what is left");
+    fs::publish(&src, s.abs("S/refused.webp"), &w).unwrap();
+    let t0 = std::time::Instant::now();
+    while !s.store.outbox().iter().any(|o| {
+        o.dest == "S/refused.webp"
+            && o.last_error.is_some()
+            && s.store.health() == Health::Blocked(Blocked::StorageFull)
+    }) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            s.store.outbox()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// While the storage is full, only the write that found out asked it anything until the
+/// next probe is due, however many files wait and however short their retries are.
+#[test]
+fn files_that_wait_for_space_ask_the_storage_nothing_between_two_probes() {
+    let s = store(
+        FakeBackend::drive_like(),
+        probe_every(Duration::from_secs(3600)),
+    );
+    s.fake.set_quota(Some(10));
+    s.fake.reset_calls();
+    refused_for_space(&s);
+    let w = WriteIntent::new(Mode::CreateNew, Origin::Thumbs, Durability::Deferred);
+    for n in 0..3 {
+        let src = s.local("waiting", b"a cover");
+        fs::publish(&src, s.abs(&format!("S/{n}.webp")), &w).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(s.fake.calls(FakeOp::Upload), 1);
+    assert_eq!(s.fake.calls(FakeOp::FindNamed), 1);
+    assert_eq!(s.store.outbox().len(), 4, "every file still waits");
+    assert!(fs::exists(s.abs("S/0.webp")), "and is listed");
+}
+
+/// A probe that found no room for its file lets the other files try first: one too large
+/// for what is left does not keep back those that fit.
+#[test]
+fn a_file_too_large_for_what_is_left_does_not_keep_back_the_others() {
+    let s = store(
+        FakeBackend::drive_like(),
+        probe_every(Duration::from_millis(50)),
+    );
+    s.fake.set_quota(Some(30));
+    refused_for_space(&s);
+    let w = WriteIntent::new(Mode::CreateNew, Origin::Thumbs, Durability::Deferred);
+    for n in 0..3 {
+        let src = s.local("fits", b"fit");
+        fs::publish(&src, s.abs(&format!("S/{n}.webp")), &w).unwrap();
+    }
+    let landed = |rel: &str| s.fake.node_at(&format!("{FOLDER}/{rel}")).is_some();
+    let t0 = std::time::Instant::now();
+    while !(0..3).all(|n| landed(&format!("S/{n}.webp"))) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            s.store.outbox()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!landed("S/refused.webp"));
+    assert!(fs::exists(s.abs("S/refused.webp")), "it still waits");
+}
+
+/// A full storage kept nothing of a write it refused, so the write is taken back with its
+/// file, as one that never left: it does not land once there is room.
+#[test]
+fn a_write_refused_for_want_of_space_goes_with_its_file() {
+    for mk in [FakeBackend::drive_like, FakeBackend::webdav_cas] {
+        let s = store(mk(), probe_every(Duration::from_secs(3600)));
+        s.fake.set_quota(Some(10));
+        refused_for_space(&s);
+        fs::remove_file(s.abs("S/refused.webp")).unwrap();
+        assert!(!fs::exists(s.abs("S/refused.webp")));
+        assert!(s.store.outbox().is_empty(), "{:?}", s.store.outbox());
+        assert_eq!(s.fake.calls(FakeOp::Upload), 1);
+    }
+}
+
 #[test]
 fn the_outbox_limits_hold_claims_and_refuse_deferred_writes() {
     let s = store(FakeBackend::drive_like(), |c| {

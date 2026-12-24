@@ -739,6 +739,14 @@ impl Governor {
             .map(|t| t - now)
     }
 
+    /// While the storage is full: whether its next probe is due, so that a write sent now
+    /// would be let through as that. `None`: it is not full.
+    pub fn storage_probe_due(&self) -> Option<bool> {
+        let st = self.st.lock();
+        let b = st.storage.as_ref()?;
+        Some(!b.probing && Instant::now() >= b.probe_at)
+    }
+
     /// Wait (without taking anything) until a call of `class` costing `units` would
     /// not wait for a pause or the budget. Hard stops do not wait: their calls fail
     /// at once.
