@@ -133,15 +133,19 @@ fn delete_file(
     primary_leaving(inner, req, phys);
     // Only a library archive is a volume with sidecars and records.
     let cbz = rel.is_some() && is_cbz(phys);
-    if cbz {
-        for sidecar in sidecars::siblings(phys) {
-            let _ = fs::remove_file(&sidecar);
-        }
-    }
+    let siblings = if cbz {
+        sidecars::siblings(phys)
+    } else {
+        Vec::new()
+    };
     match fs::remove_file(phys) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
+    }
+    // Only now: an archive that stays keeps them.
+    for sidecar in siblings {
+        let _ = fs::remove_file(&sidecar);
     }
     if cbz {
         effects.note_removed(inner, phys);

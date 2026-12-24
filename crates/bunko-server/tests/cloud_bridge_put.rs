@@ -1022,6 +1022,31 @@ async fn mkcol_copy_move_and_delete_work_on_a_cloud_library() {
     server.stop().await;
 }
 
+/// The archive goes first: a volume whose archive the storage does not let go keeps its text
+/// and its cover too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_whose_archive_stays_keeps_its_sidecars() {
+    let fake = fake_library(FakeBackend::webdav_plain());
+    let server = Server::start(&fake, no_lease).await;
+    let volume = ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"];
+    let there = |name: &str| cloud(&fake, &format!("Series/{name}")).is_some();
+    let long = Duration::from_secs(30);
+    eventually("Bunko's cover in the cloud", long, || there("Vol 1.webp")).await;
+    server.idle().await;
+    fake.refuse_writes_in(&[&format!("{ROOT}/Series/Vol 1.cbz")]);
+    let delete = || server.dav("DELETE", "/mokuro-reader/Series/Vol%201.cbz", &[], None);
+    let r = delete().await;
+    assert!(r.status >= 400, "{} {}", r.status, r.text());
+    server.idle().await;
+    assert_eq!(volume.map(there), [true; 3]);
+    fake.refuse_writes_in(&[]);
+    let r = delete().await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    server.idle().await;
+    eventually("all of it gone", long, || volume.map(there) == [false; 3]).await;
+    server.stop().await;
+}
+
 /// A reader renames a volume over the bridge, the archive alone, after Bunko made its
 /// cover: the MOVE answers with that cover already at the new name, so a listing right
 /// after it shows no cover beside nothing (which the reader's series rename takes for a

@@ -2449,35 +2449,76 @@ fn a_folder_with_a_file_the_index_does_not_show_yet_is_not_deleted_for_good() {
     assert_eq!(t.fake.calls(FakeOp::Contents), 0);
 }
 
-/// The delete of a file is not one of a folder: where a folder has taken its place, and the
-/// feed has brought it into the library before the delete runs, it stays with all in it.
+/// Between "asked for" and "deleted" another program can put a folder in the place of a file,
+/// or a file in that of a folder: it stays, whether the feed has brought it into the library
+/// by then or not, whoever wrote what was there, and also where there is a bin.
 #[test]
-fn the_delete_of_a_file_never_takes_a_folder_that_came_in_its_place() {
-    for inside in ["extras/v9.cbz", "extras/sub/v9.cbz"] {
-        let files: &[(&str, &[u8])] = &[("S/v1.cbz", b"one"), ("S/extras", b"a file")];
-        let t = T::new(FakeBackend::webdav_plain(), files);
-        t.wait_steady();
-        let (fake, new) = (t.fake.clone(), t.abs(&format!("S/{inside}")));
-        let store = Arc::downgrade(t.s());
-        let path = format!("{FOLDER}/S/{inside}");
-        let once = AtomicBool::new(false);
-        t.s().set_failpoint(Some(Arc::new(move |p: &str| {
-            if p == "STAGED" && !once.swap(true, Ordering::AcqRel) {
-                fake.reader_delete(&format!("{FOLDER}/S/extras"));
-                fake.reader_put(&path, b"nine");
-                store.upgrade().unwrap().feed().poll_now();
-                wait_until("the folder is shown", || fs::exists(&new));
+fn a_delete_never_takes_what_came_in_its_place_as_the_other_kind() {
+    type Mk = fn() -> FakeBackend;
+    let storages: [(&str, Mk); 3] = [
+        ("webdav", FakeBackend::webdav_plain),
+        ("webdav with if-match", FakeBackend::webdav_cas),
+        ("folder", FakeBackend::folder_like),
+    ];
+    let extras = format!("{FOLDER}/S/extras");
+    for (name, make) in storages {
+        for (folder, own) in [(false, false), (false, true), (true, false)] {
+            for (point, shown) in [("STAGED", false), ("STAGED", true), ("UPLOADING", false)] {
+                let what = format!("{name}, folder {folder}, own {own}, {point}, shown {shown}");
+                // Seen after the last look of the op, only the storage itself can refuse.
+                if point == "UPLOADING" && !own {
+                    continue;
+                }
+                let t = T::new(make(), &[("S/v1.cbz", b"one")]);
+                t.wait_steady();
+                let (now, later) = match folder {
+                    true => (format!("{extras}/v2.cbz"), extras.clone()),
+                    false => (extras.clone(), format!("{extras}/sub/v9.cbz")),
+                };
+                if own {
+                    let how = WriteIntent::new(Mode::CreateNew, Origin::Admin, Durability::Sync);
+                    t.publish("S/extras", b"before", how);
+                } else {
+                    t.fake.reader_put(&now, b"before");
+                }
+                let here = |path: &str| t.abs(path.strip_prefix(FOLDER).unwrap());
+                t.sync_feed();
+                wait_until(&what, || fs::is_file(here(&now)));
+                let (fake, new) = (t.fake.clone(), here(&later));
+                let (store, gone, put) = (Arc::downgrade(t.s()), extras.clone(), later.clone());
+                let once = AtomicBool::new(false);
+                t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                    if p == point && !once.swap(true, Ordering::AcqRel) {
+                        fake.reader_delete(&gone);
+                        fake.reader_put(&put, b"nine");
+                        if shown {
+                            store.upgrade().unwrap().feed().poll_now();
+                            wait_until("the new one is shown", || fs::is_file(&new));
+                        }
+                    }
+                    false
+                })));
+                let e = match folder {
+                    true => fs::remove_dir_all(t.abs("S/extras")),
+                    false => fs::remove_file(t.abs("S/extras")),
+                }
+                .expect_err(&what);
+                // Bunko's look at a folder's contents can also meet the file first.
+                let unseen = folder && e.kind() == std::io::ErrorKind::DirectoryNotEmpty;
+                assert!(bunko_store::is_conflict(&e) || unseen, "{what}: {e}");
+                let left = t.fake.node_at(&later).expect(&what);
+                assert_eq!(t.fake.content(&left.pid).unwrap(), b"nine"[..], "{what}");
+                // Whoever asks for what is there now gets it deleted.
+                t.s().set_failpoint(None);
+                wait_until(&what, || fs::is_file(here(&later)));
+                match folder {
+                    true => fs::remove_file(t.abs("S/extras")),
+                    false => fs::remove_dir_all(t.abs("S/extras")),
+                }
+                .expect(&what);
+                assert!(t.fake.node_at(&extras).is_none(), "{what}");
             }
-            false
-        })));
-        let e = fs::remove_file(t.abs("S/extras")).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}");
-        assert_eq!(t.fake.deleted_log(), Vec::<String>::new());
-        assert!(fs::is_file(t.abs(&format!("S/{inside}"))));
-        // Whoever asks for the folder itself gets it deleted.
-        t.s().set_failpoint(None);
-        fs::remove_dir_all(t.abs("S/extras")).unwrap();
-        assert!(t.fake.node_at(&format!("{FOLDER}/S/extras")).is_none());
+        }
     }
 }
 

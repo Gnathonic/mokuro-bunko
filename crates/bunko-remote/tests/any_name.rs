@@ -664,11 +664,12 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
         }
         .unwrap_err();
         // A file's delete can also find the folder shown by now.
-        let folder = !series && e.kind() == std::io::ErrorKind::IsADirectory;
-        assert!(
-            folder || e.kind() == std::io::ErrorKind::DirectoryNotEmpty,
-            "{e}"
-        );
+        let other_kind =
+            bunko_store::is_conflict(&e) || e.kind() == std::io::ErrorKind::IsADirectory;
+        match series {
+            true => assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}"),
+            false => assert!(other_kind, "{e}"),
+        }
         assert_eq!(dav.state.lock().deletes, Vec::<Vec<u8>>::new());
         assert_eq!(
             dav.list(&[b"Saga", b"extras"]),

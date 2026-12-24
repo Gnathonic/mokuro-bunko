@@ -259,8 +259,10 @@ pub(crate) struct Op {
     pub offline_tries: u32,
     /// Not persisted: the files ([`Core::files_under`]) the folder this op removes for good
     /// showed when that was asked for. Another one that is there by now stops the delete.
-    /// None for the delete of a file: one that finds a folder there leaves it alone.
     pub shown: Option<Arc<HashMap<String, String>>>,
+    /// Not persisted: this op removes a folder, else a file. Where the id is the path, the
+    /// other kind can have taken its place by the time it runs: that one is left alone.
+    pub folder: bool,
     /// A case-merge journal group (§5.9, `merge.rs`) this op is a step of: the merge
     /// runs it, never the outbox worker.
     pub group: Option<String>,
@@ -301,6 +303,7 @@ impl Op {
             overwrites: 0,
             offline_tries: 0,
             shown: None,
+            folder: false,
             group: None,
             extra: None,
         }
@@ -537,12 +540,12 @@ pub(crate) fn unseen_in(dir: &RelPath) -> io::Error {
     )
 }
 
-/// Why the file `rel` was not removed: a folder has its path by now.
-fn folder_now(rel: &RelPath) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::DirectoryNotEmpty,
-        format!("{rel}: this is a folder by now, so it was not removed"),
-    )
+/// Why `rel` was not removed: it was asked for as the other kind.
+fn other_kind(rel: &RelPath, folder: bool) -> io::Error {
+    let now = if folder { "folder" } else { "file" };
+    conflict(format!(
+        "{rel}: this is a {now} by now, so it was not removed"
+    ))
 }
 
 // ---- persistence ------------------------------------------------------------------
@@ -760,6 +763,7 @@ impl<B: Backend> Core<B> {
                         overwrites: 0,
                         offline_tries: 0,
                         shown: None,
+                        folder: false,
                         group,
                         extra,
                     });
@@ -1467,6 +1471,10 @@ impl<B: Backend> Core<B> {
             match self.backend.stat(pid).await? {
                 None => return Err(BErr::NotFound),
                 Some(n) if n.trashed => return Ok(false),
+                // Asked for a file Bunko wrote: a folder has its path by now.
+                Some(n) if n.is_dir && self.caps.path_ids => {
+                    return Err(BErr::PreconditionFailed);
+                }
                 Some(n) if !n.is_dir && self.state.is_own_proven(pid, &n.cver) => {
                     self.backend.delete_permanent(pid).await?;
                     return Ok(true);
@@ -2448,25 +2456,23 @@ impl<B: Backend> Core<B> {
                 _ => {}
             }
         }
-        // Asked again: the op may have waited since its caller asked. The folder it was made
-        // for can be gone by now, and another one have its path. So can a folder have a
-        // file's: what is in it would go for good.
-        let by_path = self.caps.path_ids && self.caps.trash_is_final;
-        let folder = match &node {
-            Some(n) if n.is_dir || !by_path => n.is_dir,
+        // Asked again: the op may have waited since its caller asked. What it was made for can
+        // be gone by now, and another one have its path, also one of the other kind, which
+        // the feed can have brought into the index by then.
+        let kind = match &node {
+            Some(n) if !self.caps.path_ids || n.is_dir && self.caps.trash_is_final => {
+                Some(n.is_dir)
+            }
             _ => match self.backend.stat(&pid).await {
-                Ok(n) => n.is_some_and(|n| n.is_dir),
-                Err(BErr::NotFound) => false,
+                Ok(n) => n.filter(|n| !n.trashed).map(|n| n.is_dir),
+                Err(BErr::NotFound) => None,
                 Err(e) => return Ok(self.on_error(op, e, None).await),
             },
         };
-        // Asked for as a file's delete ([`Op::shown`] is a folder's): the folder stays, also
-        // where the feed has brought it into the index since, with all that is in it.
-        if folder && by_path && op.shown.is_none() {
-            self.finish(op, OpState::Discarded);
-            self.feed.poll_now();
-            return Ok(Some(Step::Gave(folder_now(&op.dest))));
+        if self.caps.path_ids && kind.is_some_and(|folder| folder != op.folder) {
+            return Ok(Some(self.leave_other_kind(op)));
         }
+        let folder = kind == Some(true);
         if folder {
             // The index last: it can have got a file while the storage was asked.
             let unseen = self.holds_unseen(&pid).await;
@@ -2475,6 +2481,7 @@ impl<B: Backend> Core<B> {
                 Ok(false) => {}
                 Ok(true) => {
                     self.finish(op, OpState::Discarded);
+                    self.feed.poll_now();
                     return Ok(Some(Step::Gave(unseen_in(&op.dest))));
                 }
                 Err(e) => return Ok(self.on_error(op, e, None).await),
@@ -2488,6 +2495,12 @@ impl<B: Backend> Core<B> {
             .filter(|n| self.caps.cas_overwrite && !n.is_dir)
             .map(|n| n.cver.clone());
         let window = self.commit_window().await;
+        // The feed can have had the gate until now.
+        let now = self.index.lock().node(&pid);
+        if self.caps.path_ids && now.is_some_and(|n| n.is_dir != op.folder) {
+            drop(window);
+            return Ok(Some(self.leave_other_kind(op)));
+        }
         let r = self
             .discard_node(&pid, op.kind == OpKind::Delete, if_cver.as_deref())
             .await;
@@ -2500,9 +2513,19 @@ impl<B: Backend> Core<B> {
             }
             Err(e) => {
                 drop(window);
+                if matches!(e, BErr::PreconditionFailed) {
+                    self.feed.poll_now(); // something else is there than the index shows
+                }
                 Ok(self.on_error(op, e, None).await)
             }
         }
+    }
+
+    /// The delete `op` found the other kind at its path: nothing goes.
+    fn leave_other_kind(&self, op: &mut Op) -> Step {
+        self.finish(op, OpState::Discarded);
+        self.feed.poll_now();
+        Step::Gave(other_kind(&op.dest, !op.folder))
     }
 
     pub(crate) fn commit_trash(

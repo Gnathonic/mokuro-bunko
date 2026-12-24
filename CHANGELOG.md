@@ -84,6 +84,9 @@
   the storage answers.
   [What to do with such a folder](docs/configuration.md#folders-that-hold-something-bunko-cannot-list)
   is in the documentation.
+- **On a WebDAV server or in a library folder, deleting a file leaves a folder alone that has
+  its place by then, and deleting a folder such a file.** Bunko answers 412 or 409 and lists
+  what is there. A volume whose archive stays keeps its OCR text and its cover.
 - **A WebDAV server that moves or deletes only a part of a folder (207) has not done it:** the
   request fails, and Bunko shows what is where.
 - **A volume whose OCR result the library storage refuses for good,** for its name or its

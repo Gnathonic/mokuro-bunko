@@ -815,6 +815,7 @@ impl<B: Backend> RemoteStore<B> {
                 // unseen by then: only an own write is no reason to refuse.
                 self.settle(std::time::Instant::now() + BARRIER)?;
                 if unseen(pid)? || self.core.brought(pid, &shown) {
+                    self.core.feed.poll_now();
                     return Err(unseen_in(&rel));
                 }
             }
@@ -847,6 +848,7 @@ impl<B: Backend> RemoteStore<B> {
         let mut op = Op::new(id, kind, rel, Origin::Admin, Durability::Sync);
         op.target_pid = Some(pid);
         op.shown = listed;
+        op.folder = e.is_dir;
         op.state = OpState::Staged;
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;
