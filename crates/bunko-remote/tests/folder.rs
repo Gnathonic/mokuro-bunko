@@ -900,7 +900,16 @@ async fn a_create_never_replaces() {
             Err(BErr::InvalidName),
             "{bad:?}"
         );
+        assert_eq!(b.accepts_name(bad, false).await, Err(BErr::InvalidName));
     }
+    // Hidden at the top of the library only.
+    assert_eq!(
+        b.accepts_name("lost+found", true).await,
+        Err(BErr::InvalidName)
+    );
+    assert_eq!(b.accepts_name("lost+found", false).await, Ok(()));
+    let odd = b.accepts_name("Re:Zero 1?.cbz", false).await;
+    assert_eq!(odd.is_ok(), !cfg!(windows), "{odd:?}");
     assert!(lib.temps().is_empty(), "{:?}", lib.temps());
 }
 

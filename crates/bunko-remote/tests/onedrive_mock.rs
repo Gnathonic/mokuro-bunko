@@ -920,6 +920,7 @@ async fn forbidden_names_are_refused_before_any_request() {
             "{bad:?}"
         );
         assert_eq!(e.be.mkdir(&l.a, bad, &op()).await, Err(BErr::InvalidName));
+        assert_eq!(e.be.accepts_name(bad, false).await, Err(BErr::InvalidName));
         assert_eq!(
             e.be.update(&l.v1, None, Some(bad), None).await,
             Err(BErr::InvalidName)
@@ -930,6 +931,7 @@ async fn forbidden_names_are_refused_before_any_request() {
             Some(BErr::InvalidName)
         );
     }
+    assert_eq!(e.be.accepts_name("Vol 1.cbz", false).await, Ok(()));
     assert_eq!(e.mock.requests().len(), before, "no request was sent");
 }
 

@@ -277,15 +277,20 @@ pub fn volume_uuid_for(
 /// library on another filesystem: the rename's `CrossesDevices`). `intent` is what the
 /// store is told about the write.
 ///
-/// A store that refused the write itself ([`refused_now`], or a conflict) is answered
-/// with that refusal: a copy would be refused the same way, and its error would hide
-/// the real one. Neither is a copy tried when `from` is gone after the publish.
+/// A store that refused the write itself ([`refused_now`], [`refused_there`], or a
+/// conflict) is answered with that refusal: a copy would be refused the same way, and its
+/// error would hide the real one. Neither is a copy tried when `from` is gone after the
+/// publish.
 pub fn move_into_place(from: &Path, to: &Path, intent: &WriteIntent) -> std::io::Result<()> {
     let first = match fs::publish(from, to, intent) {
         Ok(_) => return Ok(()),
         Err(e) => e,
     };
-    if refused_now(&first) || bunko_store::is_conflict(&first) || !fs::is_file(from) {
+    if refused_now(&first)
+        || refused_there(to, &first)
+        || bunko_store::is_conflict(&first)
+        || !fs::is_file(from)
+    {
         return Err(first);
     }
     let tmp = to.with_file_name(format!(
@@ -319,23 +324,27 @@ pub fn refused_now(e: &std::io::Error) -> bool {
     )
 }
 
-/// A remote store that works (a health the scheduler claims in), and holds the library,
-/// did not take the file at `dest` after all its tries: a folder that refuses writes,
-/// not a store that cannot write now.
+/// A remote store did not take the file at `dest`, and not because it cannot write now:
+/// its provider refuses the name, or the store works (a health the scheduler claims in),
+/// holds the library, and the file was refused after all its tries (a folder that refuses
+/// writes).
 /// Running the job again at once would only be refused again, so it is a failure, with
 /// its record and growing back-off.
 pub fn refused_there(dest: &Path, e: &std::io::Error) -> bool {
     use bunko_store::{ErrorClass, Health};
-    matches!(
-        bunko_store::classify(e),
-        ErrorClass::Unavailable { retry_after: None }
-    ) && bunko_store::store_for(dest).is_some_and(|s| {
+    let class = bunko_store::classify(e);
+    bunko_store::store_for(dest).is_some_and(|s| {
         s.caps().remote
-            && matches!(
-                s.health(),
-                Health::Online | Health::Syncing { .. } | Health::Suspect
-            )
-            && !s.claiming()
+            && match class {
+                ErrorClass::InvalidName => true,
+                ErrorClass::Unavailable { retry_after: None } => {
+                    matches!(
+                        s.health(),
+                        Health::Online | Health::Syncing { .. } | Health::Suspect
+                    ) && !s.claiming()
+                }
+                _ => false,
+            }
     })
 }
 

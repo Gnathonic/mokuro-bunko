@@ -2761,6 +2761,50 @@ fn replacing_a_file_in_a_folder_that_refuses_backs_off_while_suspect() {
     assert_eq!(p.cloud_bytes("Series/Vol 1.mokuro"), LEGACY.as_bytes());
 }
 
+/// A result whose name the provider refuses (new OCR beside an EDITED main of a volume with
+/// a `?`, on a provider that takes no new `?`) fails the same way: a record and a growing
+/// back-off, not a run with every scan. The conflicts name it once.
+#[test]
+fn a_result_with_a_name_the_provider_refuses_backs_off() {
+    let fake = Arc::new(FakeBackend::onedrive_like());
+    let edited = LEGACY.replacen('{', r#"{"edited": {"by": "mokuro-reader"}, "#, 1);
+    fake.reader_put(&format!("{ROOT}/Series/Who? 1.mokuro"), edited.as_bytes());
+    fake.reader_put(&format!("{ROOT}/Series/Who? 1.cbz"), &cbz(3, 100));
+    fake.refuse_in_new_names("?");
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.retry_base = Duration::from_millis(1);
+        },
+        vec![primary()],
+        true,
+    );
+    let polls = 20;
+    for _ in 0..polls * 5 {
+        p.tick(p.sched.settings.poll_interval / 5.0);
+    }
+    // After 1, 4 and 16 polls.
+    let runs = p.ran.len();
+    assert!((2..=4).contains(&runs), "{runs} runs in {polls} polls");
+    assert!(
+        p.sched.failures["Series/Who? 1.cbz@upgrade"]
+            .to_string()
+            .contains("invalid name"),
+        "{:?}",
+        p.sched.failures
+    );
+    let conflicts = p.remote.conflicts();
+    assert!(
+        conflicts.len() == 1
+            && conflicts[0].0 == "failed-op"
+            && conflicts[0].1.starts_with("Series/Who? 1."),
+        "{conflicts:?}"
+    );
+    assert!(p.remote.outbox().is_empty(), "{:?}", p.remote.outbox());
+    assert_eq!(p.cloud_bytes("Series/Who? 1.mokuro"), edited.as_bytes());
+}
+
 /// The account may read the library and write nowhere: the marker is refused, so no
 /// result could ever land. New OCR work waits and the status says why; once the library
 /// takes writes, both end by themselves.

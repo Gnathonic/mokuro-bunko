@@ -54,6 +54,14 @@
 - **With Bunko on Windows, a path with a backslash in it is refused** (400), in a request
   and in the `Destination` of a `MOVE` or `COPY`. No file there can have one in its name;
   folders are separated by `/`.
+- **A new file or folder whose name the library storage does not take is refused at once:**
+  OneDrive takes no `" * : < > ? \ |` in a name, and a library folder on Windows has the
+  rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
+  of it. Files the storage already has under such a name can be used as before.
+- **When the library storage refuses an upload, a move or a delete for good, Bunko keeps
+  nothing of it.** The request fails, and no copy stays in the outbox and no entry among
+  the storage's conflicts. What Bunko writes by itself, such as an OCR result, is still
+  listed there; a result that was to replace an older one is listed once, without a copy.
 
 ### Fixed
 - **Renaming a volume with `#` or `?` in its name**, such as `Vol #2`, **takes your
@@ -67,6 +75,10 @@
   download of the program that gets no more data fails and is tried again later. The
   server stops without waiting for an update check; it still waits for an automatic
   update that is being installed.
+- **Windows: corrections can be saved for a volume of a cloud library whose name Windows
+  does not take,** such as `Who?`, and a library with results for such a volume can be
+  disconnected with an export. In Bunko's own folder for the corrections, the character is
+  written as `␛` and three digits.
 - **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
   folder**, however you start it. If that folder cannot be written to, the copy stays in
   your user profile, as before.

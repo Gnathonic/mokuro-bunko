@@ -245,6 +245,13 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn writable(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
+    /// Would a new entry be taken under `p`'s name, whatever is listed there now? Asked
+    /// before that one is removed to make room (a COPY over a file, a MOVE of a folder
+    /// over another): a provider may refuse a name it lists. `Err` is the error the new
+    /// entry would fail with. Default: yes.
+    fn takes_name(&self, _p: &Path) -> io::Result<()> {
+        Ok(())
+    }
     /// Is there room to take in a `len`-byte write at `p` now (a remote store's
     /// free-space floor)? `Err` is the error its publish would fail with (507), so a
     /// client that states its length hears it before it sends the body. Default: yes.

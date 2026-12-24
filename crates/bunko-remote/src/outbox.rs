@@ -43,11 +43,12 @@
 //! node and trashes anything that is not a proven own version (D16).
 //!
 //! Retries back off exponentially with jitter (`Retry-After` honoured); attempts
-//! count only while the provider answers, the pause grows either way. FAILED is for permanent errors only
-//! (invalid name, too large, unsupported, fatal): the op keeps its bytes and records
-//! a `failed-op` conflict. An op whose staged bytes are gone can never be sent: a
-//! Status file's is dropped (its writer writes it again), any other is a `lost-write`
-//! conflict.
+//! count only while the provider answers, the pause grows either way. A permanent error
+//! (invalid name, too large, unsupported, fatal) ends a Sync op with its caller, who gets
+//! that error: its bytes go, and no conflict is noted unless only Bunko waited for it
+//! ([`unattended`]). A Deferred op is FAILED then: it keeps its bytes and records a
+//! `failed-op` conflict. An op whose staged bytes are gone can never be sent: a Status
+//! file's is dropped (its writer writes it again), any other is a `lost-write` conflict.
 //!
 //! **Startup** (§5.10) applies the state table to the persisted ops. Writes of the
 //! root `.mokuro-queue.json` (a 0.8 pre-release's status writer; queue file v2 writes
@@ -76,7 +77,7 @@ use crate::governor::{self, ApiClass};
 use crate::index::{IndexChange, ROOT_EID, RelPath};
 use crate::names::nfc;
 use crate::state::{ConflictRow, LedgerRow};
-use crate::store::{Core, Ver};
+use crate::store::{Core, Ver, berr_to_io};
 
 /// Decides whether Deferred ops may run (the lease fence, or a caller's gate).
 pub type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -372,6 +373,12 @@ pub(crate) enum Step {
     Retry(String, Option<Duration>),
     /// Given up: the error a Sync caller sees.
     Gave(io::Error),
+}
+
+/// A write only Bunko itself waits for (a new OCR result, an upgrade of one): no person
+/// is told how it ends, unless a conflict says it.
+pub(crate) fn unattended(origin: &Origin) -> bool {
+    matches!(origin, Origin::Ocr { .. } | Origin::Upgrade)
 }
 
 enum Class {
@@ -1205,22 +1212,41 @@ impl<B: Backend> Core<B> {
         Step::Retry(msg, after)
     }
 
-    /// The op fails for good, its bytes kept: FAILED, with a `failed-op` conflict.
+    /// The op can never be sent. Its caller, if one still waits for it (a Sync op of
+    /// this run), gets `e` as it is, and the op goes with its bytes: that caller knows,
+    /// and can write again. One that only Bunko waits for leaves a `failed-op` conflict,
+    /// one per path: the same result is made and refused again each time its job runs.
+    /// Any other op is FAILED: it keeps its bytes and leaves a `failed-op` conflict.
+    ///
     /// Not while the store closes: its runtime cancels the tasks a write waits for
     /// (hashing or reading the staged file, the credentials), and that error says
-    /// nothing about the write. It stays as it was saved, and the next start sends it.
+    /// nothing about the write. It stays as it was saved, and the next start sends it (a
+    /// caller that waits gets a 503).
     ///
-    /// A status file's delete is dropped instead, as in [`Self::bytes_lost`]: its sink
-    /// tries again at its next look, and would leave a FAILED op and a conflict each time.
-    fn give_up(&self, op: &mut Op, msg: String) -> Step {
+    /// A status file's delete is dropped without a warning: its sink tries again at its
+    /// next look, and each refusal would log one.
+    fn give_up(&self, op: &mut Op, e: io::Error) -> Step {
         if self.closing.load(Ordering::Acquire) {
             return Step::Blocked;
         }
         if op.origin == Origin::Status && matches!(op.kind, OpKind::Trash | OpKind::Delete) {
             self.finish(op, OpState::Discarded);
-            return Step::Gave(io::Error::other(msg));
+            return Step::Gave(e);
         }
+        let msg = e.to_string();
         tracing::warn!(op = op.id, dest = %op.dest, "outbox op failed: {msg}");
+        if op.durability == Durability::Sync && !op.reconcile_only {
+            if unattended(&op.origin) {
+                self.state.conflict_once(
+                    ConflictRow::FailedOp,
+                    &op.dest.to_string(),
+                    op.target_pid.as_deref(),
+                    &msg,
+                );
+            }
+            self.finish(op, OpState::Discarded);
+            return Step::Gave(e);
+        }
         op.last_error = Some(msg.clone());
         self.state.conflict_add(
             ConflictRow::FailedOp,
@@ -1229,7 +1255,7 @@ impl<B: Backend> Core<B> {
             &msg,
         );
         self.finish(op, OpState::Failed);
-        Step::Gave(io::Error::other(msg))
+        Step::Gave(e)
     }
 
     /// Handle a backend error of an upload or call (`None`: try another round).
@@ -1254,7 +1280,7 @@ impl<B: Backend> Core<B> {
                 }
                 Some(self.retry(op, e.to_string(), after))
             }
-            Class::Permanent => Some(self.give_up(op, e.to_string())),
+            Class::Permanent => Some(self.give_up(op, berr_to_io(e))),
             Class::Conflict => self.on_conflict(op, e.to_string(), current).await,
             Class::Gone => self.on_conflict(op, format!("gone: {e}"), None).await,
         }
@@ -1664,7 +1690,7 @@ impl<B: Backend> Core<B> {
             Err(e) => {
                 // Gone only when there is no such file: one that cannot be read for
                 // another reason (permissions, an I/O error, too many open files) may
-                // still hold the bytes, and is kept with them.
+                // still hold the bytes, and a Deferred op is kept with it.
                 let gone = e.kind() == io::ErrorKind::NotFound;
                 Err(self.bytes_lost(op, format!("the staged bytes cannot be read: {e}"), gone))
             }
@@ -1678,8 +1704,9 @@ impl<B: Backend> Core<B> {
     /// in the outbox for good. Anything else is reported: without bytes, as a
     /// `lost-write` conflict naming its path (the op ends CONFLICT, as an op whose
     /// destination went does); with other bytes, or a file that is there but cannot be
-    /// read, FAILED with a `failed-op` conflict, keeping it for the Disconnect export.
-    /// While the store closes nothing is judged ([`Self::give_up`]).
+    /// read, it is given up ([`Self::give_up`]): a Deferred op is kept, FAILED with a
+    /// `failed-op` conflict, for the Disconnect export. While the store closes nothing
+    /// is judged.
     fn bytes_lost(&self, op: &mut Op, why: String, gone: bool) -> Step {
         if self.closing.load(Ordering::Acquire) {
             return Step::Blocked;
@@ -1695,7 +1722,7 @@ impl<B: Backend> Core<B> {
             return Step::Gave(io::Error::other(why));
         }
         if !gone {
-            return self.give_up(op, why);
+            return self.give_up(op, io::Error::other(why));
         }
         tracing::warn!(op = op.id, dest = %op.dest, "outbox: a write is lost: {why}");
         op.last_error = Some(why.clone());
@@ -1836,7 +1863,10 @@ impl<B: Backend> Core<B> {
         );
         op.overwrites += 1;
         if op.overwrites > MAX_OVERWRITES {
-            return self.give_up(op, "the provider keeps storing other bytes".into());
+            return self.give_up(
+                op,
+                io::Error::other("the provider keeps storing other bytes"),
+            );
         }
         if created {
             if let Err(e) = self.backend.trash(&node.pid, None).await {
@@ -2052,7 +2082,8 @@ impl<B: Backend> Core<B> {
     async fn drive_move(self: &Arc<Self>, op: &mut Op) -> Result<Option<Step>, Crash> {
         let uncertain = op.state == OpState::Uploading;
         let (Some(pid), Some(src)) = (op.target_pid.clone(), op.src.clone()) else {
-            return Ok(Some(self.give_up(op, "a move without its source".into())));
+            let e = io::Error::other("a move without its source");
+            return Ok(Some(self.give_up(op, e)));
         };
         let dest = op.dest.clone();
         let name = last_name(&dest).to_string();
@@ -2201,7 +2232,8 @@ impl<B: Backend> Core<B> {
 
     async fn drive_trash(self: &Arc<Self>, op: &mut Op) -> Result<Option<Step>, Crash> {
         let Some(pid) = op.target_pid.clone() else {
-            return Ok(Some(self.give_up(op, "a delete without its node".into())));
+            let e = io::Error::other("a delete without its node");
+            return Ok(Some(self.give_up(op, e)));
         };
         let node = self.index.lock().node(&pid);
         if op.state == OpState::Uploading {

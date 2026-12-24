@@ -312,8 +312,23 @@ impl Resource {
                     paths::uri_name(path).to_string()
                 }
             }
-            Resource::Folder { phys, .. } | Resource::File { phys, .. } => paths::file_name(phys),
+            Resource::Folder { phys, .. } | Resource::File { phys, .. } => self
+                .own_name()
+                .map_or_else(|| paths::file_name(phys), str::to_string),
         }
+    }
+
+    /// The name of the file or folder itself, in its own spelling (`None`: a virtual
+    /// one, or not UTF-8). A correction may be called otherwise on this disk
+    /// ([`bunko_core::local_names`]): then the name in its path.
+    pub(crate) fn own_name(&self) -> Option<&str> {
+        let name = self.phys()?.file_name()?.to_str()?;
+        if self.kind() == Some(FileKind::Personal)
+            && bunko_core::local_names::library_name(name) != name
+        {
+            return Some(paths::uri_name(self.path()));
+        }
+        Some(name)
     }
 }
 
@@ -882,13 +897,10 @@ impl Roots {
         else {
             return Vec::new();
         };
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        let overlays: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        let overlays: Vec<(String, PathBuf)> = personal::overlay_entries(&dir)
+            .into_iter()
             .filter(|(name, _)| personal::personal_name(name).is_some())
+            .map(|(name, e)| (name, e.path()))
             .collect();
         if overlays.is_empty() {
             return Vec::new();
@@ -947,12 +959,8 @@ impl Roots {
             else {
                 continue;
             };
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
             let mut has_files = false;
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+            for (name, entry) in personal::overlay_entries(&dir) {
                 match entry.file_type() {
                     Ok(t) if t.is_dir() => stack.push(if rel.is_empty() {
                         name

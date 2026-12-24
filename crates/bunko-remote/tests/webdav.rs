@@ -8,7 +8,7 @@
 //!     cargo test -p bunko-remote --test webdav live_rclone -- --ignored --nocapture
 #![cfg(feature = "webdav")]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2288,4 +2288,409 @@ fn a_status_write_through_the_store_is_one_put_and_keeps_the_servers_version() {
     drop(store);
     drop(s);
     rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+// ---- new names a server may not keep ------------------------------------------------------
+
+/// What [`NameServer`] does with the names of the name probe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Keeps {
+    /// Every name, byte for byte (a Linux server).
+    All,
+    /// `\` separates folders; a file whose folder is missing makes it.
+    BackslashAsFolder,
+    /// The part after a `:` is dropped, as a stream of the file it names.
+    NotAfterColon,
+    /// A name with a `\` is refused, with this status; every other is kept.
+    AllButBackslash(u16),
+    /// A byte that is not UTF-8 is shown as U+FFFD.
+    ReplacesBytes,
+    /// A listing with one of these names in it is no XML.
+    BreaksListings,
+    /// A listing ends at one of these names (Go's WebDAV library).
+    CutsListings,
+    /// A listing with one of these names in it is an error.
+    FailsListings,
+    /// A folder with one of these names in it is not deleted.
+    FolderStays,
+    /// No folder can be made: the answer is this status.
+    NoNewFolder(u16),
+}
+
+struct NameState {
+    keeps: Keeps,
+    /// Every path (decoded, no edge slashes), and whether it is a folder.
+    tree: BTreeMap<Vec<u8>, bool>,
+    /// What the next PUTs answer instead (`None`: as ever).
+    fail_puts: VecDeque<Option<u16>>,
+    /// Another program empties the folder before its next listing.
+    empty_next: bool,
+    log: Vec<String>,
+}
+
+/// A small WebDAV server that treats names as [`Keeps`] says.
+struct NameServer {
+    url: String,
+    state: Arc<Mutex<NameState>>,
+    dir: tempfile::TempDir,
+}
+
+fn name_answer(st: &mut NameState, method: &str, path: &str) -> (u16, String) {
+    let enc = |b: &[u8]| {
+        percent_encoding::percent_encode(b, percent_encoding::NON_ALPHANUMERIC)
+            .to_string()
+            .replace("%2F", "/")
+    };
+    let mut p: Vec<u8> = percent_encoding::percent_decode_str(path.trim_matches('/')).collect();
+    st.log.push(format!("{method} {}", p.escape_ascii()));
+    if method == "PUT" {
+        if let Some(s) = st.fail_puts.pop_front().flatten() {
+            return (s, String::new());
+        }
+        match st.keeps {
+            Keeps::AllButBackslash(s) if p.contains(&b'\\') => return (s, String::new()),
+            Keeps::BackslashAsFolder => {
+                p.iter_mut()
+                    .filter(|b| **b == b'\\')
+                    .for_each(|b| *b = b'/');
+                if let Some(i) = p.iter().rposition(|b| *b == b'/') {
+                    st.tree.insert(p[..i].to_vec(), true);
+                }
+            }
+            Keeps::NotAfterColon => {
+                p.truncate(p.iter().position(|b| *b == b':').unwrap_or(p.len()));
+            }
+            Keeps::ReplacesBytes => p = String::from_utf8_lossy(&p).into_owned().into_bytes(),
+            _ => {}
+        }
+        st.tree.insert(p, false);
+        return (201, String::new());
+    }
+    match method {
+        "OPTIONS" => (200, String::new()),
+        "MKCOL" if st.tree.contains_key(&p) => (405, String::new()),
+        "MKCOL" => {
+            if let Keeps::NoNewFolder(s) = st.keeps {
+                return (s, String::new());
+            }
+            st.tree.insert(p, true);
+            (201, String::new())
+        }
+        "DELETE" => {
+            let below = [&p[..], b"/"].concat();
+            let odd = |k: &Vec<u8>| k.starts_with(&below) && k.contains(&b':');
+            if st.keeps == Keeps::FolderStays && st.tree.keys().any(odd) {
+                return (500, String::new());
+            }
+            st.tree.retain(|k, _| *k != p && !k.starts_with(&below));
+            (204, String::new())
+        }
+        "PROPFIND" if !st.tree.contains_key(&p) => (404, String::new()),
+        "PROPFIND" => {
+            let below = [&p[..], b"/"].concat();
+            if std::mem::take(&mut st.empty_next) {
+                st.tree.retain(|k, _| !k.starts_with(&below));
+            }
+            let mut out = String::from("<D:multistatus xmlns:D=\"DAV:\">");
+            for (k, dir) in &st.tree {
+                let child = k
+                    .strip_prefix(&below[..])
+                    .is_some_and(|r| !r.contains(&b'/'));
+                if *k != p && !child {
+                    continue;
+                }
+                match st.keeps {
+                    Keeps::BreaksListings if k.contains(&b':') => out.push_str("<<"),
+                    Keeps::CutsListings if k.contains(&b':') => return (207, out),
+                    Keeps::FailsListings if k.contains(&b':') => return (500, String::new()),
+                    _ => {}
+                }
+                let kind = if *dir { "<D:collection/>" } else { "" };
+                out.push_str(&format!(
+                    "<D:response><D:href>/{}</D:href><D:propstat><D:prop>\
+                     <D:resourcetype>{kind}</D:resourcetype></D:prop>\
+                     <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                    enc(k)
+                ));
+            }
+            out.push_str("</D:multistatus>");
+            (207, out)
+        }
+        _ => (405, String::new()),
+    }
+}
+
+impl NameServer {
+    async fn start(keeps: Keeps) -> NameServer {
+        let state = Arc::new(Mutex::new(NameState {
+            keeps,
+            tree: [
+                (b"dav".to_vec(), true),
+                (b"dav/mokuro-reader".to_vec(), true),
+            ]
+            .into(),
+            fail_puts: VecDeque::new(),
+            empty_next: false,
+            log: Vec::new(),
+        }));
+        let st = state.clone();
+        let app = Router::new().fallback(move |req: Request<Body>| {
+            let st = st.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let _ = axum::body::to_bytes(body, usize::MAX).await;
+                let (status, xml) =
+                    name_answer(&mut st.lock(), parts.method.as_str(), parts.uri.path());
+                Response::builder()
+                    .status(status)
+                    .body(Body::from(xml))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/dav/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        NameServer {
+            url,
+            state,
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// Connected, with the connect probe out of the log.
+    async fn connect(&self) -> WebDavBackend {
+        let b = WebDavBackend::connect(WebDavConfig {
+            url: self.url.clone(),
+            username: "admin".into(),
+            password: "secret".into(),
+            folder: "mokuro-reader".into(),
+            allow_http: true,
+            state_dir: self.dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        self.state.lock().log.clear();
+        b
+    }
+
+    /// The requests since the last look; nothing of a probe is left on the server.
+    fn log(&self) -> Vec<String> {
+        let mut st = self.state.lock();
+        assert_eq!(st.tree.len(), 2, "left behind: {:?}", st.tree);
+        std::mem::take(&mut st.log)
+    }
+}
+
+const COLON: &str = "Re:Zero 1.cbz";
+const BACKSLASH: &str = "a\\b.cbz";
+const CONTROL: &str = "Icon\r";
+
+/// A server that gives the names back as they were sent takes new ones like them. It is
+/// asked once, when the first such name comes, and with five files (one has a plain
+/// name) in a folder of Bunko's own, which goes again.
+#[tokio::test]
+async fn new_names_are_taken_once_the_server_was_seen_to_keep_them() {
+    let s = NameServer::start(Keeps::All).await;
+    let b = s.connect().await;
+    for plain in ["Vol 1.cbz", "Who? * \"<a|b>\" #1 100%.cbz", "巻 1. "] {
+        assert_eq!(b.accepts_name(plain, false).await, Ok(()), "{plain:?}");
+    }
+    for bad in ["", ".", "..", "a/b", "a\0b", "a\u{85}b"] {
+        assert_eq!(
+            b.accepts_name(bad, false).await,
+            Err(BErr::InvalidName),
+            "{bad:?}"
+        );
+    }
+    assert!(s.log().is_empty(), "no request for a name like these");
+    assert_eq!(b.accepts_name(COLON, false).await, Ok(()));
+    let log = s.log();
+    let puts: Vec<_> = log.iter().filter(|l| l.starts_with("PUT")).collect();
+    assert_eq!(puts.len(), 5, "{log:?}");
+    assert!(
+        log.iter()
+            .all(|l| l.contains(" dav/mokuro-reader/.bunko-probe-names")),
+        "{log:?}"
+    );
+    assert_eq!(b.accepts_name(BACKSLASH, true).await, Ok(()));
+    assert_eq!(b.accepts_name(CONTROL, false).await, Ok(()));
+    // Another way to write the name before it, on a Windows disk.
+    for stream in ["Vol 1.cbz::$DATA", "Vol 1.cbz:x:$data"] {
+        assert_eq!(
+            b.accepts_name(stream, false).await,
+            Err(BErr::InvalidName),
+            "{stream}"
+        );
+    }
+    assert!(s.log().is_empty(), "asked once");
+    // A new connection asks again: the server may be another one.
+    let b = s.connect().await;
+    assert_eq!(b.accepts_name(CONTROL, false).await, Ok(()));
+    assert!(!s.log().is_empty());
+}
+
+/// A server that takes a file and then lists it under another name is trusted with no
+/// such name: there one name can lead to another file or folder.
+#[tokio::test]
+async fn a_server_that_changes_a_name_gets_no_new_one_like_it() {
+    for keeps in [
+        Keeps::BackslashAsFolder,
+        Keeps::NotAfterColon,
+        Keeps::ReplacesBytes,
+        Keeps::BreaksListings,
+        Keeps::CutsListings,
+        Keeps::FailsListings,
+    ] {
+        let s = NameServer::start(keeps).await;
+        let b = s.connect().await;
+        for name in [COLON, BACKSLASH, CONTROL] {
+            assert_eq!(
+                b.accepts_name(name, false).await,
+                Err(BErr::InvalidName),
+                "{keeps:?} {name:?}"
+            );
+        }
+        let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
+        assert_eq!(probes, 1, "{keeps:?}: the answer is kept");
+        assert_eq!(b.accepts_name("Vol 1.cbz", false).await, Ok(()));
+    }
+}
+
+/// No request that would make such a file or folder leaves, whoever asks for it; a
+/// move to another folder under the same name needs no answer.
+#[tokio::test]
+async fn an_unproven_name_is_never_sent() {
+    let s = NameServer::start(Keeps::NotAfterColon).await;
+    let b = s.connect().await;
+    let to = UploadTarget::New {
+        parent: "",
+        name: COLON,
+    };
+    let op = OpCtx::default();
+    let refused = Some(BErr::InvalidName);
+    assert_eq!(upload(&b, to, s.dir.path(), b"x").await.err(), refused);
+    assert_eq!(b.mkdir("", COLON, &op).await.err(), refused);
+    assert_eq!(b.copy("a.cbz", "", COLON).await.err(), refused);
+    let renamed = b.update("a.cbz", None, Some(COLON), None).await;
+    assert_eq!(renamed.err(), refused);
+    let log = s.log();
+    assert!(
+        log.iter().all(|l| l.contains("/.bunko-probe-names")),
+        "{log:?}"
+    );
+    let _ = b.update("a:b.cbz", Some("Other"), None, None).await;
+    assert!(s.log()[0].starts_with("MOVE dav/mokuro-reader/a:b.cbz"));
+}
+
+/// A server that refuses one kind of name, as many do with `\`, keeps the others. A
+/// failure that would pass is a refusal too when only that name brings it, each time (a
+/// proxy whose server drops the request): the server is asked once all the same.
+#[tokio::test]
+async fn a_kind_of_name_the_server_refuses_is_refused_alone() {
+    for status in [400, 403, 404, 408, 500, 502, 503, 504] {
+        let s = NameServer::start(Keeps::AllButBackslash(status)).await;
+        let b = s.connect().await;
+        assert_eq!(b.accepts_name(COLON, false).await, Ok(()), "{status}");
+        assert_eq!(b.accepts_name(CONTROL, false).await, Ok(()), "{status}");
+        for name in [BACKSLASH, "a:\\b"] {
+            assert_eq!(
+                b.accepts_name(name, false).await,
+                Err(BErr::InvalidName),
+                "{status} {name:?}"
+            );
+        }
+        let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
+        assert_eq!(probes, 1, "{status}: the answer is kept");
+    }
+}
+
+/// A server that cannot answer now has not refused the name: the next one asks again.
+/// One that may only be read takes no such name, and is asked again too.
+#[tokio::test]
+async fn a_probe_that_could_not_run_is_not_an_answer() {
+    let s = NameServer::start(Keeps::All).await;
+    let b = s.connect().await;
+    let error_500 = BErr::Transient("server error (500)".into());
+    for (status, want) in [
+        (500, error_500.clone()),
+        (503, BErr::Transient("service unavailable (503)".into())),
+        (429, BErr::Throttled(None)),
+        (401, BErr::AuthExpired),
+        (507, BErr::StorageFull),
+    ] {
+        // With the first file, and with the second and whatever is asked after it.
+        for puts in [vec![Some(status)], vec![None, Some(status), Some(status)]] {
+            s.state.lock().fail_puts = puts.into();
+            let got = b.accepts_name(COLON, false).await;
+            assert_eq!(got.as_ref(), Err(&want), "{status}");
+            s.log();
+        }
+        s.state.lock().fail_puts.clear();
+    }
+    s.state.lock().empty_next = true;
+    assert!(
+        matches!(b.accepts_name(COLON, false).await, Err(BErr::Transient(_))),
+        "another program's doing"
+    );
+    s.log();
+    for (status, want) in [(500, error_500), (403, BErr::InvalidName)] {
+        s.state.lock().keeps = Keeps::NoNewFolder(status);
+        assert_eq!(b.accepts_name(COLON, false).await, Err(want), "{status}");
+    }
+    s.state.lock().keeps = Keeps::All;
+    assert_eq!(b.accepts_name(COLON, false).await, Ok(()));
+    s.log();
+}
+
+/// One failure that passes in the middle of a probe is asked again there and then.
+#[tokio::test]
+async fn a_probe_rides_out_a_failure_that_passes() {
+    for status in [500, 502] {
+        let s = NameServer::start(Keeps::All).await;
+        let b = s.connect().await;
+        s.state.lock().fail_puts = [None, Some(status), None, None, None, Some(503)].into();
+        for name in [COLON, BACKSLASH, CONTROL] {
+            assert_eq!(
+                b.accepts_name(name, false).await,
+                Ok(()),
+                "{status} {name:?}"
+            );
+        }
+        let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
+        assert_eq!(probes, 1, "{status}");
+    }
+}
+
+/// A server that takes a file with such a name and then does not delete its folder: the
+/// next connection finds out all the same what the server can do and which names it
+/// keeps, and leaves no second folder.
+#[tokio::test]
+async fn a_probe_folder_that_stays_does_not_hide_what_the_server_can_do() {
+    let s = NameServer::start(Keeps::FolderStays).await;
+    let b = s.connect().await;
+    let before = b.probe();
+    assert!(before.writable, "{before:?}");
+    assert_eq!(b.accepts_name(COLON, false).await, Ok(()));
+    let left = s.state.lock().tree.clone();
+    assert!(left.len() > 2, "the folder stays");
+    let b = s.connect().await;
+    assert_eq!(b.probe(), before);
+    assert_eq!(b.accepts_name(COLON, false).await, Ok(()));
+    assert_eq!(s.state.lock().tree, left);
+}
+
+/// Several uploads at once that need the answer wait for one probe.
+#[tokio::test]
+async fn names_that_come_together_ask_once() {
+    let s = NameServer::start(Keeps::All).await;
+    let b = s.connect().await;
+    let (x, y, z) = tokio::join!(
+        b.accepts_name(COLON, false),
+        b.accepts_name(BACKSLASH, false),
+        b.accepts_name(CONTROL, false)
+    );
+    assert_eq!((x, y, z), (Ok(()), Ok(()), Ok(())));
+    let probes = s.log().iter().filter(|l| l.starts_with("MKCOL")).count();
+    assert_eq!(probes, 1);
 }

@@ -309,6 +309,20 @@ pub fn writable(p: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// [`LibraryStore::takes_name`] of the store holding `p` (unmounted: `Ok`).
+///
+/// [`LibraryStore::takes_name`]: crate::LibraryStore::takes_name
+pub fn takes_name(p: impl AsRef<Path>) -> io::Result<()> {
+    let p = p.as_ref();
+    if !has_remote() {
+        return Ok(());
+    }
+    match store_for(p) {
+        Some(s) => s.takes_name(p),
+        None => Ok(()),
+    }
+}
+
 /// [`LibraryStore::room_for`] of the store holding `p` (unmounted: `Ok`).
 ///
 /// [`LibraryStore::room_for`]: crate::LibraryStore::room_for
