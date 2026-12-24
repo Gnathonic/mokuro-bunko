@@ -573,6 +573,18 @@ impl StateDb {
         pid: Option<&str>,
         detail: &str,
     ) -> Option<i64> {
+        self.conflict_note(kind, path, pid, detail)
+            .map(|(id, _)| id)
+    }
+
+    /// [`StateDb::conflict_once`], and whether the row is new.
+    pub(crate) fn conflict_note(
+        &self,
+        kind: ConflictRow,
+        path: &str,
+        pid: Option<&str>,
+        detail: &str,
+    ) -> Option<(i64, bool)> {
         self.with("conflict_once", |c| {
             let found: Option<i64> = c
                 .query_row(
@@ -582,13 +594,13 @@ impl StateDb {
                 )
                 .optional()?;
             if let Some(id) = found {
-                return Ok(id);
+                return Ok((id, false));
             }
             c.execute(
                 "INSERT INTO conflict(kind, path, pid, detail, first_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![kind.as_str(), path, pid, detail, now_ms()],
             )?;
-            Ok(c.last_insert_rowid())
+            Ok((c.last_insert_rowid(), true))
         })
         .ok()
     }

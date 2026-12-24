@@ -1393,15 +1393,26 @@ impl<B: Backend> Core<B> {
                 None
             }
             _ => {
-                if op.durability == Durability::Deferred {
-                    self.state.conflict_add(
-                        ConflictRow::LostWrite,
-                        &dest,
-                        current.as_ref().map(|n| n.pid.as_str()),
-                        &why,
-                    );
-                }
-                self.finish(op, OpState::Conflict);
+                // One conflict per path, and one op with it: the same result is made and
+                // lost again each time its job runs.
+                let noted = op.durability == Durability::Deferred
+                    && self
+                        .state
+                        .conflict_note(
+                            ConflictRow::LostWrite,
+                            &dest,
+                            current.as_ref().map(|n| n.pid.as_str()),
+                            &why,
+                        )
+                        .is_some_and(|(_, new)| !new);
+                self.finish(
+                    op,
+                    if noted {
+                        OpState::Discarded
+                    } else {
+                        OpState::Conflict
+                    },
+                );
                 Some(Step::Gave(conflict(format!("{dest}: {why}"))))
             }
         }

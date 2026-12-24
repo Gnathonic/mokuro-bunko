@@ -1775,6 +1775,32 @@ fn a_write_response_with_other_bytes_is_not_own_and_is_retried() {
     assert!(fs::metadata(t.abs("S/v.mokuro")).unwrap().own());
 }
 
+/// A series that is gone from the storage and still listed here: its result is made and
+/// lost again each time its job runs. One conflict says so, and one op stays with it.
+#[test]
+fn a_write_lost_again_and_again_is_noted_once() {
+    let t = T::new(FakeBackend::webdav_cas(), &[("S/v.cbz", b"zip")]);
+    t.wait_steady();
+    t.fake.reader_delete(&format!("{FOLDER}/S"));
+    for n in 1..=3 {
+        t.publish("S/v.mokuro", b"sidecar", deferred(ocr(), Mode::CreateNew));
+        t.idle();
+        assert_eq!(
+            t.s().conflicts(),
+            [(
+                "lost-write".to_string(),
+                "S/v.mokuro".to_string(),
+                "the parent folder is gone".to_string()
+            )],
+            "try {n}"
+        );
+        let states: Vec<&str> = t.s().outbox().iter().map(|o| o.state).collect();
+        assert_eq!(states, ["CONFLICT"], "try {n}");
+        assert!(!fs::exists(t.abs("S/v.mokuro")), "try {n}");
+    }
+    assert_eq!(t.fake.calls(FakeOp::Upload), 0);
+}
+
 #[test]
 fn a_queued_write_never_lands_in_a_replacement_folder() {
     let t = T::new(FakeBackend::drive_like(), &[("S/v.cbz", b"zip")]);

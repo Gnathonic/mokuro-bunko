@@ -342,6 +342,8 @@
   tries,** which are 5 to 60 minutes apart. Each try is made with another of them, so one
   that is too large for the space left does not hold back the rest. A file that was
   refused for want of space is dropped when you delete it, as one never sent.
+- **A file Bunko could not put in its place is listed once in the storage status,** however
+  often it is made again.
 
 ## [0.8.0-beta.3] - 2026-12-17
 
