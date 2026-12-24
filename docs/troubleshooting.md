@@ -71,6 +71,73 @@ inside the folder). `mokuro-bunko config path` prints the real locations.
    all, stop the server and delete it).
 6. A volume whose `.mokuro` names pages its archive does not contain gets no
    extra layers: replace the archive with a complete one.
+7. The admin panel's Overview names the OCR files that Bunko cannot use and that
+   block OCR: see the next section.
+
+## Bunko says that a file blocks OCR, or that it renamed one
+
+A volume counts as having its OCR text when the file for it is there
+(`<volume>.mokuro`, or `<volume>.<model>.mokuro` for another enabled model). When
+Bunko cannot use that file, the admin panel's Overview names it with the reason.
+Bunko looks at start and every five minutes. What it does in a library on the
+server's disk:
+
+| The page says | What Bunko does | What you can do |
+|---|---|---|
+| `cannot be read (…)` | After about 15 minutes it renames the file to `<name>.unreadable`, and OCR makes the text again. Not while the volume's archive cannot be read either | Repair the cause: usually the file's permissions or owner, else the disk or the network share |
+| `… and cannot be renamed (…)` | Tries again at every look | Give Bunko the right to write in the folder, or move the file out of the library |
+| `… and a folder above it cannot be listed (…)` | Leaves the file until the folder can be listed | Repair the folder's permissions or owner, else the disk or the network share |
+| `damaged` | Deletes the file, and OCR makes the text again: at start if it has not changed for ten minutes, else once it has stayed the same for 15 minutes | Copy it out of the library first if you want to repair it by hand |
+| `compressed, but its name has no .gz`, `not compressed, but its name has .gz` | Leaves it: the text is whole | Correct the name: `<volume>.mokuro.gz` for a compressed file, else `<volume>.mokuro`. Do not compress it again |
+| `compressed more than once` | Leaves it: the text is whole | Unpack it until it is plain text, and name that `<volume>.mokuro` |
+| `not saved as plain UTF-8` | Leaves it: the text is there, saved as UTF-16 for example, or a few of its characters are damaged | Save it again as UTF-8 without a byte-order mark, and look for damaged characters |
+| `longer than its text, with other data behind it` | Leaves it: the text is whole | Unpack it if it is compressed, and delete what follows the `}` that ends the text |
+| `larger than 256 MiB`, `not an OCR file` (it has no list of pages), `a folder has this name` | Leaves it | Move it out of the library |
+
+**At start Bunko deletes every damaged `.mokuro` file** that has not changed for ten
+minutes, also one that blocks nothing: corrections, files made by hand and those of
+models that are switched off. The page does not name these, only the log does, and OCR
+makes only its own files again.
+
+When more than five files that block OCR cannot be read, Bunko renames none of them and
+deletes no damaged file: that is usually one wrong permission, or a disk or network share
+in trouble. A folder that cannot be listed counts as one file, unless its name starts
+with a dot. Before it deletes a damaged file Bunko also counts the other `.mokuro` files
+it could not read, which the log names. At five or fewer it goes on by itself.
+
+Bunko also renames no more files while five renamed ones are in the library, even when
+those can be read again: put them back, move them out or delete them first.
+
+**Not on the page** (some of it is in the log): a volume or a model gets no text either
+
+- while a folder on the way to it cannot be listed;
+- when the name of a file there is almost the one OCR would write: `STRASSE.mokuro` beside
+  `Straße.cbz`, or `<volume>.FAST.mokuro` for a model named `fast`. Correct the name, or
+  move the file out of the library;
+- when two names in a folder differ only in upper and lower case. `mokuro-bunko doctor`
+  lists these.
+
+**In a connected folder or a cloud library** Bunko renames and deletes nothing. Repair
+the file there, or move it out of the library so that OCR makes the text again. The page
+names only:
+
+- the main file (`<volume>.mokuro`) of a volume that is directly in a series' folder,
+  unless all that is wrong with it is that it has no list of pages;
+- a folder that has an OCR file's name.
+
+It does not name the files of other models, nor those of volumes in a folder inside a
+series' folder or at the top of the library. When such a volume gets no text, look at its
+files yourself. Bunko also does not see links in a connected folder: where a link has an
+OCR file's name, put the file itself.
+
+**To put a renamed file back.** It keeps the corrections it had; the new text does not
+have them. The page says `can be read again` when it can (Bunko looks once an hour, and
+at start). Then, in the volume's folder:
+
+1. Move the new file (`<volume>.mokuro`) out of the library, if there is one.
+2. Take `.unreadable` (or `.unreadable-2`, …) off the end of the renamed file's name.
+
+If you do not need it, delete it. It also stays when you delete the volume alone.
 
 ## "The queue is held" / "No processor connected"
 

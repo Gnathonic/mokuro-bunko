@@ -2237,7 +2237,8 @@ details[open] > .bench-res__summary::before {
     word-break: break-word;
 }
 
-#storage-problems .alert { margin-bottom: 0.75rem; }
+/* A notice that names files has each on its own line. */
+#storage-problems .alert { margin-bottom: 0.75rem; white-space: pre-line; }
 
 /* Classes such as .btn set display, which beats the hidden attribute. */
 #overview-tab [hidden] { display: none !important; }

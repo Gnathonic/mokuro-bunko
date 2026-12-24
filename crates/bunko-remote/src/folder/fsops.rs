@@ -82,7 +82,7 @@ fn is_bad_name_errno(_raw: Option<i32>) -> bool {
 /// Rename `from` to `to` unless `to` exists. `Ok(true)`: renamed. `Ok(false)`: this
 /// platform or filesystem has no such rename (the caller falls back). An existing
 /// `to` fails with `AlreadyExists`.
-pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<bool> {
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<bool> {
     sys::rename_noreplace(from, to)
 }
 

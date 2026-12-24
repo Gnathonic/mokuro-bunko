@@ -32,6 +32,7 @@
 //! folder is not detected: the probe looks at the folder itself.
 
 mod fsops;
+pub use fsops::rename_noreplace;
 mod journal;
 mod memo;
 mod probe;

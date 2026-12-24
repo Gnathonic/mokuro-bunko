@@ -40,6 +40,35 @@
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
   server's log has it whoever asked. Statuses and `Retry-After` stay.
+- **The admin panel names the OCR files that Bunko cannot use and that keep a volume from
+  getting its text,** with the reason, under Overview; the log does too. Bunko looks at
+  start and every five minutes. What it then does in a library on the server's disk:
+  - A file it cannot read, for example for want of permission, is renamed to
+    `<name>.unreadable` after 15 minutes, when the volume's archive can be read, and OCR
+    makes the text again. The renamed file keeps any corrections. Bunko never deletes it
+    or puts it back, and says when it can be read again.
+  - A damaged file is deleted, and OCR makes the text again: at start if the file has not
+    changed for ten minutes, else once it has stayed the same for 15 minutes. At start this
+    goes for every damaged `.mokuro` file, corrections and files made by hand too; the log
+    names each, and OCR makes only its own again.
+  - A file whose text is still there stays: one with the wrong name (compressed without
+    `.gz`, or `.gz` and not compressed), compressed more than once, not saved as
+    UTF-8 (but as UTF-16 or Shift_JIS, for example) or with a few wrong characters, or
+    with other data behind the text.
+  - When more than five files that block OCR cannot be read, none is renamed. No damaged
+    file is deleted while more than five OCR files of any kind cannot be read. A folder
+    that cannot be listed counts as one. Nor is a file renamed while five renamed ones are
+    in the library.
+
+  In a connected folder or a cloud library Bunko renames and deletes nothing. There it
+  checks the main file (`<volume>.mokuro`) of each volume that is directly in a series'
+  folder, and names folders that have an OCR file's name.
+  [Troubleshooting](docs/troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)
+  says what to do about them and how to put one back.
+- **When an OCR file can be read again, its text appears,** also when the file's size and
+  date are the same.
+- **The log names an archive that cannot be read when its cover is to be made.** Bunko
+  tries again later, at the latest after a restart.
 
 ### Fixed
 - **A series' queue file no longer misses a volume that finished while the library was

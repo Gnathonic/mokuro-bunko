@@ -322,9 +322,10 @@ fn a_warm_python_cache_is_read_back_without_recompiling() {
     }
     let service = service(&root, Arc::clone(&store));
     service.recompile_all().unwrap();
-    // Written back: the legacy row (hash filled) and the BOM volume, which Python cached
-    // as having no OCR (recompiled once, [`DEPARTURES`]); everything else hit.
-    assert_eq!(store.cache_writes.load(Ordering::SeqCst), 2);
+    // Written back: the legacy row (hash filled), the BOM volume, which Python cached as
+    // having no OCR ([`DEPARTURES`]), and the volume whose sidecar is no OCR file (`[]`:
+    // read again at each pass); everything else hit.
+    assert_eq!(store.cache_writes.load(Ordering::SeqCst), 3);
     assert_files(
         &root,
         &expected_files(steps.last().unwrap()),

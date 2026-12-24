@@ -70,6 +70,12 @@ pub fn compile_sidecar_capped(path: &Path, cap: u64) -> Option<CompiledSidecar> 
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| pyunicode::lower(name).ends_with(".gz"));
+    compile_sidecar_from(file, gz, cap)
+}
+
+/// [`compile_sidecar_capped`] of what `file` gives (`gz`: compressed, as its name says).
+/// `None` for a read that fails, too.
+pub fn compile_sidecar_from(file: impl Read, gz: bool, cap: u64) -> Option<CompiledSidecar> {
     if gz {
         let raw = CappedReader::new(file, cap);
         let reader = PythonGzReader::new(BufReader::with_capacity(BUF_CAP, raw));
@@ -82,6 +88,35 @@ pub fn compile_sidecar_capped(path: &Path, cap: u64) -> Option<CompiledSidecar> 
 /// Parse and hash a raw (already gunzipped) sidecar byte stream within `cap` bytes.
 pub(crate) fn compile_sidecar_reader<R: Read>(reader: R, cap: u64) -> Option<CompiledSidecar> {
     Scanner::new(reader, cap).parse_root().ok()
+}
+
+/// What a text holds, by the rules of [`compile_sidecar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonText {
+    /// One whole object.
+    Object,
+    /// One whole object, and more behind it.
+    ObjectAndMore,
+    /// JSON that is no object (`null`, `[]`).
+    Other,
+    /// Not JSON, cut, or nested deeper than Bunko reads.
+    Broken,
+}
+
+/// What `text` holds. Nothing is kept of it.
+pub fn judge_text(text: &str) -> JsonText {
+    let mut scan = Scanner::new(text.as_bytes(), u64::MAX);
+    let object = scan.skip_ws().is_ok() && scan.peek_byte() == Ok(Some(b'{'));
+    if scan.skip_value().is_err() {
+        return JsonText::Broken;
+    }
+    let ends = scan.skip_ws().is_ok() && scan.peek_byte() == Ok(None);
+    match (object, ends) {
+        (true, true) => JsonText::Object,
+        (true, false) => JsonText::ObjectAndMore,
+        (false, true) => JsonText::Other,
+        (false, false) => JsonText::Broken,
+    }
 }
 
 /// Enforces `cap` bytes on an underlying reader (used on raw `.gz` files so a file that

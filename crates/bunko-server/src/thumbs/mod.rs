@@ -9,19 +9,20 @@
 //!   its archive is the usual case, and a volume is replaced by deleting it (which takes
 //!   its cover and marker) and uploading it again. The cover made is the first name of
 //!   the archive's plain sorted namelist with an image suffix, `ImageOps.contain(250×350, LANCZOS)`, lossy WebP
-//!   q85 m6 (`bunko-thumb`). No image, an unreadable archive or a missing member writes
+//!   q85 m6 (`bunko-thumb`). No image, a damaged archive or a missing member writes
 //!   the `<stem>.nocover` marker. One cover at a time, on a blocking thread; the decode
 //!   is capped ([`MAX_DECODE_BYTES`]) so a hostile "cover" cannot take a small host's
 //!   memory. The file is written to a staging name and renamed (0.5.2 wrote it in
 //!   place).
 //!   A cover that does not decode is logged and, as in 0.5.2, gets no marker; unlike
 //!   0.5.2 it is not retried every poll: it is remembered (by size and mtime) until
-//!   the archive changes or the server restarts.
-//! * **Corrupt sidecars.** Once at start, every `library/**/*.mokuro` /
-//!   `*.mokuro.gz` that is not valid JSON (gzip-aware) is deleted and its provenance
-//!   row forgotten. Validity is Python's `json.load`: a file serde rejects is checked
-//!   again with `bunko-layout`'s Python-compatible parser (`NaN`/`Infinity`), and a
-//!   lone-surrogate escape (which Python accepts) never gets a file deleted.
+//!   the archive changes or the server restarts. The same holds for an archive that
+//!   could not be opened or read.
+//! * **Corrupt sidecars** are found by [`check_sidecar`]; what is done with them, and
+//!   with those that cannot be read, is `ocr::unusable`'s. Valid is what the metadata
+//!   pass can use (`bunko_library::sidecar::compile_sidecar`: Python's `json.load`, past
+//!   one byte-order mark), and a text that can still be got out of a file by hand never
+//!   gets it deleted.
 //!
 //! Neither pass enters a frozen case-variant group (`bunko_core::fold_groups`: its
 //! members, the files rule v1 gives their archives, member folders) nor a series
@@ -54,8 +55,9 @@
 //! leaves the archive's new name alone, and looks at it again after: a cover it made
 //! there would meet the one moving along.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -637,6 +639,9 @@ pub enum Cover {
     Image(Vec<u8>),
     /// No image in the archive, or it cannot be read as a zip: `.nocover`.
     None(String),
+    /// The archive could not be opened or read (the file's own error): nothing is known
+    /// of its images, so nothing is recorded.
+    Unreadable(std::io::Error),
 }
 
 /// `_extract_cover_image_data`: the first name in code-point order whose suffix is
@@ -650,10 +655,41 @@ pub enum Cover {
 /// `zip` crate reads every member's local header while opening an archive, one ranged
 /// read per page across the whole file.
 pub fn cover_image(cbz: &Path) -> Cover {
-    if bunko_store::store_for(cbz).is_some_and(|s| s.caps().remote) {
-        return cover_image_zipdir(cbz);
+    let remote = bunko_store::store_for(cbz).is_some_and(|s| s.caps().remote);
+    cover_image_with(remote, || fs::File::open(cbz))
+}
+
+/// [`cover_image`] of the archive `open` opens. An error the file itself gave decides,
+/// whatever the zip reader made of it.
+fn cover_image_with<R: Read + Seek + Send + 'static>(
+    remote: bool,
+    open: impl Fn() -> std::io::Result<R>,
+) -> Cover {
+    let failed = FileError::default();
+    let watched = {
+        let failed = failed.clone();
+        move || match open() {
+            Ok(inner) => Ok(Watched {
+                inner,
+                failed: failed.clone(),
+            }),
+            Err(e) => Err(failed.keep(e)),
+        }
+    };
+    let cover = if remote {
+        cover_in_directory(watched)
+    } else {
+        cover_in_zip(watched)
+    };
+    match (cover, failed.take()) {
+        (Cover::None(_), Some(e)) => Cover::Unreadable(e),
+        (cover, _) => cover,
     }
-    let file = match fs::File::open(cbz) {
+}
+
+/// [`cover_image`] of a local library's archive, through the `zip` crate.
+fn cover_in_zip<R: Read + Seek>(open: impl Fn() -> std::io::Result<R>) -> Cover {
+    let file = match open() {
         Ok(f) => f,
         Err(e) => return Cover::None(e.to_string()),
     };
@@ -688,15 +724,21 @@ pub fn cover_image(cbz: &Path) -> Cover {
     }
 }
 
-/// [`cover_image`] through the central directory only: the first sorted image name (of
-/// duplicate names the last entry, as the `zip` crate keeps) and the same size cap.
+/// [`cover_image`] of a cloud library's archive, through the central directory only: the
+/// first sorted image name (of duplicate names the last entry, as the `zip` crate keeps)
+/// and the same size cap.
 /// Names decode as everywhere this reader is used, as CPython's `zipfile` does: a name
 /// without the UTF-8 flag is CP437 even when its bytes are UTF-8 (macOS Archive
 /// Utility's), which the `zip` crate reads as UTF-8, so the non-ASCII image names of
 /// such an archive can sort differently here.
-fn cover_image_zipdir(cbz: &Path) -> Cover {
-    use bunko_library::archive::zipdir;
-    let entries = match zipdir::list_entries(cbz) {
+fn cover_in_directory<R: Read + Seek + Send + 'static>(
+    open: impl Fn() -> std::io::Result<R>,
+) -> Cover {
+    use bunko_library::archive::zipdir::{self, ZipError};
+    let entries = match open()
+        .map_err(ZipError::from)
+        .and_then(|mut file| zipdir::read_central_directory(&mut file))
+    {
         Ok(e) => e,
         Err(e) => return Cover::None(e.to_string()),
     };
@@ -715,7 +757,10 @@ fn cover_image_zipdir(cbz: &Path) -> Cover {
     if entry.file_size > MAX_MEMBER_BYTES {
         return Cover::Image(Vec::new());
     }
-    let member = match zipdir::open_member(cbz, entry) {
+    let member = match open()
+        .map_err(ZipError::from)
+        .and_then(|file| zipdir::open_member_in(file, entry))
+    {
         Ok(m) => m,
         Err(e) => return Cover::None(e.to_string()),
     };
@@ -749,6 +794,19 @@ fn ensure_cover(
         .unwrap_or_default();
     let bytes = match cover_image(cbz) {
         Cover::Image(b) => b,
+        // Moved or deleted since it was listed.
+        Cover::Unreadable(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // Never recorded. A cloud library is not walked every poll: the archive is tried
+        // again when it is next listed or announced. A local one's is held in memory, as
+        // one whose cover does not decode.
+        Cover::Unreadable(e) => {
+            let failed = format!("Could not read {name} for its cover: {e}");
+            if nocover.is_none() {
+                return Err(failed);
+            }
+            warn!("{failed}");
+            return Ok(false);
+        }
         Cover::None(why) => {
             info!("No cover image found in: {name} ({why})");
             match nocover {
@@ -968,13 +1026,16 @@ struct Arrivals {
 type Stamp = (u64, i128);
 
 fn stamp(path: &Path) -> Option<Stamp> {
-    let m = fs::metadata(path).ok()?;
+    fs::metadata(path).ok().map(|m| stamp_of(&m))
+}
+
+pub(crate) fn stamp_of(m: &bunko_store::Meta) -> Stamp {
     let mtime = m
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos() as i128);
-    Some((m.len(), mtime))
+    (m.len(), mtime)
 }
 
 /// The cover loop's state, shared with the queue page's `pending_thumbnails`.
@@ -1307,87 +1368,258 @@ impl Thumbnails {
 }
 
 /// What the corrupt-sidecar sweep learnt about one file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarCheck {
     Valid,
-    /// Not JSON as Python reads it (or not readable at all): safe to delete.
+    /// Read whole, and not JSON as Python reads it (a damaged gzip included): safe to
+    /// delete.
     Invalid,
     /// Over [`bunko_library::sidecar::MAX_SIDECAR_BYTES`] (inflated): unreadable here, but
     /// not provably damaged, so it is left alone.
     TooLarge,
+    /// Read whole, and JSON, but no object with a list of pages (`null`, `{}`), or no
+    /// regular file: no OCR file, nor a damaged one, so it is left alone.
+    NotOcr,
+    /// Read whole, and an OCR file, but not packed as its name says (`gz`: it is
+    /// compressed): whoever goes by the name cannot read it, nor is it damaged, so it is
+    /// left alone.
+    Misnamed {
+        gz: bool,
+    },
+    /// Read whole, and an OCR file's text is there, but not as anyone reads it (why): it
+    /// can be repaired by hand, so it is left alone.
+    Repairable(&'static str),
+    /// A folder of that name.
+    Folder,
+    /// The file could not be opened or read whole (the error's text): nothing is
+    /// known of its content, so it is left alone.
+    Unreadable(String),
+    /// No longer there.
+    Gone,
 }
 
-/// A reader that fails with `FileTooLarge` once more than `left` bytes went through.
-struct Capped<R> {
-    inner: R,
-    left: u64,
-}
+/// The error a file itself gave, kept beside whatever the readers above it make of it.
+#[derive(Clone, Default)]
+struct FileError(Arc<Mutex<Option<std::io::Error>>>);
 
-impl<R: Read> Read for Capped<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n as u64 > self.left {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::FileTooLarge,
-                "sidecar larger than the cap",
-            ));
-        }
-        self.left -= n as u64;
-        Ok(n)
+impl FileError {
+    /// Keep `e`; what comes back is passed on.
+    fn keep(&self, e: std::io::Error) -> std::io::Error {
+        let passed_on = e.kind().into();
+        *self.0.lock() = Some(e);
+        passed_on
+    }
+
+    fn take(&self) -> Option<std::io::Error> {
+        self.0.lock().take()
     }
 }
 
-/// Whether a sidecar parses as Python's `json.load` would (gzip-aware).
+/// Keeps in `failed` the error the file itself gave. The gzip, zip and JSON readers above
+/// it report damaged content as I/O errors too, so their error does not tell the two apart.
+struct Watched<R> {
+    inner: R,
+    failed: FileError,
+}
+
+impl<R: Read> Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                read => return read.map_err(|e| self.failed.keep(e)),
+            }
+        }
+    }
+}
+
+impl<R: Seek> Seek for Watched<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos).map_err(|e| match e.kind() {
+            // A position no file has, which a damaged archive asks for.
+            std::io::ErrorKind::InvalidInput => e,
+            _ => self.failed.keep(e),
+        })
+    }
+}
+
+/// Whether a sidecar can be read and holds an OCR file, by the metadata pass's rules.
+/// `false` does not mean damaged: [`check_sidecar`] tells why.
 pub fn is_valid_sidecar(path: &Path) -> bool {
     check_sidecar(path) == SidecarCheck::Valid
 }
 
-/// [`is_valid_sidecar`], telling "damaged" from "too large to read" (at most
-/// [`bunko_library::sidecar::MAX_SIDECAR_BYTES`] are inflated, streamed, never held).
+/// [`is_valid_sidecar`], telling "damaged" from "too large to read" and "could not be
+/// read" (at most [`bunko_library::sidecar::MAX_SIDECAR_BYTES`] are inflated, streamed,
+/// never held).
 pub fn check_sidecar(path: &Path) -> SidecarCheck {
     check_sidecar_capped(path, bunko_library::sidecar::MAX_SIDECAR_BYTES)
 }
 
 fn check_sidecar_capped(path: &Path, cap: u64) -> SidecarCheck {
-    let too_large = |e: &std::io::Error| e.kind() == std::io::ErrorKind::FileTooLarge;
-    let open = || -> std::io::Result<Box<dyn Read>> {
+    check_sidecar_seen(path, cap).0
+}
+
+/// [`check_sidecar_capped`], with the size and mtime the file it judged had when it was
+/// opened (the second look's, for one found [`SidecarCheck::Invalid`]). Whether it is
+/// compressed is its name's to say, in any spelling, a renamed file's too.
+pub(crate) fn check_sidecar_seen(path: &Path, cap: u64) -> (SidecarCheck, Option<Stamp>) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = crate::ocr::unusable::name_before(name).unwrap_or(name);
+    let gz = bunko_core::sidecar_names::split_mokuro(name).is_some_and(|(_, gz)| gz);
+    let seen = Cell::new(None);
+    let check = check_sidecar_with(gz, cap, || {
         let file = fs::File::open(path)?;
-        let gz = path.to_string_lossy().ends_with(".mokuro.gz");
-        let reader: Box<dyn Read> = if gz {
-            Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
-        } else {
-            Box::new(std::io::BufReader::new(file))
-        };
-        Ok(Box::new(Capped {
-            inner: reader,
-            left: cap,
-        }))
+        let meta = file.metadata()?;
+        seen.set(Some(stamp_of(&meta)));
+        Ok((file, meta.len()))
+    });
+    (check, seen.get())
+}
+
+/// [`check_sidecar_capped`] of the file `open` opens (called once per look), with its
+/// length. Only a file read whole, to that length, is ever [`SidecarCheck::Invalid`].
+fn check_sidecar_with<R: Read>(
+    gz: bool,
+    cap: u64,
+    open: impl Fn() -> std::io::Result<(R, u64)>,
+) -> SidecarCheck {
+    use bunko_library::sidecar::{compile_sidecar_from, read_capped_from};
+    let not_read = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => SidecarCheck::Gone,
+        _ => SidecarCheck::Unreadable(e.to_string()),
     };
-    let Ok(reader) = open() else {
-        return SidecarCheck::Invalid;
+    let failed = FileError::default();
+    let file = match open() {
+        Ok((_, len)) if len > cap => return SidecarCheck::TooLarge,
+        Ok((inner, _)) => std::io::BufReader::new(Watched {
+            inner,
+            failed: failed.clone(),
+        }),
+        Err(e) => return not_read(e),
     };
-    match serde_json::from_reader::<_, serde::de::IgnoredAny>(reader) {
-        Ok(_) => return SidecarCheck::Valid,
-        Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
-            return SidecarCheck::TooLarge;
+    // What the metadata pass can use is valid, and nothing else.
+    match (compile_sidecar_from(file, gz, cap), failed.take()) {
+        (Some(text), _) => return compiled(&text),
+        (None, Some(e)) => return not_read(e),
+        (None, None) => {}
+    }
+    // The second look, for the reason, reads the file into memory (never past the cap).
+    let read = open().and_then(|(file, len)| Ok((read_capped_from(file, len, cap)?, len)));
+    match read {
+        // A share can end a read early without an error, and a file can be cut or grow.
+        Ok((raw, len)) if raw.len() as u64 != len => {
+            let read = raw.len();
+            SidecarCheck::Unreadable(format!("the read gave {read} of {len} bytes"))
         }
-        Err(_) => {}
+        Ok((raw, _)) => refused(raw, gz, cap),
+        Err(e) if too_large(&e) => SidecarCheck::TooLarge,
+        Err(e) => not_read(e),
     }
-    // serde is stricter than Python in two ways: NaN/Infinity and lone surrogates. The
-    // second look reads the whole text, allocated once at its size (never past the cap).
-    let text = match bunko_library::sidecar::read_sidecar_bytes_capped(path, cap) {
-        Ok(text) => text,
-        Err(e) if too_large(&e) => return SidecarCheck::TooLarge,
-        Err(_) => return SidecarCheck::Invalid,
-    };
-    let Ok(text) = String::from_utf8(text) else {
-        return SidecarCheck::Invalid;
-    };
-    match bunko_layout::json::Value::parse(&text) {
-        Ok(_) => SidecarCheck::Valid,
-        Err(e) if e.to_string().contains("surrogate") => SidecarCheck::Valid,
-        Err(_) => SidecarCheck::Invalid,
+}
+
+fn too_large(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::FileTooLarge
+}
+
+/// A text the metadata pass can use: an OCR file when it has a list of pages.
+fn compiled(text: &bunko_library::sidecar::CompiledSidecar) -> SidecarCheck {
+    match text.pages {
+        Some(_) => SidecarCheck::Valid,
+        None => SidecarCheck::NotOcr,
     }
+}
+
+/// Why the metadata pass refuses `data`, a whole file (so any error is its content's). A
+/// text that is still there in some form may hold corrections, and is not called damaged.
+fn refused(mut data: Vec<u8>, gz: bool, cap: u64) -> SidecarCheck {
+    use bunko_library::sidecar::{JsonText, compile_sidecar_from, gunzip_whole_members};
+    /// Compressed more often than this is no text.
+    const MAX_PACKED: u32 = 4;
+    let (mut packed, mut more) = (0, false);
+    while packed < MAX_PACKED && data.starts_with(b"\x1f\x8b") {
+        let again = packed > 0;
+        match gunzip_whole_members(&data, if again { cap.min(MAX_ODD) } else { cap }) {
+            Ok((text, behind)) => {
+                data = text;
+                more |= behind;
+                packed += 1;
+            }
+            Err(e) if too_large(&e) && again => return SidecarCheck::Repairable(PACKED_AGAIN),
+            Err(e) if too_large(&e) => return SidecarCheck::TooLarge,
+            Err(_) => return SidecarCheck::Invalid,
+        }
+    }
+    let as_named = packed == u32::from(gz);
+    if utf16_unit(&data).is_some() && data.len() as u64 > MAX_ODD {
+        return SidecarCheck::Repairable(NOT_UTF8);
+    }
+    let (text, utf8) = decoded(data);
+    // One byte-order mark is read past, as by whoever reads the file.
+    let marks = text.chars().take_while(|c| *c == '\u{feff}').count();
+    let text = text.trim_start_matches('\u{feff}');
+    match bunko_library::sidecar::judge_text(text) {
+        JsonText::ObjectAndMore => SidecarCheck::Repairable(MORE_BEHIND),
+        JsonText::Object if more => SidecarCheck::Repairable(MORE_BEHIND),
+        JsonText::Object if !utf8 || marks > 1 => SidecarCheck::Repairable(NOT_UTF8),
+        JsonText::Object if packed > 1 => SidecarCheck::Repairable(PACKED_AGAIN),
+        JsonText::Object if !as_named => SidecarCheck::Misnamed { gz: packed == 1 },
+        // Nothing wrong: the first look was given other bytes.
+        JsonText::Object => match compile_sidecar_from(text.as_bytes(), false, cap) {
+            Some(text) => compiled(&text),
+            None => SidecarCheck::NotOcr,
+        },
+        JsonText::Other if as_named => SidecarCheck::NotOcr,
+        // Shift_JIS, Big5 and GBK have characters whose second byte is a backslash, which
+        // breaks the text for this look alone. A cut one lacks its end.
+        JsonText::Broken if !utf8 && text.starts_with('{') && text.trim_end().ends_with('}') => {
+            SidecarCheck::Repairable(NOT_UTF8)
+        }
+        // Nested deeper than Bunko reads.
+        JsonText::Broken
+            if text.starts_with('{')
+                && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() =>
+        {
+            SidecarCheck::NotOcr
+        }
+        JsonText::Other | JsonText::Broken => SidecarCheck::Invalid,
+    }
+}
+
+/// How much of a text in a form Bunko never writes (compressed again, UTF-16) is held in
+/// memory to judge it, beside the file as read. A longer one is not judged, and stays.
+const MAX_ODD: u64 = 64 * 1024 * 1024;
+
+const MORE_BEHIND: &str = "longer than its text, with other data behind it";
+const NOT_UTF8: &str = "not saved as plain UTF-8";
+const PACKED_AGAIN: &str = "compressed more than once";
+
+/// How to read `data` as UTF-16, if it looks like that: by its mark, or by a `{` of two
+/// bytes.
+fn utf16_unit(data: &[u8]) -> Option<fn([u8; 2]) -> u16> {
+    match data {
+        [0xff, 0xfe, ..] | [b'{', 0, ..] => Some(u16::from_le_bytes),
+        [0xfe, 0xff, ..] | [0, b'{', ..] => Some(u16::from_be_bytes),
+        _ => None,
+    }
+}
+
+/// `data` as text, and whether it was UTF-8. UTF-16 is decoded; other bytes that are no
+/// UTF-8 become `?`, so that the rest can be judged.
+fn decoded(mut data: Vec<u8>) -> (String, bool) {
+    if let Some(unit) = utf16_unit(&data) {
+        let units = data.as_chunks::<2>().0.iter().map(|pair| unit(*pair));
+        let chars = char::decode_utf16(units).map(|c| c.unwrap_or('?'));
+        return (chars.collect(), false);
+    }
+    let (mut utf8, mut from) = (true, 0);
+    while let Err(e) = std::str::from_utf8(&data[from..]) {
+        let at = from + e.valid_up_to();
+        from = e.error_len().map_or(data.len(), |n| at + n);
+        data[at..from].fill(b'?');
+        utf8 = false;
+    }
+    (String::from_utf8(data).unwrap_or_default(), utf8)
 }
 
 /// Upgrade from 0.7.4 and older, which could not read JPEG XL and so marked a volume
@@ -1435,48 +1667,38 @@ fn holds_jxl(cbz: &Path) -> bool {
         .is_ok_and(|entries| entries.iter().any(|e| suffix_lower(&e.filename) == ".jxl"))
 }
 
-/// `_remove_corrupt_sidecars`: delete every invalid library sidecar; returns how many.
-pub fn remove_corrupt_sidecars(library: &Path, db: Option<&Database>) -> usize {
-    let mut found = Vec::new();
-    walk(library, true, &mut |p| {
-        let name = p.to_string_lossy();
-        if name.ends_with(".mokuro") || name.ends_with(".mokuro.gz") {
-            found.push(p.to_path_buf());
-        }
-    });
-    found.sort();
-    let mut removed = 0;
-    for path in found {
-        if !fs::is_file(&path) {
-            continue;
-        }
-        match check_sidecar(&path) {
-            SidecarCheck::Valid => continue,
-            SidecarCheck::TooLarge => {
-                warn!(
-                    "Sidecar too large to check (over {} MiB inflated), left alone: {}",
-                    bunko_library::sidecar::MAX_SIDECAR_BYTES / (1024 * 1024),
-                    path.display()
-                );
-                continue;
-            }
-            SidecarCheck::Invalid => {}
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                removed += 1;
-                info!("Removed corrupt mokuro sidecar: {}", path.display());
-                if let (Some(db), Ok(rel)) = (db, path.strip_prefix(library)) {
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    if let Err(e) = db.forget_ocr_sidecar(&rel) {
-                        warn!("could not forget the provenance of {rel}: {e}");
-                    }
-                }
-            }
-            Err(e) => warn!("Failed to remove corrupt sidecar {}: {e}", path.display()),
-        }
-    }
-    removed
+/// `_remove_corrupt_sidecars`: delete every damaged library sidecar; returns how many. The
+/// look at start ([`crate::ocr::unusable`]) with no model in view: it leaves alone what
+/// cannot be read, what was changed lately, and what a WebDAV write holds (`locks`).
+pub fn remove_corrupt_sidecars(
+    library: &Path,
+    db: Option<&Database>,
+    locks: &crate::ocr::types::PathLocks,
+) -> usize {
+    remove_corrupt_sidecars_with(library, db, locks, &|_| {})
+}
+
+/// [`remove_corrupt_sidecars`], calling `before_removal` after each check of a file (tests
+/// land another writer there).
+fn remove_corrupt_sidecars_with(
+    library: &Path,
+    db: Option<&Database>,
+    locks: &crate::ocr::types::PathLocks,
+    before_removal: &dyn Fn(&Path),
+) -> usize {
+    let at = crate::ocr::unusable::At {
+        library,
+        db,
+        locks,
+        rows: &[],
+        changed: &|_| {},
+        check: &|path| {
+            let seen = check_sidecar_seen(path, bunko_library::sidecar::MAX_SIDECAR_BYTES);
+            before_removal(path);
+            seen
+        },
+    };
+    crate::ocr::unusable::Looks::default().look(&at, true)
 }
 
 #[cfg(test)]
@@ -2704,7 +2926,19 @@ mod tests {
         gz.write_all(br#"{"a": 1}"#).unwrap();
         std::fs::write(lib.join("S/ok.mokuro.gz"), gz.finish().unwrap()).unwrap();
         std::fs::write(lib.join("S/bad.mokuro.gz"), b"not gzip").unwrap();
-        assert_eq!(remove_corrupt_sidecars(&lib, None), 3);
+        // One byte-order mark is read past, as by whoever reads the file; two are not.
+        let marked = b"\xef\xbb\xbf{\"pages\": []}";
+        std::fs::write(lib.join("S/bom.mokuro"), marked).unwrap();
+        std::fs::write(lib.join("S/bom.mokuro.gz"), gzipped(marked)).unwrap();
+        let twice = b"\xef\xbb\xbf\xef\xbb\xbf{\"pages\": []}";
+        std::fs::write(lib.join("S/bom2.mokuro"), twice).unwrap();
+        for name in ["bom.mokuro", "bom.mokuro.gz", "bom2.mokuro"] {
+            let path = lib.join("S").join(name);
+            let read = bunko_library::sidecar::load_sidecar(&path).data.is_some();
+            assert_eq!(is_valid_sidecar(&path), read, "{name}");
+        }
+        settle(&lib.join("S"));
+        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 3);
         let mut left: Vec<String> = std::fs::read_dir(lib.join("S"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -2713,6 +2947,9 @@ mod tests {
         assert_eq!(
             left,
             [
+                "bom.mokuro",
+                "bom.mokuro.gz",
+                "bom2.mokuro",
                 "nan.mokuro",
                 "ok.mokuro",
                 "ok.mokuro.gz",
@@ -2735,10 +2972,11 @@ mod tests {
         let nest = |depth: usize| format!("{}NaN{}", "[".repeat(depth), "]".repeat(depth));
         std::fs::write(lib.join("S/deep.mokuro"), nest(100_000)).unwrap();
         std::fs::write(lib.join("S/nested.mokuro"), nest(200)).unwrap();
+        settle(&lib.join("S"));
         let lib2 = lib.clone();
         let removed = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
-            .spawn(move || remove_corrupt_sidecars(&lib2, None))
+            .spawn(move || remove_corrupt_sidecars(&lib2, None, &no_locks()))
             .unwrap()
             .join()
             .unwrap();
@@ -2768,6 +3006,788 @@ mod tests {
             SidecarCheck::TooLarge
         );
         assert_eq!(check_sidecar_capped(&plain, 4 << 20), SidecarCheck::Invalid);
+    }
+
+    fn no_locks() -> crate::ocr::types::PathLocks {
+        Arc::new(bunko_library::service::NoPathLocks)
+    }
+
+    fn an_hour_ago() -> std::time::SystemTime {
+        std::time::SystemTime::now() - Duration::from_secs(3600)
+    }
+
+    /// Date every file of `dir` an hour back: nobody is writing them any more.
+    fn settle(dir: &Path) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            set_mtime(&e.unwrap().path(), an_hour_ago());
+        }
+    }
+
+    fn gzipped(text: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(text).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// The warnings a sweep writes.
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(unix)]
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A sidecar Bunko may not read, in a folder it may write: the file and its record
+    /// stay and the log says so once, while a damaged one beside it goes with its record.
+    #[cfg(unix)]
+    #[test]
+    fn sidecars_that_may_not_be_read_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        let db = Database::open(tmp.path().join("mokuro.db")).unwrap();
+        let locked = ["S/good.mokuro", "S/good.mokuro.gz", "S/odd.fast.mokuro"];
+        std::fs::write(lib.join(locked[0]), br#"{"pages": []}"#).unwrap();
+        std::fs::write(lib.join(locked[1]), gzipped(br#"{"pages": []}"#)).unwrap();
+        std::fs::write(lib.join(locked[2]), br#"{"pages": ["#).unwrap();
+        std::fs::write(lib.join("S/bad.mokuro"), br#"{"pages": ["#).unwrap();
+        for rel in locked.iter().copied().chain(["S/bad.mokuro"]) {
+            db.record_ocr_sidecar(&bunko_db::OcrSidecar {
+                sidecar_path: rel.into(),
+                volume_key: "S/V.cbz".into(),
+                generation_id: "g".into(),
+                generation_name: "g".into(),
+                machine: "local".into(),
+                account: None,
+                engine: None,
+                detector: None,
+                precision: None,
+                runner_build: None,
+                pages: None,
+                failed_pages: None,
+                archive_size: None,
+                archive_mtime_ns: None,
+                written_at: String::new(),
+            })
+            .unwrap();
+        }
+        settle(&lib.join("S"));
+        let mode = |bits| {
+            for rel in locked {
+                let bits = std::fs::Permissions::from_mode(bits);
+                std::fs::set_permissions(lib.join(rel), bits).unwrap();
+            }
+        };
+        mode(0o000);
+        if std::fs::File::open(lib.join(locked[0])).is_ok() {
+            eprintln!("skipped: this user (root) reads every file");
+            return;
+        }
+        let log = Log::default();
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || to.clone())
+            .finish();
+        // With one subscriber, `tracing` asks only the thread that reaches a line first
+        // whether it is wanted, and another test's may be that one; with two it asks both.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let removed = tracing::subscriber::with_default(subscriber, || {
+            remove_corrupt_sidecars(&lib, Some(&db), &no_locks())
+        });
+        assert_eq!(removed, 1);
+        assert!(!lib.join("S/bad.mokuro").exists());
+        assert!(db.get_ocr_sidecar("S/bad.mokuro").unwrap().is_none());
+        let log = String::from_utf8(log.0.lock().clone()).unwrap();
+        for rel in locked {
+            assert!(lib.join(rel).exists(), "{rel}");
+            assert!(db.get_ocr_sidecar(rel).unwrap().is_some(), "{rel}");
+            let path = format!("{}: ", lib.join(rel).display());
+            let said: Vec<&str> = log.lines().filter(|l| l.contains(&path)).collect();
+            assert_eq!(said.len(), 1, "{rel}: {log}");
+            assert!(said[0].contains("WARN"), "{log}");
+            assert!(said[0].contains("left alone"), "{log}");
+        }
+        // Readable again, each is judged by what it holds.
+        mode(0o644);
+        assert_eq!(remove_corrupt_sidecars(&lib, Some(&db), &no_locks()), 1);
+        assert!(!lib.join(locked[2]).exists());
+        assert!(lib.join(locked[0]).exists() && lib.join(locked[1]).exists());
+    }
+
+    /// Gives `data`, one short read at a time, and fails with `error` at byte `at` (a
+    /// file of `data` when `at` is `None`).
+    struct Failing<'a> {
+        data: &'a [u8],
+        pos: usize,
+        at: Option<usize>,
+        error: std::io::ErrorKind,
+        interrupted: bool,
+    }
+
+    impl Read for Failing<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.interrupted = !self.interrupted;
+            if self.interrupted {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            if self.at == Some(self.pos) {
+                return Err(self.error.into());
+            }
+            let end = self.at.unwrap_or(self.data.len());
+            let n = buf.len().min(end - self.pos).min(7);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// The check of a file holding `data` whose look number `look` (from 0) fails with
+    /// `error` at byte `at`.
+    fn check_failing(
+        data: &[u8],
+        gz: bool,
+        look: usize,
+        at: usize,
+        error: std::io::ErrorKind,
+    ) -> SidecarCheck {
+        let looks = std::cell::Cell::new(0);
+        check_sidecar_with(gz, 1 << 20, || {
+            let this = looks.replace(looks.get() + 1);
+            let file = Failing {
+                data,
+                pos: 0,
+                at: (this == look).then_some(at),
+                error,
+                interrupted: false,
+            };
+            Ok((file, data.len() as u64))
+        })
+    }
+
+    /// A read that fails part-way says nothing of the content, whatever kind of error the
+    /// file gives (the gzip reader's own words for damage among them) and wherever it
+    /// happens; an interrupted read goes on.
+    #[test]
+    fn a_failed_read_is_not_damage() {
+        use std::io::ErrorKind as K;
+        let unreadable = |c: &SidecarCheck| matches!(c, SidecarCheck::Unreadable(_));
+        let valid: &[u8] = br#"{"pages": [NaN], "title": "a longer text"}"#;
+        // No UTF-8, so the second look reads the file again.
+        let odd: &[u8] = b"{\"pages\": [], \"title\": \"a longer \xfftext\"}";
+        let bad: &[u8] = br#"{"pages": [], "title": "a longer text"#;
+        for error in [
+            K::Other,
+            K::PermissionDenied,
+            K::InvalidData,
+            K::InvalidInput,
+        ]
+        .into_iter()
+        .chain([K::UnexpectedEof, K::FileTooLarge, K::WouldBlock])
+        {
+            for gz in [false, true] {
+                let file = |text: &[u8]| if gz { gzipped(text) } else { text.to_vec() };
+                let data = file(valid);
+                for at in 0..data.len() {
+                    let got = check_failing(&data, gz, 0, at, error);
+                    assert!(unreadable(&got), "{error:?} gz {gz} at {at}: {got:?}");
+                }
+                // The first look finds something wrong, the second cannot be finished.
+                for text in [odd, bad] {
+                    let data = file(text);
+                    for at in 0..data.len() {
+                        let got = check_failing(&data, gz, 1, at, error);
+                        // Told as the cap's own refusal: left alone too.
+                        let left = unreadable(&got) || got == SidecarCheck::TooLarge;
+                        assert!(left, "{error:?} gz {gz} at {at}: {got:?}");
+                        assert_eq!(got == SidecarCheck::TooLarge, error == K::FileTooLarge);
+                    }
+                }
+            }
+        }
+        // Read whole, each is judged by its content.
+        for gz in [false, true] {
+            let whole = |text: &[u8]| {
+                let data = if gz { gzipped(text) } else { text.to_vec() };
+                check_failing(&data, gz, 9, 0, K::Other)
+            };
+            assert_eq!(whole(valid), SidecarCheck::Valid);
+            assert_eq!(whole(odd), SidecarCheck::Repairable(NOT_UTF8));
+            assert_eq!(whole(bad), SidecarCheck::Invalid);
+        }
+    }
+
+    /// A file that cannot be opened (at either look) is not damaged; one that vanished
+    /// after it was listed is gone, not an error.
+    #[test]
+    fn a_file_that_does_not_open_is_not_damage() {
+        let odd: &[u8] = b"{\"pages\": [\"\xff\"]}";
+        for look in [0, 1] {
+            let check = |error: std::io::ErrorKind| {
+                let looks = std::cell::Cell::new(0);
+                check_sidecar_with(false, 1 << 20, || {
+                    if looks.replace(looks.get() + 1) == look {
+                        return Err(error.into());
+                    }
+                    Ok((odd, odd.len() as u64))
+                })
+            };
+            let got = check(std::io::ErrorKind::Other);
+            assert!(
+                matches!(got, SidecarCheck::Unreadable(_)),
+                "{look}: {got:?}"
+            );
+            assert_eq!(check(std::io::ErrorKind::NotFound), SidecarCheck::Gone);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = check_sidecar(&tmp.path().join("V.mokuro"));
+        assert_eq!(gone, SidecarCheck::Gone);
+    }
+
+    /// A long text in a form Bunko never writes is not taken into memory a second time to
+    /// judge it: it stays. One compressed once is judged at any length up to the cap.
+    #[test]
+    fn a_long_text_in_an_odd_form_is_kept_unjudged() {
+        let cap = 4 * MAX_ODD;
+        let broken = vec![b'{'; MAX_ODD as usize + 2];
+        let once = gzipped(&broken);
+        assert_eq!(refused(once.clone(), true, cap), SidecarCheck::Invalid);
+        assert_eq!(
+            refused(gzipped(&once), true, cap),
+            SidecarCheck::Repairable(PACKED_AGAIN)
+        );
+        let mut utf16 = broken;
+        utf16[..2].copy_from_slice(&[0xff, 0xfe]);
+        assert_eq!(
+            refused(utf16, false, cap),
+            SidecarCheck::Repairable(NOT_UTF8)
+        );
+    }
+
+    /// A read that ends elsewhere than at the file's length (a share that drops it
+    /// without an error, a file cut or grown meanwhile) is not the whole file.
+    #[test]
+    fn a_read_of_another_length_is_not_damage() {
+        let unreadable = |c: &SidecarCheck| matches!(c, SidecarCheck::Unreadable(_));
+        let good: &[u8] = br#"{"pages": [], "title": "a longer text"}"#;
+        let bad: &[u8] = br#"{"pages": [], "title": "a longer text"#;
+        for gz in [false, true] {
+            let file = |text: &[u8]| if gz { gzipped(text) } else { text.to_vec() };
+            for data in [file(good), file(bad)] {
+                for end in 0..data.len() {
+                    let len = data.len() as u64;
+                    let got = check_sidecar_with(gz, 1 << 20, || Ok((&data[..end], len)));
+                    assert!(unreadable(&got), "gz {gz} {end} of {len}: {got:?}");
+                }
+            }
+            let data = file(bad);
+            let len = data.len() as u64;
+            let got = check_sidecar_with(gz, 1 << 20, || Ok((&data[..], len - 1)));
+            assert!(unreadable(&got), "gz {gz} grown: {got:?}");
+            let got = check_sidecar_with(gz, 1 << 20, || Ok((&data[..], len)));
+            assert_eq!(got, SidecarCheck::Invalid);
+        }
+    }
+
+    /// A whole text whose name says the wrong packing is no damaged one, and stays: only
+    /// its name is wrong. A cut one is damaged whatever its name says.
+    #[test]
+    fn a_text_packed_otherwise_than_its_name_says_is_not_damaged() {
+        let good: &[u8] = b"\xef\xbb\xbf{\"pages\": [NaN], \"title\": \"a longer text\"}";
+        let check = |gz: bool, data: &[u8]| {
+            check_sidecar_with(gz, 1 << 20, || Ok((data, data.len() as u64)))
+        };
+        let packed = gzipped(good);
+        assert_eq!(check(true, good), SidecarCheck::Misnamed { gz: false });
+        assert_eq!(check(false, &packed), SidecarCheck::Misnamed { gz: true });
+        for end in 0..good.len() {
+            assert_eq!(check(true, &good[..end]), SidecarCheck::Invalid, "{end}");
+        }
+        for end in 0..packed.len() {
+            assert_eq!(check(false, &packed[..end]), SidecarCheck::Invalid, "{end}");
+        }
+        // No OCR file in any packing.
+        assert_eq!(check(true, b"[]"), SidecarCheck::Invalid);
+        assert_eq!(check(false, &gzipped(b"[]")), SidecarCheck::Invalid);
+        // Too large to be judged.
+        let long = gzipped(&vec![b' '; 2 << 20]);
+        assert_eq!(check(false, &long), SidecarCheck::TooLarge);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        std::fs::write(lib.join("S/V.mokuro.gz"), good).unwrap();
+        std::fs::write(lib.join("S/W.mokuro"), &packed).unwrap();
+        settle(&lib.join("S"));
+        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 0);
+        assert_eq!(std::fs::read(lib.join("S/V.mokuro.gz")).unwrap(), good);
+        assert_eq!(std::fs::read(lib.join("S/W.mokuro")).unwrap(), packed);
+    }
+
+    /// What the check calls valid is what the metadata pass can use, and a text that can
+    /// still be got out of a file by hand is no damaged one.
+    #[test]
+    fn a_text_that_can_be_repaired_by_hand_is_not_damaged() {
+        let good = r#"{"title": "第一巻", "pages": [{"blocks": [{"lines": ["あい", "うえ"]}]}]}"#;
+        let other = r#"{"title": "another, longer text", "pages": [], "note": "the older file"}"#;
+        let good_gz = gzipped(good.as_bytes());
+        let utf16 = |mark: &str, unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            let text = format!("{mark}{good}\r\n");
+            text.encode_utf16().flat_map(unit).collect()
+        };
+        // The second byte of a character is a backslash in some code pages.
+        let in_code_page = |a: &[u8], b: &[u8]| -> Vec<u8> {
+            let (title, lines): (&[u8], &[u8]) =
+                (b"{\"title\": \"", b"\", \"pages\": [{\"lines\": [\"");
+            [title, a, lines, b, b"\", \"", a, b, b"\"]}]}\r\n"].concat()
+        };
+        let mark = "\u{feff}";
+        let mut flipped = good.as_bytes().to_vec();
+        let at = good.find('い').unwrap();
+        flipped[at] ^= 0x40;
+        let deep = |n: usize| {
+            format!(
+                r#"{{"pages": [], "x": {}{}}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let join = |parts: &[&[u8]]| parts.concat();
+        use SidecarCheck::{Invalid, Misnamed, NotOcr, Repairable, Valid};
+        let cases: Vec<(&str, &str, Vec<u8>, SidecarCheck)> = vec![
+            ("whole", "mokuro", good.into(), Valid),
+            ("a mark", "mokuro", format!("{mark}{good}").into(), Valid),
+            ("NaN", "mokuro", br#"{"pages": [NaN]}"#.to_vec(), Valid),
+            (
+                "a lone surrogate",
+                "mokuro",
+                br#"{"pages": ["\ud800"]}"#.to_vec(),
+                Valid,
+            ),
+            ("compressed", "mokuro.gz", good_gz.clone(), Valid),
+            ("padded", "mokuro.gz", join(&[&good_gz, &[0; 512]]), Valid),
+            (
+                "one text over two members",
+                "mokuro.gz",
+                join(&[
+                    &gzipped(&good.as_bytes()[..20]),
+                    &gzipped(&good.as_bytes()[20..]),
+                ]),
+                Valid,
+            ),
+            (
+                "packed twice",
+                "mokuro.gz",
+                gzipped(&good_gz),
+                Repairable(PACKED_AGAIN),
+            ),
+            (
+                "packed twice, plain",
+                "mokuro",
+                gzipped(&good_gz),
+                Repairable(PACKED_AGAIN),
+            ),
+            (
+                "packed four times",
+                "mokuro.gz",
+                gzipped(&gzipped(&gzipped(&good_gz))),
+                Repairable(PACKED_AGAIN),
+            ),
+            ("no .gz", "mokuro", good_gz.clone(), Misnamed { gz: true }),
+            (
+                "bytes behind",
+                "mokuro.gz",
+                join(&[&good_gz, b"left over"]),
+                Repairable(MORE_BEHIND),
+            ),
+            (
+                "bytes behind, plain",
+                "mokuro",
+                join(&[&good_gz, b"left over"]),
+                Repairable(MORE_BEHIND),
+            ),
+            (
+                "a cut second member",
+                "mokuro.gz",
+                join(&[&good_gz, &gzipped(other.as_bytes())[..30]]),
+                Repairable(MORE_BEHIND),
+            ),
+            (
+                "two texts",
+                "mokuro.gz",
+                join(&[&good_gz, &gzipped(other.as_bytes())]),
+                Repairable(MORE_BEHIND),
+            ),
+            (
+                "a longer file written over",
+                "mokuro",
+                join(&[good.as_bytes(), &other.as_bytes()[30..]]),
+                Repairable(MORE_BEHIND),
+            ),
+            (
+                "a flipped bit",
+                "mokuro",
+                flipped.clone(),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "a flipped bit, packed",
+                "mokuro.gz",
+                gzipped(&flipped),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "UTF-16 LE",
+                "mokuro",
+                utf16(mark, u16::to_le_bytes),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "UTF-16 BE",
+                "mokuro",
+                utf16(mark, u16::to_be_bytes),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "UTF-16 without a mark",
+                "mokuro",
+                utf16("", u16::to_le_bytes),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "UTF-16, packed",
+                "mokuro.gz",
+                gzipped(&utf16(mark, u16::to_le_bytes)),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "two marks",
+                "mokuro",
+                format!("{mark}{mark}{good}").into(),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "Shift_JIS",
+                "mokuro",
+                in_code_page(b"\x83\x5c", b"\x95\x5c"),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "Shift_JIS, packed",
+                "mokuro.gz",
+                gzipped(&in_code_page(b"\x83\x5c", b"\x95\x5c")),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "Big5",
+                "mokuro",
+                in_code_page(b"\xa5\x5c", b"\xa5\x5c"),
+                Repairable(NOT_UTF8),
+            ),
+            (
+                "cut Shift_JIS",
+                "mokuro",
+                in_code_page(b"\x83\x5c", b"\x95\x5c")[..40].to_vec(),
+                Invalid,
+            ),
+            ("deep", "mokuro", deep(400).into(), Valid),
+            ("too deep", "mokuro", deep(100_000).into(), NotOcr),
+            ("no pages", "mokuro", b"{}".to_vec(), NotOcr),
+            (
+                "pages that are no list",
+                "mokuro",
+                br#"{"pages": null}"#.to_vec(),
+                NotOcr,
+            ),
+            ("cut", "mokuro", good.as_bytes()[..60].to_vec(), Invalid),
+            (
+                "cut, compressed",
+                "mokuro.gz",
+                good_gz[..40].to_vec(),
+                Invalid,
+            ),
+            (
+                "cut, packed twice",
+                "mokuro.gz",
+                gzipped(&good_gz[..40]),
+                Invalid,
+            ),
+            (
+                "cut UTF-16",
+                "mokuro",
+                utf16(mark, u16::to_le_bytes)[..60].to_vec(),
+                Invalid,
+            ),
+            (
+                "a cut text with bytes behind",
+                "mokuro.gz",
+                join(&[&gzipped(&good.as_bytes()[..60]), b"x"]),
+                Invalid,
+            ),
+            ("nothing", "mokuro", Vec::new(), Invalid),
+            ("zeros", "mokuro", vec![0; 200], Invalid),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, (what, ending, data, expected)) in cases.iter().enumerate() {
+            let lib = tmp.path().join(i.to_string());
+            std::fs::create_dir_all(lib.join("S")).unwrap();
+            let path = lib.join("S").join(format!("V.{ending}"));
+            std::fs::write(&path, data).unwrap();
+            let got = check_sidecar(&path);
+            assert_eq!(got, *expected, "{what}");
+            // The other way round only a list of pages can be missing.
+            let used = bunko_library::sidecar::compile_sidecar(&path);
+            let used = used.is_some_and(|text| text.pages.is_some());
+            assert_eq!(got == Valid, used, "{what}");
+            settle(&lib.join("S"));
+            remove_corrupt_sidecars(&lib, None, &no_locks());
+            let left = std::fs::read(&path).ok();
+            assert_eq!(left.as_ref(), (got != Invalid).then_some(data), "{what}");
+        }
+        // Not told by its text: a bit anywhere in a file. Whatever is called valid is used.
+        for bit in 0..good.len() * 8 {
+            let mut data = good.as_bytes().to_vec();
+            data[bit / 8] ^= 1 << (bit % 8);
+            let got = check_sidecar_with(false, 1 << 20, || Ok((&data[..], data.len() as u64)));
+            let used = bunko_library::sidecar::compile_sidecar_from(&data[..], false, 1 << 20);
+            let used = used.is_some_and(|text| text.pages.is_some());
+            assert_eq!(got == Valid, used, "bit {bit}");
+        }
+    }
+
+    /// A damaged file may be one still being written: changed lately (or dated in the
+    /// future), the look at start leaves it (`ocr::unusable` judges it again later).
+    #[test]
+    fn a_sidecar_changed_lately_is_left_at_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        let good = br#"{"pages": [], "title": "a longer text"}"#;
+        let copied = lib.join("S/copied.mokuro");
+        let mut writer = std::fs::File::create(&copied).unwrap();
+        writer.write_all(&good[..20]).unwrap();
+        let future = lib.join("S/future.mokuro");
+        std::fs::write(&future, b"{").unwrap();
+        set_mtime(
+            &future,
+            std::time::SystemTime::now() + Duration::from_secs(3600),
+        );
+        std::fs::write(lib.join("S/old.mokuro"), b"{").unwrap();
+        set_mtime(&lib.join("S/old.mokuro"), an_hour_ago());
+        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 1);
+        assert!(!lib.join("S/old.mokuro").exists());
+        assert!(future.exists());
+        writer.write_all(&good[20..]).unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read(&copied).unwrap(), good);
+        // Never finished: gone at a later start.
+        std::fs::write(&copied, &good[..20]).unwrap();
+        settle(&lib.join("S"));
+        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 2);
+    }
+
+    /// Only the file that was judged is removed: not one put in its place since, nor
+    /// one a WebDAV write holds in any spelling.
+    #[test]
+    fn a_sidecar_replaced_after_its_check_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        let bad: &[u8] = br#"{"pages": [}"#;
+        let same_size: &[u8] = br#"{"pages":[]}"#;
+        let longer: &[u8] = br#"{"pages": [], "title": "t"}"#;
+        assert_eq!(bad.len(), same_size.len());
+        let old = an_hour_ago();
+        let names = ["held", "longer", "same_size", "z_bad"];
+        for name in names {
+            let path = lib.join(format!("S/{name}.mokuro"));
+            std::fs::write(&path, bad).unwrap();
+            set_mtime(&path, old);
+        }
+        let dav = bunko_dav::PathWriteLocks::new();
+        let locks: crate::ocr::types::PathLocks =
+            Arc::new(crate::ocr::types::DavLocks(dav.clone()));
+        let writing = dav.try_lock(&lib.join("S/HELD.mokuro")).unwrap();
+        let removed = remove_corrupt_sidecars_with(&lib, None, &locks, &|path| {
+            let (bytes, mtime) = match path.file_stem().unwrap().to_str().unwrap() {
+                "longer" => (longer, old),
+                "same_size" => (same_size, old + Duration::from_secs(1)),
+                _ => return,
+            };
+            std::fs::write(path, bytes).unwrap();
+            set_mtime(path, mtime);
+        });
+        assert_eq!(removed, 1);
+        for name in names {
+            let there = lib.join(format!("S/{name}.mokuro")).exists();
+            assert_eq!(there, name != "z_bad", "{name}");
+        }
+        assert_eq!(dav.held_count(), 1, "the sweep's own locks are let go");
+        drop(writing);
+        assert_eq!(remove_corrupt_sidecars(&lib, None, &locks), 1);
+        assert!(!lib.join("S/held.mokuro").exists());
+    }
+
+    /// An archive that may not be read gets no `.nocover` marker, and its cover once it
+    /// can be; a file that is no zip gets its marker.
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_that_may_not_be_read_gets_no_nocover_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        let locked = lib.join("S/V.cbz");
+        cbz(&locked, &[("p.png", &png(20, 30))]);
+        std::fs::write(lib.join("S/W.cbz"), b"not a zip").unwrap();
+        let mode = |bits| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o000);
+        if std::fs::File::open(&locked).is_ok() {
+            eprintln!("skipped: this user (root) reads every file");
+            return;
+        }
+        let stop = CancellationToken::new();
+        assert_eq!(Thumbnails::default().scan_once(&lib, &stop), 0);
+        assert!(!lib.join("S/V.nocover").exists());
+        assert!(lib.join("S/W.nocover").exists());
+        assert!(needs_thumbnail(&locked));
+        mode(0o644);
+        assert_eq!(Thumbnails::default().scan_once(&lib, &stop), 1);
+        assert!(lib.join("S/V.webp").is_file());
+    }
+
+    /// The same on a cloud library, whose record of a missing cover is not a file: a
+    /// read the provider refuses records nothing.
+    #[test]
+    fn a_failed_cloud_read_is_not_recorded_as_no_cover() {
+        use bunko_remote::backend::BErr;
+        let scratch = tempfile::tempdir().unwrap();
+        let made = scratch.path().join("v.cbz");
+        cbz(&made, &[("p.png", &png(20, 30))]);
+        let bytes = std::fs::read(&made).unwrap();
+        let t = cloud(&[("S/v.cbz", &bytes), ("S/w.cbz", b"not a zip")]);
+        let nocover = NoCoverSet::load(scratch.path().join("nocover.json"), t.root.clone());
+        let (v, w) = (t.root.join("S/v.cbz"), t.root.join("S/w.cbz"));
+        let ensure = |p: &Path| ensure_cover(p, Some(&nocover), &|_| false, &MadeCovers::default());
+        assert_eq!(ensure(&w), Ok(false));
+        assert!(nocover.contains(&w));
+        t.fake
+            .fail_next(bunko_remote::fake::FakeOp::Read, BErr::AuthRevoked);
+        assert_eq!(ensure(&v), Ok(false));
+        assert!(!nocover.contains(&v));
+        assert!(needs_thumbnail_with(&v, Some(&nocover)));
+    }
+
+    /// An archive in memory whose reads fail from byte `at` on.
+    struct FailingZip {
+        data: std::io::Cursor<Vec<u8>>,
+        at: u64,
+    }
+
+    impl Read for FailingZip {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.at.saturating_sub(self.data.position());
+            if left == 0 && !buf.is_empty() && self.at < self.data.get_ref().len() as u64 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            self.data.read(&mut buf[..n])
+        }
+    }
+
+    impl Seek for FailingZip {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.data.seek(pos)
+        }
+    }
+
+    /// A seek to a position no file has (a damaged archive's offsets ask for one) is not
+    /// kept as an error of the file.
+    #[test]
+    fn a_seek_no_file_allows_is_not_a_failed_read() {
+        let failed = FileError::default();
+        let mut file = Watched {
+            inner: tempfile::tempfile().unwrap(),
+            failed: failed.clone(),
+        };
+        file.seek(std::io::SeekFrom::End(-1)).unwrap_err();
+        assert!(failed.take().is_none());
+    }
+
+    /// Wherever reading an archive fails, the answer is never "no cover"; an archive
+    /// that is cut short, read to its end, has none.
+    #[test]
+    fn a_failed_read_of_an_archive_is_not_a_missing_cover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v.cbz");
+        let page = png(20, 30);
+        cbz(&path, &[("a.txt", b"text"), ("p.png", &page)]);
+        let whole = std::fs::read(&path).unwrap();
+        let end = whole.len() as u64;
+        for remote in [false, true] {
+            let cover = |data: &[u8], at: u64| {
+                cover_image_with(remote, || {
+                    let data = std::io::Cursor::new(data.to_vec());
+                    Ok(FailingZip { data, at })
+                })
+            };
+            for at in 0..end {
+                let got = cover(&whole, at);
+                assert!(
+                    matches!(got, Cover::Unreadable(_)),
+                    "remote {remote} at {at}: {got:?}"
+                );
+            }
+            let got = cover(&whole, end);
+            assert!(matches!(&got, Cover::Image(b) if *b == page), "{got:?}");
+            for cut in 0..whole.len() {
+                let got = cover(&whole[..cut], end);
+                assert!(
+                    matches!(got, Cover::None(_)),
+                    "remote {remote} cut at {cut}: {got:?}"
+                );
+            }
+            let got = cover_image_with(remote, || {
+                Err::<FailingZip, _>(std::io::ErrorKind::PermissionDenied.into())
+            });
+            assert!(matches!(got, Cover::Unreadable(_)), "{got:?}");
+        }
+    }
+
+    /// A gzip that ends early, or whose bytes are wrong, is damaged wherever it breaks.
+    #[test]
+    fn damaged_gzip_sidecars_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(lib.join("S")).unwrap();
+        let whole = gzipped(br#"{"pages": [], "title": "a longer text"}"#);
+        for end in 0..whole.len() {
+            std::fs::write(lib.join(format!("S/{end}.mokuro.gz")), &whole[..end]).unwrap();
+        }
+        let mut wrong = whole.clone();
+        let crc = wrong.len() - 8;
+        wrong[crc] ^= 0xff;
+        std::fs::write(lib.join("S/crc.mokuro.gz"), wrong).unwrap();
+        std::fs::write(lib.join("S/whole.mokuro.gz"), &whole).unwrap();
+        settle(&lib.join("S"));
+        assert_eq!(
+            remove_corrupt_sidecars(&lib, None, &no_locks()),
+            whole.len() + 1
+        );
+        assert_eq!(std::fs::read_dir(lib.join("S")).unwrap().count(), 1);
+        assert!(lib.join("S/whole.mokuro.gz").exists());
     }
 
     /// `data` with member `from` renamed to the raw bytes `to` (same length) in its local
@@ -2831,7 +3851,7 @@ mod tests {
             raw_named_cbz(&path, &[(placeholder, raw, utf8, b"the page")]);
             match cover_image(&path) {
                 Cover::Image(bytes) => assert_eq!(bytes, b"the page", "{placeholder}"),
-                Cover::None(why) => panic!("{placeholder}: no cover ({why})"),
+                other => panic!("{placeholder}: no cover ({other:?})"),
             }
         }
         // UTF-8 names without the flag (macOS Archive Utility) are ordered by what they
@@ -2847,7 +3867,7 @@ mod tests {
         );
         match cover_image(&path) {
             Cover::Image(bytes) => assert_eq!(bytes, b"first"),
-            Cover::None(why) => panic!("no cover ({why})"),
+            other => panic!("no cover ({other:?})"),
         }
     }
 }

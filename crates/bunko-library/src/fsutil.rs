@@ -133,8 +133,39 @@ pub fn listed_groups(
     dir: &Path,
     top: bool,
 ) -> Option<(Vec<(String, bool)>, bunko_core::fold_groups::FoldGroups)> {
+    Some(grouped(dir, top, fs::read_dir(dir).ok()?.flatten()))
+}
+
+/// [`listed_groups`] of what could be listed of `dir`, and the error that kept the listing
+/// from coming to its end.
+pub fn listed_groups_so_far(
+    dir: &Path,
+    top: bool,
+) -> (
+    Vec<(String, bool)>,
+    bunko_core::fold_groups::FoldGroups,
+    Option<io::Error>,
+) {
+    let mut failed = None;
+    let listed = fs::read_dir(dir).map_err(|e| failed = Some(e));
     let mut entries = Vec::new();
-    for entry in fs::read_dir(dir).ok()?.flatten() {
+    for entry in listed.into_iter().flatten() {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(e) => failed = Some(e),
+        }
+    }
+    let (entries, groups) = grouped(dir, top, entries);
+    (entries, groups, failed)
+}
+
+fn grouped(
+    dir: &Path,
+    top: bool,
+    listed: impl IntoIterator<Item = fs::DirEntry>,
+) -> (Vec<(String, bool)>, bunko_core::fold_groups::FoldGroups) {
+    let mut entries = Vec::new();
+    for entry in listed {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -144,7 +175,7 @@ pub fn listed_groups(
         entries.push((name, entry.file_type().is_ok_and(|t| t.is_dir())));
     }
     let groups = fold_groups(dir, entries.iter().map(|(n, d)| (n.as_str(), *d)));
-    Some((entries, groups))
+    (entries, groups)
 }
 
 /// Where the library path `rel` (below the library root `library`) meets the freeze:
@@ -165,13 +196,29 @@ pub fn frozen(library: &Path, rel: &str) -> Option<bunko_core::fold_groups::Froz
 
 /// [`frozen`] for a path below `library` (`None` for one outside it).
 pub fn frozen_path(library: &Path, path: &Path) -> Option<bunko_core::fold_groups::Frozen> {
-    let rel = path.strip_prefix(library).ok()?;
-    let rel = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
-    frozen(library, &rel)
+    frozen(library, &below(library, path)?)
+}
+
+/// Whether [`frozen_path`] holds `path`. An error when a folder on the way cannot be listed
+/// to its end, as it may have another spelling.
+pub fn is_frozen_path(library: &Path, path: &Path) -> io::Result<bool> {
+    let Some(rel) = below(library, path) else {
+        return Ok(false);
+    };
+    let mut unlisted = None;
+    let frozen = bunko_core::fold_groups::frozen_along(&rel, true, |folder| {
+        let (_, groups, failed) = listed_groups_so_far(&library.join(folder), folder.is_empty());
+        unlisted = unlisted.take().or(failed);
+        Some(groups)
+    });
+    unlisted.map_or(Ok(frozen.is_some()), Err)
+}
+
+/// `path` below `library`, with `/` between its parts.
+fn below(library: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(library).ok()?.components();
+    let parts: Vec<_> = rel.map(|c| c.as_os_str().to_string_lossy()).collect();
+    Some(parts.join("/"))
 }
 
 /// [`list_dir`] without the [`case_losers`]: the entries a request can reach.
