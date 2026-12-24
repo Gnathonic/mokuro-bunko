@@ -237,6 +237,8 @@ struct State {
     read_log: Vec<FakeRead>,
     /// A misbehaving provider: these bytes answer every read of the pid.
     serve_instead: HashMap<Pid, Bytes>,
+    /// [`FakeBackend::fail_reads_of`].
+    failing_reads: HashMap<Pid, BErr>,
     upload_log: Vec<String>,
     /// A misbehaving provider: this many next uploads store their bytes with the
     /// last one dropped.
@@ -654,6 +656,15 @@ impl FakeBackend {
         match data {
             Some(d) => st.serve_instead.insert(pid.to_string(), Bytes::from(d)),
             None => st.serve_instead.remove(pid),
+        };
+    }
+
+    /// Every read of `pid` fails with `e`; `None` ends it.
+    pub fn fail_reads_of(&self, pid: &str, e: Option<BErr>) {
+        let mut st = self.state.lock();
+        match e {
+            Some(e) => st.failing_reads.insert(pid.to_string(), e),
+            None => st.failing_reads.remove(pid),
         };
     }
 
@@ -1788,6 +1799,9 @@ impl Backend for FakeBackend {
             range,
         });
         self.enter(FakeOp::Read).await?;
+        if let Some(e) = self.state.lock().failing_reads.get(pid).cloned() {
+            return Err(e);
+        }
         let lie = self.state.lock().serve_instead.get(pid).cloned();
         if let Some(d) = lie {
             return Ok(body(d));

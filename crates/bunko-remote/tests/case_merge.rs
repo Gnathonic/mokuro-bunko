@@ -3982,3 +3982,448 @@ fn a_file_that_took_the_emptied_folders_place_stays() {
     }
     assert!(missing.is_empty(), "{missing:#?}");
 }
+
+// ---- the OCR queue file of a series ----------------------------------------------------
+
+const QUEUE: &str = ".mokuro-series-queue.json";
+
+/// A series' queue file: who wrote it, for which folder, its revision.
+fn queue_file(instance: &str, series: &str, rev: u64) -> Vec<u8> {
+    format!(
+        r#"{{"v":2,"instance_id":"{instance}","rev":{rev},"series":"{series}","vols":{{}},"done":{{}}}}"#
+    )
+    .into_bytes()
+}
+
+impl T {
+    /// One series in two spellings; `make` says what the queue files of `Kingdom/` and
+    /// `kingdom/` are, given this Bunko's id. Other hands than the store's put them there.
+    fn with_queue_files(
+        fake: FakeBackend,
+        make: impl Fn(&str) -> (Option<Vec<u8>>, Option<Vec<u8>>),
+    ) -> T {
+        let t = T::new(
+            fake,
+            &[("Kingdom/Vol 1.cbz", b"one"), ("kingdom/Vol 2.cbz", b"two")],
+        );
+        t.steady();
+        let (w, l) = make(t.s().instance_id());
+        for (dir, bytes) in [("Kingdom", w), ("kingdom", l)] {
+            if let Some(b) = bytes {
+                t.reader_put(&format!("{dir}/{QUEUE}"), &b);
+            }
+        }
+        t.sync_feed();
+        t
+    }
+
+    /// Bunko's own status writer writes `bytes` as the queue file of `dir`.
+    fn status_put(&self, dir: &str, bytes: &[u8]) {
+        let src = self.tmp.path().join("local-queue");
+        std::fs::write(&src, bytes).unwrap();
+        let w = bunko_store::WriteIntent::new(
+            bunko_store::Mode::Replace { base: None },
+            bunko_store::Origin::Status,
+            bunko_store::Durability::Deferred,
+        );
+        fs::publish(&src, self.abs(&format!("{dir}/{QUEUE}")), &w).unwrap();
+    }
+
+    /// Both volumes are in `Kingdom/` with the queue file `want`, `kingdom/` is gone and
+    /// there is nothing for the admin to decide.
+    fn wait_one_queue_file(&self, want: &[u8], case: &str) {
+        wait_until(&format!("{case}: one folder"), || {
+            self.at("kingdom").is_none()
+                && self.names("Kingdom") == [QUEUE, "Vol 1.cbz", "Vol 2.cbz"]
+                && self.bytes(&format!("Kingdom/{QUEUE}")).as_deref() == Some(want)
+        });
+        let c = self.s().conflicts();
+        assert!(c.is_empty(), "{case}: {c:?}");
+    }
+}
+
+/// Of two queue files the one readers go by stays: this Bunko's, about this series, and of
+/// two such the later one.
+#[test]
+fn of_two_queue_files_the_one_readers_go_by_stays() {
+    type Make = fn(&str) -> (Vec<u8>, Vec<u8>);
+    let cases: [(&str, Make, bool); 8] = [
+        (
+            "the winner's is newer",
+            |me| (queue_file(me, "Kingdom", 9), queue_file(me, "kingdom", 5)),
+            false,
+        ),
+        (
+            "the loser's is newer",
+            |me| (queue_file(me, "Kingdom", 5), queue_file(me, "kingdom", 9)),
+            true,
+        ),
+        (
+            "both are the same",
+            |me| (queue_file(me, "Kingdom", 5), queue_file(me, "Kingdom", 5)),
+            false,
+        ),
+        (
+            "another Bunko's in the winner",
+            |me| {
+                (
+                    queue_file("another", "Kingdom", 9),
+                    queue_file(me, "kingdom", 5),
+                )
+            },
+            true,
+        ),
+        (
+            "another Bunko's in the loser",
+            |me| {
+                (
+                    queue_file(me, "Kingdom", 5),
+                    queue_file("another", "kingdom", 9),
+                )
+            },
+            false,
+        ),
+        (
+            "another Bunko's in both",
+            |_| {
+                (
+                    queue_file("another", "Kingdom", 5),
+                    queue_file("another", "kingdom", 9),
+                )
+            },
+            false,
+        ),
+        (
+            "about another series in the loser",
+            |me| (queue_file(me, "Kingdom", 5), queue_file(me, "Berserk", 9)),
+            false,
+        ),
+        (
+            "not readable in the winner",
+            |me| (b"not json".to_vec(), queue_file(me, "kingdom", 5)),
+            true,
+        ),
+    ];
+    for (name, make) in all_profiles() {
+        for (what, files, losers) in cases {
+            let t = T::with_queue_files(make(), |me| {
+                let (w, l) = files(me);
+                (Some(w), Some(l))
+            });
+            let (w, l) = files(t.s().instance_id());
+            t.policy();
+            t.wait_one_queue_file(if losers { &l } else { &w }, &format!("{name}, {what}"));
+        }
+    }
+}
+
+/// The queue file is written while the merge runs, after the plan: the later file stays,
+/// whatever the plan was about to do with the two.
+#[test]
+fn a_queue_file_written_since_the_plan_stays() {
+    type Make = fn(&str) -> (Option<Vec<u8>>, Option<Vec<u8>>);
+    let cases: [(&str, Make); 3] = [
+        ("a move", |me| (None, Some(queue_file(me, "kingdom", 5)))),
+        ("a replace", |me| {
+            (
+                Some(queue_file("another", "Kingdom", 1)),
+                Some(queue_file(me, "kingdom", 5)),
+            )
+        }),
+        ("a trash", |me| {
+            (
+                Some(queue_file(me, "Kingdom", 6)),
+                Some(queue_file(me, "kingdom", 5)),
+            )
+        }),
+    ];
+    for (name, make) in all_profiles() {
+        for (what, files) in cases {
+            let t = Arc::new(T::with_queue_files(make(), files));
+            let later = queue_file(t.s().instance_id(), "Kingdom", 7);
+            let (weak, bytes) = (Arc::downgrade(&t), later.clone());
+            t.s().set_failpoint(Some(Arc::new(move |p: &str| {
+                if p == "MERGE_GROUP"
+                    && let Some(t) = weak.upgrade()
+                    && t.done_merges() == 0
+                {
+                    t.status_put("Kingdom", &bytes);
+                    assert!(t.s().wait_outbox_idle(WAIT), "{:?}", t.s().outbox());
+                }
+                false
+            })));
+            t.policy();
+            t.wait_one_queue_file(&later, &format!("{name}, {what}"));
+            t.s().set_failpoint(None);
+        }
+    }
+}
+
+/// A queue file for the losing spelling is still waiting to be sent when the merge gets to
+/// its folder: it is sent to the winner's, and the folder goes.
+#[test]
+fn a_queue_file_that_waits_while_the_merge_ends_lands_in_the_winner() {
+    for (name, make) in all_profiles() {
+        for in_winner in [false, true] {
+            let t = Arc::new(T::with_queue_files(make(), |me| {
+                (in_winner.then(|| queue_file(me, "Kingdom", 5)), None)
+            }));
+            let later = queue_file(t.s().instance_id(), "kingdom", 7);
+            let (weak, bytes) = (Arc::downgrade(&t), later.clone());
+            let once = AtomicBool::new(false);
+            t.fake.set_call_hook(Some(Arc::new(move |op| {
+                if op == FakeOp::Update
+                    && !once.swap(true, Ordering::SeqCst)
+                    && let Some(t) = weak.upgrade()
+                {
+                    t.status_put("kingdom", &bytes);
+                }
+            })));
+            t.policy();
+            t.wait_one_queue_file(&later, &format!("{name}, one in the winner: {in_winner}"));
+            t.fake.set_call_hook(None);
+        }
+    }
+}
+
+/// A volume that stays in the losing spelling keeps the folder there, but no queue file: a
+/// series has one, in the winner.
+#[test]
+fn a_blocked_volume_does_not_keep_the_queue_file() {
+    for (name, make) in all_profiles() {
+        let t = T::with_queue_files(make(), |me| {
+            (
+                Some(queue_file(me, "Kingdom", 5)),
+                Some(queue_file(me, "kingdom", 4)),
+            )
+        });
+        t.reader_put("kingdom/Vol 1.cbz", b"another one");
+        t.sync_feed();
+        t.policy();
+        wait_until(&format!("{name}: what can be merged"), || {
+            t.names("kingdom") == ["Vol 1.cbz"]
+                && t.names("Kingdom") == [QUEUE, "Vol 1.cbz", "Vol 2.cbz"]
+        });
+        let c = t.blocked();
+        assert_eq!(c.len(), 1, "{name}: {c:?}");
+        assert_eq!(c[0].path, "kingdom/Vol 1.cbz", "{name}");
+    }
+}
+
+/// What Bunko itself writes into a series' folder never keeps a losing one there, even where
+/// both spellings have it and the two differ.
+#[test]
+fn bunkos_own_files_do_not_keep_a_losing_folder() {
+    for (name, make) in all_profiles() {
+        let t = T::with_queue_files(make(), |me| {
+            (
+                Some(queue_file(me, "Kingdom", 5)),
+                Some(queue_file(me, "kingdom", 4)),
+            )
+        });
+        for dir in ["Kingdom", "kingdom"] {
+            t.reader_put(&format!("{dir}/Vol 3.cbz"), ARCHIVE);
+            t.reader_put(&format!("{dir}/Vol 3.webp"), dir.as_bytes());
+            t.reader_put(&format!("{dir}/Vol 3.nocover"), b"");
+            let series = format!(r#"{{"version":2,"series_title":"{dir}"}}"#);
+            t.reader_put(&format!("{dir}/series.json"), series.as_bytes());
+        }
+        t.sync_feed();
+        t.policy();
+        wait_until(&format!("{name}: one folder"), || t.at("kingdom").is_none());
+        assert_eq!(
+            t.names("Kingdom"),
+            [
+                QUEUE,
+                "Vol 1.cbz",
+                "Vol 2.cbz",
+                "Vol 3.cbz",
+                "Vol 3.nocover",
+                "Vol 3.webp",
+                "series.json"
+            ],
+            "{name}"
+        );
+        assert!(t.blocked().is_empty(), "{name}: {:?}", t.blocked());
+    }
+}
+
+/// An entry that asks which queue file to keep is over, wherever the files are now.
+#[test]
+fn an_entry_about_a_queue_file_is_resolved() {
+    let t = T::new(FakeBackend::drive_like(), &[("Kingdom/Vol 1.cbz", b"one")]);
+    t.steady();
+    let db = t.db();
+    db.execute(
+        "INSERT INTO conflict(id, kind, path, detail, first_seen) \
+         VALUES(77, 'case-merge-blocked', ?1, 'they differ', 1)",
+        [format!("kingdom/{QUEUE}")],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO merge_block(conflict_id, this, that) VALUES(77, ?1, ?2)",
+        [
+            format!("[\"kingdom/{QUEUE}\"]"),
+            format!("[\"Kingdom/{QUEUE}\"]"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(t.blocked().len(), 1);
+    t.policy();
+    wait_until("the entry to go", || t.blocked().is_empty());
+}
+
+/// The storage does not give out a queue file: that holds no volume back. One that only the
+/// losing spelling has moves in unread, and of two the one that can be read stays.
+#[test]
+fn a_queue_file_that_cannot_be_read_does_not_hold_the_merge_back() {
+    // Is there one in the winner, which of the two cannot be read, and does the loser's stay?
+    let cases = [
+        ("only the loser's", false, [false, true], true),
+        ("the loser's", true, [false, true], false),
+        ("the winner's", true, [true, false], true),
+        ("both", true, [true, true], false),
+    ];
+    for (name, make) in all_profiles() {
+        for (what, in_winner, unreadable, losers) in cases {
+            let case = format!("{name}, {what}");
+            let files = |me: &str| (queue_file(me, "Kingdom", 5), queue_file(me, "kingdom", 9));
+            let t = T::with_queue_files(make(), |me| {
+                let (w, l) = files(me);
+                (in_winner.then_some(w), Some(l))
+            });
+            let refused = BErr::Fatal("no reading here".into());
+            for (dir, no) in ["Kingdom", "kingdom"].into_iter().zip(unreadable) {
+                if let Some(n) = t.at(&format!("{dir}/{QUEUE}")).filter(|_| no) {
+                    t.fake.fail_reads_of(&n.pid, Some(refused.clone()));
+                }
+            }
+            let reads = t.fake.read_log().len();
+            let (w, l) = files(t.s().instance_id());
+            t.policy();
+            t.wait_one_queue_file(if losers { &l } else { &w }, &case);
+            if !in_winner {
+                assert_eq!(t.fake.read_log().len(), reads, "{case}: read");
+            }
+        }
+    }
+}
+
+/// While two queue files cannot be compared because of an error that may pass, nothing is
+/// decided about them; then the later one stays.
+#[test]
+fn two_queue_files_wait_for_an_error_that_may_pass() {
+    for (name, make) in all_profiles() {
+        let t = T::with_queue_files(make(), |me| {
+            (
+                Some(queue_file(me, "Kingdom", 5)),
+                Some(queue_file(me, "kingdom", 9)),
+            )
+        });
+        let l = t.at(&format!("kingdom/{QUEUE}")).unwrap().pid;
+        t.fake
+            .fail_reads_of(&l, Some(BErr::Transient("not now".into())));
+        t.policy();
+        wait_until(&format!("{name}: a second look"), || {
+            t.fake.read_log().iter().filter(|r| r.pid == l).count() > 1
+        });
+        assert!(t.at(&format!("kingdom/{QUEUE}")).is_some(), "{name}");
+        t.fake.fail_reads_of(&l, None);
+        t.wait_one_queue_file(&queue_file(t.s().instance_id(), "kingdom", 9), name);
+    }
+}
+
+/// A folder of the queue file's name in the winner: the loser's file stays, one entry says
+/// so, and nothing is looked at again until something changes.
+#[test]
+fn a_queue_file_against_a_folder_keeps_its_entry() {
+    for (name, make) in all_profiles() {
+        let t = T::with_queue_files(make(), |me| (None, Some(queue_file(me, "kingdom", 5))));
+        t.fake.reader_mkdir(&format!("{FOLDER}/Kingdom/{QUEUE}"));
+        t.sync_feed();
+        t.policy();
+        wait_until(&format!("{name}: the entry"), || !t.blocked().is_empty());
+        wait_until(&format!("{name}: the volume"), || {
+            t.names("kingdom") == [QUEUE]
+        });
+        t.sync_feed();
+        wait_until(&format!("{name}: no more looks"), || {
+            let lists = t.fake.calls(FakeOp::ListDir);
+            std::thread::sleep(QUIET * 4);
+            t.fake.calls(FakeOp::ListDir) == lists
+        });
+        let c = t.blocked();
+        assert_eq!(c.len(), 1, "{name}: {c:?}");
+        assert_eq!(c[0].path, format!("kingdom/{QUEUE}"), "{name}");
+    }
+}
+
+/// A stop at any step: the next start ends with the one file readers go by, once.
+#[test]
+fn a_stop_at_any_step_leaves_one_queue_file() {
+    // The step, and whether only a plan with a replace has it.
+    let steps = [
+        ("MERGE_GROUP", false),
+        ("MERGE_REPLACE", true),
+        ("uploaded", true),
+        ("MERGE_MOVE", false),
+        ("MERGE_MOVED", false),
+        ("MERGE_TRASH", false),
+        ("MERGE_TRASHED", false),
+    ];
+    let run = |name: &str, make: fn() -> FakeBackend, at: &'static str, replaces: bool| {
+        let revs = if replaces { (5, 9) } else { (9, 5) };
+        let case = format!("{name}, {at}");
+        let files = |me: &str| {
+            (
+                queue_file(me, "Kingdom", revs.0),
+                queue_file(me, "kingdom", revs.1),
+            )
+        };
+        let mut t = T::with_queue_files(make(), |me| {
+            let (w, l) = files(me);
+            (Some(w), Some(l))
+        });
+        t.s().set_failpoint(Some(Arc::new(move |p: &str| p == at)));
+        t.policy();
+        wait_until(&format!("{case}: the crash"), || t.s().crashed());
+        t.stop();
+        t.start();
+        t.steady();
+        let (w, l) = files(t.s().instance_id());
+        t.policy();
+        t.wait_one_queue_file(if replaces { &l } else { &w }, &case);
+    };
+    std::thread::scope(|s| {
+        for (name, make) in all_profiles() {
+            s.spawn(move || {
+                for (at, only_replaces) in steps {
+                    run(name, make, at, true);
+                    if !only_replaces {
+                        run(name, make, at, false);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The same for a main sidecar that takes the winner's place: one file of the name stays.
+#[test]
+fn a_stop_after_a_main_was_replaced_leaves_one() {
+    for (name, make) in all_profiles() {
+        let mut t = two_mains(make);
+        let names = t.names("Kingdom");
+        t.s()
+            .set_failpoint(Some(Arc::new(move |p: &str| p == "uploaded")));
+        t.policy();
+        wait_until(&format!("{name}: the crash"), || t.s().crashed());
+        t.stop();
+        t.start();
+        t.steady();
+        t.policy();
+        wait_until(&format!("{name}: one folder"), || t.at("kingdom").is_none());
+        assert_eq!(t.names("Kingdom"), names, "{name}");
+        assert!(t.blocked().is_empty(), "{name}: {:?}", t.blocked());
+    }
+}

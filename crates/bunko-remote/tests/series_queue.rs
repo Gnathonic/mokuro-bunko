@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::series_queue::{SeriesQueueSource, SeriesQueueTiming, SnapshotFuture};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker};
-use bunko_remote::{ApiClass, BErr, Backend, RemoteStore, RemoteStoreConfig};
+use bunko_remote::{
+    ApiClass, BErr, Backend, CaseMergePolicy, MergeChoice, RemoteStore, RemoteStoreConfig,
+};
 use bunko_sched::series_queue::{LiveJob, LiveState, RowDesc, SeriesLive, Snapshot};
 use bunko_store::{Durability, LibraryStore, Mode, MountGuard, Origin, WriteIntent, fs};
 use parking_lot::Mutex;
@@ -1336,4 +1338,244 @@ fn the_sink_status_says_why_nothing_is_written_yet() {
     wait_until("fenced", || state() == "fenced");
     t.s().set_lease_gate(Arc::new(|| true));
     wait_until("idle again", || state() == "idle");
+}
+
+// ---- two spellings of a series ------------------------------------------------------
+
+/// Two spellings merge; no OCR is anywhere near them.
+struct Merging;
+
+impl CaseMergePolicy for Merging {
+    fn prefer_main(&self, _: &std::path::Path, _: &std::path::Path) -> MergeChoice {
+        MergeChoice::Block
+    }
+}
+
+/// The storages that hold `kingdom/` beside `Kingdom/`.
+fn two_spellings() -> Vec<(&'static str, FakeBackend)> {
+    vec![
+        ("drive_like", FakeBackend::drive_like()),
+        ("mega_like", FakeBackend::mega_like()),
+        (
+            "mega_keeps_old",
+            FakeBackend::mega_like().replace_keeps_old(),
+        ),
+        ("webdav_plain", FakeBackend::webdav_plain()),
+        ("webdav_cas", FakeBackend::webdav_cas()),
+        ("folder_like", FakeBackend::folder_like()),
+    ]
+}
+
+fn merge_quickly(c: &mut RemoteStoreConfig) {
+    c.quiet = Duration::from_millis(100);
+    c.merge_interval = Duration::from_millis(50);
+}
+
+impl T {
+    /// `kingdom/` with a queue file that names Vol 2 done; then the older `Kingdom/`
+    /// arrives, and its queue file names Vol 1 as owed. No merge runs yet.
+    fn a_file_in_each_spelling(fake: FakeBackend, name: &str) -> T {
+        let t = T::new(fake, &[("kingdom/Vol 2.cbz", b"two")], merge_quickly);
+        t.src
+            .set(|s| put_series(s, "kingdom", vec![("Vol 2", queued(None))]));
+        t.connect();
+        wait_until("the file in kingdom/", || t.file("kingdom").is_some());
+        t.fake
+            .reader_put(&format!("{FOLDER}/kingdom/Vol 2.mokuro"), b"{}");
+        t.src.set(|s| put_series(s, "kingdom", vec![]));
+        wait_until("Vol 2 done", || {
+            t.file("kingdom")
+                .is_some_and(|k| k["done"].get("Vol 2").is_some())
+        });
+        t.idle();
+        t.an_older_kingdom_arrives();
+        t.src
+            .set(|s| put_series(s, "Kingdom", vec![("Vol 1", queued(None))]));
+        wait_until("the file in Kingdom/", || t.file("Kingdom").is_some());
+        t.idle();
+        assert!(t.file("kingdom").is_some(), "{name}: a file in each");
+        t
+    }
+
+    fn an_older_kingdom_arrives(&self) {
+        let dir = self.fake.reader_mkdir(&format!("{FOLDER}/Kingdom"));
+        let old = bunko_remote::fake::EPOCH_MS - 1_000_000;
+        self.fake.set_times(&dir.pid, old, old);
+        self.fake
+            .reader_put(&format!("{FOLDER}/Kingdom/Vol 1.cbz"), b"one");
+        self.s().feed().poll_now();
+        wait_until("both spellings in the index", || {
+            fs::is_file(self.abs("Kingdom/Vol 1.cbz")) && fs::is_file(self.abs("kingdom/Vol 2.cbz"))
+        });
+    }
+
+    /// The names in the library folder `dir`.
+    fn names(&self, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(self.abs(dir))
+            .unwrap()
+            .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// `Kingdom/` is the only spelling and has `files`; there is nothing to decide.
+    fn assert_merged(&self, name: &str, files: &[&str]) {
+        wait_until(&format!("{name}: kingdom/ gone"), || {
+            self.fake.node_at(&format!("{FOLDER}/kingdom")).is_none()
+                && !fs::exists(self.abs("kingdom"))
+                && !self.s().merge_busy(&self.abs("Kingdom"))
+        });
+        assert_eq!(self.names("Kingdom"), files, "{name}");
+        assert!(
+            self.s().conflicts().is_empty(),
+            "{name}: {:?}",
+            self.s().conflicts()
+        );
+    }
+}
+
+/// The queue file of a series follows the spelling that wins, so each spelling can hold
+/// one by the time they merge: the losing one goes, and what it said is in the other.
+#[test]
+fn a_queue_file_in_each_spelling_ends_as_one() {
+    for (name, fake) in two_spellings() {
+        let t = T::a_file_in_each_spelling(fake, name);
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["vols"].get("Vol 1").is_some(), "{name}: {k}");
+        assert!(k["done"].get("Vol 2").is_some(), "{name}: {k}");
+        // The sink knows the file as its own: it has nothing to write again.
+        quiet(&t, Duration::from_millis(600));
+    }
+}
+
+/// The same when Bunko starts again before the merge.
+#[test]
+fn a_queue_file_in_each_spelling_ends_as_one_after_a_restart() {
+    for (name, fake) in two_spellings() {
+        let mut t = T::a_file_in_each_spelling(fake, name);
+        t.stop();
+        t.start();
+        t.connect();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+        // Then the sink writes on in it.
+        t.src.set(|s| {
+            let vols = vec![("Vol 1", queued(None)), ("Vol 3", queued(None))];
+            put_series(s, "Kingdom", vols)
+        });
+        wait_until(&format!("{name}: Vol 3 in the file"), || {
+            t.file("Kingdom")
+                .is_some_and(|k| k["vols"].get("Vol 3").is_some())
+        });
+        t.idle();
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["done"].get("Vol 2").is_some(), "{name}: {k}");
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+    }
+}
+
+/// The losing spelling has the only queue file: it moves in and stays the sink's own.
+#[test]
+fn the_only_queue_file_moves_in_with_the_volumes() {
+    for (name, fake) in two_spellings() {
+        let t = T::new(fake, &[("kingdom/Vol 2.cbz", b"two")], merge_quickly);
+        t.src
+            .set(|s| put_series(s, "kingdom", vec![("Vol 2", queued(None))]));
+        t.connect();
+        wait_until("the file in kingdom/", || t.file("kingdom").is_some());
+        t.idle();
+        let n = t.uploads();
+        t.an_older_kingdom_arrives();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz"]);
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["vols"].get("Vol 2").is_some(), "{name}: {k}");
+        quiet(&t, Duration::from_millis(600));
+        assert_eq!(t.uploads(), n, "{name}: written again");
+    }
+}
+
+/// Somebody renames `Kingdom 1/` to `kingdom/`, beside `Kingdom/`, while the sink holds
+/// what it wrote for both: a list of the volumes of `Kingdom 1/` does not take the place
+/// of the one that is about `Kingdom/`, however new it is.
+#[test]
+fn a_series_renamed_by_hand_into_another_ones_spelling_does_not_bring_its_list() {
+    for (name, fake) in two_spellings() {
+        let t = T::new(
+            fake,
+            &[
+                ("Kingdom/Vol 1.cbz", b"one"),
+                ("Kingdom 1/Vol 2.cbz", b"two"),
+            ],
+            merge_quickly,
+        );
+        t.src
+            .set(|s| put_series(s, "Kingdom", vec![("Vol 1", queued(None))]));
+        t.connect();
+        wait_until("the file in Kingdom/", || t.file("Kingdom").is_some());
+        t.idle();
+        t.src
+            .set(|s| put_series(s, "Kingdom 1", vec![("Vol 2", queued(None))]));
+        wait_until("the file in Kingdom 1/", || t.file("Kingdom 1").is_some());
+        t.idle();
+        // The scheduler has not looked at the library since: it still says what it said.
+        t.src.hold.store(true, Ordering::Release);
+        t.fake
+            .reader_rename(&format!("{FOLDER}/Kingdom 1"), &format!("{FOLDER}/kingdom"));
+        t.s().feed().poll_now();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz"]);
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["vols"].get("Vol 1").is_some(), "{name}: {k}");
+        // Then it finds the volume there, and the file names both.
+        t.src.set(|s| {
+            put_series(s, "Kingdom 1", vec![]);
+            put_series(
+                s,
+                "Kingdom",
+                vec![("Vol 1", queued(None)), ("Vol 2", queued(None))],
+            );
+        });
+        t.src.hold.store(false, Ordering::Release);
+        wait_until("both volumes in the file", || {
+            t.file("Kingdom")
+                .is_some_and(|k| k["vols"].as_object().unwrap().len() == 2)
+        });
+        t.idle();
+        assert!(t.s().conflicts().is_empty(), "{name}");
+    }
+}
+
+/// Somebody corrects the spelling of a series' folder by hand: the file goes along, and is
+/// written on where it is now.
+#[test]
+fn a_folder_respelled_by_hand_keeps_one_queue_file() {
+    for (name, fake) in two_spellings() {
+        let t = T::new(fake, &[("kingdom/Vol 1.cbz", b"one")], merge_quickly);
+        t.src
+            .set(|s| put_series(s, "kingdom", vec![("Vol 1", queued(None))]));
+        t.connect();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        wait_until("the file in kingdom/", || t.file("kingdom").is_some());
+        t.idle();
+        t.fake
+            .reader_rename(&format!("{FOLDER}/kingdom"), &format!("{FOLDER}/Kingdom"));
+        t.s().feed().poll_now();
+        t.src.set(|s| {
+            put_series(
+                s,
+                "Kingdom",
+                vec![("Vol 1", queued(None)), ("Vol 2", queued(None))],
+            )
+        });
+        wait_until("Vol 2 in the file", || {
+            t.file("Kingdom")
+                .is_some_and(|k| k["vols"].get("Vol 2").is_some())
+        });
+        t.idle();
+        t.assert_merged(name, &[FILE, "Vol 1.cbz"]);
+    }
 }
