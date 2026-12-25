@@ -1,7 +1,7 @@
 //! `impl admin::OcrAdmin for OcrControl`: the OCR half of the admin panel, answered
 //! from the scheduler, the profiles and the stored benchmarks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use bunko_core::Config;
@@ -18,8 +18,10 @@ type JudgedRow = (Map<String, Value>, HashMap<String, Value>);
 use super::profiles::{LOCAL_PROFILE, Profiles, profile_key};
 use super::sched::{BenchRequest as SchedBench, Scheduler};
 use crate::admin::ocr::{
-    BenchRequest, OcrAdmin, OcrError, catalog, default_devices, generation_entry, stage_rows,
+    BenchRequest, OcrAdmin, OcrError, RunOrderFacts, catalog, default_devices, generation_entry,
+    stage_rows,
 };
+use bunko_core::engines::{LicenseClass, MachineMemory};
 
 const WAIT: Duration = Duration::from_secs(10);
 pub const GEN_STATS_TTL_SECONDS: u64 = 60;
@@ -135,6 +137,9 @@ fn compute_stats(ocr: &OcrControl, rows: &[Generation]) -> Value {
         .db()
         .and_then(|db| db.ocr_sidecar_producers().ok())
         .unwrap_or_default();
+    // Each folder's names, folded and listed once: a row's files count in any spelling,
+    // as they do on a case-insensitive disk (`v.mokuro` for `V.cbz`).
+    let mut folded: HashMap<std::path::PathBuf, std::collections::HashSet<String>> = HashMap::new();
     for row in rows {
         let mut done = 0u64;
         let mut present: std::collections::HashSet<String> = Default::default();
@@ -143,7 +148,20 @@ fn compute_stats(ocr: &OcrControl, rows: &[Generation]) -> Value {
             let rel = super::types::rel_of(&library, cbz).unwrap_or_default();
             // The row's own files: a row retired from primary left bare ones.
             let (plain, gz) = super::owed::sidecar_paths(cbz, &row.files_suffix());
-            if plain.exists() || gz.exists() {
+            let dir = cbz.parent().unwrap_or(std::path::Path::new(""));
+            let names = folded.entry(dir.to_path_buf()).or_insert_with(|| {
+                bunko_library::sidecar::list_names(dir)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|n| bunko_core::sidecar_names::fold(n))
+                    .collect()
+            });
+            let listed = |p: &std::path::Path| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| names.contains(&bunko_core::sidecar_names::fold(n)))
+            };
+            if listed(&plain) || listed(&gz) {
                 done += 1;
                 present.insert(rel.clone());
             } else if !row.primary && skipped.get(&rel).is_some_and(|g| g.contains(&row.id)) {
@@ -182,9 +200,45 @@ fn stats(ocr: &OcrControl, config: &Config) -> Value {
     v
 }
 
+impl OcrControl {
+    /// Why this server's own OCR cannot benchmark yet: its backend is still being
+    /// installed, or the install it needs failed (None: nothing in the way).
+    fn local_not_ready(&self) -> Option<String> {
+        let installer = self.installer()?;
+        let view = installer.view();
+        if let Some(v) = view.as_ref().filter(|v| v.running()) {
+            return Some(format!(
+                "This server's OCR is still being set up ({}); benchmark once it finishes",
+                v.summary()
+            ));
+        }
+        if !installer.backend_ready() {
+            let what =
+                view.map_or_else(|| "OCR backend not installed".to_string(), |v| v.summary());
+            return Some(format!(
+                "This server's OCR waits for its backend ({what}); install it from Processors, then benchmark"
+            ));
+        }
+        None
+    }
+}
+
 impl OcrAdmin for OcrControl {
     fn runtime_status(&self, config: &Config) -> Value {
         let local = config.processes_locally(self.has_local());
+        // What this server's own machine runs now (`rocm`, `cpu`), and whether its
+        // backend is in place: a running install or a failed one with nothing in place
+        // is "not installed yet".
+        let installer = self.installer();
+        let running = installer.as_ref().is_some_and(|i| i.running());
+        let ready = installer.as_ref().is_none_or(|i| i.backend_ready());
+        let installed_backend = ask(self, |s| {
+            s.machines
+                .get(super::types::LOCAL)
+                .map(|m| m.host.backend.clone())
+                .filter(|b| !b.is_empty())
+        })
+        .flatten();
         let engines: Vec<String> =
             bunko_core::generations::enabled_generations(&config.ocr.generations)
                 .map(|g| g.engine.clone())
@@ -193,6 +247,8 @@ impl OcrAdmin for OcrControl {
             "available": self.has_local(),
             "launch_only": true,
             "configured_backend": config.ocr.backend,
+            "installed": ready && !running,
+            "installed_backend": installed_backend,
             "local_processing": local,
             "generations": config.ocr.generations.iter().map(Generation::to_value).collect::<Vec<_>>(),
             "detectors": [bunko_core::engines::DEFAULT_DETECTOR],
@@ -276,20 +332,71 @@ impl OcrAdmin for OcrControl {
                 }
                 judged.insert(row.id.clone(), (s.precision_on(row), benches));
             }
-            (merged_devices(s), holds, processors, judged)
+            // Where marked widths are left out (searched under other lanes), the
+            // tables are shown as they are in force: the editor cannot save them back.
+            let left_out: HashMap<String, HashSet<String>> = asked_rows
+                .iter()
+                .map(|row| (row.id.clone(), s.widths_left_out_on(row)))
+                .collect();
+            (
+                merged_devices(s),
+                holds,
+                processors,
+                (judged, left_out, s.settings.autobench),
+            )
         })
         .unwrap_or_else(|| {
             (
                 default_devices(),
                 HashMap::new(),
                 Vec::new(),
-                HashMap::new(),
+                (HashMap::new(), HashMap::new(), config.ocr.autobench),
             )
         });
+        let (judged, left_out, autobench_on) = judged;
+        // A machine's tables as they are in force: an automatic search's (marked) ones
+        // with the row's own entries over them key by key, less widths searched under
+        // other lanes; somebody's "Save for" as stored.
+        let in_force = |row: &bunko_core::generations::Generation,
+                        key: &str,
+                        profile: &super::profiles::RowProfile| {
+            let mut pools = profile.pools.clone();
+            if !(autobench_on && profile.autobench) {
+                return pools;
+            }
+            if left_out.get(&row.id).is_some_and(|k| k.contains(key)) {
+                pools.remove("stage_workers");
+                pools.remove("queue_capacity");
+            }
+            super::profiles::marked_tables_in_force(&pools, &row.pools.to_value())
+        };
         let storage = self.storage().to_path_buf();
         let profiles = Profiles::new(&storage);
         let names = profiles.names();
         let saved = bunko_sched::bench_file::BenchFile::new(&storage).load();
+        // Each saved result as the bench endpoint reads it: whether it may be applied
+        // is decided now (`can_apply`), never taken from the file.
+        let checked: HashMap<String, Map<String, Value>> = {
+            let saved: Vec<(String, Map<String, Value>)> = rows
+                .iter()
+                .filter_map(|r| {
+                    saved
+                        .get(&r.id)
+                        .and_then(Value::as_object)
+                        .map(|b| (r.id.clone(), b.clone()))
+                })
+                .collect();
+            ask(self, move |s| {
+                saved
+                    .into_iter()
+                    .map(|(id, mut b)| {
+                        s.bench_applicability(&mut b, &id, super::types::LOCAL);
+                        (id, b)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
         let history = bunko_sched::congestion::CongestionHistory::new(&storage);
         let stats = cached_stats(&stats_key(self, &rows)).map(|(_, v)| v);
         let mut entries = Vec::new();
@@ -309,7 +416,11 @@ impl OcrAdmin for OcrControl {
                 history.summary(&row.id).map_or(Value::Null, Value::Object),
             );
             if let Some(Value::Object(b)) = saved.get(&row.id) {
-                let mut b = b.clone();
+                let mut b = checked.get(&row.id).cloned().unwrap_or_else(|| {
+                    let mut b = b.clone();
+                    b.insert("can_apply".into(), json!(false));
+                    b
+                });
                 b.remove("trials");
                 b.insert("progress".into(), Value::Null);
                 e.insert("bench".into(), Value::Object(b));
@@ -324,12 +435,13 @@ impl OcrAdmin for OcrControl {
             }
             let recipe = row.output_affecting();
             if let Some(local) = profiles.row(LOCAL_PROFILE, &row.id, Some(&recipe)) {
+                let local_pools = in_force(row, LOCAL_PROFILE, &local);
                 e.insert(
                     "local_pools".into(),
-                    if local.pools.is_empty() {
+                    if local_pools.is_empty() {
                         Value::Null
                     } else {
-                        Value::Object(local.pools.clone())
+                        Value::Object(local_pools)
                     },
                 );
                 e.insert(
@@ -354,8 +466,9 @@ impl OcrAdmin for OcrControl {
                 let Some(p) = profiles.row(name, &row.id, Some(&recipe)) else {
                     continue;
                 };
-                if !p.pools.is_empty() {
-                    pools.insert(name.clone(), Value::Object(p.pools.clone()));
+                let shown = in_force(row, name, &p);
+                if !shown.is_empty() {
+                    pools.insert(name.clone(), Value::Object(shown));
                 }
                 // A connected machine's benchmark as judged for the row's mode there.
                 match benches.get(name.as_str()) {
@@ -404,6 +517,14 @@ impl OcrAdmin for OcrControl {
     fn apply(&self, config: &Config) -> Option<Value> {
         STATS.lock().take();
         Some(self.apply_config(config))
+    }
+
+    fn preset_changed(&self, config: &Config) {
+        self.set_preset(&config.ocr.preset);
+    }
+
+    fn wait_local_stopped(&self) {
+        OcrControl::wait_local_stopped(self, "its OCR backend is being removed");
     }
 
     fn prune(&self, known_ids: &[String]) {
@@ -511,7 +632,14 @@ impl OcrAdmin for OcrControl {
             false,
             false,
         );
-        Ok(json!({"success": true, "pools": stored}))
+        // The run order is recomputed from the rates as they stand (a benchmark the
+        // profile still accepts keeps counting), within the order's usual tenth.
+        let _ = ask(self, |s| s.run_order_changed());
+        // The pair's last finished benchmark as of now: the admin page follows the
+        // tuning these pools may owe until a finished run other than this one shows.
+        let (key, machine) = (row.id.clone(), processor.to_string());
+        let finished = ask(self, move |s| s.bench_finished(&key, &machine)).flatten();
+        Ok(json!({"success": true, "pools": stored, "bench_finished": finished}))
     }
 
     fn bench(
@@ -528,6 +656,11 @@ impl OcrAdmin for OcrControl {
                 pages,
                 processor,
             } => {
+                if processor == "local"
+                    && let Some(why) = self.local_not_ready()
+                {
+                    return Err(OcrError::new(409, why));
+                }
                 let req = SchedBench {
                     key,
                     spec,
@@ -535,6 +668,9 @@ impl OcrAdmin for OcrControl {
                     processor,
                     autobench: false,
                     precision_only: false,
+                    // A benchmark asked for by hand is always the full search.
+                    quick: false,
+                    reason: None,
                 };
                 match ask(self, move |s| s.bench_enqueue(req)) {
                     Some(Ok(v)) => Ok((202, v)),
@@ -568,8 +704,114 @@ impl OcrAdmin for OcrControl {
         let _ = ask(self, |s| s.bump_page_pub());
     }
 
-    /// `/api/ocr/upgrade` (GET census), `/api/ocr/upgrade/<volume>` (POST, `force`).
-    /// `/api/ocr/upgrade/<volume>/revert` is gone (410): an upgrade replaces the old file.
+    /// The permissive class, this server's own build's classes while it does OCR, and
+    /// the class of every model a machine of the library (connected or remembered)
+    /// offers in its catalog.
+    fn license_classes(&self, config: &Config) -> Vec<LicenseClass> {
+        let mut out = vec![LicenseClass::Permissive];
+        if config.processes_locally(self.has_local()) {
+            out.extend(self.local_license_classes());
+        }
+        let offered: Vec<String> = ask(self, |s| {
+            let mut ids: Vec<String> = Vec::new();
+            for m in s.machines.values() {
+                ids.extend(m.catalog.engines.iter().cloned());
+                ids.extend(m.catalog.detectors.iter().cloned());
+            }
+            for name in s.profiles.names() {
+                if let Some(c) = s.profiles.load(&name).get("catalog") {
+                    for k in ["engines", "detectors"] {
+                        if let Some(list) = c.get(k).and_then(Value::as_array) {
+                            ids.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+                        }
+                    }
+                }
+            }
+            ids
+        })
+        .unwrap_or_default();
+        for id in offered {
+            let class = bunko_core::engines::engine(&id)
+                .map(|e| e.class)
+                .or_else(|| bunko_core::engines::detector(&id).map(|d| d.class));
+            if let Some(c) = class {
+                out.push(c);
+            }
+        }
+        let mut seen = Vec::new();
+        out.retain(|c| {
+            let new = !seen.contains(c);
+            seen.push(*c);
+            new
+        });
+        out
+    }
+
+    /// The scheduler's run order and the rates it was decided from, in one request.
+    fn run_order(&self, _config: &Config) -> RunOrderFacts {
+        ask(self, |s| s.run_order_view())
+            .map(|v| RunOrderFacts {
+                rates: v.rates.as_ref().clone(),
+                decided: Some((v.ids, v.reason)),
+            })
+            .unwrap_or_default()
+    }
+
+    /// This server (while it does OCR) and every connected processor: the memory each
+    /// reported, and whether it has a card that runs models. This server's memory is
+    /// read here when its own OCR has not reported yet.
+    fn machine_memory(&self, config: &Config) -> Vec<(String, MachineMemory)> {
+        let local = config.processes_locally(self.has_local());
+        let mut out = ask(self, move |s| {
+            s.machines
+                .values()
+                .filter(|m| m.connected() && (!m.local || local))
+                .map(|m| {
+                    let has_card = m
+                        .catalog
+                        .devices
+                        .iter()
+                        .any(|d| d.id.starts_with("gpu:") && !d.formats.is_empty());
+                    let who = if m.local {
+                        "this computer".to_string()
+                    } else {
+                        m.name.clone()
+                    };
+                    let ram_mb = m.host.memory_mb.or_else(|| {
+                        m.local
+                            .then(bunko_core::engines::system_memory_mb)
+                            .flatten()
+                    });
+                    (
+                        who,
+                        MachineMemory {
+                            ram_mb,
+                            card_mb: m.host.gpu_memory_mb,
+                            has_card,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        if local && !out.iter().any(|(who, _)| who == "this computer") {
+            out.insert(
+                0,
+                (
+                    "this computer".to_string(),
+                    MachineMemory {
+                        ram_mb: bunko_core::engines::system_memory_mb(),
+                        card_mb: None,
+                        has_card: false,
+                    },
+                ),
+            );
+        }
+        out
+    }
+
+    /// `/api/ocr/upgrade` (GET census), `/api/ocr/upgrade/<volume>` (POST: upgrade that
+    /// volume now). `/api/ocr/upgrade/<volume>/revert` is gone (410).
     fn other(
         &self,
         _config: &Config,
@@ -624,7 +866,7 @@ impl OcrAdmin for OcrControl {
         if path.last() == Some(&"revert") {
             return Some(Err(OcrError::new(
                 410,
-                "an upgrade replaces the old OCR file, so there is nothing to revert to",
+                "there is no revert: an upgrade replaces the main OCR file outright (on a cloud library the old file is in the provider's trash)",
             )));
         }
         let rel: String = path[2..]
@@ -636,7 +878,8 @@ impl OcrAdmin for OcrControl {
             })
             .collect::<Vec<_>>()
             .join("/");
-        let rel = if rel.to_lowercase().ends_with(".cbz") {
+        // `.cbz` as sidecar names rule 2 reads it, on the fold.
+        let rel = if bunko_core::sidecar_names::cbz_stem(&rel).is_some() {
             rel
         } else {
             format!("{rel}.cbz")
@@ -650,12 +893,12 @@ impl OcrAdmin for OcrControl {
         {
             return Some(Err(OcrError::new(400, "not a volume of the library")));
         }
-        let cbz = self.core().layout.library().join(&rel);
-        if !cbz.is_file() {
+        // In the library's spelling, whatever case the request has (as DAV paths).
+        let library = self.core().layout.library();
+        let rel = bunko_dav::LibraryPathCanonicalizer::new(&library).canonicalize(&rel, None);
+        let cbz = library.join(&rel);
+        if !bunko_store::fs::is_file(&cbz) {
             return Some(Err(OcrError::new(404, "no such volume")));
-        }
-        if bunko_sched::py::truthy(body.get("force")) {
-            up.force(&rel);
         }
         let verdict = up.judge(&cbz, &rel).1;
         let answer = match verdict {
@@ -673,10 +916,10 @@ impl OcrAdmin for OcrControl {
                     "the archive is missing pages its sidecar names; replace it with a whole volume first",
                 )));
             }
-            super::upgrade::Verdict::SkippedEdited => {
+            super::upgrade::Verdict::Edited => {
                 return Some(Err(OcrError::new(
                     409,
-                    "its sidecar was edited by a person; send force to upgrade it anyway",
+                    "a reader marked this OCR file edited; Bunko never replaces it",
                 )));
             }
             super::upgrade::Verdict::Current => json!({"success": true, "mode": "current"}),

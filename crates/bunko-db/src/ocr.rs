@@ -63,6 +63,11 @@ const OCR_COLUMNS: &str = "sidecar_path, volume_key, generation_id, generation_n
     account, engine, detector, precision, runner_build, pages, failed_pages, archive_size, \
     archive_mtime_ns, written_at";
 
+/// `S/Vol 1` of the archive key `S/Vol 1.cbz` (`.cbz` in any spelling).
+fn archive_stem(key: &str) -> Option<String> {
+    bunko_core::sidecar_names::cbz_stem(key).map(str::to_string)
+}
+
 fn head(prefix: &str) -> Option<(String, i64)> {
     let p = prefix.trim_matches('/');
     if p.is_empty() {
@@ -152,18 +157,81 @@ impl Database {
     /// Every row of one archive (library-relative `.cbz` path).
     pub fn forget_ocr_sidecars_of_volume(&self, volume_key: &str) -> Result<usize> {
         let key = volume_key.trim_matches('/');
-        self.write(|conn| Ok(conn.execute("DELETE FROM ocr_sidecars WHERE volume_key = ?", [key])?))
+        self.write(|conn| {
+            Ok(conn
+                .prepare_cached("DELETE FROM ocr_sidecars WHERE volume_key = ?")?
+                .execute([key])?)
+        })
     }
 
     /// Every row under a folder (exact prefix).
     pub fn forget_ocr_sidecars_under_prefix(&self, library_prefix: &str) -> Result<usize> {
-        let Some((head, n)) = head(library_prefix) else {
+        let Some((head, _)) = head(library_prefix) else {
             return Ok(0);
         };
+        let upper = crate::uploads::slash_prefix_upper(&head);
+        self.write(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "DELETE FROM ocr_sidecars WHERE sidecar_path >= ? AND sidecar_path < ?",
+                )?
+                .execute(params![head, upper])?)
+        })
+    }
+
+    /// One archive moved (a case merge, spec §5.9): the rows of `old_volume_key` follow
+    /// it to `new_volume_key`, each `sidecar_path` re-spelled under the new archive's
+    /// stem (colliding rows are replaced). The per-volume form of
+    /// [`Database::rename_ocr_sidecars_under_prefix`]: a merge never moves a whole folder
+    /// prefix, because blocked volumes may stay behind.
+    pub fn rename_ocr_sidecars_of_volume(
+        &self,
+        old_volume_key: &str,
+        new_volume_key: &str,
+    ) -> Result<usize> {
+        let (old_key, new_key) = (
+            old_volume_key.trim_matches('/'),
+            new_volume_key.trim_matches('/'),
+        );
+        let (Some(old_stem), Some(new_stem)) = (archive_stem(old_key), archive_stem(new_key))
+        else {
+            return Ok(0);
+        };
+        if old_key == new_key || old_key.is_empty() || new_key.is_empty() {
+            return Ok(0);
+        }
+        let n = old_stem.chars().count() as i64;
         self.write(|conn| {
             Ok(conn.execute(
-                "DELETE FROM ocr_sidecars WHERE substr(sidecar_path, 1, ?) = ?",
-                params![n, head],
+                "UPDATE OR REPLACE ocr_sidecars SET \
+                 sidecar_path = ? || substr(sidecar_path, ?), volume_key = ? \
+                 WHERE volume_key = ? AND substr(sidecar_path, 1, ?) = ?",
+                params![new_stem, n + 1, new_key, old_key, n, old_stem],
+            )?)
+        })
+    }
+
+    /// One sidecar file moved (a case merge moving a layer in under the winner's
+    /// stem): its row follows, now belonging to `new_volume_key`.
+    pub fn rename_ocr_sidecar(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_volume_key: &str,
+    ) -> Result<usize> {
+        let (old, new, key) = (
+            old_path.trim_matches('/'),
+            new_path.trim_matches('/'),
+            new_volume_key.trim_matches('/'),
+        );
+        if old == new || old.is_empty() || new.is_empty() {
+            return Ok(0);
+        }
+        self.write(|conn| {
+            Ok(conn.execute(
+                "UPDATE OR REPLACE ocr_sidecars SET sidecar_path = ?, volume_key = ? \
+                 WHERE sidecar_path = ?",
+                params![new, key, old],
             )?)
         })
     }
@@ -181,14 +249,16 @@ impl Database {
         if old_head == new_head {
             return Ok(0);
         }
+        let upper = crate::uploads::slash_prefix_upper(&old_head);
         self.write(|conn| {
-            Ok(conn.execute(
-                "UPDATE OR REPLACE ocr_sidecars SET \
-                 sidecar_path = ? || substr(sidecar_path, ?), \
-                 volume_key = ? || substr(volume_key, ?) \
-                 WHERE substr(sidecar_path, 1, ?) = ?",
-                params![new_head, n + 1, new_head, n + 1, n, old_head],
-            )?)
+            Ok(conn
+                .prepare_cached(
+                    "UPDATE OR REPLACE ocr_sidecars SET \
+                     sidecar_path = ? || substr(sidecar_path, ?), \
+                     volume_key = ? || substr(volume_key, ?) \
+                     WHERE sidecar_path >= ? AND sidecar_path < ?",
+                )?
+                .execute(params![new_head, n + 1, new_head, n + 1, old_head, upper])?)
         })
     }
 }
@@ -237,13 +307,8 @@ mod tests {
         let mut again = row("S/V1.mokuro", "S/V1.cbz", "g9");
         again.account = Some("proc".into());
         db.record_ocr_sidecar(&again).unwrap();
-        assert_eq!(
-            db.get_ocr_sidecar("S/V1.mokuro")
-                .unwrap()
-                .unwrap()
-                .generation_id,
-            "g9"
-        );
+        let again = db.get_ocr_sidecar("S/V1.mokuro").unwrap().unwrap();
+        assert_eq!(again.generation_id, "g9");
         assert_eq!(
             db.list_ocr_sidecars().unwrap().len(),
             3,
@@ -274,5 +339,61 @@ mod tests {
         assert_eq!(db.forget_ocr_sidecars_under_prefix("Dr_Stone").unwrap(), 1);
         assert_eq!(db.forget_ocr_sidecars_under_prefix("").unwrap(), 0);
         assert_eq!(db.list_ocr_sidecars().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn per_volume_renames_leave_the_folder_alone() {
+        let (_dir, db) = temp_db();
+        for (path, vol) in [
+            ("kingdom/Vol 1.mokuro", "kingdom/Vol 1.cbz"),
+            ("kingdom/Vol 1.hayai.mokuro.gz", "kingdom/Vol 1.cbz"),
+            ("kingdom/Vol 2.mokuro", "kingdom/Vol 2.cbz"),
+            ("kingdom/Vol 10.mokuro", "kingdom/Vol 10.cbz"),
+        ] {
+            db.record_ocr_sidecar(&row(path, vol, "g")).unwrap();
+        }
+        assert_eq!(
+            db.rename_ocr_sidecars_of_volume("kingdom/Vol 1.cbz", "Kingdom/Vol 1.cbz")
+                .unwrap(),
+            2
+        );
+        let moved = db
+            .get_ocr_sidecar("Kingdom/Vol 1.hayai.mokuro.gz")
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.volume_key, "Kingdom/Vol 1.cbz");
+        assert!(
+            db.get_ocr_sidecar("kingdom/Vol 2.mokuro")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.get_ocr_sidecar("kingdom/Vol 10.mokuro")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            db.rename_ocr_sidecar(
+                "kingdom/Vol 2.mokuro",
+                "Kingdom/Vol 2.mokuro",
+                "Kingdom/Vol 2.cbz"
+            )
+            .unwrap(),
+            1
+        );
+        let one = db.get_ocr_sidecar("Kingdom/Vol 2.mokuro").unwrap().unwrap();
+        assert_eq!(one.volume_key, "Kingdom/Vol 2.cbz");
+        assert_eq!(
+            db.rename_ocr_sidecars_of_volume("a.zip", "b.zip").unwrap(),
+            0
+        );
+        // An archive suffix is read on the one fold.
+        db.record_ocr_sidecar(&row("S/V.mokuro", "S/V.cb\u{200B}z", "g"))
+            .unwrap();
+        assert_eq!(
+            db.rename_ocr_sidecars_of_volume("S/V.cb\u{200B}z", "S/V.cbz")
+                .unwrap(),
+            1
+        );
     }
 }

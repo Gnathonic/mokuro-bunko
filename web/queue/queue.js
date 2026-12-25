@@ -34,6 +34,7 @@
   var $failedList = $("failed-list");
   var $runOrder = $("run-order");
   var $runOrderList = $("run-order-list");
+  var $runOrderWhy = $("run-order-why");
   var $processingHold = $("processing-hold");
   var $processingHoldText = $("processing-hold-text");
   var $heldRows = $("held-rows");
@@ -74,7 +75,7 @@
 
   async function logout() {
     if (window.mokuroAuth) await window.mokuroAuth.signOut();
-    window.location.href = "/";
+    window.location.href = "./";
   }
 
   async function updateNav() {
@@ -87,10 +88,7 @@
   // shown the raw errors and hardware names, and only the server can decide
   // who that is.
   function getStatusHeaders() {
-    var headers = {};
-    var token = getSessionAuth();
-    if (token) headers.Authorization = "Bearer " + token;
-    return headers;
+    return window.mokuroAuth ? window.mokuroAuth.headers() : {};
   }
 
   // --- formatting -------------------------------------------------------
@@ -153,6 +151,70 @@
   // every quarter second must not re-lay out (or flicker) the card.
   function setText(node, text) {
     if (node && node.textContent !== text) node.textContent = text;
+  }
+
+  // A name cut in its MIDDLE when its cell is short of room: its start and its
+  // end stay readable, which is where a series number ("S012 …") or a
+  // volume number ("… 05") sits. The name becomes a head that shrinks with an
+  // ellipsis and a tail that does not: the last words (a space within the last
+  // 16 characters, keeping at least 5), else the last 10 characters (a title
+  // without spaces, e.g. Japanese). A short name, or `plain` text such as a
+  // status line, is set as it is. `suffix` (" · hayai-nova + 2 more") goes
+  // on the end. The full name is the tooltip.
+  //
+  // Very short of room (a lane on a phone), a head of KEEP_MIN characters or
+  // more keeps its first few ("S012…") and the tail gives way from its
+  // start ("…巻 05"); a shorter head has no first few worth keeping.
+  var MIDDLE_MIN = 16;
+  var KEEP_MIN = 12;
+  function splitName(text) {
+    var chars = Array.from(text);
+    if (chars.length <= MIDDLE_MIN) return null;
+    for (var i = chars.length - MIDDLE_MIN; i < chars.length - 5; i++) {
+      if (chars[i] === " " && i > 0) {
+        return [chars.slice(0, i).join(""), chars.slice(i + 1).join(""), true];
+      }
+    }
+    return [chars.slice(0, chars.length - 10).join(""), chars.slice(chars.length - 10).join(""), false];
+  }
+
+  function setName(node, text, plain, suffix) {
+    if (!node) return;
+    suffix = suffix || "";
+    var key = (plain ? "p:" : "n:") + text + "\u0001" + suffix;
+    if (node.dataset.name === key) return;
+    node.dataset.name = key;
+    var parts = plain ? null : splitName(text);
+    if (!parts) {
+      node.textContent = text + suffix;
+      node.classList.remove("mid", "mid--keep");
+    } else {
+      node.textContent = "";
+      var head = el("span", "mid__head");
+      head.textContent = parts[0];
+      var tail = el("span", "mid__tail" + (parts[2] ? " mid__tail--word" : ""));
+      var end = document.createElement("bdi");
+      end.textContent = parts[1] + suffix;
+      tail.appendChild(end);
+      node.appendChild(head);
+      node.appendChild(tail);
+      node.classList.add("mid");
+      node.classList.toggle("mid--keep", Array.from(parts[0]).length >= KEEP_MIN);
+    }
+  }
+
+  // setName's markup, for the lists built as HTML.
+  function nameHtml(cls, text) {
+    var parts = splitName(text);
+    var title = text ? ' title="' + escapeHtml(text) + '"' : "";
+    if (!parts) return '<span class="' + cls + '"' + title + ">" + escapeHtml(text) + "</span>";
+    var keep = Array.from(parts[0]).length >= KEEP_MIN ? " mid--keep" : "";
+    return (
+      '<span class="' + cls + " mid" + keep + '"' + title + ">" +
+      '<span class="mid__head">' + escapeHtml(parts[0]) + "</span>" +
+      '<span class="mid__tail' + (parts[2] ? " mid__tail--word" : "") + '"><bdi>' +
+      escapeHtml(parts[1]) + "</bdi></span></span>"
+    );
   }
 
   function setHidden(node, hidden) {
@@ -235,6 +297,8 @@
   // the last update, so a stalled engine shows as stalled. With reduced
   // motion there is no extrapolation at all.
 
+  // Only lanes on the page: render() drops those it took off it. Not tick(), which a
+  // hidden page skips while it goes on rendering.
   var live = [];
 
   function track(node, job) {
@@ -341,7 +405,6 @@
 
   function tick() {
     if (document.hidden) return;
-    live = live.filter(function (node) { return node.isConnected; });
     live.forEach(paint);
   }
 
@@ -502,14 +565,17 @@
   // card), "+ N more" when more wait behind it on this machine -- or "None".
   function fillOnDeck(node, upcoming, withLayer) {
     var first = upcoming[0];
-    setText(
-      node,
-      first
-        ? whatText(first) +
-          (withLayer && first.generation ? " · " + first.generation : "") +
+    if (first) {
+      setName(
+        node,
+        whatText(first),
+        false,
+        (withLayer && first.generation ? " · " + first.generation : "") +
           (upcoming.length > 1 ? " + " + (upcoming.length - 1) + " more" : "")
-        : "None"
-    );
+      );
+    } else {
+      setName(node, "None", true);
+    }
     node.title = upcoming.map(function (item) {
       return whatText(item) + (item.generation ? " · " + item.generation : "");
     }).join("\n");
@@ -555,9 +621,9 @@
     setText(node.querySelector(".mline__name"), lane.machine.name);
     var what = node.querySelector(".mline__what");
     var empty = job ? "" : emptyLaneText(state, true, lane.machine);
-    setText(what, job ? whatText(job) : empty);
+    setName(what, job ? whatText(job) : empty, !job);
     // A narrow card cuts the line; the whole of it is on hover.
-    setAttr(what, "title", empty || null);
+    setAttr(what, "title", job ? whatText(job) : empty || null);
     node.title = job && job.generation ? "generation: " + job.generation : "";
     fillLane(node, job, state);
     setPill(node.querySelector(".state-pill"), state);
@@ -688,12 +754,14 @@
       node.querySelector(".lane__label"),
       lane.many ? "Processing · slot " + (lane.index + 1) : "Processing"
     );
-    setText(node.querySelector(".job__series"), (job && job.series) || HOLD);
+    var series = node.querySelector(".job__series");
+    setName(series, (job && job.series) || HOLD, !(job && job.series));
+    setAttr(series, "title", (job && job.series) || null);
     var volume = node.querySelector(".job__volume");
     var empty = job ? "" : emptyLaneText(state, false, lane.machine);
-    setText(volume, job ? job.volume || HOLD : empty);
+    setName(volume, job ? job.volume || HOLD : empty, !(job && job.volume));
     // A narrow card cuts the line; the whole of it is on hover.
-    setAttr(volume, "title", empty || null);
+    setAttr(volume, "title", (job && job.volume) || empty || null);
     setText(node.querySelector(".job__gen .badge--gen"), (job && job.generation) || "");
     var recipe = node.querySelector(".job-recipe");
     if (recipe) setText(recipe, job ? recipeText(job) : "");
@@ -777,9 +845,8 @@
   // most layers they can be reading at once), whatever the server has to
   // report this second. Between two volumes it reports nothing for their
   // layer -- a volume still starting has delivered no pages -- so a layer a
-  // machine is still holding keeps its last known line, and in the row it
-  // had. A row with nothing to say says so with a dash.
-  var speedRows = [];
+  // machine is still holding keeps its last known line. The lines come in
+  // the order the layers run. A row with nothing to say says so with a dash.
   var speedKnown = {};
 
   function renderSpeed(data) {
@@ -804,17 +871,16 @@
       lines = 0;
     }
     speedKnown = known;
-    var rows = [];
-    for (var i = 0; i < lines; i++) {
-      var had = speedRows[i];
-      rows.push(had != null && had in known ? had : null);
-    }
-    Object.keys(known).forEach(function (name) {
-      if (rows.indexOf(name) >= 0) return;
-      var free = rows.indexOf(null);
-      if (free >= 0) rows[free] = name;
+    // The lines are filled in the order the layers run (`generations`), a layer the
+    // list does not name after them; the number of lines stays.
+    var order = (data.generations || []).map(function (gen) { return gen.name || ""; });
+    var named = Object.keys(known).sort(function (a, b) {
+      var i = order.indexOf(a);
+      var j = order.indexOf(b);
+      return (i < 0 ? order.length : i) - (j < 0 ? order.length : j);
     });
-    speedRows = rows;
+    var rows = [];
+    for (var i = 0; i < lines; i++) rows.push(i < named.length ? named[i] : null);
     reconcile(
       $speedList,
       rows.map(function (name) { return name == null ? null : known[name]; }),
@@ -849,7 +915,7 @@
     setText(
       $processingHoldText,
       "No processor connected since " + clockTime(hold.since) + last +
-      ". The queue is holding until one logs in."
+      ". Processing will resume when a processor connects."
     );
     setHidden($processingHold, false);
   }
@@ -872,8 +938,16 @@
     setHidden($heldRows, lines.length === 0);
   }
 
-  // The configured generations, in the order the worker runs them.
-  function renderRunOrder(generations) {
+  // Why the generations run in the order they do (`run_order` of the status):
+  // `measured` once every model of the preset has a measured speed.
+  function runOrderWhy(why) {
+    if (why === "measured") return "by measured speed";
+    if (why === "waiting") return "as configured until every model has a measured speed, then fastest first";
+    return "as configured";
+  }
+
+  // The generations, in the order the worker runs them, and why.
+  function renderRunOrder(generations, why) {
     var names = (generations || [])
       .map(function (gen) { return gen.name || ""; })
       .filter(Boolean);
@@ -892,6 +966,7 @@
       $runOrderList.dataset.html = html;
       $runOrderList.innerHTML = html;
     }
+    setText($runOrderWhy, names.length > 1 ? "(" + runOrderWhy(why) + ")" : "");
   }
 
   // --- pending -------------------------------------------------------------
@@ -950,8 +1025,11 @@
 
   function updatePending(node, item, index) {
     setText(node.querySelector(".pending-list__position"), String(index + 1));
-    setText(node.querySelector(".pending-list__series"), item.series || "");
-    setText(node.querySelector(".pending-list__volume"), item.volume || "");
+    setName(node.querySelector(".pending-list__series"), item.series || "");
+    setName(node.querySelector(".pending-list__volume"), item.volume || "");
+    // Both may be cut in the middle: the full names on hover.
+    setAttr(node.querySelector(".pending-list__series"), "title", item.series || null);
+    setAttr(node.querySelector(".pending-list__volume"), "title", item.volume || null);
     fillGen(node.querySelector(".pending-list__gen"), item);
     var attempt = node.querySelector(".pending-list__attempt");
     setText(attempt, item.attempts ? "attempt " + (item.attempts + 1) : "");
@@ -973,10 +1051,9 @@
   }
 
   function updateCompact(node, item) {
-    setText(
-      node.querySelector(".pc__what"),
-      (item.series ? item.series + " · " : "") + (item.volume || "")
-    );
+    var what = node.querySelector(".pc__what");
+    setName(what, whatText(item));
+    setAttr(what, "title", whatText(item) || null);
     setText(node.querySelector(".pc__gen"), item.generation || "");
     updatePendingEta(node.querySelector(".pending-list__eta"), item);
   }
@@ -989,10 +1066,10 @@
     var count = typeof data.pending_count === "number" ? data.pending_count : list.length;
     var compact = level === "minimal";
     setText($pendingOcrCount, String(count));
-    setHidden($pendingOcrEmpty, list.length > 0);
+    setHidden($pendingOcrEmpty, list.length > 0 || !!data.initial_scan);
     setHidden($pendingOcrList, !list.length);
     setHidden($pendingOcrOrder, compact || !list.length);
-    setText($pendingOcrOrder, pendingOrderSentence(data.generations || []));
+    setText($pendingOcrOrder, pendingOrderSentence(data.generations || [], data.queue_order, data.run_order));
     $pendingOcrList.classList.toggle("pending-compact", compact);
     reconcile(
       $pendingOcrList,
@@ -1009,13 +1086,23 @@
   function renderQueueDone(doneAt) {
     var at = localClock(doneAt);
     setHidden($queueDone, !at);
-    setText($queueDone, at ? "everything done by " + at : "");
+    setText($queueDone, at ? "Estimated finish " + at : "");
   }
 
-  function pendingOrderSentence(generations) {
+  function pendingOrderSentence(generations, order, why) {
+    var how = why === "measured" ? "by measured speed (sorted again once one is about a tenth faster than the one just ahead)"
+      : why === "waiting" ? "in their configured order until every one has a measured speed"
+      : "in their configured order";
+    if (order === "volume") {
+      return (
+        "Next job first. Each volume usually runs on one machine, its jobs back to back" +
+        (generations.length > 1 ? " through its generations " + how : "") +
+        "; volumes start in the order their first job would come, series taking turns, each in reading order."
+      );
+    }
     return (
       "Next job first." +
-      (generations.length > 1 ? " Generations run in their configured order;" : "") +
+      (generations.length > 1 ? " Among the jobs a machine can run, generations come " + how + ";" : "") +
       " series take turns, each in reading order."
     );
   }
@@ -1056,8 +1143,8 @@
     return (
       '<li class="pending-list__item pending-list__item--failed">' +
       '<div class="failed-item__header">' +
-      '<span class="pending-list__series">' + escapeHtml(item.series || "") + "</span>" +
-      '<span class="pending-list__volume">' + escapeHtml(item.volume || "") + "</span>" +
+      nameHtml("pending-list__series", item.series || "") +
+      nameHtml("pending-list__volume", item.volume || "") +
       '<span class="pending-list__gen">' + (item.generation
         ? '<span class="badge badge--gen">' + escapeHtml(item.generation) + "</span>"
         : "") + "</span>" +
@@ -1094,8 +1181,8 @@
     return (
       '<li class="pending-list__item pending-list__item--skipped">' +
       '<div class="skipped-item__header">' +
-      '<span class="pending-list__series">' + escapeHtml(item.series || "") + "</span>" +
-      '<span class="pending-list__volume">' + escapeHtml(item.volume || "") + "</span>" +
+      nameHtml("pending-list__series", item.series || "") +
+      nameHtml("pending-list__volume", item.volume || "") +
       '<span class="badge badge--muted">' + escapeHtml(missingPagesText(item)) + "</span>" +
       "</div>" +
       '<div class="skipped-item__gens">' +
@@ -1282,10 +1369,14 @@
     return Math.min(100, value);
   }
 
+  // Safe in text AND in a quoted attribute (nameHtml's title): the quotes too.
   function escapeHtml(s) {
-    var d = document.createElement("div");
-    d.textContent = s;
-    return d.innerHTML;
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   // The backend as it is written, not as the config spells it.
@@ -1298,7 +1389,9 @@
 
   // --- one payload -------------------------------------------------------------
 
+  var initialScan = null;
   function render(data) {
+    initialScan = data.initial_scan || null;
     var newLevel = data.level || "normal";
     if (newLevel !== level) {
       // A level change re-draws from nothing: the shapes differ. It is the
@@ -1311,9 +1404,10 @@
       document.body.dataset.level = level;
     }
     setHidden($backendLine, !data.backend);
-    setText($backend, backendLabel(data.backend));
-    renderRunOrder(data.generations);
+    setText($backend, backendLabel(data.backend) + (data.backend_installing ? " (installing)" : ""));
+    renderRunOrder(data.generations, data.run_order);
     renderMachines(data);
+    live = live.filter(function (node) { return node.isConnected; });
     renderHeldRows(data.held_rows);
     renderSpeed(data);
     renderPending(data);
@@ -1342,10 +1436,10 @@
     if (etag) headers["If-None-Match"] = etag;
     // `no-store`: the browser's own cache stays out of it, so a 304 reaches
     // this code as a 304 and costs no parse and no render.
-    fetch("/queue/api/status", { headers: headers, cache: "no-store" })
+    fetch("queue/api/status", { headers: headers, cache: "no-store" })
       .then(function (r) {
         if (r.status === 401) {
-          window.location.href = "/login";
+          window.location.href = "login?next=queue";
           return null;
         }
         // The stored login no longer works (a changed password, a removed
@@ -1353,6 +1447,7 @@
         // so. Drop it, so the next poll does not send it again.
         if (r.headers.get("X-Queue-Auth") === "failed") forgetStoredLogin();
         if (r.status === 304) return null;
+        if (r.status === 503) throw new Error("unavailable");
         if (!r.ok) throw new Error("status " + r.status);
         etag = r.headers.get("ETag");
         return r.json();
@@ -1360,8 +1455,21 @@
       .then(function (data) {
         failures = 0;
         if (data) render(data);
+        var message = $("queue-message");
+        message.hidden = !initialScan;
+        if (initialScan) {
+          setText(message, initialScan.stage === "listing"
+            ? "Listing the library. OCR will start automatically once the file list is ready."
+            : "Checking for missing OCR" + (initialScan.total
+              ? " · " + initialScan.done.toLocaleString() + " of " + initialScan.total.toLocaleString() + " volumes"
+              : "…"));
+        }
       })
-      .catch(function () {
+      .catch(function (err) {
+        $("queue-message").hidden = false;
+        $("queue-message").textContent = err.message === "unavailable"
+          ? "OCR is not running. Bunko will check again automatically."
+          : "Couldn’t refresh the queue. Retrying automatically.";
         failures += 1;
       })
       .then(schedule);
@@ -1372,8 +1480,8 @@
   });
 
   function init() {
-    setInterval(tick, TICK_MS);
-    fetch("/queue/api/config")
+    setInterval(tick, TICK_MS); // interval ok: repaint only
+    fetch("queue/api/config")
       .then(function (r) { return r.json(); })
       .then(function (cfg) {
         queueConfig = cfg || queueConfig;
@@ -1381,7 +1489,7 @@
       })
       .then(function () {
         if (!queueConfig.public_access && !getSessionAuth()) {
-          window.location.href = "/login";
+          window.location.href = "login?next=queue";
           return;
         }
         poll();

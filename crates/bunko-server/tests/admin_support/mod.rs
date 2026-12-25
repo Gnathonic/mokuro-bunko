@@ -23,6 +23,7 @@ pub struct Harness {
     pub db: Arc<Database>,
     pub core: Core,
     pub app: Router,
+    _mount: Option<bunko_store::MountGuard>,
     pub config_path: PathBuf,
     pub dyndns: DynDnsService,
     pub dropped: Arc<Mutex<Vec<(String, String)>>>,
@@ -37,7 +38,11 @@ pub struct Options {
     pub updates: Option<Arc<dyn UpdateSource>>,
     pub configure: Option<Configure>,
     pub machine: Option<Arc<dyn bunko_server::machine::Machine>>,
+    /// The Storage panel's control, built over the harness's core.
+    pub storage: Option<StorageFactory>,
 }
+
+pub type StorageFactory = Box<dyn FnOnce(&Core) -> Arc<bunko_server::storage::StorageControl>>;
 
 pub struct Reply {
     pub status: StatusCode,
@@ -70,6 +75,14 @@ impl Harness {
         }
         let layout = config.storage.layout();
         layout.ensure_directories().expect("dirs");
+        // DAV resolves the library root on startup. A cloud root is a mount
+        // even before sign-in and has no corresponding directory on disk.
+        let mount = layout.cloud_library().then(|| {
+            bunko_store::mount(Arc::new(bunko_server::storage::UnconnectedStore::new(
+                layout.library(),
+                "test library",
+            )))
+        });
         let db = Arc::new(
             Database::open_with(
                 layout.database(),
@@ -89,7 +102,10 @@ impl Harness {
         let restarts = Arc::new(AtomicUsize::new(0));
         let d2 = dropped.clone();
         let r2 = restarts.clone();
+        let storage_control = opts.storage.map(|f| f(&core));
         let app = admin::router(AdminDeps {
+            dav: bunko_dav::Dav::new(&core.layout, Default::default()).unwrap(),
+            storage_control,
             core: core.clone(),
             db: db.clone(),
             ocr: opts.ocr.unwrap_or_else(|| Arc::new(NoOcr)),
@@ -105,12 +121,15 @@ impl Harness {
                 r2.fetch_add(1, Ordering::SeqCst);
             })),
             machine: opts.machine,
+            storage: None,
+            analytics: None,
         });
         Harness {
             dir,
             db,
             core,
             app,
+            _mount: mount,
             config_path,
             dyndns,
             dropped,

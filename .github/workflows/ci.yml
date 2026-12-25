@@ -6,10 +6,18 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Rust is pinned to 1.99.1 in every workflow, not `stable`. Cargo 1.100 moved build
+# scripts' output to build/<package>/<hash>/out, and ort-sys 2.0.0-rc.13 still finds
+# the target folder by counting up from there: on Windows, where ONNX Runtime is a DLL,
+# its copy of onnxruntime.dll then fails and the build stops. ort-sys rc.15 reads the
+# target folder properly; move back to `stable` together with that upgrade.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -19,35 +27,83 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
           components: rustfmt
       - run: cargo fmt --all --check
       - run: cargo fmt --check --manifest-path packaging/docker-init/Cargo.toml
 
+  # Fold v2's generated tables (bunko-core and interop/contract) match their generator
+  # and the pinned UCD 17.0.0 files.
+  fold-tables:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bunko/ucd
+          key: ucd-17.0.0
+      # The UCD files are sha256-pinned in the script (fetched once, then cached).
+      - run: python3 -I crates/bunko-core/scripts/gen_fold.py --check
+
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The full build (default features, links ONNX Runtime) and the lite build.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # xtask's `live` feature (the live runs' sign-in commands), off in the workspace build.
+      - run: cargo clippy -p xtask --all-targets --locked --features live -- -D warnings
       - run: cargo clippy -p mokuro-bunko --all-targets --locked --no-default-features -- -D warnings
+      # The full build without the restricted-licence models (`gpl-models`, `nc-models`),
+      # as `xtask dist --permissive-models` builds it.
+      - run: cargo clippy -p mokuro-bunko --all-targets --locked --no-default-features --features ocr,tray -- -D warnings
       # The ONNX Runtime GPU execution providers are not released in 0.7 but must keep compiling.
-      - run: cargo clippy -p mokuro-bunko --locked --features cuda,webgpu -- -D warnings
+      - run: cargo clippy -p mokuro-bunko --locked --features cuda -- -D warnings
       - run: cargo clippy --locked --manifest-path packaging/docker-init/Cargo.toml -- -D warnings
 
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --locked
+
+  # Bunko's window with its web view (crates/bunko-window, feature `webview`): the
+  # workspace jobs build it without one. Linux needs WebKitGTK 4.1's development files
+  # (Ubuntu 22.04, as the release builds it); WebView2 and WKWebView need nothing. The
+  # tests never open a window.
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libwebkit2gtk-4.1-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: window
+      - run: cargo clippy -p bunko-window --features webview --all-targets --locked -- -D warnings
+      - run: cargo test -p bunko-window --features webview --locked
 
   test:
     strategy:
@@ -56,27 +112,86 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
-      - name: lite build compiles and tests on every OS
-        run: cargo test -p mokuro-bunko --locked --no-default-features
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+      # The whole suite, the extra feature runs and the doc tests, as at a commit
+      # (docs/design/0.8.1-test-cycle.md). Report-only here: the time is printed, not enforced.
+      - run: cargo run --locked -p xtask -- suite --report-only --fresh
+      # The program starts, and loads ONNX Runtime, on a baseline x86-64 CPU (QEMU's
+      # qemu64 model: no SSE4, AVX, AVX2 or BMI): nothing that needs a newer CPU may run
+      # at start-up (docs/rust-port/PACKAGING.md, "ONNX Runtime on x86_64"). Against the
+      # libraries of the Ubuntu container image of the runner's own release (the same
+      # glibc this build links against, built for baseline x86-64): the runner's own
+      # libc is built for x86-64-v3.
+      - name: old-CPU start-up (QEMU -cpu qemu64)
+        if: runner.os == 'Linux'
+        run: |
+          set -eux
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user
+          readelf -n /lib/x86_64-linux-gnu/libc.so.6 | grep -i 'isa needed' || true
+          cargo build --locked -p mokuro-bunko --bin mokuro-bunko
+          QEMU_IMAGE="ubuntu:$(. /etc/os-release && echo "$VERSION_ID")" \
+            scripts/old-cpu-check.sh target/debug/mokuro-bunko
+
+  # The browser OCR package Mokuro Reader vendors (crates/bunko-web, `xtask web-pack`,
+  # a file of every release): the wasm32 build with std rebuilt without reference types
+  # (WebKit on iOS), wasm-bindgen glue from the CLI version Cargo.lock pins (installed
+  # with `cargo install --locked` into target/), SOURCE.json, bunko-web-<ver>.tar.gz.
+  # It is also the guard on build.rs, which rewrites bunko-ocr's PP-OCR reader into
+  # async at build time: a bunko-ocr change one of its edits no longer applies to fails
+  # here, naming the edit.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: web
+      - name: xtask web-pack
+        run: cargo run -p xtask --locked -- web-pack --out dist
+      - name: the package reads back (entries, digests, no reference types)
+        run: cargo run -q -p xtask --locked -- web-pack --check dist/bunko-web-*.tar.gz
+      # Synthetic models in Node: four pages to their goldens, and bad page sizes and
+      # model answers reject the promise without trapping the instance.
+      - name: the package's JavaScript boundary (Node)
+        run: |
+          set -eux
+          tar -xzf dist/bunko-web-*.tar.gz -C "$RUNNER_TEMP"
+          node --version
+          node crates/bunko-web/tests/smoke.mjs "$RUNNER_TEMP/bunko-web"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bunko-web
+          path: dist/bunko-web-*.tar.gz
+          if-no-files-found: error
 
   # The lite build as it ships: a static musl binary packaged by xtask, then the
   # release tooling end to end (manifest, sign, verify, install.sh) with a throwaway key.
   lite-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
           targets: x86_64-unknown-linux-musl
-      - uses: mlugg/setup-zig@v2
-      - uses: taiki-e/install-action@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-zigbuild
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: xtask dist (runs `--version` on the packaged binary)
         run: cargo run -p xtask --locked -- dist --locked --zig --target x86_64-unknown-linux-musl --flavor lite --out dist
       - name: static, and runs from the archive
@@ -111,6 +226,21 @@ jobs:
           "$RUNNER_TEMP/inst/bin/mokuro-bunko" --version
           # A wrong key is refused.
           if MOKURO_BUNKO_BASE_URL=http://127.0.0.1:18731 sh scripts/install.sh --dry-run; then exit 1; fi
+          # On a Mac (uname and sysctl stood in for; this release has no Mac build): an
+          # Intel one is told so, a shell under Rosetta counts as Apple silicon.
+          mkdir "$RUNNER_TEMP/mac"
+          printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; *) echo x86_64 ;; esac\n' > "$RUNNER_TEMP/mac/uname"
+          on_mac() { # what the sysctl does
+            printf '#!/bin/sh\n%s\n' "$1" > "$RUNNER_TEMP/mac/sysctl"
+            chmod +x "$RUNNER_TEMP/mac/uname" "$RUNNER_TEMP/mac/sysctl"
+            if PATH="$RUNNER_TEMP/mac:$PATH" MOKURO_BUNKO_BASE_URL=http://127.0.0.1:18731 \
+              MOKURO_BUNKO_PUBLIC_KEY="$CI_PUBLIC_KEY" sh scripts/install.sh --dry-run > "$RUNNER_TEMP/mac/out" 2>&1; then exit 1; fi
+            cat "$RUNNER_TEMP/mac/out"
+          }
+          on_mac 'exit 1'
+          grep -q 'no build for Intel Macs' "$RUNNER_TEMP/mac/out"
+          on_mac 'echo 1'
+          grep -q 'build for aarch64-apple-darwin' "$RUNNER_TEMP/mac/out"
       - name: licence audit (fails on copyleft)
         run: |
           set -eux
@@ -128,7 +258,7 @@ jobs:
       CARGO_HOME: /github/home/.cargo
       RUSTUP_HOME: /github/home/.rustup
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: xtask torch-pack --variant cpu (manylinux_2_28)
         run: OUT=dist packaging/manylinux/build.sh cpu
       - name: install-ocr --from dist
@@ -142,13 +272,44 @@ jobs:
             --from dist --dir "$RUNNER_TEMP/backends" --no-models
           test -f "$RUNNER_TEMP/backends/torch-cpu-2.13.0/pack.json"
           test -f "$RUNNER_TEMP/backends/torch-cpu-2.13.0/libbunko_torch.so"
+          nm -D "$RUNNER_TEMP/backends/torch-cpu-2.13.0/libbunko_torch.so" | grep -q ' T bt_live_objects$'
+      # Loads a small compiled package 40 times: no live object in the shim's count, no
+      # reference to its weights and a flat C heap (which has to have been read here).
+      # AOTInductor leaves a tensor object per weight and load behind, which our shim
+      # deletes (only from packages of torch 2.13 and 2.14). A bind that fails half way leaves
+      # the count unknown; the copy streams.
+      - name: loading engines leaks no weight handles
+        run: |
+          set -eux
+          export PATH="$CARGO_HOME/bin:$PATH"
+          libtorch="$PWD/$(ls -d target/torch-pack-cache/work-cpu-*/libtorch)"
+          pkg="$RUNNER_TEMP/hayai-nova_fp32_linux-cpu-x86_64-v3_step.pt2"
+          curl -sSfL --retry 3 -o "$pkg" \
+            "https://github.com/Gnathonic/mokuro-bunko/releases/download/torch-models-v1/${pkg##*/}"
+          echo "1e1b448b61492171339f834e9f02a46565f9c07c063af6c79b55de286ecb9134  $pkg" | sha256sum -c
+          python3 -I -m zipfile -e "$pkg" "$RUNNER_TEMP/package"
+          LIBTORCH="$libtorch" LD_LIBRARY_PATH="$libtorch/lib" MOKURO_AOTI_CPU_PACKAGE="$RUNNER_TEMP/package/step" \
+            cargo test -p bunko-torch --locked --features libtorch --lib -- --include-ignored --show-output \
+            package::tests::dropped_packages_keep_no_reference_to_their_weights \
+            package::tests::a_bind_that_fails_in_the_library_leaves_the_count_unknown \
+            package::tests::handles_are_taken_over_only_from_a_torch_that_leaves_them copies:: \
+            > "$RUNNER_TEMP/leak.txt" 2>&1 || { cat "$RUNNER_TEMP/leak.txt"; exit 1; }
+          cat "$RUNNER_TEMP/leak.txt"
+          grep -q "5 passed" "$RUNNER_TEMP/leak.txt"
+          grep -q "bytes a load" "$RUNNER_TEMP/leak.txt"
+      # They read the C heap too, and link on this glibc.
+      - name: the loader's tests link and pass here
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=$PWD/target/glibc_compat.o"
+          cargo test -p bunko-engines --locked --test torch_loader
 
   scripts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
-        run: shellcheck scripts/install.sh scripts/release-links.sh deploy/docker/entrypoint.sh
+        run: shellcheck scripts/install.sh scripts/release-links.sh scripts/old-cpu-check.sh deploy/docker/entrypoint.sh
       - name: PowerShell scripts parse
         shell: pwsh
         run: |
@@ -170,10 +331,10 @@ jobs:
   docker-lite:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build the lite image from source
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: deploy/docker/Dockerfile.lite

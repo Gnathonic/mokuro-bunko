@@ -89,6 +89,8 @@ fn start_locked(opts: &StartOptions) -> Result<Running, String> {
         flavor: crate::FLAVOR,
         local: None,
         machine: None,
+        bcrypt_cost: None,
+        library_policy: None,
     };
     let services = {
         let _guard = runtime.enter();
@@ -224,7 +226,7 @@ mod tests {
         // First run: the root sends the WebView (Accept: text/html) to the setup wizard.
         let root = get(port, "/");
         assert!(
-            root.starts_with("HTTP/1.1 302") && root.contains("/setup"),
+            root.starts_with("HTTP/1.1 302") && root.contains("location: setup\r\n"),
             "{}",
             &root[..root.len().min(300)]
         );

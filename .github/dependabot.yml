@@ -33,6 +33,11 @@ updates:
       # API, and the Android build is opt-in.
       - dependency-name: jni
         update-types: ["version-update:semver-major"]
+      # Pinned exactly in bunko-core: its NFD/NFC is the Unicode version of the
+      # one name fold (fold v2, UCD 17.0.0), shared with Mokuro Reader through
+      # interop/contract/fold-table.json. A newer UCD (0.1.26 is Unicode 18) is a
+      # new sidecar names rule, regenerated and landed in both repos at once.
+      - dependency-name: unicode-normalization
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
@@ -45,8 +50,10 @@ updates:
     cooldown:
       default-days: 7
     ignore:
-      # The msrv job pins this action's ref to the workspace rust-version
-      # (the ref is the toolchain), so it moves with Cargo.toml, not by bot.
+      # Pinned to a commit of its master branch; the toolchain is the step's
+      # `toolchain` input (`stable`, or the workspace rust-version in the msrv
+      # job, which moves with Cargo.toml). The action has no releases to follow,
+      # so the pin is moved by hand.
       - dependency-name: dtolnay/rust-toolchain
     groups:
       actions:

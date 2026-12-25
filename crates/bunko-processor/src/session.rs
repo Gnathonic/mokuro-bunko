@@ -39,7 +39,7 @@ use bunko_proto::{
 };
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::bench::{BenchAbort, BenchConfig, BenchRun};
@@ -58,7 +58,9 @@ const QUIET_WAIT: Duration = Duration::from_secs(60);
 /// A volume_done whose sidecar did not reach the library becomes this failure.
 pub const SIDECAR_NOT_SENT: &str = "the finished sidecar could not be sent from the processor";
 /// What an install in progress says in a `fatal` to a benchmark it refuses.
-const INSTALLING: &str = "this processor is still installing its OCR backend";
+pub(crate) const INSTALLING: &str = "this processor is still installing its OCR backend";
+/// What a processor whose OCR does not start says to a benchmark it refuses.
+pub(crate) const NO_OCR: &str = "this processor's OCR does not start";
 
 /// The background OCR install a hub watches (None: none, or not this kind of hub).
 pub type InstallWatch = tokio::sync::watch::Receiver<Option<OcrInstall>>;
@@ -81,8 +83,86 @@ pub fn availability_for(
     }
 }
 
+/// The `availability` as it was last told, so that it is told again only when it
+/// changed.
+#[derive(Default)]
+pub(crate) struct Announced {
+    last: Option<Availability>,
+    at: Option<Instant>,
+}
+
+impl Announced {
+    /// `last` was told already (a registration carries it).
+    pub(crate) fn of(last: Option<Availability>) -> Announced {
+        Announced { last, at: None }
+    }
+
+    /// The event that tells `now` (None: available), unless it was just told: an
+    /// install's progress at most every second unless `force`, any other change at once.
+    pub(crate) fn tell(&mut self, now: Option<Availability>, force: bool) -> Option<Event> {
+        let kind = |a: &Option<Availability>| {
+            a.as_ref().map(|a| {
+                (
+                    a.paused,
+                    a.reason.clone(),
+                    a.until.clone(),
+                    a.install
+                        .as_ref()
+                        .map(|i| (i.state.clone(), i.stage.clone())),
+                )
+            })
+        };
+        if self.last == now {
+            return None;
+        }
+        let same_kind = kind(&self.last) == kind(&now);
+        if same_kind
+            && !force
+            && self
+                .at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.last = now.clone();
+        self.at = Some(Instant::now());
+        Some(Event::Availability(now.unwrap_or_default()))
+    }
+}
+
 /// What a pause says in a `fatal` to a benchmark it refuses.
-const PAUSED: &str = "this processor is paused by its owner";
+pub(crate) const PAUSED: &str = "this processor is paused by its owner";
+
+/// What a benchmark refused for `reason`'s pause is told.
+pub(crate) fn paused_text(reason: &str) -> &'static str {
+    match reason {
+        Availability::REPLACING => Availability::REPLACING_REFUSAL,
+        _ => PAUSED,
+    }
+}
+
+/// What a hub obeys and reports into: the owner's pause (GUI.md §3) and the activity
+/// the local status is built from. Taken from a control API ([`HubControl::from_control`])
+/// or handed over bare: the OCR worker process gets its pause from the server over its
+/// pipe and keeps no activity (the server taps the same ops and events), so it opens no
+/// control API and writes nothing under storage.
+#[derive(Clone, Default)]
+pub struct HubControl {
+    /// The pause in force, and every change of it.
+    pub pause: Option<watch::Receiver<Option<PauseState>>>,
+    /// Fed every op the hub accepts and every event it says.
+    pub activity: Option<Arc<Activity>>,
+}
+
+impl HubControl {
+    /// The pause and activity of a control API (none without one).
+    pub fn from_control(control: Option<&Control>) -> HubControl {
+        HubControl {
+            pause: control.and_then(|c| c.pause_ctl()).map(|p| p.subscribe()),
+            activity: control.and_then(|c| c.activity().cloned()),
+        }
+    }
+}
 
 /// The event channel to the library, with the control API's activity tap: every event
 /// that actually goes out is also what the local status is built from.
@@ -93,11 +173,8 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    pub(crate) fn new(tx: mpsc::UnboundedSender<Event>, control: Option<&Control>) -> Outbox {
-        Outbox {
-            tx,
-            activity: control.and_then(|c| c.activity().cloned()),
-        }
+    pub(crate) fn new(tx: mpsc::UnboundedSender<Event>, activity: Option<Arc<Activity>>) -> Outbox {
+        Outbox { tx, activity }
     }
 
     fn send(&self, event: Event) {
@@ -112,7 +189,7 @@ impl Outbox {
 
 /// The archive a volume runs on, held until its terminal event.
 pub(crate) enum ArchiveHandle {
-    Fetched(FetchedArchive),
+    Fetched(Box<FetchedArchive>),
     Local(PathBuf),
 }
 
@@ -121,6 +198,15 @@ impl ArchiveHandle {
         match self {
             ArchiveHandle::Fetched(f) => f.path(),
             ArchiveHandle::Local(p) => p,
+        }
+    }
+
+    /// The claim is over: a fetched copy the library asked to keep waits in the spool
+    /// for the volume's next job when the run `completed`; anything else is released.
+    fn finish(self, completed: bool) {
+        match self {
+            ArchiveHandle::Fetched(f) => (*f).finish(completed),
+            ArchiveHandle::Local(_) => {}
         }
     }
 }
@@ -209,15 +295,40 @@ impl Link {
                     .collect::<Vec<_>>()
                     .join("/");
                 let label = format!("{} {}", op.claim, where_);
-                let fetched = remote
+                let keep = || {
+                    op.keep_archive
+                        .then(|| (remote.fetcher.spool(), op.archive.clone()))
+                };
+                // The library takes work by volume: it names the archives it still
+                // runs here, and the copy kept from the volume's earlier job serves
+                // this one while it is still the library's file.
+                if let Some(wanted) = &op.kept_archives {
+                    remote.fetcher.spool().retain_kept(wanted);
+                }
+                if let Some(mut kept) =
+                    remote
+                        .fetcher
+                        .take_kept(&op.archive, op.size, op.etag.as_deref())
+                {
+                    tracing::info!("{label}: using the copy kept from the volume's earlier job");
+                    kept.keep = keep();
+                    let note = kept.damaged_note();
+                    return Ok(Delivered {
+                        ready: Some(kept.reused_summary()),
+                        damaged_note: note,
+                        archive: ArchiveHandle::Fetched(Box::new(kept)),
+                    });
+                }
+                let mut fetched = remote
                     .fetcher
                     .fetch(&op.archive, op.size, cancel, Some(&progress), &label)
                     .await?;
+                fetched.keep = keep();
                 let note = fetched.damaged_note();
                 Ok(Delivered {
                     ready: Some(fetched.summary()),
                     damaged_note: note,
-                    archive: ArchiveHandle::Fetched(fetched),
+                    archive: ArchiveHandle::Fetched(Box::new(fetched)),
                 })
             }
             Link::Local(_) => {
@@ -348,40 +459,32 @@ pub(crate) struct Hub {
     sessions: Sessions,
     benches: Mutex<HashMap<String, BenchHandle>>,
     bench_config: BenchConfig,
-    control: Option<Control>,
+    control: HubControl,
     /// The pause in force (GUI.md §3), as this hub last applied it. Held while the
     /// pause is applied, so an op handled meanwhile sees it complete.
-    paused: Mutex<Option<PauseMode>>,
+    paused: Mutex<Option<PauseState>>,
     /// Ends the pause watcher with the hub.
     watcher: CancellationToken,
-    /// Draining for an automatic update: paused after the running volumes whatever the
-    /// owner's pause says (only a `now` pause goes further).
-    draining: std::sync::atomic::AtomicBool,
-    /// The background OCR install: while it runs, no work is taken.
-    install: Option<InstallWatch>,
-    /// The pause's own `availability` as last applied (None: not paused).
-    pause_said: Mutex<Option<Availability>>,
-    /// The last `availability` told, and when.
-    announced: Mutex<(Option<Availability>, Option<Instant>)>,
+    /// The last `availability` told.
+    announced: Mutex<Announced>,
 }
 
 impl Hub {
-    /// With a `control`, the hub reports into its activity and obeys its pause: a
-    /// pause in force is announced (`availability`) before anything else is said.
-    /// Must be called inside a tokio runtime.
+    /// The hub reports into `control`'s activity and obeys its pause: a pause in force
+    /// is announced (`availability`) before anything else is said. Must be called
+    /// inside a tokio runtime.
     pub(crate) fn new(
         pipeline: Arc<dyn PagePipeline>,
         link: Link,
         tx: mpsc::UnboundedSender<Event>,
         leaving: Arc<AtomicBool>,
         bench_config: BenchConfig,
-        control: Option<Control>,
-        install: Option<InstallWatch>,
+        control: HubControl,
     ) -> Arc<Hub> {
         let hub = Arc::new(Hub {
             pipeline,
             link: Arc::new(link),
-            tx: Outbox::new(tx, control.as_ref()),
+            tx: Outbox::new(tx, control.activity.clone()),
             leaving,
             sessions: Arc::default(),
             benches: Mutex::new(HashMap::new()),
@@ -389,97 +492,28 @@ impl Hub {
             control,
             paused: Mutex::new(None),
             watcher: CancellationToken::new(),
-            draining: std::sync::atomic::AtomicBool::new(false),
-            install,
-            pause_said: Mutex::new(None),
-            announced: Mutex::new((None, None)),
+            announced: Mutex::default(),
         });
         hub.watch_pause();
-        hub.watch_install();
         hub
     }
 
-    /// The OCR backend install, while it runs.
-    fn installing(&self) -> Option<OcrInstall> {
-        self.install
-            .as_ref()
-            .and_then(|rx| rx.borrow().clone())
-            .filter(|i| i.running())
+    /// Tell the library the pause now in force, unless that was the last thing told.
+    fn announce(&self, state: Option<&PauseState>) {
+        let told = self
+            .announced
+            .lock()
+            .tell(state.map(|s| s.availability()), true);
+        if let Some(event) = told {
+            self.say(event);
+        }
     }
 
-    /// Tell the library the availability now in force, unless it was just said (an
-    /// install's progress at most every second; any other change at once).
-    pub(crate) fn announce(&self, force: bool) {
-        let install = self.installing();
-        let pause = self.pause_said.lock().clone();
-        let now = availability_for(pause, install.as_ref());
-        let mut last = self.announced.lock();
-        let key = |a: &Option<Availability>| {
-            a.as_ref().map(|a| {
-                (
-                    a.paused,
-                    a.reason.clone(),
-                    a.until.clone(),
-                    a.install
-                        .as_ref()
-                        .map(|i| (i.state.clone(), i.stage.clone())),
-                )
-            })
-        };
-        if last.0 == now {
-            return;
-        }
-        let same_kind = key(&last.0) == key(&now);
-        if same_kind && !force && last.1.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-            return;
-        }
-        if last.0.is_none() && now.is_none() {
-            return;
-        }
-        *last = (now.clone(), Some(Instant::now()));
-        drop(last);
-        self.say(Event::Availability(now.unwrap_or_default()));
-    }
-
-    /// Follow the background OCR install: "installing" (with its progress) while it
-    /// runs. Its end is not said here: a finished install re-registers (the caller
-    /// ends the connection), a failed one says the processor is available again.
-    fn watch_install(self: &Arc<Self>) {
-        let Some(mut rx) = self.install.clone() else {
-            return;
-        };
-        let installing = rx.borrow_and_update().as_ref().is_some_and(|i| i.running());
-        if installing {
-            self.announce(true);
-        }
-        let weak = Arc::downgrade(self);
-        let stop = self.watcher.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => return,
-                    changed = rx.changed() => if changed.is_err() { return },
-                }
-                let state = rx.borrow_and_update().clone();
-                let Some(hub) = weak.upgrade() else { return };
-                if hub.leaving.load(Ordering::SeqCst) {
-                    return;
-                }
-                match state.as_ref().map(|i| i.state.as_str()) {
-                    Some(OcrInstall::DONE) => continue,
-                    Some(OcrInstall::FAILED) | None => hub.announce(true),
-                    _ => hub.announce(false),
-                }
-            }
-        });
-    }
-
-    /// Apply the control's pause now and on every change, until the hub leaves.
+    /// Apply the owner's pause now and on every change, until the hub leaves.
     fn watch_pause(self: &Arc<Self>) {
-        let Some(ctl) = self.control.as_ref().and_then(|c| c.pause_ctl()) else {
+        let Some(mut rx) = self.control.pause.clone() else {
             return;
         };
-        let mut rx = ctl.subscribe();
         let initial = rx.borrow_and_update().clone();
         if let Some(state) = &initial {
             self.apply_pause(Some(state));
@@ -497,15 +531,19 @@ impl Hub {
                 if hub.leaving.load(Ordering::SeqCst) {
                     return;
                 }
-                if hub.draining.load(Ordering::SeqCst)
-                    && state.as_ref().map(|s| s.mode) != Some(PauseMode::Now)
-                {
-                    // The update's drain stays; the owner's pause applies after it.
-                    continue;
-                }
-                hub.apply_pause(state.as_ref());
+                hub.owner_paused(state.as_ref());
             }
         });
+    }
+
+    /// The owner's pause changed (to `state`; None: lifted). Applied now, in order with
+    /// the ops handled before and after it: how the OCR worker applies the pause frames
+    /// its server sends between ops.
+    pub(crate) fn owner_paused(&self, state: Option<&PauseState>) {
+        if self.leaving.load(Ordering::SeqCst) {
+            return;
+        }
+        self.apply_pause(state);
     }
 
     /// A pause began, changed or ended (GUI.md §3):
@@ -517,17 +555,15 @@ impl Hub {
     ///   abandoned (each session says only its `exit`).
     fn apply_pause(&self, state: Option<&PauseState>) {
         let mut paused = self.paused.lock();
-        let before = *paused;
-        *paused = state.map(|s| s.mode);
-        *self.pause_said.lock() = state.map(|s| s.availability());
+        let before = std::mem::replace(&mut *paused, state.cloned()).map(|p| p.mode);
         let Some(state) = state else {
             if before.is_some() {
                 tracing::info!("Resumed: taking work again");
-                self.announce(true);
+                self.announce(None);
             }
             return;
         };
-        self.announce(true);
+        self.announce(Some(state));
         if before == Some(PauseMode::Now) {
             return;
         }
@@ -556,69 +592,6 @@ impl Hub {
                 bench.cancel.cancel();
             }
         }
-    }
-
-    pub(crate) fn session_count(&self) -> usize {
-        self.sessions.lock().len()
-    }
-
-    /// Drain for an automatic update (after-volume semantics, announced as a pause with
-    /// reason `update`): no new work; the volumes the runner started finish and upload,
-    /// the others go back to the library at once.
-    pub(crate) fn drain_for_update(&self) {
-        if self.draining.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let state = PauseState {
-            mode: PauseMode::AfterVolume,
-            until: None,
-            reason: "update".into(),
-            since: chrono::Utc::now(),
-        };
-        // An owner's `now` pause already in force stays as it is.
-        if *self.paused.lock() != Some(PauseMode::Now) {
-            self.apply_pause(Some(&state));
-        }
-    }
-
-    /// The update is not happening (it failed): back to the owner's pause, or to work.
-    pub(crate) fn end_drain(&self) {
-        if !self.draining.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        let owner = self
-            .control
-            .as_ref()
-            .and_then(|c| c.pause_ctl())
-            .and_then(|p| p.current());
-        match owner {
-            Some(state) => self.apply_pause(Some(&state)),
-            None => self.apply_pause(None),
-        }
-    }
-
-    /// Say `event` to the library (nothing while leaving).
-    pub(crate) fn tell(&self, event: Event) {
-        self.say(event);
-    }
-
-    /// Volumes still running here (claims not given back) and benchmarks: what an
-    /// update waits for.
-    pub(crate) fn in_flight(&self) -> usize {
-        let sessions: usize = self
-            .sessions
-            .lock()
-            .values()
-            .map(|s| {
-                let book = s.book.lock();
-                book.outstanding
-                    .iter()
-                    .filter(|c| !book.released.contains(*c))
-                    .count()
-                    + s.finishing.load(Ordering::SeqCst)
-            })
-            .sum();
-        sessions + self.benches.lock().len()
     }
 
     fn say(&self, event: Event) {
@@ -658,44 +631,42 @@ impl Hub {
         // straight back; the library blames nobody for it. The lock is held through
         // the op, so a pause applied meanwhile never misses a claim being offered.
         let paused = self.paused.lock();
-        {
-            let installing = paused.is_none() && self.installing().is_some();
-            if paused.is_some() || installing {
-                let why = if installing { "installing" } else { "paused" };
-                match &op {
-                    Op::Volume(v) => {
-                        tracing::info!("volume {}: {why}, giving it back", v.claim);
-                        self.say(Event::Released {
-                            claims: vec![v.claim.clone()],
-                        });
-                        return;
-                    }
-                    Op::OpenSession { sid, .. } => {
-                        tracing::info!("session {sid}: {why}, not opening it");
-                        self.say(Event::Exit {
-                            sid: sid.clone(),
-                            returncode: None,
-                        });
-                        return;
-                    }
-                    Op::Bench(b) => {
-                        tracing::info!("benchmark {}: {why}, not running it", b.bid);
-                        self.say(Event::Fatal {
-                            sid: b.bid.clone(),
-                            error: if installing { INSTALLING } else { PAUSED }.to_string(),
-                        });
-                        self.say(Event::Exit {
-                            sid: b.bid.clone(),
-                            returncode: None,
-                        });
-                        return;
-                    }
-                    _ => {}
+        if let Some(pause) = &*paused {
+            match &op {
+                Op::Volume(v) => {
+                    tracing::info!("volume {}: paused, giving it back", v.claim);
+                    self.say(Event::Released {
+                        claims: vec![v.claim.clone()],
+                    });
+                    return;
                 }
+                Op::OpenSession { sid, .. } => {
+                    tracing::info!("session {sid}: paused, not opening it");
+                    self.say(Event::Exit {
+                        sid: sid.clone(),
+                        returncode: None,
+                        unfinished: Some(Vec::new()),
+                    });
+                    return;
+                }
+                Op::Bench(b) => {
+                    tracing::info!("benchmark {}: paused, not running it", b.bid);
+                    self.say(Event::Fatal {
+                        sid: b.bid.clone(),
+                        error: paused_text(&pause.reason).to_string(),
+                    });
+                    self.say(Event::Exit {
+                        sid: b.bid.clone(),
+                        returncode: None,
+                        unfinished: None,
+                    });
+                    return;
+                }
+                _ => {}
             }
         }
         let _paused = paused;
-        if let Some(a) = self.control.as_ref().and_then(|c| c.activity()) {
+        if let Some(a) = &self.control.activity {
             a.op(&op);
         }
         match op {
@@ -826,6 +797,7 @@ impl Hub {
             hub.say(Event::Exit {
                 sid: op.bid.clone(),
                 returncode,
+                unfinished: None,
             });
             hub.benches.lock().remove(&op.bid);
             finished.cancel();
@@ -929,6 +901,7 @@ impl Hub {
             tx: self.tx.clone(),
             leaving: self.leaving.clone(),
             quiet: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             stopping: CancellationToken::new(),
             abandon: CancellationToken::new(),
             intake: Mutex::new(Intake {
@@ -938,7 +911,6 @@ impl Hub {
             }),
             book: Mutex::new(Book::default()),
             finished: CancellationToken::new(),
-            finishing: std::sync::atomic::AtomicUsize::new(0),
         });
         self.sessions.lock().insert(sid.clone(), session.clone());
         tracing::info!(
@@ -981,7 +953,7 @@ impl Hub {
         self.leaving.store(true, Ordering::SeqCst);
         self.watcher.cancel();
         // The library takes back whatever this link held: nothing is in flight here.
-        if let Some(a) = self.control.as_ref().and_then(|c| c.activity()) {
+        if let Some(a) = &self.control.activity {
             a.clear();
         }
         let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
@@ -1023,6 +995,8 @@ struct Book {
     seen: HashSet<String>,
     /// Claims whose archive was proven damaged at the library, and the note.
     damaged: HashMap<String, String>,
+    /// Claims handed to the runner: it finishes them, or answers for them.
+    fed: HashSet<String>,
     /// Claims a runner worker has taken (a pause after the volume lets them finish).
     started: HashSet<String>,
     /// Claims a pause gave back (`released`): never run, never reported again.
@@ -1046,6 +1020,8 @@ pub(crate) struct Session {
     leaving: Arc<AtomicBool>,
     /// Cancelled: nothing more is said but `exit`.
     quiet: AtomicBool,
+    /// Its models are loaded.
+    ready: AtomicBool,
     /// No more volumes: the feeder drops its queue and downloads are cut.
     stopping: CancellationToken,
     /// The pipeline drops what it is doing.
@@ -1053,18 +1029,6 @@ pub(crate) struct Session {
     intake: Mutex<Intake>,
     book: Mutex<Book>,
     finished: CancellationToken,
-    /// Volumes past the runner whose sidecar upload and terminal event are still under
-    /// way (their claim is already settled): an update waits for them too.
-    finishing: std::sync::atomic::AtomicUsize,
-}
-
-/// Counts a volume in [`Session::finishing`] until dropped.
-struct Finishing<'a>(&'a std::sync::atomic::AtomicUsize);
-
-impl Drop for Finishing<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 impl Session {
@@ -1159,11 +1123,29 @@ impl Session {
         intake.volumes = None;
     }
 
-    /// `close_session`: finish the accepted volumes, abandon the downloads, exit.
+    /// `close_session`: finish what the runner has, abandon the downloads, exit (which
+    /// does not name what the runner never had: [`Self::unfinished`]).
     fn close(&self) {
         tracing::info!("session {}: closing", self.sid);
         self.stopping.cancel();
         self.close_intake();
+    }
+
+    /// What the runner had and did not finish, for the session's `exit` (None: it never
+    /// got ready, and answers for all the session was given).
+    fn unfinished(&self) -> Option<Vec<String>> {
+        if !self.ready.load(Ordering::SeqCst) {
+            return None;
+        }
+        let book = self.book.lock();
+        let mut claims: Vec<String> = book
+            .outstanding
+            .iter()
+            .filter(|c| !book.released.contains(*c) && book.fed.contains(*c))
+            .cloned()
+            .collect();
+        claims.sort();
+        Some(claims)
     }
 
     /// `cancel` (or the processor leaving): stop everything, say nothing but `exit`.
@@ -1178,6 +1160,7 @@ impl Session {
         let mut book = self.book.lock();
         book.outstanding.remove(claim);
         book.damaged.remove(claim);
+        book.fed.remove(claim);
         book.started.remove(claim);
         book.released.remove(claim);
         book.cancels.remove(claim);
@@ -1189,7 +1172,7 @@ impl Session {
         let released = self.is_released(claim);
         self.settle(claim);
         if released {
-            tracing::info!("volume {claim}: given back by the pause");
+            tracing::info!("volume {claim}: given back already");
             return;
         }
         if self.stopping.is_cancelled() || !self.talking() {
@@ -1227,7 +1210,7 @@ impl Session {
             sidecar_name: sidecar_name.clone(),
         };
         if self.is_released(&claim) {
-            tracing::info!("volume {claim}: never fed: the pause gave it back");
+            tracing::info!("volume {claim}: never fed: it was given back");
             self.settle(&claim);
             return;
         }
@@ -1260,6 +1243,7 @@ impl Session {
             // or `CON.mokuro`. The name goes with the upload, never onto this disk.
             out: claim_dir.join(bunko_proto::RESULT_FILE),
         };
+        self.book.lock().fed.insert(claim.clone());
         if jobs.send(job).is_ok() {
             intake.next_seq += 1;
         } else {
@@ -1486,6 +1470,7 @@ impl RunnerCtx {
                 session.stopping.cancel();
                 session.close_intake();
                 while jobs.try_recv().is_ok() {}
+                session_ended(pipeline.as_ref());
                 let _ = reports.send(Msg::Fatal(error));
                 let _ = reports.send(Msg::Exit(Some(1)));
                 return;
@@ -1494,9 +1479,12 @@ impl RunnerCtx {
         if session.abandon.is_cancelled() {
             session.close_intake();
             while jobs.try_recv().is_ok() {}
+            drop(runner);
+            session_ended(pipeline.as_ref());
             let _ = reports.send(Msg::Exit(None));
             return;
         }
+        session.ready.store(true, Ordering::SeqCst);
         let startup_seconds = (opened_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let _ = reports.send(Msg::Ready {
             info: runner.ready(),
@@ -1540,13 +1528,19 @@ impl RunnerCtx {
             let _ = handle.join();
         }
         let fatal = shared.fatal.lock().take();
+        // That it cannot go on is said at once, not after the models are gone (a driver
+        // may take its time, or hang): nothing more is meant for it.
+        let failed = fatal.is_some();
+        if let Some(error) = fatal {
+            let _ = reports.send(Msg::Fatal(error));
+        }
         // The session's models (and its stage threads) go before it says it ended:
         // whoever waits for the end -- the processor leaving, the server stopping before
         // the process exits -- finds them freed, not freed under the exit.
         drop(shared);
         drop(runner);
-        if let Some(error) = fatal {
-            let _ = reports.send(Msg::Fatal(error));
+        session_ended(pipeline.as_ref());
+        if failed {
             let _ = reports.send(Msg::Exit(Some(1)));
         } else if session.abandon.is_cancelled() {
             let _ = reports.send(Msg::Exit(None));
@@ -1554,6 +1548,14 @@ impl RunnerCtx {
             tracing::info!("session {}: closed", session.sid);
             let _ = reports.send(Msg::Exit(Some(0)));
         }
+    }
+}
+
+/// Tell the engine a session's models are gone (a panic in it costs nothing: the
+/// session still says its `exit`).
+fn session_ended(pipeline: &dyn PagePipeline) {
+    if std::panic::catch_unwind(AssertUnwindSafe(|| pipeline.session_ended())).is_err() {
+        tracing::warn!("the OCR engine panicked tidying up after a session");
     }
 }
 
@@ -1608,7 +1610,7 @@ fn work(shared: &Shared) {
             other_cpu: None,
         };
         if released {
-            drop(job.archive);
+            job.archive.finish(false);
             let _ = shared.reports.send(Msg::Terminal(Box::new(terminal)));
             continue;
         }
@@ -1633,7 +1635,7 @@ fn work(shared: &Shared) {
                     });
                 }
             }
-            PageProgress::Page { done, total } => {
+            PageProgress::Page { done, total } | PageProgress::PageFailed { done, total } => {
                 if !started.swap(true, Ordering::SeqCst) {
                     let _ = shared.reports.send(Msg::Started {
                         claim: claim.clone(),
@@ -1664,9 +1666,24 @@ fn work(shared: &Shared) {
             )))
         });
         // The archive goes back BEFORE the terminal event: the library's top-up that
-        // event triggers must never find three archives held here.
-        drop(job.archive);
+        // event triggers must never find three archives held here. A copy the library
+        // asked to keep waits in the spool, and gives way to any new download that
+        // needs its room; only a run that completed keeps it (a cancelled one may be
+        // a session the leaving connection abandoned, whose copies it already let go).
+        let completed = result.is_ok() && !shared.run_cancel.is_cancelled();
+        job.archive.finish(completed);
         let result = match result {
+            // The session was stopped on purpose (cancelled, or the processor leaving):
+            // the runner may report the volume it cut short as a stopped pipeline. That
+            // is the stop, not a broken session (no `fatal`, no `exit 1`, no ERROR). A
+            // session not abandoned keeps every failure.
+            Err(RunError::Fatal(error)) if shared.session.abandon.is_cancelled() => {
+                tracing::info!(
+                    "session {}: volume {claim} stopped with the session ({error})",
+                    shared.session.sid
+                );
+                Err(RunError::Cancelled)
+            }
             Err(RunError::Fatal(error)) => {
                 tracing::error!(
                     "session {}: the pipeline failed: {error}",
@@ -1803,17 +1820,17 @@ async fn report(
 async fn end_session(session: &Session, link: &Link, sessions: &Sessions, returncode: Option<i32>) {
     session.close_intake();
     session.stopping.cancel();
+    let unfinished = session.unfinished();
     sessions.lock().remove(&session.sid);
     link.finish_session(&session.sid).await;
     session.say(Event::Exit {
         sid: session.sid.clone(),
         returncode,
+        unfinished,
     });
 }
 
 async fn finish_volume(session: &Session, link: &Link, terminal: Terminal, seconds: f64) {
-    session.finishing.fetch_add(1, Ordering::SeqCst);
-    let _finishing = Finishing(&session.finishing);
     let sid = session.sid.clone();
     let claim = terminal.claim.clone();
     let note = session.book.lock().damaged.get(&claim).cloned();
@@ -1895,7 +1912,50 @@ mod tests {
             volume_uuid: None,
             size: None,
             etag: None,
+            keep_archive: false,
+            kept_archives: None,
         }
+    }
+
+    /// Only what the runner was handed may be blamed for the session's end: not a volume
+    /// whose download is still being let go of, nor one a pause gave back.
+    #[test]
+    fn an_exit_names_what_the_runner_was_handed() {
+        let (tx, _events) = mpsc::unbounded_channel();
+        let session = Session {
+            sid: "s".into(),
+            tx: Outbox::new(tx, None),
+            leaving: Arc::default(),
+            quiet: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            stopping: CancellationToken::new(),
+            abandon: CancellationToken::new(),
+            intake: Mutex::new(Intake {
+                runner: None,
+                volumes: None,
+                next_seq: 0,
+            }),
+            book: Mutex::new(Book::default()),
+            finished: CancellationToken::new(),
+        };
+        {
+            let mut book = session.book.lock();
+            for claim in ["reading", "waiting", "downloading", "given back"] {
+                book.outstanding.insert(claim.into());
+            }
+            for claim in ["reading", "waiting", "given back"] {
+                book.fed.insert(claim.into());
+            }
+            book.released.insert("given back".into());
+        }
+        assert_eq!(
+            session.unfinished(),
+            None,
+            "never ready: it answers for all"
+        );
+        session.ready.store(true, Ordering::SeqCst);
+        let had = vec!["reading".to_string(), "waiting".to_string()];
+        assert_eq!(session.unfinished(), Some(had));
     }
 
     #[test]

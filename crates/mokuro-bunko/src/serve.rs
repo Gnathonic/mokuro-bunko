@@ -9,7 +9,7 @@ use bunko_server::app::{self, ServeOptions, Services};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
-pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Result<()> {
+pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Result<()> {
     if let Err(msg) = app::validate_startup(&config) {
         // Logging is not up yet: the config's warnings would otherwise go unsaid.
         for w in &config.warnings {
@@ -22,6 +22,14 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     for w in &config.warnings {
         warn!("{w}");
     }
+    // `serve --ocr webgpu`: the runtime is gone, read as the config file's would be.
+    if let Some(b) = args.ocr.take() {
+        let (b, gone) = bunko_core::config::backend_without_webgpu(&b);
+        if gone {
+            warn!("{}", bunko_core::config::WEBGPU_GONE);
+        }
+        args.ocr = Some(b);
+    }
     let threads = match config.server.threads {
         0 => std::thread::available_parallelism()
             .map(|n| n.get())
@@ -29,12 +37,9 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             .min(4),
         n => n as usize,
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .max_blocking_threads(64)
-        .thread_name("bunko")
-        .enable_all()
-        .build()?;
+    // Before the runtimes start their threads (crate::memory).
+    crate::memory::configure_server();
+    let runtime = crate::memory::request_runtime(threads)?;
     // Background work (metadata passes, cache refreshes, thumbnails, OCR control, update
     // checks) runs on a runtime of its own, so no burst of it can make a request wait
     // (bunko_server::rt).
@@ -48,6 +53,26 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     ));
     if let Some(rt) = &background.0 {
         bunko_server::rt::set_background(rt.handle().clone());
+        rt.spawn(crate::memory::purge_periodically());
+    }
+    // Before anything loads an OCR backend pack (the update probe below, OCR): delete
+    // what a removal left, and honour an older 0.8's removal put off to this start
+    // (crate::pack_removal).
+    #[cfg(feature = "ocr")]
+    {
+        let mut library = config.clone();
+        if let Some(b) = &args.ocr {
+            library.ocr.backend = b.clone();
+        }
+        let local_on = library.processes_locally(true);
+        let target = crate::ocr_target::OcrTarget {
+            role: crate::ocr_target::Role::Library,
+            storage: config.storage.base_path.clone(),
+            processor_config: None,
+            library: Some(library),
+            reason: String::new(),
+        };
+        crate::pack_removal::at_start(&target.backends_dir(), local_on);
     }
     let flavor = crate::update_flavor();
     // An automatic update the previous run made: check the new release's OCR backend
@@ -66,20 +91,27 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     if started.proven {
         crate::autoupdate::prune_models(&config.storage.base_path);
     }
-    if config.update.auto {
+    if config.update.auto && bunko_update::InstallKind::detect().can_apply() {
         info!(
             "Automatic updates are on (update.auto): a newer release on the {} channel installs itself when nothing is running",
             bunko_update::resolve_channel(&config.update.channel, bunko_core::VERSION)
         );
     }
+    // This server's OCR worker, as the admin overview, the removal and an update's
+    // switch see it.
+    #[cfg(feature = "ocr")]
+    let worker = std::sync::Arc::new(crate::local_ocr::state::WorkerState::new());
+    let release_installer = crate::autoupdate::Installer::new(
+        &config.update.manifest_url,
+        &config.update.channel,
+        &config.update.public_key,
+        who,
+        &config.storage.base_path,
+    );
+    #[cfg(feature = "ocr")]
+    release_installer.wait_for_worker(worker.clone());
     let installer: std::sync::Arc<dyn bunko_update::auto::ReleaseInstaller> =
-        std::sync::Arc::new(crate::autoupdate::Installer::new(
-            &config.update.manifest_url,
-            &config.update.channel,
-            &config.update.public_key,
-            who,
-            &config.storage.base_path,
-        ));
+        std::sync::Arc::new(release_installer);
     runtime
         .block_on(async move {
             info!("mokuro-bunko {} ({flavor})", bunko_core::VERSION);
@@ -122,6 +154,8 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                 args.ocr.clone(),
                 #[cfg(feature = "ocr")]
                 Some(ocr_installer.clone()),
+                #[cfg(feature = "ocr")]
+                worker.clone(),
             ));
             let opts = ServeOptions {
                 verbose: args.verbose,
@@ -131,11 +165,18 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                     &config,
                     control.clone(),
                     Some(ocr_installer.clone()),
-                    Some((config_path.clone(), args.ocr.clone())),
+                    crate::local_ocr::WorkerSetup {
+                        config_path: config_path.clone(),
+                        cli_backend: args.ocr.clone(),
+                        verbose: args.verbose,
+                        state: worker,
+                    },
                 ),
                 #[cfg(not(feature = "ocr"))]
                 local: crate::local_ocr::factory(&config, control.clone()),
                 machine: Some(machine),
+                bcrypt_cost: None,
+                library_policy: None,
             };
             #[cfg_attr(not(feature = "ocr"), allow(unused_mut))]
             let mut control_setup = control
@@ -168,15 +209,34 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                         c.set_update_problems(problems);
                     }));
             }
+            let routers = app::assemble_all(&services, &opts);
             let control_server = match (&control, control_setup) {
-                (Some(c), Some(setup)) => setup.start(c, &services, config_path).await,
+                (Some(c), Some(setup)) => {
+                    setup
+                        .start(c, &services, config_path, routers.app)
+                        .await
+                }
                 _ => None,
             };
-            let router = app::assemble(&services, &opts);
+            if services.core.app_interface() && control_server.is_none() {
+                tracing::error!(
+                    "This Bunko's setup and admin pages are the desktop app's (admin.in_app), but its control channel did not start, so they cannot be opened. Start it without MOKURO_CONTROL=off, or remove `in_app: true` from the admin section of {} to serve them on the network port.",
+                    config_path_shown(&services)
+                );
+            }
             println!("Press Ctrl+C to stop");
-            let served = app::serve_router_with(&services, router, Some(installer)).await;
+            let served = app::serve_router_with(&services, routers.main, Some(installer)).await;
+            let restarting = services
+                .restart_requested
+                .load(std::sync::atomic::Ordering::SeqCst);
             if let Some(server) = control_server {
-                server.shutdown().await;
+                // A restart keeps the control listener's address and token: a page the
+                // desktop app has open stays signed in.
+                if restarting {
+                    server.shutdown_for_restart().await;
+                } else {
+                    server.shutdown().await;
+                }
             }
             served?;
             Ok::<_, anyhow::Error>(
@@ -192,6 +252,16 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             }
             Ok(())
         })
+}
+
+/// The config file this server saves to, for a message.
+fn config_path_shown(services: &Services) -> String {
+    services
+        .core
+        .config_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "config.yaml".into())
 }
 
 /// The background runtime, shut down when `run` returns: a background job stuck in a
@@ -238,28 +308,39 @@ impl ControlSetup {
         }
     }
 
-    /// Keep the control current (stop, queue, problems, load) and start its listener.
+    /// Keep the control current (stop, queue, problems, load) and start its listener,
+    /// with the desktop app's pages of this server (`app_pages`).
     async fn start(
         self,
         control: &bunko_control::Control,
         services: &Services,
         config_path: PathBuf,
+        app_pages: axum::Router,
     ) -> Option<bunko_control::ControlServer> {
         let stop = services.stop.clone();
+        let storage_control = services.storage_control.clone();
         control.set_stop(stop.clone());
-        control.set_library_url(&self.library_url);
+        // The tray's Quit (not a restart for an update) hands a cloud library over.
+        control.set_release_on_quit(services.release_on_quit.clone());
+        if !services.core.app_interface() {
+            control.set_library_url(&self.library_url);
+        }
         crate::control::watch_queue(
             control.clone(),
             self.library_url.clone(),
+            services.core.clone(),
             services.ocr.clone(),
+            services.storage_control.clone(),
+            {
+                let (flag, db) = (services.setup.clone(), services.db.clone());
+                std::sync::Arc::new(move || flag.needs_setup(&db).unwrap_or(false))
+            },
             stop.clone(),
         );
         #[cfg(feature = "ocr")]
         if let Some(target) = &self.target {
             control.set_backend_pack(crate::control::pack_name(&target.backends_dirs()));
-            control.set_load_probe(std::sync::Arc::new(
-                bunko_processor::utilization::LiveLoad::new(std::time::Duration::from_secs(5)),
-            ));
+            control.set_load_probe(crate::server_machine::load_probe());
         }
         let storage = self.storage;
         #[cfg(feature = "ocr")]
@@ -284,6 +365,13 @@ impl ControlSetup {
             problems.extend(crate::cmd::doctor::control_problems(&storage, true));
             problems
         });
-        crate::control::start(control, config_path, None).await
+        crate::control::start(
+            control,
+            config_path,
+            None,
+            Some(storage_control),
+            Some(app_pages),
+        )
+        .await
     }
 }

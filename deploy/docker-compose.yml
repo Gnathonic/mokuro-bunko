@@ -15,6 +15,14 @@ services:
     #   dockerfile: deploy/docker/Dockerfile
     container_name: mokuro-bunko
     restart: unless-stopped
+    # Optional: limit what `docker logs` keeps. Docker's json-file driver then replaces a
+    # driver set for the whole daemon (journald, a log collector), and older lines are
+    # dropped.
+    # logging:
+    #   driver: json-file
+    #   options:
+    #     max-size: "10m"
+    #     max-file: "3"
     ports:
       - "8080:8080"
     volumes:
@@ -29,7 +37,17 @@ services:
       - MOKURO_STORAGE=/data
       # config.yaml lives in the data volume, so admin-panel changes persist.
       - MOKURO_CONFIG=/data/config.yaml
-      - MOKURO_REGISTRATION_MODE=self
+      # Who may create an account: `disabled` (only admins, the image's default), `self`
+      # (anyone), `invite` (with an invite code) or `approval` (an admin approves each).
+      # It is decided here at every start; a change in the settings lasts until the next.
+      # Upgrading from an older copy of this file? Keep your MOKURO_REGISTRATION_MODE
+      # line (it was `self`), or sign-up closes, even if config.yaml says `self`.
+      # - MOKURO_REGISTRATION_MODE=invite
+      # The first admin's password: the setup page then asks for none and creates the
+      # account `admin` with it. The value itself (visible to `docker inspect`):
+      # - MOKURO_ADMIN_PASSWORD=change-me-please
+      # or a file whose first line it is, such as a Docker secret:
+      # - MOKURO_ADMIN_PASSWORD_FILE=/run/secrets/mokuro_admin_password
       # nginx in front, serving library downloads via X-Accel-Redirect:
       # - MOKURO_NGINX_ACCEL=1
       # auto (default: the GPU the container is given), cuda, rocm, cpu, or skip:

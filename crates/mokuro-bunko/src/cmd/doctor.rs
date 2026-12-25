@@ -47,7 +47,6 @@ impl Check {
             needs_you: false,
         }
     }
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     fn info(label: &'static str, detail: impl Into<String>) -> Check {
         Check {
             status: Status::Info,
@@ -96,10 +95,8 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
 
     #[cfg(feature = "ocr")]
     {
-        let processor_machine = processor
-            || (!crate::machine::library_configured(&ctx.config_path)
-                && crate::machine::find_processor_config().is_some());
-        if processor_machine {
+        use crate::ocr_target::{Role, role};
+        if role(&ctx.config_path, processor) == Role::Processor {
             let mut results = vec![check_build()];
             results.extend(processor_checks(ctx, processor));
             results.extend(check_tray_libs());
@@ -145,8 +142,10 @@ pub fn run(ctx: &Ctx, processor: bool) -> CmdResult {
             }
         }
         results.push(check_disk(storage));
+        results.extend(storage_checks(config));
         results.push(check_port(&config.server.host, config.server.port));
         results.push(check_failures(storage));
+        results.extend(moved_aside(config));
     }
     results.extend(check_tray_libs());
     report(&results)
@@ -201,9 +200,7 @@ fn processor_checks(ctx: &Ctx, flag: bool) -> Vec<Check> {
     if let Some(c) = check_packages(&target, &bunko_core::Config::default()) {
         results.push(c);
     }
-    let backend = std::env::var("MOKURO_OCR_BACKEND")
-        .map(|b| bunko_engines::Backend::parse(&b))
-        .unwrap_or(bunko_engines::Backend::Auto);
+    let backend = bunko_engines::Backend::parse(&target.backend_preference());
     if let Some(c) = check_vulkan(&target, backend) {
         results.push(c);
     }
@@ -401,6 +398,10 @@ fn check_vulkan(
         return None;
     }
     if let Some(e) = &r.error {
+        // A CPU without AVX2 and FMA: the pack is never opened here; say why.
+        if e.contains(bunko_ocr::models::CPU_REFUSAL) {
+            return Some(Check::info("Vulkan runtimes", e.clone()));
+        }
         return wanted.map(|why| {
             Check::warn(
                 "Vulkan runtimes",
@@ -419,14 +420,11 @@ fn check_vulkan(
             ));
         }
         lines.push(format!(
-            "{} {} [{}{}{}]: {}",
+            "{} {} [{}{}]: {}",
             d.id,
             d.name,
             d.driver,
             if d.radv { "" } else { ", not RADV" },
-            d.beside
-                .as_ref()
-                .map_or(String::new(), |b| format!(", beside {b}")),
             parts.join("; ")
         ));
     }
@@ -438,7 +436,7 @@ fn check_vulkan(
     }
     if r.devices.is_empty() {
         lines.push(format!(
-            "no GPU the pack's runtimes serve{}",
+            "No GPU is using Vulkan{}",
             if r.warnings.is_empty() {
                 String::new()
             } else {
@@ -447,14 +445,15 @@ fn check_vulkan(
         ));
     }
     let detail = format!(
-        "{} ({}; order {}): {}",
+        "{} ({}): {}",
         r.pack.clone().unwrap_or_default(),
         if r.mode == "pinned" {
-            "ocr.backend: vulkan, no benchmark"
+            "ocr.backend: vulkan: every GPU the pack serves"
+        } else if r.devices.is_empty() {
+            "automatic"
         } else {
-            "candidates of the machine's benchmark"
+            "automatic: no libtorch pack covers this machine"
         },
-        r.order.join(", "),
         lines.join(" | ")
     );
     let any = r
@@ -480,28 +479,68 @@ fn check_vulkan(
 /// processor: its own storage first, then the library's).
 #[cfg(feature = "ocr")]
 fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
+    check_backend_on(
+        target,
+        &crate::hwdetect::detect(),
+        std::env::var_os(bunko_engines::torch::PACK_ENV)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from),
+    )
+}
+
+/// [`check_backend`] on hardware `hw`, with `pinned` the pack `MOKURO_TORCH_PACK` names.
+#[cfg(feature = "ocr")]
+fn check_backend_on(
+    target: &crate::ocr_target::OcrTarget,
+    hw: &crate::hwdetect::Hardware,
+    pinned: Option<std::path::PathBuf>,
+) -> Check {
     use super::install_ocr::{missing_system_libs, pack_complete};
     use bunko_update::backend::{PACK_JSON, PackManifest};
-    let hw = crate::hwdetect::detect();
     // What `install-ocr` (and the Docker images' automatic install) would pick: the
     // owner's `ocr.backend` on this hardware.
-    let want = crate::hwdetect::preferred(&target.backend_preference(), &hw, bunko_update::TARGET);
+    let want = crate::hwdetect::preferred(&target.backend_preference(), hw, bunko_update::TARGET);
     let dirs = target.backends_dirs();
     let flag = if target.role == crate::ocr_target::Role::Processor {
         " --processor"
     } else {
         ""
     };
-    // The pack the OCR runtime will open: MOKURO_TORCH_PACK, else bunko-engines'
+    // No enabled row needs a pack here (ppocr-manga, and on the CPU the text-box
+    // engines, read without it): a pack that will not open is only clutter, and
+    // install-ocr would install nothing (or a pack nothing uses).
+    let needed = super::install_ocr::needs_backend(target, want.variant, hw);
+    // A CPU without AVX2/FMA: no pack is used on it, whatever the card (the ONNX
+    // Runtime engines need none).
+    let old_cpu = hw.cpu_below_v3;
+    let not_needed = if old_cpu {
+        "of no use on this CPU: it has no AVX2 and FMA, which the libtorch packs need (cpu, CUDA, ROCm), and no pack is used on it (the Vulkan one neither); ppocr-manga, charspot-small and nar-small run on the CPU without one"
+    } else {
+        "not needed by the enabled rows here (ppocr-manga, and on the CPU the text-box engines, read without it)"
+    };
+    let unneeded = |detail: String, dir: &Path| {
+        Check::warn(
+            "OCR backend",
+            format!("{detail}; a backend pack is {not_needed}"),
+            Some(format!(
+                "The pack is not used and can be removed: delete {}",
+                dir.display()
+            )),
+        )
+    };
+    // The pack the OCR runtime would open: MOKURO_TORCH_PACK, else bunko-engines'
     // discovery order (directory by directory; a GPU pack whose driver is present,
     // then cpu).
-    let pinned = std::env::var_os(bunko_engines::torch::PACK_ENV)
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
     let Some(dir) = pinned
         .clone()
         .or_else(|| bunko_engines::torch::discover_all(&dirs).into_iter().next())
     else {
+        if !needed {
+            return Check::pass(
+                "OCR backend",
+                format!("no backend pack installed; one is {not_needed}"),
+            );
+        }
         return Check::warn(
             "OCR backend",
             format!(
@@ -523,11 +562,26 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     } else {
         "installed"
     };
+    // A CPU without AVX2 and FMA: the pack is never opened, whatever it is or whether
+    // it is readable, so the CPU says why first (no reinstall advice).
+    if old_cpu {
+        return Check::info(
+            "OCR backend",
+            format!(
+                "{} ({how}) is not used: {}",
+                dir.display(),
+                bunko_ocr::models::cpu_pack_refusal()
+            ),
+        );
+    }
     let m = match std::fs::read(dir.join(PACK_JSON))
         .map_err(|e| e.to_string())
         .and_then(|b| PackManifest::parse(&b).map_err(|e| e.to_string()))
     {
         Ok(m) => m,
+        Err(e) if !needed && pinned.is_none() => {
+            return unneeded(format!("{} ({how}): {e}", dir.display()), &dir);
+        }
         Err(e) => {
             return Check::fail(
                 "OCR backend",
@@ -542,13 +596,33 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
         dir.display(),
         want.reason
     );
-    // A pack belongs to exactly one release.
-    if !bunko_engines::torch::abi::same_release(&m.bunko_version, bunko_core::VERSION) {
+    // A pack of a release this build opens (abi::OLDEST_PACK_RELEASE up to this one).
+    let opens =
+        bunko_engines::torch::abi::release_opens_pack(&m.bunko_version, bunko_core::VERSION);
+    if !needed && pinned.is_none() && (!opens || !pack_complete(&dir, &m)) {
+        return unneeded(
+            format!(
+                "{detail}; {}",
+                if opens {
+                    "its files are missing or damaged".to_string()
+                } else {
+                    format!(
+                        "the backend pack is from mokuro-bunko {}, which this release does not open",
+                        m.bunko_version
+                    )
+                }
+            ),
+            &dir,
+        );
+    }
+    if !opens {
         return Check::fail(
             "OCR backend",
             format!(
-                "{detail}; the backend pack is from mokuro-bunko {}, this is {}: each release runs only its own pack",
+                "{detail}; the backend pack is from mokuro-bunko {}, this is {}, which opens the packs of {} to {}",
                 m.bunko_version,
+                bunko_core::VERSION,
+                bunko_engines::torch::abi::OLDEST_PACK_RELEASE,
                 bunko_core::VERSION
             ),
             Some(format!(
@@ -609,7 +683,8 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
 }
 
 /// The compiled libtorch packages the enabled generations need on this machine's
-/// device (`EnginePipeline::package_status_for`, each row's precision mode), and what
+/// device (`EnginePipeline::package_status_for`, each row's precision mode; a text-box
+/// row that reads on the CPU needs none: its ONNX files are the Models check's), and what
 /// the backend set for its runtime (an RX 6600's `HSA_OVERRIDE_GFX_VERSION`, a usable
 /// `TMPDIR`) or turned off (the GPU, with no usable temporary folder at all). FAIL
 /// when a row's package (with the weights it binds) or one of its host files is not on
@@ -627,15 +702,15 @@ fn check_packages(
         .generations
         .iter()
         .filter(|g| g.enabled && g.retired.is_none())
-        .filter(|g| g.engine == models::HAYAI || g.engine == models::PADDLE)
+        .filter(|g| g.engine != models::PPOCR && models::ENGINES.contains(&g.engine.as_str()))
         .map(|g| (g.engine.clone(), g.precision.clone()))
         .collect();
     if rows.is_empty() {
         return None;
     }
-    let pipeline = bunko_engines::EnginePipeline::new(target.engine_config(
-        bunko_engines::Backend::parse(config.ocr.effective_backend()),
-    ));
+    let pipeline = bunko_engines::EnginePipeline::new(
+        target.engine_config(bunko_engines::Backend::parse(&target.backend_preference())),
+    );
     // No backend pack: the OCR backend check already says so (and how to install one).
     let tb = pipeline.torch().ok()?;
     let notes: Vec<String> = tb
@@ -648,28 +723,34 @@ fn check_packages(
         .chain(tb.pack.warnings.iter().cloned())
         .collect();
     let (mut present, mut missing, mut cannot) = (Vec::new(), Vec::new(), Vec::new());
+    let mut on_cpu = Vec::new();
     for (engine, mode) in &rows {
-        match pipeline.package_status_for(engine, mode) {
-            Ok(st) if st.ready() => present.push(format!(
-                "{engine} {} on {} ({})",
-                st.need.precision, st.need.device, st.need.label
-            )),
-            Ok(st) => {
-                let mut what = Vec::new();
-                if st.package.is_none() {
-                    what.push(format!("package: one of {}", st.need.targets.join(", ")));
-                }
-                if !st.missing_host_files.is_empty() {
-                    what.push(st.missing_host_files.join(", "));
-                }
-                missing.push(format!(
-                    "{engine} {} on {} ({})",
-                    st.need.precision,
-                    st.need.device,
-                    what.join("; ")
-                ))
-            }
-            Err(e) => cannot.push(format!("{engine}: {e}")),
+        match package_row(engine, pipeline.package_status_for(engine, mode)) {
+            PackageRow::Present(s) => present.push(s),
+            PackageRow::Missing(s) => missing.push(s),
+            PackageRow::Cannot(s) => cannot.push(s),
+            PackageRow::OnCpu(s) => on_cpu.push(s),
+        }
+    }
+    // A text-box row's block detector: its package on the GPU a session detects on.
+    #[cfg(feature = "gpl-models")]
+    for g in config.ocr.generations.iter().filter(|g| g.runnable()) {
+        let Some(need) = pipeline.detector_need(
+            &g.engine,
+            &g.precision,
+            g.effective_detector(),
+            g.pools.stage_device.get("detect").map(String::as_str),
+        ) else {
+            continue;
+        };
+        let (list, line) = match detector_row(&need) {
+            PackageRow::Present(s) => (&mut present, s),
+            PackageRow::Missing(s) => (&mut missing, s),
+            PackageRow::Cannot(s) => (&mut cannot, s),
+            PackageRow::OnCpu(s) => (&mut on_cpu, s),
+        };
+        if !list.contains(&line) {
+            list.push(line);
         }
     }
     let mut detail = Vec::new();
@@ -682,6 +763,7 @@ fn check_packages(
     if !cannot.is_empty() {
         detail.push(format!("NOT RUNNABLE HERE: {}", cannot.join("; ")));
     }
+    detail.extend(on_cpu);
     detail.extend(notes);
     let detail = detail.join("; ");
     Some(if !cannot.is_empty() {
@@ -706,6 +788,86 @@ fn check_packages(
     } else {
         Check::pass("Compiled packages", detail)
     })
+}
+
+/// One row of the compiled-packages check.
+#[cfg(feature = "ocr")]
+#[derive(Debug, PartialEq, Eq)]
+enum PackageRow {
+    Present(String),
+    Missing(String),
+    /// No package can run this row here: the check fails.
+    Cannot(String),
+    /// A text-box engine on its CPU route (ONNX Runtime), which needs no compiled
+    /// package: a note, never a failure. Its missing files are the Models check's.
+    OnCpu(String),
+}
+
+/// How [`check_packages`] reports a text-box row's block detector: its package on the
+/// GPU it detects on, or a note when it detects on the CPU (which needs no package).
+#[cfg(feature = "gpl-models")]
+fn detector_row(need: &bunko_engines::DetectorNeed) -> PackageRow {
+    let d = &need.detector;
+    if need.device == "cpu" {
+        return PackageRow::OnCpu(match &need.fallback {
+            Some(why) => format!("{d} detects on the CPU ({why})"),
+            None => format!("{d} detects on the CPU"),
+        });
+    }
+    match &need.package {
+        Some(_) => PackageRow::Present(format!("{d} fp32 on {}", need.device)),
+        None => PackageRow::Missing(format!(
+            "{d} fp32 on {} (package: one of {})",
+            need.device,
+            need.targets.join(", ")
+        )),
+    }
+}
+
+/// How [`check_packages`] reports `engine`'s row from its package status.
+#[cfg(feature = "ocr")]
+fn package_row(engine: &str, status: Result<bunko_engines::PackageStatus, String>) -> PackageRow {
+    use bunko_engines::models;
+    let textbox = models::textbox_engine(engine);
+    match status {
+        // The text-box engines' CPU route (ONNX Runtime): no compiled package.
+        Ok(st) if textbox && st.need.device == "cpu" => {
+            PackageRow::OnCpu(match &st.need.fallback {
+                Some(why) => format!("{engine} reads on the CPU ({why})"),
+                None => format!("{engine} reads on the CPU"),
+            })
+        }
+        Ok(st) if st.ready() => PackageRow::Present(format!(
+            "{engine} {} on {} ({})",
+            st.need.precision, st.need.device, st.need.label
+        )),
+        Ok(st) => {
+            let mut what = Vec::new();
+            if st.package.is_none() {
+                what.push(format!("package: one of {}", st.need.targets.join(", ")));
+            }
+            if !st.missing_host_files.is_empty() {
+                what.push(st.missing_host_files.join(", "));
+            }
+            PackageRow::Missing(format!(
+                "{engine} {} on {} ({})",
+                st.need.precision,
+                st.need.device,
+                what.join("; ")
+            ))
+        }
+        // A text-box row that cannot be placed (its ONNX files missing with downloads
+        // off) is no compiled package's fault.
+        Err(e) if textbox => PackageRow::OnCpu(format!(
+            "{engine} reads on the CPU: {e} (see the Models check)"
+        )),
+        // A CPU it cannot run on (no AVX2 and FMA) and no GPU here: skipped, not a
+        // package to install (only a GPU or another processor runs it).
+        Err(e) if e.contains(bunko_ocr::models::CPU_REFUSAL) => {
+            PackageRow::OnCpu(format!("{engine} skipped: {e}"))
+        }
+        Err(e) => PackageRow::Cannot(format!("{engine}: {e}")),
+    }
 }
 
 /// The model files `ids` (what `models download` fetches for this machine: PP-OCR and
@@ -813,6 +975,59 @@ fn check_failures(storage: &Path) -> Check {
         format!("{count} volume(s) failing OCR (see the Queue page)"),
         Some(format!("Full per-volume logs: {}", logs.display())),
     )
+}
+
+/// The files named like an analytics file the server moved aside, or a part of one. The
+/// server never deletes one, so here is what there is and how much it holds. The name is
+/// all that is known: the words claim no more.
+fn moved_aside(config: &Config) -> Vec<Check> {
+    bunko_server::analytics::moved_aside(&config.storage.layout().database())
+        .into_iter()
+        .map(|m| Check::info("Possibly moved aside", moved_aside_text(&m)))
+        .collect()
+}
+
+fn moved_aside_text(m: &bunko_server::analytics::MovedAside) -> String {
+    let path = m.path.display();
+    match &m.size {
+        Ok(size) => format!(
+            "{path} ({}): its name resembles an analytics database that was moved aside, or a \
+             part of one. The server does not know what it is and never deletes it. It may \
+             hold visitors' addresses, or data you want back: check the main file and its \
+             -wal and -shm together before you delete any of them",
+            bunko_server::storage::human_bytes(*size)
+        ),
+        Err(e) => format!(
+            "{path} cannot be read ({e}): files that may be analytics databases moved aside \
+             can be missing here, or their size"
+        ),
+    }
+}
+
+/// Where the library lives (0.8): the store, the Google pairing (D25), the spool and
+/// how the credentials file is protected.
+fn storage_checks(config: &Config) -> Vec<Check> {
+    use bunko_server::storage::doctor::{Sizing, Verdict};
+    // A server running on this storage: its budgets were sized when it started, and
+    // the disk rows judge by them.
+    let live = bunko_control::file::live_instance(&config.storage.base_path)
+        .and_then(|f| super::library::ask_control(&f).ok().flatten())
+        .and_then(|s| Sizing::from_status(&s));
+    bunko_server::storage::doctor::checks_with(config, live.as_ref())
+        .into_iter()
+        .map(|r| match r.verdict {
+            Verdict::Pass => Check::pass(r.label, r.detail),
+            Verdict::Info => Check {
+                status: Status::Info,
+                label: r.label,
+                detail: r.detail,
+                hint: r.hint,
+                needs_you: false,
+            },
+            Verdict::Warn => Check::warn(r.label, r.detail, r.hint),
+            Verdict::Fail => Check::fail(r.label, r.detail, r.hint),
+        })
+        .collect()
 }
 
 /// The doctor's WARN/FAIL rows that matter while an instance runs, as the control
@@ -952,6 +1167,60 @@ mod tray_lib_tests {
 }
 
 #[cfg(all(test, feature = "ocr"))]
+mod package_row_tests {
+    use super::*;
+
+    /// A text-box row whose files are missing with downloads off reads on the CPU and
+    /// needs no compiled package: a note, not "NOT RUNNABLE HERE". A recognizer that
+    /// cannot run here still is.
+    #[test]
+    fn a_text_box_row_that_cannot_place_is_no_package_failure() {
+        let off = "nar-small's files are not here and downloads are off (MOKURO_MODELS_DOWNLOAD)";
+        let row = package_row("nar-small", Err(off.to_string()));
+        assert!(
+            matches!(&row, PackageRow::OnCpu(s) if s.contains(off) && s.contains("Models check")),
+            "{row:?}"
+        );
+        assert_eq!(
+            package_row("hayai-nova", Err("no package".into())),
+            PackageRow::Cannot("hayai-nova: no package".into())
+        );
+    }
+
+    /// A block detector's package on its GPU: present, missing (with the targets it
+    /// needs), or a note when it detects on the CPU.
+    #[cfg(feature = "gpl-models")]
+    #[test]
+    fn a_block_detectors_package_is_a_row() {
+        let mut need = bunko_engines::DetectorNeed {
+            detector: "animetext-blocks".into(),
+            device: "gpu:0".into(),
+            fallback: None,
+            targets: vec!["rocm-gfx1201".into(), "rocm-gfx12-generic".into()],
+            package: Some(PathBuf::from("/x")),
+        };
+        assert_eq!(
+            detector_row(&need),
+            PackageRow::Present("animetext-blocks fp32 on gpu:0".into())
+        );
+        need.package = None;
+        assert_eq!(
+            detector_row(&need),
+            PackageRow::Missing(
+                "animetext-blocks fp32 on gpu:0 (package: one of rocm-gfx1201, rocm-gfx12-generic)"
+                    .into()
+            )
+        );
+        need.device = "cpu".into();
+        need.fallback = Some("ocr.backend is cpu".into());
+        assert_eq!(
+            detector_row(&need),
+            PackageRow::OnCpu("animetext-blocks detects on the CPU (ocr.backend is cpu)".into())
+        );
+    }
+}
+
+#[cfg(all(test, feature = "ocr"))]
 mod library_ocr_tests {
     use super::*;
     use crate::ocr_target::{OcrTarget, Role};
@@ -1061,6 +1330,7 @@ mod library_ocr_tests {
             &[bunko_proto::EngineWant {
                 engine: models::PADDLE.into(),
                 precision: "auto-accuracy".into(),
+                detector: None,
             }],
         )
         .unwrap();
@@ -1072,5 +1342,156 @@ mod library_ocr_tests {
             .filter(|id| !models::download_plan(Some(models::PADDLE), false).contains(id))
             .collect();
         assert!(hayai_only.iter().all(|id| !ids.contains(id)), "{ids:?}");
+    }
+
+    /// O3: a 0.7.x pack is not loaded, and doctor says to install this release's.
+    #[test]
+    fn doctor_refuses_a_pack_of_an_older_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("storage:\n  base_path: {}\n", dir.path().display()),
+        )
+        .unwrap();
+        let target = OcrTarget {
+            role: Role::Library,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            reason: String::new(),
+        };
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = crate::cmd::install_ocr::tests::inside(dir.path(), &target.backends_dir());
+        crate::cmd::install_ocr::tests::fake_pack_of(&backends, "cpu", "0.7.12");
+        let c = check_backend(&target);
+        assert!(c.status == Status::Fail, "{}", c.detail);
+        assert!(
+            c.detail
+                .contains("the backend pack is from mokuro-bunko 0.7.12"),
+            "{}",
+            c.detail
+        );
+        assert!(
+            c.detail
+                .contains("which opens the packs of 0.8.0-beta.2 to"),
+            "{}",
+            c.detail
+        );
+        assert!(c.hint.as_deref().is_some_and(|h| h.contains("install-ocr")));
+    }
+
+    /// Round 3, item 4: on a CPU without AVX2 and FMA a pack `MOKURO_TORCH_PACK` names
+    /// (missing, or readable) gets the CPU refusal first: never "install-ocr --force",
+    /// and a readable one is not called in use.
+    #[test]
+    fn an_old_cpu_refuses_a_pinned_pack_before_judging_it() {
+        use crate::cmd::install_ocr::tests::{fake_pack, inside};
+        // The pinned pack is the test's own, in its folder: no config file or
+        // `MOKURO_*` setting moves it.
+        let dir = tempfile::tempdir().unwrap();
+        let target = OcrTarget {
+            role: Role::Library,
+            storage: dir.path().join("storage"),
+            processor_config: None,
+            library: Some(bunko_core::Config::default()),
+            reason: String::new(),
+        };
+        let old = crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..Default::default()
+        };
+        let packs = inside(dir.path(), &dir.path().join("pinned"));
+        fake_pack(&packs, "cpu");
+        let readable = packs.join("torch-cpu-test");
+        assert!(readable.join(bunko_update::backend::PACK_JSON).is_file());
+        for pinned in [dir.path().join("gone"), readable] {
+            let c = check_backend_on(&target, &old, Some(pinned.clone()));
+            assert!(
+                c.detail.contains(bunko_ocr::models::CPU_REFUSAL),
+                "{pinned:?}: {}",
+                c.detail
+            );
+            assert!(!c.detail.contains("in use"), "{}", c.detail);
+            assert!(c.status != Status::Fail, "{}", c.detail);
+            assert!(
+                !c.hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("install-ocr"),
+                "{:?}",
+                c.hint
+            );
+        }
+    }
+
+    /// I8: a row this CPU cannot run (no AVX2 and FMA, no GPU) is a skipped note, not a
+    /// "NOT RUNNABLE HERE" failure that advises installing a pack.
+    #[test]
+    fn a_cpu_refused_row_is_skipped_not_a_package_to_install() {
+        let refusal = bunko_ocr::models::cpu_torch_refusal("hayai-nova");
+        match package_row("hayai-nova", Err(refusal.clone())) {
+            PackageRow::OnCpu(s) => assert!(s.contains(&refusal), "{s}"),
+            _ => panic!("a CPU refusal must not be a package to install"),
+        }
+        assert!(matches!(
+            package_row("hayai-nova", Err("no compiled package".into())),
+            PackageRow::Cannot(_)
+        ));
+    }
+
+    /// A CPU-only library whose rows need no pack (a text-box engine): an old pack it
+    /// does not open is a warning that it can go, not "Run install-ocr" (which installs
+    /// nothing, or a pack nothing uses); no pack at all passes.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn a_pack_no_row_needs_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "storage:\n  base_path: {}\nocr:\n  backend: cpu\n  generations:\n    - {{id: g-1, name: nar-small, engine: nar-small, primary: true, enabled: true}}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let target = OcrTarget {
+            role: Role::Library,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            reason: String::new(),
+        };
+        assert!(!crate::cmd::install_ocr::needs_backend(
+            &target,
+            "cpu",
+            &crate::hwdetect::Hardware::default()
+        ));
+        let c = check_backend(&target);
+        assert!(c.status == Status::Pass, "{}", c.detail);
+        assert!(
+            c.detail.contains("not needed by the enabled rows"),
+            "{}",
+            c.detail
+        );
+
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = crate::cmd::install_ocr::tests::inside(dir.path(), &target.backends_dir());
+        crate::cmd::install_ocr::tests::fake_pack_of(&backends, "cpu", "0.7.12");
+        let c = check_backend(&target);
+        assert!(c.status == Status::Warn, "{}", c.detail);
+        assert!(
+            c.detail
+                .contains("from mokuro-bunko 0.7.12, which this release does not open")
+                && c.detail.contains("not needed by the enabled rows"),
+            "{}",
+            c.detail
+        );
+        let hint = c.hint.unwrap();
+        assert!(
+            hint.contains("can be removed") && !hint.contains("install-ocr"),
+            "{hint}"
+        );
     }
 }

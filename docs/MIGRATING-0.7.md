@@ -21,8 +21,8 @@ exist, and how OCR processors talk to the library.
   `mokuro-bunko install-ocr`, as with 0.5.2). The Linux full build is x86_64 only
   and runs on glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+).
   **arm64 Linux gets the lite build only** for now (0.5.2's pip install ran OCR there):
-  OCR for an arm64 library comes from a processor on an x86_64 (or Windows/macOS)
-  machine.
+  OCR for an arm64 library comes from a processor on x86_64 Linux, Windows or a Mac
+  with Apple silicon.
   See the [README](../README.md#editions).
 
 ## What carries over unchanged
@@ -189,8 +189,10 @@ in `/config`). Differences:
   `/data/backends` (a download of ~80 MB for the CPU, ~2 GB for NVIDIA, ~3 GB for
   AMD; 0.4 / 2.5 / 6.8 GB on disk) and the enabled engines' models into
   `/data/models`, instead of 0.5.2's pip-installed torch environments. Later starts
-  reuse them; a new image version downloads its own pack in the background and
-  removes the old one, keeping the models. There is no `nvidia/cuda` base any more (the
+  reuse them, and so does a new image version while the backend is unchanged (the
+  0.7.x releases from 0.7.4 on share one; 0.8.0 does not load it and installs its own
+  before OCR uses the backend); a version that changes it downloads its pack in the background
+  and removes the old one, keeping the models. There is no `nvidia/cuda` base any more (the
   CUDA libraries come with the pack), but an NVIDIA GPU still needs the driver (≥ 580)
   and the container toolkit on the host. **AMD GPUs now work in Docker**:
   `--device /dev/kfd --device /dev/dri`.
@@ -216,32 +218,163 @@ There is no Python package any more. Install from a release archive,
 `scripts/install.sh`, `scripts/install.ps1`, the Windows portable zip, a
 Docker image, or build from source (see the [README](../README.md)).
 Self-managed installs (an unpacked tarball, `install.sh` run as a normal user,
-the Windows zip or `install.ps1`, the macOS dmg) update themselves from the admin
-panel's Updates card (signed manifest, checksum, one click). A root `install.sh`
+the Windows zip or `install.ps1`, the disk image for Apple silicon Macs) update
+themselves from the admin panel's Updates card (signed manifest, checksum,
+one click). A root `install.sh`
 with a system unit is updated by re-running `install.sh`; a binary under
 `/usr/bin`, Homebrew or `/nix/store` by its package manager. Docker installs are
 told which image to pull.
 
-### Library paths are case-insensitive (as since 0.5.3)
+### Library paths are case-insensitive (as since 0.5.3), on every host
 
 As on Windows, `kingdom/` and `Kingdom/` are one folder: a request in any case
 reaches the spelling already on disk, an upload spelled in another case lands in the
-existing folder, and a folder or file can be renamed to fix its case. Coming straight
-from 0.5.2 on a case-sensitive host (Linux, Docker), check the library for folders
-and files whose names differ only in case: `ls library | sort -f | uniq -Di` lists
-such series folders; run it in each series folder too (`Vol 1.cbz` / `vol 1.cbz`).
-It folds ASCII letters only; the server also folds other letters' case and Unicode
-normalization. Both spellings stay
-listed in the catalog, but a request in a third spelling reaches only one of them,
-and the library cannot be copied to Windows or macOS as it is. Merge them while the
-server is stopped: move each volume with all its files (`<stem>.cbz`, its
-`.mokuro[.gz]` and layer files `<stem>.<layer>.mokuro[.gz]`, `<stem>.webp`, any
-`<stem>.nocover`) into one folder; the next metadata pass picks it up. Upload
-ownership and OCR records are keyed by exact path, so a merged volume needs its
-`volume_uploads`, `ocr_sidecars` and `volume_identities` rows renamed too. Its
+existing folder, and a folder or file can be renamed to fix its case (0.8 also on a
+Linux casefold disk). Two names are one whenever any supported host would make them
+one: full Unicode case folding and canonical normalization (`Straße` and `STRASSE`,
+`ſ` and `s`, `ı` and `i`, a decomposed and a composed `é`), and the invisible
+default-ignorable characters do not count (`Vol 1` with a zero width space, a joiner,
+a direction mark or a variation selector in it is `Vol 1`, as Linux casefold has it).
+0.8 behaves the same on every host and probes none: whether a name exists, and which
+entry it addresses, is decided from folder listings, never by opening the name and
+seeing what the host answers. Bunko makes no second spelling of a name: a write to a
+name its folder lists only in another spelling (made by a concurrent request, or one
+of your own corrections) answers 409 (`case-variant`; MKCOL 405) on every host. A
+volume or series folder renamed to another case outside Bunko stays its uploader's.
+
+Coming straight from 0.5.2 on a case-sensitive host (Linux, Docker), the library may
+hold folders or files whose names differ only in case (or only by such invisible
+characters). Run `mokuro-bunko doctor` (or read the server's startup log): its "Case
+variants" rows name each set, the spelling in use, the hidden ones and the files held
+with them. Only one spelling is listed and read, the byte-smallest (`Kingdom/` before
+`kingdom/`), in DAV, the catalog, OCR and covers; the others are hidden, and so are the
+files of a hidden archive (`v.mokuro`, its layers, `v.webp`, `v.nocover` and the
+cloud-root owner's `v.edit.mokuro` for a hidden `v.cbz`) and its accounts' corrections.
+Each set is **frozen** until you merge it: nothing changes in it, through any spelling.
+Every member, the one in use included, every file the reader's naming rule gives (or
+would give) to an archive of the set, and everything inside a member folder: a PUT,
+DELETE, MKCOL, COPY, MOVE (from or onto), PROPPATCH or LOCK of any of them answers 409
+with the set's names, however the path is spelled (`S/./V.mokuro` too), and so does a
+DELETE, COPY or MOVE of a folder holding a set, or onto one, and an upload of a new
+volume whose name would take one of the set's files as its own (`V.edit.cbz` beside a
+held `V.edit.mokuro`). Reads still work: the spelling in use is served as before. Bunko itself does
+no OCR, no upgrade, no cover, `.nocover` or orphan clean-up there, deletes no corrupt
+sidecar there, moves no old correction out of it, writes no `series.json` into a member
+folder (and a `series.json` update for one answers 409), gives no member series folder
+an owner at the first 0.8 start (a series split across `Kingdom/` and `kingdom/` stays
+shared, as one with volumes from several accounts does) and changes none of its upload,
+OCR, identity or owner records. So `Kingdom/` beside
+`kingdom/` gets no new volumes, OCR or corrections until the merge, and `Vol.cbz`
+beside `VOL.mokuro` and `vol.mokuro` is held too (deleting it would delete one of
+them). Merge them while the server is stopped: move each volume with all its files
+(`<stem>.cbz`, its `.mokuro[.gz]` and layer files `<stem>.<layer>.mokuro[.gz]`,
+`<stem>.webp`, any `<stem>.nocover`) into the folder in use, or rename the duplicates
+apart; the next metadata pass picks them up. Upload ownership and OCR records are keyed
+by path, so a merged volume needs its `volume_uploads`, `ocr_sidecars` and
+`volume_identities` rows renamed too (an ownership lookup that misses follows a row of
+another spelling only once that spelling is no longer listed as an entry of its own,
+and the OCR and identity rows do not follow at all). Merging series folders, reconcile
+their `series_folder_owners` rows as well: rows are keyed by the series key
+(`series_key`: the folder name folded as above, trimmed, each run of whitespace one
+space), so `Kingdom/`, `kingdom/`, `Straße/` and `STRASSE/` share one. Keep that one
+row, with its `folder_name` the spelling you kept and its `owner_username` the account
+that should own it (delete the row to leave the series shared, as adoption left it).
+A database from a 0.8 beta, whose rows were keyed by the lowercase name, is rekeyed at
+every start. Where two rows come to share a key and their folder names are one name by the
+fold, the later recorded is kept (Bunko makes no second spelling of a folder that is there,
+so that folder is the newer one). Folder names that also differ in their spaces (`Weiß Kreuz/`,
+and `WEISS KREUZ/` with two spaces) are two folders, and both can be there: a row is kept only
+when both name the same account, else none, and the series is shared. Doctor reports the
+rows that went ("Series owner records merged by the rekey"). Move each account's corrections
+from `users/<u>/edits/<hidden spelling>/` to the folder in use the same way. Its
 uploader cannot fix that by uploading it again if they have only the Uploader role
-(the upload over the merged file is refused) unless an admin, editor or inviter
-deletes the merged copy first.
+(the upload over the merged file is refused) unless an admin, editor or inviter deletes
+the merged copy first. Doctor also names any hidden `.bunko-case-<token>-<name>` entry a
+case-only rename left when it was interrupted, with the rename that finishes it.
+
+**Which files are a volume's: sidecar names rule 2.** Bunko and Mokuro Reader decide
+which files belong to a volume by one shared rule (sidecar names rule 2,
+`interop/contract/sidecar-names.json`), asked of the same fold as above: every name is
+folded first. So a file that is one name with a volume's OCR file, cover, `.nocover`
+marker or layer is that file, however it is spelled: `STRASSE.mokuro` beside
+`Straße.cbz` is that volume's OCR file, `Vol1.webp` with a zero width space after `Vol`
+is the cover of `Vol1.cbz`, a decomposed `Café.mokuro` beside a composed `Café.cbz` is
+its OCR file, and a layer id is read folded too (`V.GCV.mokuro` is layer `gcv`;
+`V.EDIT.mokuro` and `V.edit.mokuro` with a zero width space or a dotless `ı` in the id
+are the personal correction `edit`, each account's own). For who may write or delete
+such a file it is that volume's, as its other files are, and deleting or renaming the
+volume takes it along. Every spelling decides exactly as its plain twin: an archive
+`V.edit.cbz` with a zero width space in `edit`, or `STRASSE.curated.cbz` beside
+`Straße.cbz`, is governed as `V.edit.cbz` and `Straße.curated.cbz` are (whoever controls
+that volume controls it, whichever was uploaded first).
+
+What this changes from 0.7 is which volume a listed file is attributed to, nothing
+else: no file is renamed, moved or deleted by it. The first 0.8 start of a local library
+lists the files concerned in the log, and doctor lists them any time:
+
+- files only the full fold joins with an archive are now that volume's (above);
+- a hand-made `V.EDIT.mokuro` or `V.Edit-2.mokuro` in the shared library is now a
+  physical correction from before 0.8: adopted into its last writer's own copy like a
+  `V.edit.mokuro` (the CHANGELOG's "OCR corrections have their own layer names"), or, with no known
+  writer, left in place, hidden and counted;
+- where 0.7 also wrote the plain spelling beside it, the two are a case-variant set
+  (above).
+
+One kind of name is still refused: a new name whose `.cbz`, `.mokuro`, `.mokuro.gz`,
+`.webp` or `.nocover` ending only the fold shows (`V.cb` + a zero width space + `z`,
+`V.mo` + a Kelvin sign + `uro`). A PUT, MKCOL, PROPPATCH or LOCK of it, or a COPY or MOVE
+onto it, answers 409 (`unsupported-name` in a PUT's verdict) for every account: readers
+that do not fold names would never see it as a volume file. One already listed (made by
+hand, or before 0.8) is read and written as its fold says and never refused. The
+`ambiguous-name` refusals of the 0.8 betas, and their "one volume name per fold" ties,
+are gone: with one fold there is nothing left for two rules to disagree about.
+
+**Released Mokuro Readers** pair names without the fold: 1.10.0 and earlier by their
+lowercase, 1.11 and 1.12 by their composed form in lowercase, with a layer id taken only as
+written. Everything they pair Bunko pairs the same way (but for the last row below), and
+every file they write lands on the entry Bunko already lists (a write in another spelling
+reaches the listed one), so what any account can write or delete is the same with every
+reader. Corrections are kept where such a reader shows them: an account's own is always
+listed as `<archive name>.edit.mokuro` (or `.edit-<n>.mokuro`), and a save of a correction
+file in the shared folder itself (the `curated` layer; in a cloud library the progress
+user's own) is refused with 409 (`case-variant`) while the folder lists that file under a
+name 1.11 and 1.12 do not show, such as `V.Curated.mokuro`. The answer names the rename that
+settles it (for the `curated` layer an editor or admin does it). A reader that follows rule 2 writes to the listed name and is not refused.
+Otherwise released readers only see fewer files:
+
+| Listed in the folder | Bunko 0.8 (rule 2) | Mokuro Reader 1.10.0 | Mokuro Reader 1.11 and 1.12 |
+| --- | --- | --- | --- |
+| `V.cbz`, `v.MOKURO` | V's OCR file | the same | the same |
+| `V.cbz`, `V.GCV.mokuro` | V's layer `gcv` | the same (it lowercases ids) | not seen |
+| a composed `Café.cbz`, a decomposed `Café.mokuro` | that volume's file | not seen | the same |
+| `Straße.cbz`, `STRASSE.mokuro`; `Vol1.cbz`, `Vol1.webp` with a zero width space | that volume's file | not seen | not seen |
+| `V.cbz`, `V.mo` + a zero width space + `kuro` (made before 0.8) | V's OCR file | not seen | not seen |
+| `Straße.cbz`, `STRASSE.fix.cbz` and its `Straße.fix.mokuro` | the OCR file of `STRASSE.fix.cbz` | shown as layer `fix` of `Straße.cbz` | shown as layer `fix` of `Straße.cbz` |
+
+Doctor reports both kinds on a local library: "Released readers read these
+differently" (Info for files those readers do not see, with the case-only rename that
+makes them seen; Warn for an archive whose OCR file they show as another volume's layer,
+naming the archive to rename), and "Volume files spelled unlike their archive"
+(`vol 1.mokuro` beside `Vol 1.cbz`, with the case-only rename). Nothing there needs
+doing: every name keeps working.
+
+Series folders spelled like a reader's per-user name (`history`, `History`,
+`goals.json`, `Goals.json`, `volume-data.json`, ...) are hidden in 0.8, from WebDAV
+and the catalog alike: those names are each account's own files in every spelling.
+Nothing is done to them either (no OCR, covers, clean-up or correction adoption).
+Doctor names them; rename them (for example to `History (series)`). An account's own
+`Goals.json` or `History/` under `users/<u>/` (made there by hand) is its `goals.json`
+or `history/`, kept in its spelling, while it is the only spelling there; beside the
+`goals.json` or `history/` Bunko wrote, it is a stray Bunko leaves alone (delete it). In a cloud
+library the progress user's reading history and settings are the cloud folder's
+`history/`, `goals.json`, ...; while the folder holds one only in another spelling (a
+`History/` from 0.7), the progress user's writes to it answer 409 until it is renamed.
+
+The empty `library/thumbnails/` folder every earlier start made is removed at the
+first 0.8 start, once (the storage folder then holds `.legacy-thumbnails-checked`);
+one that holds anything, or sits beside another spelling of it, stays as an ordinary
+folder. `thumbnails`/`Thumbnails` is an ordinary series name in 0.8: an empty
+`thumbnails/` series made later stays.
 
 ### First-run setup from another computer
 

@@ -31,6 +31,41 @@ pub fn decide(processor_flag: bool, library_configured: bool, has_processor_conf
     }
 }
 
+/// Whose tools a run with this configuration is, `--processor` given or not.
+pub fn role(config_path: &Path, processor_flag: bool) -> Role {
+    let library_configured = machine::library_configured(config_path);
+    role_and_config(
+        processor_flag,
+        library_configured,
+        machine::find_processor_config,
+    )
+    .0
+}
+
+/// [`decide`] with the `processor.yaml` it went by, if there is one: looked for once, so
+/// that the role and the processor's storage come from the same answer.
+fn role_and_config(
+    processor_flag: bool,
+    library_configured: bool,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> (Role, Option<PathBuf>) {
+    let found = find();
+    let role = decide(processor_flag, library_configured, found.is_some());
+    (role, found)
+}
+
+/// The device preference of `role`, as [`OcrTarget::backend_preference`] says it, before
+/// there is a target. A library configuration that does not load has none (the command
+/// itself says what is wrong with it).
+pub fn preference(role: Role, config_path: &Path) -> String {
+    match role {
+        Role::Library => cfgfile::load_effective_quiet(config_path)
+            .map(|c| c.ocr.effective_backend().to_string())
+            .unwrap_or_default(),
+        Role::Processor => processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok()).0,
+    }
+}
+
 pub struct OcrTarget {
     pub role: Role,
     /// `<storage>`: `backends/` and `models/` live under it.
@@ -41,6 +76,17 @@ pub struct OcrTarget {
     pub library: Option<bunko_core::Config>,
     /// Why this target, for the first line the tools print.
     pub reason: String,
+}
+
+/// A processor's device preference from `MOKURO_OCR_BACKEND` (`raw`): unset or blank is
+/// `auto`; `webgpu`, removed in 0.8.0-beta.3, is read as `vulkan` (the bool says so, for the one
+/// warning `processor serve` logs). What `processor serve`, `install-ocr`, `doctor` and
+/// `models` all go by.
+pub fn processor_backend(raw: Option<String>) -> (String, bool) {
+    match raw.filter(|b| !b.trim().is_empty()) {
+        Some(b) => bunko_core::config::backend_without_webgpu(&b),
+        None => ("auto".into(), false),
+    }
 }
 
 impl OcrTarget {
@@ -61,14 +107,12 @@ impl OcrTarget {
 
     /// The owner's device preference (`ocr.backend`): the library's configuration
     /// (with its `MOKURO_OCR_BACKEND` override); for a processor `MOKURO_OCR_BACKEND`,
-    /// as `processor serve` reads it, else `auto` (what its hardware offers).
+    /// as `processor serve` reads it ([`processor_backend`]), else `auto` (what its
+    /// hardware offers).
     pub fn backend_preference(&self) -> String {
         match (&self.role, &self.library) {
             (Role::Library, Some(c)) => c.ocr.effective_backend().to_string(),
-            _ => std::env::var("MOKURO_OCR_BACKEND")
-                .ok()
-                .filter(|b| !b.trim().is_empty())
-                .unwrap_or_else(|| "auto".into()),
+            _ => processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok()).0,
         }
     }
 
@@ -158,8 +202,18 @@ fn processor_storage(config: Option<&Path>) -> Result<PathBuf, Fail> {
 /// Pick the target for this run.
 pub fn resolve(ctx: &Ctx, processor_flag: bool) -> Result<OcrTarget, Fail> {
     let library_configured = machine::library_configured(&ctx.config_path);
-    let found = machine::find_processor_config();
-    match decide(processor_flag, library_configured, found.is_some()) {
+    let find = machine::find_processor_config;
+    resolve_with(&ctx.config_path, processor_flag, library_configured, find)
+}
+
+fn resolve_with(
+    config_path: &Path,
+    processor_flag: bool,
+    library_configured: bool,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> Result<OcrTarget, Fail> {
+    let (role, found) = role_and_config(processor_flag, library_configured, find);
+    match role {
         Role::Processor => Ok(OcrTarget {
             role: Role::Processor,
             storage: processor_storage(found.as_deref())?,
@@ -172,7 +226,7 @@ pub fn resolve(ctx: &Ctx, processor_flag: bool) -> Result<OcrTarget, Fail> {
             library: None,
         }),
         Role::Library => {
-            let config = cfgfile::load_effective(&ctx.config_path)?;
+            let config = cfgfile::load_effective(config_path)?;
             Ok(OcrTarget {
                 role: Role::Library,
                 storage: config.storage.base_path.clone(),
@@ -201,6 +255,57 @@ mod tests {
         assert_eq!(decide(false, false, false), Role::Library);
     }
 
+    /// A `processor.yaml` written while a tool starts counts from its next look, whole: never
+    /// as the processor with the default storage.
+    #[test]
+    fn the_role_and_the_storage_come_from_one_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, storage) = (dir.path().join("processor.yaml"), dir.path().join("mine"));
+        let text = format!(
+            "library:\n  url: http://127.0.0.1:1\n  username: u\n  password: p\nprocessor:\n  storage: {}\n",
+            serde_json::to_string(&storage).unwrap()
+        );
+        std::fs::write(&yaml, text).unwrap();
+        let looks = std::cell::Cell::new(0);
+        // It is there from the second look on.
+        let find = || {
+            looks.set(looks.get() + 1);
+            (looks.get() > 1).then(|| yaml.clone())
+        };
+        let resolve = || {
+            resolve_with(&dir.path().join("config.yaml"), false, false, find)
+                .unwrap_or_else(|_| panic!("no target"))
+        };
+        let first = resolve();
+        assert_eq!((first.role, looks.get()), (Role::Library, 1));
+        assert_eq!(first.processor_config, None);
+        let second = resolve();
+        assert_eq!((second.role, looks.get()), (Role::Processor, 2));
+        assert_eq!(second.processor_config, Some(yaml.clone()));
+        assert_eq!(second.storage, storage);
+    }
+
+    /// Review I2: a processor's `MOKURO_OCR_BACKEND=webgpu` is `vulkan` for every tool
+    /// that reads the preference (install-ocr then asks for the Vulkan pack), not an
+    /// unknown name that falls back to the ordinary libtorch choice.
+    #[test]
+    fn a_processors_webgpu_preference_is_vulkan_everywhere() {
+        assert_eq!(
+            processor_backend(Some("webgpu".into())),
+            ("vulkan".into(), true)
+        );
+        assert_eq!(processor_backend(Some(" WebGPU ".into())).0, "vulkan");
+        assert_eq!(
+            processor_backend(Some("rocm".into())),
+            ("rocm".into(), false)
+        );
+        assert_eq!(processor_backend(Some("  ".into())), ("auto".into(), false));
+        assert_eq!(processor_backend(None), ("auto".into(), false));
+        let hw = crate::hwdetect::Hardware::default();
+        let pref = processor_backend(Some("webgpu".into())).0;
+        assert!(crate::hwdetect::vulkan_wanted(&pref, &hw, "x86_64-unknown-linux-gnu").is_some());
+    }
+
     #[test]
     fn preference_and_local_ocr_switches() {
         let lib = |f: &dyn Fn(&mut bunko_core::Config)| {
@@ -218,7 +323,6 @@ mod tests {
         assert_eq!(t.backend_preference(), "auto");
         assert_eq!(t.local_ocr_off(), None);
         let t = lib(&|c| c.ocr.backend = "rocm".into());
-        // The AMD GPU, not WebGPU (the ONNX-only design's alias).
         assert_eq!(t.backend_preference(), "rocm");
         let t = lib(&|c| c.ocr.backend = "cpu".into());
         assert_eq!(t.backend_preference(), "cpu");

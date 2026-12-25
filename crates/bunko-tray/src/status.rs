@@ -67,10 +67,11 @@ impl InstallInfo {
         if self.state != "running" {
             return None;
         }
-        let what = if self.stage == "models" {
-            "Installing OCR models"
-        } else {
-            "Installing OCR backend"
+        let what = match self.stage.as_str() {
+            "models" => "Installing OCR models",
+            // The last part: the engines are opened once to see that they start.
+            "check" => "Checking the OCR engines",
+            _ => "Installing OCR backend",
         };
         Some(match self.percent {
             Some(p) => format!("{what}: {}%", p.min(100)),
@@ -113,6 +114,88 @@ pub struct Library {
     pub error: Option<String>,
     /// What holds the queue now (0.7: an engine's first-run speed measurement).
     pub activity: Option<String>,
+    /// Where the library lives and how its store is doing (0.8; absent before).
+    pub storage: Option<Storage>,
+    /// Its first-run setup is not finished (0.8; absent: finished, or not said).
+    pub setup_owed: Option<bool>,
+}
+
+/// `status.library.storage` (0.8): the library's store, as the admin Storage panel
+/// shows it. Every field optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Storage {
+    /// local | gdrive | onedrive | mega | webdav
+    pub backend: String,
+    pub connected: Option<bool>,
+    pub health: Option<StorageHealth>,
+    /// Unix seconds: when the store was last seen in sync.
+    pub synced_at: Option<f64>,
+    pub serve_readers: Option<bool>,
+    /// The sign-in in progress (a device code to enter).
+    pub connect: Option<StorageConnect>,
+    /// `storage-*` problems.
+    pub problems: Vec<Problem>,
+    pub restart_pending: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StorageHealth {
+    /// online | syncing | degraded | offline | needs-reauth | blocked | suspect |
+    /// lease-held
+    pub state: String,
+    pub done: Option<f64>,
+    pub total: Option<f64>,
+    /// Unix seconds (degraded).
+    pub retry_at: Option<f64>,
+    /// lease-held: the other Bunko.
+    pub by: Option<String>,
+    /// blocked: StorageFull | TransferQuota | DailyLimit.
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StorageConnect {
+    pub state: String,
+    pub provider: Option<String>,
+    pub user_code: Option<String>,
+    pub verification_url: Option<String>,
+}
+
+impl Storage {
+    /// The library is in a cloud folder.
+    pub fn is_cloud(&self) -> bool {
+        !self.backend.is_empty() && self.backend != "local"
+    }
+
+    /// "Google Drive", "OneDrive", "MEGA", "WebDAV", "Local folder".
+    pub fn name(&self) -> &'static str {
+        match self.backend.as_str() {
+            "gdrive" => "Google Drive",
+            "onedrive" => "OneDrive",
+            "mega" => "MEGA",
+            "webdav" => "WebDAV",
+            "folder" => "Local folder",
+            _ => "This computer",
+        }
+    }
+
+    pub fn state(&self) -> &str {
+        self.health.as_ref().map_or("", |h| h.state.as_str())
+    }
+
+    /// It needs the owner to sign in again (no sign-in is under way).
+    pub fn needs_sign_in(&self) -> bool {
+        self.is_cloud() && self.state() == "needs-reauth" && self.live_code().is_none()
+    }
+
+    /// The device code being shown, and where to enter it.
+    pub fn live_code(&self) -> Option<(&str, &str)> {
+        let c = self.connect.as_ref().filter(|c| c.state == "code")?;
+        Some((c.user_code.as_deref()?, c.verification_url.as_deref()?))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -170,6 +253,9 @@ pub struct Urls {
     pub dashboard: Option<String>,
     pub library: Option<String>,
     pub logs_dir: Option<String>,
+    /// 0.8: the library server's admin pages are the desktop app's, at this path on its
+    /// control host (opened signed in); absent: they are `<library>/_admin`.
+    pub admin: Option<String>,
 }
 
 impl Status {
@@ -225,6 +311,18 @@ pub(crate) mod tests {
         assert_eq!(s.stats.as_ref().unwrap().cpu_cores_busy, Some(6.5));
         assert_eq!(s.library_url(), Some("https://lib.example"));
         assert!(s.can_pause());
+    }
+
+    #[test]
+    fn a_folder_library_is_named_local_folder() {
+        let st = |backend: &str| Storage {
+            backend: backend.into(),
+            ..Storage::default()
+        };
+        assert_eq!(st("folder").name(), "Local folder");
+        assert!(st("folder").is_cloud());
+        assert_eq!(st("local").name(), "This computer");
+        assert_eq!(st("webdav").name(), "WebDAV");
     }
 
     #[test]

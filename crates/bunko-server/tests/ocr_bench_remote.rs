@@ -4,6 +4,9 @@
 //! over HTTP, the `bench_*` events over the socket, the result stored in the
 //! processor's profile.
 
+// Fixtures are set up and checked with std::fs on purpose.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use bunko_core::generations::default_generation;
@@ -76,8 +79,8 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
     ));
 
     // The processor: a card computing in every format, bf16 three times faster, and a
-    // second engine worker a quarter slower (with widths changing nothing, timing noise
-    // alone could make the width search keep one).
+    // second engine worker that makes a page take three times as long (a coarse clock or a
+    // busy machine closes a gap of a quarter).
     let fake = FakePipeline::new(FakeConfig {
         engines: vec!["hayai-nova".into(), "ppocr-manga".into()],
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
@@ -87,6 +90,7 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
         ]
         .into(),
         useful_width: 1,
+        crowding: 7,
         ..Default::default()
     });
     let mut options = bunko_processor::ServeOptions::new(
@@ -103,6 +107,7 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
                 max_sessions: 1,
                 storage: dir.path().join("processor"),
                 archive_memory_mb: 64,
+                worker_memory_mb: None,
                 auto_update: false,
             },
             update: Default::default(),
@@ -120,6 +125,13 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
         workers_budget: Some(2),
         ..BenchConfig::default()
     };
+    // The library keeps a result only when every trial it rests on spans its window:
+    // the short one the processor measures here.
+    services
+        .ocr
+        .ask(|s| s.bench_min_window = 0.3)
+        .await
+        .expect("the scheduler answers");
     let processor_stop = options.shutdown.clone();
     let processor = tokio::spawn(bunko_processor::serve(options));
 
@@ -183,6 +195,8 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(result["state"], "done", "{result:#}");
+    assert_eq!(result["outcome"], "complete", "{result:#}");
+    assert_eq!(result["can_apply"], true, "{result:#}");
     assert_eq!(result["processor"], "tower");
     assert_eq!(result["sample"], json!({"pages": 8, "volumes": 2}));
     assert_eq!(result["host"]["devices"]["engine"], "gpu:0");
@@ -230,6 +244,30 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
     assert_eq!(on["precision"], "bf16", "{generations:#}");
     assert_eq!(on["bench"], "done");
     assert_eq!(on["trials"].as_array().unwrap().len(), 2);
+    // This server's saved result as the list carries it: whether it may be applied is
+    // decided as it is read, never taken from the file (one written by a release that
+    // did not check its evidence says it may).
+    let mut claimed = serde_json::Map::new();
+    for (k, v) in [
+        ("state", json!("done")),
+        ("key", json!("g-1")),
+        ("processor", json!("local")),
+        ("outcome", json!("complete")),
+        ("can_apply", json!(true)),
+        (
+            "best",
+            json!({"trial": 1, "stage_workers": {"detect": 2}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 5.0}),
+        ),
+    ] {
+        claimed.insert(k.into(), v);
+    }
+    bunko_sched::bench_file::BenchFile::new(&storage)
+        .save("g-1", claimed, &["g-1".to_string()])
+        .unwrap();
+    let generations = get(format!("{url}/_admin/api/ocr/generations")).await;
+    let saved = &generations["generations"][0]["bench"];
+    assert_eq!(saved["outcome"], "complete", "{generations:#}");
+    assert_eq!(saved["can_apply"], false, "{generations:#}");
     let speed = get(format!("{url}/_admin/api/processors")).await;
     let layer = &speed["speed"][0]["layers"][0];
     assert_eq!(speed["speed"][0]["name"], "tower");

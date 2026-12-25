@@ -110,9 +110,12 @@ impl Client {
         Ok(serde_json::from_str(&self.post("/control/resume", "{}")?)?)
     }
 
-    /// Ask a managed instance to shut down cleanly (the tray's Quit).
-    pub fn stop(&self) -> Result<(), ClientError> {
-        self.post("/control/stop", "{}").map(|_| ())
+    /// Ask a managed instance to shut down cleanly. `release`: the tray's Quit, so a
+    /// library server hands its cloud library over on the way out; a restart into an
+    /// updated program passes false.
+    pub fn stop(&self, release: bool) -> Result<(), ClientError> {
+        let body = if release { r#"{"release":true}"# } else { "{}" };
+        self.post("/control/stop", body).map(|_| ())
     }
 
     /// Follow `GET /control/events` and call `on_status` for every `status` event until

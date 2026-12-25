@@ -8,6 +8,7 @@ use crate::http::static_files;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::response::{IntoResponse, Response};
+use bunko_core::BodyStalled;
 use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde_json::{Value, json};
@@ -50,7 +51,7 @@ pub fn options_response(allow: &'static str) -> Response {
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Response> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| {
+    bunko_core::mem::spawn_blocking(f).await.map_err(|e| {
         error!("account task failed: {e}");
         internal_error()
     })
@@ -68,6 +69,8 @@ pub enum JsonBody {
     Empty,
     /// Over `MAX_JSON_BODY_BYTES` (413).
     TooLarge,
+    /// It stopped arriving (408, [`body_stalled`]).
+    Stalled,
     Bytes(bytes::Bytes),
 }
 
@@ -85,8 +88,14 @@ pub async fn read_body(headers: &HeaderMap, body: Body) -> JsonBody {
     match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
         Ok(b) if b.is_empty() => JsonBody::Empty,
         Ok(b) => JsonBody::Bytes(b),
+        Err(e) if BodyStalled::caused(&e) => JsonBody::Stalled,
         Err(_) => JsonBody::TooLarge,
     }
+}
+
+/// The answer to a request whose body stopped arriving.
+pub fn body_stalled() -> Response {
+    json_error(408, "The request did not arrive in time")
 }
 
 /// Parse a JSON object (Python `json.loads(body.decode("utf-8"))` followed by dict
@@ -113,6 +122,11 @@ pub struct Client {
     /// The connection's address was known (`ConnectInfo`); without it `peer` is a
     /// loopback placeholder, which the setup gate must not trust.
     pub peer_known: bool,
+    /// The connection is TLS: the request's own origin is `https://`.
+    pub https: bool,
+    /// The desktop app's control channel brought it ([`super::local::InApp`]): the
+    /// owner, on this computer.
+    pub in_app: bool,
 }
 
 impl Client {
@@ -128,12 +142,14 @@ impl Client {
             peer,
             ip,
             peer_known,
+            https: crate::serve::is_tls(&parts.extensions),
+            in_app: super::local::in_app(&parts.extensions),
         }
     }
 
     /// The `ip:username` limiter key every 0.5.2 login surface uses.
     pub fn limiter_key(&self, username: &str) -> String {
-        format!("{}:{username}", self.ip)
+        crate::http::limiter::login_key(&self.ip, username)
     }
 }
 

@@ -32,7 +32,7 @@ fn defaults() {
         "{s}"
     );
     assert!(
-        s.contains("Registration mode (disabled, self, invite, approval) [self]: "),
+        s.contains("Registration mode (disabled, self, invite, approval) [disabled]: "),
         "{s}"
     );
     assert!(s.contains("\nConnectivity options:\nAccess method (lan, cloudflare, dyndns, reverse-proxy) [lan]: "), "{s}");
@@ -164,6 +164,7 @@ fn admin_ssl_and_dyndns() {
     assert_eq!(v["dyndns"]["domain"], "me.duckdns.org");
     assert_eq!(v["dyndns"]["token"], "secret-token");
     assert_eq!(v["dyndns"]["interval"], 300);
+    assert_eq!(v["registration"]["mode"], "disabled");
     // The admin exists in the new storage's database.
     env.cmd()
         .args(["admin", "list-users"])
@@ -184,4 +185,28 @@ fn eof_aborts() {
         .assert()
         .code(1)
         .stderr("Aborted!\n");
+}
+
+/// A server that runs already keeps its settings until it restarts, and one without an
+/// admin takes no sign-ups: the wizard says both.
+#[test]
+fn says_what_is_left_to_do() {
+    let restart = "If the server is running already, restart it";
+    let no_admin = "mokuro-bunko admin add-user admin --role admin";
+    for (answers_after_storage, made) in [
+        ("\nn\nn\n\n\nn\ny\n", false),
+        ("\nn\ny\nboss\ngoodpassword\ngoodpassword\n\n\nn\ny\n", true),
+    ] {
+        let env = Env::new();
+        let out = env
+            .cmd()
+            .arg("setup")
+            .write_stdin(answers(&env, answers_after_storage))
+            .output()
+            .unwrap();
+        let s = stdout(&out);
+        assert!(out.status.success(), "{s}\n{}", stderr(&out));
+        assert!(s.contains(restart), "{s}");
+        assert_eq!(s.contains(no_admin), !made, "{s}");
+    }
 }

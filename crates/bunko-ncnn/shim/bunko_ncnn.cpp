@@ -332,12 +332,26 @@ void main()
 
 using WeightKey = std::tuple<int, int, int, bool>;  // id, N, K, fp16 storage
 
+#if NCNN_VULKAN
+// One BnGemm's weights on a device, in an allocator of their own: ncnn's weight allocator
+// gives memory back only when it goes itself. The layers that use them hold them. (The
+// buffers go before their allocator: members end in reverse order.)
+struct GemmWeights {
+    ncnn::VkWeightAllocator alloc;
+    ncnn::VkMat W, B;
+    // `min_block`: of the smaller buffer, B. The allocator makes a block of this size or of
+    // the buffer's, whichever is more, and where the driver wants W in memory of its own, B
+    // gets a second block: at the size of both that would be W's again.
+    GemmWeights(const ncnn::VulkanDevice* dev, size_t min_block) : alloc(dev, min_block) {}
+};
+#endif
+
 struct DevState {
     int handles = 0;
     std::map<std::string, ncnn::Pipeline*> pipelines;
-    ncnn::VkAllocator* weights = nullptr;  // owns the shared weights' memory
-    std::map<WeightKey, std::pair<ncnn::VkMat, ncnn::VkMat>> gemm_weights;
-    std::map<WeightKey, int> gemm_refs;
+#if NCNN_VULKAN
+    std::map<WeightKey, std::weak_ptr<GemmWeights>> gemm_weights;
+#endif
     // per storage mode (fp32 / fp16): -1 untested, 0 failed, 1 passed
     int gemm_ok[2] = {-1, -1}, attn_ok[2] = {-1, -1}, argmax_ok[2] = {-1, -1};
     std::string check_log;
@@ -373,12 +387,10 @@ const ncnn::Pipeline* get_pipeline(const ncnn::VulkanDevice* dev, const ncnn::Op
 
 void retain_device(const ncnn::VulkanDevice* dev) {
     std::lock_guard<std::mutex> g(g_mu);
-    DevState& st = g_dev[dev];
-    if (st.handles++ == 0 && !st.weights) st.weights = new ncnn::VkWeightAllocator(dev);
+    g_dev[dev].handles++;
 }
 
-// The last handle on a device frees its pipelines and the shared weights' allocator
-// (every net is cleared first, so no layer still holds a buffer from it).
+// The last handle on a device frees its pipelines (every net is cleared first).
 void release_device(const ncnn::VulkanDevice* dev) {
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_dev.find(dev);
@@ -386,10 +398,6 @@ void release_device(const ncnn::VulkanDevice* dev) {
     DevState& st = it->second;
     for (auto& p : st.pipelines) delete p.second;
     st.pipelines.clear();
-    st.gemm_weights.clear();
-    st.gemm_refs.clear();
-    delete st.weights;
-    st.weights = nullptr;
 }
 
 // call with g_mu held
@@ -481,47 +489,35 @@ public:
     }
     int destroy_pipeline(const ncnn::Option& opt) override {
         if (stock) stock->destroy_pipeline(opt);
-        if (shared_key_valid) {
-            std::lock_guard<std::mutex> g(g_mu);
-            DevState& st = g_dev[vkdev];
-            if (--st.gemm_refs[shared_key] <= 0) {
-                st.gemm_weights.erase(shared_key);
-                st.gemm_refs.erase(shared_key);
-            }
-            shared_key_valid = false;
-        }
-        W_gpu.release();
-        B_gpu.release();
+        if (!shared) return 0;
+        shared.reset();  // the last user frees the memory
+        std::lock_guard<std::mutex> g(g_mu);
+        auto& known = g_dev[vkdev].gemm_weights;
+        auto it = known.find(shared_key);
+        if (it != known.end() && it->second.expired()) known.erase(it);
         return 0;
     }
     int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override {
         if (stock) return stock->upload_model(cmd, opt);
         shared_key = std::make_tuple(wid, N, K, opt.use_fp16_storage);
-        ncnn::VkAllocator* alloc = nullptr;
         {
             std::lock_guard<std::mutex> g(g_mu);
-            DevState& st = g_dev[vkdev];
-            auto it = st.gemm_weights.find(shared_key);
-            if (it != st.gemm_weights.end()) {
-                W_gpu = it->second.first;
-                B_gpu = it->second.second;
-                st.gemm_refs[shared_key]++;
-                shared_key_valid = true;
-            }
-            alloc = st.weights;
+            auto& known = g_dev[vkdev].gemm_weights;
+            auto it = known.find(shared_key);
+            if (it != known.end()) shared = it->second.lock();
         }
-        if (!shared_key_valid) {
+        if (!shared) {
+            const size_t es = opt.use_fp16_storage ? 2u : 4u;
+            auto w = std::make_shared<GemmWeights>(vkdev, ncnn::alignSize(B.total() * es, 4096));
             ncnn::Option o = opt;
             o.use_fp16_packed = false;
-            o.blob_vkallocator = alloc;  // outlives this net: another net may share the buffer
-            cmd.record_upload(W, W_gpu, o);
-            cmd.record_upload(B, B_gpu, o);
-            if (W_gpu.empty() || B_gpu.empty()) return -100;
+            o.blob_vkallocator = &w->alloc;  // may outlive this net: another one may use the buffer
+            cmd.record_upload(W, w->W, o);
+            cmd.record_upload(B, w->B, o);
+            shared = w;  // also where one failed: `cmd` may have recorded the other
+            if (w->W.empty() || w->B.empty()) return -100;
             std::lock_guard<std::mutex> g(g_mu);
-            DevState& st = g_dev[vkdev];
-            st.gemm_weights[shared_key] = {W_gpu, B_gpu};
-            st.gemm_refs[shared_key] = 1;
-            shared_key_valid = true;
+            g_dev[vkdev].gemm_weights[shared_key] = w;
         }
         if (opt.lightmode) {
             W.release();
@@ -538,7 +534,8 @@ public:
     // A decode step's few rows over a long K leave most of the GPU idle (N/64 groups):
     // split K into up to 8 slices of >= 256, then sum the slices in order.
     static int split_count(int M, int N, int K) {
-        if (M > 16 || env_on("BN_NO_SPLITK")) return 1;
+        static const bool no_splitk = env_on("BN_NO_SPLITK");
+        if (M > 16 || no_splitk) return 1;
         const int groups = (N + 63) / 64;
         if (groups >= 64 || K < 512) return 1;
         return std::max(1, std::min({8, K / 256, (96 + groups - 1) / groups}));
@@ -561,7 +558,7 @@ public:
         d1.w = (N + 63) / 64 * 16;
         d1.h = (M + 15) / 16 * 16;
         d1.c = splits;
-        cmd.record_pipeline(split, {x, W_gpu, B_gpu, part}, c, d1);
+        cmd.record_pipeline(split, {x, shared->W, shared->B, part}, c, d1);
         std::vector<ncnn::vk_constant_type> c2(3);
         c2[0].i = M;
         c2[1].i = N;
@@ -570,7 +567,7 @@ public:
         d2.w = M * N;
         d2.h = 1;
         d2.c = 1;
-        cmd.record_pipeline(reduce, {part, B_gpu, y}, c2, d2);
+        cmd.record_pipeline(reduce, {part, shared->B, y}, c2, d2);
         return 0;
     }
     int run(const ncnn::VkMat& x, ncnn::VkMat& y, ncnn::VkCompute& cmd, const ncnn::Option& opt, int v) const {
@@ -593,7 +590,7 @@ public:
         disp.w = (N + tn - 1) / tn * 16;
         disp.h = (M + tm - 1) / tm * 16;
         disp.c = 1;
-        cmd.record_pipeline(pipelines[v], {x, W_gpu, B_gpu, y}, c, disp);
+        cmd.record_pipeline(pipelines[v], {x, shared->W, shared->B, y}, c, disp);
         return 0;
     }
 #endif
@@ -618,11 +615,10 @@ public:
     ncnn::Mat W, B;
     ncnn::Layer* stock = nullptr;
 #if NCNN_VULKAN
-    ncnn::VkMat W_gpu, B_gpu;
     const ncnn::Pipeline* pipelines[4] = {nullptr, nullptr, nullptr, nullptr};
     const ncnn::Pipeline *split = nullptr, *reduce = nullptr;
     WeightKey shared_key;
-    bool shared_key_valid = false;
+    std::shared_ptr<GemmWeights> shared;
 #endif
 };
 
@@ -709,8 +705,10 @@ public:
         if (o.empty()) return -100;
         int rows = chunk_rows;
         if (rows <= 0) {
-            const char* mb = std::getenv("BN_ATTN_MB");
-            const double budget = (mb ? std::atof(mb) : 128.0) * 1024 * 1024;
+            static const double budget = [] {
+                const char* mb = std::getenv("BN_ATTN_MB");
+                return (mb ? std::atof(mb) : 128.0) * 1024 * 1024;
+            }();
             rows = (int)std::max(16.0, std::floor(budget / ((double)Cq * Lk * es)));
         }
         rows = std::max(1, std::min({rows, Mq, 65535 / Cq}));  // softmax groups = Cq * rows
@@ -851,14 +849,11 @@ void register_layers(ncnn::Net& net) {
 struct GpuScratch {
     ncnn::VulkanDevice* dev;
     ncnn::Option opt;
-    GpuScratch(ncnn::VulkanDevice* d, const ncnn::Option& base) : dev(d), opt(base) {
-        opt.blob_vkallocator = dev->acquire_blob_allocator();
-        opt.workspace_vkallocator = opt.blob_vkallocator;
-        opt.staging_vkallocator = dev->acquire_staging_allocator();
-    }
-    ~GpuScratch() {
-        dev->reclaim_blob_allocator(opt.blob_vkallocator);
-        dev->reclaim_staging_allocator(opt.staging_vkallocator);
+    ncnn::VkBlobAllocator blobs;
+    ncnn::VkStagingAllocator staging;
+    GpuScratch(ncnn::VulkanDevice* d, const ncnn::Option& base) : dev(d), opt(base), blobs(d), staging(d) {
+        opt.blob_vkallocator = opt.workspace_vkallocator = &blobs;
+        opt.staging_vkallocator = &staging;
     }
     ncnn::VkMat up(const ncnn::Mat& m) {
         ncnn::Mat src = m;
@@ -1058,9 +1053,8 @@ struct Engine {
     std::mutex mu;  // one batch at a time per handle
     ncnn::Option opt, dl;
     ncnn::VulkanDevice* vkdev = nullptr;
-    ncnn::VkAllocator* blob_alloc = nullptr;
-    ncnn::VkAllocator* ws_alloc = nullptr;
-    ncnn::VkAllocator* staging_alloc = nullptr;
+    // Its own, not ncnn's shared ones, which keep their memory until the process ends.
+    std::unique_ptr<ncnn::VkAllocator> blob_alloc, ws_alloc, staging_alloc;
     std::vector<std::unique_ptr<ncnn::Net>> nets;
     std::vector<std::unique_ptr<ncnn::Net>> xcat;  // by input count
     bool gpu_argmax = true;
@@ -1075,9 +1069,9 @@ struct Engine {
         xcat.clear();
         nets.clear();  // layers drop their shared weights first
         if (vkdev) {
-            if (blob_alloc) vkdev->reclaim_blob_allocator(blob_alloc);
-            if (ws_alloc) vkdev->reclaim_blob_allocator(ws_alloc);
-            if (staging_alloc) vkdev->reclaim_staging_allocator(staging_alloc);
+            blob_alloc.reset();
+            ws_alloc.reset();
+            staging_alloc.reset();
             release_device(vkdev);
         }
     }
@@ -1102,13 +1096,13 @@ struct Engine {
             return BN_ERR_LOAD;
         }
         retain_device(vkdev);
-        blob_alloc = vkdev->acquire_blob_allocator();
-        ws_alloc = vkdev->acquire_blob_allocator();
-        staging_alloc = vkdev->acquire_staging_allocator();
+        blob_alloc = std::make_unique<ncnn::VkBlobAllocator>(vkdev);
+        ws_alloc = std::make_unique<ncnn::VkBlobAllocator>(vkdev);
+        staging_alloc = std::make_unique<ncnn::VkStagingAllocator>(vkdev);
         dl = o;
-        dl.blob_vkallocator = blob_alloc;
-        dl.workspace_vkallocator = ws_alloc;
-        dl.staging_vkallocator = staging_alloc;
+        dl.blob_vkallocator = blob_alloc.get();
+        dl.workspace_vkallocator = ws_alloc.get();
+        dl.staging_vkallocator = staging_alloc.get();
         self_check(vkdev, o);
         std::lock_guard<std::mutex> g(g_mu);
         gpu_argmax = ok_flag(vkdev, 2, o) != 0;
@@ -1135,6 +1129,7 @@ struct Engine {
         if (const char* fake = std::getenv("BN_FAKE_BUDGET_MIB")) budget = (uint32_t)std::atoi(fake);  // tests
         if (budget > 0 && need > budget && !env_on("BN_IGNORE_VRAM")) {
             char buf[256];
+            // The host knows this refusal by its text (`MEMORY_REFUSAL`, bunko-engines/src/vulkan.rs).
             std::snprintf(buf, sizeof buf, "needs about %.0f MiB of GPU memory, %s has %u MiB free", need,
                           vkdev->info.device_name(), budget);
             why = buf;
@@ -1158,9 +1153,9 @@ struct Engine {
 
     ncnn::Extractor ex(ncnn::Net& net) {
         ncnn::Extractor e = net.create_extractor();
-        e.set_blob_vkallocator(blob_alloc);
-        e.set_workspace_vkallocator(ws_alloc);
-        e.set_staging_vkallocator(staging_alloc);
+        e.set_blob_vkallocator(blob_alloc.get());
+        e.set_workspace_vkallocator(ws_alloc.get());
+        e.set_staging_vkallocator(staging_alloc.get());
         return e;
     }
 
@@ -1246,13 +1241,62 @@ constexpr int P_MROPE[3] = {16, 24, 24};
 // C++ only (profiling tools): the shim's custom layers on a bare ncnn::Net.
 void bn_register_layers(ncnn::Net& net) { register_layers(net); }
 
+struct DecoderIds {
+    int p_x = -1, p_mask = -1, p_cos = -1, p_sin = -1, p_out = -1;
+    std::vector<int> p_k, p_v;
+    int s_x = -1, s_mask = -1, s_cos = -1, s_sin = -1, s_out = -1;
+    std::vector<int> s_pk, s_pv, s_nk, s_nv;
+
+    bool init(const ncnn::Net& prefill, const ncnn::Net& step, int layers, bool gpu_argmax) {
+        auto id = [](const ncnn::Net& n, const char* name) -> int {
+            const auto& bs = n.blobs();
+            for (size_t i = 0; i < bs.size(); i++)
+                if (bs[i].name == name) return (int)i;
+            return -1;
+        };
+        const char* out_name = gpu_argmax ? "ids" : "logits";
+        p_x = id(prefill, "x");
+        p_mask = id(prefill, "mask");
+        p_cos = id(prefill, "cos");
+        p_sin = id(prefill, "sin");
+        p_out = id(prefill, out_name);
+        s_x = id(step, "x");
+        s_mask = id(step, "mask");
+        s_cos = id(step, "cos");
+        s_sin = id(step, "sin");
+        s_out = id(step, out_name);
+        if (p_x < 0 || p_mask < 0 || p_cos < 0 || p_sin < 0 || p_out < 0 || s_x < 0 || s_mask < 0 || s_cos < 0 ||
+            s_sin < 0 || s_out < 0)
+            return false;
+        p_k.resize(layers);
+        p_v.resize(layers);
+        s_pk.resize(layers);
+        s_pv.resize(layers);
+        s_nk.resize(layers);
+        s_nv.resize(layers);
+        for (int j = 0; j < layers; j++) {
+            const std::string js = std::to_string(j);
+            p_k[j] = id(prefill, ("k" + js).c_str());
+            p_v[j] = id(prefill, ("v" + js).c_str());
+            s_pk[j] = id(step, ("pk" + js).c_str());
+            s_pv[j] = id(step, ("pv" + js).c_str());
+            s_nk[j] = id(step, ("nk" + js).c_str());
+            s_nv[j] = id(step, ("nv" + js).c_str());
+            if (p_k[j] < 0 || p_v[j] < 0 || s_pk[j] < 0 || s_pv[j] < 0 || s_nk[j] < 0 || s_nv[j] < 0) return false;
+        }
+        return true;
+    }
+};
+
 struct bn_hayai : Engine {
     ncnn::Net *vision = nullptr, *prefill = nullptr, *step = nullptr;
+    DecoderIds dids;
     std::vector<float> emb;  // H_VOCAB x H_DM
 };
 
 struct bn_paddle : Engine {
     ncnn::Net *vision = nullptr, *prefill = nullptr, *step = nullptr;
+    DecoderIds dids;
     std::vector<float> emb;        // vocab x P_DT
     std::vector<float> pos_table;  // 729 x P_DV
     int vocab = 0;
@@ -1403,6 +1447,10 @@ bn_hayai* bn_hayai_load(const char* dir, int gpu, uint32_t flags, char* err, siz
             set_err(err, errlen, why);
             return nullptr;
         }
+        if (!h->dids.init(*h->prefill, *h->step, H_LAYERS, h->gpu_argmax)) {
+            set_err(err, errlen, "hayai decoder graphs missing expected blob names");
+            return nullptr;
+        }
         return h.release();
     } catch (const std::exception& e) {
         set_err(err, errlen, std::string("internal error: ") + e.what());
@@ -1517,19 +1565,24 @@ int bn_hayai_generate(bn_hayai* h, int n, const int32_t* hp, const int32_t* wp, 
             return BN_ERR_RUN;
         }
         ncnn::Extractor ep = h->ex(*h->prefill);
-        ep.input("x", x);
-        ep.input("mask", mask);
-        ep.input("cos", cs);
-        ep.input("sin", sn);
+        ep.input(h->dids.p_x, x);
+        ep.input(h->dids.p_mask, mask);
+        ep.input(h->dids.p_cos, cs);
+        ep.input(h->dids.p_sin, sn);
         for (int j = 0; j < H_LAYERS; j++)
-            if (ep.extract(("k" + std::to_string(j)).c_str(), past[2 * j], cmd) != 0 ||
-                ep.extract(("v" + std::to_string(j)).c_str(), past[2 * j + 1], cmd) != 0) {
+            if (ep.extract(h->dids.p_k[j], past[2 * j], cmd) != 0 ||
+                ep.extract(h->dids.p_v[j], past[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "prefill failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(ep, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (ep.extract(h->dids.p_out, keep, cmd) != 0) {
+            set_err(err, errlen, "prefill failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "prefill failed");
             return BN_ERR_RUN;
         }
@@ -1572,24 +1625,29 @@ int bn_hayai_generate(bn_hayai* h, int n, const int32_t* hp, const int32_t* wp, 
         }
         ncnn::VkCompute cmd(h->vkdev);
         ncnn::Extractor es = h->ex(*h->step);
-        es.input("x", x);
-        es.input("mask", sm);
-        es.input("cos", c1);
-        es.input("sin", s1);
+        es.input(h->dids.s_x, x);
+        es.input(h->dids.s_mask, sm);
+        es.input(h->dids.s_cos, c1);
+        es.input(h->dids.s_sin, s1);
         for (int j = 0; j < H_LAYERS; j++) {
-            es.input(("pk" + std::to_string(j)).c_str(), past[2 * j]);
-            es.input(("pv" + std::to_string(j)).c_str(), past[2 * j + 1]);
+            es.input(h->dids.s_pk[j], past[2 * j]);
+            es.input(h->dids.s_pv[j], past[2 * j + 1]);
         }
         std::vector<ncnn::VkMat> np(2 * H_LAYERS);
         for (int j = 0; j < H_LAYERS; j++)
-            if (es.extract(("nk" + std::to_string(j)).c_str(), np[2 * j], cmd) != 0 ||
-                es.extract(("nv" + std::to_string(j)).c_str(), np[2 * j + 1], cmd) != 0) {
+            if (es.extract(h->dids.s_nk[j], np[2 * j], cmd) != 0 ||
+                es.extract(h->dids.s_nv[j], np[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "decode step failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(es, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (es.extract(h->dids.s_out, keep, cmd) != 0) {
+            set_err(err, errlen, "decode step failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "decode step failed");
             return BN_ERR_RUN;
         }
@@ -1648,6 +1706,10 @@ bn_paddle* bn_paddle_load(const char* dir, int gpu, uint32_t flags, const int32_
         h->prefix.assign(prefix, prefix + n_prefix);
         h->suffix.assign(suffix, suffix + n_suffix);
         for (int i = 0; i < P_HD / 2; i++) h->text_inv[i] = 1.0f / std::pow(500000.0f, (float)(2 * i) / P_HD);
+        if (!h->dids.init(*h->prefill, *h->step, P_LAYERS, h->gpu_argmax)) {
+            set_err(err, errlen, "paddle decoder graphs missing expected blob names");
+            return nullptr;
+        }
         return h.release();
     } catch (const std::exception& e) {
         set_err(err, errlen, std::string("internal error: ") + e.what());
@@ -1723,10 +1785,11 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
     std::vector<ncnn::Mat> heads(b), tails(b);
     ncnn::Mat cs = mat2(P_HD / 2, b * S), sn = mat2(P_HD / 2, b * S);
     ncnn::Mat mask(S, S, b, (size_t)4u);
-    std::vector<char> valid((size_t)b * S, 0);
+    std::vector<int> pads(b);
     std::vector<long> base(b);
     for (int i = 0; i < b; i++) {
         const int len = npre + nimg[i] + nsuf, pad = S - len;
+        pads[i] = pad;
         heads[i] = mat2(P_DT, pad + npre);
         for (int r = 0; r < pad; r++) std::memcpy(heads[i].row(r), &h->emb[(size_t)P_PAD * P_DT], P_DT * 4);
         for (int r = 0; r < npre; r++)
@@ -1752,12 +1815,11 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             mx = std::max(mx, nx + r);
         }
         base[i] = mx + 1;
-        for (int r = pad; r < S; r++) valid[(size_t)i * S + r] = 1;
         ncnn::Mat mc = mask.channel(i);
         for (int q = 0; q < S; q++) {
             float* mr = mc.row(q);
             for (int k = 0; k < S; k++) {
-                const bool allow = (k <= q && valid[(size_t)i * S + k]) || k == q;
+                const bool allow = (k <= q && k >= pad) || k == q;
                 mr[k] = allow ? 0.f : NEG_PADDLE;
             }
         }
@@ -1783,19 +1845,24 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             return BN_ERR_RUN;
         }
         ncnn::Extractor ep = h->ex(*h->prefill);
-        ep.input("x", x);
-        ep.input("mask", mask);
-        ep.input("cos", cs);
-        ep.input("sin", sn);
+        ep.input(h->dids.p_x, x);
+        ep.input(h->dids.p_mask, mask);
+        ep.input(h->dids.p_cos, cs);
+        ep.input(h->dids.p_sin, sn);
         for (int j = 0; j < P_LAYERS; j++)
-            if (ep.extract(("k" + std::to_string(j)).c_str(), past[2 * j], cmd) != 0 ||
-                ep.extract(("v" + std::to_string(j)).c_str(), past[2 * j + 1], cmd) != 0) {
+            if (ep.extract(h->dids.p_k[j], past[2 * j], cmd) != 0 ||
+                ep.extract(h->dids.p_v[j], past[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "prefill failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(ep, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (ep.extract(h->dids.p_out, keep, cmd) != 0) {
+            set_err(err, errlen, "prefill failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "prefill failed");
             return BN_ERR_RUN;
         }
@@ -1808,7 +1875,6 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
     std::vector<std::vector<int>> out(b);
     std::vector<char> done(b);
     for (int i = 0; i < b; i++) done[i] = caps[i] <= 0;
-    std::vector<char> keyvalid = valid;
     int total = S;
     for (int stepi = 0; stepi < max_cap; stepi++) {
         for (int i = 0; i < b; i++) {
@@ -1821,9 +1887,10 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             }
         }
         if (std::all_of(done.begin(), done.end(), [](char d) { return d; }) || stepi + 1 == max_cap) break;
+        total++;
         ncnn::Mat x = mat2(P_DT, b), c1 = mat2(P_HD / 2, b), s1 = mat2(P_HD / 2, b);
-        ncnn::Mat sm(total + 1, 1, b, (size_t)4u);
-        std::vector<char> kv2((size_t)b * (total + 1));
+        ncnn::Mat sm(total, 1, b, (size_t)4u);
+        sm.fill(0.f);
         for (int i = 0; i < b; i++) {
             const int id = done[i] ? P_PAD : tok[i];
             if (id < 0 || id >= h->vocab) {
@@ -1834,35 +1901,33 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             const long p = base[i] + stepi;
             mrope(h, p, p, p, c1.row(i), s1.row(i));
             float* r = sm.channel(i);
-            for (int k = 0; k < total; k++) {
-                r[k] = keyvalid[(size_t)i * total + k] ? 0.f : NEG_PADDLE;
-                kv2[(size_t)i * (total + 1) + k] = keyvalid[(size_t)i * total + k];
-            }
-            r[total] = 0.f;
-            kv2[(size_t)i * (total + 1) + total] = 1;
+            for (int k = 0; k < pads[i]; k++) r[k] = NEG_PADDLE;
         }
-        keyvalid.swap(kv2);
-        total++;
         ncnn::VkCompute cmd(h->vkdev);
         ncnn::Extractor es = h->ex(*h->step);
-        es.input("x", x);
-        es.input("mask", sm);
-        es.input("cos", c1);
-        es.input("sin", s1);
+        es.input(h->dids.s_x, x);
+        es.input(h->dids.s_mask, sm);
+        es.input(h->dids.s_cos, c1);
+        es.input(h->dids.s_sin, s1);
         for (int j = 0; j < P_LAYERS; j++) {
-            es.input(("pk" + std::to_string(j)).c_str(), past[2 * j]);
-            es.input(("pv" + std::to_string(j)).c_str(), past[2 * j + 1]);
+            es.input(h->dids.s_pk[j], past[2 * j]);
+            es.input(h->dids.s_pv[j], past[2 * j + 1]);
         }
         std::vector<ncnn::VkMat> np(2 * P_LAYERS);
         for (int j = 0; j < P_LAYERS; j++)
-            if (es.extract(("nk" + std::to_string(j)).c_str(), np[2 * j], cmd) != 0 ||
-                es.extract(("nv" + std::to_string(j)).c_str(), np[2 * j + 1], cmd) != 0) {
+            if (es.extract(h->dids.s_nk[j], np[2 * j], cmd) != 0 ||
+                es.extract(h->dids.s_nv[j], np[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "decode step failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(es, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (es.extract(h->dids.s_out, keep, cmd) != 0) {
+            set_err(err, errlen, "decode step failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "decode step failed");
             return BN_ERR_RUN;
         }

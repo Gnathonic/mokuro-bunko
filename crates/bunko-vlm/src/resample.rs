@@ -74,17 +74,61 @@ pub(crate) fn coeffs(in_size: usize, out_size: usize, filter: Filter) -> Vec<(us
         .collect()
 }
 
-fn fixed(k: &[f64]) -> Vec<i32> {
+/// Flattened fixed-point filter table: `(bounds, weights)` where each output index has
+/// `(xmin, start, len)` indexing into `weights`. Two allocations total instead of one
+/// `Vec<f64>` + one `Vec<i32>` per output coordinate.
+struct FixedTable {
+    bounds: Vec<(usize, usize, usize)>,
+    weights: Vec<i32>,
+}
+
+fn fixed_table(in_size: usize, out_size: usize, filter: Filter) -> FixedTable {
+    let scale = in_size as f64 / out_size as f64;
+    let fs = scale.max(1.0);
+    let support = filter.support() * fs;
+    let ss = 1.0 / fs;
+    let max_k = (support.ceil() as usize) * 2 + 2;
     let one = f64::from(1u32 << PRECISION_BITS);
-    k.iter()
-        .map(|&v| {
-            if v < 0.0 {
-                (-0.5 + v * one) as i32
-            } else {
-                (0.5 + v * one) as i32
+    let mut bounds = Vec::with_capacity(out_size);
+    let mut weights = Vec::with_capacity(out_size * max_k.min(in_size.max(1)));
+    let mut scratch: Vec<f64> = Vec::with_capacity(max_k);
+    for xx in 0..out_size {
+        let center = (xx as f64 + 0.5) * scale;
+        // C `(int)` truncates toward zero, then clamps
+        let xmin = ((center - support + 0.5) as i64).max(0) as usize;
+        let xmax = ((center + support + 0.5) as i64).min(in_size as i64) as usize;
+        let n = xmax.saturating_sub(xmin);
+        scratch.clear();
+        let mut ww = 0.0f64;
+        for x in 0..n {
+            let v = filter.kernel((x as f64 + xmin as f64 - center + 0.5) * ss);
+            scratch.push(v);
+            ww += v;
+        }
+        let start = weights.len();
+        if ww != 0.0 {
+            for &v in &scratch {
+                let vn = v / ww;
+                let q = if vn < 0.0 {
+                    (-0.5 + vn * one) as i32
+                } else {
+                    (0.5 + vn * one) as i32
+                };
+                weights.push(q);
             }
-        })
-        .collect()
+        } else {
+            for &v in &scratch {
+                let q = if v < 0.0 {
+                    (-0.5 + v * one) as i32
+                } else {
+                    (0.5 + v * one) as i32
+                };
+                weights.push(q);
+            }
+        }
+        bounds.push((xmin, start, n));
+    }
+    FixedTable { bounds, weights }
 }
 
 #[inline]
@@ -99,64 +143,89 @@ pub fn resize(img: &Rgb, out_w: usize, out_h: usize, filter: Filter) -> Rgb {
     if out_w == in_w && out_h == in_h {
         return img.clone();
     }
-    let hz: Vec<(usize, Vec<i32>)> = coeffs(in_w, out_w, filter)
-        .into_iter()
-        .map(|(m, k)| (m, fixed(&k)))
-        .collect();
-    let mut vt: Vec<(usize, Vec<i32>)> = coeffs(in_h, out_h, filter)
-        .into_iter()
-        .map(|(m, k)| (m, fixed(&k)))
-        .collect();
+    if out_w == 0 || out_h == 0 {
+        return Rgb::new(out_w, out_h);
+    }
+    let need_h = out_w != in_w;
+    let need_v = out_h != in_h;
     let half = 1i64 << (PRECISION_BITS - 1);
 
-    let mut cur: Rgb;
-    let src: &Rgb = if out_w != in_w {
-        // rows used by the vertical pass only
-        let first = vt[0].0;
-        let last = vt[out_h - 1].0 + vt[out_h - 1].1.len();
-        for b in &mut vt {
-            b.0 -= first;
-        }
-        let rows = last - first;
-        cur = Rgb::new(out_w, rows);
-        for y in 0..rows {
-            let srow = &img.data[(y + first) * in_w * 3..(y + first + 1) * in_w * 3];
-            let drow = &mut cur.data[y * out_w * 3..(y + 1) * out_w * 3];
-            for (xx, (xmin, k)) in hz.iter().enumerate() {
-                let mut acc = [half; 3];
-                for (x, &w) in k.iter().enumerate() {
-                    let p = (xmin + x) * 3;
-                    for (a, &v) in acc.iter_mut().zip(&srow[p..p + 3]) {
-                        *a += i64::from(v) * i64::from(w);
-                    }
-                }
-                for (d, &a) in drow[xx * 3..xx * 3 + 3].iter_mut().zip(&acc) {
-                    *d = clip8(a);
-                }
-            }
-        }
-        &cur
+    let mut vt = if need_v {
+        Some(fixed_table(in_h, out_h, filter))
     } else {
-        img
+        None
     };
-    if out_h == in_h {
-        return src.clone();
-    }
-    let w = src.width;
-    let mut out = Rgb::new(w, out_h);
-    for (yy, (ymin, k)) in vt.iter().enumerate() {
-        let drow = &mut out.data[yy * w * 3..(yy + 1) * w * 3];
-        for xx in 0..w {
-            let mut acc = [half; 3];
-            for (y, &wt) in k.iter().enumerate() {
-                let p = ((ymin + y) * w + xx) * 3;
-                for (a, &v) in acc.iter_mut().zip(&src.data[p..p + 3]) {
-                    *a += i64::from(v) * i64::from(wt);
+
+    let cur: Option<Rgb> = if need_h {
+        let hz = fixed_table(in_w, out_w, filter);
+        // Only resize the rows the vertical pass will actually read.
+        let (first, rows) = if let Some(vt) = vt.as_mut() {
+            let first = vt.bounds[0].0;
+            let last_b = vt.bounds[out_h - 1];
+            let last = last_b.0 + last_b.2;
+            for b in &mut vt.bounds {
+                b.0 -= first;
+            }
+            (first, last - first)
+        } else {
+            (0, in_h)
+        };
+        let mut cur = Rgb::new(out_w, rows);
+        let half32 = half as i32;
+        for y in 0..rows {
+            let srow = img.data[(y + first) * in_w * 3..(y + first + 1) * in_w * 3]
+                .as_chunks::<3>()
+                .0;
+            let drow = cur.data[y * out_w * 3..(y + 1) * out_w * 3]
+                .as_chunks_mut::<3>()
+                .0;
+            for (dpx, &(xmin, start, len)) in drow.iter_mut().zip(&hz.bounds) {
+                let mut a0 = half32;
+                let mut a1 = half32;
+                let mut a2 = half32;
+                let ks = &hz.weights[start..start + len];
+                let spx = &srow[xmin..xmin + len];
+                for (&w, p) in ks.iter().zip(spx) {
+                    a0 += i32::from(p[0]) * w;
+                    a1 += i32::from(p[1]) * w;
+                    a2 += i32::from(p[2]) * w;
                 }
+                dpx[0] = clip8(i64::from(a0));
+                dpx[1] = clip8(i64::from(a1));
+                dpx[2] = clip8(i64::from(a2));
             }
-            for (d, &a) in drow[xx * 3..xx * 3 + 3].iter_mut().zip(&acc) {
-                *d = clip8(a);
+        }
+        Some(cur)
+    } else {
+        None
+    };
+
+    if !need_v {
+        return cur.unwrap_or_else(|| img.clone());
+    }
+    let vt = vt.expect("need_v implies vt");
+    let src: &Rgb = cur.as_ref().unwrap_or(img);
+    let w = src.width;
+    let row_bytes = w * 3;
+    let mut out = Rgb::new(w, out_h);
+    // Interchanged vertical pass: outer loop over filter taps, inner sequential loop
+    // across `row_bytes` into a reusable L1-resident i32 accumulator (Pillow itself uses
+    // int32_t; max sum 255 * 1.125 * 2^22 + 2^21 ~= 1.21e9 < i32::MAX, so 2x wider SIMD
+    // and bit-exact to Pillow).
+    let half32 = half as i32;
+    let mut acc = vec![0i32; row_bytes];
+    for (yy, &(ymin, start, len)) in vt.bounds.iter().enumerate() {
+        acc.fill(half32);
+        let ks = &vt.weights[start..start + len];
+        for (y, &wt) in ks.iter().enumerate() {
+            let srow = &src.data[(ymin + y) * row_bytes..(ymin + y + 1) * row_bytes];
+            for (a, &v) in acc.iter_mut().zip(srow) {
+                *a += i32::from(v) * wt;
             }
+        }
+        let drow = &mut out.data[yy * row_bytes..(yy + 1) * row_bytes];
+        for (d, &a) in drow.iter_mut().zip(&acc) {
+            *d = clip8(i64::from(a));
         }
     }
     out

@@ -98,13 +98,36 @@ impl Database {
 
     /// Every archive under a folder (exact prefix).
     pub fn forget_volume_uuids_under_prefix(&self, library_prefix: &str) -> Result<usize> {
-        let Some((head, n)) = head(library_prefix) else {
+        let Some((head, _)) = head(library_prefix) else {
             return Ok(0);
         };
+        let upper = crate::uploads::slash_prefix_upper(&head);
+        self.write(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "DELETE FROM volume_identities WHERE volume_key >= ? AND volume_key < ?",
+                )?
+                .execute(params![head, upper])?)
+        })
+    }
+
+    /// One archive moved (a case merge, spec §5.9): its id follows it (a row already
+    /// at the new key is replaced). The per-volume form of
+    /// [`Database::rename_volume_uuids_under_prefix`].
+    pub fn rename_volume_uuid(&self, old_relative: &str, new_relative: &str) -> Result<usize> {
+        let (Some(old), Some(new)) = (
+            normalize_volume_key(old_relative),
+            normalize_volume_key(new_relative),
+        ) else {
+            return Ok(0);
+        };
+        if old == new {
+            return Ok(0);
+        }
         self.write(|conn| {
             Ok(conn.execute(
-                "DELETE FROM volume_identities WHERE substr(volume_key, 1, ?) = ?",
-                params![n, head],
+                "UPDATE OR REPLACE volume_identities SET volume_key = ? WHERE volume_key = ?",
+                params![new, old],
             )?)
         })
     }
@@ -122,12 +145,14 @@ impl Database {
         if old_head == new_head {
             return Ok(0);
         }
+        let upper = crate::uploads::slash_prefix_upper(&old_head);
         self.write(|conn| {
-            Ok(conn.execute(
-                "UPDATE OR REPLACE volume_identities SET volume_key = ? || substr(volume_key, ?) \
-                 WHERE substr(volume_key, 1, ?) = ?",
-                params![new_head, n + 1, n, old_head],
-            )?)
+            Ok(conn
+                .prepare_cached(
+                    "UPDATE OR REPLACE volume_identities SET volume_key = ? || substr(volume_key, ?) \
+                     WHERE volume_key >= ? AND volume_key < ?",
+                )?
+                .execute(params![new_head, n + 1, old_head, upper])?)
         })
     }
 }
@@ -211,5 +236,31 @@ mod tests {
         db.forget_volume_uuid("T/V2.webp").unwrap();
         assert_eq!(db.remembered_volume_uuid("T/V2.cbz").unwrap(), None);
         assert_eq!(db.forget_volume_uuids_under_prefix("/T/").unwrap(), 1);
+    }
+
+    #[test]
+    fn one_volume_renames() {
+        let (_dir, db) = temp_db();
+        db.remember_volume_uuid("kingdom/V1.cbz", "u1").unwrap();
+        db.remember_volume_uuid("kingdom/V2.cbz", "u2").unwrap();
+        assert_eq!(
+            db.rename_volume_uuid("kingdom/V1.mokuro", "Kingdom/V1.cbz")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.remembered_volume_uuid("Kingdom/V1.cbz")
+                .unwrap()
+                .as_deref(),
+            Some("u1")
+        );
+        assert_eq!(db.remembered_volume_uuid("kingdom/V1.cbz").unwrap(), None);
+        assert_eq!(
+            db.remembered_volume_uuid("kingdom/V2.cbz")
+                .unwrap()
+                .as_deref(),
+            Some("u2")
+        );
+        assert_eq!(db.rename_volume_uuid("x.txt", "y.cbz").unwrap(), 0);
     }
 }

@@ -8,21 +8,17 @@ use crate::response::DavError;
 
 /// WsgiDAV `parse_if_match_header`: comma-split, `W/` and quotes stripped (weak tags
 /// compare equal to the strong ones).
-fn parse_etag_list(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in value.split(',') {
-        let mut tag = raw.trim();
-        tag = tag.strip_prefix("W/").unwrap_or(tag);
+fn parse_etag_list(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').filter_map(|raw| {
+        let tag = raw.trim();
+        let tag = tag.strip_prefix("W/").unwrap_or(tag);
         let unquoted = if tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"') {
             &tag[1..tag.len() - 1]
         } else {
             tag
         };
-        if !unquoted.is_empty() {
-            out.push(unquoted.to_string());
-        }
-    }
-    out
+        (!unquoted.is_empty()).then_some(unquoted)
+    })
 }
 
 pub fn parse_http_date(value: &str) -> Option<i64> {
@@ -54,7 +50,7 @@ pub fn evaluate_http(
     let etag = etag.unwrap_or("[]");
     let read = method == Method::GET || method == Method::HEAD;
     if let Some(v) = header(headers, "if-match")
-        && !parse_etag_list(v).iter().any(|t| t == etag || t == "*")
+        && !parse_etag_list(v).any(|t| t == etag || t == "*")
     {
         return Err(DavError::new(
             StatusCode::PRECONDITION_FAILED,
@@ -71,7 +67,7 @@ pub fn evaluate_http(
         ));
     }
     if let Some(v) = header(headers, "if-none-match") {
-        if parse_etag_list(v).iter().any(|t| t == etag || t == "*") {
+        if parse_etag_list(v).any(|t| t == etag || t == "*") {
             if read {
                 return Err(DavError::status(StatusCode::NOT_MODIFIED));
             }

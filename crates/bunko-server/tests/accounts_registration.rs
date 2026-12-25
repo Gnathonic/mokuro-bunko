@@ -6,12 +6,23 @@ use accounts_support::*;
 use bunko_core::Role;
 use bunko_db::{InviteStatus, UserStatus};
 use serde_json::json;
+use std::time::{Duration, Instant};
 
+/// A server that is set up: it has an admin.
 fn env(mode: &str, default_role: &str) -> Env {
-    Env::with_config(|c| {
+    let env = Env::with_config(|c| {
         c.registration.mode = mode.into();
         c.registration.default_role = default_role.into();
-    })
+    });
+    env.user("owner", "owner-password-1", Role::Admin);
+    env
+}
+
+/// The accounts beside the owner's.
+fn signed_up(env: &Env) -> usize {
+    let users = env.db.list_users(None).unwrap();
+    assert_eq!(env.db.count_users(None).unwrap() as usize, users.len());
+    users.iter().filter(|u| u.username != "owner").count()
 }
 
 async fn register(env: &Env, body: serde_json::Value) -> Resp {
@@ -54,6 +65,25 @@ async fn self_registration() {
             .unwrap()
             .contains("already exists")
     );
+}
+
+/// `users/<name>/` holds an account's progress, history and corrections, and a Windows
+/// or macOS library disk folds case: a name that differs from an existing one only in
+/// case would share that account's tree, so it is taken.
+#[tokio::test]
+async fn a_name_differing_only_in_case_is_taken() {
+    let env = env("self", "registered");
+    let r = register(
+        &env,
+        json!({"username": "alice", "password": "password123"}),
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    for name in ["ALICE", "Alice"] {
+        let r = register(&env, json!({"username": name, "password": "password123"})).await;
+        assert_eq!(r.status, 409, "{name}");
+        assert!(env.db.get_user(name).unwrap().is_none(), "{name}");
+    }
 }
 
 #[tokio::test]
@@ -388,4 +418,178 @@ async fn parallel_registrations_with_one_invite_make_one_account() {
         env.db.invite_info(&code).unwrap().unwrap().status,
         InviteStatus::Used
     );
+}
+
+/// Sign-up opens when setup is finished, as the owner chose there: until the server has
+/// an admin nobody registers, in any mode.
+#[tokio::test]
+async fn sign_up_opens_when_setup_is_finished() {
+    for before in ["self", "invite", "approval", "disabled"] {
+        for chosen in ["self", "invite", "approval", "disabled"] {
+            let what = format!("{before}, then {chosen}");
+            let env = Env::with_config(|c| c.registration.mode = before.into());
+            let code = env.db.create_invite(Role::Registered, "7d", None).unwrap();
+            let body = |name: &str| json!({"username": name, "password": "password123", "invite_code": code});
+            let r = register(&env, body("early")).await;
+            let said = if before == "disabled" {
+                "Registration is disabled"
+            } else {
+                "Finish setting up this server first"
+            };
+            assert_eq!(
+                (r.status, r.json()),
+                (403, json!({"error": said})),
+                "{what}"
+            );
+            assert!(env.db.list_users(None).unwrap().is_empty(), "{what}");
+
+            let r = env
+                .send(json_body(
+                    req("POST", "/setup/api/complete"),
+                    json!({"admin": {"username": "admin", "password": "password123"},
+                           "registration": {"mode": chosen}}),
+                ))
+                .await;
+            assert_eq!(r.status, 201, "{what}: {}", r.text());
+
+            let r = register(&env, body("reader")).await;
+            let status = env.db.get_user("reader").unwrap().map(|u| u.status);
+            let expected = match chosen {
+                "disabled" => (403, None),
+                "approval" => (201, Some(UserStatus::Pending)),
+                _ => (201, Some(UserStatus::Active)),
+            };
+            assert_eq!((r.status, status), expected, "{what}: {}", r.text());
+        }
+    }
+}
+
+/// Open registration makes a bounded number of accounts, whoever asks and from however
+/// many addresses; the ones past it are told when to come back.
+#[tokio::test]
+async fn open_registration_makes_a_bounded_number_of_accounts() {
+    let start = Instant::now();
+    let env = env("self", "registered");
+    // The limiter's own clock: how long the test takes plays no part.
+    let clock = |after: u64| {
+        let limiter = &env.deps.core.signup_limiter;
+        limiter.set_now(start + Duration::from_secs(after));
+    };
+    clock(0);
+    let sign_up = async |i: usize, peer: &str| {
+        let r = env
+            .send(json_body(
+                from_peer("POST", "/api/register", peer),
+                json!({"username": format!("user{i}"), "password": "password123"}),
+            ))
+            .await;
+        if r.status == 429 {
+            assert!(r.header("retry-after").unwrap().parse::<u64>().unwrap() > 0);
+            assert!(r.json()["error"].as_str().unwrap().contains("Try again in"));
+        }
+        r.status
+    };
+    let mut made = 0;
+    for i in 0..50 {
+        // One IPv6 network is one client, whatever address of it asks.
+        let status = sign_up(i, &format!("2001:db8:aa:1::{:x}", i + 1)).await;
+        made += usize::from(status == 201);
+    }
+    assert_eq!(made, 10);
+    assert_eq!(signed_up(&env), 10);
+    for i in 50..200 {
+        let status = sign_up(i, &format!("192.0.2.{i}")).await;
+        assert!([201, 429].contains(&status), "{status}");
+    }
+    assert_eq!(signed_up(&env), 60);
+    // A name that is taken costs no sign-up, and then there is one more a minute.
+    assert_eq!(sign_up(0, "192.0.2.1").await, 409);
+    clock(59);
+    assert_eq!(sign_up(200, "192.0.2.1").await, 429);
+    clock(60);
+    assert_eq!(sign_up(200, "192.0.2.1").await, 201);
+    assert_eq!(sign_up(201, "192.0.2.2").await, 429);
+
+    // A wrong form costs nothing, and an invite is let through.
+    env.config().registration.mode = "invite".into();
+    let code = env.db.create_invite(Role::Registered, "7d", None).unwrap();
+    let r = register(
+        &env,
+        json!({"username": "invited", "password": "password123", "invite_code": code}),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// With approval, sign-ups stop while a hundred accounts wait for it.
+#[tokio::test]
+async fn approval_mode_stops_while_too_many_accounts_wait() {
+    let env = env("approval", "registered");
+    for i in 0..100 {
+        env.db
+            .create_user(
+                &format!("waiting{i}"),
+                "password123",
+                Role::Registered,
+                UserStatus::Pending,
+                "",
+            )
+            .unwrap();
+    }
+    let body = json!({"username": "late", "password": "password123"});
+    let r = register(&env, body.clone()).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    assert!(env.db.get_user("late").unwrap().is_none());
+    // The owner was told: it is news again only after a sign-up found room.
+    let limiter = &env.deps.core.signup_limiter;
+    assert!(!limiter.queue_filled(true));
+    env.db.approve_user("waiting0").unwrap();
+    assert_eq!(register(&env, body).await.status, 201);
+    assert!(limiter.queue_filled(true));
+    assert!(!limiter.queue_filled(true));
+}
+
+/// A sign-up the database refuses at the last moment, after its place was taken, gives
+/// that place back: the client's and the server's.
+#[tokio::test]
+async fn a_failed_account_costs_no_sign_up() {
+    let env = env("self", "registered");
+    // One moment for the whole test: no place comes back by itself.
+    env.deps.core.signup_limiter.set_now(Instant::now());
+    let sign_up = async |name: String, peer: &str| {
+        env.send(json_body(
+            from_peer("POST", "/api/register", peer),
+            json!({"username": name, "password": "password123"}),
+        ))
+        .await
+        .status
+    };
+    let database = rusqlite::Connection::open(env.config().storage.layout().database()).unwrap();
+    for mode in ["self", "approval"] {
+        env.config().registration.mode = mode.into();
+        database
+            .execute_batch(
+                "CREATE TRIGGER no_more BEFORE INSERT ON users \
+                 BEGIN INSERT INTO not_there VALUES (1); END;",
+            )
+            .unwrap();
+        // More than one address may (10), and in all more than the server may (60).
+        for i in 0..72 {
+            let peer = format!("192.0.2.{}", 1 + i % 6);
+            assert_eq!(sign_up(format!("lost{i}"), &peer).await, 500, "{mode} {i}");
+        }
+        database.execute_batch("DROP TRIGGER no_more").unwrap();
+        assert_eq!(signed_up(&env), 0, "{mode}");
+    }
+    env.config().registration.mode = "self".into();
+    for address in 1..=6 {
+        let peer = format!("192.0.2.{address}");
+        for i in 0..10 {
+            let name = format!("made{address}-{i}");
+            assert_eq!(sign_up(name, &peer).await, 201, "{peer} {i}");
+        }
+        assert_eq!(sign_up(format!("over{address}"), &peer).await, 429);
+    }
+    assert_eq!(signed_up(&env), 60);
+    assert_eq!(sign_up("late".into(), "192.0.2.99").await, 429);
 }

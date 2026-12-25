@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite;
 
 use crate::config::LibrarySettings;
 use crate::tls::{self, TlsError};
+use crate::worker::wire::LibraryLink;
 
 /// What a refused or failed exchange means for the serve loop.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -80,6 +81,11 @@ impl Credentials {
 
     pub fn basic(&self) -> &str {
         &self.basic
+    }
+
+    /// The bearer token, once issued.
+    pub fn token(&self) -> Option<String> {
+        self.bearer.read().clone()
     }
 
     pub fn has_token(&self) -> bool {
@@ -146,6 +152,11 @@ struct Inner {
 }
 
 pub(crate) const JSON_TIMEOUT: Duration = Duration::from_secs(30);
+/// The registration and the socket's opening are answered by the library's OCR
+/// scheduler, one message at a time, so a library busy with a large queue may take a
+/// while. Giving up early re-registers, which only adds to its queue. 90 s stays under
+/// the 100 s a Cloudflare tunnel holds a request open.
+pub(crate) const REGISTER_TIMEOUT: Duration = Duration::from_secs(90);
 const UPLOAD_ATTEMPTS: usize = 3;
 
 impl LibraryClient {
@@ -162,6 +173,14 @@ impl LibraryClient {
                 creds: Arc::new(Credentials::new(&library.username, &library.password)),
             }),
         })
+    }
+
+    /// The client an OCR worker downloads and uploads with, logged in as the process
+    /// that registered is.
+    pub fn for_link(link: &LibraryLink) -> Result<LibraryClient, ClientError> {
+        let client = LibraryClient::new(&link.library, &link.name)?;
+        client.inner.creds.set_token(link.token.clone());
+        Ok(client)
     }
 
     pub fn url(&self) -> &str {
@@ -245,7 +264,7 @@ impl LibraryClient {
             .header(AUTHORIZATION, self.inner.creds.header())
             .header(ACCEPT, "application/json")
             .json(request)
-            .timeout(JSON_TIMEOUT)
+            .timeout(REGISTER_TIMEOUT)
             .send()
             .await
             .map_err(|e| {
@@ -318,7 +337,7 @@ impl LibraryClient {
             false,
             Some(connector),
         );
-        let result = tokio::time::timeout(JSON_TIMEOUT, connect)
+        let result = tokio::time::timeout(REGISTER_TIMEOUT, connect)
             .await
             .map_err(|_| {
                 SocketRefusal::Other(ClientError::Library(

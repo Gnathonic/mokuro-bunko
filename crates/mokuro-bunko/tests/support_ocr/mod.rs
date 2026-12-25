@@ -10,6 +10,78 @@ use bunko_engines::torch::abi::{BT_ABI_VERSION, PACK_JSON, library_file_name};
 /// Installs a fake pack in `<storage>/backends` reporting the CPU and, when `gpu`, an
 /// sm_80 CUDA card. False when there is no rustc.
 pub fn fake_pack(storage: &Path, gpu: bool) -> bool {
+    fake_pack_with(storage, gpu, "")
+}
+
+/// [`fake_pack`] whose library also exports the 0.8 GPU block detection entry point
+/// (`bt_detect_blocks`, never called here).
+pub fn fake_pack_detecting(storage: &Path, gpu: bool) -> bool {
+    fake_pack_with(
+        storage,
+        gpu,
+        "#[unsafe(no_mangle)] pub extern \"C\" fn bt_detect_blocks() -> i32 { -1 }\n",
+    )
+}
+
+/// Installs a fake ROCm pack in `dir` whose library appends to `$FIXTURE_ENV_OUT`, when it
+/// starts and at each `bt_devices`, a line of the call, a tab, and the values of `vars` as
+/// the process has them then (`-`: unset), tabs between them. The call at its start is
+/// `init`, or `init-cpu` when it is told to keep to the CPU. False when there is no rustc.
+pub fn fake_pack_noting_env(dir: &Path, vars: &[&str]) -> bool {
+    let scratch = dir.parent().unwrap().join("fixture");
+    // The noting functions go around the plain ones, renamed.
+    let vars = format!("{vars:?}");
+    let note = r##"
+fn note(call: &str) {
+    use std::io::Write;
+    let of = |v: &&str| std::env::var(v).unwrap_or("-".into());
+    let line: Vec<String> = [call.to_string()].into_iter().chain(VARS.iter().map(of)).collect();
+    let out = std::env::var("FIXTURE_ENV_OUT").unwrap();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(out).unwrap();
+    f.write_all((line.join("\t") + "\n").as_bytes()).unwrap();
+}
+"##
+    .replace("VARS", &vars);
+    if !fake_pack_with(&scratch, false, &note) {
+        return false;
+    }
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    let built = scratch.join("backends/torch-cpu-2.13.0");
+    let src = std::fs::read_to_string(built.join("fixture.rs"))
+        .unwrap()
+        .replace("bt_init(_c:", "bt_init(c:")
+        .replace(
+            "-> i32 { 0 }",
+            "-> i32 {
+                let c = unsafe { std::ffi::CStr::from_ptr(c) }.to_str().unwrap();
+                note(if c.contains(r#\"\"cpu_only\":true\"#) { \"init-cpu\" } else { \"init\" });
+                0
+            }",
+        )
+        .replace(
+            "    unsafe { *out =",
+            "    note(\"devices\");\n    unsafe { *out =",
+        );
+    let rs = scratch.join("noting.rs");
+    std::fs::write(&rs, src).unwrap();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let built_it = Command::new(rustc)
+        .args(["--edition", "2024", "--crate-type", "cdylib", "-o"])
+        .arg(dir.join(library_file_name()))
+        .arg(&rs)
+        .status()
+        .unwrap();
+    assert!(built_it.success());
+    // The manifest last: with it the pack is there.
+    let manifest = std::fs::read_to_string(built.join(PACK_JSON))
+        .unwrap()
+        .replace(r#""variant":"cpu""#, r#""variant":"rocm7.1""#);
+    assert!(manifest.contains("rocm7.1"));
+    std::fs::write(dir.join(PACK_JSON), manifest).unwrap();
+    true
+}
+
+fn fake_pack_with(storage: &Path, gpu: bool, extra: &str) -> bool {
     let dir = storage.join("backends/torch-cpu-2.13.0");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     let (arch, isa) = match std::env::consts::ARCH {
@@ -40,7 +112,7 @@ pub fn fake_pack(storage: &Path, gpu: bool) -> bool {
 #[unsafe(no_mangle)] pub extern "C" fn bt_info() -> i32 {{ -1 }}
 #[unsafe(no_mangle)] pub extern "C" fn bt_read() -> i32 {{ -1 }}
 #[unsafe(no_mangle)] pub extern "C" fn bt_free() {{}}
-"##
+{extra}"##
     );
     let rs = dir.join("fixture.rs");
     std::fs::write(&rs, src).unwrap();

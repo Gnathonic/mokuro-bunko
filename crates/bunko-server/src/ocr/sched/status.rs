@@ -2,12 +2,13 @@
 //! connected machines, holds, the raw queue-page status, the reader queue file's
 //! content and one volume's outlook (spec ocr-scheduling §15.3, §19–§20, §23–§25).
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bunko_core::generations::Generation;
 use bunko_sched::outlook::{OwedRow, pending_entries};
-use bunko_sched::plan::{PlanInputs, QueuePlan, job_identity, plan_queue};
+use bunko_sched::plan::{PlanInputs, QueuePlan, job_identity, plan_queue_refs};
 use bunko_sched::speed::{RowRef, SPEED_WINDOW_SECONDS, speed_report};
 use serde_json::{Map, Value, json};
 
@@ -17,7 +18,8 @@ use crate::ocr::types::{Job, LOCAL};
 /// The raw (unshaped) queue status, as `QueueAPI.raw_status` assembles it.
 pub type RawStatus = Map<String, Value>;
 
-/// `QUEUE_REPORT_LIMIT`: waiting volumes the queue file lists.
+/// `QUEUE_REPORT_LIMIT`: waiting jobs the queue file lists, those that finish soonest
+/// (running jobs and jobs about to start are listed on top).
 pub const QUEUE_REPORT_LIMIT: usize = 100;
 
 /// A row's precision hold: `"No connected machine can run <mode>"`.
@@ -71,16 +73,27 @@ impl Scheduler {
         }
     }
 
-    /// `_every_machine_held()`: held = a hold, or (remote) an open breaker.
+    /// `_every_machine_held()`: held = a hold, a pause, or (remote) an open breaker. Not
+    /// a machine that replaces its OCR worker: what it reads goes on, and nobody paused
+    /// the queue (what the queue files say).
     pub fn every_machine_held(&self) -> bool {
+        self.machines_held(false)
+    }
+
+    /// [`Self::every_machine_held`], a replacement counted as a hold when `replacing`:
+    /// no scan starts while every machine takes no new work.
+    pub(super) fn machines_held(&self, replacing: bool) -> bool {
         let mut seen = false;
         for m in self.machines.values() {
             if !m.connected() || (m.local && !self.settings.local_processing) {
                 continue;
             }
             seen = true;
-            let held =
-                self.held(&m.name) || m.pause.is_some() || (!m.local && self.breaker_open(&m.pid));
+            let paused = m
+                .pause
+                .as_ref()
+                .is_some_and(|a| replacing || !a.is_replacing());
+            let held = self.held(&m.name) || paused || (!m.local && self.breaker_open(&m.pid));
             if !held {
                 return false;
             }
@@ -90,6 +103,9 @@ impl Scheduler {
 
     /// `queue_hold()`: why the WHOLE queue is not moving, or None.
     pub fn queue_hold(&self) -> Option<&'static str> {
+        if let Some(reason) = self.storage_hold() {
+            return Some(reason);
+        }
         if self.processing_hold().is_some() {
             return Some("no-processor");
         }
@@ -154,7 +170,7 @@ impl Scheduler {
     // --- cards and lists -----------------------------------------------------------------------
 
     /// Volumes whose primary row has a live failure record (not made void by a replaced
-    /// archive) → the public text of its kind, keyed by the casefolded library-relative
+    /// archive) → the public text of its kind, keyed by the folded library-relative
     /// archive path. What the catalog's "OCR failed" badge says; never the error itself.
     pub fn failing_volumes(&self) -> std::collections::HashMap<String, String> {
         let Some(primary) = self.settings.rows.iter().find(|r| r.primary) else {
@@ -170,7 +186,7 @@ impl Scheduler {
             if row != Some(primary.name.as_str()) || key.ends_with("@upgrade") {
                 continue;
             }
-            let mtime = std::fs::metadata(library.join(key))
+            let mtime = bunko_store::fs::metadata(library.join(key))
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -181,7 +197,7 @@ impl Scheduler {
             let error = record.get("error").and_then(Value::as_str).unwrap_or("");
             let kind = bunko_sched::failures::FailureKind::of(error);
             out.insert(
-                bunko_library::pyunicode::casefold(key),
+                bunko_core::names::fold_name(key),
                 kind.public_text().to_string(),
             );
         }
@@ -268,6 +284,13 @@ impl Scheduler {
         if job.upgrade {
             e.insert("kind".into(), json!("upgrade"));
         }
+        // Held: the plan leaves it out of the lanes and shows why.
+        if let Some(reason) = &self.upgrade_held
+            && self.replaces_in_place(job)
+        {
+            e.insert("held".into(), json!(true));
+            e.insert("reason".into(), json!(reason));
+        }
         let key = self.failure_key_of(job, row);
         let mtime = self.owed.volumes.get(&*job.rel).map(|v| v.mtime);
         if let Some(attempts) = bunko_sched::failures::pending_attempts(
@@ -311,18 +334,33 @@ impl Scheduler {
         list
     }
 
+    /// Borrowed non-running pending entries, preserving exact `job_identity` and
+    /// `Value::Null` equality without cloning the queue maps.
+    pub fn plan_item_refs<'a>(
+        pending: &'a [Map<String, Value>],
+        running: &[Map<String, Value>],
+    ) -> Vec<&'a Map<String, Value>> {
+        // A few volumes per lane run: they are compared as values, not by a text key
+        // made for each of a large queue's thousands of entries.
+        static NULL: Value = Value::Null;
+        let running_keys: Vec<(Value, Value, Value)> = running.iter().map(job_identity).collect();
+        let runs = |e: &Map<String, Value>| {
+            running_keys.iter().any(|(s, v, g)| {
+                e.get("series").unwrap_or(&NULL) == s
+                    && e.get("volume").unwrap_or(&NULL) == v
+                    && e.get("generation_id").unwrap_or(&NULL) == g
+            })
+        };
+        pending.iter().filter(|e| !runs(e)).collect()
+    }
+
     /// `plan_items`: the pending list without what runs.
     pub fn plan_items(
         pending: &[Map<String, Value>],
         running: &[Map<String, Value>],
     ) -> Vec<Map<String, Value>> {
-        let running_keys: HashSet<String> = running
-            .iter()
-            .map(|j| format!("{:?}", job_identity(j)))
-            .collect();
-        pending
-            .iter()
-            .filter(|e| !running_keys.contains(&format!("{:?}", job_identity(e))))
+        Self::plan_item_refs(pending, running)
+            .into_iter()
             .cloned()
             .collect()
     }
@@ -342,17 +380,84 @@ impl Scheduler {
         pending: &[Map<String, Value>],
         through: Option<i64>,
     ) -> QueuePlan {
+        let refs: Vec<&Map<String, Value>> = pending.iter().collect();
+        self.queue_plan_refs(running, &refs, through)
+    }
+
+    /// [`Self::queue_plan`] over borrowed pending entries, computing the median across
+    /// the whole filtered slice while cloning only emitted items through `through`.
+    pub fn queue_plan_refs(
+        &self,
+        running: &[Map<String, Value>],
+        pending: &[&Map<String, Value>],
+        through: Option<i64>,
+    ) -> QueuePlan {
         let pricing = self.pricing();
         let lane_machines = self.lane_machines();
+        // A machine held on its own (its benchmark, a pause) or whose downloads are
+        // held takes no new work: its idle lanes would price waiting jobs at "now + run
+        // time", which moves with the clock while the others' finishing times stay put.
+        // Its lanes take no waiting job in the plan (its running cards stay priced).
+        // When every machine is held the whole queue is (`queue_hold`): all keep
+        // planning, and the queue file follows plan order.
+        let stalled: HashSet<&str> = {
+            let stalled: HashSet<&str> = lane_machines
+                .iter()
+                .map(String::as_str)
+                .filter(|name| {
+                    self.machine_by_name(name).is_some_and(|m| {
+                        self.held(&m.name)
+                            || m.pause.is_some()
+                            || (!m.local && self.breaker_open(&m.pid))
+                    })
+                })
+                .collect();
+            if lane_machines.iter().all(|m| stalled.contains(m.as_str())) {
+                HashSet::new()
+            } else {
+                stalled
+            }
+        };
+        // Asked per item and lane, answered per row and machine: a refusal reads the
+        // machine's profile from disk, and a large queue is tens of thousands of asks.
+        let refusals: RefCell<HashMap<String, HashMap<String, Option<String>>>> =
+            RefCell::default();
         let refusal = |g: &str, machine: &str| -> Option<String> {
-            let row = self.settings.rows.iter().find(|r| r.id == g)?;
-            let m = self.machine_by_name(machine)?;
-            self.refusal(&m.pid, row)
+            if stalled.contains(machine) {
+                return Some(format!("{machine} takes no new work now"));
+            }
+            if let Some(known) = refusals.borrow().get(g).and_then(|m| m.get(machine)) {
+                return known.clone();
+            }
+            let found = self
+                .settings
+                .rows
+                .iter()
+                .find(|r| r.id == g)
+                .and_then(|row| {
+                    let m = self.machine_by_name(machine)?;
+                    self.refusal(&m.pid, row)
+                });
+            refusals
+                .borrow_mut()
+                .entry(g.to_string())
+                .or_default()
+                .insert(machine.to_string(), found.clone());
+            found
         };
         let hold = |g: &str| -> Option<String> {
             let row = self.settings.rows.iter().find(|r| r.id == g)?;
-            (row.precision_applies() && bunko_core::engines::is_forced_precision(&row.precision))
-                .then(|| hold_reason(&row.precision))
+            if row.precision_applies() && bunko_core::engines::is_forced_precision(&row.precision) {
+                return Some(hold_reason(&row.precision));
+            }
+            // Only machines that take no new work now could run it.
+            stalled
+                .iter()
+                .any(|name| {
+                    self.machine_by_name(name)
+                        .is_some_and(|m| self.refusal(&m.pid, row).is_none())
+                })
+                .then(|| "Waiting for a machine that takes no new work now".to_string())
         };
         let inputs = PlanInputs {
             lane_count: lane_machines.len().max(1),
@@ -362,8 +467,9 @@ impl Scheduler {
             through,
             refusal_for: Some(&refusal),
             hold_for: Some(&hold),
+            by_volume: self.settings.by_volume,
         };
-        plan_queue(running, pending, &inputs)
+        plan_queue_refs(running, pending, &inputs)
     }
 
     /// `connected_machines()` (§25.2), in lane order.
@@ -413,7 +519,7 @@ impl Scheduler {
 
     pub fn speed(&self, running: &[Map<String, Value>]) -> Vec<Value> {
         let rows: Vec<RowRef> = self
-            .enabled_rows()
+            .run_rows()
             .iter()
             .map(|r| RowRef {
                 id: r.id.clone(),
@@ -482,17 +588,18 @@ impl Scheduler {
         out
     }
 
-    /// The enabled rows in run order: `[{id, name, engine, detector}]`.
+    /// The enabled rows in run order ([`Self::run_rows`]): `[{id, name, engine,
+    /// detector}]`.
     pub fn generation_order(&self) -> Vec<Value> {
-        self.enabled_rows().iter().map(|r| json!({"id": r.id, "name": r.name, "engine": r.engine, "detector": r.effective_detector()})).collect()
+        self.run_rows().iter().map(|r| json!({"id": r.id, "name": r.name, "engine": r.engine, "detector": r.effective_detector()})).collect()
     }
 
     /// `QueueAPI.raw_status` (the input of the queue page's shaping).
     pub fn raw_status(&mut self) -> RawStatus {
         let running = self.running_jobs();
         let pending = self.pending_jobs();
-        let items = Self::plan_items(&pending, &running);
-        let plan = self.queue_plan(&running, &items, None);
+        let items = Self::plan_item_refs(&pending, &running);
+        let plan = self.queue_plan_refs(&running, &items, None);
         let mut raw = Map::new();
         raw.insert(
             "current".into(),
@@ -507,7 +614,8 @@ impl Scheduler {
         );
         raw.insert(
             "pending_ocr".into(),
-            Value::Array(plan.pending.iter().cloned().map(Value::Object).collect()),
+            // Moved, not copied: a large queue's list is thousands of entries.
+            Value::Array(plan.pending.into_iter().map(Value::Object).collect()),
         );
         raw.insert("queue_done_at".into(), json!(plan.done_at));
         raw.insert(
@@ -517,6 +625,17 @@ impl Scheduler {
         raw.insert("failed".into(), Value::Array(self.failed_list()));
         raw.insert("backend".into(), json!(self.backend_label()));
         raw.insert("generations".into(), Value::Array(self.generation_order()));
+        // Why `generations` are in the order they are: configured, waiting (for every
+        // layer of the preset to be measured) or measured (fastest first).
+        raw.insert("run_order".into(), json!(self.run_order_reason().as_str()));
+        raw.insert(
+            "queue_order".into(),
+            json!(if self.settings.by_volume {
+                "volume"
+            } else {
+                "generation"
+            }),
+        );
         raw.insert(
             "skipped_missing_pages".into(),
             Value::Array(self.skipped_missing_pages()),
@@ -525,6 +644,7 @@ impl Scheduler {
             "paused_for_benchmark".into(),
             self.paused_for_benchmark().unwrap_or(Value::Null),
         );
+        raw.insert("first_estimates".into(), Value::Array(self.quick_views()));
         raw.insert(
             "processing_hold".into(),
             self.processing_hold().unwrap_or(Value::Null),
@@ -535,6 +655,18 @@ impl Scheduler {
             Value::Array(self.connected_machines()),
         );
         raw.insert("speed".into(), Value::Array(self.speed(&plan.running)));
+        raw.insert("orphans_unproven".into(), json!(self.orphans_unproven));
+        raw.insert("walks".into(), json!(self.walks));
+        if self.waiting_for_library {
+            raw.insert("initial_scan".into(), json!({"stage":"listing"}));
+        } else if self.walks == 0 && self.remote_library() {
+            raw.insert(
+                "initial_scan".into(),
+                json!({
+                    "stage":"checking", "done":self.owed.checked, "total":self.owed.total
+                }),
+            );
+        }
         raw
     }
 
@@ -569,6 +701,38 @@ impl Scheduler {
         rows
     }
 
+    /// [`crate::ocr::actor::OwedBoard`]: what [`Self::owed_rows`] gives for every
+    /// owed volume, in one pass.
+    pub fn owed_board(&self) -> crate::ocr::actor::OwedBoard {
+        let mut rows: Vec<OwedRow> = self
+            .enabled_rows()
+            .into_iter()
+            .map(|r| OwedRow {
+                id: r.id,
+                name: r.name,
+                primary: r.primary,
+            })
+            .collect();
+        rows.sort_by_key(|r| !r.primary);
+        let volumes = self
+            .owed
+            .volumes
+            .iter()
+            .filter_map(|(rel, v)| {
+                let owed: Vec<u16> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        v.rows.iter().any(|g| **g == *r.id) || (v.upgrade && r.primary)
+                    })
+                    .filter_map(|(i, _)| u16::try_from(i).ok())
+                    .collect();
+                (!owed.is_empty()).then(|| (rel.clone(), owed))
+            })
+            .collect();
+        crate::ocr::actor::OwedBoard { rows, volumes }
+    }
+
     /// `OcrControl.volume_pending`: `[{kind, id, eta}]`, None when this process schedules
     /// nothing, `[]` when nothing is owed.
     pub fn volume_pending(&mut self, rel: &str, max_items: Option<usize>) -> Vec<Value> {
@@ -582,23 +746,20 @@ impl Scheduler {
         if self.queue_hold().is_none() {
             let running = self.running_jobs();
             let pending = self.pending_jobs();
-            let items = Self::plan_items(&pending, &running);
-            let ours: Vec<usize> = items
+            let items = Self::plan_item_refs(&pending, &running);
+            let last = items
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| {
+                .rev()
+                .find(|(_, e)| {
                     e.get("series").and_then(Value::as_str) == Some(series.as_str())
                         && e.get("volume").and_then(Value::as_str) == Some(volume.as_str())
                 })
                 .map(|(i, _)| i)
-                .collect();
-            let last = ours
-                .last()
-                .copied()
                 .filter(|l| max_items.is_none_or(|m| *l < m));
             let plan = match last {
-                Some(l) => self.queue_plan(&running, &items, Some(l as i64)),
-                None => self.queue_plan(&running, &[], None),
+                Some(l) => self.queue_plan_refs(&running, &items, Some(l as i64)),
+                None => self.queue_plan_refs(&running, &[], None),
             };
             planned.extend(plan.running);
             planned.extend(plan.pending);
@@ -607,136 +768,303 @@ impl Scheduler {
     }
 
     /// `OcrControl.queue_document`: `(held, volumes, pending_volumes)` for the reader's
-    /// queue file. Volumes: every running one, then the next 100 waiting, in order.
+    /// queue file ([`bunko_sched::queue_window`]): every running job, the jobs claimed
+    /// but not started, then the next [`QUEUE_REPORT_LIMIT`] waiting jobs that finish
+    /// soonest, grouped by volume. A volume carries only its listed jobs (plus those a
+    /// row hold keeps, shown held); a job left out is still owed, and the volume's
+    /// manifest ([`Self::volume_pending`]) names every one.
     pub fn queue_document(&mut self) -> (Option<&'static str>, Vec<Value>, usize) {
+        use bunko_sched::queue_window::{Listed, queue_window};
         let held = self.queue_hold();
         let running = self.running_jobs();
         let pending = self.pending_jobs();
-        let items = Self::plan_items(&pending, &running);
-        let plan = self.queue_plan(&running, &items, None);
-        let mut order: Vec<(String, String)> = Vec::new();
-        let mut jobs: std::collections::HashMap<
-            (String, String),
-            indexmap::IndexMap<String, Map<String, Value>>,
-        > = Default::default();
-        let mut running_now: HashSet<(String, String, String)> = HashSet::new();
-        for (entry, is_running) in plan
-            .running
-            .iter()
-            .map(|e| (e, true))
-            .chain(plan.pending.iter().map(|e| (e, false)))
-        {
-            let (Some(s), Some(v), Some(g)) = (
-                entry.get("series").and_then(Value::as_str),
-                entry.get("volume").and_then(Value::as_str),
-                entry.get("generation_id").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            let key = (s.to_string(), v.to_string());
-            if !jobs.contains_key(&key) {
-                order.push(key.clone());
-                jobs.insert(key.clone(), Default::default());
-            }
-            if is_running {
-                running_now.insert((s.to_string(), v.to_string(), g.to_string()));
-            }
-            jobs.get_mut(&key)
-                .expect("inserted above")
-                .entry(g.to_string())
-                .or_insert_with(|| entry.clone());
-        }
-        let rank = self.rank();
-        let running_volumes: HashSet<(String, String)> = running_now
-            .iter()
-            .map(|(s, v, _)| (s.clone(), v.clone()))
+        let items = Self::plan_item_refs(&pending, &running);
+        let plan = self.queue_plan_refs(&running, &items, None);
+        // Claimed, no card yet: the session is opening or the archive is being spooled.
+        // Sorted so the file (and its ETag) does not follow the map's order.
+        let mut waiting_claims: Vec<&Job> = self
+            .claims
+            .keys()
+            .filter(|j| !self.cards.contains_key(*j))
             .collect();
-        let pending_volumes = order
-            .iter()
-            .filter(|k| !running_volumes.contains(*k))
-            .count();
-        let mut waiting_listed = 0;
+        waiting_claims.sort();
+        let claimed: Vec<Map<String, Value>> = waiting_claims
+            .into_iter()
+            .filter_map(|job| {
+                let row = self.row(&job.gid)?;
+                let mut e = Map::new();
+                e.insert("series".into(), json!(job.series()));
+                e.insert("volume".into(), json!(job.volume()));
+                e.insert("generation_id".into(), json!(row.id));
+                e.insert("generation".into(), json!(row.name));
+                Some(e)
+            })
+            .collect();
+        // Held, the plan still prices jobs on idle lanes at "now + run time": order by
+        // plan position, or the window would reorder itself as the clock moves.
+        let window = queue_window(&plan, &claimed, QUEUE_REPORT_LIMIT, held.is_none());
         let mut volumes = Vec::new();
-        for (series, volume) in order {
-            let key = (series.clone(), volume.clone());
-            if !running_volumes.contains(&key) {
-                if waiting_listed >= QUEUE_REPORT_LIMIT {
-                    continue;
-                }
-                waiting_listed += 1;
-            }
-            let listed = &jobs[&key];
-            let rel = if series == "." {
-                format!("{volume}.cbz")
-            } else {
-                format!("{series}/{volume}.cbz")
-            };
-            let mut rows: Vec<bunko_core::generations::Generation> = Vec::new();
-            for o in self.owed_rows(&rel) {
-                if let Some(r) = self.settings.rows.iter().find(|r| r.id == o.id) {
-                    rows.push(r.clone());
-                }
-            }
-            for g in listed.keys() {
-                if !rows.iter().any(|r| r.id == *g)
-                    && let Some(r) = self.settings.rows.iter().find(|r| r.id == *g)
-                {
-                    rows.push(r.clone());
-                }
-            }
-            rows.sort_by_key(|r| (!r.primary, rank.get(&r.id).copied().unwrap_or(rank.len())));
+        for listed in &window.volumes {
             let mut out = Vec::new();
-            for row in rows {
-                let priced = listed.get(&row.id);
-                let is_running =
-                    running_now.contains(&(series.clone(), volume.clone(), row.id.clone()));
-                let state = if is_running {
-                    "running"
-                } else if priced.is_none()
-                    || held.is_some()
-                    || priced.is_some_and(|p| bunko_sched::py::truthy(p.get("held")))
-                {
-                    "held"
-                } else {
-                    "queued"
+            for job in &listed.jobs {
+                let gid = job
+                    .entry
+                    .get("generation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(row) = self.settings.rows.iter().find(|r| r.id == gid) else {
+                    continue;
                 };
-                let eta = if state != "held" {
-                    priced
-                        .and_then(|p| p.get("eta_at"))
+                let state = match job.state {
+                    Listed::Running => "running",
+                    Listed::Claimed => "queued",
+                    Listed::Waiting
+                        if held.is_some() || bunko_sched::py::truthy(job.entry.get("held")) =>
+                    {
+                        "held"
+                    }
+                    Listed::Waiting => "queued",
+                };
+                let eta = match (job.state, state) {
+                    (Listed::Claimed, _) | (_, "held") => None,
+                    _ => job
+                        .entry
+                        .get("eta_at")
                         .and_then(Value::as_str)
-                        .map(str::to_string)
-                } else {
-                    None
+                        .map(str::to_string),
                 };
                 let mut progress = Value::Null;
-                if is_running && let Some(p) = priced {
-                    let done = p.get("done_pages").and_then(Value::as_f64);
-                    let total = p.get("total_pages").and_then(Value::as_f64);
+                if job.state == Listed::Running {
+                    let done = job.entry.get("done_pages").and_then(Value::as_f64);
+                    let total = job.entry.get("total_pages").and_then(Value::as_f64);
                     if let (Some(d), Some(t)) = (done, total)
                         && t > 0.0
                     {
                         progress = json!(bunko_sched::py::round_to((d / t).clamp(0.0, 1.0), 3));
                     }
                 }
-                out.push(json!({"kind": if row.primary { "ocr" } else { "layer" }, "id": row.name, "state": state, "eta": eta, "progress": progress}));
+                let parts = row_parts(row);
+                out.push(json!({"kind": if row.primary { "ocr" } else { "layer" }, "id": row.name, "parts": parts, "state": state, "eta": eta, "progress": progress}));
             }
             if !out.is_empty() {
-                volumes.push(json!({"series": series, "volume": volume, "jobs": out}));
+                volumes
+                    .push(json!({"series": listed.series, "volume": listed.volume, "jobs": out}));
             }
         }
-        (held, volumes, pending_volumes)
+        (held, volumes, window.pending_volumes)
+    }
+
+    /// The whole queue for the queue file v2 (`docs/design/queue-file-v2.md` §5): every
+    /// owed (volume, row) of the owed board, grouped by series fold key, each as the
+    /// plan sees it now (running with its start and predicted finish, claimed, or
+    /// waiting with its predicted finish, untimed when the plan cannot time it or does
+    /// not hold it: failure backoff). Volumes at the library root, or deeper than one
+    /// folder, have no series file and are left out. Prices the plan once.
+    pub fn series_queue_snapshot(&mut self) -> bunko_sched::series_queue::Snapshot {
+        use std::collections::{BTreeSet, HashMap};
+
+        use bunko_sched::series_queue::{LiveJob, LiveState, RowDesc, SeriesLive, Snapshot};
+
+        let now = self.now();
+        let held = self.queue_hold().map(str::to_string);
+        let running = self.running_jobs();
+        let pending = self.pending_jobs();
+        let items = Self::plan_items(&pending, &running);
+        let plan = self.queue_plan(&running, &items, None);
+        let mut rows = self.enabled_rows();
+        rows.sort_by_key(|r| !r.primary);
+        let name_of: HashMap<&str, &str> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.name.as_str()))
+            .collect();
+        let descs: Vec<RowDesc> = rows
+            .iter()
+            .map(|r| RowDesc {
+                kind: if r.primary { "ocr" } else { "layer" }.into(),
+                id: r.name.clone(),
+                parts: row_parts(r),
+            })
+            .collect();
+        let text = |e: &Map<String, Value>, k: &str| {
+            e.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+        };
+        let id = |e: &Map<String, Value>| {
+            (
+                text(e, "series"),
+                text(e, "volume"),
+                text(e, "generation_id"),
+            )
+        };
+        // Jobs held one by one before the plan (an upgrade waiting while this Bunko
+        // claims a cloud library): their row is not held, they are only untimed.
+        let held_jobs: HashSet<(String, String, String)> = items
+            .iter()
+            .filter(|e| bunko_sched::py::truthy(e.get("held")))
+            .map(id)
+            .collect();
+        // Predicted finishes by (series, volume, row id).
+        let mut finish: HashMap<(String, String, String), f64> = HashMap::new();
+        let mut held_rows: BTreeSet<String> = BTreeSet::new();
+        for e in plan.running.iter().chain(plan.pending.iter()) {
+            let gid = text(e, "generation_id");
+            if bunko_sched::py::truthy(e.get("held"))
+                && !held_jobs.contains(&id(e))
+                && let Some(name) = name_of.get(gid.as_str())
+            {
+                held_rows.insert((*name).to_string());
+            }
+            if let Some(seconds) = e.get("eta_seconds").and_then(Value::as_f64) {
+                finish
+                    .entry((text(e, "series"), text(e, "volume"), gid))
+                    .or_insert(now + seconds);
+            }
+        }
+        for (gid, _) in self.precision_holds() {
+            if let Some(name) = name_of.get(gid.as_str()) {
+                held_rows.insert((*name).to_string());
+            }
+        }
+        let started: HashMap<(&str, &str), f64> = self
+            .cards
+            .iter()
+            .map(|(job, card)| {
+                let t0 = card
+                    .get("started_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(now);
+                ((&*job.rel, &*job.gid), t0)
+            })
+            .collect();
+        let claimed: HashSet<(&str, &str)> = self
+            .claims
+            .keys()
+            .map(|job| (&*job.rel, &*job.gid))
+            .collect();
+        let board = self.owed_board();
+        let mut series: std::collections::BTreeMap<String, SeriesLive> = Default::default();
+        for (rel, owed) in &board.volumes {
+            let job = Job::new(rel, "");
+            let folder = job.series();
+            if folder == "." || folder.contains('/') {
+                continue;
+            }
+            let stem = job.volume().to_string();
+            let mut jobs = Vec::new();
+            for i in owed {
+                let Some(row) = board.rows.get(usize::from(*i)) else {
+                    continue;
+                };
+                let e = finish
+                    .get(&(folder.to_string(), stem.clone(), row.id.clone()))
+                    .copied();
+                let key = (rel.as_str(), row.id.as_str());
+                let state = if let Some(t0) = started.get(&key) {
+                    LiveState::Running { t0: *t0, e }
+                } else if claimed.contains(&key) {
+                    LiveState::Claimed
+                } else {
+                    LiveState::Queued { e }
+                };
+                jobs.push(LiveJob {
+                    row: row.name.clone(),
+                    state,
+                });
+            }
+            if jobs.is_empty() {
+                continue;
+            }
+            series
+                .entry(bunko_core::names::fold_name(folder))
+                .or_insert_with(|| SeriesLive {
+                    folder: folder.to_string(),
+                    vols: Default::default(),
+                })
+                .vols
+                .insert(stem, jobs);
+        }
+        // Volumes finished lately and owing nothing again: a file names them done
+        // even when it never showed them (a job queued and finished between looks).
+        let day = bunko_sched::series_queue::DONE_KEEP_SECONDS as f64;
+        let mut finished: std::collections::BTreeMap<
+            String,
+            (String, std::collections::BTreeMap<String, f64>),
+        > = Default::default();
+        for (rel, at) in &self.recent_finished {
+            if *at + day <= now || board.volumes.contains_key(rel.as_str()) {
+                continue;
+            }
+            let job = Job::new(rel, "");
+            let folder = job.series();
+            if folder == "." || folder.contains('/') {
+                continue;
+            }
+            finished
+                .entry(bunko_core::names::fold_name(folder))
+                .or_insert_with(|| (folder.to_string(), Default::default()))
+                .1
+                .insert(job.volume().to_string(), *at);
+        }
+        Snapshot {
+            now,
+            rows: descs,
+            held,
+            held_rows,
+            series,
+            finished,
+        }
     }
 }
 
-/// One (machine, layer) line of the admin speed list (`_speed_layer`), or None when
-/// there is nothing to say. `bench_flat`: a profile's bench (its own
-/// `pages_per_second`), else a `.ocr-bench.json` result (`best`, then `baseline`).
-fn speed_layer(
-    row: &Generation,
-    found: Option<bunko_sched::throughput::Throughput>,
-    bench: Option<&Map<String, Value>>,
-    bench_flat: bool,
-) -> Option<Value> {
+/// What a reader labels a row's job by, as the finished file will carry it
+/// (`ocr_engine.parts`): recognizer, then detector, with versions.
+fn row_parts(row: &Generation) -> Value {
+    Value::Array(
+        bunko_core::engines::parts(&row.engine, row.effective_detector())
+            .iter()
+            .map(|p| {
+                let mut part = json!({"role": p.role, "name": p.name});
+                if !p.version.is_empty() {
+                    part["version"] = json!(p.version);
+                }
+                part
+            })
+            .collect(),
+    )
+}
+
+/// One machine's speed on one row, as the admin speed list and the preset picker read
+/// it, unrounded: its real throughput and its own benchmark (pages a second).
+#[derive(Debug, Clone, Copy)]
+pub struct RowSpeed {
+    pub found: Option<bunko_sched::throughput::Throughput>,
+    pub bench_pps: Option<f64>,
+}
+
+impl RowSpeed {
+    /// The rate the presets order by: the benchmark where there is one, else the real
+    /// throughput; None when neither is a positive finite rate.
+    pub fn rate(&self) -> Option<(f64, bool)> {
+        self.bench_pps
+            .map(|r| (r, true))
+            .or_else(|| self.found.map(|f| (f.pages_per_second(), false)))
+            .filter(|(r, _)| r.is_finite() && *r > 0.0)
+    }
+}
+
+/// One machine's [`RowSpeed`]s, rows it has nothing for left out.
+#[derive(Debug, Clone)]
+pub struct MachineSpeeds {
+    pub name: String,
+    pub local: bool,
+    pub connected: bool,
+    /// Its host as last registered (None for this server).
+    pub host: Option<Value>,
+    pub rows: Vec<(Generation, RowSpeed)>,
+}
+
+/// `bench_flat`: a profile's bench (its own `pages_per_second`), else a
+/// `.ocr-bench.json` result (`best`, then `baseline`). The first positive rate.
+fn bench_rate(bench: Option<&Map<String, Value>>, bench_flat: bool) -> Option<f64> {
     let blocks: Vec<Option<&Value>> = match bench {
         None => Vec::new(),
         Some(b) if bench_flat => vec![b.get("pages_per_second")],
@@ -745,12 +1073,18 @@ fn speed_layer(
             b.get("baseline").and_then(|v| v.get("pages_per_second")),
         ],
     };
-    let bench_pps = blocks
+    blocks
         .into_iter()
         .flatten()
         .filter(|v| v.is_number())
         .filter_map(Value::as_f64)
-        .find(|v| *v > 0.0);
+        .find(|v| *v > 0.0)
+}
+
+/// One (machine, layer) line of the admin speed list (`_speed_layer`), or None when
+/// there is nothing to say.
+fn speed_layer(row: &Generation, speed: &RowSpeed) -> Option<Value> {
+    let (found, bench_pps) = (speed.found, speed.bench_pps);
     if found.is_none() && bench_pps.is_none() {
         return None;
     }
@@ -789,12 +1123,44 @@ impl Scheduler {
     /// (real throughput) beside its own benchmark — this server first (while it does
     /// OCR), then every connected processor, then every remembered one.
     pub fn admin_speed(&self, local_host: Option<&Value>) -> Vec<Value> {
+        self.row_speeds(local_host, false)
+    }
+
+    /// An upgrade can re-enable a previously measured model. Keep those rates
+    /// available to the picker without adding disabled rows to activity reports.
+    pub fn preset_speeds(&self) -> Vec<Value> {
+        self.row_speeds(None, true)
+    }
+
+    fn row_speeds(&self, local_host: Option<&Value>, include_disabled: bool) -> Vec<Value> {
+        self.machine_speeds(include_disabled)
+            .into_iter()
+            .map(|m| {
+                let layers: Vec<Value> = m
+                    .rows
+                    .iter()
+                    .filter_map(|(row, speed)| speed_layer(row, speed))
+                    .collect();
+                if m.local {
+                    json!({"name": m.name, "local": true, "connected": true,
+                        "host": local_host.cloned().unwrap_or(Value::Null), "layers": layers})
+                } else {
+                    json!({"name": m.name, "local": false, "connected": m.connected,
+                        "host": hardware(m.host.as_ref()), "layers": layers})
+                }
+            })
+            .collect()
+    }
+
+    /// What [`Self::preset_speeds`] shows, unrounded: this server first (while it does
+    /// OCR), then every connected processor, then every remembered one.
+    pub fn machine_speeds(&self, include_disabled: bool) -> Vec<MachineSpeeds> {
         use bunko_sched::throughput::{RECENT_VOLUMES, profile_throughput, records_throughput};
         let rows: Vec<Generation> = self
             .settings
             .rows
             .iter()
-            .filter(|r| r.enabled)
+            .filter(|r| r.enabled || (include_disabled && r.retired.is_none()))
             .cloned()
             .collect();
         if rows.is_empty() {
@@ -804,7 +1170,7 @@ impl Scheduler {
         if self.settings.local_processing {
             let history = self.congestion.load();
             let saved = bunko_sched::bench_file::BenchFile::new(&self.storage()).load();
-            let mut layers = Vec::new();
+            let mut speeds = Vec::new();
             for row in &rows {
                 let records: Vec<Value> = history
                     .iter()
@@ -819,16 +1185,23 @@ impl Scheduler {
                             .and_then(Value::as_str)
                             .is_some_and(|p| p.is_empty() || p == LOCAL)
                 });
-                let layer = if measured_here {
-                    speed_layer(row, found, mine, false)
+                let bench_pps = if measured_here {
+                    bench_rate(mine, false)
                 } else {
                     let profile = self.machine_profile(LOCAL, row);
-                    speed_layer(row, found, profile.and_then(|p| p.bench).as_ref(), true)
+                    bench_rate(profile.and_then(|p| p.bench).as_ref(), true)
                 };
-                layers.extend(layer);
+                if found.is_some() || bench_pps.is_some() {
+                    speeds.push((row.clone(), RowSpeed { found, bench_pps }));
+                }
             }
-            out.push(json!({"name": LOCAL, "local": true, "connected": true,
-                "host": local_host.cloned().unwrap_or(Value::Null), "layers": layers}));
+            out.push(MachineSpeeds {
+                name: LOCAL.to_string(),
+                local: true,
+                connected: true,
+                host: None,
+                rows: speeds,
+            });
         }
         let connected: Vec<&super::Machine> = self
             .machines
@@ -846,7 +1219,7 @@ impl Scheduler {
         names.extend(remembered);
         for name in names {
             let live = connected.iter().find(|m| m.name == name);
-            let mut layers = Vec::new();
+            let mut speeds = Vec::new();
             for row in &rows {
                 let profile = match live {
                     Some(_) => self.machine_profile(&name, row),
@@ -860,21 +1233,25 @@ impl Scheduler {
                 };
                 let Some(profile) = profile else { continue };
                 let runs = Value::Object(profile.runs.clone());
-                layers.extend(speed_layer(
-                    row,
-                    profile_throughput(Some(&runs)),
-                    profile.bench.as_ref(),
-                    true,
-                ));
+                let speed = RowSpeed {
+                    found: profile_throughput(Some(&runs)),
+                    bench_pps: bench_rate(profile.bench.as_ref(), true),
+                };
+                if speed.found.is_some() || speed.bench_pps.is_some() {
+                    speeds.push((row.clone(), speed));
+                }
             }
             let host = match live {
                 Some(m) => Some(m.host_value.clone()),
                 None => self.profiles.load(&name).get("host").cloned(),
             };
-            out.push(
-                json!({"name": name, "local": false, "connected": live.is_some(),
-                "host": hardware(host.as_ref()), "layers": layers}),
-            );
+            out.push(MachineSpeeds {
+                name,
+                local: false,
+                connected: live.is_some(),
+                host,
+                rows: speeds,
+            });
         }
         out
     }

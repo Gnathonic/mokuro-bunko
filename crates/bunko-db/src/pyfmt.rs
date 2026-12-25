@@ -53,6 +53,25 @@ pub fn dumps(value: &Value, style: JsonStyle) -> String {
     out
 }
 
+/// `json.dumps(items, ...)` for a borrowed slice without cloning into a `Value::Array`.
+pub fn dumps_array(items: &[Value], style: JsonStyle) -> String {
+    let mut out = String::new();
+    write_array(&mut out, items, style);
+    out
+}
+
+/// Write a borrowed JSON array in `style` (shared by [`write_value`] and [`dumps_array`]).
+pub fn write_array(out: &mut String, items: &[Value], style: JsonStyle) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_separator);
+        }
+        write_value(out, item, style);
+    }
+    out.push(']');
+}
+
 /// A JSON string literal (with quotes) as `json.dumps(s, ensure_ascii=...)` writes it.
 pub fn dumps_str(s: &str, ensure_ascii: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -60,23 +79,14 @@ pub fn dumps_str(s: &str, ensure_ascii: bool) -> String {
     out
 }
 
-pub(crate) fn write_value(out: &mut String, value: &Value, style: JsonStyle) {
+pub fn write_value(out: &mut String, value: &Value, style: JsonStyle) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Number(n) => write_number(out, n),
         Value::String(s) => write_str(out, s, style.ensure_ascii),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(style.item_separator);
-                }
-                write_value(out, item, style);
-            }
-            out.push(']');
-        }
+        Value::Array(items) => write_array(out, items, style),
         Value::Object(map) => {
             out.push('{');
             for (i, (key, item)) in map.iter().enumerate() {
@@ -98,45 +108,85 @@ fn write_number(out: &mut String, n: &serde_json::Number) {
     } else if let Some(u) = n.as_u64() {
         let _ = write!(out, "{u}");
     } else if let Some(f) = n.as_f64() {
-        out.push_str(&float_repr(f));
+        write_float(out, f);
     } else {
         // arbitrary_precision numbers: their own text is already JSON.
         out.push_str(&n.to_string());
     }
 }
 
-/// Python `float.__repr__` (what `json.dumps` writes for a float; `NaN`/`Infinity` as
-/// `json.dumps` spells them).
-pub fn float_repr(f: f64) -> String {
+/// Fixed-capacity UTF-8 stack writer for formatting numbers without heap allocation.
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // SAFETY: only valid UTF-8 is ever written through `fmt::Write::write_str`.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        if b.len() > avail {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+        Ok(())
+    }
+}
+
+/// Append Python `float.__repr__` directly to `out` without intermediate heap strings.
+pub fn write_float(out: &mut String, f: f64) {
     if f.is_nan() {
-        return "NaN".into();
+        out.push_str("NaN");
+        return;
     }
     if f.is_infinite() {
-        return if f > 0.0 {
-            "Infinity".into()
-        } else {
-            "-Infinity".into()
-        };
+        out.push_str(if f > 0.0 { "Infinity" } else { "-Infinity" });
+        return;
     }
     // Rust's `{:e}` is the shortest round-trip digit string, as Python's repr is; only the
-    // layout differs.
-    let sci = format!("{f:e}");
+    // layout differs. An f64's shortest `{:e}` fits well inside 32 bytes.
+    let mut sci_buf = StackStr::<64>::new();
+    let _ = write!(sci_buf, "{f:e}");
+    let sci = sci_buf.as_str();
     let (sign, rest) = match sci.strip_prefix('-') {
         Some(r) => ("-", r),
-        None => ("", sci.as_str()),
+        None => ("", sci),
     };
     let (mantissa, exp) = rest.split_once('e').unwrap_or((rest, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let mut digit_buf = [0u8; 32];
+    let mut dlen = 0usize;
+    for &b in mantissa.as_bytes() {
+        if b != b'.' && dlen < digit_buf.len() {
+            digit_buf[dlen] = b;
+            dlen += 1;
+        }
+    }
+    let digits = std::str::from_utf8(&digit_buf[..dlen]).unwrap_or("");
     let decpt = exp + 1;
-    let mut out = String::from(sign);
+    out.push_str(sign);
     if decpt > -4 && decpt <= 16 {
         if decpt <= 0 {
             out.push_str("0.");
             out.extend(std::iter::repeat_n('0', (-decpt) as usize));
-            out.push_str(&digits);
+            out.push_str(digits);
         } else if decpt as usize >= digits.len() {
-            out.push_str(&digits);
+            out.push_str(digits);
             out.extend(std::iter::repeat_n('0', decpt as usize - digits.len()));
             out.push_str(".0");
         } else {
@@ -153,13 +203,37 @@ pub fn float_repr(f: f64) -> String {
         let e = decpt - 1;
         let _ = write!(out, "e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
     }
+}
+
+/// Python `float.__repr__` (what `json.dumps` writes for a float; `NaN`/`Infinity` as
+/// `json.dumps` spells them).
+pub fn float_repr(f: f64) -> String {
+    let mut out = String::with_capacity(24);
+    write_float(&mut out, f);
     out
 }
 
-pub(crate) fn write_str(out: &mut String, s: &str, ensure_ascii: bool) {
+pub fn write_str(out: &mut String, s: &str, ensure_ascii: bool) {
     out.push('"');
-    for c in s.chars() {
-        match c {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
+        }
+        if !ensure_ascii && b >= 0x80 {
+            // Non-ASCII UTF-8 bytes pass through untouched when ensure_ascii is false.
+            i += 1;
+            continue;
+        }
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -179,6 +253,11 @@ pub(crate) fn write_str(out: &mut String, s: &str, ensure_ascii: bool) {
             }
             c => out.push(c),
         }
+        i += ch.len_utf8();
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -345,3 +424,7 @@ mod tests {
         assert_eq!(strip("\u{1f} a b\u{85}"), "a b");
     }
 }
+
+#[cfg(test)]
+#[path = "pyfmt_diff.rs"]
+mod diff;

@@ -92,22 +92,26 @@ fn coeffs(in_size: usize, out_size: usize) -> (usize, Vec<(usize, usize)>, Vec<i
     let ksize = support.ceil() as usize * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
     let mut kk = vec![0i32; out_size * ksize];
+    let mut w = Vec::with_capacity(ksize);
+    let ss = 1.0 / filterscale;
+    let scale_fp = (1u64 << PRECISION_BITS) as f64;
     for xx in 0..out_size {
         let center = (xx as f64 + 0.5) * scale;
-        let ss = 1.0 / filterscale;
         let xmin = ((center - support + 0.5) as i64).max(0) as usize;
         let xmax = ((center + support + 0.5) as i64).min(in_size as i64) as usize;
         let n = xmax.saturating_sub(xmin);
-        let mut w = vec![0.0f64; n];
+        w.clear();
         let mut ww = 0.0;
-        for (x, slot) in w.iter_mut().enumerate() {
-            *slot = lanczos((x as f64 + xmin as f64 - center + 0.5) * ss);
-            ww += *slot;
+        for x in 0..n {
+            let v = lanczos((x as f64 + xmin as f64 - center + 0.5) * ss);
+            w.push(v);
+            ww += v;
         }
-        for (x, v) in w.iter().enumerate() {
-            let v = if ww != 0.0 { v / ww } else { *v };
-            let scaled = v * (1u64 << PRECISION_BITS) as f64;
-            kk[xx * ksize + x] = if v < 0.0 {
+        let krow = &mut kk[xx * ksize..xx * ksize + n];
+        for (slot, &v) in krow.iter_mut().zip(&w) {
+            let v = if ww != 0.0 { v / ww } else { v };
+            let scaled = v * scale_fp;
+            *slot = if v < 0.0 {
                 (-0.5 + scaled) as i32
             } else {
                 (0.5 + scaled) as i32
@@ -141,48 +145,80 @@ pub fn resize_lanczos_rgb(
     if out_w == width && out_h == height {
         return src.to_vec();
     }
-    let (kh, bh, wh) = coeffs(width, out_w);
-    let (kv, bv, wv) = coeffs(height, out_h);
-    // Rows the vertical pass reads.
-    let y_first = bv.first().map_or(0, |b| b.0);
-    let y_last = bv.last().map_or(0, |b| b.0 + b.1);
+    if out_w == 0 || out_h == 0 {
+        return Vec::new();
+    }
     let need_h = out_w != width;
     let need_v = out_h != height;
+    let half: i64 = 1 << (PRECISION_BITS - 1);
 
-    let (tmp, tmp_w, row0) = if need_h {
+    let v_coeffs = need_v.then(|| coeffs(height, out_h));
+    // Rows the vertical pass reads.
+    let (y_first, y_last) = match &v_coeffs {
+        Some((_, bv, _)) => (
+            bv.first().map_or(0, |b| b.0),
+            bv.last().map_or(0, |b| b.0 + b.1),
+        ),
+        None => (0, height),
+    };
+
+    let tmp_owned: Option<Vec<u8>> = if need_h {
+        let (kh, bh, wh) = coeffs(width, out_w);
         let rows = y_last - y_first;
         let mut tmp = vec![0u8; out_w * rows * 3];
         for y in 0..rows {
-            let src_row = &src[(y + y_first) * width * 3..(y + y_first + 1) * width * 3];
-            for (xx, &(xmin, n)) in bh.iter().enumerate() {
+            let src_row = src[(y + y_first) * width * 3..(y + y_first + 1) * width * 3]
+                .as_chunks::<3>()
+                .0;
+            let dst_row = tmp[y * out_w * 3..(y + 1) * out_w * 3]
+                .as_chunks_mut::<3>()
+                .0;
+            for ((xx, dpx), &(xmin, n)) in dst_row.iter_mut().enumerate().zip(&bh) {
                 let k = &wh[xx * kh..xx * kh + n];
-                for c in 0..3 {
-                    let mut ss: i64 = 1 << (PRECISION_BITS - 1);
-                    for (x, &w) in k.iter().enumerate() {
-                        ss += src_row[(xmin + x) * 3 + c] as i64 * w as i64;
-                    }
-                    tmp[(y * out_w + xx) * 3 + c] = clip8(ss);
+                let spx = &src_row[xmin..xmin + n];
+                let (mut a0, mut a1, mut a2) = (half, half, half);
+                for (&w, p) in k.iter().zip(spx) {
+                    let w = i64::from(w);
+                    a0 += i64::from(p[0]) * w;
+                    a1 += i64::from(p[1]) * w;
+                    a2 += i64::from(p[2]) * w;
                 }
+                dpx[0] = clip8(a0);
+                dpx[1] = clip8(a1);
+                dpx[2] = clip8(a2);
             }
         }
-        (tmp, out_w, y_first)
+        Some(tmp)
     } else {
-        (src.to_vec(), width, 0)
+        None
     };
+
     if !need_v {
-        return tmp;
+        return tmp_owned.unwrap_or_else(|| src.to_vec());
     }
-    let mut out = vec![0u8; out_w * out_h * 3];
+    let (kv, bv, wv) = v_coeffs.expect("need_v implies v_coeffs");
+    let (tmp_slice, tmp_w, row0) = match tmp_owned.as_deref() {
+        Some(t) => (t, out_w, y_first),
+        None => (src, width, 0),
+    };
+    let row_bytes = tmp_w * 3;
+    let mut out = vec![0u8; out_h * row_bytes];
+    // Interchanged vertical pass: outer loop over filter taps, inner unit-stride loop
+    // into an L1-resident accumulator (identical i64 fixed-point sum, SIMD-friendly).
+    let mut acc = vec![0i64; row_bytes];
     for (yy, &(ymin, n)) in bv.iter().enumerate() {
+        acc.fill(half);
         let k = &wv[yy * kv..yy * kv + n];
-        for xx in 0..out_w {
-            for c in 0..3 {
-                let mut ss: i64 = 1 << (PRECISION_BITS - 1);
-                for (y, &w) in k.iter().enumerate() {
-                    ss += tmp[((ymin - row0 + y) * tmp_w + xx) * 3 + c] as i64 * w as i64;
-                }
-                out[(yy * out_w + xx) * 3 + c] = clip8(ss);
+        for (y, &w) in k.iter().enumerate() {
+            let w64 = i64::from(w);
+            let srow = &tmp_slice[(ymin - row0 + y) * row_bytes..(ymin - row0 + y + 1) * row_bytes];
+            for (a, &v) in acc.iter_mut().zip(srow) {
+                *a += i64::from(v) * w64;
             }
+        }
+        let drow = &mut out[yy * row_bytes..(yy + 1) * row_bytes];
+        for (d, &a) in drow.iter_mut().zip(&acc) {
+            *d = clip8(a);
         }
     }
     out
@@ -224,6 +260,8 @@ pub fn make_thumbnail_limited(
         tw as usize,
         th as usize,
     );
+    // Free the decoded full-resolution cover (14-50+ MiB) before libwebp allocates its encoder.
+    drop(rgb);
     let mut config =
         webp::WebPConfig::new().map_err(|()| ThumbError::Encode("libwebp config".into()))?;
     config.lossless = 0;

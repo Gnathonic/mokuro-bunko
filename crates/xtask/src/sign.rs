@@ -9,7 +9,7 @@ use crate::util;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use rand::RngCore;
+use rand::Rng;
 use std::path::{Path, PathBuf};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;

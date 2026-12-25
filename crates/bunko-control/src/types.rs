@@ -85,6 +85,14 @@ pub struct LibraryView {
     /// an engine on a machine, before its first volume). None: nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
+    /// 0.8: where the library lives and how its store is doing (the admin status's
+    /// `library.storage` block; never secrets). None: not reported (a processor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<serde_json::Value>,
+    /// 0.8: its first-run setup is not finished (the tray says so instead of "Idle").
+    /// Absent: finished, or a server that does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_owed: bool,
 }
 
 /// One volume this machine is reading now.
@@ -212,6 +220,12 @@ pub struct Urls {
     /// The library's web address, if known.
     pub library: Option<String>,
     pub logs_dir: Option<String>,
+    /// 0.8: a library server whose setup and admin pages are the desktop app's
+    /// (`admin.in_app`): their path on this control listener (`/app/library/`), opened
+    /// signed in like `dashboard`. None: they are the library's own web pages
+    /// (`<library>/_admin`), where an admin signs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<String>,
 }
 
 /// `status.state`.
@@ -292,6 +306,11 @@ pub const UPDATE_FILE: &str = ".update.json";
 /// then stops them. Unset: the instance is a service or was started by hand, and stop
 /// is refused.
 pub const MANAGED_ENV: &str = "MOKURO_CONTROL_MANAGED";
+/// The file an instance's stdout and stderr go to, set by whoever started it with its
+/// console in a file (the tray, the setup pages). The instance then logs only what its
+/// `server.log` does not have there. Unset: its console may be all there is to read
+/// (Docker, systemd, a terminal).
+pub const CONSOLE_LOG_ENV: &str = "MOKURO_CONSOLE_LOG";
 /// `MOKURO_CONTROL=off` starts no control listener (Docker, tests).
 pub const ENABLE_ENV: &str = "MOKURO_CONTROL";
 /// The cookie `/app/login?c=<code>` sets (named `bunko_control_<port>` on a

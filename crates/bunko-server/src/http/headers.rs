@@ -14,9 +14,20 @@ const ALWAYS: &[(&str, &str)] = &[
     ("x-robots-tag", "noindex, nofollow"),
 ];
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn is_no_cache_path(path: &str) -> bool {
+    ends_with_ignore_ascii_case(path, ".mokuro")
+        || ends_with_ignore_ascii_case(path, ".mokuro.gz")
+        || ends_with_ignore_ascii_case(path, ".cbz")
+}
+
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let method = req.method().clone();
-    let path_lower = req.uri().path().to_ascii_lowercase();
+    let no_cache_path =
+        matches!(*req.method(), Method::GET | Method::HEAD) && is_no_cache_path(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     for (name, value) in ALWAYS {
@@ -28,23 +39,14 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         let media = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-            })
-            .unwrap_or_default();
-        let value = if media == "application/json" {
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            .unwrap_or("");
+        let value = if media.eq_ignore_ascii_case("application/json") {
             Some("no-store")
-        } else if media.starts_with("image/") {
+        } else if media.len() >= 6 && media.as_bytes()[..6].eq_ignore_ascii_case(b"image/") {
             Some("private, max-age=86400")
-        } else if (method == Method::GET || method == Method::HEAD)
-            && (path_lower.ends_with(".mokuro")
-                || path_lower.ends_with(".mokuro.gz")
-                || path_lower.ends_with(".cbz"))
-        {
+        } else if no_cache_path {
             Some("no-cache")
         } else {
             None
@@ -81,9 +83,10 @@ pub async fn request_log(req: Request, next: Next) -> Response {
     resp
 }
 
-/// Refuse request paths whose percent-decoded form has a `..` segment, a NUL byte or
-/// invalid UTF-8 (400). Authorisation and WebDAV then always see the same normalised
-/// path; no client sends such paths legitimately.
+/// Refuse request paths whose percent-decoded form has a `..` segment, a NUL byte,
+/// invalid UTF-8 or, on Windows, a `\` (400, [`bunko_dav::is_clean_path`]).
+/// Authorisation and WebDAV then always see the same normalised path; no client sends
+/// such paths legitimately.
 ///
 /// The same rule covers the `Destination` of a MOVE/COPY: it names a second path the
 /// request writes to (a `..` there let `COPY x` with `Destination: d/../x` resolve onto
@@ -105,21 +108,15 @@ pub async fn path_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// [`path_is_clean`] for a `Destination` header value: an absolute URL or a path; the
-/// path part (before any query or fragment) must be clean.
+/// [`path_is_clean`] for the path of a `Destination` header value.
 pub fn destination_is_clean(raw: &str) -> bool {
-    let path = match raw.find("://") {
-        Some(i) => raw[i + 3..].find('/').map_or("/", |j| &raw[i + 3 + j..]),
-        None => raw,
-    };
-    path_is_clean(path.split(['?', '#']).next().unwrap_or(""))
+    bunko_dav::destination_path(raw).is_some()
 }
 
 pub fn path_is_clean(raw: &str) -> bool {
-    let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8() else {
-        return false;
-    };
-    !decoded.contains('\0') && !decoded.split(['/', '\\']).any(|seg| seg == "..")
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .is_ok_and(|decoded| bunko_dav::is_clean_path(&decoded))
 }
 
 #[cfg(test)]
@@ -136,6 +133,14 @@ mod tests {
         assert!(!path_is_clean("/mokuro-reader/x/..%5cVol.cbz"));
         assert!(!path_is_clean("/a%00b"));
         assert!(!path_is_clean("/a%ff"));
+        // Windows separates folders at a `\` too; elsewhere it is part of a name.
+        for path in [
+            "/mokuro-reader/S/.%5C/series.json",
+            "/mokuro-reader/S/.\\/series.json",
+            "/mokuro-reader/S/a%5cb.cbz",
+        ] {
+            assert_eq!(path_is_clean(path), !cfg!(windows), "{path}");
+        }
     }
 
     /// Regression (review finding): MOVE/COPY destinations with `..` reached WebDAV.

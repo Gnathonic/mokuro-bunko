@@ -7,13 +7,17 @@
 //!
 //! How an update is applied depends on how bunko was installed ([`InstallKind`]):
 //! * self-managed binary (tarball/zip/portable): download, verify, swap the executable
-//!   in place (`self-replace`) and restart;
+//!   in place (`self-replace`), with the other files [`layout`] names (the Windows
+//!   pair, the macOS bundle, Bunko's window), and restart;
 //! * Docker: only report the image tag to pull;
 //! * a system package or app store: only report.
 
 pub mod auto;
 pub mod backend;
 pub mod layout;
+pub mod retry;
+#[cfg(test)]
+mod test_server;
 pub mod tools;
 
 use base64::Engine as _;
@@ -37,6 +41,10 @@ pub const TARGET: &str = env!("BUNKO_TARGET");
 pub enum UpdateError {
     #[error("could not reach the release server: {0}")]
     Http(#[from] reqwest::Error),
+    /// A read retried ([`read_location_with`]) that kept failing: the error with its
+    /// causes, after `attempts` attempts.
+    #[error("could not reach the release server: {message} ({attempts} attempts)")]
+    Unreachable { message: String, attempts: u32 },
     /// The release server answered 404: nothing is published there (yet).
     #[error("no release has been published yet ({0} does not exist)")]
     NotPublished(String),
@@ -60,6 +68,8 @@ pub enum UpdateError {
     Unpack(String),
     #[error("{0}")]
     NoSpace(String),
+    #[error("no HTTP client for downloads: {0}")]
+    Client(String),
 }
 
 impl UpdateError {
@@ -90,8 +100,9 @@ pub struct Staged {
 impl Staged {
     /// Put the new release in place of the running one: the executable, the other
     /// copy of it in this install (Windows: the `mokuro-bunko.exe` /
-    /// `mokuro-bunko-cli.exe` pair) and the macOS app bundle ([`layout::Plan`]), which
-    /// is sealed again once the staging folder is gone.
+    /// `mokuro-bunko-cli.exe` pair), Bunko's window as the download has it, and the
+    /// macOS app bundle ([`layout::Plan`]), which is sealed again once the staging
+    /// folder is gone.
     pub fn commit(self) -> Result<String, UpdateError> {
         let plan = current_exe().map(|exe| layout::Plan::for_exe(&exe));
         let r = match &plan {
@@ -167,14 +178,69 @@ pub async fn read_location(client: &reqwest::Client, loc: &str) -> Result<Vec<u8
     }
 }
 
-/// Fetch and verify the signed manifest at `loc` (and `<loc>.sig`).
+/// [`read_location`] with the attempts and waits of `retry` for a remote `loc`.
+pub async fn read_location_with(
+    client: &reqwest::Client,
+    loc: &str,
+    retry: &retry::Retry,
+) -> Result<Vec<u8>, UpdateError> {
+    if !loc.contains("://") || loc.starts_with("file://") {
+        return read_location(client, loc).await;
+    }
+    let mut attempts = retry.start();
+    loop {
+        attempts.begin();
+        let failure = match read_remote(client, loc).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(Read::NotFound) => return Err(UpdateError::NotPublished(loc.to_string())),
+            Err(Read::Failed(f)) => f,
+        };
+        if !attempts.again(loc, &failure).await {
+            return Err(UpdateError::Unreachable {
+                message: failure.message,
+                attempts: attempts.made(),
+            });
+        }
+    }
+}
+
+/// Why one remote read failed.
+enum Read {
+    NotFound,
+    Failed(retry::Failure),
+}
+
+/// One GET of `loc`, its body included.
+async fn read_remote(client: &reqwest::Client, loc: &str) -> Result<Vec<u8>, Read> {
+    let failed = |e: reqwest::Error, after| Read::Failed(retry::Failure::http(&e, after));
+    let resp = client.get(loc).send().await.map_err(|e| failed(e, None))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(Read::NotFound);
+    }
+    let after = retry::retry_after(&resp);
+    let resp = resp.error_for_status().map_err(|e| failed(e, after))?;
+    Ok(resp.bytes().await.map_err(|e| failed(e, None))?.to_vec())
+}
+
+/// Fetch and verify the signed manifest at `loc` (and `<loc>.sig`), one attempt each.
 pub async fn fetch_signed(
     client: &reqwest::Client,
     loc: &str,
     public_key: &str,
 ) -> Result<Manifest, UpdateError> {
-    let body = read_location(client, loc).await?;
-    let sig = read_location(client, &format!("{loc}.sig")).await?;
+    fetch_signed_with(client, loc, public_key, &retry::Retry::once()).await
+}
+
+/// [`fetch_signed`] reading both files with `retry` ([`read_location_with`]). A
+/// signature that does not verify is never read again.
+pub async fn fetch_signed_with(
+    client: &reqwest::Client,
+    loc: &str,
+    public_key: &str,
+    retry: &retry::Retry,
+) -> Result<Manifest, UpdateError> {
+    let body = read_location_with(client, loc, retry).await?;
+    let sig = read_location_with(client, &format!("{loc}.sig"), retry).await?;
     parse_manifest(&body, &String::from_utf8_lossy(&sig), public_key)
 }
 
@@ -313,7 +379,8 @@ pub struct UpdateStatus {
 }
 
 pub struct Updater {
-    client: reqwest::Client,
+    /// Err: why there is none (it is never one without the read limit).
+    client: Result<reqwest::Client, String>,
     manifest_url: String,
     public_key: String,
     channel: String,
@@ -334,6 +401,20 @@ pub fn resolve_channel(setting: &str, version: &str) -> &'static str {
     }
 }
 
+/// How long a release download may go without a byte before it fails (and is tried
+/// again, or later). Per read, so a slow transfer of gigabytes is not cut short.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The HTTP client for manifests and executables. A peer that stays connected and stops
+/// sending ends in an error after [`READ_TIMEOUT`], never in a wait for ever.
+fn download_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(READ_TIMEOUT)
+        .build()
+}
+
 impl Updater {
     /// `flavor` is `full` or `lite`; `channel` is `stable`, `prerelease` or `auto`
     /// (see [`resolve_channel`]: this build's own channel).
@@ -342,13 +423,8 @@ impl Updater {
         channel: impl Into<String>,
         flavor: impl Into<String>,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
         Self {
-            client,
+            client: download_client().map_err(|e| e.to_string()),
             manifest_url: manifest_url.into(),
             public_key: RELEASE_PUBLIC_KEY.into(),
             channel: resolve_channel(&channel.into(), bunko_core::VERSION).into(),
@@ -368,14 +444,14 @@ impl Updater {
 
     pub async fn fetch_manifest(&self) -> Result<Manifest, UpdateError> {
         let url = self.manifest_location().await?;
-        fetch_signed(&self.client, &url, &self.public_key).await
+        fetch_signed(self.client()?, &url, &self.public_key).await
     }
 
     /// The signed manifest of exactly `version` ([`auto::release_manifest_url`]); an
     /// error when it names another version.
     pub async fn fetch_version(&self, version: &str) -> Result<Manifest, UpdateError> {
         let url = auto::release_manifest_url(&self.manifest_url, version);
-        let m = fetch_signed(&self.client, &url, &self.public_key).await?;
+        let m = fetch_signed(self.client()?, &url, &self.public_key).await?;
         if m.version.trim_start_matches('v') != version.trim_start_matches('v') {
             return Err(UpdateError::Manifest(format!(
                 "{url} is release {}, not {version}",
@@ -397,8 +473,10 @@ impl Updater {
         &self.flavor
     }
 
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
+    pub fn client(&self) -> Result<&reqwest::Client, UpdateError> {
+        self.client
+            .as_ref()
+            .map_err(|e| UpdateError::Client(e.clone()))
     }
 
     /// Download and verify the new executable of `manifest` next to the running one,
@@ -467,7 +545,7 @@ impl Updater {
             return Ok(self.manifest_url.clone());
         };
         let releases: Vec<GithubRelease> = self
-            .client
+            .client()?
             .get(format!(
                 "https://api.github.com/repos/{repo}/releases?per_page=30"
             ))
@@ -570,7 +648,7 @@ impl Updater {
             tokio::fs::copy(src, download).await?;
         } else {
             let mut resp = self
-                .client
+                .client()?
                 .get(&artifact.url)
                 .send()
                 .await?
@@ -670,7 +748,7 @@ impl Progress {
             tracing::info!(
                 "update: {} {pct}% of {:.0} MB",
                 self.name,
-                self.total as f64 / 1e6
+                self.total as f64 / (1024.0 * 1024.0)
             );
             self.next = (pct / 10 + 1) * 10;
         }
@@ -706,53 +784,72 @@ pub fn current_exe() -> std::io::Result<PathBuf> {
 /// Where [`backup_running`] keeps the executable an automatic update replaces, until the
 /// new release has proven itself (its backend pack loads).
 pub fn previous_exe_path() -> std::io::Result<PathBuf> {
-    let exe = current_exe()?;
-    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    Ok(dir.join(format!(
-        ".mokuro-bunko-previous{}",
-        std::env::consts::EXE_SUFFIX
-    )))
+    Ok(previous_path_of(&current_exe()?))
 }
 
-/// The other copies of the program in this install ([`layout::Plan`]) and where their
-/// backups go.
-fn companion_backups() -> Vec<(PathBuf, PathBuf)> {
-    let Ok(exe) = current_exe() else {
-        return Vec::new();
-    };
-    layout::Plan::for_exe(&exe)
-        .programs()
+fn previous_path_of(exe: &Path) -> PathBuf {
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    dir.join(format!(
+        ".mokuro-bunko-previous{}",
+        std::env::consts::EXE_SUFFIX
+    ))
+}
+
+/// `.<name>.previous` beside `p`: where the backup of an install's file goes.
+fn backup_of(p: &Path) -> PathBuf {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    p.with_file_name(format!(".{name}.previous"))
+}
+
+/// The other copies of the program in the install of `exe` ([`layout::Plan`]) and
+/// where their backups go.
+fn companion_backups(plan: &layout::Plan) -> Vec<(PathBuf, PathBuf)> {
+    plan.programs()
         .into_iter()
         .skip(1)
         .map(|p| {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let backup = p.with_file_name(format!(".{name}.previous"));
+            let backup = backup_of(&p);
             (p, backup)
         })
         .collect()
 }
 
 /// Copy the running executable aside ([`previous_exe_path`]) before an update replaces
-/// it, and the other copies in this install beside theirs.
+/// it, the other copies in this install beside theirs, and Bunko's window beside it
+/// when there is one.
 pub fn backup_running() -> std::io::Result<PathBuf> {
-    let exe = current_exe()?;
-    let prev = previous_exe_path()?;
+    backup_install(&current_exe()?)
+}
+
+/// [`backup_running`] for the install whose program is `exe`.
+pub fn backup_install(exe: &Path) -> std::io::Result<PathBuf> {
+    let prev = previous_path_of(exe);
     let _ = std::fs::remove_file(&prev);
-    std::fs::copy(&exe, &prev)?;
-    for (installed, backup) in companion_backups() {
+    std::fs::copy(exe, &prev)?;
+    let plan = layout::Plan::for_exe(exe);
+    for (installed, backup) in companion_backups(&plan) {
         let _ = std::fs::remove_file(&backup);
         if let Err(e) = std::fs::copy(&installed, &backup) {
             tracing::warn!("update: no copy of {} kept: {e}", installed.display());
         }
     }
+    // The window: a backup only when there is one now (none: a rollback removes the
+    // one the update installs). Never an older backup left over.
+    let backup = backup_of(&plan.window);
+    let _ = std::fs::remove_file(&backup);
+    if plan.window.is_file()
+        && let Err(e) = std::fs::copy(&plan.window, &backup)
+    {
+        tracing::warn!("update: no copy of {} kept: {e}", plan.window.display());
+    }
     Ok(prev)
 }
 
 /// Put the backed-up executable (and copies) back in place of the running one (a
-/// rollback). A macOS app bundle is sealed again.
+/// rollback), and Bunko's window as it was. A macOS app bundle is sealed again.
 pub fn restore_previous() -> std::io::Result<()> {
     let prev = previous_exe_path()?;
     if !prev.is_file() {
@@ -763,33 +860,54 @@ pub fn restore_previous() -> std::io::Result<()> {
     }
     self_replace::self_replace(&prev)?;
     let _ = std::fs::remove_file(&prev);
-    for (installed, backup) in companion_backups() {
+    if let Ok(exe) = current_exe() {
+        let plan = layout::Plan::for_exe(&exe);
+        restore_companions(&plan);
+        plan.seal();
+    }
+    Ok(())
+}
+
+/// The rollback of everything but the running program: its other copies, and Bunko's
+/// window: the kept one back in place, or, with none kept (the previous release had
+/// none here, or its copy could not be made), the update's taken away, so no window of
+/// the release rolled back from stays beside the program.
+fn restore_companions(plan: &layout::Plan) {
+    for (installed, backup) in companion_backups(plan) {
         if backup.is_file()
             && let Err(e) = layout::replace_file(&backup, &installed)
         {
             tracing::warn!("rollback: {} not restored: {e}", installed.display());
         }
     }
-    if let Ok(exe) = current_exe() {
-        layout::Plan::for_exe(&exe).seal();
+    let backup = backup_of(&plan.window);
+    let r = if backup.is_file() {
+        layout::replace_file(&backup, &plan.window)
+    } else {
+        layout::retire_file(&plan.window)
+    };
+    if let Err(e) = r {
+        tracing::warn!("rollback: {} not restored: {e}", plan.window.display());
+        let _ = layout::retire_file(&plan.window);
     }
-    Ok(())
 }
 
 /// The new release proved itself: the backups are not needed any more.
 pub fn drop_previous() {
-    if let Ok(p) = previous_exe_path() {
-        let _ = std::fs::remove_file(p);
+    if let Ok(exe) = current_exe() {
+        drop_backups(&layout::Plan::for_exe(&exe));
     }
-    for (_, backup) in companion_backups() {
+}
+
+fn drop_backups(plan: &layout::Plan) {
+    let _ = std::fs::remove_file(previous_path_of(&plan.exe));
+    for (_, backup) in companion_backups(plan) {
         let _ = std::fs::remove_file(backup);
     }
+    let _ = std::fs::remove_file(backup_of(&plan.window));
     // A macOS bundle sealed with the backups in it: seal it without them.
-    if let Ok(exe) = current_exe() {
-        let plan = layout::Plan::for_exe(&exe);
-        if !plan.bundles.is_empty() {
-            plan.seal();
-        }
+    if !plan.bundles.is_empty() {
+        plan.seal();
     }
 }
 
@@ -805,7 +923,8 @@ pub fn restart() -> std::io::Result<std::convert::Infallible> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        Err(std::process::Command::new(&exe).args(&args).exec())
+        // The update has just written it (`tools::retry_busy`).
+        tools::retry_busy(|| Err(std::process::Command::new(&exe).args(&args).exec()))
     }
     #[cfg(not(unix))]
     {
@@ -961,6 +1080,26 @@ mod tests {
         assert_eq!(newest_release_with(&releases[..3], "release.json"), None);
     }
 
+    /// The interop rig's nightly test builds (`.github/workflows/interop-nightly.yml`)
+    /// are pre-releases too, at the top of the API's list: never an update. They carry
+    /// no `release.json`, and their tags are not versions.
+    #[test]
+    fn prerelease_lookup_skips_the_nightly_test_builds() {
+        let json = r#"[
+            {"tag_name": "nightly-0.8", "draft": false, "assets": [
+                {"name": "mokuro-bunko-testing-x86_64-linux"},
+                {"name": "bunko-cloudsim-x86_64-linux"}, {"name": "nightly.json"}]},
+            {"tag_name": "nightly", "draft": false, "assets": [{"name": "release.json"}]},
+            {"tag_name": "v0.7.3", "draft": false, "assets": [{"name": "release.json"}]}
+        ]"#;
+        let releases: Vec<GithubRelease> = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            newest_release_with(&releases, "release.json").as_deref(),
+            Some("v0.7.3")
+        );
+        assert_eq!(newest_release_with(&releases[..2], "release.json"), None);
+    }
+
     #[test]
     fn prerelease_lookup_rules() {
         let url = "https://github.com/Gnathonic/mokuro-bunko/releases/latest/download/release.json";
@@ -973,6 +1112,136 @@ mod tests {
             prerelease_lookup("https://mirror.example/release.json", "prerelease"),
             None
         );
+    }
+
+    /// An install in a test's own folder: the program and, when given, its window.
+    fn install(dir: &Path, window: Option<&str>) -> layout::Plan {
+        std::fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("mokuro-bunko");
+        std::fs::write(&exe, b"prog-1").unwrap();
+        // The window keeps the name the platform gives it (`.exe` on Windows): the
+        // backup and the rollback work it out from the program's path again.
+        let plan = layout::Plan::for_exe(&exe);
+        if let Some(w) = window {
+            std::fs::write(&plan.window, w).unwrap();
+        }
+        plan
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A rollback puts the window back as it was before the update: the kept copy, or
+    /// none when the install had none (an update from 0.7, or from a server build).
+    #[test]
+    fn a_rollback_restores_the_window_as_it_was() {
+        let d = tempfile::tempdir().unwrap();
+        // It had one: the update replaced it, the rollback brings the old one back.
+        let dir = d.path().join("a");
+        let plan = install(&dir, Some("window-1"));
+        backup_install(&plan.exe).unwrap();
+        std::fs::write(&plan.window, b"window-2").unwrap();
+        restore_companions(&plan);
+        assert_eq!(std::fs::read(&plan.window).unwrap(), b"window-1");
+        // It had none: the update's goes. A backup left from an older update is never
+        // taken for the install's.
+        let dir = d.path().join("b");
+        let plan = install(&dir, None);
+        let window = layout::WINDOW_HELPER;
+        let window_prev = format!(".{window}.previous");
+        std::fs::write(dir.join(&window_prev), b"window-0").unwrap();
+        backup_install(&plan.exe).unwrap();
+        std::fs::write(&plan.window, b"window-2").unwrap();
+        restore_companions(&plan);
+        assert!(!plan.window.exists());
+        let prev = format!(".mokuro-bunko-previous{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(names(&dir), [prev.as_str(), "mokuro-bunko"]);
+        // The update proved itself: the kept copies go.
+        let dir = d.path().join("c");
+        let plan = install(&dir, Some("window-1"));
+        backup_install(&plan.exe).unwrap();
+        assert_eq!(
+            names(&dir),
+            [prev.as_str(), window_prev.as_str(), "mokuro-bunko", window]
+        );
+        drop_backups(&plan);
+        assert_eq!(names(&dir), ["mokuro-bunko", window]);
+    }
+
+    /// The client every updater has gives up on a peer that keeps the connection and
+    /// stops sending. No clock is waited for: the time that passes is the runtime's.
+    #[tokio::test]
+    async fn a_transfer_that_stalls_ends_with_an_error() {
+        use crate::test_server::{Reply, Server};
+        let server = Server::file(vec![b'x'; 4096], vec![Reply::Stall]).await;
+        let u = Updater::new(server.url(), "stable", "lite");
+        let mut answer = u.client().unwrap().get(server.url()).send().await.unwrap();
+        let mut got = 0;
+        while got < 2048 {
+            got += answer.chunk().await.unwrap().unwrap().len();
+        }
+        tokio::time::pause();
+        let e = tokio::time::timeout(READ_TIMEOUT * 2, answer.chunk())
+            .await
+            .expect("a limit")
+            .unwrap_err();
+        assert!(e.is_timeout(), "{e:?}");
+    }
+
+    /// Without that client nothing is fetched, and the reason is said.
+    #[tokio::test]
+    async fn no_client_is_an_error_not_one_without_the_limit() {
+        let mut u = Updater::new("http://updates.test/release.json", "stable", "lite");
+        u.client = Err("no TLS".into());
+        let status = u.check().await;
+        assert_eq!(
+            status.error.as_deref(),
+            Some("no HTTP client for downloads: no TLS")
+        );
+    }
+
+    /// A slow download is not a stalled one: pieces that keep coming, each within the
+    /// limit, take as long as they take.
+    #[tokio::test]
+    async fn a_slow_download_that_keeps_coming_is_not_cut_short() {
+        use crate::test_server::{PIECES, Reply, Server};
+        let d = tempfile::tempdir().unwrap();
+        let (source, download) = (d.path().join("source"), d.path().join("download"));
+        let body = vec![b'x'; 4096];
+        std::fs::write(&source, &body).unwrap();
+        let server = Server::file(body.clone(), vec![Reply::Pieces]).await;
+        let artifact = Artifact {
+            url: server.url(),
+            sha256: backend::sha256_file(&source).unwrap().0,
+            size: body.len() as u64,
+            binary: "mokuro-bunko".into(),
+        };
+        let u = Updater::new(server.url(), "stable", "lite");
+        // Dropped with the download, also when that ends early.
+        let pieces = async {
+            for n in 1..=PIECES {
+                server.next_piece();
+                let so_far = (body.len() / PIECES * n) as u64;
+                while std::fs::metadata(&download).map_or(0, |m| m.len()) < so_far {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                tokio::time::pause();
+                tokio::time::advance(READ_TIMEOUT * 5 / 6).await;
+                tokio::time::resume();
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            done = u.download_verified(&artifact, &download) => done.unwrap(),
+            () = pieces => unreachable!(),
+        }
+        assert_eq!(std::fs::read(&download).unwrap(), body);
     }
 
     #[test]

@@ -79,6 +79,16 @@ const DETAILED_JOB_EXTRA: &[&str] = &[
     "pipeline",
 ];
 const NEXT_KEYS: &[&str] = &["series", "volume", "generation"];
+/// What the setup wizard says of a machine's first estimate of a row.
+const FIRST_ESTIMATE_KEYS: &[&str] = &[
+    "generation",
+    "name",
+    "processor",
+    "state",
+    "pages_per_minute",
+    "reason",
+    "full_search",
+];
 const MINIMAL_PENDING_KEYS: &[&str] = &["series", "volume", "generation", "eta_at", "rough"];
 const PENDING_KEYS: &[&str] = &[
     "series",
@@ -465,6 +475,10 @@ fn paused(p: Option<&Value>, namer: &mut Namer<'_>, admin: bool) -> Value {
         p.get("queued").cloned().unwrap_or(Value::Null),
     );
     out.insert("processor".into(), processor);
+    out.insert(
+        "quick".into(),
+        json!(p.get("quick").and_then(Value::as_bool).unwrap_or(false)),
+    );
     let key = p.get("key").cloned().unwrap_or(Value::Null);
     let generation = p.get("generation").cloned().unwrap_or(Value::Null);
     if admin {
@@ -522,9 +536,25 @@ pub fn shape_status(
     };
     let connected = objects(raw.get("connected_machines"));
     let grouped = group_by_machine(&jobs, &connected);
-    let pending = objects(raw.get("pending_ocr"));
+    // Borrowed: a large queue lists thousands of entries, and only the first are shown.
+    let pending: Vec<&Map<String, Value>> = raw
+        .get("pending_ocr")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
     let mut common = Map::new();
     common.insert("level".into(), json!(level));
+    if let Some(scan) = raw.get("initial_scan") {
+        // Public queues need the stage, only admins see library sizes.
+        common.insert(
+            "initial_scan".into(),
+            if admin {
+                scan.clone()
+            } else {
+                json!({"stage":scan["stage"]})
+            },
+        );
+    }
     common.insert(
         "queue_done_at".into(),
         raw.get("queue_done_at").cloned().unwrap_or(Value::Null),
@@ -535,6 +565,22 @@ pub fn shape_status(
     let p = paused(raw.get("paused_for_benchmark"), &mut namer, admin);
     common.insert("paused_for_benchmark".into(), p);
     if admin {
+        // Each machine's first estimate of a row (an estimate, never a rate), for the
+        // setup wizard.
+        let estimates: Vec<Value> = objects(raw.get("first_estimates"))
+            .into_iter()
+            .map(|e| {
+                let mut out = pick(&e, FIRST_ESTIMATE_KEYS);
+                if let Some(m) = e
+                    .get("processor")
+                    .filter(|m| m.as_str().is_some_and(|m| !m.is_empty() && m != LOCAL))
+                {
+                    out.insert("processor".into(), json!(namer.name(m)));
+                }
+                Value::Object(out)
+            })
+            .collect();
+        common.insert("first_estimates".into(), Value::Array(estimates));
         let held: Vec<Value> = objects(raw.get("held_rows"))
             .into_iter()
             .filter(|r| {
@@ -747,6 +793,14 @@ pub fn shape_status(
         "generations".into(),
         Value::Array(objects(raw.get("generations")).iter().map(|r| json!({"id": r.get("id").cloned().unwrap_or(Value::Null), "name": r.get("name").cloned().unwrap_or(Value::Null)})).collect()),
     );
+    // How the queue takes work: `generation` or `volume` (the page's order line).
+    if let Some(order) = raw.get("queue_order").filter(|v| v.is_string()) {
+        payload.insert("queue_order".into(), order.clone());
+    }
+    // Why `generations` are in that order: `configured`, `waiting` or `measured`.
+    if let Some(why) = raw.get("run_order").filter(|v| v.is_string()) {
+        payload.insert("run_order".into(), why.clone());
+    }
     if detailed {
         let mut speed = Vec::new();
         for entry in objects(raw.get("speed")) {
@@ -767,6 +821,18 @@ pub fn shape_status(
         payload.insert(
             "backend".into(),
             raw.get("backend").cloned().unwrap_or(Value::Null),
+        );
+        // Numbered `_n` sidecars left in place (not provably Bunko's): the owner's call.
+        payload.insert(
+            "orphans_unproven".into(),
+            raw.get("orphans_unproven").cloned().unwrap_or(json!(0)),
+        );
+        // The interop rig waits for "two walks after X" by it. A testing build only: in
+        // a real one it would change the admin's ETag every poll interval.
+        #[cfg(feature = "testing")]
+        payload.insert(
+            "walks".into(),
+            raw.get("walks").cloned().unwrap_or(json!(0)),
         );
     }
     Value::Object(payload)

@@ -1,5 +1,2729 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `ocr.worker_memory_mb` (`MOKURO_OCR_WORKER_MEMORY_MB`) and, in `processor.yaml`,
+  `processor.worker_memory_mb`: how much memory the OCR worker may hold before a fresh one
+  takes over. Unset, it is half of the machine's memory, but at least 3 GB and at most
+  12 GB (on Windows, where a card's memory counts too, at least 10 GB and at most 16 GB).
+  `0` turns the limit off.
+  A processor that goes back to beta.3 needs `processor.worker_memory_mb` taken out of
+  `processor.yaml` again if it was set: beta.3 does not start with a setting it does not know.
+
+### Changed
+- **Setup now starts with sign-up closed.** The first-run setup page and
+  `mokuro-bunko setup` suggest that only admins create accounts, instead of anyone; you
+  can still choose otherwise. `deploy/docker-compose.yml` and
+  `deploy/docker-compose.lite.yml` leave sign-up closed too. Servers already set up keep
+  their setting. **If you use one of these two files, keep your
+  `MOKURO_REGISTRATION_MODE` line when you take over the new one,** or sign-up closes,
+  even if `config.yaml` says `self`.
+- **The compose file for a processor keeps the backend and models on its volume.** They
+  were inside the container unless `processor.storage` was set, so each new image
+  downloaded them again. A container you already have does not change;
+  [the Docker section](docs/deployment.md#docker) says how to move its storage.
+- **The compose files show how to limit a container's log,** commented out.
+- **The Mac download says that it is for Apple silicon only,** in the release page's table
+  and in its file name (`mokuro-bunko-<version>-macos-arm64.dmg`), and `install.sh` says so
+  on an Intel Mac, where the Docker image works.
+- **The catalog's OCR status (`/catalog/api/ocr-status`) answers with what the page shows,
+  and only that:** the volume being read, its progress and the time left.
+- **The library's marker file (`.mokuro-bunko.json`) is not served over HTTP or WebDAV.**
+  A request that reads it, and a COPY or MOVE from it, is answered as for a file that is
+  not there, in any folder and any spelling of the name, and no listing shows it. The same
+  holds for a copy that a file-sync program leaves beside it. Bunko keeps the file in the
+  library folder and reads it there.
+- **On the queue page, a volume that only held or paused machines could read** gives
+  "Waiting for a machine that takes no new work now" as the reason it waits.
+- **When the library storage fails a request, the answer says what kind of failure it is,**
+  such as "the library storage is unavailable". A signed-in admin also reads the storage's
+  own message (the operating system's, for a library on the server's disk), and the
+  server's log has it whoever asked. Statuses and `Retry-After` stay.
+- **Before it removes a copy, a merge of two spellings of a series, or of duplicate
+  folders, in a cloud library checks that the other copy is there.** Before it moves a
+  file, it checks the folder the file goes into. A file that somebody renamed or moved
+  since the merge was planned stays where it was put. If a check does not show what the
+  merge was planned for, the file stays where it is and the merge is planned again. A
+  volume Bunko's index does not show yet waits, and the rest of the series is merged.
+- **"Keep this copy" and "Keep that copy" say what they remove.** The question names the
+  files that go, to the provider's trash where it has one. When the
+  copy you keep has no archive, the other archive stays. A folder with something in it is
+  not removed for a file of the same name; the message says what to do instead. Between
+  two folders, the question says that the other one goes with everything in it.
+- **With Bunko on Windows, a path with a backslash in it is refused** (400), in a request
+  and in the `Destination` of a `MOVE` or `COPY`. No file there can have one in its name;
+  folders are separated by `/`.
+- **A new file or folder whose name the library storage does not take is refused at once:**
+  OneDrive takes no `" * : < > ? \ |` in a name, and a library folder on Windows has the
+  rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
+  of it. Files the storage already has under such a name can be used as before.
+  A new name that Bunko would show another way (`X: 1`, or one with a `\` in it) is refused
+  in the same way. A WebDAV server that changes only some characters in a name still gets
+  new files with the others: on Nextcloud, `Re:Zero 1.cbz` gets its cover and its OCR.
+- **Bunko lists files and folders of a cloud library or a library folder under nearly any
+  name.** `Re:Zero 1.cbz` is shown as it is. What cannot be in a path on every system is
+  shown with a mark: `Ranma 1/2` on Google Drive or MEGA is `Ranma 1␛／2`, and a `\`, a `:`
+  after a single first letter, a control character or a byte that is not UTF-8 has a mark
+  of its own. The storage keeps its names, and what Bunko writes beside such a file gets
+  the real name. A name that has a `␛` in it already is shown with two, and counts as a new
+  file.
+  [The table](docs/configuration.md#names-bunko-shows-another-way) is in the documentation.
+  A connected library is listed again once at the first start, and answers with what it
+  knows meanwhile; volumes new to Bunko are read by OCR as usual. A library folder on
+  Windows leaves out names that end in a dot or a space and device names like `CON`; the
+  documentation names one more case.
+- **A folder of a cloud library or a library folder is removed as empty only when the
+  storage says that nothing is in it.** A file the storage reports an error for, a link or a
+  file on MEGA that does not decrypt counts. After a merge
+  of two spellings of a series, or of duplicate folders, an emptied folder with something
+  like this in it stays, under the name `fate (not merged)`, and the series takes uploads and
+  OCR. If the storage does not rename it, or does not say what is in it, the storage status
+  says so. A client that deletes such a folder, or on a WebDAV server a series with such a
+  file or one Bunko did not show yet in it, gets a 409, and nothing is removed. "Keep this
+  copy" between two folders on a WebDAV server keeps to the same. Bunko can only go by what
+  the storage answers.
+  [What to do with such a folder](docs/configuration.md#folders-that-hold-something-bunko-cannot-list)
+  is in the documentation.
+- **On a WebDAV server or in a library folder, a delete or a rename touches only the kind it
+  was asked for.** If a folder has taken a file's place by then, or a file a folder's, it
+  stays as it is: Bunko answers 412 or 409 and lists what is there. A volume whose archive
+  stays keeps its OCR text and its cover.
+- **A WebDAV server that moves or deletes only a part of a folder (207) has not done it:** the
+  request fails, and Bunko shows what is where.
+- **A volume whose OCR result the library storage refuses for good,** for its name or its
+  size, or because something Bunko cannot list has the name already, fails with that reason
+  and is read again only after growing pauses. Bunko keeps no copy of the result. If the
+  storage refused the upload itself, and not the name beforehand, the storage status names
+  the file too, once.
+- **Different `.DS_Store`, `Thumbs.db` or `desktop.ini` files in both folders do not stop a
+  merge of a cloud library's folders.** The one of the folder that stays is kept.
+- **When two spellings of a series in a cloud library are merged, one OCR queue file
+  (`.mokuro-series-queue.json`) stays,** the one readers go by, and the other goes to the
+  trash. Two of them do not hold the emptied folder back, and the storage status does not
+  ask which one to keep; such a question that is there already goes away. One the storage
+  does not let Bunko read does not hold the volumes back either.
+- **A stop while a merge of a MEGA library's folders replaces a file leaves one file of that
+  name.** The next start finds the new one that was sent, and the replaced one goes to the
+  trash.
+- **When the library storage refuses an upload, a move or a delete for good, Bunko keeps
+  nothing of it.** The request fails, and no copy stays in the outbox and no entry among
+  the storage's conflicts. What Bunko writes by itself, such as an OCR result, is still
+  listed there; a result that was to replace an older one is listed once, without a copy.
+- **Which names are one name is decided by one rule everywhere, shared with Mokuro Reader.**
+  Capitals, accents written in either Unicode form, `ß` and `ss`, `ı` and `i`, and
+  characters that show nothing (a zero width space) no longer make two names, wherever
+  Bunko compares names: files and series folders, owners, OCR, covers, the catalog, a cloud
+  library's index (updated in place at the first start, nothing is downloaded again) and
+  `doctor`. Which names of plain English letters are the same does not change.
+- **Which files belong to a volume is decided by the same rule.** `STRASSE.mokuro` beside
+  `Straße.cbz` is its OCR file, `V.WEBP` the cover of `V.cbz`, and an OCR layer's id may be
+  in capitals (`V.GCV.mokuro` is layer `gcv`, `V.EDIT.mokuro` an account's own correction
+  `edit`). The catalog lists such layers too. Bunko writes to the spelling already there.
+  No file is renamed or moved for this, but for a `V.EDIT.mokuro` in a library on the
+  server's disk: like `V.edit.mokuro`, it goes to the account that last wrote it. For such a
+  library `mokuro-bunko doctor` lists the files concerned. Two series folders that this rule
+  makes one (`Straße/` and `STRASSE/`) have one owner, the one recorded last. If their
+  names also differ in spaces and each has its own owner, the series is shared: nobody
+  owns it, and each account keeps control of its own volumes. `doctor` names the records
+  that went. More in [the migration page](docs/MIGRATING-0.7.md).
+- **An account's own correction is always listed as `<volume>.edit.mokuro`,** the name
+  every Mokuro Reader shows, whatever else the folder holds. Shared corrections
+  (`V.curated.mokuro`) are one file for everyone: if the folder has it under a name that
+  Mokuro Reader up to 1.12 does not show (`V.Curated.mokuro`), a save under the usual
+  name is refused (409, `case-variant`), and the answer says which rename helps and who
+  can do it.
+- **The `ambiguous-name` refusals are gone.** One kind of new name is still refused (409,
+  `unsupported-name`): one whose `.cbz`, `.mokuro`, `.mokuro.gz`, `.webp` or `.nocover`
+  ending is spelled with a character that shows nothing or only looks like the letter.
+  Mokuro Reader would not see such a file. One that is there already keeps working.
+- **Mokuro Reader up to 1.12 compares names more strictly,** so it does not show a few of
+  these files as part of their volume; `doctor` says which, with a rename that helps.
+  `/login/api/me` and the marker file of a cloud library say which rule the server
+  follows (`sidecar_rule: 2`).
+- **The admin panel names the OCR files that Bunko cannot use and that keep a volume from
+  getting its text,** with the reason, under Overview; the log does too. Bunko looks at
+  start and every five minutes. What it then does in a library on the server's disk:
+  - A file it cannot read, for example for want of permission, is renamed to
+    `<name>.unreadable` after 15 minutes, when the volume's archive can be read, and OCR
+    makes the text again. The renamed file keeps any corrections. Bunko never deletes it
+    or puts it back, and says when it can be read again.
+  - A damaged file is deleted, and OCR makes the text again: at start if the file has not
+    changed for ten minutes, else once it has stayed the same for 15 minutes. At start this
+    goes for every damaged `.mokuro` file, corrections, files made by hand and names in
+    capitals (`V.MOKURO`) too; the log names each, and OCR makes only its own again. One
+    byte order mark at the start of a file is no damage.
+  - A file whose text is still there stays: one with the wrong name (compressed without
+    `.gz`, or `.gz` and not compressed), compressed more than once, not saved as
+    UTF-8 (but as UTF-16 or Shift_JIS, for example) or with a few wrong characters, or
+    with other data behind the text.
+  - When more than five files that block OCR cannot be read, none is renamed. No damaged
+    file is deleted while more than five OCR files of any kind cannot be read. A folder
+    that cannot be listed counts as one. Nor is a file renamed while five renamed ones are
+    in the library.
+
+  In a connected folder or a cloud library Bunko renames and deletes nothing. There it
+  checks the main file (`<volume>.mokuro`) of each volume that is directly in a series'
+  folder, and names folders that have an OCR file's name.
+  [Troubleshooting](docs/troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)
+  says what to do about them and how to put one back.
+- **When an OCR file can be read again, its text appears,** also when the file's size and
+  date are the same.
+- **The log names an archive that cannot be read when its cover is to be made.** Bunko
+  tries again later, at the latest after a restart.
+
+### Fixed
+- **Renaming a volume with `#` or `?` in its name**, such as `Vol #2`, **takes your
+  corrections along.** A `MOVE` or `COPY` onto `series.json`, a queue file or the marker
+  file is refused in every series, whatever characters its name has.
+- **A series' queue file no longer misses a volume that finished while the library was
+  being looked through.** When that look ended just as the volume's OCR result was put in
+  place, the volume could be missing from the file's list of finished volumes, and Mokuro
+  Reader was not told that its OCR was ready.
+- **A stalled connection no longer holds up updates for ever.** An update check or a
+  download of the program that gets no more data fails and is tried again later. The
+  server stops without waiting for an update check; it still waits for an automatic
+  update that is being installed.
+- **Windows: corrections can be saved for a volume of a cloud library whose name Windows
+  does not take,** such as `Who?`, and a library with results for such a volume can be
+  disconnected with an export. In Bunko's own folder for the corrections, the character is
+  written as `␛` and three digits.
+- **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
+  folder**, however you start it. If that folder cannot be written to, the copy stays in
+  your user profile, as before.
+- **Nobody can sign up before setup is finished.** Until the server has an admin account,
+  sign-up is refused. After that it works the way you chose in setup.
+- **Setup reports an error when it cannot save your answers** about sign-up, readers, the
+  listen address, HTTPS or Dynamic DNS, and stays open. Make the config file and its
+  folder writable, then finish setup again.
+- **A client that goes silent no longer holds on to the server.** A request whose body
+  stops arriving is ended after two minutes, and a processor then sends its result again.
+  A response that nobody reads is let go after ten minutes in which nothing more could be
+  sent, together with its file and, on a cloud library, the copy of the volume kept on
+  disk for it. On Linux, a client that still takes what was sent before gets more time. A
+  link slower than that can still be cut off; whether the download then goes on from
+  where it stopped is up to the client. This is about whoever is connected to Bunko:
+  behind a proxy, that is the proxy. If you copied the nginx settings from the
+  documentation, add `proxy_buffering off;` to the `location` that passes requests to
+  Bunko, or a slow client can lose the download of a volume larger than 1 GiB.
+- **Bunko speaks HTTP/1.1 only.** A proxy that speaks HTTP/2 without TLS (h2c) to Bunko
+  must be set to HTTP/1.1.
+- **WebDAV locks have limits.** A lock ends after a week at most, and one account can no
+  longer take all of them. Mokuro Reader uses none.
+- **On Windows, a server started without the tray came back only most of the time after a
+  restart** (another library chosen, an update applied). The new server could meet one of
+  its databases, or of a connected library's, while the old server was still closing it,
+  and stopped with "disk I/O error". It now tries again for a few seconds.
+- **Open sign-up is limited.** Accounts opened without an invite are limited per client
+  address and for the whole server. In `approval` mode sign-up stops while 100 accounts
+  wait for you, the ones already waiting included; the server log says so. Approve or
+  delete some, or set `registration.mode: invite` meanwhile. No account is ever removed
+  by this.
+- **Signing in with very long made-up names no longer keeps those names in memory** until
+  the attempts are forgotten.
+- **An analytics file moved aside as damaged is no longer deleted.** When
+  `analytics.sqlite` cannot be read, the server renames it and starts a new one. It used
+  to delete the renamed file after a while, and any other file with such a name. Now
+  `mokuro-bunko doctor` lists them with their size, and you decide. 0.8.0-beta.3 and
+  earlier still delete them, so move them elsewhere before you go back to one.
+- **Analytics kept in memory** (when their file cannot be opened) hold their daily and
+  hourly figures for a day or two, whatever the retention settings say. They used to
+  grow for as long as the server ran. Reading progress is still kept for all of that time.
+- **A page left open piles up fewer requests.** The catalog's OCR status, the admin
+  panel's storage, status and processor cards and the app's dashboard and log view ask
+  for one update at a time and pause while the tab is hidden (the log view goes on while
+  followed). While the server does not answer, the OCR status, the processor cards, the
+  dashboard and the log view ask less often; the storage and status cards keep their
+  usual pace. The admin panel's update check and the job and install progress still poll
+  as before. The catalog's front page no longer waits for OCR progress it does not show.
+- **A queue page in a hidden tab no longer keeps growing** in memory.
+- **The app's log view shows the log you picked.** A slow answer for the log picked before,
+  or its error, could replace it.
+- An automatic update that failed and could not be undone is no longer reported as
+  successful, and the clean-up that follows a successful update no longer runs then.
+- The outbox figure of the storage API and of `mokuro-bunko library status` counts every
+  file in the outbox folder. It left out the copies of uploaded and refused files. A folder
+  that cannot be read is given as unknown, not as empty. The uploads that wait to be sent,
+  which is what `outbox_max_gb` limits, are given beside it (`waiting_bytes`), and
+  `library status` prints the limit against those.
+- A start that cannot read all records of the outbox skips the sweep of files no record
+  names, instead of deleting them.
+- **A series folder the server may not write no longer makes it walk the whole library
+  every few seconds for good.** Bunko now waits longer after each failed try, up to the
+  regular rescan, and logs each kind of failure once with the reason, then again every
+  6 hours while it lasts. A library root it cannot read is still tried every few
+  seconds, and logged the same way. Repairs Bunko cannot see, such as fixed permissions,
+  freed disk space or a file another program let go of, can take up to 6 hours to be
+  noticed: restart the server to have the folder tried at once.
+- **The console logs of a server or processor started from the desktop app, the tray or
+  the setup page are no longer a second copy of `server.log`.** `serve-console.log`,
+  `processor-console.log` and `tray-*-console.log` now get warnings, failed starts and
+  crashes, and everything else only while `server.log` cannot be written. `-v` and
+  `MOKURO_LOG` still send more there. Docker, systemd and macOS agent logs are as before.
+- **On the Vulkan route, a model that is no longer in use gives its graphics memory back.**
+  With two OCR sessions at a time (`ocr.concurrency` or `processor.max_sessions` of 2 or
+  more), each volume read with one model while another stayed loaded left a copy of that
+  model's weights on the card, until the card was full. With one session at a time, part of
+  the memory stayed in use until the program ended. The fix is in this release's Vulkan
+  pack, which an update downloads once.
+- **A Vulkan card that is short of free memory for a moment is tried again later.** Until
+  now, a model that did not fit because another program held part of the card's memory was
+  never tried on that card again.
+- **The OCR worker and `processor serve` no longer grow with every volume they read.**
+  Each time an engine was loaded, and on graphics cards with every page as well, some
+  memory stayed behind for as long as the process ran, until a machine that read without
+  a pause ran short of it. The causes were in the libraries the OCR backend uses:
+  - every libtorch engine left a small object behind for each of its weights, on every
+    system;
+  - on AMD cards, the ROCm runtime kept a record of each copy to the card, and a
+    profiler that comes with libtorch kept one of each model loaded;
+  - on NVIDIA cards, each session left the convolutions it had prepared behind;
+  - on Windows, with a graphics card or without, each session left threads running, and
+    their number only ever rose.
+
+  The fixes for the object left for each weight and for AMD's record of each copy are in
+  this release's OCR backend pack, which an update downloads once. The others are in the
+  program.
+- **OCR no longer uses more and more memory while it works through a long queue.** The
+  process that reads the volumes gives its memory back when it exits, a minute after its
+  last volume. On a queue that never paused, it never exited. It is now replaced by a
+  fresh one between two volumes once it holds more than its limit, and in any case after
+  250 OCR sessions and an hour. It takes no new work, finishes the volumes it is reading and
+  exits; what it had not started goes back to the queue, and the queue goes on by itself
+  in the new process. A benchmark is never cut short: the replacement waits for it. The log
+  says why each time, and the list of processors shows "Replacing OCR worker" meanwhile.
+- **A processor (`processor serve`) gives its memory back too.** It read the volumes in
+  its own process, so it grew until it was restarted, and on a busy one the system could
+  end it for lack of memory. It now reads them in the same kind of separate process as a
+  library server (`mokuro-bunko ocr-worker`), which is replaced in the same way and exits
+  a minute after the last volume. It stays connected throughout. (A library older than
+  this processor shows it as paused by its owner while the process is replaced.)
+  - If that process crashes, the processor stays up, connects again and goes on. The
+    library gets the volumes back and counts nothing against them, as before.
+  - After a quiet minute the next volume waits for the models to load again.
+  - The copy of an archive that a processor keeps for a volume's next job (the order "by
+    volume") goes with that process: after it was replaced, or left after a quiet minute,
+    the archive is downloaded again.
+  - If the process cannot start at all, the processor stays connected and says so: in its
+    log, in `processor status` and in the library's list of processors. It takes no work
+    and tries again after longer and longer waits, also when the connection to the library
+    drops meanwhile.
+  - The process is not given the processor's password in its environment.
+  - An automatic update of a processor now waits for that process to exit before it
+    switches, as on a library server.
+- **An automatic update of a processor is no longer lost when the connection to the
+  library drops while it installs.** The processor waits for the install to end and then
+  restarts once into the new version.
+- **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
+  when Bunko works out how much memory a machine has.
+- **On a WebDAV or OneDrive library, one folder that refuses writes holds up its own files,
+  not the whole library.** What Bunko made for that folder waits on this machine, and
+  `catalog.json`, the list of all series, waits with it. Bunko tries the files again, and
+  after three refusals the storage status says so. The same holds for a WebDAV server that
+  answers 405 when its disk is full. Bunko asks you to sign in again only when the library
+  folder itself refuses (on OneDrive, the drive's root). If your account can write nowhere
+  in the library, new OCR work waits and the storage status says why.
+  [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
+- **A WebDAV server that wants a folder's final slash can be used as it comes** (Apache,
+  nginx). Bunko connects to it, series are moved, renamed, merged and deleted there, and
+  Bunko's own test folders do not stay behind. If an earlier version left `.bunko-probe-d`
+  in the library folder, it goes at the next start.
+- **A volume whose name is nearly as long as a disk allows can be saved on a WebDAV server,**
+  with its OCR and its cover. It no longer holds up `catalog.json` for the whole library,
+  and neither does a file whose own name gets too long for the disk. A new name of more than
+  255 bytes is refused before the file is sent, unless the server keeps such names.
+- **In a cloud library or a library folder, a file or folder that is moved onto another one,
+  or a file copied onto one, replaces it only while the storage still has it.** Otherwise
+  the answer is 412, and nothing is removed. A move on a WebDAV server to a name that a
+  folder has taken by then gets the same answer.
+- **On a WebDAV server, a file in the place of a folder no longer keeps Bunko from showing
+  what changes there.**
+- **When a WebDAV server refuses to delete something (409), the request fails,** and Bunko
+  goes on listing what is there.
+- **A file whose name a WebDAV server takes for another file's no longer holds up the
+  library once it is gone.** Nextcloud does this with a name whose bytes are not UTF-8.
+  Bunko goes on showing what changes on the server. A request to rename or delete such a file
+  is refused, and the other file stays as it is.
+- **A file or folder that Bunko wrote to a WebDAV server or into a library folder is no
+  longer listed once somebody else removed it there,** however soon that was, and also when
+  Bunko was not running. An entry left from before goes at the next start. Bunko asks the
+  storage first: what is still there stays listed.
+- **On a WebDAV server that marks a file's version as weak for its first second (Apache),
+  Bunko goes on knowing the files it wrote.** It does not take them for somebody else's,
+  does not write a series' OCR queue file again for it, and removes its copy of what it
+  sent soon after, not only at the next start.
+- **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
+  is replaced in place.** An upload over it leaves one file of that name.
+- **Bunko can start while the WebDAV server or MEGA cannot be reached.** The library is
+  shown as Bunko last saw it, the storage status says that the storage cannot be reached
+  and gives the last error, and Bunko keeps trying. Once the storage answers, the library
+  is current again without a restart. The start waits up to 10 seconds for the storage
+  before the web pages open. A password the WebDAV server refuses is still named as the
+  problem and is not tried again: connect the library again with the right one. The same
+  goes for a MEGA session that has ended. When Bunko connects, a server that takes a
+  request and does not answer it for 30 seconds counts as one that cannot be reached, and
+  one that is too busy to write is asked again what it can do.
+- **While Bunko holds back the removal of many files that went from a cloud library or a
+  library folder at once, what it has to write into their folders waits.** It is not made
+  again every few seconds, and the rest of the library is written meanwhile, also after a
+  restart. Once the folders are back, those files are written. What Bunko itself wrote
+  within the last hour can stay listed until Bunko lists the whole library again.
+- **An upload no longer fails because Bunko closes the library at that moment.** It was
+  marked as failed and never sent, although the file was still there. It is now sent at
+  the next start. On MEGA, the old version of a file replaced at that moment is now
+  removed at the next start instead of staying beside the new one.
+- **On a cloud library, a file Bunko wrote and then removed is no longer listed.** An entry
+  left from before goes at the next start. Renaming a file Bunko has just written always
+  works, and a cover Bunko made stays with its volume when the volume is moved over
+  another one.
+- **On a WebDAV server or in a library folder, a folder made or put where a deleted one was
+  shows its own files only.** Files put back there from a backup are listed, also when they
+  look to the storage as they did before. So is what Bunko renamed and somebody else put back
+  under its old name. An OCR result or a cover that still waited for
+  the deleted folder is not sent into the new one; the storage status names it.
+- **While the library storage is full, the files Bunko has waiting send nothing between two
+  tries,** which are 5 to 60 minutes apart. Each try is made with another of them, so one
+  that is too large for the space left does not hold back the rest. Only the small file that
+  says which Bunko manages the library is still tried as usual.
+- **A new file of Bunko's that a cloud library or a library folder refused, for want of space
+  or for another reason, is dropped when you delete it,** as one never sent. So is one
+  whose upload broke off.
+- **Deleting, moving or renaming a volume or a series no longer fails because Bunko is
+  writing beside it at that moment,** such as a cover or an OCR result. A `DELETE`, `MOVE`,
+  `COPY` or `MKCOL` waits up to five seconds for a write to the same file or folder and is
+  then answered by what is there. When that write takes longer, or a volume or another file
+  was uploaded or replaced meanwhile that the request would remove, the answer is 423 as
+  before and nothing is changed. The text and cover of a volume, and its corrections when
+  the volume goes, are deleted also when they are newer. A `COPY` of a folder keeps other
+  writes out of its destination until it is done.
+- **A folder is not copied or moved onto a folder it is in** (403).
+- **When a volume is deleted while its OCR result is being saved, that result is not
+  kept,** also when another volume has the name by then.
+- **A file that Bunko makes by itself and the storage refuses is listed once in the storage
+  status,** however often it is made again: an OCR result, a cover, a `series.json` or an
+  OCR queue file. The entry goes once the storage takes the file.
+- **A library folder that is suddenly empty counts as away,** as one whose disk or share is
+  not mounted: the library is offline, and nothing is removed or written until its files
+  are back. If you emptied the folder on purpose, put any file into it, or disconnect the
+  library.
+
+## [0.8.0-beta.3] - 2026-12-17
+
+The full program now starts on older processors without AVX2, such as many Celeron
+and Atom boxes. On AMD graphics cards, OCR no longer slows down at each new page size,
+and its worker no longer stops now and then while it loads a model. A machine
+starts reading after a short estimate instead of waiting for the full benchmark. A
+cloud library no longer fills a small disk. Once every model is measured, the fastest
+run first. The Vulkan pack drops WebGPU, and the server and OCR use less memory.
+An installed beta.2 OCR pack keeps working: updating downloads no new pack. The
+speed-ups inside the pack come with a new one (`mokuro-bunko install-ocr --force`).
+
+### Changed
+- **The Vulkan pack now carries only ncnn, and only for machines no libtorch pack covers.**
+  - A machine with a GPU that the CUDA or ROCm pack covers now reads with that pack
+    only. It no longer downloads the Vulkan pack or its models, and the Vulkan runtimes
+    are no longer benchmarked or kept as a fallback there. If that pack cannot start,
+    OCR reads on the CPU, as it does on any machine whose GPU route fails. A Vulkan pack
+    already installed there is no longer used.
+  - Such a machine's other GPUs (a Ryzen's integrated graphics beside a covered Radeon,
+    Intel graphics beside a covered GeForce, an older AMD card) stay unused.
+    `ocr.backend: vulkan` reads with ncnn on all of them instead. A model pinned to
+    such a second GPU waits, as for any GPU the machine no longer reports: set its pin
+    to automatic or the CPU, or set `ocr.backend: vulkan`.
+  - A machine with no covered GPU (AMD Polaris, Vega and RX 5000 on Linux, AMD and Intel
+    on Windows, NVIDIA with a driver too old for the CUDA pack) still gets the Vulkan
+    pack automatically, which now runs ncnn alone.
+  - `ocr.backend: vulkan` still forces the Vulkan pack on any GPU it can drive.
+  - Both only on a processor with AVX2 and FMA: on an older one no backend pack is
+    used at all (see "The full program now starts on older x86-64 processors").
+  - WebGPU, the pack's second runtime, is gone, so the pack no longer ships Dawn.
+    A Vulkan pack installed with beta.2 keeps working and is asked for ncnn only; it
+    still carries Dawn and its ONNX Runtime until it is replaced
+    (`mokuro-bunko install-ocr --force`).
+    A config that still says `webgpu` as `ocr.backend` loads, is read as `vulkan`,
+    and logs one line saying so. A benchmark result that picked WebGPU is no longer
+    used: the benchmark runs again, or the default applies.
+  - `ocr.vulkan_backends` is no longer a setting, nor its variables: the library's
+    `MOKURO_OCR_VULKAN_BACKENDS` and the processor's `MOKURO_VULKAN_BACKENDS`. A config
+    that still has it, whatever it lists, loads, logs one line and ignores it.
+  - Where ncnn fails its self-test on a GPU, that GPU reads on the CPU. A read that
+    fails during a volume ends that OCR session without saving the volume, which is
+    tried again later, on the CPU.
+- **Automatic tuning looks at its own results again.** With `ocr.autobench` on (the
+  default), a machine's automatic tuning is no longer kept forever. Each case below
+  runs the usual automatic benchmark again:
+  - When a machine's number of lanes changes. The worker counts found for the old
+    number are not used meanwhile, and the admin page shows the ones in force.
+  - When the tuning was checked by older benchmark evidence than this server asks
+    for, which includes all tuning from before this release. The old settings keep
+    working until a new result has been checked, and that result then replaces them,
+    a device choice included. A processor that cannot give the newer evidence is not
+    asked again until it is updated.
+  - When the tuning is more than 30 days old. This happens only while the machine
+    has nothing else to do, and at most once a day. Work that arrives meanwhile waits
+    for it, as for any automatic benchmark.
+  - The admin page says why an automatic benchmark runs again. Settings you set
+    yourself are never changed, and a benchmark you run by hand does not count as a
+    new automatic search.
+- **A value set on a generation now wins over an automatically found one, on every
+  machine.** A worker count, queue size or device set on the row is used even where
+  an automatic benchmark stored its own table for that machine; clearing the field
+  means no value is set, and the automatic one applies. Before, a remote machine's
+  automatic table hid the row's value until the row's recipe changed. On this server
+  the same was true of a table saved before the row had values of its own. When the
+  row sets a device for a stage that the automatic benchmark did not choose for it,
+  none of the automatic worker counts and queue sizes are used there. A table saved
+  for one machine with **Save for …** still replaces the row's table whole, as before.
+  With `ocr.autobench` off, nothing changes.
+- **Preset cards now compare relative speed and coverage.** The OCR preset picker
+  (setup, setup again and the admin page) says what each preset adds and shows its
+  processing time on a CPU and on a GPU as steps relative to the other presets; the
+  fold is now “Compare models and licenses”. Benchmark your library to see local
+  times: the admin card's “This computer” estimate stays the only time shown. On a
+  server that does OCR itself, a preset not yet measured here says so; a server that
+  leaves OCR to processors shows only the comparison. The paddle-manga CPU note and the
+  Vulkan fallback reasons in the admin page and `doctor` state the rule without test
+  figures.
+- **Once every model of a preset has a measured speed, the models run fastest
+  first.** The speeds are the ones the admin panel's presets section shows for each
+  model. Bunko adds up the speeds of all machines that have measured that model. A
+  machine's benchmark counts when it has one, its recent processing speed otherwise,
+  and a machine that is offline now still counts with its last known speed. Until
+  every model of the preset is measured, and always for Custom, the models run in the
+  order of the list. Bunko then keeps the current order until a model is about a tenth
+  faster than the one just ahead of it; then it sorts all models by speed again (equal
+  speeds keep the list's order).
+  - **Behaviour change:** a faster additional model can now run ahead of the main
+    one. A volume's main `.mokuro` file, and the character counts that come with
+    it, may then arrive after the faster model's file.
+  - The configuration is no longer rewritten when speeds change (it used to be
+    re-sorted every 20 seconds). File names, the reader's layer order and the
+    editor keep the order you set. A change of order cancels nothing that is
+    running.
+  - The admin panel's preset list and the queue page show the models in the order
+    they run and say why. An older preset of several models that the list still
+    holds is shown by its own name instead of as Custom, in the admin panel and in
+    setup; keeping it in setup keeps it.
+- **A machine starts OCR after a short first estimate instead of the full
+  benchmark.** The first time a row runs on a processor of this release (or on
+  this server), the machine takes one short measurement at the settings it
+  already has, shows it as "about N pages a minute" (an estimate, with nothing to
+  apply, stored nowhere), and starts the row's volumes. The full benchmark
+  follows after its first volume, or as soon as it has nothing else to do, and
+  replaces the estimate. The estimate is an average over a few seconds of real
+  work, so a pause during those seconds lowers it (the pause between two passes
+  over the sample is not part of the measurement). A pipeline too slow or too
+  uneven for one gets no estimate, and the pages say so and where full tuning
+  is. A benchmark by hand takes the estimate's place. Behaviour change: the machine
+  drains once for that full benchmark after its first volume (the volumes it has out
+  finish, then the benchmark runs). A benchmark by hand, and any processor of an
+  earlier release, get the full benchmark first, as before.
+- **A benchmark is kept only when its search finished.** A processor says whether
+  its search finished and which pools it searched; the server keeps a result only
+  when it answers the benchmark it sent, carries the evidence version the server
+  asked for, is complete, sets only stages of the row, `cpu` or `gpu:<n>` devices,
+  1 to 64 workers a stage and a known precision mode, and is still for the row's
+  recipe and the machine (its devices and host). A search cut short (or one whose
+  GPU runtime changed between trials), a result with a missing or unsupported
+  evidence version, or one for a recipe edit that was not saved when it was asked
+  for is shown as measured, labelled, and changes no setting, for good. A worker
+  pin changes only where its own pool was searched; a device pin is replaced only
+  where the machine could not run the stage there. Apply asks the server again
+  when clicked. A failed automatic benchmark is asked for again after a growing
+  wait instead of never; an automatic benchmark waits for the volumes a machine is
+  reading instead of cancelling them, and is decided again when that wait ends;
+  and a benchmark waiting for its turn no longer holds an update.
+- **OCR and the server use less memory, and some paths are faster.** This is a
+  memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
+  library index, the OCR queue, analytics and the catalog. It gives the same OCR
+  output and the same answers as before. Backend packs keep the same interface, so
+  an installed 0.8.0-beta.2 pack (libtorch or Vulkan) keeps working and an update
+  downloads no new pack.
+  The speed-ups inside the pack (the libtorch and Vulkan recognizers) reach a pack
+  installed with this release: a new install, or `mokuro-bunko install-ocr --force`.
+  - CharSpot NMS skips IoU calculation for boxes separated on either axis when all
+    batch coordinates lie within the finite non-overflowing bound, falling back to
+    the full reference path otherwise.
+  - AnimeText area downscaling uses exact checked integer accumulation on unit-weight
+    spans and peeled four-column `f64x4` accumulation on fractional scales, keeping
+    bit-identical canvas bytes.
+  - PP-OCR CTC row argmax scans blocks with ordered greater-than masks against the
+    current maximum instead of per-block horizontal reductions, keeping exact class
+    and probability bits while staying compatible with the browser package.
+  - WebDAV cached `Depth: infinity` listings build a signed-in account's progress and
+    personal correction tails in one blocking job and reuse the owned tail buffer with
+    a bounded pool of reset level-6 deflate encoders for identical gzip output.
+  - WebDAV `PROPFIND` parses valid `Depth` headers without allocating, renders simple
+    single-resource (`Depth: 0` and single-file) XML inline to save the rendering
+    blocking hop, and serves small uncompressed `Depth: 1` listings in one bounded pass
+    without a deflate/reinflate round trip.
+  - WebDAV local `GET` and range responses right-size their streaming read buffers to
+    the requested length (up to 64 KiB) while keeping reads lazy after headers.
+  - WebDAV `PUT` skips the no-op writability dispatch on local-only deployments, fuses
+    non-history post-lock existence and writability checks into one job when a remote
+    store is mounted, and computes local post-hook `ETag`s inside the follow-up job
+    with independent failure recovery.
+  - WebDAV reads and catalog cover lookups resolve unique folded names directly from a
+    remote library's live index and reuse pure Unicode fold maps over freshly verified
+    local listings, keeping every reachability, symlink and shadowing check live.
+- **The server's web pages and their scripts revalidate instead of downloading
+  again.**
+  - `/_static` and `/catalog` answer with an `ETag` and send 304 for a matching
+    `If-None-Match`. Their `.js`, `.css`, `.svg` and `.json` files go gzip-compressed
+    to clients whose `Accept-Encoding` takes gzip, and carry
+    `Vary: Accept-Encoding`.
+  - The admin, login and queue pages and the desktop app's pages now carry an `ETag`,
+    and `Vary: Accept-Encoding` on those four file types. They are still sent whole,
+    uncompressed and without 304.
+- **The catalog does less work when you search, sort or return to the series
+  list.** All matches appear immediately. The catalog skips one-second ETA
+  updates in hidden tabs and refreshes the estimate when you return.
+- **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
+  as the analytics database's already was, instead of keeping the largest size it
+  ever reached.
+- **A cloud library's cache budgets are sized to the disk.** `cache_mb`, `spool_gb`,
+  `outbox_hold_mb` and `outbox_max_gb` are no longer fixed at 1 GiB, 4 GiB, 2 GiB and
+  8 GiB when not set: each is a share of the disk Bunko's data is on, at most the old
+  value, so they fit a 10 GB disk (a disk whose size cannot be read at start keeps
+  the old values; one that cannot be read later keeps the sizes it had). Bunko also
+  keeps 5 % of that disk free (between 256 MiB and 2 GiB): when the store opens and
+  before it writes, it deletes unused cached archives, then cached small files; if
+  that is not enough it serves without caching, holds new OCR work and refuses
+  uploads with `507`. A value equal to the old default counts as not set, and
+  `config set` says so. `mokuro-bunko doctor` checks the disk. See "Disk space for a
+  cloud library" in `docs/configuration.md`.
+- **Compiling a long series builds volume-cover ownership indexes once per folder**
+  instead of rescanning the folder listing and rebuilding ownership for each volume
+  (individual cover resolution and stat still run per volume).
+- **Series queue HTTP ETags hash directly from the rendered body** without cloning
+  the queue map or buffering a second JSON copy.
+- **Series facts and community JSON columns parse directly from SQLite row buffers**
+  when valid UTF-8, avoiding intermediate string copies while keeping U+FFFD
+  replacement for invalid bytes.
+- **Saving series facts formats synonyms directly from the borrowed slice**
+  through the shared Python JSON array formatter without cloning the array.
+- **Repeated `/catalog/api/library` gzip responses reuse the last compressed
+  payload** when the freshly built JSON bytes match exactly and the combined key and
+  compressed entry stays within its memory cap, while still seeing cross-process
+  database writes and recovering immediately after database errors.
+- **Qualifying unsealed sidecars skip full seal JSON parsing** via a lexical pre-scan
+  derived from the seal reader's own escape grammar, preserving exact handling of
+  Unicode-escaped keys (including signed escapes), BOMs, non-standard JSON numbers,
+  and duplicate blocks.
+- **Sidecar facts extraction streams the Python-JSON reader** without building page
+  block trees or per-page vectors in memory while keeping full `serde_json::Value`
+  parsing on the stamp pass and validating every skipped token with the Python
+  reader's own grammar, numeric bounds, and nesting limits.
+- **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
+  release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
+  the libtorch packs are built in.
+
+### Fixed
+- **AMD GPUs no longer slow down on each new page size.** The ROCm library that runs
+  the convolutions used to try several methods for every new input shape before using
+  one, so the first pages of each new size were slow, and a benchmark on a fresh card
+  could put the work on the CPU. The backend now sets `MIOPEN_FIND_MODE=FAST` unless
+  you set it yourself, and the library uses its own choice for a new shape at once.
+  This works with the pack you have: the program sets it before it loads the ROCm
+  pack, a beta.2 pack included. Some models read slower this way once the card is
+  warmed up; set `MIOPEN_FIND_MODE=NORMAL` to keep the search.
+- **The OCR worker no longer stops now and then on an AMD card while it loads a
+  model.** While a model was being copied to the card, the system could take back
+  memory the copy was still reading. The card then stopped the OCR worker, which
+  started again by itself; nothing was lost. The backend now sets
+  `GPU_PINNED_MIN_XFER_SIZE` unless you set it yourself, so these copies go through
+  the runtime's own buffers, as fast as before. Like the setting above, this works
+  with the pack you have, a beta.2 pack included.
+- **The full program now starts on older x86-64 processors.** On a CPU without
+  AVX2 (for example a Sandy Bridge or older Intel Core, or an Atom or Celeron), the
+  Windows and Linux full builds stopped before printing anything, even for
+  `--version`, because the ONNX Runtime library they were built with needs a newer
+  CPU as soon as the program loads. They now carry Microsoft's own ONNX Runtime build
+  (the same version), which runs on any x86-64 CPU and picks its fast code paths on
+  newer ones, and load it the first time OCR needs it. ppocr-manga, charspot-small and
+  nar-small run on such CPUs. The libtorch backend packs need AVX2 and FMA, the CUDA
+  and ROCm ones too (their code for the processor is built for newer CPUs), and the
+  Vulkan pack is not used on such a CPU either. So there no pack is chosen,
+  suggested, installed or opened, whatever the graphics card, and a forced
+  `ocr.backend` (cuda, rocm or vulkan) or `install-ocr --variant` says why and
+  installs nothing. hayai-nova and paddle-manga, which need a pack, are refused with
+  a sentence that says so: they need a processor on another computer. Their files
+  are not downloaded, and neither the install nor an update waits on them or fails
+  for them. Nothing changes in the downloads, the Docker images or updates. On
+  Windows the library is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`.
+- **A cloud library no longer fills a small server's disk.**
+  - The library index kept a 256 KiB copy of the end of every archive it had read,
+    where only the archive's directory (usually a few KiB) was needed. On a large
+    library this made the index grow to gigabytes. It now keeps only the
+    directory, compressed. Rows written by earlier builds are trimmed and compressed
+    in the background, in
+    small steps that need almost no free space and resume after a restart. The file
+    is then rewritten once to give the space back, when there is room for it; until
+    then the storage status says how much room that takes. The file shrinks once no
+    request still reads the old one.
+  - `outbox_hold_mb` and `outbox_max_gb` were ignored: the outbox always used
+    2 GiB and 8 GiB. They now apply.
+  - New OCR work was never held while the outbox was over `outbox_hold_mb`, as the
+    documentation said it was. It now waits until the outbox drains, and also while
+    the disk is under the free space Bunko keeps; the queue says why
+    (`storage-outbox-full`, `storage-disk-low`).
+- **A full disk no longer turns into server errors.** When a write fails because
+  the disk is full, Bunko frees cached files and tries once more. If there is
+  still no room, reads go on without caching, OCR waits, and uploads are answered
+  with `507 Insufficient Storage` instead of `500` (an upload that states its length
+  is refused before the server reads its body, and the message says it is the
+  server's disk, not the library storage). Everything resumes by itself once there
+  is room, without a restart. The admin panel and `mokuro-bunko library status` show the
+  disk's state.
+- **The admin panel shows an update under way instead of offering it again.** While
+  an automatic update waited for running OCR volumes, downloaded or restarted the
+  server, the Updates card on the Status tab still showed "Update and restart", and
+  a click answered with an error ("An update is already being applied") although
+  nothing was wrong. The card now reads the update's state again while the tab is
+  open and says how far it is: waiting for the running volumes (how many) to finish,
+  downloading and installing, restarting. The button is gone meanwhile, also when the
+  update was started from another tab. A click that comes just too late says the
+  update is already being installed. When the server is back, the page loads again
+  and shows the new version. The server log now notes each refused update request
+  and why.
+
+## [0.8.0-beta.2] - 2026-12-14
+
+A small follow-up to beta.1: a fix for OCR on NVIDIA cards, a fix for updates on
+Linux, the dependency updates that had been waiting, and the package Mokuro
+Reader's in-browser OCR is built from. Updating downloads this release's OCR pack
+once, whichever pack you use (CPU, NVIDIA, AMD or Vulkan): beta.1's NVIDIA pack lacks
+libraries its models need, and a release opens only the packs of the releases that
+build the same one. The NVIDIA pack takes about 0.45 GiB more disk space than
+beta.1's (2.96 GiB instead of 2.50 GiB on Linux, 2.28 GiB instead of 1.87 GiB on
+Windows); a new install downloads the same amount as before. Updating from beta.1's NVIDIA
+pack downloads the new pack and NVIDIA's cuDNN package again (about 0.7 GB together);
+the other NVIDIA libraries are taken from the installed pack.
+
+### Added
+- **Mokuro Reader's in-browser OCR comes from bunko.** Every release carries
+  `bunko-web-<version>.tar.gz`: Bunko's PP-OCR page reader and line layout compiled to
+  WebAssembly, which Mokuro Reader builds its in-browser OCR from (it is not a download
+  for people). The crate, `crates/bunko-web`, is brianhvo02's
+  ([#145](https://github.com/Gnathonic/mokuro-bunko/pull/145)); `cargo xtask web-pack`
+  builds the package, and CI builds it for every pull request.
+
+### Changed
+- **Dependencies are up to date.** The larger moves are quick-xml 0.42, sha2 0.11,
+  rand 0.10 and tokio-tungstenite 0.30 (for the processor's connection), with 17
+  smaller ones, plus the Android build tools and the image the libtorch packs are
+  built in. WebDAV answers are unchanged for well-formed requests. A request body
+  that is not valid UTF-8, or that declares more than 128 namespaces at once, is now
+  refused as malformed.
+- **Tested with Mokuro Reader 1.12.2.** The interoperability tests (local and synced
+  folders, Google Drive, OneDrive, MEGA and rclone) now run against the released reader.
+
+### Fixed
+- **OCR on a computer with an NVIDIA card no longer stops on the first page.** With
+  beta.1's NVIDIA OCR pack, the OCR layers that find text blocks with AnimeText
+  (charspot-small, nar-small, paddle-blocks) stopped the OCR worker on the first page
+  of every volume; on Windows the error was "this server's OCR worker stopped
+  unexpectedly (exit status -1073740791)". These models use NVIDIA's cuDNN libraries,
+  of which the pack carried only the first. The NVIDIA pack now carries all of them,
+  Bunko makes sure Windows finds them, and updating installs the new pack. A pack
+  that still lacks them reads those layers on the CPU instead of stopping. hayai-nova
+  and ppocr-manga were not affected.
+- **An update on Linux no longer fails now and then with "Text file busy".** The
+  updater starts the program it has just written. If another part of Bunko started
+  a process at that moment, Linux could refuse to run the new file, and the update
+  failed until the next try. Bunko now starts it again for up to two seconds.
+
+## [0.8.0-beta.1] - 2026-12-13
+
+Bunko can now manage a library in a synced folder or directly on a cloud
+provider. The setup wizard guides you through connecting your library,
+choosing OCR models and setting up this computer. You can run it again
+from Settings to change providers or switch to hosting.
+
+- **Large libraries** show the number of items and volumes found during
+  setup. Once the file list is ready, OCR can start while Bunko imports
+  series details. The queue shows when Bunko is still checking volumes.
+- **OCR presets** compare the results of different models on the same
+  Japanese text samples. You can switch between their results in Mokuro
+  Reader when one model misses a word.
+- **Before upgrading**, back up your library and Bunko data. Review the
+  changes to file names below and the [known limits](#known-limits),
+  especially if your cloud folder contains duplicate names.
+- **Switching a personal library to hosting** moves personal reading data
+  to the administrator's account. If that data conflicts with existing
+  files in the administrator's user folder, Bunko replaces that folder.
+
+### Breaking
+- **Library names are case-insensitive and case-preserving on every host, with no
+  probing.** Linux (case-sensitive or casefold), macOS, Windows, SMB mounts and every
+  cloud store behave the same: a name that differs only in case from an existing
+  entry addresses that entry. Two names are one when any of those hosts would make
+  them one: full Unicode case folding and canonical normalization, so `Straße` and
+  `STRASSE`, `ſ` and `s`, `ς` and `σ`, `ı` and `i`, and a decomposed and a composed
+  `é` are one name too, and the Unicode default-ignorable characters do not count
+  (zero width space and joiners, direction marks, variation selectors, the soft
+  hyphen, the Hangul fillers: Linux casefold drops them all), so `Vol 1` with one of
+  them in it is `Vol 1`. Whether a name exists, and which entry it addresses, is
+  decided from folder listings, never by opening the name and seeing what the host
+  answers. Bunko makes no second spelling of a name: a PUT, or a COPY or MOVE
+  destination, whose folder lists the name only in another spelling (one a concurrent
+  request made after this one was resolved, or one of the caller's own corrections
+  listed beside it) answers 409 `case-variant` (sent again, it reaches that entry), and
+  an MKCOL of such a name answers 405, on every host. Where a case-sensitive disk
+  already holds two spellings of one name (made outside Bunko or before 0.5.3), every
+  request, the exact spelling of the other included, reads one of them: the
+  byte-smallest locally, the spelling a cloud store's case merge keeps there. The
+  others are hidden, and so are the files of a hidden archive: the sidecars, layers,
+  cover, `.nocover` and account corrections its exact stem names (`v.mokuro`,
+  `v.fast.mokuro`, `v.webp`, `v.edit.mokuro` for a hidden `v.cbz`); a read of one
+  answers 404. Each such set is **frozen** until it is merged (by hand, or by a cloud
+  store's case merge): every member, the one in use included, every file sidecar names
+  rule v1 gives or would give to an archive of the set (or to an archive whose own
+  files are such a set: `Vol.cbz` beside `VOL.mokuro` and `vol.mokuro`), and everything
+  inside a member folder. A PUT, DELETE, MKCOL, COPY, MOVE (from or onto), PROPPATCH or
+  LOCK of any of them answers 409 naming the set, new names included (`v.mokuro.gz`,
+  `V.hayai.mokuro`, an account's `V.edit.mokuro`, and a new volume whose own files would
+  take one of the set's: `V.edit.cbz` beside a held `V.edit.mokuro`), however the path
+  spells it (`S/./V.mokuro` and `%2E` segments too), and so does a DELETE, COPY or MOVE
+  of a folder holding a set, or onto one (a MOVE of such a folder no longer takes it
+  along). Bunko itself does nothing there either: no OCR is owed or installed, no
+  upgrade, no cover or `.nocover`, no orphan, kept-layer or corrupt-sidecar sweep, no
+  correction adoption, no `series.json`, and no upload, OCR or identity record is
+  re-keyed or dropped. Reads keep serving the one in use. `doctor` and the startup log
+  name each set, with the files it holds, and the merge (MIGRATING-0.7). Sidecar names
+  rule v1, shared with Mokuro Reader, is unchanged: a sidecar belongs to the archive
+  whose stem it spells up to NFC and lowercase, and a layer id is matched exactly. A
+  file that is one name with a volume's OCR, cover or layer file only by the wider
+  fold (`STRASSE.mokuro` beside `Straße.cbz`) or only by the id's case
+  (`Vol.FAST.mokuro`) is not that volume's, and Bunko writes none beside it either (it
+  would be a second spelling): that volume owes no such OCR or cover. A folder spelled
+  like a volume's OCR file or cover (`v.MOKURO/` beside `V.cbz`) takes that name the
+  same way. Whether a volume has a cover or a `.nocover` marker, and the cover size in
+  `series.json`, come only from a file its folder lists for it.
+- **The reader's per-user names are reserved in any spelling.** `History/`,
+  `Goals.json`, `Volume-Data.json` and the like are the caller's own `history/`,
+  `goals.json` and `volume-data.json`, never library paths. A series folder spelled
+  like one is hidden until it is renamed (`doctor` names it): WebDAV never shows it,
+  and the catalog neither lists it nor serves its page, covers or manifest (404). In
+  a cloud library the progress user's own entries are the canonical `history/`,
+  `goals.json`, ... in the cloud folder; while that folder holds one only in another
+  spelling (a `History/` from 0.7), that entry is the name, and the progress user's
+  writes to it are refused (409) until it is renamed, never written beside it. Under
+  `users/<u>/` a `Goals.json` or `History/` made by hand is the account's own
+  `goals.json` or `history/`, read and written in its spelling, on every host, while it
+  is the only spelling there; beside the `goals.json` or `history/` Bunko wrote it is a
+  stray, never read or written. Nothing
+  Bunko does on its own touches a series spelled like a per-user name (no OCR, covers,
+  sweeps or correction adoption).
+- **No `thumbnails/` folder in the library.** Every start made an empty
+  `library/thumbnails/` (0.5.2's cover cache; covers have long lived beside their
+  archives). 0.8 makes none. The first 0.8 start removes the empty one an earlier
+  release left (once: the storage folder then holds `.legacy-thumbnails-checked`);
+  one that holds anything, or sits beside another spelling of it, stays as an
+  ordinary folder. After that `thumbnails` is no
+  special name, in any spelling, on any store: a series `Thumbnails/` is a series like
+  any other, where before a request for it reached Bunko's own folder on a local disk,
+  and an empty `thumbnails/` series made later stays across restarts, on a local
+  library as on a cloud one.
+- **Series have owners, and an uploader controls only what is its own.** The account
+  that creates a series folder owns it. An `uploader` account can no longer add files
+  or folders to a series another account owns, in any spelling of the folder that
+  reaches it (`STRASSE/` for an owned `Straße/`); it adds new volumes to a series nobody
+  owns, as before. It can no longer add or replace a cover, an OCR file, a layer file
+  or an archive named after a volume it did not upload, unless it owns the series. A
+  file is named after a volume by sidecar names rule v1 and by the wider filename fold
+  alike (`STRASSE.webp` and `Vol1.mokuro` with a zero width space in it are named
+  after `Straße.cbz` and `Vol1.cbz`), and an uploader must control every volume either
+  names. The series owner may add, replace and delete any file in the series, whoever
+  added its volume, and may delete the series folder, but for a case-variant group
+  frozen there (409 for everyone) and the accounts' own corrections
+  (`<Volume>.edit.mokuro`), which stay each account's own: a request for one is never
+  sent to a file that is only one name with it by the wider fold. No uploader adds an archive named like a volume's correction or curated
+  layer (`V.edit.cbz`, `V.curated.cbz` beside `V.cbz`), that volume's own uploader
+  included. Editors and admins are not limited. This closes a way for an uploader to
+  take over another account's volume with an archive named after it (`V.curated.cbz`
+  beside `V.cbz`, or `Title.cbz` beside `Title.v01.cbz`).
+- **`series.json` updates need the series' owner.** An uploader may submit them only
+  for a series it owns; being the only uploader of every volume in it is no longer
+  enough. A `series.json` update for a series folder a case-variant group freezes (a
+  member folder, or a `series.json` listed in two spellings) answers 409, as WebDAV
+  writes there do.
+- **`series.json` and `catalog.json` are recognised in every spelling the filename
+  fold joins**, not only in any ASCII case: `ſeries.json`, `series` + a zero width
+  space + `.json`, `CATALOG.json` with a variation selector are those files on every
+  host, so a PUT of one is a metadata update (or refused as compiled) and never makes
+  a raw file the compiler then reads as the series' facts.
+- **No name the filename fold ties to a volume's files without rule v1 doing so is
+  written.** Every host makes `STRASSE.mokuro` one name with `Straße.mokuro`, the OCR
+  file of a listed `Straße.cbz` (likewise `ı.webp` beside `i.cbz`, a non-final `σ`
+  beside a final `Σ`, a name with a default-ignorable character in it, a layer id in
+  another case: `V.EDIT.mokuro`), but sidecar names rule v1 does not give it to that
+  volume. A PUT, MKCOL, PROPPATCH or LOCK of such a name, or a COPY or MOVE onto it,
+  answers 409 (`ambiguous-name` in a PUT's verdict) for every account; so does a name
+  only the fold gives a `.cbz`, `.mokuro`, `.mokuro.gz`, `.webp` or `.nocover` ending
+  (`V.mo` + a Kelvin sign + `uro`). Reads, DELETE and a MOVE away still work on one
+  already there, and so does the repair: a MOVE that only respells it as the name the
+  volume's file has (`STRASSE.mokuro` to `Straße.mokuro`, `Vol1.webp` with a zero width
+  space to `Vol1.webp`, `V.Fast.mokuro` to `V.fast.mokuro`), by an account that may
+  MOVE, on every host (a case-variant group still freezes it). An archive is never
+  refused for such a name already listed beside it
+  (made before the volume, by hand, or by 0.7): a new or replaced `Straße.cbz` beside a
+  `STRASSE.mokuro`, or `V.cbz` beside a `V.EDIT.mokuro`, is written as before. The
+  stray then counts as that volume's for who may write or delete it (an account that
+  does not control the volume, its maker included, no longer may), Bunko writes no file for the volume in
+  its place, and on a local library `doctor` names it with the volume ("Ambiguous name").
+- **No name the filename fold makes one with a correction or the curated layer is
+  written, its volume listed or not.** `V.ed` + a zero width space + `it.mokuro`,
+  `V.edıt.mokuro` (a dotless i), `V.EDIT.mokuro`, `V.Edit-2.mokuro`, `V.Curated.mokuro`
+  are one name with `V.edit.mokuro` or `V.curated.mokuro` on every host, but sidecar
+  names rule v1 (layer ids exact) reads no such layer in them: such a file could only
+  ever stand in for an account's own correction or the shared layer. A PUT, MKCOL,
+  PROPPATCH or LOCK of one, or a COPY or MOVE onto one, answers 409 (`ambiguous-name`)
+  for every account, before the volume exists too (where before it was written, and
+  then, once the volume came, every account's request for its own `V.edit.mokuro` read
+  and wrote that file: readers got its maker's bytes and their saves were refused). A
+  dotted volume's own primary (`V.EDIT.mokuro` beside `V.EDIT.cbz`, rule 4) is not such
+  a name. Nor is an archive written whose OCR file could only be one, `V.cbz` listed or
+  not (`V.ed` + a zero width space + `it.cbz`, `V.edıt.cbz`, `V.cura` + a zero width
+  space + `ted.cbz`; nor that OCR file beside one made by hand); `V.EDIT.cbz` is
+  governed as before. One already there (by hand, or from an earlier release) never
+  stands in for the layer: a request for `V.edit.mokuro` is each account's own
+  correction, written to its own copy and never refused for what the library lists, a
+  request for `V.curated.mokuro` never reads it, and a curated publish beside it (or,
+  on a cloud library, the progress user's own correction, which is the cloud folder's
+  file) answers 409 naming it; on a local library `doctor` names it ("Ambiguous
+  name"). The other ids reserved
+  for OCR generations (`original`, `gcv`, `updated-ocr`, `tr-*`) are ordinary layer
+  files to WebDAV, as before.
+- **One volume name per filename fold, first come, first served.** An archive's
+  volume name is its stem with every trailing `.<id>` cut off whose id the filename
+  fold reads as `edit`, `edit-<n>`, `curated` or `curated-<n>` (`STRASSE.curated.cbz`
+  is a volume `STRASSE`'s, `X.ed` + a zero width space + `it.cbz` is `X`'s, `Vol 1.5.cbz`
+  and `V.fast.cbz` are their own). Two archives in a folder are one volume name, as on
+  a case-insensitive disk, when their volume names fold alike but are not spelled
+  alike byte for byte (`STRASSE.curated.cbz` and `Straße.cbz`, `Volſ.curated.cbz` and
+  `Vols.cbz`, `ıX.curated.cbz` and `iX.cbz`, `X` + a zero width space + `.edit.cbz` and
+  `X.cbz`, `v.curated.cbz` and `V.cbz`), or when the OCR file of one, `<s>.mokuro`, is
+  one name by the fold with a layer of the other, `<t>.<r>.mokuro`, that rule v1 gives
+  to the other archive and not to the first, the layer named as a client names it,
+  from `<t>` as spelled (`X` + a zero width space + `.cbz` and `X.5.cbz`: layer `5` of
+  the first is the primary of the second on every host; `Q.cura` + a zero width space
+  + `ted.curated.cbz` and `Q.curated.cbz`, `Q.edıt.curated.cbz` and `Q.edit.cbz`: the
+  primary of the first is the curated layer of the second; `ΟΔΟς.gcv.cbz`, with a final
+  sigma, and `ΟΔΟΣ.cbz`: rule v1 lowercases a sigma by its place in the stem, so
+  `ΟΔΟΣ.gcv.mokuro` is the second's layer `gcv`, one name with the first's primary;
+  `V.cura` + a zero width space + `ted.cbz` and `V.cbz`). A personal layer (`edit`,
+  `edit-<n>`) makes no pair: each account's correction is kept in its own copy, never
+  in the library (`V.ed` + a zero width space + `it.cbz` beside `V.cbz` is not one, and
+  Bunko creates no such archive anyway). Where rule v1 itself reads the layer name as
+  the first archive's primary (`V.5.cbz` and `ΟΔΟΣ.gcv.cbz` beside `V.cbz` and
+  `ΟΔΟΣ.cbz`), or reads one volume spelled alike (`V.curated.cbz` beside `V.cbz`,
+  governed by `V`'s uploader as before), and for two spellings of one whole name (a
+  case-variant group), there is no such pair. An upload of an archive that is not
+  listed yet, or a COPY or MOVE onto one (a MOVE inside the folder judged without its
+  own source), answers 409 `ambiguous-name` when it would be one volume name with a
+  listed archive, whichever was there first, for every account the rest of the rules
+  let through, the volume's own uploader and editors included (it got 403 before for
+  a `STRASSE.curated.cbz` beside its `Straße.cbz`). This is asked when the request
+  arrives and again from the folder as it is right before the archive lands (a PUT's
+  publish, once its body is read and checked; a COPY's or MOVE's rename), one archive
+  landing per folder at a time: an upload held open while another archive of that
+  volume name lands is refused when it finishes and nothing of it stays, and of two
+  such uploads finishing together only the first to land is published. Before, the
+  later archive was written, and then its own curated, edit and OCR writes were
+  refused, and the earlier archive's uploader could no longer delete or replace it.
+  The first archive stays its uploader's to replace, delete or move as before. A pair
+  already listed (made before this release, or outside Bunko) is read as before; a
+  PUT, MKCOL, PROPPATCH or LOCK of any other name either archive governs by rule v1 or
+  the wider fold (its OCR file, layers, cover, `.nocover`, a curated publish, a name
+  nested under it), or a COPY or MOVE onto one, answers 409 `ambiguous-name` naming the
+  pair, for every account, until one of the two archives is renamed or deleted. Each
+  archive of such a pair is governed by rule v1 alone, so whoever controls it by rule
+  v1 replaces, moves and deletes it (the wider fold no longer hands `X` + a zero width
+  space + `.curated.cbz` up to the `X.cbz` beside it, which locked both accounts out of
+  it). An account's own correction still goes to its own copy (on a cloud library the
+  progress user's, the cloud folder's file, is refused too). On a local library
+  `doctor` names each pair ("Ambiguous volume names").
+- **The OCR queue file and the cloud lease marker are recognised in every spelling the
+  filename fold joins.** A write of `/mokuro-reader/.MOKURO-QUEUE.JSON`,
+  `.mokuro-queue.jſon` or one with a zero width space in it answers 405 for every
+  account, as one of `.mokuro-queue.json` does, and a GET of any of them serves the
+  generated queue document; before, a local library stored an uploader's file under
+  such a name and then served it as the queue to every reader. Any request but a GET,
+  HEAD, OPTIONS, PROPFIND or COPY from it of `.mokuro-bunko.json` in any spelling, and a
+  COPY or MOVE onto it, answers 403 for every account on a local library too, as a
+  cloud store refuses it.
+- **Existing series get owners once, at startup.** A series folder whose volumes were
+  all uploaded by one account, with no archive without a recorded uploader, becomes
+  that account's. Every other folder (volumes from several accounts, archives copied
+  in by hand, empty, and a folder listed at the root beside another spelling of its
+  name, `Kingdom/` beside `kingdom/` or `Straße/` beside `STRASSE/`, whose uploaders
+  are counted together and which is frozen anyway) has no owner and stays shared. Until this is done, an uploader's
+  new files and folders are answered "try again shortly" (503); on a cloud library it
+  is done once the first sync finishes (a library that is not connected holds nothing
+  back and is done at a later start). A database upgraded from 0.7 records schema
+  version 7.
+- **When the server cannot tell who owns a series, it says "try again shortly".** If
+  its database or the library listing fails while it checks a series owner or a
+  volume's uploader, an uploader's request is answered 503 with `Retry-After`, also
+  when that happens just before the file is written, instead of being let through or
+  refused for good.
+- **OCR generations can no longer be named `edit`, `curated`, `edit-<n>` or
+  `curated-<n>`.** Those names are readers' corrections now (see "OCR corrections have
+  their own layer names" below). A config that already names a generation one of them
+  fails to load, with an error naming that row, until it is renamed.
+- **0.8.0 needs its own OCR backend pack.** Packs of 0.7.x are not loaded. An
+  automatic update downloads it with the binary. Otherwise the server, the processor or
+  the Docker image installs it at the first start, before OCR uses the GPU: about
+  350 MB for CUDA and about 3 GB for ROCm, plus about 20 MB for the Vulkan pack. With
+  `MOKURO_OCR_AUTO_INSTALL=false`, run `mokuro-bunko install-ocr`. Backend packs are
+  now tied to the release: 0.8.0's packs add nar-small, charspot-small and the
+  AnimeText detector on a GPU and hayai-nova at patch budgets below 512, which no
+  0.7.x pack has, so a pack that does not match what the release expects is not loaded
+  and the release's own is installed in its place (the old one is removed). Until
+  then a machine with automatic installs off reads only with ppocr-manga and the
+  engines that run on ONNX Runtime on the CPU.
+
+### Added
+- **One first screen for the desktop app: "What is this Bunko for?"** A first run (and
+  "Set up…" with nothing set up) opens on the setup wizard's own question, asked once:
+  **Add OCR to my Mokuro Reader library**, **Host a library for readers** or **Use this
+  computer as a processor**, with no header bar of pages that have nothing behind them.
+  A library choice starts the library server with Bunko's default folder (asked for
+  only when that cannot be written) and goes on in the wizard's next step, which does
+  not ask the purpose again; the processor goes to the pairing page, and nothing is
+  written or started for a library. With something set up, the same page shows what is
+  set up and what can be added (a processor beside a library, a library beside a
+  processor). The app's header lists only pages with something behind them. Replaces
+  the two-card chooser (Library / Processor) and its folder question.
+- **The desktop app shows its library server's setup and admin pages itself.** A
+  library server the desktop app makes (a library choice on its first screen) has
+  `admin: {in_app: true}` in its config. Its setup wizard and admin panel are served on
+  the app's private control channel (`/app/library/` on the 127.0.0.1 control listener,
+  signed in by the app with a single-use code, as its other pages), and the network
+  port serves none of them. While it serves no readers, or no admin account with a
+  password exists, it opens no network port at all. Whoever holds the control token
+  (readable only by the user that runs Bunko) is its admin there, with no account. **Add
+  OCR to my Mokuro Reader library** in the app makes no admin account, moves no listen
+  address and needs no restart for a library on this disk. **Host a library for
+  readers**, or **Let readers connect** later, asks for the admin password (the account
+  `admin` when none exists), opens the network port in the same step (or refuses, and
+  changes nothing, when the port is in use) and the admin page moves to the web, where
+  that account signs in. Registration, Dynamic DNS and a tunnel are refused there until
+  readers connect. The tray's **Open admin panel**, **Open library** and **Sign in
+  again…** open these pages signed in; the control status names them (`urls.admin`).
+  They show in Bunko's own window where it is installed (docs/rust-port/GUI.md §8):
+  the tray hands such a page to the `mokuro-bunko-window` program beside it (its
+  address on the program's standard input), and opens it in the system browser when
+  there is none or it cannot show the page. A server set up elsewhere (Docker, a NAS, `serve` from a
+  terminal) or hosting readers keeps its web pages.
+- **Bunko's own window.** The desktop downloads have `mokuro-bunko-window` beside the
+  program (inside `Mokuro Bunko.app` on macOS): the tray shows the app's pages (the
+  first screen, the setup wizard, the admin panel, a processor's pages) in one
+  window titled Mokuro Bunko instead of a browser tab; the first screen's step to the
+  server it starts stays in that window. The window is reused (the next page from the tray
+  goes to it and brings it to the front), keeps its size and position
+  (`window.json` beside `tray.json`), and closes when the tray quits. Only the app's own
+  pages load in it: a link to any other site, a cloud sign-in page included, opens in
+  the system browser, and the setup wizard waits for that sign-in as before. It uses
+  the system's web view: WebView2 on Windows, WebKit on macOS, WebKitGTK 4.1 on Linux
+  (`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora; the Linux
+  build needs glibc 2.35, Ubuntu 22.04 or Debian 12 and newer). Where it cannot open
+  (no WebView2 runtime, no WebKitGTK 4.1, no display) the page opens in the browser
+  as before. The server, lite and Docker builds do not have it. On macOS the window
+  has a Dock icon and a menu bar (Edit: copy and paste) while it is open.
+- **Updates install Bunko's window with the program.** An in-app update installs or
+  replaces `mokuro-bunko-window` beside the program (inside `Mokuro Bunko.app` on
+  macOS, sealed with the bundle) when the new release's download has it, and removes
+  it when the download has none, so an updated copy has the programs of a fresh
+  install. A rollback puts back the window the copy had before. The tray starts the
+  window only when its `--version` is the tray's own release; otherwise the page opens
+  in the browser. A window open during an update keeps running until the tray restarts
+  into the new release. A copy updated in place from 0.7 opens the app's pages in the
+  browser until its next update: the 0.7 updater installs only the program.
+- **A restart keeps the control listener's port and token**: `serve` leaves
+  `<storage>/.control-resume.json` (0600) as it restarts (an update, a setup or library
+  change) and the next start takes it, so a page the app has open stays signed in.
+- **The setup wizard sets OCR up and installs it.** Its OCR step is a choice of
+  preset: one line says what this computer reads with (the card found, or the CPU;
+  another backend stays one click away), then a choice of how many OCR models to run.
+  Setup suggests Essential when supported. Each preset lists its
+  layers, the licences that are not Apache-2.0, and what it downloads here: the backend
+  pack for this hardware once, then each model, with sizes. A preset this build cannot
+  run is shown, cannot be picked, and says why; a memory warning shows only where this
+  computer has less memory than a preset needs. Custom keeps the current layers for
+  editing later under OCR. Choosing saves the layers as the admin panel's preset
+  does and starts the install (`/setup/api/ocr`). The next step shows the install part
+  by part: the backend pack (downloading, unpacking and checking each file), each model
+  (downloading, with its size), then a check that opens every layer's engine once; each
+  part names what it is doing and for how long, a part that fails says why and has a
+  Retry, and setup can also finish while the install goes on. On the simple setup OCR on
+  this computer is on; "another computer will read the OCR (a processor)" installs
+  nothing, on either path. The last page follows the install until OCR is ready (or
+  stopped, with a Retry), the first sync, the volumes waiting, the engine's first speed
+  measurement and the first volume read, and says that new volumes are read by
+  themselves. With `MOKURO_OCR_AUTO_INSTALL=false` the wizard's install still runs: it
+  is asked for. A lite build keeps "Connect a processor".
+- **An unfinished setup picks up where it stands.** What the setup is for (chosen on
+  the desktop app's first screen, or on the wizard's first step) is kept by the server
+  until setup ends (`<storage>/.setup-purpose`), so the tray's "Open admin panel", a
+  reload or a new window never asks it again; a small "Change what this Bunko is for"
+  link asks it again on purpose. The wizard opens at the first step still owed: past a
+  library already connected, and at the OCR install while it runs (or once it ended).
+  An install the wizard started and setup finished during goes on after the server's
+  restart whatever `MOKURO_OCR_AUTO_INSTALL` says: it was asked for.
+- **Start Bunko at login** is available on the desktop welcome screen. Setup
+  preserves the existing preference until you change it.
+- **Open OCR queue** and **Open library** are separate tray shortcuts for
+  personal libraries. The queue is also accessible from setup and the
+  library header. Hosted visibility and permissions stay unchanged.
+- **`ocr.install_from` / `MOKURO_OCR_INSTALL_FROM`**: a folder every install without
+  `--from` takes the backend pack from (the setup's, `install-ocr --if-needed`, the
+  server's and a processor's background install), exactly as `install-ocr --from` does:
+  the same checksums, the same warning when no signed `release.json` lies beside the
+  archive, and model files found there under their release names before the network.
+  Models missing from it download from their usual place. For a host that cannot
+  reach the release, and for a build that is not published (no need for
+  `MOKURO_OCR_AUTO_INSTALL=false` then).
+- **Every install of the OCR backend ends with a check that the engines start**
+  (`install-ocr`, the background install): each enabled generation's engine is opened
+  once as this server's OCR opens it; one that does not start fails the install with
+  its reason instead of failing at the first volume. The install's state
+  (`status.install`, the admin panel, `/_admin/api/machine/install`) lists its parts.
+- **A simple setup: OCR for a Mokuro Reader library.** The setup page's first step asks
+  what this Bunko is for: **Add OCR to my Mokuro Reader library** (the default in a
+  build with OCR on this machine), **Host a library for readers** (the full setup, as
+  before) or **Use this computer as a processor** (before, a hidden choice of the
+  library step). The simple setup asks where Mokuro Reader keeps the library (a
+  folder, Google Drive, OneDrive, MEGA or a WebDAV server; not "This computer"),
+  connects and checks it, then asks about OCR on this machine. It serves no readers
+  and lets nobody register. In the desktop app it makes no admin account (see the
+  entry above). On a server set up from its own web pages (`serve` from a terminal,
+  Docker, a NAS), finished on the server's own computer it asks for no
+  admin password: the server listens on this computer only from then on (`server.host`
+  becomes `127.0.0.1`, or `::1` for a browser at `http://[::1]:…`; the server restarts
+  at the end of setup), the account `admin` has no password, and the admin page opens
+  on this computer without a sign-in. From another computer, or when `MOKURO_HOST`,
+  `MOKURO_SERVER_HOST` or `serve --host` sets the listen address to one other
+  computers reach, it asks for one admin password instead (the account `admin`) and
+  says why; the listen address stays. The setup request names its purpose
+  (`purpose: "simple"` or `"host"`), and the server checks the simple one (OCR on this
+  machine, no readers, no remote access) and makes the admin without a password only
+  for a request from this computer, naming it, unproxied, with readers off and the
+  listener moving to this computer.
+- **`MOKURO_ADMIN_PASSWORD` and `MOKURO_ADMIN_PASSWORD_FILE`**: the first admin's
+  password for a container, the value itself (visible to `docker inspect`) or a file
+  whose first line it is (a Docker secret). The setup page then asks for no admin
+  password, and finishing it creates the account `admin` with that password (read
+  then; never logged, shown or written to `config.yaml`). As with
+  `MOKURO_SECRETS_KEY`, the value itself wins when both are set and a blank value
+  counts as unset. A password shorter than 8 characters, an empty file, a file of more
+  than one line or 4 KiB, or one that cannot be read stops the setup with the
+  variable's name and the reason (a UTF-8 BOM and the line end are dropped, spaces
+  kept). The server takes `MOKURO_ADMIN_PASSWORD` out of its environment at start, so
+  nothing it starts inherits it.
+- **The login page signs in the admin without a password by itself**, on the server's
+  own computer, when a page sends it there (`?next=`): `GET /login/api/local` names that
+  account only to a request that could sign in as it (answered `no-store`).
+- **OCR presets** (`ocr.preset`): the admin panel's OCR section starts with ready-made
+  sets of layers beside the hand-made list. The cards show how many Japanese text
+  boxes have an exact reading in at least one layer and how long all passes took
+  per page on reference hardware. Essential runs CharSpot and PP-OCR on both
+  CPU and GPU. Comprehensive adds NAR-small and Hayai Nova. Everything adds
+  Paddle with AnimeText. Custom keeps the current layers. Previously saved
+  combinations still load with their original detectors.
+  nar-small and charspot-small read with `animetext-blocks`. Choosing a preset shows
+  the layers it adds, keeps, turns on again and turns off, and the downloads the new
+  ones need, before Apply. A row that already reads as a layer keeps its id and name,
+  and a row outside the preset is turned off. A change of primary requires
+  confirmation in the admin panel. Cards
+  name each layer's licence when it is not Apache-2.0, and a preset whose models no
+  machine of the library runs (no `gpl-models` or `nc-models` build) cannot be picked.
+  Without the wizard, a fresh install is `default`; a config with a hand-made list is `custom`. `POST
+  /_admin/api/ocr/generations/preset` (`dry_run`, `confirm_primary`) applies one, and
+  `mokuro-bunko config set ocr.preset <name>` does from the command line.
+- **A preset's layers run fastest first, by measured speed.** Each layer's rate is its
+  benchmark on each machine (else its recent volumes' real rate), added up over the
+  machines that measured it; layers not measured yet follow in the order hayai-nova,
+  ppocr-manga, charspot-small, nar-small, paddle-manga, and the primary stays first.
+  The server re-sorts within 20 s of new results while a preset is active. Only the
+  order changes: no layer is renamed, the primary stays, nothing is read again. A
+  slow layer runs last.
+- **Rates say how much a day they come to.** Each layer shows its rate in pages a
+  minute with about how many volumes a day that is (200-page volumes, read around the
+  clock), and whose rate it is (this computer, a processor, or the machines combined);
+  before a result, "not measured yet".
+- **Memory warnings.** A preset card, the preview and a layer say when a machine
+  reports less memory than an engine needs ("paddle-manga needs about 6 GB of memory;
+  this computer has 4 GB"), its card's memory where it runs on a card. Processors
+  report the machine's memory and the card's (`host.memory_mb`, `host.gpu_memory_mb`).
+  A warning never blocks a preset.
+- **Everything** (`handwriting`) adds Paddle with AnimeText
+  to the four-model set. The earlier `everything` preset keeps Paddle with PP-OCR.
+  Paddle and NAR estimate line breaks from whitespace in AnimeText blocks.
+  When the spacing is unclear, Reader may reflow the text.
+- **Recipes for Add generation.** The Custom editor's Add generation offers Balanced
+  (hayai-nova on `ppocr-manga`), Japanese text blocks (nar-small on `animetext-blocks`),
+  Fast on CPU (charspot-small on `animetext-blocks`), Lightest (ppocr-manga),
+  Handwriting (paddle-manga on `animetext-blocks`), Display
+  text and sound effects (paddle-manga on `ppocr-manga`), and an empty row, each with
+  what it is for and its licence.
+- **A running benchmark says where it is.** The bench answer carries `phase`
+  (`queued`, `sampling`, `loading`, `measuring`, then its end state), `phase_seconds`,
+  `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`; the panel shows the
+  phase in words with its time (getting the model ready: downloading it if needed,
+  loading it, warm-up pages, with a note that a card's first run can take several
+  minutes), then the trial, its pages and the rate so far. Cancel works in every
+  phase.
+- **Turning readers on asks a passwordless admin for a password first.** On a server
+  run outside the desktop app and set up to listen on this computer only, without an
+  admin password, **Let readers connect** (admin panel, Library) opens a short form: the password and its
+  confirmation (8 to 128 characters). `PUT /_admin/api/storage/readers` sets it and
+  turns readers on in one request (`admin_password`), and refuses with 409
+  `password_required` while the admin has none; the page then signs in again with the
+  new password, since a new password ends the account's sessions. On a server whose
+  `server.host` is a loopback address the form also says that readers on other devices
+  need `server.host: 0.0.0.0` (or `MOKURO_HOST`) and a restart: the switch does not
+  change where the server listens. In the desktop app, where there is no admin
+  account, the same form makes the account `admin` and opens the network port (see
+  above).
+- **Keep the library in a folder you choose** (`storage.library.backend: folder`,
+  `storage.library.path`, `MOKURO_LIBRARY_PATH`): the same folder Mokuro Reader's
+  Local Folder uses, on this computer, a second disk or a mounted share. Bunko treats
+  it like a cloud folder (queue file, marker, OCR results written in place) and
+  watches it, so changes the reader makes show within seconds. It is distinct from
+  This computer (Bunko's own `library` folder); switching between them, or to another
+  folder, leaves the old library where it is. Bunko's removals go to a hidden
+  `.mokuro-bunko-trash` folder inside the library, kept 30 days. The setup wizard and
+  the admin panel's Library tab offer **Local folder**, with **Browse…** for a browser
+  on the server's own machine (`/setup/api/fs`, `/_admin/api/fs`, which refuse any
+  other caller, a request a proxy forwarded or a page naming another host included);
+  elsewhere the path is typed. A browser on another computer may connect a folder
+  only at or under `storage.library.folder_roots` (`MOKURO_LIBRARY_FOLDER_ROOTS`),
+  which only the config file or the environment sets and is empty by default; the
+  refusal says how to allow it. Nobody may choose the top of the system disk, a
+  system folder, Bunko's own folder or settings folder, or a folder holding one;
+  the setup and admin pages never take a Windows network share or device path
+  (`\\server\share`, `\\?\…`), which only the config, the environment and the CLI
+  may name. A browser elsewhere is told the same for any folder it cannot use, so
+  the Check tells it nothing about the server's disk. Inside the library, symbolic
+  links and junctions are neither listed, watched nor followed: no read, write, move,
+  trash or delete goes through a linked folder, wherever it sits on the path.
+- **`mokuro-bunko library connect folder --path DIR [--create]`** connects a library
+  folder from a terminal.
+- **OCR can take work volume by volume.** With `ocr.queue_order: volume` (Admin → OCR →
+  Queue order) each volume runs on one machine, its jobs back to back from one download
+  of its archive, and volumes start in the order their first job would come by
+  generation (with several machines or lanes, several volumes run at once, one per
+  lane). While that machine is connected and able to run the volume's next job, no other
+  machine is offered it; a job it cannot run (an engine it does not have) goes to
+  another machine, which downloads the archive itself and runs every other job of the
+  volume the first one cannot. This server's own OCR on a
+  cloud library keeps the spooled archive pinned for the whole volume, and a processor of
+  this release keeps its copy between the volume's jobs when the library asks it to
+  (older processors download it for each job). Only a job that finished keeps its copy,
+  and the copy goes once the library no longer runs the volume there (every job it
+  sends says which it does, none by generation), when the connection ends, or after 6
+  hours with no job of the volume; the result of a copy of an archive replaced outside
+  WebDAV since the job was sent is discarded, and the job goes back to the queue. A
+  volume waits for its machine through that machine's benchmark or hold. On a MEGA
+  library this is the default, because its transfer quota counts every download;
+  elsewhere the queue still runs generation by generation unless set. The cost is
+  throughput: a machine loads each generation's models again for every volume and takes
+  no volume ahead. The queue page, the reader's queue file and the ETAs follow the
+  order.
+- **Sidecars and the queue file name the OCR's parts with versions.** A sidecar Bunko
+  writes now carries `ocr_engine.parts`, e.g. `[{"role": "recognizer", "name":
+  "Hayai Nova", "version": "2.5"}, {"role": "detector", "name": "PP-OCR Manga",
+  "version": "0.3"}]`: the recognizer, then the line or block detector, or one part
+  when the engine is its own detector. Each job in `.mokuro-queue.json` carries the same
+  list. Readers label OCR layers and pending jobs by it ("Hayai Nova 2.5 · PP-OCR Manga
+  0.3") instead of the file's mokuro version or a generic name.
+- **Two more OCR engines: `charspot-small` and `nar-small`.**
+  [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small)
+  finds and classifies every character and has no decoder;
+  [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) (the model
+  of its `r16` branch) writes a text of up to 160 characters in one pass. On the CPU
+  both run on ONNX Runtime and need no backend pack (both also read on a GPU, see
+  below), and both read a whole text block at once rather than a line: the layout's blocks on a
+  line detector, the detector's own boxes on `animetext-blocks`. Their text stands as
+  read; PP-OCR's read is used only where they read nothing. On a 16-core desktop CPU a
+  12-page sample ran at 2.1 pages a second with `charspot-small` and 1.2 with
+  `nar-small`, where hayai-nova reads 0.4. Japanese only. Their weights are
+  CC BY-NC-SA 4.0 (non-commercial); they are fetched from the author's repository at a
+  pinned revision when a generation first uses them. The author publishes nar-small's
+  `r16` model without an ONNX file: Bunko runs it with a 0.7 MB graph of its own that
+  holds no weights (from the pre-release `textbox-graphs-v1`; `tools/textbox_export`)
+  over the author's own `model.safetensors`.
+  On all 7,789 boxes of JMangaBench_Read v1.3.3 (Composite, 1 − NED over printed and
+  non-printed boxes / boxes read exactly), through this pipeline with each box on a page
+  of its own: `nar-small` 95.84 / 90.6% on the default detector and 96.73 / 92.1% on
+  `animetext-blocks`, `charspot-small` 93.72 / 86.0% and 95.08 / 88.0%, against
+  hayai-nova's 94.58 / 86.2% (docs/rust-port/MODELS.md §8).
+- **`nar-small` reads on an NVIDIA or AMD GPU** with the libtorch backend pack (at fp16
+  by default, see below; at fp32 with the same ids as on the CPU); elsewhere it reads on
+  the CPU as before. On a card it
+  reads all of a page's blocks in one call (in batches of up to 64, 8 on a card with
+  less than 4 GB), from a compiled graph of ours with no weights in it (the pre-release
+  `textbox-torch-v1`, about 4 MB per card type) bound to the same `model.safetensors`
+  of the author that the CPU route reads. A card the release has no package for, a
+  development backend pack without text-box reading, or a failed load leaves the row on the CPU,
+  with the reason in the log. `pools.stage_device.engine` may now name a card for a
+  `nar-small` row, and the benchmark tries its engine stage on the CPU too and keeps
+  the faster. The sidecar's `ocr_engine.weights` names the export set it was read with
+  (`textbox-torch-v1` on a card, `textbox-graphs-v1` on the CPU).
+- **nar-small reads at fp16 on a GPU in every auto mode**, the default `auto-accuracy`
+  included (`fp32` keeps full precision): on JMangaBench_Read fp16 scores the same as
+  fp32 (composite 96.16 vs 96.15), on two test volumes its text equals fp32's on all
+  752 lines, and on an RX 9070 XT the model reads about 17x faster (1,421 against 83
+  crops/s at batch 32; 16.3 against 7.3 pages/s end to end on `animetext-blocks`,
+  whose detection then sets the pace). The CPU reads at fp32. Sidecars record the
+  precision; nothing is re-read. The fp16 package is the author's own fp16 mode bound to the same fp32 `model.safetensors`, cast to
+  fp16 on the card as it loads; no fp16 copy of the weights is made or hosted. A card
+  whose fp16 package did not pass Bunko's fp16 check (at most 0.1% of JMangaBench_Read's
+  crops read differently from fp32, and no paired loss) has none and reads at fp32.
+  `nar-small` rows offer `auto-accuracy`, `auto-balanced`, `auto-speed`, `fp32` and
+  `fp16`; a row with `precision: bf16` is refused (`nar-small has no bf16; use fp16 or
+  an auto mode`), and a forced `fp16` row is never given to a machine without a card
+  that runs it.
+- **Text-box crops round each edge to the nearest pixel** instead of widening it
+  outward, so a block detected on a GPU and on the CPU is cut the same way (a box
+  edge of 53.0 against 53.000015 no longer becomes a 1 px wider crop). It applies to
+  `nar-small` and `charspot-small` blocks; line-reading engines such as `hayai-nova`
+  are unchanged. On JMangaBench_Read the change is noise: nar-small on
+  `animetext-blocks` 96.73 → 96.71 (95% CI −0.13 to +0.09), on the default detector
+  95.84 → 95.79 (CI −0.11 to +0.01). Volumes already read are not re-read.
+- **`charspot-small` reads on an NVIDIA or AMD GPU** too, with the libtorch backend
+  pack (fp32: the same characters, the same reading order and boxes within half a
+  pixel of the CPU's); elsewhere it reads on the CPU as before. On a card two compiled
+  graphs of ours with no weights in them (in the same `textbox-torch-v1` pre-release)
+  find the characters and read them, bound to the authors' own `model.safetensors`
+  (44 MB, fetched from their repository at the pinned revision; the CPU route reads
+  their ONNX file instead, which a card does not fetch), and the step between the two
+  graphs and the reading order run on the host. All of a page's blocks are read in one
+  call (at most 64 at a time, 8 on a card with less than 4 GB). A block with more than
+  1,024 characters is read on the CPU, with a line in the log. As for `nar-small`, a
+  card with no package, a development backend pack without it, a failed load, or a machine that cannot
+  download the safetensors (`MOKURO_MODELS_DOWNLOAD` off) leaves the row on the CPU;
+  `pools.stage_device.engine` may name a card for a `charspot-small` row, and the
+  benchmark tries its engine stage on the CPU too. The sidecar names
+  `textbox-torch-v1` as its export set when it was read on a card.
+- **Two more detectors: `ctd-lines` and `animetext-blocks`** (weights GPL-3.0).
+  `ctd-lines` is the line map of
+  [comic-text-detector](https://github.com/dmMaze/comic-text-detector): it boxes
+  dialogue tightly and leaves most sound effects and furigana out, and its lines are
+  read, merged, laid out and ordered exactly like the default detector's.
+  `animetext-blocks` is [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo),
+  a block detector: it boxes whole pieces of text, for the engines that read blocks
+  (`charspot-small`, `nar-small`, `paddle-manga`). A generation that pairs it with another engine is
+  refused with the reason. Its repository is gated, so its file is fetched from this
+  project's `upstream-models-v1` release. Neither is the `ctd` or `animetext` detector
+  of 0.5: a row that still names one of those keeps reading with `ppocr-manga`.
+- **The AnimeText block detector runs on an NVIDIA or AMD GPU** with the libtorch
+  backend pack, with the same blocks as on the CPU (in testing about 22 pages/s on an
+  RX 9070 XT, 2.4x the CPU pool of a 16-core desktop, which leaves those cores to a
+  CPU engine pool). It runs at fp32 from a compiled graph with no weights in it (the
+  pre-release `detector-torch-v1`, one package per card type; AGPL-3.0, since it is
+  compiled Ultralytics code) bound to the same `animetext_yolo12x.onnx` the CPU route
+  reads; the suppression of overlapping boxes stays on the host, one code for both
+  routes. Its `detect` stage follows the engine's card, else goes to the first card
+  that has a package for it; a card with less than 4 GB of memory, a card the release
+  has no package for, a development backend pack without the detector, `ocr.backend: cpu`, or a
+  failed load keeps it on the CPU, with the reason in the log.
+  `pools.stage_device.detect` may now name a card for a row on `animetext-blocks` (the
+  line detectors stay CPU only), the planner sizes a detect stage on a card, and the
+  benchmark tries it on the CPU too and keeps the faster. The sidecar's
+  `ocr_engine.weights` names `detector-torch-v1` first in its export set when the
+  blocks were detected on a card. Only builds with GPL models (`gpl-models`) have it.
+- **Model licences are shown, and restricted ones can be built out.** The admin panel
+  shows the licence beside an engine or detector whose weights are not Apache-2.0, and
+  the catalog API carries `license` and `license_class` for each. The models above are
+  opt-in and in the release builds; `xtask dist --permissive-models` (a build without
+  the `gpl-models` and `nc-models` Cargo features) makes a program that neither
+  offers, downloads nor runs them. The code that runs them is this project's own.
+- **Server analytics for the admin: what is downloaded and read, by whom, and what
+  it costs.** A new counting layer sees every request, WebDAV (any method: PROPFIND,
+  GET, PUT, MOVE, LOCK, ...) as much as the web pages and JSON APIs, and keeps, per
+  hour and per day, the requests and response and request body bytes by protocol,
+  method, category (volumes, OCR sidecars, covers, navigation and metadata, progress
+  and profile sync, uploads, ...) and status, latency histograms, errors, failed
+  sign-ins per IP and username (WebDAV Basic auth and the login page alike), the
+  slowest requests, 304 and gzip savings, aborted and resumed downloads, and who
+  downloaded which volume. Accounts are counted by name, OCR processors as bandwidth
+  only, anonymous visitors by a salted pseudonymous id (per IPv4 address or IPv6
+  `/64`, its salt replaced every IP retention period; past 10,000 a day the rest count
+  together); raw client IPs are kept only `analytics.retention.ip_days` (30). A
+  download counts once most of the file was sent, and `//` or `/./` in a path never
+  splits one. It costs no I/O on the request path: counters
+  live in memory and are written every `analytics.flush_seconds` (60) to their own
+  `analytics.sqlite` beside `mokuro.db`, rolled into daily totals hourly and pruned by
+  retention. Memory is bounded even when every request comes from a new address: what
+  a window keeps per client (its address, anonymous id, origin, a refused username cut
+  to 64 characters) shares a 10 MiB budget, origins stop at 500 a day (the rest count
+  as `(other)`), and what does not fit is counted as dropped. Every view is served
+  under `/_admin/api/analytics/` (`overview`, `traffic`, `principals`, `series`,
+  `funnel`, `reading`, `users`, `library`, `health`, `host`, `crawlers`, `clients`,
+  `geo`), and the new `analytics:` config section is editable at
+  `PUT /_admin/api/settings/analytics` and through `MOKURO_ANALYTICS_*`.
+  `analytics.enabled: false` passes requests through untouched and writes nothing
+  (no library scan, no geography download either). The main database gains an index
+  on `volume_identities(volume_uuid)`.
+- **A "Popular" order in the public catalog.** The catalog's sort menu ranks series by
+  whole downloads over the last 30 days (accounts and anonymous visitors, a repeat on
+  another day counting again, OCR processors never). `/catalog/api/library` gives each
+  ranked series a `popular_rank` (1 = the most downloaded) and nothing more: no count
+  leaves the server. The ranking is kept in memory and refreshed in the background, so
+  the catalog never reads the analytics database. With analytics off there are no
+  ranks and the option is not offered.
+- **An Analytics tab in the admin panel.** Overview, Traffic (by category, protocol,
+  method or detail, WebDAV by method, the bytes progress and profile sync and
+  navigation cost), Popular (most downloaded and read series, against the previous
+  period, with each series' completion funnel), Reading, Users, Library, Clients &
+  geography, Health, Server, Crawlers and Settings, over 24 hours to all time. The
+  charts are plain inline SVG with a hover and keyboard readout and a table view
+  under each; it works at phone width. In the bandwidth-by-visitor lists (Users,
+  and the Overview's "Most bandwidth") anonymous visitors are one row, "Anonymous
+  visitors · N visitors", ranked by their summed bytes among the accounts, so many of
+  them never push an account off the list; it opens to each visitor with their IPs
+  (`principals?anon=group|split|only`). Every visitor count, the client mix, crawl
+  detection, geography and the failed sign-ins per IP stay per visitor.
+- **Analytics: reading, active accounts and the completion funnel.** The files Mokuro
+  Reader syncs over WebDAV (any client writing them counts the same) are read back
+  about ten seconds after they are written: `positions.json` for who opened which
+  volume when, the reading history (`history/<device>/*.events`, decoded with the
+  reader's own segment format) for pages and time read, `volume-data.json` for
+  progress, finished volumes and device names. Re-uploads, other devices' merged
+  copies, a volume listed twice in one file and the reader's DELETE-then-PUT never
+  count twice. Reading shows minutes, pages and readers per day and the top readers
+  and volumes; Users the accounts active per day, week and month, and each account's
+  traffic, reading time, finished volumes, devices and apps; the funnel, per volume of
+  a series in library order, who downloaded, started and finished it, and how far
+  reads got (a quarter, half, three quarters).
+- **Analytics: file types, page formats, growth, uploads and dormant series.** A
+  background scan (2 minutes after start, every `analytics.library_scan.interval_hours`,
+  and on **Rescan now**, `POST /_admin/api/analytics/library/rescan`) counts the
+  library's files by kind (archives, OCR sidecars and layers, covers, `series.json`,
+  ...) and extension, the archive types per series and the series without any sidecar,
+  and keeps one growth snapshot a day. It lists folders and reads sizes only, so a
+  cloud library is counted from its store's index without a download. On a library on
+  this disk it also counts the page image formats inside each archive (JPEG, PNG,
+  WebP, AVIF, GIF, JPEG XL) from the zip directory alone, at most 20 archives a second,
+  each read again only when it changes; zip64 archives and self-extractors are read
+  too. Uploads per day per uploader come from the counted WebDAV uploads, and from the
+  main database's upload records for the days before analytics; a series with no
+  download and no read in 90 days is listed as dormant. Case and spelling variants of
+  a series folder are one series.
+- **Analytics: server readings and crawl detection.** The Server view charts the
+  process's memory (RSS and peak), CPU, open connections and requests in flight, per
+  minute for a day and per hour beyond, sampled every 15 s on Linux, Android, Windows
+  and macOS (Docker and musl included; in a container the cgroup memory limit is the
+  host memory shown); a time the server was down is a gap, not a zero. The Crawlers
+  view lists episodes of one IP touching at least `analytics.crawl.min_series` series
+  that are also `min_coverage` of the catalog within `window_hours`, over WebDAV or
+  HTTP: volume downloads (`download`), per-series folder listings and catalog pages
+  (`metadata`), or both (`mixed`), with the principals, client, country, volumes, bytes
+  and requests of each, and how often each IP did it. Mokuro Reader's normal sync (its
+  one depth-infinity listing, the `series.json` files it refreshes, covers, a few
+  downloads) never opens one. Reported only: nothing is blocked or slowed.
+- **Analytics: client mix and rough geography.** Each request is classified by
+  `Origin` and `User-Agent` (hand-rolled, no UA database): the hosted Mokuro Reader
+  (its configured origin), a reader on another origin, Bunko's own pages (its own
+  origin decided as the CSRF check decides it), WebDAV clients (rclone, davfs2, the
+  Windows mini-redirector, Finder, Cyberduck, GNOME Files, Kodi, Nextcloud, WinSCP), API
+  tools (curl, wget, Python, Go, Node.js) and crawler bots, with the browser and OS
+  family; requests, bytes and distinct visitors are broken down by app, client,
+  browser, OS and protocol, the WebDAV clients on their own, with the cross-origin
+  `Origin`s. The opt-in `analytics.geo` downloads DB-IP's free country database
+  (CC BY 4.0) on demand, falls back to last month's while this month's is not out,
+  caps it at 64 MiB, verifies it before it replaces the stored one, refreshes it
+  monthly and on **Refresh database**, and answers lookups in memory (`LAN` for local
+  addresses) for WebDAV and web requests alike. New dependency: `maxminddb` (ISC).
+- **`/login/api/me` says where an account may add files** (`permissions.addFiles`):
+  anywhere (`all`), everywhere but the `closedSeries` other accounts own (`open`, an
+  uploader), or nowhere (`none`). A reader can tell from it that the server enforces
+  series owners. `metadata.ownedSeries` now lists the series the account owns. When
+  the server cannot read who owns what, these lists err towards closed: a series it
+  is unsure of is reported closed and not owned.
+- **`/login/api/me` lists the volumes an uploader may publish corrections for in a
+  shared series** (`permissions.curated.volumes`, with `curated.scope` `owned`): each
+  `{series, volume}` (the series folder, the archive name without `.cbz`) of the
+  volumes it uploaded in series it does not own, so a reader can offer Publish volume
+  by volume there, not only for whole series it owns. A series another account owns
+  is listed only where the volume's curated layer exists already. Bunko still decides
+  each publish.
+- **Set a library up in Google Drive, OneDrive, MEGA or a WebDAV server.** The setup
+  wizard asks where the library lives, then connects it with one button: a browser on
+  the server signs in directly. Anywhere else (Docker, a NAS, a phone), Google Drive
+  gives a code to enter on any device, shown in the wizard, the admin panel, the tray
+  and the log; OneDrive gives its sign-in page to open on any device, then you paste
+  back the address the browser ends on (`http://localhost:…/bunko?code=…`), since personal
+  Microsoft accounts cannot sign in with a code (a code stays available for work or
+  school accounts, and a code refused for a personal account says to use the browser
+  instead). The
+  Check step counts the volumes Bunko can see; on Google Drive it asks which Mokuro
+  Reader you use and offers the other one when few volumes are visible. Readers can
+  keep reading straight from the cloud (the default for a cloud library), or connect to
+  Bunko as before. The admin panel's new **Storage** tab shows the library's health,
+  first sync, uploads, conflicts, lease and quota, and connects, signs in again,
+  changes the Drive pairing or disconnects (waiting for, exporting or discarding what
+  is not uploaded yet; nothing in the cloud is deleted). An export from the admin panel
+  goes to a new folder under Bunko's storage folder (`exports/`), named in the reply;
+  `library disconnect --export DIR` copies it into a new or empty folder of your own.
+  The same from a terminal or
+  `docker exec`: `mokuro-bunko library connect gdrive|onedrive|mega|webdav` and
+  `library disconnect`. `library connect` opens the sign-in page in the browser in a
+  desktop session, and otherwise prints a code (Google Drive) or the sign-in address
+  and asks for the address the browser ends on (OneDrive; `docker exec -it`);
+  `--browser`, `--device` and `--paste` choose instead; `doctor` checks the pairing, the spool and the credentials
+  file. The tray shows one library line ("Google Drive · synced 1 min ago") and
+  "Sign in again…" when needed.
+- **Folders and volumes whose names differ only in case are joined in a cloud
+  library.** Google Drive, MEGA and many WebDAV servers can hold `Kingdom/` beside
+  `kingdom/`; Bunko now moves the younger spelling's volumes into the oldest one by
+  itself, once neither has changed for a while and no OCR runs on them, and puts the
+  emptied folder in the provider's trash (never a permanent delete). A copy that is
+  byte-for-byte the same goes to the trash; covers, layers and OCR files only the
+  younger folder has move in under the older spelling; its `series.json` is merged into
+  the series first. When both spellings hold different OCR for the same archive, the
+  one matching the primary OCR setting becomes the main file and no copy of the other
+  is kept beside it: the younger folder's goes to the provider's trash, and the older
+  folder's is written over in place (a provider that keeps old versions keeps it).
+  Two different archives (or OCR files Bunko cannot choose between)
+  stay where they are, listed under the Library tab's conflicts with **Keep this copy**
+  / **Keep that copy**; the tab also lists the **Recent merges**. Upload owners, OCR
+  records and volume ids follow every moved volume. A folder Mokuro Reader keeps
+  recreating is left alone after the fourth merge in a day.
+- **positions.json and reading history per account, and `/login/api/me`'s `version`,**
+  came early in 0.7.8 (see there). 0.8 carries them to cloud libraries (next entry) and
+  reserves the per-user names in any spelling (see Breaking).
+- **Per-account files on a cloud library's folder.** The account named as the readers'
+  progress account (Library tab) now really shares its files with a reader that reads
+  the cloud folder directly: its volume-data, profiles, goals, positions and reading
+  history are the cloud folder's own, as the 0.8 design intended; every other account
+  keeps its own files on this server. A change of that account in the admin panel
+  applies at once. The cloud folder's `.mokuro-bunko.json` lists the per-account files
+  (`per_user_files`), so a reader reading the cloud directly can sync its reading
+  history there too.
+- **`/login/api/me` says where a reader's OCR corrections go.** It lists
+  `per_user_layers: ["edit"]` (each account keeps its own `edit` layer, so a reader
+  may push it) and `permissions.curated.scope`: `all` (editors, inviters, admins),
+  `owned` (an uploader, on the volumes it uploaded and every volume of a series it
+  owns) or `none`, for publishing the shared `curated` layer. A cloud folder's
+  `.mokuro-bunko.json` says `curated: true`.
+- **Internal: an interop rig that runs every party as its own process.**
+  `cargo xtask interop rig cloud --provider google|microsoft|mega|rclone|all` starts a
+  testing build of the server on cloudsim (or on rclone's WebDAV server, a pinned
+  release checked against its sha256) and checks a cold start, the first adoption of a
+  reader's `series.json`, uploads through provider faults, OCR results from the fake
+  processor, the lease handed to a second server, and the hold on a full provider; the
+  results and every party's log go to `target/interop/rig/`. A testing build reads its
+  store's lease and retry timing from `MOKURO_TEST_CLOUD_TUNE` (refused, like the other
+  test variables, by a build without the hooks). cloudsim now stamps writes on the wall
+  clock its `Date` header shows (a lease marker never looked fresh before),
+  `/_sim/mega/account` answers the account's saved session, and `DELETE
+  /_sim/violations` answers the violations it cleared.
+  The browser suites (`dav`, `api`, `bridge`, `direct`, `shared`) build Mokuro Reader
+  with `--mode interop` (from `--reader-dir`, or the commit `interop/reader.ref` pins),
+  serve it, start the parties each suite needs and run its Playwright specs from
+  `interop/e2e/rig/<suite>/`, offline (every request off the machine is refused and
+  fails the spec that made it, and the browser resolves no host but the loopback ones).
+  A spec that needs a reader capability the reader lacks fails, unless
+  `interop/pending-reader-caps.txt` lists it; `--rclone-bin` uses an installed rclone
+  of the pinned release. A spec can restart, stop and start the suite's server through
+  the runner's control port (`RIG_CONTROL_URL`), to meet a lease claim, a resume or a
+  holder gone. cloudsim answers a file's stored bytes (`GET /_sim/content`), keeps a
+  MEGA session per sign-in, and takes the thumbnail attribute megajs puts on an upload.
+  Scenarios: a first connect as every role judges read-only and reads Allow as `/me`
+  says (S7), a cleared spine offset leaves `series.json` without one and is not
+  re-sent (S8), each account's edit layer is its own while the curated layer is
+  published once for all and both follow a volume's rename and delete (S2), and each
+  account's reading history and `positions.json` stay its own, on Bunko's disk or a
+  cloud reader's folder alike, out of the catalog, `series.json` and the queue (S3),
+  renamed volumes and series keep the provenance Bunko sealed (an edited volume its
+  `edited` marker) and are not queued again (S4), and a volume renamed while its OCR
+  runs gets its sidecar under the new name, never a numbered one (S6). Duplicate
+  `mokuro-reader` folders (two at the top, an older one inside another folder that is
+  read but never merged) end in the oldest top-level one: merged by Bunko alone under
+  its lease, its marker following, with no Suspect, also while the reader syncs (S1),
+  and by the reader alone, with no Bunko and with Bunko stopped, which then restarts
+  with no hold (S9). cloudsim's `/_sim/tree` marks a node that went to the trash itself
+  `explicitly_trashed`. processor-fake
+  takes `--page-text` (every page one text block), and a testing build's
+  `/queue/api/status` tells the admin how many library walks have finished (`walks`).
+- **Internal: nightly test builds for Mokuro Reader's CI.** Every push to `main` or
+  `0.8/remote-storage`, and every night, publishes a testing server and cloudsim for
+  Linux x86_64 as the pre-release `nightly` or `nightly-0.8`, replaced each time. They
+  are test builds, never offered as an update.
+
+### Changed
+- **Automatic updates are on by default.** `update.auto` (the library server) and
+  `processor.auto_update` (a processor) were off unless set; they now read as on for a
+  config that does not mention them, so an install upgraded from 0.7 that never set
+  the option updates itself from now on: when a newer release is out and nothing is
+  running (the running volume or upload finishes first), it installs the release and
+  restarts, and it never downgrades. A config that sets either key keeps what it
+  says, and so does one that sets `update.check: false` and says nothing about
+  `update.auto` (it stays off). Only an install that can replace itself acts on it (a
+  tarball, `install.sh` as a user, the Windows zip, the macOS app); a Docker image or a
+  package-managed install ignores it and is updated by pulling the image or through the
+  package manager. To keep it off: untick **Install updates automatically** in the
+  admin panel's Updates card, or set `update.auto: false` (`mokuro-bunko config set
+  update.auto false`); on a processor, `processor.auto_update: false` in
+  `processor.yaml`, its Settings → Updates page, or `processor setup
+  --no-auto-update`. The processor's pairing page starts with the box ticked, and
+  `processor setup` asks with Yes as the default (`--auto-update` is still accepted).
+- **Choosing the library folder: one field that says what is in the folder.** The
+  setup wizard's Local folder step and the admin panel's "Use another library…" share
+  one control. In Bunko's window, **Choose folder…** opens the system's own folder
+  dialog (GTK's on Linux, the Windows and macOS dialogs through rfd), at the folder the
+  field names; in a browser on the computer that runs Bunko it opens a folder sheet
+  over the page (the path bar, Up, the subfolders, one **Choose** button); a browser on
+  another computer types the path and is told up front which folders it may use. As
+  soon as a folder is chosen or typed, the field says what Bunko finds there: "A Mokuro
+  Reader library: 34 series, 412 volumes", an empty folder (a new library starts
+  there), files but no volumes, a folder not made yet, a folder Bunko cannot write,
+  the library one folder down ("The library is in the folder “mokuro-reader” inside
+  this one", with a button to use it) or why the folder cannot be used, each with what
+  happens next. A folder that holds a library shows its counts in the sheet, not its
+  series folders as things to pick. The step's one button is **Next**: it connects
+  the folder (making it when it is not there yet) and goes on, with no separate Check
+  step. On this computer the field also offers a library it finds in a few fixed
+  folders of the home folder (`Documents/Mokuro-Reader`, `Mokuro-Reader`,
+  `mokuro-reader`, `Mokuro Reader`, and the same under `Documents`), only reading them.
+  The wording of a "full path as this server sees it" is gone. On "Add OCR to my
+  Mokuro Reader library" a folder Bunko cannot write is refused (the field says so and
+  the server refuses the connect: no OCR text could be saved there); hosting still
+  takes a read-only library, with a warning.
+- **A cloud library is Bunko's as soon as it starts looking after it.** Bunko no
+  longer waits about 10 minutes before its first claim on a cloud library (or the
+  first after a long stop): it writes its marker and holds the library at once, so
+  uploads, moves and OCR results go through from the start. Only another Bunko's
+  marker that is still live keeps it out. The Storage page then asks: **Another Bunko
+  is using this library**, "laptop" last checked in 3 min ago, with **Use this
+  computer instead** and **Leave it to laptop**; when the other one may be an earlier
+  install on this computer, or this Bunko's own earlier run restored from a backup,
+  it says when to choose this computer. "Leave it" is remembered; this Bunko still
+  takes the library by itself once the other one quits or stops checking in. A Bunko
+  whose library was taken over says so and never takes it back by itself. A marker
+  this computer's other store folder for the same library wrote (another Google
+  pairing, another folder path), from a run that folder recorded and under this
+  computer's name, is not "another Bunko"; a copy of the data folder on another
+  computer is. The tray says "{name} is using it", and a server without a screen logs
+  one line saying how to take over.
+- **Quit hands a cloud library over.** The tray's Quit writes `released` into the
+  library's marker (waiting at most 5 s), so another Bunko takes the library at once
+  instead of after its marker runs out. A restart for an update, and a stop by a
+  signal (`docker stop`, Ctrl+C), still write nothing. Before `released` is written,
+  Bunko stops starting writes and lets the one in flight finish, also on Disconnect.
+- **An admin without a password signs in only while the server is closed to
+  others**: the socket it is bound to is a loopback address (not only `server.host`,
+  which a setup may change for the next start), readers are not served, registration
+  is disabled, Dynamic DNS is off and no Cloudflare tunnel runs. A start that finds it
+  open revokes that account's tokens, and it gets a web token only (`kind: reader` or
+  `processor` without a password is refused). The setup makes such an account only
+  under the same rule, so `MOKURO_SERVE_READERS` set to true, or
+  `MOKURO_REGISTRATION_MODE` other than `disabled`, makes the setup ask for a password.
+- **A token of an admin without a password works only while Bunko is closed to
+  others, checked on every request**: readers, registration, Dynamic DNS, a tunnel or
+  another listen address turned on while Bunko runs refuse it at once (before, only
+  the next start revoked it). The admin panel refuses that admin what would open Bunko
+  (registration, Dynamic DNS, a tunnel, readers: 409 `password_required`, "set a
+  password first"), and when an admin with a password does it, that account's
+  sign-ins end at that moment.
+- **"This computer" takes this server's exact own origin**: the passwordless sign-in,
+  the setup without a code and the folder browser compare an `Origin` with the
+  request's scheme, host and port exactly (a default port written or not alike; a
+  `Host` without a port is the default port, not any port), with or without
+  `Sec-Fetch-Site`. Another port of the same name, such as a dev server on
+  `localhost:5173`, or the other scheme, is another origin.
+- **"This computer" means a request with no page of another origin behind it.** The
+  passwordless sign-in, the setup without a code and the folder browser refuse a
+  request whose `Origin` is not this server's own or whose `Sec-Fetch-Site` is not
+  `same-origin` or `none` (a page on another local origin, such as a dev server, could
+  otherwise act as this computer), one with no `Host`, and one carrying
+  `X-Forwarded-Proto`, `CF-Connecting-IP`, `True-Client-IP` or `Via` as well as the
+  forwarding headers checked before.
+- **`POST /login/api/token` reads JSON only**: a body of another type answers 415.
+- **A setup whose config cannot be saved while it moves the listen address fails**
+  (500), creates no admin and leaves setup open; before, the admin without a password
+  was made and could never sign in.
+- **Every rate in the admin panel is pages a minute**, slow or fast, with enough
+  decimals that a slow one never reads as 0 (`0.4 pages/min`): the benchmark's live
+  rate, its trials and result, a precision pick's comparison, and the pools notes, which
+  said pages a second or seconds per page.
+- **The admin panel's OCR area is shorter without readers.** Upgrade old OCR, the queue
+  order with the library scan, and the queue page's switches fold under a line each;
+  in Library, Uploads, caches and conflicts and Lease fold too, and open with a "Needs
+  attention" badge by themselves when there is a conflict, a held or failed upload, or
+  a lease in standby, lost or failing. Uploads held while Bunko first reads and claims
+  the library are expected and raise no badge (the outbox's `attention`). With readers they are open as before. The two
+  buttons that both said "Save queue settings" are "Save queue order and scan" and
+  "Save queue page settings"; the Status tab is titled Status; the OCR section says
+  "this computer" without readers (the Processors line, the install banner and the
+  machine table too). In the desktop app, where Bunko has no network port until
+  readers connect, Processors says that another machine can connect once readers do
+  (Library → Let readers connect) instead of the command-line steps.
+- **The admin panel of a Bunko that does not host readers has four tabs: Library, OCR,
+  This computer and Status.** With `server.serve_readers` off, Users, Invites, Audit,
+  Analytics, Connectivity and the Settings sections for access, CORS and the catalog are
+  hidden and their data is not loaded. Library is the Storage tab (`#storage`, and
+  `#library`); OCR holds the Settings tab's OCR section (generations, failed volumes,
+  processors, upgrades, queue order, library scan) and the queue page's switches, and
+  `#settings` opens it; This computer is the This server tab (`#server`); Status drops
+  the Users count. A link to a hidden tab opens Library. **Let readers connect** (the
+  Readers switch, reworded) brings the other tabs back at once, and turning it off
+  hides them again. `GET /_admin/api/status` says which panel to show (`panel`:
+  `serve_readers`, `local_only`, `has_password`), read before any tab appears. With
+  readers, the panel is as before, its Storage tab now named Library. The header's
+  Catalog link is left out while the catalog is not served.
+- **`nar-small` reads with the `r16` model** of `muscgab/manga-ocr-nar-small` (commit
+  `8cc14c1`) instead of the model of the repository's first release: +1.0 Composite on
+  JMangaBench_Read through the pipeline (95.84 against 94.84; +0.7 on
+  `animetext-blocks`), up to 160 characters a block instead of 64, at about the same speed.
+  It downloads 218 MB (the author's weights and our weightless graph) in place of the
+  first release's 213 MB ONNX file, which a store prune then removes. Its engine
+  revision is now 2, so with upgrades on, `nar-small` layers written by a 0.8
+  pre-release are read again once.
+- **fp32 on an NVIDIA Ampere or newer card now computes in full fp32 (TF32 off) for
+  every engine.** The libtorch backend pack turns TF32 off for convolutions and
+  matrix products when it starts, so hayai-nova and paddle-manga at fp32 on such a
+  card may read a little slower than before and their output may differ slightly.
+- **OCR on this machine runs in a process of its own.** The server process no longer
+  loads an OCR backend, a model or a GPU runtime: its OCR runs in a worker,
+  `mokuro-bunko ocr-worker`, which the server starts with its OCR and whenever there
+  is a volume or a benchmark to run (on Linux it shows as `bunko-ocr`). The worker
+  exits a minute after its last volume or benchmark and returns its memory, GPU memory
+  included. Turning OCR on this machine off, removing the backend or stopping the
+  server ends it, and it never outlives the server, also when the server is killed.
+  The first volume after a quiet minute waits for the worker to start and open the
+  backend.
+  - A worker that crashes counts against the volume it was reading, as a crashed
+    runner did in 0.5.2 (a failure record, and a strike for a session that finished
+    nothing), however long its process takes to exit (the server kills one still
+    exiting 2 s after it crashed, and that is still the crash), and the server keeps
+    running; the next volume starts a new worker.
+    Before, a crash of the backend took the whole server down. The log says `This
+    server's OCR worker stopped unexpectedly (<exit status or signal>): N
+    session(s) end as a crash, M session(s) end blame-free` (OCR sessions, not
+    volumes). A worker that fails before
+    it is ready, or before a session's models are loaded, blames that session's
+    volumes for nothing and counts no strike: they go back to the queue and their
+    generation waits before it tries again. A worker the server kills for a
+    cancelled session that never ended blames only that session, and one it kills
+    for anything else (it broke the protocol, stopped reading its input or did not
+    leave in time) blames none. What the sessions such a kill took down without
+    blame were reading waits for the next scan. A session cancelled while its models load is given
+    until it is ready to end. A worker killed and still exiting keeps the next one
+    back, also across a restart of this server's OCR, so two never share the GPU.
+    When this server's OCR cannot start at all, it is tried again after 30 s,
+    2 min, 10 min, then every 30 min while OCR on this machine is on.
+  - Choosing another OCR backend, or an install of one finishing, restarts only this
+    server's OCR, never the server.
+  - Each worker runs with the OCR settings the server runs with when it starts the
+    worker (the backend, `serve --ocr` winning, `ocr.concurrency`,
+    `ocr.vulkan_backends`), never the config file's, so its jobs always match the
+    scheduler's lanes and a setting applied in the admin panel takes effect at the
+    next worker start. A backend pack
+    installed by hand with `install-ocr` while the server runs is used the next time
+    the worker starts (to use it at once, turn OCR on this machine off and on in
+    **This server**). A worker that offers other engines or devices than this machine
+    registered with (models pruned, a pack added, a GPU no longer found) gets it
+    registered again once its volumes in flight and a benchmark it runs are done, new
+    volumes held meanwhile.
+  - The admin panel's **This server** plans the engines and models on each request
+    from the configuration and the files as they are, so a model download or a
+    generation change shows at once. What the compiled packages run on and the Vulkan
+    runtimes are as the worker found them when it last started, and it says so;
+    before its first start, or once the packs it saw were removed or replaced, the
+    compiled packages are not known. A pack is "in use" only while the worker that
+    opened it runs. The machine overview's JSON gains `as_of` (seconds since that
+    start, null when there is no such report), `worker_running` and
+    `worker_last_exit` (how the last worker ended, and whether it left as told,
+    crashed, or was killed by the server and why; the page says the last two);
+    Remove's answer
+    loses `deferred` and the packs lose `removing`.
+  - An update (automatic, or **Update now**) holds new OCR work and benchmarks, then
+    waits up to 90 s for the worker to exit before it switches the backend pack; no
+    worker starts during the switch. A worker still running after that keeps the
+    pack: nothing is switched, and the update fails with that reason (the automatic
+    one tries again later). An **Update now** that fails, or whose request is cut off
+    (the tab closed, a proxy's timeout), lets the held work go again and can be asked
+    for again; one cut off after its install worked is still audited and still
+    restarts the server into the new release.
+  - The worker's log lines are in the server log with their own level and target, as
+    when the OCR ran in the server, and the server logs when a worker starts
+    (`This server's OCR worker started (pid N, X s)`), stops when idle (`This
+    server's OCR worker stopped: idle for 60 s`) and stops unexpectedly.
+- **nar-small and charspot-small use the whole CPU on big hosts.** These engines read
+  one text block at a time, too little work for one reader with many threads, so they
+  kept only about 6 cores busy however big the host. Now many one-thread readers share
+  the loaded model, sized from the physical cores and split with the detect stage. On a
+  24-core host, nar-small on AnimeText blocks reads about 3x as many pages a second
+  (1.8 to 5.8 on a test volume); on a 16-core desktop, 1.5 to 2.7. The text is the
+  same. The startup benchmark now widens or narrows that stage instead of calling it
+  impossible to widen, and `pools.stage_workers.engine` sets its width. hayai-nova and
+  paddle-manga are unchanged.
+- **A generation's upgrades run at that generation's place in the queue.** An upgrade
+  replaces OCR a volume already has: an older main `.mokuro`, or a layer Bunko wrote
+  at an older engine revision. Upgrades now run right after their generation's missing
+  files and before the next generation's, so the primary's upgrades no longer wait
+  behind every job of every layer, and an outdated layer no longer takes turns with
+  the layer's missing files. A volume with no OCR still comes before one with old OCR.
+  With many old main files and upgrades on, every layer now waits for the primary's
+  upgrade pass, and a session on a layer drains when upgrade jobs appear, as it does
+  for the primary's missing files.
+- **PP-OCR manga v0.3.** The line detector and the CTC recognizer every engine reads
+  with are now [PP-OCRv6 manga v0.3](https://huggingface.co/Kellenok/PP-OCRv6_manga):
+  cleaner line boundaries, fewer boxes on artwork, and a dictionary that covers all of
+  JIS X 0208 levels 1 and 2 (19,053 characters, 345 more kanji). Its authors measure
+  the end-to-end error rate on manga pages at 5.98% against 6.71% for v0.2. The
+  optional language model that comes with v0.3 is not used: its authors mark it
+  experimental. The files (23 MB) are downloaded once after the update, beside the
+  v0.2 ones.
+- **Every engine's output revision is now 2**, because every engine reads the new
+  detector's lines. With `ocr.upgrade.enabled`, primary OCR written at revision 1 is
+  redone; without it nothing is redone and new volumes simply get the new models. A
+  processor still on an older release is offered no work until it is updated (the
+  library tells it; `auto_update` does it).
+- **OCR corrections have their own layer names.** Edits never touch a volume's main
+  OCR file. `<Volume>.edit.mokuro` (and `edit-2`, `edit-3`, …) are an account's own
+  corrections: any account that can save progress, `registered` included, writes,
+  deletes and renames its own, and only to another correction name (plain `.mokuro`,
+  not `.gz`); they are never listed in the volume manifest or counted as the volume's
+  layers. Each account gets its own copy at the same address, kept under
+  `users/<name>/edits/` (a cloud library's progress user's is the cloud file itself, so
+  a reader reading the cloud directly shares it); nobody sees another's. They follow
+  their volume when it is renamed, moved or merged (in Bunko or in the cloud folder; a
+  name already taken there moves in as the next free `edit-<n>`) and go when it is
+  deleted. A correction
+  or curated upload needs its volume's `.cbz` beside it (409 otherwise) and a JSON body
+  with `pages` and no `ocr_engine` (422), at most 32 MiB. `<Volume>.curated.mokuro` holds corrections shared with everyone: editors,
+  inviters and admins publish it on any volume, an uploader on the volumes it
+  uploaded, a first upload included. `curated-<n>` names are refused (a volume rename
+  still moves them along under the same name); OCR generations can no longer take any
+  of these names (see Breaking). A library on this disk
+  that already holds `<Volume>.edit.mokuro` files gives each, at start, to the account
+  the audit log shows wrote it last; the Library tab counts the ones with no such
+  account ("N correction files have no owner"), which nobody sees. In a cloud library
+  they are the readers' progress account's, and are counted while none is chosen.
+  Layer names are matched exactly as
+  written: `Vol.EDIT.mokuro` is an ordinary shared file. When a cloud folder's two
+  spellings both have a different `curated` file, the younger one moves in as
+  `curated-2`, as `edit` already did.
+- **`history` is a reserved series name, in any spelling.** `/mokuro-reader/history`
+  is each account's reading history now, so a series folder named `history`, `History`
+  or any other spelling of it in a library on this disk can no longer be reached;
+  `doctor` warns about it (and the server logs it at startup) with the rename to make.
+  A cloud folder's `history/`, in any spelling, is never compiled, counted or
+  case-merged as a series, never OCR'd and never given covers, whatever its files are
+  named, and its changes keep the cached library listing. The server logs a cloud folder's `history/` series with the
+  rename to make once the folder is in sync.
+- **Bunko merges duplicate folders in Google Drive and MEGA libraries, and merges
+  never pause it.** Google Drive and MEGA can hold two `mokuro-reader` folders, or two
+  copies of a series folder, side by side. Bunko now merges them itself, the way
+  Mokuro Reader does, once neither has changed for a while: everything moves into one
+  copy (the oldest; for the `mokuro-reader` folders, one directly in My Drive or the
+  Cloud Drive first), a file found in both keeps its most recently written copy and
+  puts the other in the provider's trash (an edited `.mokuro` too; a `series.json` is
+  merged into the series first),
+  `volume-data.json`, `goals.json` and `positions.json` keep both copies, and each
+  emptied folder goes to the trash (never a permanent delete). The Library tab lists
+  them under **Recent merges**; `storage.library.dedup: false` turns this off. Its
+  `.mokuro-bunko.json` says `"dedup": true`, so a reader can leave the merging to
+  Bunko. When the reader merges them instead, or both do at once, Bunko no longer stops
+  the library as if it had been wiped: the emptied copy is dropped quietly, whether
+  the merge happens while Bunko runs or while it is stopped, as long as everything it
+  held is still in the other copy. A folder
+  removed with volumes found nowhere else still pauses the library for the admin, as
+  before. Bunko now writes into the same `mokuro-reader` folder the reader does (one
+  directly in My Drive or the Cloud Drive first, then the oldest; a
+  `Backup/mokuro-reader` is still read and never merged), and follows it there when
+  another one becomes that folder; where one file exists twice it shows the most
+  recently written copy, the one either merge keeps. Deleting one copy
+  of such a file through Bunko no longer makes the volume disappear from the
+  catalog while the other copy remains.
+- **Bunko and Mokuro Reader agree on what a `.mokuro` beside a volume is.** One rule
+  now decides it everywhere Bunko looks (deleting a volume, the OCR upgrade, cloud case
+  merges, the cloud queue file, upload ownership, the OCR queue, the catalog's "OCR
+  pending"), the same rule the reader uses, with
+  shared test cases in `interop/contract/sidecar-names.json`: `.mokuro`, `.mokuro.gz`
+  and `.cbz` match in any case (`Vol 1.MOKURO`), a volume's name matches in any case or
+  Unicode form (`vol 1.mokuro` beside `Vol 1.cbz`), only a `.cbz` makes a name a volume,
+  and a layer's id is matched exactly as written (`Vol 1.Upper.mokuro` is no layer),
+  digits-only ids included (`Vol 1.5.mokuro` is layer `5` of `Vol 1` unless
+  `Vol 1.5.cbz` exists). Deleting a volume still never takes a file whose name belongs
+  to another archive, of any extension, and on a disk that can hold `Vol 1.cbz` and
+  `vol 1.cbz` side by side each keeps the files spelled exactly like it; a file spelled
+  like neither (`VOL 1.mokuro`) belongs to neither and is never deleted with one.
+- **A WebDAV library on this computer needs no "Allow http".** A plain `http://` URL
+  whose host is `localhost`, `127.x.x.x` or `[::1]` (a server on the same machine, such
+  as an rclone or Nextcloud container bound to loopback) is accepted without
+  `allow_http` / `--allow-http`, in the wizard, the admin panel, `library connect` and
+  the config file; any other `http://` URL still needs it.
+- **Internal: the library goes through a storage seam.** Every library file access in
+  the server, the WebDAV layer and the metadata compiler now passes through one
+  interface (`bunko-store`), so the library can live somewhere other than the local disk
+  in 0.8. Local libraries behave exactly as before.
+- **Upgrades no longer skip a main OCR file for an unmarked change, and keep no copy of
+  it.** With the generation upgrade on, an outdated `<Volume>.mokuro` in a family listed
+  under `ocr.upgrade.replace` is replaced outright, even if a person or Mokuro Reader
+  1.10.0 changed it without marking it edited (a file marked edited is never replaced:
+  see "an EDITED file is never replaced" below). No copy of the old file is kept: on a
+  cloud library it goes to the provider's trash, or its version history where it keeps
+  one; on a library on this disk it is gone. So corrections Mokuro Reader 1.10.0 saved
+  into a main OCR file are replaced when an admin turns upgrades on. Upgrades stay off
+  by default, and the Mokuro Reader release that pairs with 0.8 moves a device's own
+  1.10.0 corrections into its `edit` layer once. A file whose recipe cannot be read is
+  still never upgraded. Every OCR file Bunko installs now carries a seal,
+  `ocr_engine.seal`, a hash of its pages and its `ocr_engine` block (RFC 8785 canonical
+  JSON, so Mokuro Reader and other tools can check it too; test vectors in
+  `interop/contract/seal/`). Renaming the volume or series, re-saving the file with
+  other formatting, or moving the library to another Bunko keeps the seal; changing any
+  OCR text breaks it. A layer is copied in as the new main file only when its seal
+  proves Bunko wrote it and its own file carries the matching stamp (a stamp alone
+  proves nothing: anyone who can write the file can add one), and layers without a
+  stamp (a reader's edits, any hand-made layer) are never used or deleted. The admin
+  page's list of edited volumes and the "Upgrade anyway" button are gone, as is the
+  `force` option of `POST /api/ocr/upgrade/<volume>`.
+- **OCR files say which revision of their engine made them, and when.** Every file Bunko
+  installs carries `ocr_engine.revision` (an engine's output revision, raised only when
+  its output changes; a file without one, such as every 0.7 file, is revision 1) and
+  `ocr_engine.created`, both inside the seal. Processors announce the revision of each
+  engine they run, and one with an older revision than the library's is offered none of
+  that engine's work (the log and the queue say so) until it is updated; processors from
+  0.7 count as revision 1.
+- **A raised engine revision upgrades that engine's OCR; an EDITED file is never
+  replaced.** With the generation upgrade on, a main OCR file of the primary's own
+  recipe at an older revision is upgraded even if its family is not listed (Bunko's
+  sealed file is replaced with no copy), and so is a generation layer Bunko wrote at
+  an older revision, in place. A file Mokuro Reader marked edited (an `edited` block)
+  is never replaced or copied, whatever stamp or seal it carries, and never used as
+  the new main file; the admin page counts these. When its OCR is outdated, the new OCR
+  is written beside it as `<Volume>.<primary generation>.mokuro` (for example
+  `Vol 1.hayai-nova.mokuro`), sealed, and becomes the main file only if the edit mark
+  is removed. A reader's edited file does not say which OCR it started from, so with
+  `mokuro-legacy` listed (the default) each edited volume gets this once. The format is
+  in `docs/design/sidecar-provenance.md`.
+- **OCR never writes `<Volume>_1.mokuro` beside a file already there.** When a
+  `.mokuro` arrives at the destination while its OCR runs (a reader renaming a volume,
+  a person's upload), that file stays and the result is discarded (audited, not a
+  failure, and the volume is not queued again); only Bunko's own sealed output of the
+  same engine at an older revision is replaced in place. Numbered files an earlier
+  version left (`Vol 1_1.mokuro`, `Vol 1.fast_1.mokuro`) are cleaned up after each OCR
+  pass when Bunko can tell it wrote them for that volume (sealed, or in its OCR
+  records, and naming the volume it belongs to, so a volume a reader is renaming to
+  `Vol 1_2` is never taken for one): renamed to the name readers match when that is
+  free, removed when it is taken (to the provider's trash on a cloud library, and only
+  once the cloud listing is settled). Others are left alone, counted in the admin OCR
+  status (`orphans_unproven`), and not read again until they change.
+- **Renaming a volume in Mokuro Reader 1.10.0 keeps its OCR seal.** That reader
+  rewrites the main OCR file without its `ocr_engine` block when it renames a volume.
+  When such an upload over WebDAV has exactly the pages of Bunko's sealed file (the one
+  it replaces, or the one of the same volume in that folder), Bunko puts the block back
+  and seals it again, so the upgrade still knows Bunko wrote it. Corrections that reader
+  saves into the main file still land there, and an upgrade replaces them with no copy.
+- **Internal: the interop rig runs the reader against Bunko on every PR.** The
+  `Interop` workflow builds the testing server, cloudsim and the Mokuro Reader commit
+  `interop/reader.ref` pins (it fails, naming the file, until that pin exists), then
+  runs the rig in six legs: `dav,api` on a local library, `bridge,direct,shared` on
+  each of Google Drive, OneDrive, MEGA and rclone, and the `cloud` suite on all of
+  them, uploading each leg's results and logs. It also runs on pushes to
+  `0.8/remote-storage`. A PR that bumps `interop/reader.ref` is how a new reader is
+  taken in.
+- **Archives made on macOS keep their real member names.** Archive Utility writes UTF-8
+  names without marking them as UTF-8. Damage reports from upload and processor
+  verification now show those names as written instead of as mojibake, and on a local
+  library a new cover for such an archive is the first image by its real names (covers
+  already made are kept). A cloud library still picks by the names as Python's zipfile
+  reads them.
+- **A member that inflates past its declared size is damaged.** Processor verification
+  passed such a member when its checksum matched; it now reports it as damaged, as the
+  upload check already did.
+- **An upload whose zip directory has a malformed extra field is refused as damaged.**
+  An extra field that runs past its directory entry used to be ignored at upload. The
+  library's own archive reader already refused nearly every such archive.
+- **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
+
+### Fixed
+- **A first-run benchmark no longer holds the first volume for minutes.** A fast card
+  with a small library fed its 3-page sample 64 times, found the window short, and
+  grew the run by one (x65, x66, … about 13 s each), every trial starting over; and
+  narrowing a stage was held to the rate before narrowing, so a stage was narrowed
+  step by step back below its fastest setting. A trial's run is now sized from the
+  measured rate with a margin, carried over to the next trial and stopped once its
+  window is full; narrowing is held to the fastest trial so far; and an automatic
+  benchmark starts no trial after 120 s, using the best measured by then. Measured on
+  a Radeon RX 9070 XT with the 3-page sample: 10 min 31 s before, 1 min 44 s after.
+- **The setup's install step keeps its parts** when the optional Vulkan pack is fetched
+  after the backend's install: the pack is one more row, marked optional, and the
+  status no longer drops to one row "already on this computer".
+- **Bunko knows its own login item on Windows.** The Startup shortcut is read as the
+  shortcut format lays it out (the working folder and the relative path the tray
+  writes, a path relative to the shortcut's folder, or the local path Explorer and the
+  install script store, in the system code page), so "Start Bunko at login"
+  shows ticked for this program's item, also one made by 0.7, and unticking removes
+  it. Before, the box showed unticked beside an item it had just written. The tray's
+  "Start at login" agrees: ticked only for this program's item; beside another copy's
+  it shows unticked, and ticking it puts this program's item in place of the other
+  (a click no longer removes another copy's item unasked).
+- **A setup quit half-way opens again at the next start.** A tray that finds its
+  library's setup still owed opens the setup page once (in Bunko's window, or the
+  browser where there is none), and its menu reads "Finish setup…" until setup ends.
+  The library chosen before the quit, and a typed folder, are offered again
+  (`<storage>/.setup-draft`: the kind and a folder path, nothing else; removed when
+  setup ends).
+- **The OCR step's download counts NVIDIA's CUDA libraries** where the install fetches
+  them beside a pack from the install folder (a further 1.3 GB on a CUDA pack), as its
+  own part; where the size cannot be read the total says "more than". The install's
+  log and status lines count sizes as the page does (1 MB = 1024 x 1024 bytes), so the
+  two give the same figures. A pack copied from the install folder (or the files
+  bundled with Bunko) is named so and not counted in "Downloads about".
+- **A missing pack in the install folder is looked for again by itself** every few
+  seconds and on "Check again", and the message names where the folder was set (the
+  environment variable or `ocr.install_from`); it no longer asks for a reload, and it
+  stands above the presets, in view on a 1024x768 screen.
+- **The folder step looks at the folder again when it is shown** (after Back, and
+  after a resume), and Next waits for a folder.
+- **A processor that cannot update itself** (a container, a package manager's install)
+  and finds the library on a newer release says to update the way it was installed,
+  not to turn on automatic updates that are already on.
+- **`MOKURO_UPDATE_CHECK=false` turns automatic updates off again** (unless
+  `MOKURO_UPDATE_AUTO` says otherwise), as the file's `check: false` does.
+- **An unfinished wizard resumes into the install step only for the install it asked
+  for**, and the hosting setup resumes at its first owed step; `complete` refuses a
+  hosting setup that never said whether readers connect, or who may join.
+- **An asked-for OCR install that keeps failing stops after 3 failures** at the starts
+  that follow, saying so with a Retry (a Retry starts the count again); the wizard's
+  button after a failure says what it does ("Finish, and try the install again
+  later"), and the setup reports an install it started as running.
+- **An install folder without this computer's pack is said before Install**
+  (`ocr.install_from`): the OCR step names the folder and the file it looked for.
+- **The library folder field's look:** a huge folder stops being read at the walk's
+  limit, the write probe runs only where the answer needs it (a library or an empty
+  folder), a client has one look running at a time (a later one replaces one still
+  waiting), and for a browser on another computer links out of
+  `storage.library.folder_roots` are not followed.
+- **Windows file addresses in the folder field:** `file:///C:/Users/x/My%20Manga` and
+  `file://C:\…` are read as the local folder `C:\Users\x\My Manga`, and the suggested
+  Mokuro Reader folder is named as it is on disk on a file system that ignores case.
+- **A Quit could leave a cloud library's marker "active"** when it came while the lease
+  was writing a heartbeat that waited for the OCR queue's snapshot (up to 5 s, as long
+  as a Quit waits for the "released" write): such a heartbeat now stops waiting when
+  the Quit shuts the fence.
+- **A card named "NVIDIA GeForce …" read "NVIDIA NVIDIA GeForce …"** in the setup, This
+  computer and the desktop app's pages: a vendor the name starts with is not repeated.
+- **Bunko's window could be larger than the screen** (a 1024x768 screen): its size and a
+  remembered position are fitted to the monitor it opens on, with room for the frame
+  and a task bar. On Windows it is fitted to the monitor's work area with the frame as
+  measured, so it stays above the taskbar, and opens in the middle of that area when
+  no position is remembered.
+- **A close request from the system was logged as "menu: quit_on_signal"**; only where
+  it came from is logged now. Option groups (the pairing page's certificate question)
+  no longer show the browser's own fieldset frame.
+- **The setup's OCR hint named the admin panel's "This server" tab** where a Bunko
+  that serves no readers calls it "This computer"; the hints now name the tab the panel
+  shows. The setup and This computer also accept the Vulkan backend they offer
+  (choosing it was refused).
+- **A library folder path is taken as it is pasted.** Windows' "Copy as path" (the
+  path in quotes), a file manager's `file://` address and spaces around the path were
+  refused as "not a full path" by the setup wizard and the admin panel; they now name
+  the folder (`library connect` over the setup and admin APIs alike).
+- **The desktop app**: on Windows a simple setup no longer sets off the Firewall's
+  "allow public and private networks" question (it opens no network port); the tray's
+  Quit (and on Windows a close request, a logoff) stops the setup app too; a portable
+  copy sets itself up even when another install on the PC is set up; "Open admin
+  panel" and "Open library" before the setup is done open the setup; the Windows
+  programs carry the name "Mokuro Bunko".
+- **The tray's log keeps what Bunko's window reports** (addresses cut to scheme, host
+  and port), and says why a page opened in the browser or no setup opened. Its menu
+  reads "Library: setup not finished" until the setup is done, not "Idle".
+- **Bunko's window on macOS 14 and later keeps its cookies and storage per copy** of
+  Bunko (named from its data folder), not in one store every copy of the app shares.
+- **A restarted Bunko writes nothing to a cloud library before its claim.** The
+  lease state the previous run left let writes through for up to half the lease
+  time after a restart, even when another Bunko had taken the library over
+  meanwhile; and on MEGA, a replace a crash had interrupted removed the old file
+  while another Bunko held the library. Both now wait until this Bunko holds it.
+- **On MEGA, the file a replace leaves behind is always removed.** A replace on MEGA
+  writes the new file first and removes the old one after. When the provider failed
+  for a moment at that last step (a dropped connection, a rate limit), the old file
+  stayed beside the new one for good; and a stop at the wrong moment could forget the
+  step altogether. The removal is now tried again until it goes through, and is not
+  forgotten while it is still owed.
+- **A disconnected cloud library's folder is removed even when the first try fails.**
+  The start after a Disconnect removes the store's folder; when something in it could
+  not be removed (a file still open), the mark that asks for the removal could already
+  be gone, and the rest of the folder stayed for good. The mark now goes last, so the
+  next start tries again.
+- **The setup wizard tells a browser on another computer by its address, as the server
+  does.** A browser that reached Bunko through this computer's loopback under another
+  name (a mapped name, a proxy on the same machine) was offered Browse… and read "The
+  folder's full path on this computer", while the server treats it as another computer
+  and refuses both. `GET /setup/api/options` says `this_computer`, and the wizard's
+  folder step and its cloud sign-in go by it.
+- **The setup wizard in the desktop app waits for the restart on its own pages** (it
+  asked for `api/health`, which the app's pages do not have).
+- **The setup wizard's Connect button works after Back.** Going Back from a Connect
+  step while a sign-in or a folder Check was still running left Connect (and "Use
+  this folder") greyed out for every library chosen afterwards, Google Drive, OneDrive
+  and MEGA included, until the page was reloaded. The server's browser sign-in also
+  kept waiting for five minutes, and finishing it in its tab still connected that
+  library. Back now stops the sign-in and closes the tab it opened, and the step's
+  button is enabled whenever the step is shown.
+- **Choosing a folder in the setup wizard's Browse… list checks it.** The list's "Use
+  this folder" only copied the path into the field, and a second "Use this folder"
+  under the field had to be pressed; it now goes on to the Check. The Check names a
+  folder library once (it showed the path twice).
+- **"This computer" in the setup wizard replaces a library connected earlier in the
+  same visit.** After a folder or cloud library had been connected, Back and "This
+  computer" kept the connected library: the page went by what the server had said
+  when it opened.
+- **The setup wizard's folder step fits where the browser is.** A browser on the
+  server's own computer reads "The folder's full path on this computer. Browse… lets
+  you pick it."; any other browser reads that the path is the one on the computer
+  Bunko runs on, with the Docker mount example. Before, everyone read "The full path
+  as this server sees it" and the Docker example.
+- **The setup wizard's MEGA step says what it asks for:** "The email and password of
+  your MEGA account." (it read "Your MEGA account, once."). A browser sign-in whose
+  tab a pop-up blocker stopped now says to open the sign-in page, not "in the tab
+  that opened"; and the tab is no longer closed when the server's first answer is
+  that the sign-in is still starting.
+- **First-run setup skips the setup code only for a request addressed to this
+  machine.** Until an admin exists, `/setup` needed no code for any connection from
+  this machine's loopback address, whatever host the request named. It now also wants
+  the request to name this machine (`localhost`, `127.0.0.1` or `[::1]`, any port) and
+  to carry no proxy forwarding headers; any other request is asked for the setup code
+  from the server log, as one from another computer is. The admin without a password
+  (a server listening on this computer only) follows the same rule. The desktop app
+  and `http://localhost:<port>/setup` are unchanged; a reverse proxy on the same
+  machine, or another name for it, now needs the code.
+- **Provider errors no longer include the address of the request.** A transport error of
+  the OneDrive, Google Drive and WebDAV backends (and of the MEGA download stream) carried
+  the request's URL into log lines and the admin UI, and an upload session's address or a
+  download redirect works for a while without a sign-in. The error now names the operation
+  instead ("upload session", "download"), and the upload-resume state of both cloud
+  backends prints its session address as `<redacted>` in debug output.
+- **A volume deleted or renamed in a cloud or local-folder library no longer comes
+  back for a moment.** When the library's change check had read the folder just
+  before Bunko deleted, renamed or rewrote a file, and what it read was taken in just
+  after, the file reappeared as it was until the next check (seconds on a local
+  folder, up to the poll interval on a cloud store): a deleted volume was listed again
+  and its pages answered, a renamed one showed under its old name (or under both), a
+  rewritten file showed its previous version. On Google Drive, OneDrive and MEGA what
+  the server keeps about a renamed volume (its upload and OCR records, its identity)
+  followed it back to the old name and stayed there. Bunko now looks at such a file
+  once more before it believes the older view; that costs one extra request, and only
+  when the two meet.
+- **Turning OCR on this machine off returns its memory and GPU memory.** Its models
+  were freed, but the backend and the GPU runtime it had loaded, and the memory and GPU
+  memory they held, stayed in the server until a restart. They are now loaded by this
+  server's OCR worker, which exits when OCR on this machine is turned off, and a minute
+  after its last volume.
+- **Processors give memory back after each session.** The buffers a session freed when
+  it ended stayed in the C allocator's arenas until the next volume. Every processor,
+  this server's OCR worker and a remote `processor serve` alike, now hands them back
+  to the system when a session ends (on Linux).
+- **The scheduler no longer keeps every ended session.** It remembered each session
+  that ended, to answer a late result for it, and never forgot one, so a server that
+  ran OCR for a long time held one more entry for every session. It now forgets them
+  after an hour, and keeps at most 4096.
+- **The server gives memory back after a busy spell, and a few readers no longer keep
+  it high.** Each thread of the server's request pool kept the memory its last
+  requests had used (folder listings, the catalog's library page, file read buffers)
+  for as long as the thread lived, a light steady trickle of requests (a few open
+  reader tabs) kept all 64 of them alive, and SQLite's memory sat in the C library's
+  heap beside it. On a synthetic library of 12,800 volumes the lite server held
+  0.55-0.65 GiB of anonymous memory during a burst of 128 clients and 0.39-0.45 GiB at
+  ten requests a second, against a budget of 64 MiB. A thread now hands its unused
+  memory back when its work on the pool ends (all of it to the system after work that
+  built a large page, after a pause or after many small pieces; to the allocator's
+  shared pool after small work), idle threads of
+  the pool exit after 2 s instead of 10 s, freed memory is returned to the system every
+  few seconds even when nothing else runs, SQLite allocates through the server's
+  allocator with its page cache in one 8 MiB region, and transparent huge pages are off
+  for the server process (the processes it starts, this server's OCR worker included,
+  turn them back on). On the same library and load the server's anonymous memory now
+  peaks at about 150-160 MiB during the burst and sits at 39-45 MiB at the trickle
+  and idle afterwards, on glibc and in the static musl build of the lite image alike
+  (the mapped program adds up to 28 MiB of resident memory). Cutting the transient
+  allocations on WebDAV listings, path-case lookups and the catalog's library page
+  (direct XML and JSON writing, writing the gzip header in place, and streaming
+  root-folder lookups without building full fold tables when no case-variant collision
+  exists) keeps those requests below the forced release threshold under load: on a
+  12,880-volume library with `Accept-Encoding: gzip` on every request (as the reader
+  sends), the full mix uses roughly 0.38x the instructions and 0.55x the CPU per
+  request of the pre-budget server (13.3 page faults per request down from 181.6 on
+  the initial memory-budget build; 0.32x instructions and 0.52x CPU on identity
+  requests), while keeping peak (~162 MiB), trickle (~40 MiB) and idle (~37 MiB)
+  anonymous memory well within budget.
+- **The first metadata pass over a cold library no longer spikes past the memory budget.**
+  Compiling a volume's metadata used to read its `.mokuro` / `.mokuro.gz` sidecar whole
+  into memory and parse it into a full JSON tree before taking the few fields and counts
+  `series.json` needs: a single dense 28-64 MiB sidecar held 310-680 MiB of anonymous
+  memory. The metadata compiler now streams each sidecar through a 64 KiB buffer,
+  hashing its exact bytes and extracting the needed fields and character counts in one
+  pass without building the JSON tree. On a cold library with 32-64 MiB sidecars (plain
+  and gzipped), peak anonymous memory during the first pass drops from 652-677 MiB to
+  17 MiB (well inside the 256 MiB peak budget) and the pass runs roughly 3x faster, with
+  byte-identical `series.json`, `catalog.json` and cache rows.
+- **The OCR walk no longer downloads every sidecar again after a start or a settings
+  change.** With generation upgrades on, every walk asks of each volume whether its main
+  `.mokuro` is outdated and whether each generation layer is Bunko's own output at an
+  older revision. Those answers were kept in memory only, cleared by every saved OCR
+  setting and lost at every restart, so the next walk read every sidecar again (some of
+  them two or three times: a layer was read once to judge it and again to prove it, and
+  a current volume's layers were all read to find the few an earlier beta kept). On a
+  cloud library each read is a provider download, and a large library has more sidecar
+  bytes than the store's small-file cache (`cache_mb`) holds: a library of thousands of
+  sidecars downloaded them all again, for an hour or more, after every start and every
+  settings change. What the census needs of a sidecar (its recipe block, revision, pages
+  and seal) is now read once per version of the file and kept in `mokuro.db`
+  (`sidecar_facts`): a settings change and a restart read no unchanged sidecar again,
+  and the walk owes what a census reading every file owes. A sidecar the reader
+  replaces (in place, or MEGA's delete-then-upload) is read once at its new version. A
+  file renamed or moved on Google Drive, OneDrive or MEGA (a case rename, a series
+  folder renamed) keeps its version, which names its bytes there, and is not read again.
+  On WebDAV and a connected local folder the version is the file's mtime and size (or an
+  ETag the host makes of them), which two files can share: a renamed file is read once
+  under its new name, never judged by another file's facts. There, as on a local disk,
+  a file written within the last 3 seconds is read again until it is older, so two
+  writes within one tick of the clock are never taken for one. What is kept is only a
+  hint: removing a layer an earlier beta kept, replacing an outdated main sidecar and
+  promoting a layer to the main read the file again under its write lock and decide on
+  those bytes, and keep what they read. A main a reader marked edited since is never
+  replaced (an upgrade job's result goes beside it), a layer is promoted only when its
+  pages are the archive's, and a kept layer a reader marked edited stays. The facts of
+  files that are gone or changed are pruned after a walk, never while the library folder
+  itself is missing (a disk or share not mounted yet). Layers no generation writes are
+  no longer read for the earlier beta's clean-up unless their name is one it gave.
+- **A cloud library upgraded from a 0.8 pre-release lets go of its root queue file.**
+  The pre-release wrote `.mokuro-queue.json` at the library root, and its writes of
+  that file stayed in the outbox across the upgrade. One still on its way was sent
+  after the upgrade. Writes whose bytes had been lost stood in the Storage panel as
+  failed for good (attempts 0, "the staged bytes cannot be read"), each with a
+  `failed-op` conflict. At startup these writes are now dropped, whatever their state,
+  and so are the conflicts they left. The lease holder then deletes the file, as it
+  already did for a leftover with no writes pending.
+- **Two writes of one file staged at once no longer lose both.** This is how the
+  pre-release lost those bytes. Its two queue-file writers could stage the file
+  together. The newer write superseded the older one in the middle of its staging,
+  which removed the older write's bytes. The older write then saved itself again
+  without its bytes, failed at upload, and also superseded the newer write. A write
+  now supersedes only older writes of its file. A write superseded while it is being
+  staged stays superseded. This applies to every coalesced write: queue files,
+  `series.json` and `catalog.json`.
+- **A write whose bytes are gone no longer stands failed for good.** Such a write can
+  never be sent. A status file's write is dropped, because Bunko writes the file again
+  when it is due. Any other write, such as an OCR result or a compiled file, is
+  reported as a `lost-write` conflict that names its path. A write whose bytes changed
+  after staging, or are there but cannot be read (permissions, an I/O error), still
+  fails and keeps its bytes for a retry or the export.
+- **A series queue file that had just landed is not written again after a restart.**
+  The store recorded that a series file's upload had landed only at the sink's next
+  look, so a server stopped in between (milliseconds as a rule, seconds when a look was
+  slow) started again believing the previous version was the last one written, and
+  uploaded the file once more under a new revision. A landed write is now recorded
+  before its operation counts as finished.
+- **The series queue files wait quietly for the OCR queue.** Until the scheduler's
+  first walk of the library was over (an hour on a large cloud library), the store's
+  series-file sink asked it for the queue about a hundred times a second. It now asks
+  once a second. The admin storage status (`library.storage.series_queue`) shows the
+  sink's state: `waiting_for_first_walk`, `adopting`, `fenced`, `writing`, `idle`,
+  `no_source`, or `off` with `status_files: false`. It also shows the files the sink
+  wrote, its backlog, and when its last window ran, so a library with no series files
+  yet says why.
+- **Turning this server's OCR off stops it at once.** With OCR on this machine turned
+  off mid-queue (This server, the OCR settings or the setup wizard), the server went on
+  claiming volumes for its own OCR for minutes: the setting retired only its idle slots,
+  the busy one stayed and its session never drained, so it kept fetching archives from a
+  cloud library, reading them, weighing itself when placing volumes ("this server would
+  take ~Ns") and showing as a machine. It now stops in the same step: the volumes it was
+  reading are cancelled and go back to the queue unrecorded, where a connected processor
+  (or this server, turned on again) takes them; nothing it was running is installed (a
+  finished result already being moved into place still is); its OCR worker exits,
+  returning its memory and GPU memory; and what its sessions left in `.processing` is
+  removed. It is no machine of the queue page, the admin panel or the placement any
+  more, and nothing starts it again while it is off (an OCR backend install that ends
+  included). Turned on again, it starts without a restart. A restart for another OCR
+  backend sweeps the old sessions' leftovers the same way. A cloud archive fetched for this server's OCR after
+  its claim went back no longer returns another processor's claim of that volume to the
+  queue (that processor's result was then thrown away as late). A benchmark of this
+  server cut short by turning it off now says "OCR on this machine was turned off"
+  instead of "local disconnected". Turning it off, or stopping the server, no longer
+  logs each volume it was reading as a failure (a WARN "volume failed: the OCR pipeline
+  stopped before this volume did" and an ERROR "the pipeline failed"): a stop is an
+  INFO "cancelled" line, and a pipeline that really breaks is still an error. A server
+  stopped right after turning it off waits for its OCR engine to shut down, as it does
+  otherwise, instead of exiting with it half torn down.
+- **Removing this machine's OCR backend stops its OCR first.** This server's Remove
+  deleted the backend packs and left OCR on this machine on: it went on reading volumes
+  from the libraries still loaded in memory, and only a restart stopped it. Remove now
+  turns OCR on this machine off first, as its toggle does (saved, so nothing installs a
+  pack again until it is turned on), waits for it to stop, and then removes the packs;
+  the panel says so before and after (and how many volumes went back to the queue), and
+  shows the toggle off. Remove is refused while an install or the optional Vulkan
+  pack's fetch runs, before anything changes. A pack is never left half deleted: it is
+  renamed out of the packs first and deleted after, and what a deletion could not
+  finish goes at the next start. Every pack goes at once, on every system: the server
+  has none open, since this server's OCR runs in a worker process of its own, and
+  Remove waits for that worker to exit. One that has not exited 10 s later refuses the
+  removal ("This server's OCR is still stopping: try again in a moment") before
+  anything changes. A removal an earlier 0.8 build put off to the next start
+  (`backends/.remove-at-start.json`) still happens at the next start.
+- **A processor that drops off leaves no uploaded result behind.** A processor that
+  disconnected (or whose account was disabled or deleted) after uploading a result but
+  before saying the volume was done left that result in `.processing` for good: the
+  volume went back to the queue, and nothing ever removed the file. Its uploads now go
+  with it, as they do when its session ends (a result already being installed stays
+  until the install is done).
+- **hayai-nova reads at patch budgets 256 and 384 on libtorch and ncnn.** The settings
+  offer both, but only the WebGPU runtime read at them: the libtorch packs refused to
+  load (`hayai-nova packages are compiled for patch budget 512, not 256`), ncnn refused
+  the same way, and the session's CPU fallback then failed with the same pack. Each
+  crop is now resized for the row's budget and read in the graphs' 512 patches, the
+  rest masked, as a small crop already was. At 512 the text is unchanged. The Vulkan
+  self-test reads its goldens at 512 whatever the row's budget, and one verdict serves
+  every budget. Backend packs from before this release read 512 only, so 0.8.0 does
+  not load them and installs its own (see "0.8.0 needs its own OCR backend pack"). A
+  development pack that still reads 512 only stops a session at 256 or 384 with
+  `update the OCR backend pack` (`mokuro-bunko install-ocr --force`) instead of trying
+  the CPU, and the refusal is no verdict against the Vulkan runtime on that card.
+- **A library folder never takes a volume Mokuro Reader is still writing.** The
+  reader's Local Folder writes the way Chromium does: an empty file first, then the
+  bytes into `<name>.crswap` beside it, renamed over the empty file at the end. Bunko
+  held the empty file back only while the swap file was there, so a look at the folder
+  between the two steps found a 0-byte volume and judged it (OCR, cover, failure
+  record) until the real bytes landed. An empty file written in the last minute is now
+  a write in progress, swap file or not (a stamp up to 5 minutes ahead of this
+  computer's clock, from a share whose clock runs ahead, counts from when that time
+  comes; one further ahead is a wrong clock and holds nothing back). Once older it is
+  listed as the empty file it is, without waiting for the next poll. An empty file
+  Bunko wrote itself shows at once.
+- **A cloud library polls for changes at its active interval while it is in use.**
+  The change feed of a Google Drive, OneDrive or WebDAV library was meant to poll every
+  30 s (Drive) or 60 s while active and every 5 minutes otherwise, but nothing ever
+  made it active, so a volume a reader uploaded straight to the cloud could wait 5
+  minutes before Bunko saw it and queued its OCR. The feed is now active for 5 minutes
+  after the last of: a WebDAV request through Bunko, OCR work in flight on the library
+  (a held queue does not count: only a running claim), or a change in the cloud that
+  was not Bunko's own write (a reader writing directly; another install's lease
+  marker and queue files do not count). The first of them polls at
+  once. `storage.library.poll.active_s` and `idle_s` still set the intervals. MEGA
+  pushes its changes and is unaffected. The admin Storage panel and `mokuro-bunko
+  library status` show the current interval and why (`Polling: every 30 s (OCR
+  running)`), and the admin storage status carries it as `poll`.
+- **A processor whose OCR backend works takes work while the optional Vulkan pack is
+  missing.** With `ocr.backend: auto` and a GPU, a missing Vulkan pack counted as a
+  missing OCR backend, although its runtimes are only more benchmark candidates beside
+  the libtorch pack. A processor started the install again at every registration and
+  said it was installing, so the library gave it no work. When the Vulkan pack could not
+  be downloaded (its release was not published), the install ended without it, the
+  processor registered again, and the cycle repeated without end. The Vulkan pack is now
+  fetched on its own after the libtorch pack, and the machine stays available while it
+  downloads. A failed fetch is a warning with a Retry button, and the machine waits
+  5, 15 and 60 minutes and then a day before it tries again; a release with nothing
+  published waits a day at once. The wait is kept in the backends directory, so a
+  reconnect or a restart does not fetch it again sooner, and neither does turning local
+  processing on or saving the backend preference (only Retry does). The server's own
+  OCR no longer waits for the Vulkan pack either. Where the Vulkan pack is the machine's
+  only GPU route (`ocr.backend: vulkan`, AMD or Intel GPUs on Windows, an AMD GPU with
+  no ROCm build, an NVIDIA driver too old for CUDA), its first fetch is waited for as an
+  install is, so the machine is not benchmarked on the CPU meanwhile; if it fails, the
+  machine runs on the CPU and later tries run on the side. A Vulkan pack installed by
+  hand after a failed fetch clears the warning at the next check. A Vulkan pack
+  installed on its own also no longer replaces a backend variant picked by hand.
+- **A library with a large OCR queue answers a processor's registration at once.** A
+  processor that has not benchmarked a row takes none of that row's volumes, yet each of
+  its claims looked every one of them up in the library, with several folder listings
+  each (index reads on a cloud library). With 10,000 jobs queued, such a claim took
+  1.5 s on a local disk and 6 s on a cloud library, about once each time the processor
+  opened its socket. The queue page, the reader's queue file and a reader's question
+  about a volume also read each processor's profile from disk once per queued job and
+  machine, about 0.6 s per build at 10,000 jobs. The OCR scheduler answers registrations and all
+  of these one at a time, and the queue page and the queue file are built every few
+  seconds, so it likely fell behind on them: a registration waited past the
+  processor's 30 s timeout, the processor registered again, and the queue page took
+  from seconds to over 30 s. A claim now passes over the volumes of a row whose
+  benchmark it has asked for, and a queue estimate reads each machine's profile once
+  per row. At 10,000 jobs a processor's arrival now costs the scheduler 20 to 60 ms
+  instead of 1.5 to 6 s, and a queue page build 40 to 170 ms instead of 0.2 to 0.9 s
+  (`crates/bunko-server/tests/ocr_scale.rs` measures it).
+- **A processor that reconnects carries on with its benchmarks.** When a processor's
+  link dropped, its queued benchmarks failed, and on its return every one was asked for
+  again: each packed a new sample from the library (provider reads on a cloud library,
+  each on a helper thread of its own) and logged "Benchmarking ... before it runs there"
+  for every row. A processor back within 10 minutes with the same host and catalog now
+  picks its line up where it was, and the benchmark it was running is sent again with
+  the sample already packed. One back with another catalog, or later, is measured
+  afresh, and one back while it still installs its backend waits until it is available.
+  A benchmark waiting for its processor's return shows as queued and can be cancelled,
+  and a server that stops removes the samples packed for such benchmarks.
+- **A processor waits 90 s for the library to answer its registration and open its
+  socket** (30 s before). The library's OCR scheduler answers both, so a busy library
+  can take longer, and a processor that gave up registered again, which only added to
+  the scheduler's queue. The library also waits up to 85 s for its scheduler before it
+  opens the socket; it refused the socket after 30 s with "OCR is not running", and now
+  says the scheduler is busy when it does give up. 90 s stays under the 100 s a
+  Cloudflare tunnel holds a request open.
+- **`mokuro-bunko tunnel cloudflare` keeps running without a terminal.** Started
+  detached or as a service (stdin not a terminal), it printed the tunnel URL, read end of
+  input at "Add tunnel URL to CORS allowed origins?", aborted, and took cloudflared down
+  with it. The question is now asked only on a terminal. Without one, the command says
+  that it adds nothing and that `--cors yes` adds the URL, and the tunnel stays up. The
+  new `--cors yes|no|ask` option (default `ask`) answers the question ahead. A "no", a
+  Ctrl-D at the question, or a config file that cannot be saved also leaves the tunnel
+  running.
+- **A cloud archive fetched for this server's own OCR is used even when its session
+  starts to drain meanwhile.** The claim went back to the queue unrun, and the archive
+  was fetched again later. A draining session finishes what it accepted, and a claim
+  whose archive is being fetched is one of them.
+- **The OCR queue file lists the next 100 jobs, soonest first.** It listed the next
+  100 waiting volumes with every job each still owed, so a volume near the front
+  brought along jobs planned days later. It now lists every running job, the jobs about
+  to start and the 100 waiting jobs that finish soonest (to the nearest five minutes,
+  so small re-pricings do not reorder the file), grouped by volume, and each volume
+  carries only those jobs. A listed volume still shows the jobs no connected machine
+  can run, as held. A job left out is still owed, and the volume's manifest lists every
+  one. A manifest whose OCR queue does not answer within a second now lists the jobs
+  the volume owed when the queue last published its state, with no finishing time,
+  instead of saying nothing is pending, which a reader took as "done". A volume the
+  queue has not taken in yet (it arrived since, or on a cloud library its archive is
+  still being read) is 503 with `Retry-After` until it has. While one machine of
+  several takes no new work (its benchmark, a pause, its downloads held), the plan
+  gives it no waiting job, so the file no longer reorders itself every few minutes;
+  a job only that machine can run is shown held.
+- **Windows: no console window flashes while the app runs.** The app
+  (`mokuro-bunko.exe`) and the server and processor it starts have no console, so
+  every console program they ran was given a window of its own: `nvidia-smi`, which
+  the load reading runs every five seconds on a machine with an NVIDIA driver, flashed
+  one each time. The same went for hardware detection, for `whoami` and `icacls` when a
+  processor is paired, for the `cloudflared` a server starts (its window stayed for as
+  long as the tunnel was up) and for an update being fetched. These programs now run
+  without a window (#79).
+- **A remote processor no longer waits seconds for each cloud archive.** A processor
+  fetches a cloud library's archive with a plain GET, and Bunko read it from the
+  provider one 256 KiB block at a time until sixteen reads had proven the reader
+  sequential; only then did one download of the whole file start. On Google Drive each
+  of those reads is a round trip of about 0.4 s, so every archive cost 6 to 7 seconds
+  before its bytes flowed, whatever its size, and a fast GPU sat idle between volumes.
+  Now a GET body, a copy or a whole-file read tells the store up front what it is
+  about to read: a whole file, or a span of at least 4 MiB, is one download (or large
+  read-ahead) from its first read. A short Range (one page) still fetches only its
+  blocks, and a zip reader moving around an archive still reads block by block.
+- **A WebDAV library no longer loses files to a listing the server cut short.** rclone's
+  `serve webdav`, like most servers built on Go's WebDAV package, gives up on a folder
+  listing when a file vanishes while it walks the folder, and still answers 207 with the
+  part it had. Bunko's own uploads to such a server (written under a temporary name,
+  then moved into place) made that happen, and Bunko read every file the listing left
+  out as deleted: volumes left the catalog and answered 404 until the next poll, a
+  running OCR job was cancelled, writes still waiting to upload into those folders
+  could be dropped, and a short listing during a full sync could leave them out until
+  their files changed. Now an answer that is not one whole listing is refused, and a
+  file leaves the index only once the server, asked for it by name, says it is gone;
+  otherwise Bunko lists again.
+- **The catalog toolbar fits a phone screen.** Below 560 px wide the search box takes
+  its own row and the sort and title-language selects share the next with the reader
+  settings button; the toolbar was 553 px wide, so the page scrolled sideways at 375 px.
+- **The numbered-OCR clean-up decides from the folder listing whether a name is free.**
+  It asked the disk whether `<Vol>.<layer>.mokuro` existed: beside a `Vol.FAST.mokuro`
+  a case-insensitive disk said yes and the numbered `Vol.fast_1.mokuro` was deleted
+  (its OCR lost), a case-sensitive one said no and it became a second spelling
+  `Vol.fast.mokuro`. Now it is left in place, counted, on every host.
+- **Deleting a volume deletes only the files its folder lists for it.** It also removed
+  `<stem>.mokuro`, `<stem>.webp` and the like as built names, which a disk that folds
+  names opens as another file (`STRASSE.mokuro` beside `Straße.cbz`).
+- **A volume's cover and `.nocover` marker are written under the WebDAV write lock of
+  their name**, as OCR results are: a client writing the cover in another spelling at
+  that moment no longer races Bunko into a second spelling or an overwrite.
+- **A client's upload that lands while Bunko waits for its write lock stays.** An OCR
+  result, the upgrade's swap and edited-main layer, the numbered-OCR clean-up and a
+  stale `.nocover` removal decide again under the lock from a fresh folder listing: an
+  OCR file the client uploaded meanwhile, in any spelling, is kept and the result is
+  discarded (the clean-up replaced it with the numbered copy, and on a case-sensitive
+  disk an OCR result was written beside it in a second spelling).
+- **A folder holding two spellings of a volume, moved in the cloud, keeps both
+  uploaders' records** (the first volume's move deleted the other spelling's record).
+- **Layers an earlier beta's upgrade kept are found through the folder listings** at
+  start, in any spelling the audit log has, never by opening that spelling (a folder
+  respelled since was missed on case-sensitive disks; a hidden one was entered).
+- **A case-only rename takes effect on Linux casefold disks** (and between hard links),
+  where `rename(2)` between two names of one file does nothing: renaming `kingdom/` to
+  `Kingdom/` over WebDAV used to leave the folder as it was while the database and the
+  corrections followed the new spelling.
+- **A case-fixing MOVE onto a name another entry already holds in another spelling is
+  refused (409)** instead of deleting that entry first under `Overwrite: T`.
+- **Bunko writes no second spelling of a name.** Covers, `.nocover` markers, OCR
+  results, the OCR upgrade and per-account corrections use the spelling the folder
+  already lists (`V.WEBP`, `V.MOKURO`), when rule v1 gives that file to the volume;
+  where it does not (a hidden archive's file, a layer id in another case), nothing is
+  written. A cover Bunko made for an archive that moves goes along only to a name of
+  the archive's own, and is removed otherwise. Reading-history device folders are
+  reached in any case; the catalog's volume manifest and the admin OCR actions take a
+  series or volume in any case, and a series' cover is found in the spelling listed
+  (`v.webp` for `V.cbz`). A WebDAV COPY of a folder onto an existing one pairs their
+  members in any case: an existing member spelled otherwise receives the copy and
+  keeps its spelling. A PUT, an MKCOL, or a COPY or MOVE destination, whose folder
+  lists the name only in another spelling answers the same on every host (409
+  `case-variant`, MKCOL 405), where a case-insensitive disk wrote over the other
+  spelling's file and a case-sensitive one made a second spelling. Two MKCOLs, or an
+  MKCOL and a PUT, of two spellings of one new name cannot both succeed. The start-up
+  pass that lets JPEG XL volumes get their cover removes the `.nocover` marker in the
+  spelling the folder lists, and an OCR failure record stays while its volume is
+  listed in any case (`V1.CBZ`), on every host alike.
+- **Whether an OCR layer is done is read from the folder listing on every host.** A
+  layer file whose id is spelled in another case (`Vol.FAST.mokuro.gz`) counted as the
+  `fast` layer on a case-insensitive disk and was OCR'd again on every scan on a
+  case-sensitive one or in a cloud library; now it is no layer of the volume and
+  nothing is owed for it, everywhere.
+- **An uploader keeps control of a volume renamed to another case outside Bunko**
+  (the volume, or its series folder, ASCII letters or not), on every host: the upload
+  record is matched to the volume through the folder listings. A record whose
+  spelling is still listed as an entry of its own (a hidden case variant) never gives
+  control of another volume. Deleting or moving such a volume through Bunko takes its
+  record along, and overwriting it keeps its first uploader. A new upload is its
+  uploader's own: it never takes over a record left behind by a volume deleted
+  outside Bunko. `/login/api/me` offers curated publishing for exactly the volumes
+  auth then allows.
+- **A Depth: infinity listing shows an account's corrections under the series
+  folder's listed spelling** after the folder was renamed to another case outside
+  Bunko or in the cloud, as a Depth: 1 listing of that folder does.
+- **The temporary name of an interrupted case-only rename is hidden** (`.bunko-case-*`):
+  no WebDAV listing shows it, so no client deletes it as junk, and the OCR walk does
+  not enter it. `doctor` names it with the rename that finishes it.
+- **Deleting an account no longer deletes another account's folder** whose name differs
+  only in case (possible in databases from before such names were refused), on disks
+  that ignore case.
+- **OCR failures in a cloud library are remembered.** Bunko keeps a failure record
+  only while the volume's archive is still in the library, and looked for it on the
+  local disk, where a cloud library's archives never are. Every scan therefore dropped
+  every record: a volume in which nothing decodes was offered again, at once, to the
+  release that had just failed it, the backoff never grew, and the catalog never marked
+  the volume as failing. The archive is now looked for in the cloud library's index.
+- **Covers for JPEG XL volumes in a cloud library.** The start-up pass that clears the
+  `.nocover` marker of a JPEG XL volume did not reach a cloud library, which keeps those
+  records in Bunko's own data rather than as files beside the volumes: a volume of
+  `.jxl` pages an earlier 0.8 build had recorded as coverless stayed without a cover.
+  The first cover pass now drops those records and makes the covers.
+- **Checking a cloud volume's page formats no longer holds up the OCR queue.** Whether a
+  processor older than a page format (JPEG XL before 0.7.5) can read a volume is
+  decided from the archive's page names. In a cloud library they are now read on a
+  helper thread, not by the scheduler itself, which could wait on a download of the
+  archive while every other processor waited too; the volume waits for that answer
+  before it is offered to such a processor.
+- **A new account cannot take an existing name in other letter case.** `ALICE` could
+  register beside `alice`; on a Windows or macOS disk, which ignore case, both then
+  read and wrote one `users/alice/` folder (progress, reading history, corrections),
+  and deleting either account removed it. Registration, invites, `admin add-user`
+  and the setup wizard now refuse such a name as taken (a deleted account's name points
+  at `restore-user`). Accounts that already differ only in case are left as they are.
+- **Joining two spellings of a series leaves no duplicate cover.** In a cloud library,
+  Bunko could make a cover for a volume the case merge had just moved into the older
+  spelling, before the merge moved the volume's own cover in. The folder then held two
+  covers of one name, the admin panel blamed a reader upload, and the emptied folder
+  went to the trash only in a second merge. A volume a merge is moving now gets its
+  cover after the merge.
+- **A cover Bunko makes while a reader renames the volume moves with it.** A reader
+  renaming a volume moves its cover first and the archive last. A cover Bunko made in
+  between, from the archive still under the old name, stayed there once the archive
+  moved, and the reader then refused to rename the series, taking the stray cover for a
+  volume it did not have. A cover Bunko made lately now follows its archive: to the new
+  name, or removed when the new name has a cover already; a deleted archive takes
+  it too. Covers a reader uploaded stay where they are. This works on Windows too, and
+  wherever the storage folder is reached through a link (macOS temporary folders
+  among them). While the rename is under way Bunko no longer makes a cover for the
+  new name, as it often did on Windows: in a cloud library the moved cover was then
+  deleted and the same picture uploaded again as a new file. When the new name already
+  has a cover Bunko made (the move replaced a volume it had covered, or a rename seen
+  in the cloud reached Bunko after it covered the new name), the moved cover takes its
+  place, even while that cover is still on its way to the cloud, and a replaced
+  volume's cover no longer stays beside the volume moved over it.
+- **Deleting or renaming a cloud file while Bunko uploads it waits for the upload.**
+  A DELETE of a file Bunko was uploading at that moment (a cover, an OCR result)
+  answered at once, and the file came back when the upload finished; a rename was
+  applied too late for the upload, and the file landed under its old name. Both now
+  wait for that upload, as a move or delete already waits for other uploads (up to 30
+  seconds, then "try again shortly"), and then delete or move what it left. A write
+  that has not left yet is cancelled at once, as before, and so now is one waiting to
+  try again after its check of the cloud failed (it had sent nothing; it used to land
+  after the delete).
+- **A volume renamed while Bunko makes its cover leaves no stray cover behind.** A
+  cover made from an archive that a reader moved away meanwhile (a volume rename, then
+  its series') was still written under the old name, beside nothing, and the old
+  series folder never emptied. It is now dropped.
+- **A series whose last volume was deleted disappears from readers.** Its folder kept
+  a `series.json` listing the deleted volumes, so Mokuro Reader kept showing them.
+  Bunko now removes that file (its facts are kept for a later upload; in a cloud
+  library it goes to the trash, and only while the library is in step: otherwise
+  Bunko looks again every minute until it is). A `series.json` placed by hand with
+  facts of its own stays.
+- **A series' shelf alignment can be reset.** A `series.json` update with
+  `"spine_offset": 0` (or `null`) now clears the stored offset, and the compiled
+  `series.json` drops it; before, `0` read as "no opinion" and the old offset stayed
+  forever. An update without the key still keeps it.
+- **The web pages work under a sub-path.** Behind a proxy that serves Bunko at
+  `https://example.com/bunko/` (prefix stripped), the home, catalog, login,
+  registration, account, queue, admin and setup pages loaded their styles, scripts and
+  APIs from the site root and broke. Every page now gets a `<base href>` back to the
+  mount root, and its URLs and redirects are relative. The setup session cookie no
+  longer names `Path=/setup`. See
+  [configuration](docs/configuration.md#under-a-sub-path-httpsexamplecombunko).
+- **Catalog links open the volume with its cover.** "Open in reader" passed the cover
+  as a bare library path, which the reader fetched from its own site. The cover, the
+  archive and the manifest are now absolute URLs under the server's mount, a sub-path
+  included.
+- **A `.mokuro` or `series.json` saved with a byte-order mark is read.** Mokuro Reader
+  accepts OCR files that start with a UTF-8 byte-order mark (some Windows editors add
+  one); Bunko took them for unreadable, so it left their pages and characters out of
+  `series.json` and could OCR the volume again. They now read like any other, and
+  `mokuro_sha256` still covers the bytes as stored, and a library compiled by an earlier
+  version counts them at its next scan. A `series.json` sent with one is accepted too.
+- **The cloud queue file names a decimal volume's OCR as its own.** A finished
+  `Vol 1.5.mokuro` beside `Vol 1.5.cbz` was listed as layer `5` of `Vol 1`.
+- **A library reached through a symbolic link gets its OCR follow-ups.** When the path
+  to the library folder went through a symlink, a volume uploaded over WebDAV was not
+  queued for OCR until the next library scan, and neither the upload's answer nor the
+  volume's catalog manifest told Mokuro Reader that OCR was on its way.
+- **Mokuro Reader on another site sees what WebDAV's `OPTIONS` answers.** Bunko took
+  every `OPTIONS` request from a browser page on another site for a CORS check and
+  answered it itself, so the reader's own `OPTIONS` on the library (sent after the
+  browser's check) never got WebDAV's `Allow` and `DAV` headers, and could not have
+  read `Allow` anyway. Only a request that asks a CORS question is answered that way
+  now; the reader's request reaches WebDAV, and `Allow` is readable from the page.
+- **A folder's `Allow` lists `PUT` and `MKCOL` for an account that may write there.**
+  `OPTIONS` on a folder never listed them, so a client that judges a server by `Allow`
+  (Mokuro Reader's check for WebDAV servers other than Bunko) took every account for
+  read-only. Accounts that may add files now see `PUT, MKCOL` on every folder of the
+  library; `registered` accounts see them on `/mokuro-reader` and their `history`
+  folders, and `PUT` alone in series folders (their own corrections). Anonymous and
+  processor accounts, files and missing paths answer as before. `Allow` is a hint: what
+  a request may actually do is unchanged.
+- **The catalog and series pages no longer stall on a large library.** Every 30 seconds,
+  and after every change to the library (which during OCR is often), the next catalog or
+  series request walked the whole library folder before answering, so opening even a
+  small series could take seconds. Requests now answer at once from the last index while
+  one walk refreshes it in the background. Right after a start, before the first walk has
+  finished, a series page reads only that series' folder.
+- **Uploading through Bunko into a cloud library works.** Every WebDAV PUT into a
+  Google Drive, OneDrive, MEGA or WebDAV library failed with a server error (500, "this
+  store has no local file to open"), so neither Mokuro Reader nor an uploader could add
+  a volume or an OCR file through Bunko. The body is now staged on Bunko's disk,
+  checked (size, `Content-Digest`, the archive's CRCs) and uploaded before the answer,
+  so a 201/204 means the cloud has the file; an uploaded volume is then OCR'd like any
+  other. The client's `If-Match` / `If-None-Match: *` now travel with the upload, so a
+  file changed or created in the cloud meanwhile is a 412 instead of being
+  overwritten. A full cloud account answers 507, and an upload the library cannot take
+  right now (see below) a 503 with `Retry-After`, never a 500.
+- **A failed upload into a cloud library no longer leaves a staging file behind.** Its
+  empty staging file and record survived restarts; a start now also removes any a crash
+  left.
+- **While Bunko is still claiming a cloud library, it says so.** For about 10 minutes
+  after the first connect (on WebDAV; a minute or more elsewhere) Bunko waits to make
+  sure no other Bunko manages the library before it writes. Uploads and other changes
+  through Bunko in that time are refused with 503 and a `Retry-After` of the time left,
+  and the message says this Bunko is still claiming the library and roughly how long is
+  left, instead of "another Bunko manages this library". The admin Library tab and
+  status show the same.
+- **OCR upgrades no longer fail while Bunko is still claiming a cloud library.** OCR
+  runs during the claim, and a new OCR file waits in the upload queue until it ends,
+  but an upgrade replaces the cloud's current OCR file, which Bunko may only do once
+  it holds the library. So in the first minutes after connecting a library with old
+  OCR files, every upgrade ran its OCR and then failed with "could not install
+  …: No such file or directory": the refused upload had taken the new file with it,
+  and the error hid the refusal. Each volume was then recorded as failed and retried
+  later. Upgrade jobs, and OCR layers written again over Bunko's own older output, now
+  wait until this Bunko holds the library, and the queue page says so, with the time
+  left; the other OCR jobs keep running, and the waiting ones start as soon as the
+  claim ends. A refused upload no longer takes the file it was given, and should an
+  upgrade still meet such a refusal, the real reason is reported and the job goes back
+  to the queue instead of failing.
+- **Failed WebDAV requests are logged.** A request that ends in a server error (5xx),
+  uploads included, is logged with its method, path, user and cause (503s as warnings,
+  other failures as errors); before, a failed upload left no trace in the log.
+- `library connect --create` no longer asks "Create it?" before creating the folder; it
+  prints "Creating mokuro-reader/…".
+- **A `mokuro-reader` folder another device makes while Bunko runs is merged too.** In
+  a Google Drive or MEGA library, a second `mokuro-reader` folder that appeared while
+  Bunko ran went unseen until Bunko restarted: what readers wrote into it stayed out of
+  the library, and a reader that leaves the merging to Bunko never merged it either.
+  Bunko now takes such a folder in at once (one inside another folder too) and merges
+  it like any other duplicate, the library moving into it when it is the older one.
+- **A merge a reader made while Bunko was stopped no longer pauses the library.** When
+  the reader merged the library into another device's older `mokuro-reader` folder,
+  one Bunko had never seen, Bunko restarted as if its folder had been removed and held
+  the library for the admin. It now checks the folder the reader kept, and when
+  everything its own held is there, drops its emptied folder quietly.
+- **Uploads with a stale Unicode name field are accepted.** Some zip tools store a
+  second, UTF-8 copy of each member's name (the Info-ZIP Unicode Path field). When that
+  copy no longer matched the name, upload verification refused the whole archive as "not
+  a readable zip", although the library reads it. A copy that does not match is now
+  ignored, as the library's own reader does.
+- **Running the tests no longer replaces your own `config.yaml`.** A server built
+  without a config file, as most tests build one, saved an admin edit to the default
+  config path: on a developer's machine, the config of their own install. One test
+  that changes a storage setting left that file pointing at a temporary folder that
+  was deleted moments later, so the installed server then started on an empty
+  library. Such a server now keeps its settings in memory. If you have run the tests
+  on a machine where you also use Bunko, check `storage.base_path` in your config.
+- **OCR starts after the backend is installed by hand.** When the server's own
+  backend install failed (no network, say) and the pack was then installed from a
+  terminal with `mokuro-bunko install-ocr`, as the failure says to, the server's next
+  automatic retry found nothing left to install, cleared the failure and stopped
+  there: its OCR kept waiting for a backend until the server was restarted. The retry
+  now starts the OCR with what is installed.
+- **OCR starts at once on a large cloud library.** The OCR queue was filled by one
+  walk over the whole library, and on Google Drive, OneDrive or MEGA that walk read
+  each volume's zip directory (and, with extra generations, its sidecar) before it
+  queued anything: on a library of 700 volumes no OCR started for about 25 minutes
+  after connecting it. The walk now hands over each series as soon as it is judged, so
+  OCR runs on the first series while the rest is still looked at, and on a cloud
+  library it no longer opens an archive only to count its pages (the count comes from
+  the library's metadata once that has been read). The benchmark a new generation runs
+  first opened every volume of the library to choose its sample pages, a read of each
+  on a cloud library; it now opens volumes only until the sample is full.
+- **The Storage panel says why uploads are held.** Bunko writes nothing to a cloud
+  library before it has read the library's series.json files and claimed the library;
+  until then its uploads showed only as HELD. The panel now says what they wait for,
+  with how many series.json files are left to read or how long the claim has left.
+- **A cloud library keeps one `.mokuro-bunko.json`.** On Google Drive and MEGA, which
+  allow two files of one name, a Bunko claiming a library wrote its own marker file
+  beside the one another Bunko had left, so the folder collected one per Bunko that
+  ever managed it, with different contents. A claim now writes into the marker file
+  that is there, as it always did on providers with unique names, and the Bunko that
+  holds the library moves any second, stale marker file to the provider's trash.
+- **Long names no longer break the queue page's list.** A long series name took the
+  whole row, so the volume name beside it stood one character wide and the generation
+  label broke into single letters, one row filling the screen; on a phone the page
+  scrolled sideways. Names on the queue page are now cut in the middle, so both ends
+  stay readable: the series number at the start and the volume number at the end
+  (`S012 A Very Long Series… Volume 05`). This applies on every card, in the list
+  and on deck. The series name gives way first, the generation label stays whole, and
+  the full names show on hover. Failed and skipped rows no longer push a phone's page
+  sideways either.
+
+### Known limits
+- **Merging duplicate folders on Google Drive can trash files Bunko cannot see.**
+  Bunko and Mokuro Reader see only the files made through Mokuro Reader's Google
+  project (Drive's `drive.file` access). A duplicate folder that looks empty to them
+  can still hold files added through the Drive website; the merge moves it to Drive's
+  trash, with those files, where they stay for 30 days. Mokuro Reader's own merge does
+  the same.
+- **Progress files can stay doubled after a duplicate-folder merge.** A merge keeps
+  both copies of `volume-data.json`, `goals.json` and `positions.json`. With a
+  `progress_user`, over WebDAV that account sees the newest copy until a reader that
+  reads the cloud folder directly writes again and merges them.
+- **A merge keeps one copy of a duplicated file.** When a duplicate-folder merge finds
+  two copies of a file (an OCR file or a correction included), it keeps the strictly
+  newer one and moves the other to the provider's trash, where it can be recovered.
+  No `edit-<n>` copy is kept beside it.
+- **Changing `progress_user` hands over the cloud's corrections.** No file moves: the
+  correction files in the cloud folder become the new account's as they are, the
+  previous account's corrections kept on this server (`users/<u>/edits`) are not
+  brought into the cloud folder, and correction files without an owner are looked for
+  only when Bunko starts.
+- **Mokuro Reader tells WebDAV servers apart only by type.** Its protection for
+  edited OCR from a server counts every WebDAV server as one provider, so a second
+  WebDAV server (another Bunko included) is taken for the first.
+
 ## [0.7.12] - 2026-11-10
 
 On Windows, a console window no longer flashes up every few seconds while the app runs.

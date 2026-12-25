@@ -9,6 +9,9 @@
 //! address resolved through trusted proxies must be loopback too (so a local reverse
 //! proxy forwarding a public client is refused). That rule stays, and it made the
 //! wizard unreachable for a server in Docker or on a NAS, opened from another computer.
+//! A loopback peer alone does not show the browser is on this machine, though: the
+//! request must also name this machine (a loopback `Host`) and carry no forwarding
+//! headers ([`super::local::browser_on_this_machine`]); any other request needs the code.
 //!
 //! New in 0.7: a **one-time setup code**. While no admin exists the server makes a new
 //! code at every start ([`SetupFlag::issue_code`]) and prints it in its log
@@ -16,18 +19,19 @@
 //! computer answers a page asking for it; `POST /setup/code` checks it (constant time;
 //! [`ATTEMPTS_PER_IP`] tries per client address, one more every [`REFILL`]; after
 //! [`ROTATE_AFTER`] wrong codes from everyone within a minute the code is replaced and
-//! the new one logged, so nobody can lock the owner out) and answers a random setup-session cookie ([`SESSION_COOKIE`], `Path=/setup`,
-//! `HttpOnly; SameSite=Strict`, one hour), which the unchanged wizard page and its
+//! the new one logged, so nobody can lock the owner out) and answers a random
+//! setup-session cookie ([`SESSION_COOKIE`]; no `Path`, as the browser's default,
+//! `<mount>/setup`, also holds under a sub-path mount; `HttpOnly; SameSite=Strict`,
+//! one hour), which the unchanged wizard page and its
 //! `/setup/api/*` calls carry. A script may send the code as `X-Setup-Code` instead
 //! (same limits). The code and every session die as soon as an admin exists (the wizard,
 //! `admin add-user`). The code is never written to a response.
 
 use super::AccountsDeps;
 use super::util::{
-    Client, JsonBody, blocking, db_failed, json_error, json_response, read_body,
+    Client, JsonBody, blocking, body_stalled, db_failed, json_error, json_response, read_body,
     serve_page_json_errors,
 };
-use crate::http::client_ip::is_loopback;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -46,12 +50,106 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+mod ocr;
+mod processor;
+mod storage;
+
 /// The header a script may send the setup code in.
 pub const SETUP_CODE_HEADER: &str = "x-setup-code";
 /// The cookie a right code earns (a random session id, never the code).
 pub const SESSION_COOKIE: &str = "mokuro_setup_session";
 /// 0.7 betas kept a token here; removed at startup.
 pub const LEGACY_TOKEN_FILE: &str = ".setup-token";
+/// What the setup is for (`simple` or `host`), as the desktop app's first screen or the
+/// wizard's own first step chose it, kept in the storage folder while setup is owed:
+/// every way into the unfinished wizard resumes past that question. Removed when setup
+/// completes.
+pub const PURPOSE_FILE: &str = ".setup-purpose";
+
+/// The purpose kept in `base` ([`PURPOSE_FILE`]), if it is one.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn stored_purpose(base: &std::path::Path) -> Option<&'static str> {
+    match std::fs::read_to_string(base.join(PURPOSE_FILE))
+        .ok()?
+        .trim()
+    {
+        "simple" => Some("simple"),
+        "host" => Some("host"),
+        _ => None,
+    }
+}
+
+/// The library the wizard was pointed at before it got that far (`{"where": kind}`,
+/// and for a folder `"path"`: what was typed), kept in the storage folder while setup
+/// is owed so a wizard quit before connecting it offers it again. Never a password,
+/// address or token. Removed when setup completes.
+pub const DRAFT_FILE: &str = ".setup-draft";
+
+/// The library kinds the wizard offers.
+const DRAFT_KINDS: [&str; 6] = ["local", "folder", "gdrive", "onedrive", "mega", "webdav"];
+
+/// What a draft may hold, from what the page sent: its kind, and a folder's path
+/// (trimmed, at most 4096 characters). None: not a draft.
+pub fn draft_of(v: &Value) -> Option<Value> {
+    let kind = v.get("where")?.as_str()?;
+    if !DRAFT_KINDS.contains(&kind) {
+        return None;
+    }
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| {
+            kind == "folder" && !p.is_empty() && p.chars().count() <= 4096 && !p.contains('\0')
+        });
+    Some(match path {
+        Some(p) => json!({"where": kind, "path": p}),
+        None => json!({"where": kind}),
+    })
+}
+
+/// The draft kept in `base` ([`DRAFT_FILE`]), if any.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn stored_draft(base: &std::path::Path) -> Option<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(base.join(DRAFT_FILE)).ok()?).ok()?;
+    draft_of(&v)
+}
+
+/// Keep (`Some`) or forget (`None`) the draft.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn store_draft(base: &std::path::Path, draft: Option<&Value>) -> std::io::Result<()> {
+    let path = base.join(DRAFT_FILE);
+    match draft {
+        Some(d) => {
+            std::fs::create_dir_all(base)?;
+            std::fs::write(path, d.to_string())
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Keep (`Some`) or forget (`None`) what the setup is for.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn store_purpose(base: &std::path::Path, purpose: Option<&str>) -> std::io::Result<()> {
+    let path = base.join(PURPOSE_FILE);
+    match purpose {
+        Some(p) => {
+            std::fs::create_dir_all(base)?;
+            std::fs::write(path, p)
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
 
 /// Code attempts a client address may make at once; one more every [`REFILL`]
 /// (5 a minute). Self-healing: an address that waits gets its tries back.
@@ -78,6 +176,207 @@ const CODE_LEN: usize = 10;
 pub const REMOTE_NEEDS_CODE: &str = "Setup from another computer needs the one-time setup code: open /setup in a browser and enter the code printed in the server log at startup (see the server log for the setup code)";
 const NO_CODE_YET: &str =
     "No setup code is active: restart the server and see its log for the setup code";
+
+/// What the process environment fixes for the setup.
+#[derive(Clone, Default)]
+pub struct SetupEnv {
+    /// What sets `server.host` at every start (`MOKURO_HOST`, `MOKURO_SERVER_HOST` or
+    /// `--host`): the simple setup cannot move the listener to this computer then.
+    pub listen_pinned_by: Option<String>,
+    /// `MOKURO_ADMIN_PASSWORD`: the admin password itself, given when the container was
+    /// made (a blank value counts as unset).
+    pub admin_password: Option<String>,
+    /// `MOKURO_ADMIN_PASSWORD_FILE`: a file holding the admin password (a Docker
+    /// secret), given when the container was made.
+    pub admin_password_file: Option<std::path::PathBuf>,
+}
+
+/// Never prints the password.
+impl std::fmt::Debug for SetupEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupEnv")
+            .field("listen_pinned_by", &self.listen_pinned_by)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("admin_password_file", &self.admin_password_file)
+            .finish()
+    }
+}
+
+/// The variable holding the first admin's password.
+pub const ADMIN_PASSWORD_ENV: &str = "MOKURO_ADMIN_PASSWORD";
+/// The variable naming a file that holds it.
+pub const ADMIN_PASSWORD_FILE_ENV: &str = "MOKURO_ADMIN_PASSWORD_FILE";
+
+/// [`ADMIN_PASSWORD_ENV`]'s value, once [`take_admin_password_env`] took it.
+static TAKEN_ADMIN_PASSWORD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Take [`ADMIN_PASSWORD_ENV`] out of the process environment, keeping its value for
+/// [`SetupEnv::from_process`]: nothing this process starts (the OCR worker, a tunnel,
+/// a processor, the restart's new process) inherits it. A restart before the setup is
+/// finished therefore forgets it: the setup page then asks for the password (the
+/// `_FILE` form survives restarts).
+///
+/// # Safety
+/// Only while the process has one thread (from `main`), as changing the environment
+/// needs.
+pub unsafe fn take_admin_password_env() {
+    let value = std::env::var(ADMIN_PASSWORD_ENV).ok();
+    if value.is_some() {
+        // SAFETY: the caller's: one thread, nothing reads the environment meanwhile.
+        unsafe { std::env::remove_var(ADMIN_PASSWORD_ENV) };
+    }
+    let _ = TAKEN_ADMIN_PASSWORD.set(value);
+}
+
+/// The most of a password file read (a password is short; a large file is a mistake).
+const ADMIN_PASSWORD_FILE_MAX: u64 = 4096;
+
+impl SetupEnv {
+    /// This process's: the listen address's pin ([`super::local::listen_pinned_by`]),
+    /// [`ADMIN_PASSWORD_ENV`] and [`ADMIN_PASSWORD_FILE_ENV`].
+    pub fn from_process() -> SetupEnv {
+        SetupEnv {
+            listen_pinned_by: super::local::listen_pinned_by(),
+            admin_password: match TAKEN_ADMIN_PASSWORD.get() {
+                Some(taken) => taken.clone(),
+                // Not taken (a server embedded without the binary's `main`).
+                None => std::env::var(ADMIN_PASSWORD_ENV).ok(),
+            }
+            .filter(|v| !v.trim().is_empty()),
+            admin_password_file: std::env::var_os(ADMIN_PASSWORD_FILE_ENV)
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from),
+        }
+    }
+
+    /// The variable the admin password comes from, as `MOKURO_SECRETS_KEY` and its
+    /// `_FILE` twin resolve: the value itself (preferred), else the file. None: neither
+    /// is set, or both are blank.
+    fn admin_preset(&self) -> Option<&'static str> {
+        if self
+            .admin_password
+            .as_ref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            Some(ADMIN_PASSWORD_ENV)
+        } else if self
+            .admin_password_file
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            Some(ADMIN_PASSWORD_FILE_ENV)
+        } else {
+            None
+        }
+    }
+
+    /// The admin password given at the container's creation ([`Self::admin_preset`]),
+    /// checked like any password. A file is read whole (at most 4 KiB): a UTF-8 BOM and
+    /// the line end (`\n` or `\r\n`) go, every other character stays, spaces included;
+    /// a second line is refused. None: none was given. An error names the variable and
+    /// the reason, never the value.
+    fn admin_password(&self) -> Option<Result<String, String>> {
+        let checked = |password: String, from: String| match validate_password(&password) {
+            Some(msg) => Err(format!("{from}: {msg}")),
+            None => Ok(password),
+        };
+        match self.admin_preset()? {
+            ADMIN_PASSWORD_ENV => {
+                let password = self.admin_password.clone().unwrap_or_default();
+                Some(checked(password, ADMIN_PASSWORD_ENV.to_string()))
+            }
+            _ => {
+                let path = self.admin_password_file.as_ref()?;
+                let from = format!("{ADMIN_PASSWORD_FILE_ENV} {}", path.display());
+                Some(
+                    read_password_file(path)
+                        .map_err(|e| format!("{from}: {e}"))
+                        .and_then(|p| checked(p, from)),
+                )
+            }
+        }
+    }
+}
+
+/// The password in `path` ([`SetupEnv::admin_password`]'s rules); the error is the
+/// reason only.
+// unmounted: a secret file the container names (like MOKURO_SECRETS_KEY_FILE).
+#[allow(clippy::disallowed_methods)]
+fn read_password_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(ADMIN_PASSWORD_FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > ADMIN_PASSWORD_FILE_MAX {
+        return Err("the password file is larger than 4 KiB".into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "the password file is not UTF-8")?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if text.trim().is_empty() {
+        return Err("the password file is empty".into());
+    }
+    if text.contains(['\n', '\r']) {
+        return Err("the password file holds more than one line".into());
+    }
+    Ok(text.to_string())
+}
+
+/// What the wizard's first step chose: OCR for a Mokuro Reader library (the simple
+/// setup), or a library hosted for readers (the full wizard; also what a request
+/// naming no purpose gets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Simple,
+    Host,
+}
+
+/// Why the simple setup asks for an admin password on this request (Ok: it needs none:
+/// it may make the passwordless admin and move the listener to this computer).
+fn simple_access(d: &AccountsDeps, client: &Client, headers: &HeaderMap) -> Result<(), String> {
+    if let Some(from) = d.setup_env.admin_preset() {
+        return Err(format!(
+            "The admin password was given when this Bunko was made ({from})."
+        ));
+    }
+    if !here(client, headers) {
+        return Err(
+            "This page is open on another computer, so the admin page needs a password.".into(),
+        );
+    }
+    let c = d.core.config.read();
+    if let Some(by) = &d.setup_env.listen_pinned_by
+        && !super::local::loopback_host(&c.server.host)
+    {
+        let host = match c.server.host.trim() {
+            "" => "every address",
+            h => h,
+        };
+        return Err(format!(
+            "{by} makes Bunko listen on {host} at every start: other computers can reach it, so the admin page needs a password."
+        ));
+    }
+    if env_pin("MOKURO_REGISTRATION_MODE").is_some() && c.registration.mode != "disabled" {
+        return Err(format!(
+            "MOKURO_REGISTRATION_MODE lets people register here ({}), so the admin page needs a password.",
+            c.registration.mode
+        ));
+    }
+    if env_pin("MOKURO_SERVE_READERS").is_some() && c.server.serve_readers {
+        return Err(
+            "MOKURO_SERVE_READERS serves readers here, so the admin page needs a password.".into(),
+        );
+    }
+    Ok(())
+}
 
 /// First-run state, shared by every clone of the deps.
 #[derive(Clone, Default)]
@@ -173,7 +472,7 @@ impl Limiter {
 /// The limiter's key for a client: its address as resolved (the socket peer, or what a
 /// trusted proxy says), never a raw header a stranger chose; an IPv6 address by its /64
 /// (one host's share of addresses).
-fn limit_key(client: &Client) -> String {
+pub(super) fn limit_key(client: &Client) -> String {
     let ip = client.ip.parse::<std::net::IpAddr>().unwrap_or(client.peer);
     match ip {
         std::net::IpAddr::V6(v6) => {
@@ -210,7 +509,7 @@ impl SetupFlag {
     /// Make a new setup code (replacing any earlier one) and return it for display
     /// (`XXXXX-XXXXX`). Called once at startup while no admin exists.
     pub fn issue_code(&self) -> String {
-        use rand::RngCore as _;
+        use rand::Rng as _;
         let mut bytes = [0u8; CODE_LEN];
         rand::rng().fill_bytes(&mut bytes);
         let code: String = bytes
@@ -226,7 +525,7 @@ impl SetupFlag {
         self.0.code.lock().is_some()
     }
 
-    fn mark_complete(&self) {
+    pub(crate) fn mark_complete(&self) {
         self.0.complete.store(true, Ordering::Release);
         *self.0.code.lock() = None;
         self.0.sessions.lock().clear();
@@ -263,7 +562,7 @@ impl SetupFlag {
     /// Start a session (after a right code): its id, for the cookie.
     fn new_session(&self) -> String {
         use base64::Engine as _;
-        use rand::RngCore as _;
+        use rand::Rng as _;
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
@@ -313,6 +612,8 @@ pub fn normalize_code(input: &str) -> String {
 }
 
 /// Delete the 0.7 betas' `<storage>/.setup-token` (it no longer opens anything).
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
 pub fn remove_legacy_token(layout: &StorageLayout) {
     let path = layout.base.join(LEGACY_TOKEN_FILE);
     match std::fs::remove_file(&path) {
@@ -344,19 +645,20 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// 0.5.2 `_is_local_request`: loopback peer, and a loopback client address if proxy
-/// headers name a different one. An unknown peer (no `ConnectInfo`) is not local.
-fn is_local(client: &Client) -> bool {
-    if !client.peer_known || !client.peer.is_loopback() {
-        return false;
-    }
-    client.ip == client.peer.to_string() || is_loopback(&client.ip)
+use super::local::is_local;
+
+/// The request may run setup without the code: it comes from this machine and names
+/// it. A loopback peer alone does not show the browser is on this machine: the request
+/// must also name this machine (a loopback `Host`) and carry no forwarding headers
+/// ([`super::local::browser_on_this_machine`]). Any other request needs the code.
+fn here(client: &Client, headers: &HeaderMap) -> bool {
+    super::local::browser_on_this_machine(client, headers)
 }
 
-/// May this request run setup: local, a live setup session, or the code in
-/// `X-Setup-Code` (which counts as an attempt).
+/// May this request run setup: from this machine ([`here`]), a live setup session, or
+/// the code in `X-Setup-Code` (which counts as an attempt).
 fn gate_of(deps: &AccountsDeps, client: &Client, parts: &Parts) -> Gate {
-    if is_local(client) {
+    if here(client, &parts.headers) {
         return Gate::Allowed;
     }
     if session_cookie(&parts.headers).is_some_and(|s| deps.setup.session_valid(&s)) {
@@ -374,7 +676,7 @@ fn gate_of(deps: &AccountsDeps, client: &Client, parts: &Parts) -> Gate {
 }
 
 /// Blocking `needs_setup`; a DB failure answers 500.
-async fn needs_setup(deps: &AccountsDeps) -> Result<bool, Response> {
+pub(super) async fn needs_setup(deps: &AccountsDeps) -> Result<bool, Response> {
     let (flag, db) = (deps.setup.clone(), deps.db.clone());
     match blocking(move || flag.needs_setup(&db)).await? {
         Ok(v) => Ok(v),
@@ -412,8 +714,13 @@ async fn gate(deps: &AccountsDeps, client: &Client, parts: &Parts) -> Option<Res
 
 pub fn routes() -> Router<AccountsDeps> {
     Router::new()
+        .merge(storage::routes())
+        .merge(processor::routes())
+        .merge(ocr::routes())
         .route("/setup/api/status", get(status))
         .route("/setup/api/options", get(options))
+        .route("/setup/api/purpose", post(purpose_set))
+        .route("/setup/api/draft", post(draft_set))
         .route("/setup/api/complete", post(complete))
         .route("/setup/code", post(code))
         .route("/setup", get(index))
@@ -448,6 +755,17 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
         Gate::Allowed => {}
         g => return refusal(g),
     }
+    // The desktop app's own window (`admin.in_app`): its owner needs no account.
+    let simple = if client.in_app {
+        Ok(())
+    } else {
+        simple_access(&d, &client, &parts.headers)
+    };
+    // What this setup is for, read off the async workers (a file in the storage folder).
+    let base = d.core.config.read().storage.base_path.clone();
+    let (stored, draft) = blocking(move || (stored_purpose(&base), stored_draft(&base)))
+        .await
+        .unwrap_or((None, None));
     let machine = d.machine.clone();
     let ocr = match machine {
         Some(m) => blocking(move || m.setup_options())
@@ -455,9 +773,20 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
             .unwrap_or(Value::Null),
         None => Value::Null,
     };
-    let (registration, ssl) = {
+    let (registration, ssl, serve_readers, library) = {
         let c = d.core.config.read();
-        (c.registration.mode.clone(), c.ssl.enabled)
+        (
+            c.registration.mode.clone(),
+            c.ssl.enabled,
+            c.server.serve_readers,
+            json!({
+                "backend": c.storage.library.backend.as_str(),
+                "folder": c.storage.library.folder,
+                // Local folder: the library folder on file.
+                "path": c.storage.library.path,
+                "local_folder": c.storage.layout().with_cloud_library(false).library(),
+            }),
+        )
     };
     json_response(
         200,
@@ -465,12 +794,114 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
             "ocr": ocr,
             // Certificate files can be named from this machine only.
             "local": is_local(&client),
+            // A browser on this computer (`local`, naming this machine, unproxied, no
+            // other origin): what Browse…, the folder's wording and a sign-in that
+            // comes back to this machine go by, as the folder and sign-in routes do.
+            "this_computer": super::local::browser_on_this_machine(&client, &parts.headers),
+            // The server listens on this computer only: with no readers, the admin
+            // password is optional.
+            "local_only": super::local::local_only(&d.core),
+            // The simple setup (OCR for a Mokuro Reader library): a build with OCR on
+            // this machine offers it; from this computer it needs no password (the
+            // listener moves to this computer), otherwise why it asks for one.
+            "simple": {
+                "offered": d.machine.is_some(),
+                "passwordless": simple.is_ok(),
+                "password_reason": simple.err(),
+            },
+            // The admin password was given at the container's creation: the wizard
+            // asks for none (nor in the desktop app's simple setup, which makes no
+            // account).
+            "admin_preset": d.setup_env.admin_preset().is_some() && !client.in_app,
+            // Shown in the desktop app's own window (`admin.in_app`): the simple setup
+            // makes no admin account (its pages stay the app's), and hosting readers
+            // opens the network port with an admin account that has a password.
+            "in_app": client.in_app,
             "pinned": {
                 "registration": env_pin("MOKURO_REGISTRATION_MODE").map(|_| registration),
                 "ssl": env_pin("MOKURO_SSL_ENABLED").map(|_| ssl),
+                "serve_readers": env_pin("MOKURO_SERVE_READERS").map(|_| serve_readers),
+                "backend": env_pin("MOKURO_LIBRARY_BACKEND"),
+                "path": env_pin("MOKURO_LIBRARY_PATH"),
             },
+            // The storage step (0.8): where the library lives now.
+            "library": library,
+            // What this setup is for, as chosen before (the desktop app's first screen,
+            // or the wizard's first step): the wizard resumes past that question.
+            "purpose": stored,
+            // The library chosen before the wizard was quit (kind, a folder's path).
+            "draft": draft,
         }),
     )
+}
+
+/// `POST /setup/api/purpose {purpose: "simple" | "host" | null}`: keep what this setup
+/// is for (the wizard's own first step), or forget it ("Change what this Bunko is
+/// for"). Only while setup is needed, behind the setup gate, JSON only.
+async fn purpose_set(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    parts: Parts,
+    body: Body,
+) -> Response {
+    match needs_setup(&d).await {
+        Err(resp) => return resp,
+        Ok(false) => return json_error(410, "Setup already completed"),
+        Ok(true) => {}
+    }
+    match gate_of(&d, &client, &parts) {
+        Gate::Allowed => {}
+        g => return refusal(g),
+    }
+    let body = match storage::json_body(&parts, body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let purpose = match body.get("purpose") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if p == "simple" || p == "host" => Some(p.clone()),
+        Some(_) => return json_error(400, "purpose: simple, host or null"),
+    };
+    let base = d.core.config.read().storage.base_path.clone();
+    let p2 = purpose.clone();
+    match blocking(move || store_purpose(&base, p2.as_deref())).await {
+        Ok(Ok(())) => json_response(200, json!({"purpose": purpose})),
+        Ok(Err(e)) => json_error(500, &format!("could not keep the purpose: {e}")),
+        Err(r) => r,
+    }
+}
+
+/// `POST /setup/api/draft {where, path?}`: keep the library the wizard is pointed at
+/// ([`DRAFT_FILE`]). Only while setup is needed, behind the setup gate, JSON only.
+async fn draft_set(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    parts: Parts,
+    body: Body,
+) -> Response {
+    match needs_setup(&d).await {
+        Err(resp) => return resp,
+        Ok(false) => return json_error(410, "Setup already completed"),
+        Ok(true) => {}
+    }
+    match gate_of(&d, &client, &parts) {
+        Gate::Allowed => {}
+        g => return refusal(g),
+    }
+    let body = match storage::json_body(&parts, body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Some(draft) = draft_of(&Value::Object(body)) else {
+        return json_error(400, "where: one of the library kinds");
+    };
+    let base = d.core.config.read().storage.base_path.clone();
+    let kept = draft.clone();
+    match blocking(move || store_draft(&base, Some(&kept))).await {
+        Ok(Ok(())) => json_response(200, json!({"draft": draft})),
+        Ok(Err(e)) => json_error(500, &format!("could not keep the choice: {e}")),
+        Err(r) => r,
+    }
 }
 
 /// The value of a `MOKURO_*` variable that sets a key at every start (None: unset).
@@ -518,12 +949,20 @@ async fn file(
 
 /// `POST /setup/code` (a form: `code=XXXXX-XXXXX`): a right code earns a setup session
 /// and goes on to the wizard.
-async fn code(State(d): State<AccountsDeps>, client: Client, body: Body) -> Response {
+async fn code(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let to_setup = || {
         let mut r = Response::new(Body::empty());
         *r.status_mut() = StatusCode::SEE_OTHER;
-        r.headers_mut()
-            .insert(header::LOCATION, HeaderValue::from_static("/setup"));
+        // Relative to `/setup/code`: stays under a sub-path mount.
+        let to = crate::http::base_href::relative_to_root("/setup/code", "setup");
+        if let Ok(v) = HeaderValue::from_str(&to) {
+            r.headers_mut().insert(header::LOCATION, v);
+        }
         r
     };
     match needs_setup(&d).await {
@@ -531,11 +970,18 @@ async fn code(State(d): State<AccountsDeps>, client: Client, body: Body) -> Resp
         Ok(false) => return to_setup(),
         Ok(true) => {}
     }
-    if is_local(&client) {
+    if here(&client, &headers) {
         return to_setup();
     }
     let bytes = match axum::body::to_bytes(body, 4096).await {
         Ok(b) => b,
+        Err(e) if bunko_core::BodyStalled::caused(&e) => {
+            return code_page(
+                StatusCode::REQUEST_TIMEOUT,
+                Some("The setup code did not arrive. Enter it again.".into()),
+                d.setup.has_code(),
+            );
+        }
         Err(_) => return code_page(StatusCode::PAYLOAD_TOO_LARGE, None, d.setup.has_code()),
     };
     let presented = form_value(&bytes, "code").unwrap_or_default();
@@ -556,7 +1002,7 @@ async fn code(State(d): State<AccountsDeps>, client: Client, body: Body) -> Resp
                 ""
             };
             let cookie = format!(
-                "{SESSION_COOKIE}={id}; Path=/setup; Max-Age={}; HttpOnly; SameSite=Strict{secure}",
+                "{SESSION_COOKIE}={id}; Max-Age={}; HttpOnly; SameSite=Strict{secure}",
                 SESSION_TTL.as_secs()
             );
             let mut r = to_setup();
@@ -612,8 +1058,8 @@ fn code_page(status: StatusCode, message: Option<String>, has_code: bool) -> Res
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Setup code - Mokuro Bunko</title>
-    <link rel="stylesheet" href="/_static/shared.css">
-    <link rel="stylesheet" href="/setup/setup.css">
+    <link rel="stylesheet" href="_static/shared.css">
+    <link rel="stylesheet" href="setup/setup.css">
 </head>
 <body>
     <div class="setup-container">
@@ -622,7 +1068,7 @@ fn code_page(status: StatusCode, message: Option<String>, has_code: bool) -> Res
             <p class="setup-description">To create the admin account from another computer, enter the one-time setup code.
             It is in the server log, printed at startup in a line beginning <code>First run:</code>
             (for Docker: <code>docker logs &lt;container&gt;</code>; on Unraid: the container's log).</p>
-            <form method="post" action="/setup/code" autocomplete="off">
+            <form method="post" action="setup/code" autocomplete="off">
                 <div class="form-group">
                     <label for="setup-code" class="form-label">Setup code</label>
                     <input type="text" id="setup-code" name="code" class="form-input" required autofocus
@@ -683,6 +1129,7 @@ async fn complete(
     let data = match read_body(&parts.headers, body).await {
         JsonBody::Empty => return json_error(400, "Empty body"),
         JsonBody::TooLarge => return json_error(413, "Request body too large"),
+        JsonBody::Stalled => return body_stalled(),
         // Non-object JSON (a 500 in 0.5.2) is refused like bad JSON.
         JsonBody::Bytes(b) => match super::util::parse_object(&b) {
             Some(m) => m,
@@ -695,56 +1142,290 @@ async fn complete(
         Some(Value::Object(m)) => m,
         Some(_) => return json_error(400, "Invalid JSON"),
     };
+    let purpose = match data.get("purpose") {
+        None | Some(Value::Null) => Purpose::Host,
+        Some(Value::String(p)) if p == "host" => Purpose::Host,
+        Some(Value::String(p)) if p == "simple" => Purpose::Simple,
+        Some(_) => return json_error(400, "purpose: simple or host"),
+    };
     // The other answers are checked before anything is written: a mistake in them
     // must not leave an admin behind with the rest of the setup undone.
-    let plan = match SetupPlan::parse(&data, d.machine.is_some(), is_local(&client)) {
+    let mut plan = match SetupPlan::parse(&data, d.machine.is_some(), is_local(&client)) {
         Ok(p) => p,
         Err(msg) => return json_error(400, &msg),
     };
-    let username = strip(admin.get("username").and_then(Value::as_str).unwrap_or("")).to_string();
-    let password = admin
-        .get("password")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if let Some(msg) = validate_username(&username) {
-        return json_error(400, msg);
-    }
-    if let Some(msg) = validate_password(&password) {
-        return json_error(400, msg);
-    }
-    let db = d.db.clone();
-    match blocking(move || {
-        db.create_user(&username, &password, Role::Admin, UserStatus::Active, "")
-    })
-    .await
+    if purpose == Purpose::Simple
+        && let Err(msg) = plan.simple(&data, d.machine.is_some())
     {
-        Ok(Ok(_)) => {}
-        Ok(Err(e @ (DbError::Invalid(_) | DbError::Conflict(_)))) => {
-            return json_error(409, &e.to_string());
-        }
-        Ok(Err(e)) => return db_failed("setup admin", &e),
-        Err(resp) => return resp,
+        return json_error(400, &msg);
     }
-    // The admin exists: the code and the sessions end now.
-    d.setup.mark_complete();
-    let mode = data
-        .get("registration")
-        .and_then(|r| r.get("mode"))
-        .and_then(Value::as_str);
-    let applied = {
+    // The hosting wizard (it names its purpose) answers its questions: whether readers
+    // connect and who may join when they do. A request that skipped them is refused:
+    // the page is not the guard. A request naming no purpose (a script) keeps the old
+    // defaults.
+    if data.get("purpose").and_then(Value::as_str) == Some("host")
+        && let Err(msg) = host_answers(&data, &plan)
+    {
+        return json_error(400, &msg);
+    }
+    // The simple setup in the desktop app's own window (`admin.in_app`, InApp): no admin
+    // account at all (the app's owner is its admin), nothing moves, and the network
+    // port stays closed. Hosting from there makes an admin with a password.
+    let app_simple = client.in_app && purpose == Purpose::Simple;
+    if app_simple
+        && env_pin("MOKURO_SERVE_READERS").is_some()
+        && d.core.config.read().server.serve_readers
+    {
+        return json_error(
+            400,
+            "MOKURO_SERVE_READERS serves readers here, so this Bunko needs an admin account: host a library instead",
+        );
+    }
+    // An admin password given when the container was made: the account `admin` gets it.
+    let preset = match d.setup_env.admin_password() {
+        _ if app_simple => None,
+        None => None,
+        Some(Ok(p)) => Some(p),
+        Some(Err(msg)) => return json_error(400, &msg),
+    };
+    let (username, password) = match preset {
+        Some(p) => ("admin".to_string(), p),
+        None => (
+            strip(admin.get("username").and_then(Value::as_str).unwrap_or("")).to_string(),
+            admin
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+    };
+    if !app_simple && let Some(msg) = validate_username(&username) {
+        return json_error(400, msg);
+    }
+    // Readers as the next start will have them (MOKURO_SERVE_READERS beats the answer).
+    let readers = {
+        let c = d.core.config.read();
+        match plan.readers {
+            Some((r, _)) if env_pin("MOKURO_SERVE_READERS").is_none() => r,
+            _ => c.server.serve_readers,
+        }
+    };
+    // What the next start has if this setup cannot save: the file as it is, with the
+    // environment's variables (None: it cannot be read). The running configuration may
+    // hold the answers of an attempt whose browser went away.
+    let on_file = match d.core.config_path.clone() {
+        Some(path) => blocking(move || bunko_core::config::load_config(Some(&path)))
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => Some(d.core.config.read().clone()),
+    };
+    let kept = |same: &dyn Fn(&bunko_core::Config) -> bool| on_file.as_ref().is_some_and(same);
+    // The simple setup from this computer: the server listens on this computer only
+    // from its restart (None: it already does, or it stays as it is).
+    let local_host = |c: &bunko_core::Config| super::local::loopback_host(&c.server.host);
+    let listen = (purpose == Purpose::Simple
+        && !client.in_app
+        && simple_access(&d, &client, &parts.headers).is_ok()
+        && !(local_host(&d.core.config.read())
+            && (d.setup_env.listen_pinned_by.is_some() || kept(&local_host))))
+    .then(|| super::local::loopback_for(&parts.headers));
+    // The simple setup: nobody registers.
+    let mode = match purpose {
+        Purpose::Simple => Some("disabled"),
+        Purpose::Host => data
+            .get("registration")
+            .and_then(|r| r.get("mode"))
+            .and_then(Value::as_str),
+    }
+    .filter(|m| VALID_MODES.contains(m));
+    // Closed to others once this setup is applied (`super::local::closed_to_others`):
+    // the passwordless admin's sign-in rule, so that none is made who could never sign
+    // in. MOKURO_REGISTRATION_MODE beats the answer at the next start.
+    let closed_after = {
+        let c = d.core.config.read();
+        let mode_after = match mode {
+            Some(m) if env_pin("MOKURO_REGISTRATION_MODE").is_none() => m,
+            _ => c.registration.mode.as_str(),
+        };
+        let tunnel = d.core.tunnel_up.read().clone();
+        !readers
+            && mode_after == "disabled"
+            && plan.dyndns.is_none()
+            && !c.dyndns.enabled
+            && !tunnel.is_some_and(|up| up())
+    };
+    // A server only this computer reaches (now, or from the restart this setup asks
+    // for) and closed to others, may have an admin with no password, made by a request
+    // from this computer that names it ([`here`]): it signs in the same way only, and
+    // only once the listener is on this computer (`super::local`).
+    // Never through the desktop app's window: it makes no account without a password.
+    let passwordless = password.is_empty()
+        && !client.in_app
+        && closed_after
+        && here(&client, &parts.headers)
+        && (listen.is_some() || super::local::local_only(&d.core));
+    if !passwordless
+        && !app_simple
+        && let Some(msg) = validate_password(&password)
+    {
+        return json_error(400, msg);
+    }
+    let admin_name = username.clone();
+    // The answers are applied and saved before the admin is made: a listen address
+    // that could not be saved would leave an admin without a password whose sign-in
+    // waits for a restart onto it that never comes. Undone if the admin cannot be made.
+    let before = d.core.config.read().clone();
+    // Hosting readers from the desktop app's window: the network port opens with the
+    // admin (bound first, so that a port another program holds changes nothing).
+    let open_port = client.in_app && readers && d.core.app_interface();
+    let listener = if open_port {
+        match d.core.bind_network().await {
+            Ok(l) => l,
+            Err(e) => {
+                let port = before.server.port;
+                return json_error(
+                    409,
+                    &format!(
+                        "Bunko could not open its network port {port} for readers ({e}): free the port, or set another server.port in its config.yaml and restart Bunko"
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let mut applied = {
         let mut c = d.core.config.write();
-        if let Some(mode) = mode.filter(|m| VALID_MODES.contains(m)) {
+        if let Some(mode) = mode {
             c.registration.mode = mode.to_string();
+        }
+        if let Some(host) = listen {
+            c.server.host = host.to_string();
+        }
+        if app_simple {
+            c.admin.in_app = true;
+        }
+        if let Some((serve, link)) = plan.readers {
+            if env_pin("MOKURO_SERVE_READERS").is_none() {
+                c.server.serve_readers = serve;
+            }
+            if serve && link && c.is_cloud_library() {
+                c.storage.library.progress_user = Some(admin_name.clone());
+            }
         }
         plan.apply(&mut c)
     };
-    let core = d.core.clone();
-    let saved = blocking(move || core.save_config()).await;
-    // The admin exists either way; 0.5.2 answered 500 here, leaving the wizard stuck on
-    // "Setup already completed" for a retry.
-    if let Ok(Err(e)) = saved {
+    let save = |core: crate::core::Core| async move {
+        match blocking(move || core.save_config()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the save did not finish".to_string()),
+        }
+    };
+    let undo = |before: bunko_core::Config| {
+        let core = d.core.clone();
+        async move {
+            *core.config.write() = before;
+            let _ = blocking(move || core.save_config()).await;
+        }
+    };
+    if let Err(e) = save(d.core.clone()).await {
+        // Answers the next start would not have. An answer the environment gives is kept
+        // whatever the file says.
+        let mode_lost = mode.is_some_and(|m| !kept(&|c| c.registration.mode == m))
+            && env_pin("MOKURO_REGISTRATION_MODE").is_none();
+        let readers_lost = !kept(&|c| c.server.serve_readers == readers);
+        let others_lost = listen.is_some() || app_simple || applied.ssl || applied.dyndns;
+        if mode_lost || readers_lost || others_lost {
+            *d.core.config.write() = before;
+            warn!("setup: could not save the config: {e}");
+            // A variable does for the file where it gives the only answer not kept.
+            let instead = match (mode_lost, readers_lost) {
+                _ if others_lost => "",
+                (true, false) => ", or set MOKURO_REGISTRATION_MODE,",
+                (false, true) => ", or set MOKURO_SERVE_READERS,",
+                _ => ", or set MOKURO_REGISTRATION_MODE and MOKURO_SERVE_READERS,",
+            };
+            return json_error(
+                500,
+                &format!(
+                    "Setup could not save the configuration ({e}): nothing was set up. Make the config file and its folder writable{instead} and finish setup again."
+                ),
+            );
+        }
+        // Otherwise the setup goes on without the file (0.5.2 answered 500 here, leaving
+        // the wizard stuck on "Setup already completed" for a retry).
+        let running = d.core.config.read().clone();
+        if !kept(&|c| {
+            c.ocr.local_processing == running.ocr.local_processing
+                && c.ocr.backend == running.ocr.backend
+                && c.cors.allowed_origins == running.cors.allowed_origins
+        }) {
+            applied.notes.push(
+                "Bunko could not save its config file: your OCR and website answers last until its next start. Make the config file and its folder writable, then set them again in the admin panel.".into(),
+            );
+        }
         warn!("setup: could not save the config: {e}");
+    }
+    let db = d.db.clone();
+    let made = blocking(move || {
+        if app_simple {
+            Ok(0)
+        } else if passwordless {
+            db.create_user_without_password(&username, Role::Admin, UserStatus::Active, "")
+        } else {
+            db.create_user(&username, &password, Role::Admin, UserStatus::Active, "")
+        }
+    })
+    .await;
+    match made {
+        Ok(Ok(_)) => {}
+        Ok(Err(e @ (DbError::Invalid(_) | DbError::Conflict(_)))) => {
+            undo(before).await;
+            return json_error(409, &e.to_string());
+        }
+        Ok(Err(e)) => {
+            undo(before).await;
+            return db_failed("setup admin", &e);
+        }
+        Err(resp) => {
+            undo(before).await;
+            return resp;
+        }
+    }
+    // The admin exists (or the desktop app's owner is the admin): the code and the
+    // sessions end now, and what the setup was for is no longer needed.
+    d.setup.mark_complete();
+    let base = d.core.config.read().storage.base_path.clone();
+    let _ = blocking(move || {
+        let _ = store_draft(&base, None);
+        store_purpose(&base, None)
+    })
+    .await;
+    if let Some(m) = d.machine.clone() {
+        let _ = blocking(move || m.setup_done()).await;
+    }
+    // Readers from the desktop app's window: the network port opens, and the admin
+    // page is the network port's from now on.
+    let web_admin = open_port.then(|| {
+        d.core.open_network(listener);
+        let c = d.core.config.read();
+        info!("setup: readers connect; the admin page is the network port's");
+        format!("{}{}", crate::admin::web_address(&c), c.admin.path)
+    });
+    // Lite build (no OCR here): an account for the first processor to pair with.
+    let mut processor = Value::Null;
+    if plan.processor {
+        let db = d.db.clone();
+        match blocking(move || create_processor_account(&db)).await {
+            Ok(Ok((name, password))) => {
+                info!("setup: created the processor account '{name}' for the first processor");
+                processor = json!({"username": name, "password": password});
+            }
+            Ok(Err(e)) => warn!("setup: could not create a processor account: {e}"),
+            Err(_) => {}
+        }
     }
     let snapshot = d.core.config.read().clone();
     if applied.dyndns
@@ -762,10 +1443,31 @@ async fn complete(
             .await
             .unwrap_or(Value::Null);
     }
-    // HTTPS starts with the next start: restart now (after this answer goes out).
-    let restarting = applied.ssl && d.restart.is_some();
+    // HTTPS, and a library connected in the wizard (a cloud store opens at start),
+    // start with the next start: restart now (after this answer goes out).
+    let storage_restart = d.storage.as_ref().is_some_and(|s| s.restart_pending());
+    let restarting = (applied.ssl || storage_restart || listen.is_some()) && d.restart.is_some();
+    let mut notes = applied.notes;
+    if let Some(host) = listen {
+        if restarting {
+            info!("setup: the server listens on this computer only ({host}) from its restart");
+        } else {
+            notes.push(
+                "Restart Bunko: it listens on this computer only from its next start.".into(),
+            );
+        }
+    }
     if restarting && let Some(restart) = d.restart.clone() {
-        info!("setup: HTTPS turned on; restarting the server");
+        info!(
+            "setup: {}; restarting the server",
+            if applied.ssl {
+                "HTTPS turned on"
+            } else if storage_restart {
+                "the library was connected"
+            } else {
+                "the listen address changed"
+            }
+        );
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
             restart();
@@ -776,15 +1478,55 @@ async fn complete(
         json!({
             "success": true,
             "message": "Setup completed successfully",
-            "notes": applied.notes,
+            "notes": notes,
+            "purpose": match purpose {
+                Purpose::Simple => "simple",
+                Purpose::Host => "host",
+            },
+            "admin": (!app_simple).then_some(admin_name),
+            "passwordless": passwordless,
+            // The desktop app's window: its pages stay the app's (`web_admin` null), or
+            // moved to the network port with readers (where the admin signs in).
+            "in_app": client.in_app,
+            "web_admin": web_admin,
+            // The address the server listens on from its restart (null: unchanged).
+            "listen": listen,
             "ocr": ocr,
             "restarting": restarting,
+            "storage_restart": storage_restart && restarting,
             "https": applied.ssl,
+            "processor": processor,
         }),
     )
 }
 
 const VALID_MODES: [&str; 4] = ["disabled", "self", "invite", "approval"];
+
+/// The hosting wizard's own answers (see [`complete`]): `library.serve_readers` and,
+/// when readers connect, a registration mode, unless the environment pins them (the
+/// admin account is checked as for any request).
+fn host_answers(data: &serde_json::Map<String, Value>, plan: &SetupPlan) -> Result<(), String> {
+    let readers = match plan.readers {
+        Some((r, _)) => r,
+        None if env_pin("MOKURO_SERVE_READERS").is_some() => true,
+        None => {
+            return Err(
+                "library.serve_readers: say whether readers connect to this Bunko (the Readers step)"
+                    .into(),
+            );
+        }
+    };
+    if readers && env_pin("MOKURO_REGISTRATION_MODE").is_none() {
+        let mode = data
+            .get("registration")
+            .and_then(|r| r.get("mode"))
+            .and_then(Value::as_str);
+        if !mode.is_some_and(|m| VALID_MODES.contains(&m)) {
+            return Err("registration.mode: say who may join (the Who may join step)".into());
+        }
+    }
+    Ok(())
+}
 
 /// The setup's answers beyond the admin account and the registration mode, checked
 /// before anything is written.
@@ -797,6 +1539,11 @@ struct SetupPlan {
     /// OCR on this machine, and the backend it prefers (None: leave it).
     ocr: Option<(bool, Option<String>)>,
     access: String,
+    /// "Do readers connect to this Bunko?" and "link my reading progress to the
+    /// cloud" (None: leave both).
+    readers: Option<(bool, bool)>,
+    /// Lite build: make an account for the first processor ("Connect a processor").
+    processor: bool,
 }
 
 /// What [`SetupPlan::apply`] changed.
@@ -891,7 +1638,10 @@ impl SetupPlan {
             "files" => {
                 let (cert, key) = (text(ssl, "cert_file"), text(ssl, "key_file"));
                 for (label, p) in [("certificate", &cert), ("private key", &key)] {
-                    if p.is_empty() || !std::path::Path::new(p).is_file() {
+                    // unmounted: TLS certificate and key files (config).
+                    #[allow(clippy::disallowed_methods)]
+                    let present = !p.is_empty() && std::path::Path::new(p).is_file();
+                    if !present {
                         return Err(format!(
                             "HTTPS: the {label} file {p} does not exist on the server"
                         ));
@@ -926,7 +1676,51 @@ impl SetupPlan {
             };
             plan.ocr = Some((on, backend));
         }
+        match data.get("library") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(l)) => {
+                let serve = match l.get("serve_readers") {
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err("library.serve_readers: true or false".into()),
+                };
+                let link = l
+                    .get("link_progress")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                plan.readers = Some((serve, link));
+            }
+            Some(_) => return Err("library: an object".into()),
+        }
+        plan.processor = data
+            .get("processor")
+            .and_then(|p| p.get("create"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(plan)
+    }
+
+    /// The simple setup's limits: OCR on this machine, no readers, no remote access, no
+    /// processor account (readers default to off).
+    fn simple(
+        &mut self,
+        data: &serde_json::Map<String, Value>,
+        has_machine: bool,
+    ) -> Result<(), String> {
+        if !has_machine {
+            return Err("The simple setup needs OCR on this machine, which this build does not have: host a library instead".into());
+        }
+        if data.get("remote").is_some_and(|r| !r.is_null()) {
+            return Err("remote: the simple setup sets up no remote access".into());
+        }
+        match self.readers {
+            Some((true, _)) => {
+                return Err("library.serve_readers: the simple setup serves no readers".into());
+            }
+            Some(_) => {}
+            None => self.readers = Some((false, false)),
+        }
+        self.processor = false;
+        Ok(())
     }
 
     fn apply(&self, c: &mut bunko_core::Config) -> Applied {
@@ -970,9 +1764,60 @@ impl SetupPlan {
     }
 }
 
+/// A processor account for the lite build's "Connect a processor" step: `processor`
+/// (or `processor-2`, ...) with a random password, shown once in the wizard.
+fn create_processor_account(db: &Database) -> Result<(String, String), DbError> {
+    use base64::Engine as _;
+    use rand::Rng as _;
+    let mut bytes = [0u8; 18];
+    rand::rng().fill_bytes(&mut bytes);
+    let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    // Usernames are unique ignoring ASCII case (`insert_user`), so a `Processor` account
+    // takes `processor` too: compare folded.
+    let taken: std::collections::HashSet<String> = db
+        .list_users(None)?
+        .into_iter()
+        .map(|u| u.username.to_ascii_lowercase())
+        .collect();
+    let name = std::iter::once("processor".to_string())
+        .chain((2..100).map(|n| format!("processor-{n}")))
+        .find(|n| !taken.contains(n))
+        .unwrap_or_else(|| "processor-x".into());
+    db.create_user(&name, &password, Role::Processor, UserStatus::Active, "")?;
+    Ok((name, password))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is taken whatever its case (usernames are unique ignoring ASCII case), so
+    /// a `Processor` account moves the picker on to `processor-2` instead of failing.
+    #[test]
+    fn the_processor_name_picker_skips_a_case_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("bunko.db")).unwrap();
+        db.create_user(
+            "Processor",
+            "a-long-password-1",
+            Role::Registered,
+            UserStatus::Active,
+            "",
+        )
+        .unwrap();
+        let (name, _) = create_processor_account(&db).unwrap();
+        assert_eq!(name, "processor-2");
+        db.create_user(
+            "PROCESSOR-3",
+            "a-long-password-1",
+            Role::Registered,
+            UserStatus::Active,
+            "",
+        )
+        .unwrap();
+        let (name, _) = create_processor_account(&db).unwrap();
+        assert_eq!(name, "processor-4");
+    }
 
     #[test]
     fn cookie_parsing() {
@@ -1088,6 +1933,8 @@ mod tests {
             peer: "203.0.113.5".parse().unwrap(),
             ip: ip.into(),
             peer_known: true,
+            https: false,
+            in_app: false,
         };
         assert_eq!(limit_key(&c("203.0.113.5")), "203.0.113.5");
         // Not an address (a trusted proxy's odd header): the peer.

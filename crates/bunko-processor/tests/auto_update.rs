@@ -22,7 +22,8 @@ use bunko_update::auto::{InstallFailure, ReleaseInstaller};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::json;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 const OURS: &str = env!("CARGO_PKG_VERSION");
 
@@ -38,6 +39,8 @@ struct Lib {
     /// finds a volume running).
     open_after_failure: bool,
     opened: bool,
+    /// Cancelled: every socket is cut.
+    cut: CancellationToken,
 }
 
 type Shared = Arc<(Mutex<Lib>, Notify)>;
@@ -116,7 +119,11 @@ async fn drive(mut ws: WebSocket, lib: Shared) {
         lib.0.lock().opened = true;
         open(&mut ws).await;
     }
-    while let Some(Ok(message)) = ws.recv().await {
+    let cut = lib.0.lock().cut.clone();
+    while let Some(Ok(message)) = tokio::select! {
+        message = ws.recv() => message,
+        _ = cut.cancelled() => None,
+    } {
         let Message::Text(text) = message else {
             continue;
         };
@@ -171,6 +178,8 @@ async fn drive(mut ws: WebSocket, lib: Shared) {
                     volume_uuid: None,
                     size: None,
                     etag: Some("\"a1\"".into()),
+                    keep_archive: false,
+                    kept_archives: None,
                 })))
                 .await
                 .unwrap(),
@@ -194,6 +203,7 @@ async fn library(version: &str, open_after_failure: bool) -> (String, Shared) {
             errors: Vec::new(),
             open_after_failure,
             opened: false,
+            cut: CancellationToken::new(),
         }),
         Notify::new(),
     ));
@@ -250,6 +260,7 @@ fn options(url: &str, storage: &std::path::Path, auto: bool, page_ms: u64) -> Se
             max_sessions: 1,
             storage: storage.to_path_buf(),
             archive_memory_mb: 0,
+            worker_memory_mb: None,
             auto_update: auto,
         },
         update: Default::default(),
@@ -360,6 +371,81 @@ async fn newer_library_drains_then_updates_after_a_failed_try() {
         log.last().map(String::as_str),
         Some("update_status:restarting")
     );
+}
+
+/// Installs once `go` has a permit, whatever becomes of who asked (as the switch of the
+/// program does): `result` then.
+struct Switching {
+    lib: Shared,
+    go: Arc<Semaphore>,
+    result: Result<String, InstallFailure>,
+}
+
+impl ReleaseInstaller for Switching {
+    fn install(&self, version: String) -> BoxFuture<'static, Result<String, InstallFailure>> {
+        push(&self.lib, format!("install:{version}"));
+        let (go, result, lib) = (self.go.clone(), self.result.clone(), self.lib.clone());
+        let switch = tokio::spawn(async move {
+            go.acquire().await.unwrap().forget();
+            push(&lib, "switched".into());
+            result
+        });
+        Box::pin(async move { switch.await.unwrap() })
+    }
+}
+
+/// The connection drops while an update switches the program. What becomes of the switch
+/// is still heard, before anything is started: the processor restarts into the new
+/// version, once; or, if the switch failed, it connects again and works on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_whose_connection_drops_still_restarts_once() {
+    for works in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, lib) = library("99.0.0", true).await;
+        let mut o = options(&url, dir.path(), true, 5);
+        // (No second try in this test.)
+        o.retry_first = Duration::from_secs(600);
+        let go = Arc::new(Semaphore::new(0));
+        o.installer = Some(Arc::new(Switching {
+            lib: lib.clone(),
+            go: go.clone(),
+            result: if works {
+                Ok("99.0.0".into())
+            } else {
+                Err(InstallFailure::retry("the disk was full"))
+            },
+        }));
+        let shutdown = o.shutdown.clone();
+        let task = tokio::spawn(serve(o));
+        wait_for(&lib, 15, |l| l.log.iter().any(|e| e == "install:99.0.0")).await;
+        lib.0.lock().cut.cancel();
+        // It would have connected again by now, after 0.1 s.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let registered = |l: &Lib| l.log.iter().filter(|e| *e == "register").count();
+        {
+            let l = lib.0.lock();
+            assert_eq!(registered(&l), 1, "{:?}", l.log);
+        }
+        assert!(!task.is_finished());
+        go.add_permits(1);
+        if !works {
+            wait_for(&lib, 15, |l| registered(l) >= 2).await;
+            shutdown.cancel();
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("serve ends")
+            .unwrap();
+        let l = lib.0.lock();
+        if works {
+            assert_eq!(ended, Ok(ServeExit::Updated("99.0.0".into())));
+            assert_eq!(registered(&l), 1, "{:?}", l.log);
+        } else {
+            assert_eq!(ended, Ok(ServeExit::Stopped));
+        }
+        let installs = l.log.iter().filter(|e| *e == "install:99.0.0").count();
+        assert_eq!(installs, 1, "{:?}", l.log);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

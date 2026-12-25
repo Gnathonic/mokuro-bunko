@@ -55,6 +55,28 @@ fn set_value() {
     assert_eq!(v["cors"]["enabled"], false);
 }
 
+/// A budget set to its former default reads as not set: the command says automatic
+/// sizing applies, and the file keeps no value.
+#[test]
+fn setting_a_former_default_says_automatic_sizing_applies() {
+    let env = Env::new();
+    env.write_config("");
+    env.cmd()
+        .args(["config", "set", "storage.library.spool_gb", "4"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("automatic sizing applies"));
+    assert!(env.config_yaml()["storage"]["library"]["spool_gb"].is_null());
+    env.cmd()
+        .args(["config", "set", "storage.library.spool_gb", "5"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Set storage.library.spool_gb = 5\n",
+        ));
+    assert_eq!(env.config_yaml()["storage"]["library"]["spool_gb"], 5);
+}
+
 #[test]
 fn set_creates_missing_file() {
     let env = Env::new();

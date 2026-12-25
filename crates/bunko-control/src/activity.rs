@@ -378,6 +378,8 @@ mod tests {
             volume_uuid: None,
             size: None,
             etag: None,
+            keep_archive: false,
+            kept_archives: None,
         })
     }
 
@@ -464,6 +466,7 @@ mod tests {
         a.event(&Event::Exit {
             sid: "s".into(),
             returncode: Some(0),
+            unfinished: None,
         });
         assert_eq!(a.sessions(), 0);
     }

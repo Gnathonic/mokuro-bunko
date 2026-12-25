@@ -5,7 +5,8 @@
 //!   re-checked on the spot when `update.check` is on; `refresh=1` always checks (the
 //!   page's "Check now"). With checks off and no refresh, nothing is fetched.
 //! * `POST /_admin/api/update/apply` → only when the status says `can_apply`: download,
-//!   verify and install through [`UpdateSource::apply`], answer
+//!   verify and install through [`UpdateSource::apply`] (with the binary's installer,
+//!   new OCR work held meanwhile, as [`UpdateService::try_auto`] holds it), answer
 //!   `{ok, success, version, restarting}`, then call the restart hook.
 //!
 //! * `POST /_admin/api/update/settings` → `{auto, check}`: turn automatic updates
@@ -36,6 +37,9 @@ use tracing::{error, info, warn};
 
 /// Background check period, and the age after which a cached status is re-checked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+/// The refusal of an apply while another update (automatic or manual) is under way.
+/// The panel shows it as that update in progress, not as an error.
+pub const UNDER_WAY: &str = "An update is already being applied";
 /// Delay before the first background check (keeps it off the startup path).
 pub const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
 /// How often a waiting automatic update looks for its quiet moment.
@@ -59,10 +63,68 @@ pub fn check_period() -> (Duration, Duration) {
 
 /// What the automatic update needs to know about the rest of the server.
 pub trait Quiet: Send + Sync + 'static {
-    /// Stop (`true`) or allow again (`false`) new OCR claims on every machine.
-    fn drain(&self, on: bool);
+    /// Stop (`true`) or allow again (`false`) new OCR claims and benchmarks on every
+    /// machine. Asked of the scheduler in the order the calls are made, so the last one
+    /// made is what holds. In force once this returns, unless the scheduler was too
+    /// busy to answer within its 30 s: this returns then, and the change follows when
+    /// the scheduler gets to it (still in order).
+    fn drain(&self, on: bool) -> BoxFuture<'_, ()>;
     /// What a restart would break right now (OCR claims in flight, uploads), or None.
     fn busy(&self) -> BoxFuture<'_, Option<String>>;
+}
+
+/// A manual update under way ([`UpdateService::apply`]). Until it is settled, whatever
+/// ends it (an error, its request dropped because the client went away, a panic) lets
+/// the held OCR work go and then clears `applying`, in that order, once each: an update
+/// asked for after this one cannot have its own hold let go by this one.
+struct Applying {
+    inner: Arc<Inner>,
+    /// What holds new OCR work for it.
+    held: Option<Arc<dyn Quiet>>,
+    settled: bool,
+}
+
+/// Clears `applying` when dropped: after the release of the hold, or if it panics.
+struct ClearApplying(Arc<Inner>);
+
+impl Drop for ClearApplying {
+    fn drop(&mut self) {
+        self.0.applying.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Applying {
+    /// Settle it as a failure: let the held work go, then clear `applying`, in a task
+    /// of its own, so a request dropped meanwhile (the scheduler may take its 30 s to
+    /// answer) stops neither. None: settled already, or nothing to wait for.
+    fn release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if std::mem::replace(&mut self.settled, true) {
+            return None;
+        }
+        let clear = ClearApplying(self.inner.clone());
+        match (self.held.take(), tokio::runtime::Handle::try_current()) {
+            (Some(quiet), Ok(rt)) => Some(rt.spawn(async move {
+                quiet.drain(false).await;
+                drop(clear);
+            })),
+            // Nothing held, or no runtime (the server is going down, and its holds
+            // with it): `clear` clears it now.
+            _ => None,
+        }
+    }
+
+    /// [`Self::release`], and wait for it.
+    async fn let_go(&mut self) {
+        if let Some(task) = self.release() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Applying {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Wired by `serve_router` / the binary: without it `update.auto` only reports.
@@ -315,18 +377,29 @@ impl UpdateService {
     }
 
     /// Install the latest release. `Err((status, message))` when it may not or failed.
+    /// One that worked stays `applying`, its hold on new OCR work kept, for the restart
+    /// that follows; any other end lets both go (see [`Applying`]).
     pub async fn apply(&self) -> Result<(String, String), (u16, String)> {
         if self.inner.applying.swap(true, Ordering::SeqCst) {
-            return Err((409, "An update is already being applied".into()));
+            return Err((409, UNDER_WAY.into()));
         }
-        let result = self.apply_inner().await;
-        if result.is_err() {
-            self.inner.applying.store(false, Ordering::SeqCst);
+        let mut applying = Applying {
+            inner: self.inner.clone(),
+            held: None,
+            settled: false,
+        };
+        let result = self.apply_inner(&mut applying).await;
+        match &result {
+            Ok(_) => applying.settled = true,
+            Err(_) => applying.let_go().await,
         }
         result
     }
 
-    async fn apply_inner(&self) -> Result<(String, String), (u16, String)> {
+    async fn apply_inner(
+        &self,
+        applying: &mut Applying,
+    ) -> Result<(String, String), (u16, String)> {
         let status = self.status(false).await;
         let status = if status.checked_at.is_none() {
             self.check_now().await
@@ -342,16 +415,23 @@ impl UpdateService {
         let from = status.current.clone();
         // With the binary's installer (the release as one unit: binary, backend pack,
         // models), the same way the automatic update does; else the plain updater.
-        let installer = self.inner.auto.lock().as_ref().map(|d| d.installer.clone());
-        let version = match (installer, status.latest.clone()) {
-            (Some(i), Some(latest)) => {
-                let v = i
+        let deps = self.inner.auto.lock().clone();
+        let version = match (deps, status.latest.clone()) {
+            (Some(deps), Some(latest)) => {
+                // New OCR work (benchmarks too) is held first, as the automatic update
+                // holds it: the switch waits for this server's OCR worker to be gone, and
+                // nothing may wake one meanwhile. A failure lets the work go again; an
+                // install that worked keeps it held for the restart that follows.
+                // Held from before it is asked for: a request dropped while the hold is
+                // being taken lets it go after it was taken.
+                applying.held = Some(deps.quiet.clone());
+                deps.quiet.drain(true).await;
+                let v = deps
+                    .installer
                     .install(latest)
                     .await
                     .map_err(|e| (500, format!("The update failed: {e}")))?;
-                if let Some(deps) = self.inner.auto.lock().as_ref() {
-                    Blocked::clear(&deps.storage);
-                }
+                Blocked::clear(&deps.storage);
                 v
             }
             _ => self
@@ -383,8 +463,12 @@ impl UpdateService {
                 };
                 let status = if kicked {
                     me.cached().unwrap_or_else(unchecked_status)
-                } else if me.checks_enabled() || me.auto_enabled() {
-                    me.check_now().await
+                } else if me.checks_enabled() || me.auto_effective() {
+                    // A stop does not wait for a slow answer.
+                    tokio::select! {
+                        _ = child.cancelled() => break,
+                        status = me.check_now() => status,
+                    }
                 } else {
                     wait = period;
                     continue;
@@ -533,11 +617,11 @@ impl UpdateService {
             ),
             Vec::new(),
         );
-        deps.quiet.drain(true);
+        deps.quiet.drain(true).await;
         let mut said = String::new();
         loop {
             if stop.is_cancelled() || !self.auto_enabled() {
-                deps.quiet.drain(false);
+                deps.quiet.drain(false).await;
                 info!("Automatic update to {latest}: called off");
                 self.set_state("available", Some(latest), None, Vec::new());
                 return false;
@@ -593,7 +677,7 @@ impl UpdateService {
                 true
             }
             Err(f) => {
-                deps.quiet.drain(false);
+                deps.quiet.drain(false).await;
                 self.install_failed(latest, &f);
                 false
             }
@@ -711,7 +795,7 @@ pub fn cannot_apply_reason(status: &UpdateStatus) -> String {
 pub(super) mod http {
     use super::UpdateStatus;
     use crate::admin::{
-        AdminState, ApiRequest, blocking, error, not_found, ok, parse_qs, query_one,
+        AdminState, ApiRequest, blocking, json_response, not_found, ok, parse_qs, query_one,
     };
     use axum::response::Response;
     use bunko_db::{AuditDetails, NewAuditEvent};
@@ -721,7 +805,7 @@ pub(super) mod http {
     /// How long the restart waits so the apply response reaches the browser first.
     const RESTART_DELAY: Duration = Duration::from_millis(750);
 
-    fn body(status: &UpdateStatus, updates: &super::UpdateService) -> Value {
+    pub(super) fn body(status: &UpdateStatus, updates: &super::UpdateService) -> Value {
         let mut v = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
         if let Value::Object(m) = &mut v {
             m.insert("checks_enabled".into(), json!(updates.checks_enabled()));
@@ -798,41 +882,61 @@ pub(super) mod http {
         ok(json!({"success": true, "auto": auto, "check": check}))
     }
 
+    /// The body of a refused or failed apply: `{error}`, plus `applying: true` when the
+    /// refusal is an update already under way (the page shows that update's progress).
+    pub(super) fn refusal(msg: &str) -> Value {
+        if msg == super::UNDER_WAY {
+            json!({"error": msg, "applying": true})
+        } else {
+            json!({"error": msg})
+        }
+    }
+
     pub async fn apply(s: &AdminState, req: &ApiRequest) -> Response {
         let Some(updates) = &s.deps.updates else {
             return not_found();
         };
         let (from, version) = match updates.apply().await {
             Ok(v) => v,
-            Err((status, msg)) => return error(status, msg),
+            Err((status, msg)) => {
+                if status == 409 {
+                    tracing::info!("Update from the admin panel refused: {msg}");
+                } else {
+                    tracing::warn!("Update from the admin panel failed: {msg}");
+                }
+                return json_response(status, &refusal(&msg));
+            }
         };
         let db = s.db();
         let actor = req.actor();
         let (f, v) = (from.clone(), version.clone());
-        // An audit failure must not hide that the binary was replaced.
-        if let Ok(Err(e)) = blocking(move || {
-            db.log_audit_event(
-                &NewAuditEvent::new("admin_update_server")
-                    .actor(actor.as_deref())
-                    .target_type("server")
-                    .details(AuditDetails::new().with("from", f).with("to", v)),
-            )
-        })
-        .await
-        {
-            tracing::warn!("could not audit the update: {e}");
-        }
-        let restarting = match &s.deps.restart {
-            Some(restart) => {
-                let restart = restart.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(RESTART_DELAY).await;
-                    restart();
-                });
-                true
+        let restart = s.deps.restart.clone();
+        let restarting = restart.is_some();
+        // The new release is on disk: the audit entry and the restart are the server's
+        // from here, in a task of their own, so a client gone now (the request's future
+        // dropped) still gets both. The answer waits for the audit entry, as before.
+        let (audited, audit_written) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // An audit failure must not hide that the binary was replaced.
+            if let Ok(Err(e)) = blocking(move || {
+                db.log_audit_event(
+                    &NewAuditEvent::new("admin_update_server")
+                        .actor(actor.as_deref())
+                        .target_type("server")
+                        .details(AuditDetails::new().with("from", f).with("to", v)),
+                )
+            })
+            .await
+            {
+                tracing::warn!("could not audit the update: {e}");
             }
-            None => false,
-        };
+            let _ = audited.send(());
+            if let Some(restart) = restart {
+                tokio::time::sleep(RESTART_DELAY).await;
+                restart();
+            }
+        });
+        let _ = audit_written.await;
         ok(
             json!({"ok": true, "success": true, "version": version, "previous": from, "restarting": restarting}),
         )
@@ -926,8 +1030,9 @@ mod tests {
     }
 
     impl Quiet for FakeQuiet {
-        fn drain(&self, on: bool) {
+        fn drain(&self, on: bool) -> BoxFuture<'_, ()> {
             self.log.push(format!("drain {on}"));
+            Box::pin(async {})
         }
         fn busy(&self) -> BoxFuture<'_, Option<String>> {
             let left = self.busy.load(Ordering::SeqCst);
@@ -935,9 +1040,9 @@ mod tests {
                 self.busy.fetch_sub(1, Ordering::SeqCst);
                 self.log.push("busy");
             }
-            Box::pin(
-                async move { (left > 0).then(|| "1 OCR volume(s) in flight (tower)".to_string()) },
-            )
+            Box::pin(async move {
+                (left > 0).then(|| "1 OCR volume(s) in flight (this server)".to_string())
+            })
         }
     }
 
@@ -1032,6 +1137,77 @@ mod tests {
         assert!(svc.is_applying(), "no second attempt while restarting");
     }
 
+    /// While the automatic update waits for running work, the page's status says so
+    /// (`applying`, state `waiting`, what it waits for), and a click on "Update and
+    /// restart" meanwhile is refused as that update under way (`applying: true` in the
+    /// answer, which the page shows as progress), not as a failure. Other refusals say
+    /// only why.
+    #[tokio::test(start_paused = true)]
+    async fn an_apply_during_the_automatic_update_is_refused_as_under_way() {
+        let (svc, log, _d) = service(true, self_managed(), false, usize::MAX);
+        let status = svc.check_now().await;
+        let auto = svc.clone();
+        let waiting = tokio::spawn(async move {
+            auto.try_auto(&status, &CancellationToken::new()).await;
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let status = svc.status(false).await;
+        let body = http::body(&status, &svc);
+        assert_eq!(body["applying"], true);
+        assert_eq!(body["auto_state"]["state"], "waiting");
+        assert_eq!(body["auto_state"]["version"], "99.0.0");
+        assert_eq!(
+            body["auto_state"]["message"],
+            "waiting for 1 OCR volume(s) in flight (this server)"
+        );
+
+        let (code, message) = svc.apply().await.unwrap_err();
+        assert_eq!((code, message.as_str()), (409, UNDER_WAY));
+        assert_eq!(
+            http::refusal(&message),
+            serde_json::json!({"error": UNDER_WAY, "applying": true})
+        );
+        assert!(
+            svc.is_applying(),
+            "the refusal leaves the automatic update be"
+        );
+        assert!(!log.get().iter().any(|l| l.starts_with("install")));
+        waiting.abort();
+
+        let other = "No newer release is available";
+        assert_eq!(
+            http::refusal(other),
+            serde_json::json!({"error": other}),
+            "not under way"
+        );
+    }
+
+    /// "Update now" in the panel holds new OCR work (and benchmarks) before it installs,
+    /// as the automatic update does: the switch must not find an OCR worker woken under
+    /// it. A failed install lets the work go again; one that worked keeps it held for
+    /// the restart that follows.
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_update_holds_new_work_and_lets_it_go_when_it_fails() {
+        let (svc, log, _d) = service(false, self_managed(), true, 0);
+        let (status, message) = svc.apply().await.unwrap_err();
+        assert_eq!(status, 500);
+        assert!(message.contains("the download failed"), "{message}");
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        assert!(!svc.is_applying());
+
+        let (svc, log, _d) = service(false, self_managed(), false, 0);
+        assert_eq!(
+            svc.apply().await.unwrap(),
+            (bunko_core::VERSION.to_string(), "99.0.0".to_string())
+        );
+        assert_eq!(
+            log.get(),
+            ["drain true", "install 99.0.0"],
+            "held until the restart"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failed_install_keeps_running_and_backs_off() {
         let (svc, log, _d) = service(true, self_managed(), true, 0);
@@ -1045,6 +1221,159 @@ mod tests {
         // Not again before the backoff is over, whatever triggers it.
         svc.try_auto(&status, &CancellationToken::new()).await;
         assert_eq!(log.get().len(), 3, "{:?}", log.get());
+    }
+
+    /// An install that never ends, or that panics.
+    struct Stuck {
+        log: Arc<Log>,
+        panics: bool,
+    }
+
+    impl ReleaseInstaller for Stuck {
+        fn install(&self, version: String) -> BoxFuture<'static, Result<String, InstallFailure>> {
+            self.log.push(format!("install {version}"));
+            let panics = self.panics;
+            Box::pin(async move {
+                if panics {
+                    panic!("the installer broke");
+                }
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// A manual update over an installer that never ends (or panics).
+    fn stuck_service(panics: bool) -> (UpdateService, Arc<Log>, tempfile::TempDir) {
+        let (svc, log, dir) = service(false, self_managed(), false, 0);
+        let l = log.clone();
+        svc.set_auto(AutoDeps {
+            installer: Arc::new(Stuck {
+                log: log.clone(),
+                panics,
+            }),
+            quiet: Arc::new(FakeQuiet {
+                log: log.clone(),
+                busy: AtomicUsize::new(0),
+            }),
+            restart: Arc::new(move || l.push("restart")),
+            storage: dir.path().to_path_buf(),
+        });
+        (svc, log, dir)
+    }
+
+    /// A stop does not wait for a check whose answer does not come.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_for_a_check() {
+        #[derive(Default)]
+        struct Silent(std::sync::atomic::AtomicUsize);
+        impl UpdateSource for Silent {
+            fn check(&self) -> BoxFuture<'_, UpdateStatus> {
+                Box::pin(async {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending().await
+                })
+            }
+            fn apply(&self) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let mut config = Config::default();
+        config.update.check = true;
+        let source = Arc::new(Silent::default());
+        let svc = UpdateService::new(source.clone(), Arc::new(RwLock::new(config)));
+        svc.start(CancellationToken::new());
+        tokio::time::sleep(FIRST_CHECK_AFTER * 2).await;
+        assert_eq!(source.0.load(Ordering::SeqCst), 1, "asked, not answered");
+        assert!(
+            svc.inner.checking.try_lock().is_err(),
+            "one check at a time"
+        );
+        tokio::time::timeout(Duration::from_secs(10), svc.stop())
+            .await
+            .expect("the stop waited for the check");
+        assert!(
+            svc.inner.checking.try_lock().is_ok(),
+            "the check is dropped"
+        );
+    }
+
+    /// "Update now" whose request goes away mid-install (the client closed the tab or a
+    /// proxy timed out: the handler's future is dropped), or whose install panics, lets
+    /// the held OCR work go again and can be asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_update_that_never_finishes_lets_the_held_work_go() {
+        let (svc, log, _d) = stuck_service(false);
+        tokio::select! {
+            _ = svc.apply() => panic!("the install never ends"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        assert!(!svc.is_applying(), "it can be asked for again");
+
+        let (svc, log, _d) = stuck_service(true);
+        let applying = svc.clone();
+        let ended = tokio::spawn(async move { applying.apply().await }).await;
+        assert!(ended.unwrap_err().is_panic());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        assert!(!svc.is_applying(), "it can be asked for again");
+    }
+
+    /// A scheduler slow to answer the release of the hold (its `ask` waits up to 30 s).
+    struct SlowQuiet {
+        log: Arc<Log>,
+    }
+
+    impl Quiet for SlowQuiet {
+        fn drain(&self, on: bool) -> BoxFuture<'_, ()> {
+            self.log.push(format!("drain {on}"));
+            Box::pin(async move {
+                if !on {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    self.log.push("let go");
+                }
+            })
+        }
+        fn busy(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+    }
+
+    /// "Update now" whose install fails, its request dropped while the hold is being
+    /// let go (the client went away 5 s in, the scheduler takes 30 s to answer): the
+    /// hold is still let go, once, then `applying` is cleared, and the update can be
+    /// asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_manual_update_dropped_while_letting_go_can_be_asked_for_again() {
+        let (svc, log, dir) = service(false, self_managed(), true, 0);
+        svc.set_auto(AutoDeps {
+            installer: Arc::new(Installer {
+                log: log.clone(),
+                fail: true,
+            }),
+            quiet: Arc::new(SlowQuiet { log: log.clone() }),
+            restart: Arc::new(|| {}),
+            storage: dir.path().to_path_buf(),
+        });
+        tokio::select! {
+            r = svc.apply() => panic!("ended before its release was answered: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            log.get(),
+            ["drain true", "install 99.0.0", "drain false", "let go"],
+            "let go once"
+        );
+        assert!(!svc.is_applying(), "applying is cleared");
+        let (status, message) = svc.apply().await.unwrap_err();
+        assert_eq!(
+            (status, message.contains("the download failed")),
+            (500, true)
+        );
+        assert!(!svc.is_applying());
     }
 
     #[tokio::test(start_paused = true)]

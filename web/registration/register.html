@@ -4,13 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Register - Mokuro Bunko</title>
-    <link rel="stylesheet" href="/_static/shared.css">
-    <link rel="stylesheet" href="/register/styles.css">
+    <link rel="stylesheet" href="_static/shared.css">
+    <link rel="stylesheet" href="register/styles.css">
 </head>
 <body>
     <!-- Header -->
     <header class="mokuro-header">
-        <a href="/" class="mokuro-header__brand">
+        <a href="./" class="mokuro-header__brand">
             <div class="mokuro-header__logo">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="12" cy="12" r="10"/>
@@ -21,9 +21,9 @@
             <span class="mokuro-header__title">Mokuro</span>
         </a>
         <nav class="mokuro-header__nav" id="header-nav" data-current="register">
-            <a href="/" class="btn btn--ghost btn--sm">Home</a>
-            <a href="/catalog" class="btn btn--ghost btn--sm">Catalog</a>
-            <a href="/login" class="btn btn--secondary btn--sm">Login</a>
+            <a href="./" class="btn btn--ghost btn--sm">Home</a>
+            <a href="catalog" class="btn btn--ghost btn--sm">Catalog</a>
+            <a href="login" class="btn btn--secondary btn--sm">Login</a>
         </nav>
     </header>
 
@@ -31,7 +31,7 @@
         <div class="register-card">
             <div class="register-card__header">
                 <h1 class="register-card__title">Create Account</h1>
-                <p class="register-card__subtitle">Join the Mokuro Bunko community</p>
+                <p class="register-card__subtitle">Create an account for this library.</p>
             </div>
 
             <!-- Registration disabled message -->
@@ -43,7 +43,7 @@
             <!-- Pending approval message -->
             <div id="pending-message" class="pending-message">
                 <h2 class="pending-message__title">Registration Submitted</h2>
-                <p class="pending-message__text">Your account is pending approval. You will be notified when an administrator approves your account.</p>
+                <p class="pending-message__text">An admin needs to approve your account before you can sign in.</p>
             </div>
 
             <!-- Success message -->
@@ -120,12 +120,12 @@
             </form>
 
             <p class="login-link">
-                Already have an account? Use your WebDAV client with Basic Auth.
+                Already have an account? <a href="login">Sign in</a>
             </p>
         </div>
     </main>
 
-    <script src="/_static/nav.js"></script>
-    <script src="/register/register.js"></script>
+    <script src="_static/nav.js?v=08-personal"></script>
+    <script src="register/register.js"></script>
 </body>
 </html>

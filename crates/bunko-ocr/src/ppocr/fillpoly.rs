@@ -8,7 +8,7 @@
 const XY_SHIFT: u32 = 16;
 
 #[derive(Clone, Copy, Default)]
-struct PolyEdge {
+pub(crate) struct PolyEdge {
     y0: i64,
     y1: i64,
     x: i64,
@@ -63,13 +63,26 @@ fn draw_line(mask: &mut [u8], w: usize, h: usize, p0: [i64; 2], p1: [i64; 2]) {
 }
 
 /// Fill polygon `pts` into a `w × h` u8 mask with value 1.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn fill_poly(mask: &mut [u8], w: usize, h: usize, pts: &[[i32; 2]]) {
+    let mut edges = Vec::with_capacity(pts.len() + 2);
+    fill_poly_with_scratch(mask, w, h, pts, &mut edges);
+}
+
+/// [`fill_poly`] reusing `edges` across contours to avoid per-contour heap allocations.
+pub(crate) fn fill_poly_with_scratch(
+    mask: &mut [u8],
+    w: usize,
+    h: usize,
+    pts: &[[i32; 2]],
+    edges: &mut Vec<PolyEdge>,
+) {
     let n = pts.len();
     if n == 0 {
         return;
     }
+    edges.clear();
     // CollectPolyEdges
-    let mut edges: Vec<PolyEdge> = Vec::with_capacity(n + 1);
     let mut pt0 = [(pts[n - 1][0] as i64) << XY_SHIFT, pts[n - 1][1] as i64];
     for p in pts {
         let pt1 = [(p[0] as i64) << XY_SHIFT, p[1] as i64];
@@ -98,7 +111,7 @@ pub fn fill_poly(mask: &mut [u8], w: usize, h: usize, pts: &[[i32; 2]]) {
     fill_edge_collection(mask, w, h, edges);
 }
 
-fn fill_edge_collection(mask: &mut [u8], w: usize, h: usize, mut edges: Vec<PolyEdge>) {
+fn fill_edge_collection(mask: &mut [u8], w: usize, h: usize, edges: &mut Vec<PolyEdge>) {
     let total = edges.len();
     if total < 2 {
         return;
@@ -107,7 +120,7 @@ fn fill_edge_collection(mask: &mut [u8], w: usize, h: usize, mut edges: Vec<Poly
     let mut y_min = i64::MAX;
     let mut x_max = i64::MIN;
     let mut x_min = i64::MAX;
-    for e in &edges {
+    for e in edges.iter() {
         let x1 = e.x + (e.y1 - e.y0) * e.dx;
         y_min = y_min.min(e.y0);
         y_max = y_max.max(e.y1);

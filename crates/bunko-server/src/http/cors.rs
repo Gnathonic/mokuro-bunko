@@ -1,6 +1,9 @@
-//! CORS (0.5.2 `middleware/cors.py`). A preflight is any `OPTIONS` carrying `Origin`; it is
-//! answered here with 204 and never reaches the app. `OPTIONS` without `Origin` is an
-//! ordinary request.
+//! CORS (0.5.2 `middleware/cors.py`). A preflight is an `OPTIONS` carrying `Origin` and
+//! `Access-Control-Request-Method`; it is answered here with 204 and never reaches the app.
+//! Any other `OPTIONS` is an ordinary request, `Origin` or not: 0.5.2 answered every
+//! `OPTIONS` with `Origin` here, so a browser's own `OPTIONS` (the reader's write-permission
+//! check and its `X-Mokuro-Put` probe, sent after their preflight) never saw WebDAV's
+//! `Allow` and `DAV`.
 
 use crate::core::Core;
 use axum::body::Body;
@@ -9,8 +12,8 @@ use axum::middleware::Next;
 use axum::response::Response;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 
-pub const EXPOSE_HEADERS: &str = "Content-Length, Content-Type, DAV, ETag, Last-Modified, Location, Lock-Token, \
-WWW-Authenticate, X-Mokuro-Manifest, X-Mokuro-Recheck-After, X-Mokuro-Upload, X-Mokuro-Size, X-Mokuro-Put, \
+pub const EXPOSE_HEADERS: &str = "Allow, Content-Length, Content-Type, DAV, ETag, Last-Modified, Location, Lock-Token, \
+Retry-After, WWW-Authenticate, X-Mokuro-Manifest, X-Mokuro-Recheck-After, X-Mokuro-Upload, X-Mokuro-Size, X-Mokuro-Put, \
 X-Mokuro-Digest-Verified";
 pub const ALLOW_METHODS: &str =
     "GET, HEAD, POST, PUT, DELETE, OPTIONS, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK";
@@ -25,21 +28,31 @@ pub fn is_dav_path(path: &str) -> bool {
 }
 
 pub async fn cors(State(state): State<Core>, req: Request, next: Next) -> Response {
+    // Fast path: without `Origin`, a request is neither a CORS preflight nor receives
+    // CORS response headers, so skip taking the config read lock.
+    let Some(origin_val) = req.headers().get(http::header::ORIGIN) else {
+        return next.run(req).await;
+    };
+    let origin_str = origin_val.to_str().ok();
     let (enabled, allowed, credentials) = {
         let cfg = state.config.read();
-        let origin = req
-            .headers()
-            .get(http::header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let allowed = origin.filter(|o| cfg.cors.is_origin_allowed(o));
-        (cfg.cors.enabled, allowed, cfg.cors.allow_credentials)
+        if !cfg.cors.enabled {
+            (false, None, false)
+        } else {
+            let allowed = origin_str
+                .filter(|o| cfg.cors.is_origin_allowed(o))
+                .map(str::to_string);
+            (true, allowed, cfg.cors.allow_credentials)
+        }
     };
     if !enabled {
         return next.run(req).await;
     }
-    let has_origin = req.headers().contains_key(http::header::ORIGIN);
-    if req.method() == Method::OPTIONS && has_origin {
+    let preflight = req.method() == Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD);
+    if preflight {
         let dav = is_dav_path(req.uri().path());
         let private = req
             .headers()

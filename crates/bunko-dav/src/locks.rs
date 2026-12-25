@@ -11,13 +11,16 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::Rng;
 
 pub const DEFAULT_TIMEOUT_SECS: i64 = 604_800;
-/// Above ~10 years a timeout counts as infinite (WsgiDAV `MAX_FINITE_TIMEOUT_LIMIT`).
-const MAX_FINITE_TIMEOUT: i64 = 10 * 365 * 24 * 3600;
 /// Bound on live locks (memory); a LOCK beyond it answers 507.
 pub const MAX_LOCKS: usize = 10_000;
+/// Bound on one account's live locks, so that none can take every place; a LOCK beyond
+/// it answers 507. A client locks the files it has open.
+pub const MAX_LOCKS_PER_ACCOUNT: usize = 100;
+/// The longest `<owner>` kept with a lock (a name, an address): 400 beyond.
+pub const MAX_OWNER_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -68,7 +71,9 @@ impl Lock {
     }
 }
 
-/// `Timeout:` header -> seconds (negative = infinite); default one week.
+/// `Timeout:` header -> seconds. One week when it names none, and at most: a lock its
+/// client forgot goes by itself, one asked for `Infinite` included (RFC 4918 §10.7
+/// leaves the time to the server, which answers what it gave).
 pub fn parse_timeout(value: Option<&str>) -> i64 {
     let Some(value) = value else {
         return DEFAULT_TIMEOUT_SECS;
@@ -76,14 +81,18 @@ pub fn parse_timeout(value: Option<&str>) -> i64 {
     for part in value.split(',') {
         let part = part.trim();
         if part.eq_ignore_ascii_case("infinite") {
-            return -1;
+            return DEFAULT_TIMEOUT_SECS;
         }
         if let Some(n) = part
             .strip_prefix("Second-")
             .or_else(|| part.strip_prefix("second-"))
             && let Ok(n) = n.trim().parse::<i64>()
         {
-            return if n > MAX_FINITE_TIMEOUT { -1 } else { n };
+            return if n < 0 {
+                DEFAULT_TIMEOUT_SECS
+            } else {
+                n.min(DEFAULT_TIMEOUT_SECS)
+            };
         }
     }
     DEFAULT_TIMEOUT_SECS
@@ -104,6 +113,26 @@ fn is_child(parent: &str, child: &str) -> bool {
         return child != "/";
     }
     child.starts_with(parent) && child[parent.len()..].starts_with(['/', '\0'])
+}
+
+/// The account a per-user key (`<path>\0<account>`) belongs to, `None` for a shared key.
+fn private_owner(key: &str) -> Option<&str> {
+    key.split_once('\0').map(|(_, owner)| owner)
+}
+
+/// A lock on another account's own copy of a per-user path (`<path>\0<other>`). It is
+/// private to that account: an operation on the shared tree above it never conflicts
+/// with it (nor names it), it only goes with the tree (`remove_tree`).
+fn private_to_other(lock: &Lock, principal: &str) -> bool {
+    private_owner(&lock.key).is_some_and(|owner| owner != principal)
+}
+
+/// The other direction: a depth-infinity lock held by anyone but the owner of the
+/// per-user `key` below it does not cover that key. The owner's own copy is outside
+/// every other principal's lock scope, so a folder lock never blocks the owner's LOCK or
+/// write of it, and the owner's own exclusive lock on it keeps guaranteeing its writes.
+fn foreign_to_key(lock: &Lock, key: &str) -> bool {
+    private_owner(key).is_some_and(|owner| owner != lock.principal)
 }
 
 #[derive(Debug, Default)]
@@ -163,8 +192,8 @@ impl LockManager {
         let mut conflicts = Vec::new();
         for l in map.values() {
             let direct = l.key == key;
-            let via_parent = l.infinite_depth && is_child(&l.key, key);
-            let below = infinite && is_child(key, &l.key);
+            let via_parent = l.infinite_depth && is_child(&l.key, key) && !foreign_to_key(l, key);
+            let below = infinite && is_child(key, &l.key) && !private_to_other(l, principal);
             if !(direct || via_parent || below) {
                 continue;
             }
@@ -195,14 +224,16 @@ impl LockManager {
     ) -> Result<Lock, AcquireError> {
         let mut map = self.locks.lock();
         Self::purge(&mut map);
-        if map.len() >= MAX_LOCKS {
+        if map.len() >= MAX_LOCKS
+            || map.values().filter(|l| l.principal == principal).count() >= MAX_LOCKS_PER_ACCOUNT
+        {
             return Err(AcquireError::TooMany);
         }
         let mut conflicts = Vec::new();
         for l in map.values() {
             let direct = l.key == key;
-            let via_parent = l.infinite_depth && is_child(&l.key, key);
-            let below = infinite_depth && is_child(key, &l.key);
+            let via_parent = l.infinite_depth && is_child(&l.key, key) && !foreign_to_key(l, key);
+            let below = infinite_depth && is_child(key, &l.key) && !private_to_other(l, principal);
             if direct || via_parent {
                 if l.scope == Scope::Shared && scope == Scope::Shared {
                     continue;
@@ -352,7 +383,77 @@ mod tests {
         m.release(&l.token);
         assert!(m.check_write("/a/b/c", false, &[], "alice").is_ok());
         assert_eq!(parse_timeout(Some("Second-30")), 30);
-        assert_eq!(parse_timeout(Some("Infinite, Second-4100000000")), -1);
+        for long in [
+            "Infinite, Second-4100000000",
+            "Second-4100000000",
+            "Second--5",
+        ] {
+            assert_eq!(parse_timeout(Some(long)), DEFAULT_TIMEOUT_SECS, "{long}");
+        }
         assert_eq!(parse_timeout(None), DEFAULT_TIMEOUT_SECS);
+    }
+
+    fn lock(m: &LockManager, key: &str, infinite: bool, who: &str) -> Result<Lock, AcquireError> {
+        m.acquire(key, key, Scope::Exclusive, infinite, String::new(), 60, who)
+    }
+
+    /// A per-user key `<path>\0<account>` is outside every OTHER principal's lock scope,
+    /// whichever lock came first: bob's private lock never blocks the editor's folder
+    /// LOCK, and the editor's folder lock never blocks bob's LOCK or write of his own
+    /// copy. Bob's own folder lock still covers it.
+    #[test]
+    fn a_private_key_is_outside_other_principals_locks_both_ways() {
+        let private = "/s/v.edit.mokuro\0bob";
+
+        // bob first, then the editor's folder lock.
+        let m = LockManager::new();
+        let Ok(mine) = lock(&m, private, false, "bob") else {
+            panic!("bob's lock")
+        };
+        assert!(lock(&m, "/s", true, "editor").is_ok());
+        assert!(
+            m.check_write(private, false, std::slice::from_ref(&mine.token), "bob")
+                .is_ok(),
+            "bob's token still guarantees his own write"
+        );
+        assert!(m.check_write(private, false, &[], "bob").is_err());
+        assert!(m.check_write("/s", true, &[], "editor").is_err());
+
+        // The editor's folder lock first, then bob.
+        let m = LockManager::new();
+        let Ok(folder) = lock(&m, "/s", true, "editor") else {
+            panic!("folder lock")
+        };
+        assert!(m.check_write(private, false, &[], "bob").is_ok());
+        assert!(
+            m.check_write("/s/v.edit.mokuro\0editor", false, &[], "editor")
+                .is_err()
+        );
+        assert!(
+            m.check_write(
+                "/s/v.edit.mokuro\0editor",
+                false,
+                std::slice::from_ref(&folder.token),
+                "editor"
+            )
+            .is_ok()
+        );
+        assert!(m.check_write("/s/v.mokuro", false, &[], "bob").is_err());
+        let Ok(mine) = lock(&m, private, false, "bob") else {
+            panic!("bob's lock under the editor's folder lock")
+        };
+        assert!(
+            m.check_write(private, false, std::slice::from_ref(&mine.token), "bob")
+                .is_ok()
+        );
+
+        // bob's own folder lock covers his own copy.
+        let m = LockManager::new();
+        assert!(lock(&m, "/s", true, "bob").is_ok());
+        assert!(m.check_write(private, false, &[], "bob").is_err());
+        assert!(matches!(
+            lock(&m, private, false, "bob"),
+            Err(AcquireError::Conflict(_))
+        ));
     }
 }

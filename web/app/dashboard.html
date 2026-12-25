@@ -19,7 +19,7 @@
             <div class="pause-controls" id="pause-controls" hidden>
                 <button type="button" class="btn btn--secondary btn--sm" data-pause="after_volume">Pause after this volume</button>
                 <button type="button" class="btn btn--secondary btn--sm" data-pause="now">Pause now</button>
-                <button type="button" class="btn btn--secondary btn--sm" data-pause="hour">Pause 1 hour</button>
+                <button type="button" class="btn btn--secondary btn--sm" data-pause="hour">Pause for 1 hour</button>
                 <button type="button" class="btn btn--secondary btn--sm" data-pause="morning">Pause until 08:00</button>
                 <button type="button" class="btn btn--primary btn--sm" id="resume" hidden>Resume</button>
             </div>
@@ -40,7 +40,7 @@
 
         <div class="panel">
             <h2>Reading now</h2>
-            <div id="current"><p class="text-muted">Nothing.</p></div>
+            <div id="current"><p class="text-muted">No volumes in progress.</p></div>
         </div>
 
         <div class="panel" id="problems-panel" hidden>
@@ -60,6 +60,7 @@
             </div>
         </div>
     </main>
+    <script src="/_static/poll.js"></script>
     <script src="/app/app.js"></script>
     <script src="/app/dashboard.js"></script>
 </body>
