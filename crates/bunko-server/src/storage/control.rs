@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use bunko_core::Config;
 use bunko_core::config::{LibraryBackend, LibraryConfig};
+use bunko_remote::EngineState;
 use bunko_remote::auth::CredentialStore;
 use bunko_store::{Blocked, Health};
 use parking_lot::Mutex;
@@ -627,6 +628,40 @@ fn one_line(answer: &str) -> String {
     answer.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Removals the feed holds back ([`EngineState::Suspect`]): what happened, and what the
+/// admin can do. Nothing here applies them: the feed does so once two listings agree, and
+/// waits for a changed root to come back (`FeedConfig::suspect_relist`, a fixed 10 minutes).
+fn held_removals(folder: bool, engine: Option<EngineState>) -> (&'static str, &'static str) {
+    let root_changed = matches!(
+        engine,
+        Some(EngineState::Suspect {
+            root_changed: true,
+            ..
+        })
+    );
+    if root_changed {
+        return (
+            if folder {
+                "The library folder was removed or renamed: Bunko holds the removal of its files"
+            } else {
+                "The cloud folder was removed, renamed or moved: Bunko holds the removal of its files"
+            },
+            "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing. If you moved it on purpose, disconnect the library in Storage and connect it again.",
+        );
+    }
+    if folder {
+        (
+            "Many files disappeared from the library folder at once: Bunko holds those removals",
+            "Bunko lists the folder again every 10 minutes. When two lists in a row miss the same files, it takes them out of the library by itself. If they should not be gone, put them back before that, for example from a backup.",
+        )
+    } else {
+        (
+            "Many files disappeared from the cloud folder at once: Bunko holds those removals",
+            "Bunko lists the folder again every 10 minutes. When two lists in a row miss the same files, it takes them out of the library by itself. If they should not be gone, put them back before that, for example from the provider's trash.",
+        )
+    }
+}
+
 /// A waiting write that failed this often while the library answered is a problem to show.
 const REFUSED_AFTER: u32 = 3;
 
@@ -740,17 +775,10 @@ pub fn storage_problems(
                     .into(),
             ),
         ),
-        Health::Suspect => push(
-            "storage-conflict",
-            "warn",
-            if folder {
-                "Many files disappeared from the library folder at once: Bunko holds those removals"
-            } else {
-                "Many files disappeared from the cloud folder at once: Bunko holds those removals"
-            }
-            .into(),
-            Some("Check the folder, then apply the removals in Storage.".into()),
-        ),
+        Health::Suspect => {
+            let (text, hint) = held_removals(folder, h.engine_state());
+            push("storage-conflict", "warn", text.into(), Some(hint.into()));
+        }
         _ => {}
     }
     // The library answers, and still something of Bunko's cannot go on.

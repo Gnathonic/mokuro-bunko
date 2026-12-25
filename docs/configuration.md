@@ -457,7 +457,8 @@ folders may be chosen depends on who chooses:
 - **A missing folder** (an unplugged disk, a share that is down) makes the library
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a
-  cloud folder that disappears is.
+  cloud folder that disappears is: Bunko removes nothing until it is back under its old
+  name.
 - **An empty folder** where the library was counts as missing too: that is what the
   folder a share belongs on looks like while the share is not mounted. The library is
   offline until its files are back. If you emptied the folder on purpose, hidden files

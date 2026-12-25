@@ -7,28 +7,37 @@
 //! ([`super::owed::done_by`]). Other sidecars (corrections, hand-made layers, disabled
 //! models) block nothing. On a library on this disk:
 //!
-//! * A damaged file (read whole, and no JSON) is deleted, and OCR makes it again. The look
-//!   at start reads every sidecar and deletes those left unchanged for [`SETTLED`]; a
-//!   blocker found later, or one the start left, goes after [`TRIES`] looks in a row with
-//!   the same size and time, so a file still being copied in is safe.
-//! * A blocker that cannot be opened or read is renamed to `<name>.unreadable` after as
-//!   many looks, when the volume's archive can be read: with a wrong user or a lost mount
-//!   the archives fail too. No reader and no OCR lookup takes the new name for a sidecar.
-//!   Bunko never deletes a renamed file nor puts it back; it says when one can be read
-//!   again.
-//! * A blocker that is too large, no OCR file, or a text that can be repaired by hand
-//!   (packed otherwise than its name says, no UTF-8, …) stays, as does a folder that takes
+//! * A damaged file (read whole, and no JSON) is deleted when Bunko can show that it is its
+//!   own output, as it wrote it ([`bunkos_own`]), and OCR makes it again. Any other may
+//!   hold corrections: it is renamed when it is a blocker, else it stays, and the admin is
+//!   told of it.
+//! * A blocker with bytes in its text that are not UTF-8 is renamed, whoever wrote it.
+//! * The look at start reads every sidecar, and deletes or renames those of these two kinds
+//!   that were left unchanged for [`SETTLED`]; a blocker found later, or a file the start
+//!   left, goes after [`TRIES`] looks in a row with the same size and time, so a file still
+//!   being copied in is safe.
+//! * A blocker that cannot be opened or read is renamed after as many looks.
+//! * A blocker that is too large, no OCR file, or a whole text that can be repaired by hand
+//!   (packed otherwise than its name says, UTF-16, …) stays, as does a folder that takes
 //!   the name.
+//!
+//! The new name is `<name>.unreadable`, and a file gets it only when the volume's archive
+//! can be read: with a wrong user or a lost mount the archives fail too. No reader and no
+//! OCR lookup takes it for a sidecar. Bunko never deletes a renamed file nor puts it back;
+//! it says when one can be read again.
 //!
 //! A file is deleted or renamed only when, read once more, it is still what the look
 //! found, and never in a folder that could not be listed to the end.
 //!
 //! With more than [`MAX_UNREAD`] files that cannot be read (renamed ones count too, and
 //! folders that cannot be listed) the cause is the disk or a permission: nothing is
-//! renamed or deleted. For the deletes every sidecar a look read counts; for the renames
-//! only blockers, or a few personal layers would keep OCR waiting for good. And while the
-//! library holds [`MAX_UNREAD`] renamed files, readable again or not, no more are renamed:
-//! a fault that comes and goes would set the library aside in steps.
+//! renamed or deleted. For what is done with a file for its content every sidecar a look
+//! read counts; for the renames of those that cannot be read only blockers, or a few
+//! personal layers would keep OCR waiting for good. And while the library holds
+//! [`MAX_UNREAD`] renamed files, readable again or not, no more that cannot be read are
+//! renamed: a fault that comes and goes would set the library aside in steps. Files with
+//! damaged content are no such sign ([`bad_content`]): a renamed one takes no place among
+//! those, and none is stopped by them.
 //!
 //! Frozen case-variant groups (`bunko_core::fold_groups`) are left out, and the companion
 //! files macOS writes ([`is_companion`]).
@@ -63,12 +72,17 @@ pub const MAX_UNREAD: usize = 5;
 pub const RENAMED_EVERY: u32 = 12;
 /// Files a notice names.
 const NAMED: usize = 5;
-/// What a file that cannot be read gets behind its whole name (`.unreadable-2` when that
-/// is taken, and so on).
+/// What a renamed file gets behind its whole name (`.unreadable-2` when that is taken, and
+/// so on).
 const SUFFIX: &str = ".unreadable";
 /// How long a damaged file must have been left unchanged before the look at start deletes
-/// it: a later one may be a file somebody is still writing.
+/// or renames it: a later one may be a file somebody is still writing.
 const SETTLED: Duration = Duration::from_secs(10 * 60);
+/// How much older than its row a file Bunko wrote can be: a result waits for the volume's
+/// locks between its last byte and its place in the library.
+const WRITTEN_BEFORE: Duration = Duration::from_secs(60);
+/// How much newer: the row has whole seconds, and some disks count in twos.
+const WRITTEN_AFTER: Duration = Duration::from_secs(2);
 
 /// What a look works on.
 pub struct At<'a> {
@@ -135,6 +149,46 @@ impl File {
         let kind = std::mem::discriminant::<SidecarCheck>;
         self.stamp == stamp && kind(&self.check) == kind(check)
     }
+
+    /// Whether it was found so often enough, or, at start, a file with damaged content was
+    /// left unchanged for long enough.
+    fn time_has_come(&self, start: bool) -> bool {
+        self.looks >= TRIES
+            || (start && bad_content(&self.check) && self.stamp.is_some_and(settled))
+    }
+}
+
+/// Whether the file could not be read, so that nothing is known of its content.
+fn unreadable(file: &File) -> bool {
+    matches!(file.check, SidecarCheck::Unreadable(_))
+}
+
+/// Whether the file was read whole and is damaged inside: that says nothing of the disk or
+/// a permission.
+fn bad_content(check: &SidecarCheck) -> bool {
+    matches!(check, SidecarCheck::Invalid | SidecarCheck::BadCharacters)
+}
+
+/// Whether Bunko can show that a file is its own output, as Bunko wrote it: it has a row
+/// (`ocr_sidecars`), which a write over WebDAV takes away, and is as old as the row.
+/// Whoever else writes the file dates it later, or, with a copy that keeps its time
+/// (`cp -p`, a file dropped on a share), as the copied one was. A folder that is moved
+/// keeps both, a file copied or moved on its own has no row. Anything else may hold
+/// corrections, also when there is no database to ask.
+fn bunkos_own(at: &At, path: &Path, stamp: Option<Stamp>) -> bool {
+    let row = || {
+        let rel = rel_of(at.library, path)?;
+        at.db?.ocr_sidecar_written_at(&rel).unwrap_or_else(|e| {
+            warn!("could not look up who wrote {rel}: {e}");
+            None
+        })
+    };
+    let (Some((_, mtime_ns)), Some(written)) = (stamp, row()) else {
+        return false;
+    };
+    let written_ns = i128::from(written) * 1_000_000_000;
+    let ns = |d: Duration| d.as_nanos() as i128;
+    (written_ns - ns(WRITTEN_BEFORE)..=written_ns + ns(WRITTEN_AFTER)).contains(&mtime_ns)
 }
 
 impl Looks {
@@ -156,10 +210,9 @@ impl Looks {
                 warn!("Could not list a folder, its sidecars are left alone: {dir}: {e}");
             }
         }
-        self.read_sidecars(at, &mut listing, start);
+        self.read_sidecars(at, &mut listing, start, hourly);
         self.read_renamed(at, &mut listing, hourly || self.too_many);
 
-        let unreadable = |f: &File| matches!(f.check, SidecarCheck::Unreadable(_));
         let blockers = self.files.iter().filter(|(_, f)| f.archive.is_some());
         let unread: Vec<(String, String)> = blockers
             .chain(&self.renamed)
@@ -182,27 +235,35 @@ impl Looks {
         self.too_many = too_many;
 
         let mut blocking = listing.folders_shown(at);
+        let mut kept = Vec::new();
         let mut removed = 0;
         for (path, mut file) in std::mem::take(&mut self.files) {
-            let damaged = file.check == SidecarCheck::Invalid;
-            if too_many || (keep_damaged && damaged) {
+            let bad = bad_content(&file.check);
+            let own = file.check == SidecarCheck::Invalid && bunkos_own(at, &path, file.stamp);
+            if too_many || (keep_damaged && bad) {
                 file.looks = 0;
             }
-            let acted = match (&file.check, &file.archive, listing.closed(&path)) {
-                (SidecarCheck::Invalid | SidecarCheck::Unreadable(_), _, Some(e)) => {
+            let acted = match (&file.archive, listing.closed(&path)) {
+                // Damaged, and it may hold corrections: kept where it is.
+                (None, _) if file.check == SidecarCheck::Invalid && !own => {
+                    kept.push((shown(at, &path), "damaged".to_string()));
+                    Err(String::new())
+                }
+                (_, Some(e)) if bad || unreadable(&file) => {
                     Err(format!(", and a folder above it cannot be listed ({e})"))
                 }
-                (SidecarCheck::Invalid, ..) if keep_damaged => Err(format!(
-                    ". Bunko does not delete it while more than {MAX_UNREAD} OCR files or folders cannot be read (the log names them)"
+                _ if bad && keep_damaged => Err(format!(
+                    ". Bunko does not {} it while more than {MAX_UNREAD} OCR files or folders cannot be read (the log names them)",
+                    if own { "delete" } else { "rename" }
                 )),
-                (SidecarCheck::Invalid, ..) => delete(at, &path, &file, start),
-                (SidecarCheck::Unreadable(_), Some(cbz), _) if !too_many => {
-                    self.set_aside(at, &path, &file, cbz)
+                _ if own => delete(at, &path, &file, start),
+                (Some(cbz), _) if bad || (unreadable(&file) && !too_many) => {
+                    self.set_aside(at, &path, &file, cbz, start)
                 }
                 _ => Err(String::new()),
             };
             let Err(more) = acted else {
-                removed += usize::from(damaged);
+                removed += usize::from(own);
                 continue;
             };
             // Above the limit those that cannot be read have a notice of their own.
@@ -215,6 +276,7 @@ impl Looks {
         }
         let above = too_many.then(|| too_many_unread(closed, unread));
         self.problems = above.into_iter().chain(blocking_files(blocking)).collect();
+        self.problems.extend(kept_files(&kept));
         self.problems.extend(self.renamed_files(at));
         removed
     }
@@ -249,9 +311,7 @@ impl Looks {
             let known = last
                 .as_ref()
                 .map(|f| (f.stamp, trouble(&f.check).is_some()));
-            let file = again_unless(last, at, &path, |f| {
-                !matches!(f.check, SidecarCheck::Unreadable(_))
-            });
+            let file = again_unless(last, at, &path, |f| !unreadable(f));
             // The pass could not use it, but it can be used now.
             if file.check == SidecarCheck::Valid
                 && known.is_none_or(|(stamp, troubled)| !troubled && stamp != file.stamp)
@@ -267,8 +327,8 @@ impl Looks {
     }
 
     /// Every sidecar at start; later the blockers, and what an earlier look found damaged
-    /// or could not read.
-    fn read_sidecars(&mut self, at: &At, listing: &mut Listing, start: bool) {
+    /// or could not read. A damaged file that stays is then read once an hour.
+    fn read_sidecars(&mut self, at: &At, listing: &mut Listing, start: bool, hourly: bool) {
         let mut last = std::mem::take(&mut self.files);
         for path in std::mem::take(&mut listing.sidecars) {
             let archive = listing.blockers.remove(&path);
@@ -278,7 +338,9 @@ impl Looks {
             if !start && archive.is_none() && !was.as_ref().is_some_and(bad) {
                 continue;
             }
-            let file = judge(at, &path, was.as_ref());
+            let stays = |f: &File| f.check == SidecarCheck::Invalid && f.looks >= TRIES;
+            let known = |f: &File| !hourly && archive.is_none() && stays(f);
+            let file = again_unless(was, at, &path, known);
             if file.check == SidecarCheck::Gone {
                 continue;
             }
@@ -299,27 +361,37 @@ impl Looks {
         self.renamed.extend(listing.not_given(last));
     }
 
-    /// Rename a file that cannot be read once its time has come, when OCR can read its
-    /// volume. `Err`: what the page says besides.
-    fn set_aside(&mut self, at: &At, path: &Path, file: &File, cbz: &Path) -> Result<(), String> {
+    /// Rename a blocker once its time has come, when OCR can read its volume. `Err`: what
+    /// the page says besides.
+    fn set_aside(
+        &mut self,
+        at: &At,
+        path: &Path,
+        file: &File,
+        cbz: &Path,
+        start: bool,
+    ) -> Result<(), String> {
         if let Some(e) = archive_trouble(cbz) {
             return Err(format!(
                 ", and the volume's archive cannot be read either ({e})"
             ));
         }
-        if self.renamed.len() >= MAX_UNREAD {
+        // Judged by what they hold now: after a restart nothing else is known of them.
+        let unread = self.renamed.values().filter(|f| !bad_content(&f.check));
+        if !bad_content(&file.check) && unread.count() >= MAX_UNREAD {
             return Err(format!(
-                ". Bunko does not rename it while {MAX_UNREAD} renamed files are in the library"
+                ". Bunko does not rename it while {MAX_UNREAD} renamed files that it could not read are in the library"
             ));
         }
         let later = || Err(". Bunko renames it if this stays so".to_string());
-        if file.looks < TRIES {
+        if !file.time_has_come(start) {
             return later();
         }
         match take_away(at, path, file, || rename(at, path, file.stamp)) {
             Ok(Some(to)) => {
                 let (from, to_name) = (path.display(), to.display());
-                warn!("Renamed a sidecar that cannot be read: {from} -> {to_name}");
+                let why = trouble(&file.check).unwrap_or_default();
+                warn!("Renamed a sidecar that cannot be used: {from} -> {to_name}: {why}");
                 let check = file.check.clone();
                 self.renamed.insert(
                     to,
@@ -333,9 +405,9 @@ impl Looks {
             }
             Ok(None) => later(),
             Err(e) => {
-                if file.looks == TRIES {
+                if start || file.looks == TRIES {
                     let path = path.display();
-                    warn!("Failed to rename a sidecar that cannot be read, {path}: {e}");
+                    warn!("Failed to rename a sidecar that cannot be used, {path}: {e}");
                 }
                 Err(format!(" and cannot be renamed ({})", said(&e.to_string())))
             }
@@ -347,10 +419,11 @@ impl Looks {
             .renamed
             .iter()
             .map(|(path, file)| {
-                let state = match (trouble(&file.check), &file.check) {
-                    (Some(why), SidecarCheck::Unreadable(_)) => why,
-                    (Some(why), _) => format!("can be read again, but is {why}"),
-                    (None, _) => "can be read again".into(),
+                let state = match trouble(&file.check) {
+                    // As it was when it was renamed.
+                    Some(why) if unreadable(file) || bad_content(&file.check) => why,
+                    Some(why) => format!("can be read again, but is {why}"),
+                    None => "can be read again".into(),
                 };
                 (shown(at, path), state)
             })
@@ -358,15 +431,18 @@ impl Looks {
         let (text, keeps) = match files.len() {
             0 => return None,
             1 => (
-                "1 OCR file could not be read, so Bunko renamed it".to_string(),
-                "The renamed file keeps any corrections; new text does not have them. Bunko never deletes it or puts it back.",
+                "1 OCR file could not be used, so Bunko renamed it".to_string(),
+                "Any corrections are in the renamed file only. Bunko never deletes it or puts it back. To put it back",
             ),
             n => (
-                format!("{n} OCR files could not be read, so Bunko renamed them"),
-                "The renamed files keep any corrections; new text does not have them. Bunko never deletes them or puts them back.",
+                format!("{n} OCR files could not be used, so Bunko renamed them"),
+                "Any corrections are in the renamed files only. Bunko never deletes them or puts them back. To put one back",
             ),
         };
-        let hint = format!("OCR can make this text again. {keeps}\n{}", named(&files));
+        let hint = format!(
+            "OCR can make this text again. {keeps} once it is repaired, move the new file out of the library and take {SUFFIX} off its name.\n{}",
+            named(&files)
+        );
         Some(json!({"kind": "ocr-files-renamed", "severity": "warn", "text": text, "hint": hint}))
     }
 }
@@ -473,8 +549,8 @@ fn again_unless(last: Option<File>, at: &At, path: &Path, keep: impl Fn(&File) -
     }
 }
 
-/// What `path` is now. A file that was read whole and is no damaged one is only opened
-/// while it keeps its size and time.
+/// What `path` is now. A file that was read whole and is not damaged is only opened while
+/// it keeps its size and time.
 fn judge(at: &At, path: &Path, last: Option<&File>) -> File {
     let (check, stamp) = match (fs::metadata(path), last) {
         (Ok(meta), _) if meta.is_dir() => (SidecarCheck::Folder, Some(stamp_of(&meta))),
@@ -482,10 +558,8 @@ fn judge(at: &At, path: &Path, last: Option<&File>) -> File {
         (Ok(meta), _) if !meta.is_file() => (SidecarCheck::NotOcr, Some(stamp_of(&meta))),
         (Ok(meta), Some(last))
             if last.stamp == Some(stamp_of(&meta))
-                && !matches!(
-                    last.check,
-                    SidecarCheck::Unreadable(_) | SidecarCheck::Invalid
-                )
+                && !unreadable(last)
+                && !bad_content(&last.check)
                 && fs::File::open(path).is_ok() =>
         {
             (last.check.clone(), last.stamp)
@@ -533,11 +607,11 @@ fn settled((_, mtime_ns): Stamp) -> bool {
     now - mtime_ns >= SETTLED.as_nanos() as i128
 }
 
-/// Delete a damaged file once its time has come. `Err`: as [`Looks::set_aside`].
+/// Delete a damaged file of Bunko's own once its time has come. `Err`: as
+/// [`Looks::set_aside`].
 fn delete(at: &At, path: &Path, file: &File, start: bool) -> Result<(), String> {
     let later = || Err(". Bunko deletes it if this stays so".to_string());
-    let settled = start && file.stamp.is_some_and(settled);
-    if !settled && file.looks < TRIES {
+    if !file.time_has_come(start) {
         return later();
     }
     match take_away(at, path, file, || remove(at, path, file.stamp)) {
@@ -686,7 +760,10 @@ fn log(path: &Path, check: &SidecarCheck) {
     match check {
         SidecarCheck::Valid | SidecarCheck::Gone => {}
         SidecarCheck::Unreadable(e) => warn!("Could not read sidecar, left alone: {path}: {e}"),
-        SidecarCheck::Invalid => info!("Found a damaged sidecar: {path}"),
+        SidecarCheck::Invalid | SidecarCheck::BadCharacters => {
+            let why = trouble(check).unwrap_or_default();
+            info!("Found a sidecar that cannot be used: {path}: {why}")
+        }
         SidecarCheck::TooLarge => warn!(
             "Sidecar too large to check (over {} MiB inflated), left alone: {path}",
             sidecar::MAX_SIDECAR_BYTES / (1024 * 1024)
@@ -722,6 +799,7 @@ fn trouble(check: &SidecarCheck) -> Option<String> {
         SidecarCheck::Valid | SidecarCheck::Gone => return None,
         SidecarCheck::Unreadable(e) => format!("cannot be read ({})", said(e)),
         SidecarCheck::Invalid => "damaged".into(),
+        SidecarCheck::BadCharacters => "has characters that are not UTF-8".into(),
         SidecarCheck::TooLarge => {
             format!(
                 "larger than {} MiB",
@@ -769,6 +847,23 @@ fn blocking_files(files: BTreeMap<String, String>) -> Option<Value> {
     };
     let hint = format!("{waits}\n{}", named(&files));
     Some(json!({"kind": "ocr-files-blocking", "severity": "fail", "text": text, "hint": hint}))
+}
+
+/// The damaged files that may hold corrections and block nothing.
+fn kept_files(files: &[(String, String)]) -> Option<Value> {
+    let (text, what) = match files.len() {
+        0 => return None,
+        1 => (
+            "1 damaged OCR file may hold corrections, so Bunko keeps it".to_string(),
+            "It does not hold up OCR. Repair it, or move it out of the library.",
+        ),
+        n => (
+            format!("{n} damaged OCR files may hold corrections, so Bunko keeps them"),
+            "They do not hold up OCR. Repair them, or move them out of the library.",
+        ),
+    };
+    let hint = format!("{what}\n{}", named(files));
+    Some(json!({"kind": "ocr-files-kept", "severity": "warn", "text": text, "hint": hint}))
 }
 
 fn too_many_unread(closed: Vec<(String, String)>, files: Vec<(String, String)>) -> Value {

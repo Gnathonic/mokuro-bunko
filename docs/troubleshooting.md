@@ -87,26 +87,34 @@ server's disk:
 | `cannot be read (…)` | After about 15 minutes it renames the file to `<name>.unreadable`, and OCR makes the text again. Not while the volume's archive cannot be read either | Repair the cause: usually the file's permissions or owner, else the disk or the network share |
 | `… and cannot be renamed (…)` | Tries again at every look | Give Bunko the right to write in the folder, or move the file out of the library |
 | `… and a folder above it cannot be listed (…)` | Leaves the file until the folder can be listed | Repair the folder's permissions or owner, else the disk or the network share |
-| `damaged` | Deletes the file, and OCR makes the text again: at start if it has not changed for ten minutes, else once it has stayed the same for 15 minutes | Copy it out of the library first if you want to repair it by hand |
+| `damaged` | Deletes the file if it is Bunko's own and has not changed since Bunko wrote it. Any other may hold corrections: Bunko renames it to `<name>.unreadable`, but not while the volume's archive cannot be read. OCR then makes the text again. This happens at start if the file has not changed for ten minutes, else once it has stayed the same for 15 minutes | If it was renamed and you want what is in it, repair it and put it back (see below) |
+| `has characters that are not UTF-8` | Renames the file in the same way, also one that Bunko wrote: the text is there, but some of its characters are damaged, or all of it is in another encoding (Shift_JIS, for example) | Save it as UTF-8, look for damaged characters, and put it back (see below) |
 | `compressed, but its name has no .gz`, `not compressed, but its name has .gz` | Leaves it: the text is whole | Correct the name: `<volume>.mokuro.gz` for a compressed file, else `<volume>.mokuro`. Do not compress it again |
 | `compressed more than once` | Leaves it: the text is whole | Unpack it until it is plain text, and name that `<volume>.mokuro` |
-| `not saved as plain UTF-8` | Leaves it: the text is there, saved as UTF-16 for example, or a few of its characters are damaged | Save it again as UTF-8 without a byte-order mark, and look for damaged characters |
+| `not saved as plain UTF-8` | Leaves it: the text is whole, but saved as UTF-16 or with more than one byte-order mark | Save it again as UTF-8 without a byte-order mark |
 | `longer than its text, with other data behind it` | Leaves it: the text is whole | Unpack it if it is compressed, and delete what follows the `}` that ends the text |
 | `larger than 256 MiB`, `not an OCR file` (it has no list of pages), `a folder has this name` | Leaves it | Move it out of the library |
 
-**At start Bunko deletes every damaged `.mokuro` file** that has not changed for ten
-minutes, also one that blocks nothing: corrections, files made by hand and those of
-models that are switched off. The page does not name these, only the log does, and OCR
-makes only its own files again.
+**A damaged file that blocks nothing** is, for example, a correction, a file made by hand
+or that of a model that is switched off. At start Bunko looks for these too. It deletes
+only those of its own that have not changed since it wrote them; the log names each. The
+others stay where they are, and the page says "may hold corrections, so Bunko keeps it"
+until you repair the file or move it out of the library. They do not hold up OCR.
 
-When more than five files that block OCR cannot be read, Bunko renames none of them and
-deletes no damaged file: that is usually one wrong permission, or a disk or network share
-in trouble. A folder that cannot be listed counts as one file, unless its name starts
-with a dot. Before it deletes a damaged file Bunko also counts the other `.mokuro` files
-it could not read, which the log names. At five or fewer it goes on by itself.
+Bunko knows a file as its own by its record of the OCR files it wrote and by the file's
+date. When it cannot tell, it keeps the file.
 
-Bunko also renames no more files while five renamed ones are in the library, even when
-those can be read again: put them back, move them out or delete them first.
+When more than five files that block OCR cannot be read, Bunko renames and deletes
+nothing: that is usually one wrong permission, or a disk or network share in trouble. A
+folder that cannot be listed counts as one file, unless its name starts with a dot.
+Before it deletes or renames a file for being damaged or for its characters, Bunko also
+counts the other `.mokuro` files it could not read, which the log names. At five or fewer
+it goes on by itself.
+
+While five renamed files that it could not read are in the library, even when they can be
+read again, Bunko renames no more that cannot be read: put them back, move them out or
+delete them first. Damaged files and those with characters that are not UTF-8 do not count
+here, and are still renamed.
 
 **Not on the page** (some of it is in the log): a volume or a model gets no text either
 
@@ -134,9 +142,11 @@ series' folder or at the top of the library. When such a volume gets no text, lo
 files yourself. Bunko also does not see links in a connected folder: where a link has an
 OCR file's name, put the file itself.
 
-**To put a renamed file back.** It keeps the corrections it had; the new text does not
-have them. The page says `can be read again` when it can (Bunko looks once an hour, and
-at start). Then, in the volume's folder:
+**To put a renamed file back.** Any corrections are in the renamed file only; the new text
+does not have them. First repair what the page names as the reason. A damaged file is JSON
+text that breaks off or has a mistake in it; if you have a backup of the file, take that.
+The page says `can be read again` when it can (Bunko looks once an hour, and at start).
+Then, in the volume's folder:
 
 1. Move the new file (`<volume>.mokuro`) out of the library, if there is one.
 2. Take `.unreadable` (or `.unreadable-2`, …) off the end of the renamed file's name.

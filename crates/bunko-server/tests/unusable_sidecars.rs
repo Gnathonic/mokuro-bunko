@@ -29,6 +29,8 @@ use serde_json::Value;
 
 const GOOD: &[u8] = br#"{"version":"0.2.5","title":"S","volume":"V","volume_uuid":"new","ocr_engine":{"id":"hayai-nova","detector":"ppocr-manga","patch_budget":512},"pages":[{"img_path":"001.png","blocks":[]}]}"#;
 const DAMAGED: &[u8] = br#"{"version":"0.2.5","pages":["#;
+/// A text with a byte in it that is not UTF-8; its beginning and end are as they should be.
+const BAD_BYTE: &[u8] = b"{\"pages\":[{\"blocks\":[{\"lines\":[\"a corr\xffction\"]}]}]}";
 /// What a file holds that the disk cannot read ([`read`]).
 const BROKEN: &[u8] = b"a bad sector, and a correction";
 
@@ -243,6 +245,8 @@ struct Env {
     dir: tempfile::TempDir,
     db: Arc<Database>,
     dav: bunko_dav::PathWriteLocks,
+    /// A look that has no database.
+    without_db: bool,
     rows: Vec<Generation>,
     looks: Looks,
     /// The files that left their name, or could be read again.
@@ -265,6 +269,7 @@ impl Env {
             dir,
             db,
             dav: Default::default(),
+            without_db: false,
             rows,
             looks: Looks::default(),
             changed: RefCell::default(),
@@ -313,6 +318,29 @@ impl Env {
         self.date(rel, SystemTime::now() - Duration::from_secs(3600));
     }
 
+    /// `rel` is what Bunko wrote, and nothing has changed it: its row is as old as it is.
+    fn own(&self, rel: &str) {
+        let date = std::fs::metadata(self.lib(rel)).unwrap();
+        let date = date.modified().unwrap();
+        self.written(rel, date);
+    }
+
+    /// The row of `rel` says that Bunko wrote it at `at`.
+    fn written(&self, rel: &str, at: SystemTime) {
+        let row = bunko_db::OcrSidecar {
+            sidecar_path: rel.into(),
+            generation_id: "g-1".into(),
+            ..Default::default()
+        };
+        self.db.record_ocr_sidecar(&row).unwrap();
+        let at = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let db = rusqlite::Connection::open(self.dir.path().join("mokuro.db")).unwrap();
+        let set = "UPDATE ocr_sidecars SET written_at = datetime(?, 'unixepoch') \
+                   WHERE sidecar_path = ?";
+        let rows = db.execute(set, (at.as_secs() as i64, rel)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
     fn look_as(
         &mut self,
         start: bool,
@@ -326,7 +354,7 @@ impl Env {
         };
         let at = At {
             library: &library,
-            db: Some(&self.db),
+            db: (!self.without_db).then_some(&*self.db),
             locks: &locks,
             rows: &self.rows,
             changed: &changed,
@@ -421,7 +449,10 @@ impl Env {
 }
 
 const WAITS: &str = "OCR for it waits until the file is repaired or moved out of the library. It may hold corrections, so keep a copy before you delete it.";
-const RENAMED: &str = "warn: 1 OCR file could not be read, so Bunko renamed it — OCR can make this text again. The renamed file keeps any corrections; new text does not have them. Bunko never deletes it or puts it back.";
+const RENAMED: &str = "warn: 1 OCR file could not be used, so Bunko renamed it — OCR can make this text again. Any corrections are in the renamed file only. Bunko never deletes it or puts it back. To put it back once it is repaired, move the new file out of the library and take .unreadable off its name.";
+const RENAMED_SOME: &str = "OCR can make this text again. Any corrections are in the renamed files only. Bunko never deletes them or puts them back. To put one back once it is repaired, move the new file out of the library and take .unreadable off its name.";
+const KEPT: &str = "warn: 1 damaged OCR file may hold corrections, so Bunko keeps it — It does not hold up OCR. Repair it, or move it out of the library.";
+const KEPT_SOME: &str = "They do not hold up OCR. Repair them, or move them out of the library.";
 
 fn blocks(file: &str) -> String {
     format!("fail: 1 file blocks OCR: Bunko cannot use it — {WAITS}\n{file}")
@@ -632,17 +663,21 @@ fn a_file_that_is_readable_again_stays() {
 
 // 3.
 
-/// A damaged file: gone at once at a start when nobody has changed it lately, else after
-/// four looks with the same size and time.
+/// A damaged file that is Bunko's own output, as Bunko wrote it: gone at once at a start
+/// when nobody has changed it lately, else after four looks with the same size and time.
 #[test]
-fn a_damaged_file_is_deleted() {
+fn a_damaged_file_of_bunkos_own_is_deleted() {
     let mut e = Env::of(&["V", "W", "X"]);
-    for name in ["V.mokuro", "W.mokuro", "X.mokuro", "X.edit.mokuro"] {
+    let names = ["V.mokuro", "W.mokuro", "X.mokuro", "X.fast.mokuro"];
+    for name in names {
         e.write(&format!("S/{name}"), DAMAGED);
     }
     e.hour_old("S/V.mokuro");
     // A clock that was wrong when it was written.
     e.date("S/X.mokuro", SystemTime::now() + Duration::from_secs(86400));
+    for name in names {
+        e.own(&format!("S/{name}"));
+    }
     assert_eq!(e.start(), 1);
     assert_eq!(e.owed("S/V.cbz"), ["g-1"]);
     let notice = &e.notices()[0];
@@ -663,6 +698,7 @@ fn a_damaged_file_is_deleted() {
     for _ in 0..6 {
         text.push(b' ');
         e.write("S/V.mokuro", &text);
+        e.own("S/V.mokuro");
         assert_eq!(e.look(), 0);
     }
     assert_eq!(e.look() + e.look(), 0);
@@ -671,14 +707,313 @@ fn a_damaged_file_is_deleted() {
     assert!(!e.lib("S/V.mokuro").exists());
 }
 
+/// A damaged file that may hold corrections and blocks OCR is renamed, at the same times:
+/// one without a row, and one that is not as Bunko wrote it. Its content stays whole, and
+/// OCR makes the text again.
+#[test]
+fn a_damaged_file_that_may_hold_corrections_is_renamed() {
+    let day = Duration::from_secs(86400);
+    let volumes = ["A", "B", "C", "D", "E", "F"];
+    for start in [true, false] {
+        let mut e = Env::of(&volumes);
+        // Nobody's row; one changed a little later; a copy that kept its own, older date.
+        let names = [
+            "A.mokuro",
+            "B.mokuro.gz",
+            "C.MOKURO",
+            "D.mokuro",
+            "E.mokuro",
+        ];
+        for name in names {
+            let file = format!("S/{name}");
+            e.write(&file, DAMAGED);
+            if start {
+                e.hour_old(&file);
+            }
+        }
+        let date = std::fs::metadata(e.lib("S/D.mokuro")).unwrap();
+        let date = date.modified().unwrap();
+        e.written("S/D.mokuro", date - Duration::from_secs(10));
+        e.written("S/E.mokuro", date + day);
+        // What Bunko wrote, and the disk reads otherwise now.
+        let made = e.install("S/F.cbz", 0);
+        assert_eq!(made, Outcome::Installed(e.lib("S/F.mokuro")));
+        e.rewrite("S/F.mokuro", DAMAGED);
+        assert!(
+            volumes
+                .iter()
+                .all(|v| e.owed(&format!("S/{v}.cbz")).is_empty())
+        );
+
+        let mut removed = if start { e.start() } else { 0 };
+        for _ in 0..if start { 0 } else { 3 } {
+            assert_eq!(e.look(), 0);
+            let notice = &e.notices()[0];
+            assert_eq!(notice.1, "6 files block OCR: Bunko cannot use them");
+            assert!(
+                notice
+                    .2
+                    .contains("S/A.mokuro: damaged. Bunko renames it if")
+            );
+        }
+        for _ in 0..4 {
+            removed += e.look();
+        }
+        assert_eq!(removed, 1);
+        for name in names {
+            assert!(!e.lib(&format!("S/{name}")).exists(), "{name}");
+            let kept = std::fs::read(e.lib(&format!("S/{name}.unreadable")));
+            assert_eq!(kept.unwrap(), DAMAGED, "{name}");
+            assert!(
+                e.db.get_ocr_sidecar(&format!("S/{name}"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            e.names("S").len(),
+            volumes.len() + names.len(),
+            "F's is gone"
+        );
+        assert_eq!(e.changed.borrow().len(), volumes.len());
+        for volume in volumes {
+            let volume = format!("S/{volume}.cbz");
+            assert_eq!(e.owed(&volume), ["g-1"]);
+            let made = e.install(&volume, 0);
+            assert!(matches!(made, Outcome::Installed(_)), "{made:?}");
+        }
+        for again in [false, true] {
+            if again {
+                e.start();
+            }
+            let notices = e.notices();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            let said = "5 OCR files could not be used, so Bunko renamed them";
+            assert_eq!(notices[0].1, said);
+            let hint = &notices[0].2;
+            assert!(hint.starts_with(&format!("{RENAMED_SOME}\nS/A.mokuro.unreadable: damaged.")));
+            assert!(
+                hint.ends_with("\nS/E.mokuro.unreadable: damaged."),
+                "{hint}"
+            );
+        }
+    }
+}
+
+/// A folder moved over WebDAV takes the rows along, and neither the files' dates nor the
+/// rows' change: what is Bunko's own stays so.
+#[test]
+fn a_moved_folder_keeps_what_is_bunkos_own() {
+    let mut e = Env::of(&["V"]);
+    e.write("S/V.mokuro", DAMAGED);
+    e.hour_old("S/V.mokuro");
+    e.own("S/V.mokuro");
+    std::fs::rename(e.lib("S"), e.lib("T")).unwrap();
+    e.db.rename_ocr_sidecars_under_prefix("S", "T").unwrap();
+    assert_eq!(e.start(), 1);
+    assert_eq!(e.names("T"), ["V.cbz"]);
+}
+
+/// Without a database nothing is known to be Bunko's own: nothing is deleted.
+#[test]
+fn without_a_database_no_damaged_file_is_deleted() {
+    let mut e = Env::of(&["V"]);
+    for file in ["S/V.mokuro", "S/V.edit.mokuro"] {
+        e.write(file, DAMAGED);
+        e.hour_old(file);
+        e.own(file);
+    }
+    e.without_db = true;
+    assert_eq!(e.start(), 0);
+    let names = ["V.cbz", "V.edit.mokuro", "V.mokuro.unreadable"];
+    assert_eq!(e.names("S"), names);
+    assert_eq!(e.owed("S/V.cbz"), ["g-1"]);
+}
+
+/// A restart starts the tries again: one changed lately is renamed after four looks since.
+#[test]
+fn a_restart_starts_the_tries_again() {
+    for text in [DAMAGED, BAD_BYTE] {
+        let mut e = Env::of(&["V"]);
+        e.write("S/V.mokuro", text);
+        for _ in 0..3 {
+            e.look();
+        }
+        e.start();
+        for _ in 0..3 {
+            assert_eq!(e.names("S"), ["V.cbz", "V.mokuro"]);
+            e.look();
+        }
+        assert_eq!(e.names("S"), ["V.cbz", "V.mokuro.unreadable"]);
+    }
+}
+
+/// A damaged file that may hold corrections and blocks nothing stays where it is, under its
+/// own name. The page shows it from the look at start on, until it is repaired or gone.
+#[test]
+fn damaged_corrections_stay_and_are_shown() {
+    let mut e = Env::new(rows());
+    e.write("S/V.cbz", &cbz(1));
+    e.write("S/V.mokuro", GOOD);
+    e.write("S/V.fast.mokuro", GOOD);
+    let kept = [
+        "S/V.curated.mokuro",
+        "S/V.edit.mokuro",
+        "S/V.notes.MOKURO",
+        "S/V.slow.mokuro.gz",
+        "S/gone.mokuro",
+    ];
+    for file in kept {
+        e.write(file, DAMAGED);
+        e.hour_old(file);
+    }
+    // A layer Bunko made, and somebody has changed since.
+    e.written(
+        "S/V.slow.mokuro.gz",
+        SystemTime::now() - Duration::from_secs(7200),
+    );
+    // One it made and nobody has.
+    e.write("S/gone.slow.mokuro", DAMAGED);
+    e.hour_old("S/gone.slow.mokuro");
+    e.own("S/gone.slow.mokuro");
+    assert_eq!(e.start(), 1);
+    let all = e.names("S");
+    assert_eq!(all.len(), 3 + kept.len());
+    let shown = |e: &Env, files: &[&str]| {
+        let notices = e.notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let files: Vec<String> = files.iter().map(|f| format!("{f}: damaged.")).collect();
+        assert_eq!(notices[0].0, "warn");
+        assert!(
+            notices[0]
+                .2
+                .ends_with(&format!("library.\n{}", files.join("\n")))
+        );
+    };
+    for _ in 0..2 * unusable::RENAMED_EVERY {
+        shown(&e, &kept);
+        assert_eq!(e.look(), 0);
+        assert_eq!(e.names("S"), all);
+    }
+    for file in kept {
+        assert_eq!(std::fs::read(e.lib(file)).unwrap(), DAMAGED, "{file}");
+    }
+    assert!(e.owed("S/V.cbz").is_empty());
+
+    // Repaired, moved out; one more comes with a restart.
+    e.write(kept[0], GOOD);
+    std::fs::remove_file(e.lib(kept[4])).unwrap();
+    e.look();
+    shown(&e, &kept[1..4]);
+    e.write(kept[4], DAMAGED);
+    e.start();
+    shown(&e, &kept[1..]);
+    for file in &kept[2..] {
+        std::fs::remove_file(e.lib(file)).unwrap();
+    }
+    e.look();
+    assert_eq!(e.notice(), format!("{KEPT}\n{}: damaged.", kept[1]));
+    e.write(kept[1], GOOD);
+    e.look();
+    assert!(e.notices().is_empty(), "{:?}", e.notices());
+}
+
+/// One that stays is read whole for four looks, then once an hour: a repair that changes
+/// neither its size nor its date is seen then.
+#[test]
+fn a_kept_file_is_read_once_an_hour() {
+    let mut e = Env::of(&["V"]);
+    let mut text = DAMAGED.to_vec();
+    text.resize(GOOD.len(), b' ');
+    e.write("S/V.edit.mokuro", &text);
+    e.start();
+    for _ in 1..4 {
+        e.look();
+    }
+    e.rewrite("S/V.edit.mokuro", GOOD);
+    let reads = Cell::new(0);
+    let counted = |path: &Path| {
+        reads.set(reads.get() + 1);
+        read(path)
+    };
+    for _ in 4..unusable::RENAMED_EVERY {
+        e.look_as(false, &counted);
+        assert_eq!(e.notice(), format!("{KEPT}\nS/V.edit.mokuro: damaged."));
+    }
+    assert_eq!(reads.get(), 0);
+    e.look_as(false, &counted);
+    assert_eq!(reads.get(), 1);
+    assert!(e.notices().is_empty(), "{:?}", e.notices());
+}
+
+/// A text with characters in it that are not UTF-8 is renamed when it blocks OCR, and
+/// never deleted, whoever wrote it. One that blocks nothing stays and is not shown.
+#[test]
+fn a_file_with_bad_characters_is_renamed() {
+    let shift_jis = b"{\"pages\":[{\"lines\":[\"\x83\x5c\x95\x5c\"]}]}";
+    let bad = [
+        ("U.mokuro", BAD_BYTE.to_vec()),
+        ("V.mokuro.gz", gzipped(BAD_BYTE)),
+        ("W.MOKURO", BAD_BYTE.to_vec()),
+        ("X.mokuro", shift_jis.to_vec()),
+    ];
+    for start in [true, false] {
+        let mut e = Env::of(&["U", "V", "W", "X"]);
+        for (name, bytes) in &bad {
+            e.write(&format!("S/{name}"), bytes);
+            if start {
+                e.hour_old(&format!("S/{name}"));
+            }
+        }
+        e.own("S/U.mokuro");
+        e.write("S/U.edit.mokuro", BAD_BYTE);
+        e.hour_old("S/U.edit.mokuro");
+        if start {
+            e.start();
+        }
+        for _ in 0..if start { 0 } else { 3 } {
+            e.look();
+            let hint = &e.notices()[0].2;
+            let why = "has characters that are not UTF-8. Bunko renames it if this stays so.";
+            assert!(hint.contains(&format!("S/U.mokuro: {why}")), "{hint}");
+        }
+        assert_eq!(e.look(), 0);
+        for (name, bytes) in &bad {
+            assert!(!e.lib(&format!("S/{name}")).exists(), "{name}");
+            let kept = std::fs::read(e.lib(&format!("S/{name}.unreadable")));
+            assert_eq!(kept.unwrap(), *bytes, "{name}");
+        }
+        assert!(e.lib("S/U.edit.mokuro").exists());
+        for volume in ["U", "V", "W", "X"] {
+            assert_eq!(e.owed(&format!("S/{volume}.cbz")), ["g-1"]);
+        }
+        let notices = e.notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let said = "S/X.mokuro.unreadable: has characters that are not UTF-8.";
+        assert!(notices[0].2.ends_with(said), "{notices:?}");
+    }
+}
+
+/// The files a look deletes or renames, and whether they are Bunko's own output.
+const EACH_KIND: [(&[u8], bool); 4] = [
+    (DAMAGED, true),
+    (DAMAGED, false),
+    (BAD_BYTE, false),
+    (BROKEN, false),
+];
+
 /// Only the file that was read is deleted or renamed: not one uploaded since, nor one a
 /// client is writing.
 #[test]
 fn a_file_replaced_after_it_was_read_stays() {
-    for text in [DAMAGED, BROKEN] {
+    for (text, own) in EACH_KIND {
         let mut e = Env::of(&["V", "W"]);
-        e.write("S/V.mokuro", text);
-        e.write("S/W.mokuro", text);
+        for file in ["S/V.mokuro", "S/W.mokuro"] {
+            e.write(file, text);
+            if own {
+                e.own(file);
+            }
+        }
         for _ in 0..3 {
             e.look();
         }
@@ -695,9 +1030,10 @@ fn a_file_replaced_after_it_was_read_stays() {
         assert_eq!(std::fs::read(e.lib("S/V.mokuro")).unwrap(), GOOD);
         assert_eq!(std::fs::read(e.lib("S/W.mokuro")).unwrap(), text);
         drop(writing);
-        e.look();
+        assert_eq!(e.look(), usize::from(own));
         assert!(e.lib("S/V.mokuro").exists());
         assert!(!e.lib("S/W.mokuro").exists());
+        assert_eq!(e.lib("S/W.mokuro.unreadable").exists(), !own);
     }
 }
 
@@ -711,16 +1047,23 @@ fn a_file_that_is_good_again_when_its_time_comes_stays() {
         text.resize(GOOD.len(), b' ');
         text
     };
-    for (text, start) in [(DAMAGED, true), (DAMAGED, false), (BROKEN, false)] {
+    let cases = EACH_KIND.iter().flat_map(|(text, own)| {
+        let at_start = (*text != BROKEN).then_some((*text, *own, true));
+        at_start.into_iter().chain([(*text, *own, false)])
+    });
+    for (text, own, start) in cases {
         let mut e = Env::of(&["V"]);
         e.write("S/V.mokuro", &padded(text));
         e.hour_old("S/V.mokuro");
         if !start {
             // Not old enough for the look at start.
             e.date("S/V.mokuro", SystemTime::now());
-            for _ in 0..3 {
-                e.look();
-            }
+        }
+        if own {
+            e.own("S/V.mokuro");
+        }
+        for _ in 0..if start { 0 } else { 3 } {
+            e.look();
         }
         let date = std::fs::metadata(e.lib("S/V.mokuro")).unwrap();
         let date = date.modified().unwrap();
@@ -753,9 +1096,12 @@ fn a_file_put_there_by_another_program_is_not_lost() {
         let put = move || std::fs::rename(from, to).unwrap();
         *e.disk.meanwhile.lock().unwrap() = Some(Box::new(put));
     };
-    for text in [BROKEN, DAMAGED] {
+    for (text, own) in EACH_KIND {
         let mut e = Env::of(&["V"]);
         e.write("S/V.mokuro", text);
+        if own {
+            e.own("S/V.mokuro");
+        }
         for _ in 0..3 {
             e.look();
         }
@@ -785,7 +1131,7 @@ fn a_file_put_there_by_another_program_is_not_lost() {
     assert!(!e.lib("S/V.mokuro").exists());
 }
 
-/// A damaged file goes although there is no room for a longer name.
+/// A damaged file of Bunko's own goes although there is no room for a longer name.
 #[test]
 fn a_damaged_file_with_a_long_name_is_deleted() {
     let name = "V".repeat(245);
@@ -797,6 +1143,7 @@ fn a_damaged_file_with_a_long_name_is_deleted() {
         return;
     }
     e.hour_old(&file);
+    e.own(&file);
     assert_eq!(e.start(), 1);
     assert_eq!(e.names("S"), ["x"]);
 }
@@ -809,6 +1156,7 @@ fn a_file_stays_when_a_folder_closes_after_it_was_read() {
         let mut e = Env::of(&["V"]);
         e.write("S/V.mokuro", DAMAGED);
         e.hour_old("S/V.mokuro");
+        e.own("S/V.mokuro");
         let (disk, folder) = (e.disk.clone(), e.lib(closed));
         let removed = e.look_as(true, &|path| {
             disk.set(folder.clone(), Some(Fault::Closed));
@@ -826,51 +1174,67 @@ fn a_file_stays_when_a_folder_closes_after_it_was_read() {
 /// Above the limit the other files that block OCR are still named.
 #[test]
 fn above_the_limit_the_other_files_are_named() {
-    let mut e = Env::of(&["A", "B", "C", "D", "E", "F", "G", "H", "I"]);
+    let mut e = Env::of(&["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"]);
     for name in ["A", "B", "C", "D", "E", "F"] {
         e.write(&format!("S/{name}.mokuro"), BROKEN);
     }
     e.write("S/G.mokuro", b"null");
     e.write("S/H.mokuro/inside.txt", b"x");
-    e.write("S/I.mokuro", DAMAGED);
-    e.hour_old("S/I.mokuro");
+    for (name, text) in [("I", DAMAGED), ("J", DAMAGED), ("K", BAD_BYTE)] {
+        e.write(&format!("S/{name}.mokuro"), text);
+        e.hour_old(&format!("S/{name}.mokuro"));
+    }
+    e.own("S/I.mokuro");
+    let all = e.names("S");
     assert_eq!(e.start(), 0);
     for _ in 0..6 {
+        assert_eq!(e.names("S"), all);
         let notices = e.notices();
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(notices[0].1.starts_with("More than 5 OCR files"));
-        assert_eq!(notices[1].1, "3 files block OCR: Bunko cannot use them");
-        let said = "S/G.mokuro: not an OCR file.\nS/H.mokuro: a folder has this name.\nS/I.mokuro: damaged. Bunko does not delete it while more than 5 OCR files or folders cannot be read (the log names them).";
-        assert!(notices[1].2.ends_with(said), "{}", notices[1].2);
+        assert_eq!(notices[1].1, "5 files block OCR: Bunko cannot use them");
+        let why = "while more than 5 OCR files or folders cannot be read (the log names them).";
+        let said = format!(
+            "S/G.mokuro: not an OCR file.\nS/H.mokuro: a folder has this name.\nS/I.mokuro: damaged. Bunko does not delete it {why}\nS/J.mokuro: damaged. Bunko does not rename it {why}\nS/K.mokuro: has characters that are not UTF-8. Bunko does not rename it {why}"
+        );
+        assert!(notices[1].2.ends_with(&said), "{}", notices[1].2);
         assert_eq!(e.look(), 0);
     }
 }
 
-/// Files that block nothing count too before a damaged one is deleted, and go on
-/// counting after the look at start, but never keep a file from being renamed.
+/// Files that block nothing count too before a damaged one is deleted or renamed, and go
+/// on counting after the look at start, but never keep one that cannot be read from being
+/// renamed.
 #[test]
-fn unreadable_layers_stop_the_deletes_alone() {
-    let mut e = Env::of(&["V", "W"]);
+fn unreadable_layers_stop_what_is_done_with_damaged_files() {
+    let mut e = Env::of(&["V", "W", "X"]);
     for n in 1..=6 {
         e.write(&format!("S/{n}.curated.mokuro"), BROKEN);
     }
-    e.write("S/V.mokuro", DAMAGED);
-    e.hour_old("S/V.mokuro");
+    for name in ["V", "X"] {
+        e.write(&format!("S/{name}.mokuro"), DAMAGED);
+        e.hour_old(&format!("S/{name}.mokuro"));
+    }
+    e.own("S/V.mokuro");
     e.write("S/W.mokuro", BROKEN);
     assert_eq!(e.start(), 0);
     for _ in 0..6 {
         assert_eq!(e.look(), 0);
         let notice = &e.notices()[0].2;
         assert!(notice.contains("S/V.mokuro: damaged. Bunko does not delete it while more than 5"));
+        assert!(notice.contains("S/X.mokuro: damaged. Bunko does not rename it while more than 5"));
     }
     assert!(e.lib("S/W.mokuro.unreadable").exists());
+    assert!(e.lib("S/X.mokuro").exists());
     for n in 1..=2 {
         e.rewrite(&format!("S/{n}.curated.mokuro"), GOOD);
     }
     for _ in 0..3 {
         assert_eq!(e.look(), 0);
+        assert!(e.lib("S/X.mokuro").exists());
     }
     assert_eq!(e.look(), 1);
+    assert!(e.lib("S/X.mokuro.unreadable").exists());
 }
 
 /// A fault that comes and goes does not set a library aside in steps: with five renamed
@@ -899,7 +1263,7 @@ fn no_more_than_five_files_are_renamed() {
         let last = format!("S/{}.mokuro", some[4]);
         if some[0] != "00" {
             let said = format!(
-                "{last}: {}. Bunko does not rename it while 5 renamed files are in the library.",
+                "{last}: {}. Bunko does not rename it while 5 renamed files that it could not read are in the library.",
                 broken()
             );
             assert!(e.notices()[0].2.contains(&said), "{:?}", e.notices());
@@ -919,13 +1283,16 @@ fn no_more_than_five_files_are_renamed() {
 /// the looks go on. The renamed ones count, after a restart too.
 #[test]
 fn an_error_of_many_files_changes_none() {
-    let volumes = ["A", "B", "C", "D", "E", "F", "G"];
+    let volumes = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
     let mut e = Env::of(&volumes);
     for name in &volumes[..6] {
         e.write(&format!("S/{name}.mokuro"), BROKEN);
     }
-    e.write("S/G.mokuro", DAMAGED);
-    e.hour_old("S/G.mokuro");
+    for (name, text) in [("G", DAMAGED), ("H", DAMAGED), ("I", BAD_BYTE)] {
+        e.write(&format!("S/{name}.mokuro"), text);
+        e.hour_old(&format!("S/{name}.mokuro"));
+    }
+    e.own("S/G.mokuro");
     let all = e.names("S");
     assert_eq!(e.start(), 0);
     for _ in 0..5 {
@@ -946,8 +1313,9 @@ fn an_error_of_many_files_changes_none() {
     assert_eq!(e.look(), 1);
     let renamed = e.names("S");
     let renamed = renamed.iter().filter(|n| n.ends_with(".mokuro.unreadable"));
-    assert_eq!(renamed.count(), 5);
+    assert_eq!(renamed.count(), 7);
     assert!(!e.lib("S/G.mokuro").exists());
+    assert!(!e.lib("S/G.mokuro.unreadable").exists());
 
     e.write("S/A.mokuro", BROKEN);
     e.start();
@@ -957,7 +1325,93 @@ fn an_error_of_many_files_changes_none() {
     assert!(e.lib("S/A.mokuro").exists());
     let notices = e.notices();
     assert!(notices[0].1.starts_with("More than 5"), "{notices:?}");
-    assert!(notices[1].1.starts_with("5 OCR files"), "{notices:?}");
+    assert!(notices[1].1.starts_with("7 OCR files"), "{notices:?}");
+}
+
+/// Files that were read whole are no sign of a failing disk: however many are damaged, all
+/// are renamed and OCR makes their text again. After a restart too they take no room from
+/// the five that could not be read, nor do those stop them.
+#[test]
+fn many_damaged_files_do_not_hold_up_ocr() {
+    let names: Vec<String> = (0..20).map(|n| format!("{n:02}")).collect();
+    let volumes: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut e = Env::of(&volumes);
+    let texts = [DAMAGED, BAD_BYTE];
+    let owed = |e: &Env, some: &[&str]| {
+        let owed = |v: &&str| e.owed(&format!("S/{v}.cbz")) == ["g-1"];
+        some.iter().all(owed)
+    };
+    // At start those that nobody has changed lately, later the others.
+    for (n, name) in volumes[..8].iter().enumerate() {
+        e.write(&format!("S/{name}.mokuro"), texts[n % 2]);
+        e.hour_old(&format!("S/{name}.mokuro"));
+    }
+    assert_eq!(e.start(), 0);
+    assert!(owed(&e, &volumes[..8]));
+    for (n, name) in volumes[8..14].iter().enumerate() {
+        e.write(&format!("S/{name}.mokuro"), texts[n % 2]);
+    }
+    for _ in 0..3 {
+        e.look();
+        assert!(e.notices()[0].1.starts_with("6 files block OCR"));
+    }
+    e.look();
+    assert!(owed(&e, &volumes[..14]));
+    let notices = e.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let said = "14 OCR files could not be used, so Bunko renamed them";
+    assert_eq!(notices[0].1, said);
+
+    // Five that cannot be read are still renamed, and no more than five.
+    let restart = |e: &mut Env| {
+        e.start();
+        for _ in 0..4 {
+            e.look();
+        }
+    };
+    for name in &volumes[14..19] {
+        e.write(&format!("S/{name}.mokuro"), BROKEN);
+    }
+    restart(&mut e);
+    assert!(owed(&e, &volumes[..19]));
+    for name in &volumes[14..19] {
+        e.rewrite(&format!("S/{name}.mokuro.unreadable"), GOOD);
+    }
+    e.write("S/19.mokuro", BROKEN);
+    restart(&mut e);
+    assert!(!owed(&e, &volumes[19..]));
+    let said = "S/19.mokuro: ";
+    assert!(e.notices()[0].2.contains(said), "{:?}", e.notices());
+
+    // Nor do those five stop one that is damaged.
+    for text in texts {
+        e.write("S/19.mokuro", text);
+        restart(&mut e);
+        assert!(owed(&e, &volumes[19..]));
+    }
+}
+
+/// The same while the five renamed ones still cannot be read.
+#[test]
+fn five_unreadable_files_do_not_keep_a_damaged_one() {
+    let mut e = Env::of(&["A", "B", "C", "D", "E", "F", "G"]);
+    for name in ["A", "B", "C", "D", "E"] {
+        e.write(&format!("S/{name}.mokuro.unreadable"), BROKEN);
+    }
+    e.write("S/F.mokuro", DAMAGED);
+    e.hour_old("S/F.mokuro");
+    e.write("S/G.mokuro", BAD_BYTE);
+    e.start();
+    assert_eq!(e.owed("S/F.cbz"), ["g-1"]);
+    for _ in 0..3 {
+        assert!(e.owed("S/G.cbz").is_empty());
+        e.look();
+    }
+    assert_eq!(e.owed("S/G.cbz"), ["g-1"]);
+    for (file, text) in [("F", DAMAGED), ("G", BAD_BYTE)] {
+        let kept = std::fs::read(e.lib(&format!("S/{file}.mokuro.unreadable")));
+        assert_eq!(kept.unwrap(), text);
+    }
 }
 
 /// A fault that spreads from folder to folder does not pass the limit in steps: what is
@@ -1132,6 +1586,7 @@ fn closed_folders_count_and_hidden_ones_do_not() {
     assert!(e.notices().is_empty(), "{:?}", e.notices());
     e.write("S/V.mokuro", DAMAGED);
     e.hour_old("S/V.mokuro");
+    e.own("S/V.mokuro");
     assert_eq!(e.start(), 0);
     let said = "S/V.mokuro: damaged. Bunko does not delete it while more than 5 OCR files or folders cannot be read (the log names them).";
     assert_eq!(e.notice(), blocks(said));
@@ -1237,7 +1692,7 @@ fn files_are_found_while_bunko_runs() {
     }
     assert!(e.lib("S/V.mokuro.unreadable").exists());
     assert!(e.lib("S/W.fast.mokuro.unreadable").exists());
-    assert_eq!(e.names("S/extra"), ["X.cbz"]);
+    assert_eq!(e.names("S/extra"), ["X.cbz", "X.mokuro.unreadable"]);
 }
 
 // 6.
@@ -1246,28 +1701,49 @@ fn files_are_found_while_bunko_runs() {
 /// sidecar stays, and the page says why.
 #[test]
 fn a_file_stays_while_its_archive_cannot_be_read() {
-    let mut e = Env::of(&["V", "W"]);
+    let mut e = Env::of(&["V", "W", "X", "Y"]);
     e.write("S/V.cbz", b"no archive");
     e.write("S/W.cbz", &cbz(0));
+    e.write("S/X.cbz", b"no archive");
+    e.write("S/Y.cbz", b"no archive");
     e.write("S/V.mokuro", BROKEN);
     e.write("S/W.mokuro", BROKEN);
+    e.write("S/X.mokuro", BAD_BYTE);
+    e.write("S/Y.mokuro", DAMAGED);
+    e.hour_old("S/X.mokuro");
+    e.hour_old("S/Y.mokuro");
     e.start();
     for _ in 0..5 {
         e.look();
         let hint = &e.notices()[0].2;
-        let why = broken();
-        for (file, archive) in [("V", "damaged"), ("W", "it has no pages")] {
+        for (file, why, archive) in [
+            ("V", broken().as_str(), "damaged"),
+            ("W", broken().as_str(), "it has no pages"),
+            ("X", "has characters that are not UTF-8", "damaged"),
+            ("Y", "damaged", "damaged"),
+        ] {
             let said = format!(
                 "S/{file}.mokuro: {why}, and the volume's archive cannot be read either ({archive})."
             );
             assert!(hint.contains(&said), "{hint}");
         }
     }
-    e.write("S/V.cbz", &cbz(1));
+    for name in ["V", "X", "Y"] {
+        e.write(&format!("S/{name}.cbz"), &cbz(1));
+    }
     e.look();
     assert_eq!(
         e.names("S"),
-        ["V.cbz", "V.mokuro.unreadable", "W.cbz", "W.mokuro"]
+        [
+            "V.cbz",
+            "V.mokuro.unreadable",
+            "W.cbz",
+            "W.mokuro",
+            "X.cbz",
+            "X.mokuro.unreadable",
+            "Y.cbz",
+            "Y.mokuro.unreadable"
+        ]
     );
 }
 
@@ -1295,13 +1771,16 @@ fn a_file_stays_while_its_archive_may_not_be_read() {
 #[cfg(unix)]
 #[test]
 fn a_file_that_cannot_be_renamed_is_shown() {
-    let mut e = Env::of(&["V", "W"]);
+    let mut e = Env::of(&["V", "W", "X", "Y"]);
     if everything_is_allowed(e.dir.path()) {
         return;
     }
     e.write("S/V.mokuro", GOOD);
     mode(&e.lib("S/V.mokuro"), 0o000);
     e.write("S/W.mokuro", DAMAGED);
+    e.own("S/W.mokuro");
+    e.write("S/X.mokuro", DAMAGED);
+    e.write("S/Y.mokuro", BAD_BYTE);
     mode(&e.lib("S"), 0o555);
     for _ in 0..6 {
         e.look();
@@ -1310,13 +1789,18 @@ fn a_file_that_cannot_be_renamed_is_shown() {
     for said in [
         "S/V.mokuro: cannot be read (Permission denied) and cannot be renamed (Permission denied).",
         "S/W.mokuro: damaged and cannot be deleted (Permission denied).",
+        "S/X.mokuro: damaged and cannot be renamed (Permission denied).",
+        "S/Y.mokuro: has characters that are not UTF-8 and cannot be renamed (Permission denied).",
     ] {
         assert!(hint.contains(said), "{hint}");
     }
     assert!(e.changed.borrow().is_empty());
     mode(&e.lib("S"), 0o755);
     assert_eq!(e.look(), 1);
-    assert_eq!(e.names("S"), ["V.cbz", "V.mokuro.unreadable", "W.cbz"]);
+    let sidecars: Vec<String> = e.names("S");
+    let sidecars = sidecars.iter().filter(|n| !n.ends_with(".cbz"));
+    let names = ["V.mokuro", "X.mokuro", "Y.mokuro"].map(|n| format!("{n}.unreadable"));
+    assert!(sidecars.eq(&names));
 }
 
 // 8.
@@ -1346,7 +1830,7 @@ fn a_renamed_file_that_is_readable_again_is_reported() {
     e.rewrite(renamed[1], &gzipped(GOOD));
     // Its name says it is compressed.
     e.rewrite(renamed[2], DAMAGED);
-    let notice = "S/V.mokuro.unreadable: can be read again.\nS/W.mokuro.gz.unreadable: can be read again.\nS/X.mokuro.gz.unreadable: can be read again, but is damaged.";
+    let notice = "S/V.mokuro.unreadable: can be read again.\nS/W.mokuro.gz.unreadable: can be read again.\nS/X.mokuro.gz.unreadable: damaged.";
     let hint = |e: &Env| e.notices()[0].2.clone();
     // Read again once an hour, whatever its size and time say.
     assert!(!hint(&e).ends_with(notice), "{}", hint(&e));
@@ -1465,7 +1949,7 @@ fn files_that_are_no_ocr_files_stay_and_are_shown() {
 /// corrections: it stays, and the page says what is wrong with it.
 #[test]
 fn a_text_that_can_be_repaired_stays_and_is_shown() {
-    let mut e = Env::of(&["A", "B", "C", "D", "E"]);
+    let mut e = Env::of(&["A", "B", "C", "D", "E", "F", "G"]);
     let utf16 = std::str::from_utf8(GOOD).unwrap().encode_utf16();
     let utf16: Vec<u8> = utf16.flat_map(u16::to_le_bytes).collect();
     for (name, bytes) in [
@@ -1474,6 +1958,8 @@ fn a_text_that_can_be_repaired_stays_and_is_shown() {
         ("C.mokuro.gz", gzipped(&gzipped(GOOD))),
         ("D.mokuro", [b"\xff\xfe", &utf16[..]].concat()),
         ("E.mokuro.gz", [&gzipped(GOOD)[..], b"left over"].concat()),
+        ("F.mokuro", utf16),
+        ("G.mokuro", ["\u{feff}\u{feff}".as_bytes(), GOOD].concat()),
     ] {
         e.write(&format!("S/{name}"), &bytes);
         e.hour_old(&format!("S/{name}"));
@@ -1483,7 +1969,7 @@ fn a_text_that_can_be_repaired_stays_and_is_shown() {
     for _ in 0..5 {
         let hint = &e.notices()[0].2;
         assert!(
-            hint.ends_with("S/A.mokuro: compressed, but its name has no .gz (add .gz to the name).\nS/B.mokuro.gz: not compressed, but its name has .gz (take .gz off the name).\nS/C.mokuro.gz: compressed more than once.\nS/D.mokuro: not saved as plain UTF-8.\nS/E.mokuro.gz: longer than its text, with other data behind it."),
+            hint.ends_with("S/A.mokuro: compressed, but its name has no .gz (add .gz to the name).\nS/B.mokuro.gz: not compressed, but its name has .gz (take .gz off the name).\nS/C.mokuro.gz: compressed more than once.\nS/D.mokuro: not saved as plain UTF-8.\nS/E.mokuro.gz: longer than its text, with other data behind it.\nand 2 more."),
             "{hint}"
         );
         assert_eq!(e.look(), 0);
@@ -1554,7 +2040,7 @@ fn a_frozen_volume_is_not_shown() {
 
 // 14.
 
-/// The words of the three notices, for one file and for several.
+/// The words of the four notices, for one file and for several.
 #[test]
 fn the_notices() {
     let mut e = Env::of(&["A", "B", "C", "D", "E", "F", "G"]);
@@ -1586,33 +2072,42 @@ fn the_notices() {
     e.write("S/B.mokuro", DAMAGED);
     e.look();
     let hint = &e.notices()[0].2;
+    assert!(hint.ends_with("S/B.mokuro: damaged. Bunko renames it if this stays so."));
+    e.own("S/B.mokuro");
+    e.look();
+    let hint = &e.notices()[0].2;
     assert!(hint.ends_with("S/B.mokuro: damaged. Bunko deletes it if this stays so."));
     std::fs::remove_file(e.lib("S/B.mokuro")).unwrap();
     e.look();
-    assert_eq!(
-        e.notices(),
-        [(
-            "warn".to_string(),
-            "1 OCR file could not be read, so Bunko renamed it".to_string(),
-            format!(
-                "OCR can make this text again. The renamed file keeps any corrections; new text does not have them. Bunko never deletes it or puts it back.\nS/A.mokuro.unreadable: {why}."
-            )
-        )]
-    );
+    let renamed = format!("{RENAMED}\nS/A.mokuro.unreadable: {why}.");
+    assert_eq!(e.notice(), renamed);
     e.write("S/B.mokuro.unreadable", GOOD);
     e.look();
     assert_eq!(
         e.notices(),
         [(
             "warn".to_string(),
-            "2 OCR files could not be read, so Bunko renamed them".to_string(),
+            "2 OCR files could not be used, so Bunko renamed them".to_string(),
             format!(
-                "OCR can make this text again. The renamed files keep any corrections; new text does not have them. Bunko never deletes them or puts them back.\nS/A.mokuro.unreadable: {why}.\nS/B.mokuro.unreadable: can be read again."
+                "{RENAMED_SOME}\nS/A.mokuro.unreadable: {why}.\nS/B.mokuro.unreadable: can be read again."
             )
         )]
     );
     std::fs::remove_file(e.lib("S/A.mokuro.unreadable")).unwrap();
     std::fs::remove_file(e.lib("S/B.mokuro.unreadable")).unwrap();
+    e.write("S/A.edit.mokuro", DAMAGED);
+    e.write("S/B.edit.mokuro.gz", DAMAGED);
+    e.start();
+    assert_eq!(
+        e.notices(),
+        [(
+            "warn".to_string(),
+            "2 damaged OCR files may hold corrections, so Bunko keeps them".to_string(),
+            format!("{KEPT_SOME}\nS/A.edit.mokuro: damaged.\nS/B.edit.mokuro.gz: damaged.")
+        )]
+    );
+    std::fs::remove_file(e.lib("S/A.edit.mokuro")).unwrap();
+    std::fs::remove_file(e.lib("S/B.edit.mokuro.gz")).unwrap();
     for name in ["A", "B", "C", "D", "E", "F", "G"] {
         e.write(&format!("S/{name}.mokuro"), BROKEN);
     }
@@ -1814,6 +2309,7 @@ mod server {
                 put(library, &format!("S/{name}.cbz"), &cbz(1));
             }
             put(library, "S/V.mokuro", b"null");
+            put(library, "S/V.curated.mokuro", DAMAGED);
             put(library, "S/W.mokuro", DAMAGED);
             let old = std::fs::File::options()
                 .write(true)
@@ -1824,13 +2320,21 @@ mod server {
         .await;
         server.start();
         eventually("the first look", || !server.notices().is_empty()).await;
-        assert_eq!(
-            named(&server.notices()[0]),
-            "it.\nS/V.mokuro: not an OCR file."
-        );
+        let notices = server.notices();
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert_eq!(named(&notices[0]), "it.\nS/V.mokuro: not an OCR file.");
+        assert!(notices[1].ends_with("\nS/V.curated.mokuro: damaged."));
+        assert!(notices[2].ends_with("\nS/W.mokuro.unreadable: damaged."));
         let library = server.dir.path().join("storage/library");
         assert!(!library.join("S/W.mokuro").exists());
-        assert!(library.join("S/V.mokuro").exists());
+        for (kept, bytes) in [
+            ("V.mokuro", &b"null"[..]),
+            ("V.curated.mokuro", DAMAGED),
+            ("W.mokuro.unreadable", DAMAGED),
+        ] {
+            let now = std::fs::read(library.join("S").join(kept));
+            assert_eq!(now.unwrap(), bytes, "{kept}");
+        }
     }
 
     /// It looks again and again: a file that is damaged but too new for the look at start
@@ -1849,6 +2353,13 @@ mod server {
             put(library, "S/V.mokuro", DAMAGED);
         })
         .await;
+        // What Bunko wrote a moment ago.
+        let row = bunko_db::OcrSidecar {
+            sidecar_path: "S/V.mokuro".into(),
+            volume_key: "S/V.cbz".into(),
+            ..Default::default()
+        };
+        server.services.db.record_ocr_sidecar(&row).unwrap();
         let every = Duration::from_millis(200);
         server.services.sidecar_look_every = every;
         let started = std::time::Instant::now();
@@ -1931,13 +2442,14 @@ mod server {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connected_folder_is_only_reported_on() {
         let files = [
+            ("S/U.mokuro", BAD_BYTE),
             ("S/V.mokuro", DAMAGED),
             ("S/W.mokuro", GOOD),
             ("S/X.mokuro", GOOD),
             ("S/Y.fast.mokuro", DAMAGED),
         ];
         let server = Server::new(LibraryBackend::Folder, None, |folder| {
-            for name in ["V", "W", "X", "Y"] {
+            for name in ["U", "V", "W", "X", "Y"] {
                 put(folder, &format!("S/{name}.cbz"), &cbz(1));
             }
             for (rel, bytes) in files {
@@ -1977,7 +2489,7 @@ mod server {
         for _ in 0..6 {
             assert_eq!(
                 notice(),
-                "them.\nS/V.mokuro: damaged.\nS/W.mokuro: cannot be read (Bunko may not read S/W.mokuro).\nS/Z.mokuro: a folder has this name."
+                "them.\nS/U.mokuro: has characters that are not UTF-8.\nS/V.mokuro: damaged.\nS/W.mokuro: cannot be read (Bunko may not read S/W.mokuro).\nS/Z.mokuro: a folder has this name."
             );
         }
         assert!(changed.borrow().is_empty());
@@ -1987,7 +2499,7 @@ mod server {
         }
         assert_eq!(
             notice(),
-            "them.\nS/V.mokuro: damaged.\nS/Z.mokuro: a folder has this name."
+            "them.\nS/U.mokuro: has characters that are not UTF-8.\nS/V.mokuro: damaged.\nS/Z.mokuro: a folder has this name."
         );
         // Its series is compiled again.
         assert_eq!(*changed.borrow(), [library.join("S/W.mokuro")]);

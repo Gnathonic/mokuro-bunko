@@ -923,9 +923,15 @@ pages, and the archive's size and mtime at the time.
 There is one row per file on disk. A re-run replaces it. It is deleted when
 the file goes: its volume is deleted or moved away over WebDAV, the sidecar
 itself is deleted or overwritten over WebDAV, or Bunko deletes it as damaged or
-renames it as unreadable. A series folder moved over WebDAV takes its rows with it. A
-sidecar with no row has an unknown producer (it predates the table, or
+renames it because it cannot be used. A series folder moved over WebDAV takes its rows
+with it. A sidecar with no row has an unknown producer (it predates the table, or
 arrived some other way) and is never attributed.
+
+The row also tells Bunko its own output from a file that may hold corrections. A damaged
+sidecar is deleted only when it has a row and is as old as the row (up to a minute older,
+for the wait between the file's last byte and its place in the library). Any other, one
+changed since or one with no row, is renamed when it holds up OCR, and else stays (see
+[troubleshooting](troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)).
 
 On the admin card's History line, a machine's share of a generation comes
 from these rows (its sidecars of that row on disk now), so every machine's

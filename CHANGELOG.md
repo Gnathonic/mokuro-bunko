@@ -148,19 +148,23 @@
     `<name>.unreadable` after 15 minutes, when the volume's archive can be read, and OCR
     makes the text again. The renamed file keeps any corrections. Bunko never deletes it
     or puts it back, and says when it can be read again.
-  - A damaged file is deleted, and OCR makes the text again: at start if the file has not
-    changed for ten minutes, else once it has stayed the same for 15 minutes. At start this
-    goes for every damaged `.mokuro` file, corrections, files made by hand and names in
-    capitals (`V.MOKURO`) too; the log names each, and OCR makes only its own again. One
-    byte order mark at the start of a file is no damage.
-  - A file whose text is still there stays: one with the wrong name (compressed without
-    `.gz`, or `.gz` and not compressed), compressed more than once, not saved as
-    UTF-8 (but as UTF-16 or Shift_JIS, for example) or with a few wrong characters, or
-    with other data behind the text.
+  - A damaged file that may hold corrections is renamed in the same way: any that Bunko
+    did not write, or that was changed since. This happens at start if the file has not
+    changed for ten minutes, else once it has stayed the same for 15 minutes. One that
+    does not hold up OCR (a correction, a file made by hand, that of a model that is
+    switched off) stays where it is, and the page names it until it is repaired or gone.
+  - A damaged file that Bunko wrote itself, and that nobody changed since, is deleted, and
+    OCR makes the text again. The log names each. One byte order mark at the start of a
+    file is no damage.
+  - A file that holds up OCR and has characters that are not UTF-8, a few damaged ones or
+    all of them (Shift_JIS, for example), is renamed as well.
+  - A file whose text is whole stays: one with the wrong name (compressed without `.gz`,
+    or `.gz` and not compressed), compressed more than once, saved as UTF-16, or with
+    other data behind the text.
   - When more than five files that block OCR cannot be read, none is renamed. No damaged
-    file is deleted while more than five OCR files of any kind cannot be read. A folder
-    that cannot be listed counts as one. Nor is a file renamed while five renamed ones are
-    in the library.
+    file is deleted or renamed while more than five OCR files of any kind cannot be read.
+    A folder that cannot be listed counts as one. Nor is a file that cannot be read
+    renamed while five such renamed ones are in the library.
 
   In a connected folder or a cloud library Bunko renames and deletes nothing. There it
   checks the main file (`<volume>.mokuro`) of each volume that is directly in a series'
@@ -368,6 +372,11 @@
   again every few seconds, and the rest of the library is written meanwhile, also after a
   restart. Once the folders are back, those files are written. What Bunko itself wrote
   within the last hour can stay listed until Bunko lists the whole library again.
+- **While it holds them back, the admin panel says what happens next.** Bunko lists the
+  folder again every 10 minutes and takes the files out of the library once two lists in a
+  row miss the same ones, unless they are put back before that. When the library's own
+  folder was removed, renamed or moved, Bunko removes nothing until it is back in its
+  place.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now

@@ -1396,9 +1396,12 @@ impl Thumbnails {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarCheck {
     Valid,
-    /// Read whole, and not JSON as Python reads it (a damaged gzip included): safe to
-    /// delete.
+    /// Read whole, and not JSON as Python reads it (a damaged gzip included).
     Invalid,
+    /// Read whole, and it begins and ends as an OCR file's text does, but there are bytes
+    /// in it that are not UTF-8: damaged ones, or all of it is in another encoding
+    /// (Shift_JIS).
+    BadCharacters,
     /// Over [`bunko_library::sidecar::MAX_SIDECAR_BYTES`] (inflated): unreadable here, but
     /// not provably damaged, so it is left alone.
     TooLarge,
@@ -1576,17 +1579,24 @@ fn refused(mut data: Vec<u8>, gz: bool, cap: u64) -> SidecarCheck {
         }
     }
     let as_named = packed == u32::from(gz);
-    if utf16_unit(&data).is_some() && data.len() as u64 > MAX_ODD {
+    let utf16 = utf16_unit(&data).is_some();
+    if utf16 && data.len() as u64 > MAX_ODD {
         return SidecarCheck::Repairable(NOT_UTF8);
     }
     let (text, utf8) = decoded(data);
+    // A text in UTF-16, or behind a second mark, is whole.
+    let not_utf8 = if utf8 || utf16 {
+        SidecarCheck::Repairable(NOT_UTF8)
+    } else {
+        SidecarCheck::BadCharacters
+    };
     // One byte-order mark is read past, as by whoever reads the file.
     let marks = text.chars().take_while(|c| *c == '\u{feff}').count();
     let text = text.trim_start_matches('\u{feff}');
     match bunko_library::sidecar::judge_text(text) {
         JsonText::ObjectAndMore => SidecarCheck::Repairable(MORE_BEHIND),
         JsonText::Object if more => SidecarCheck::Repairable(MORE_BEHIND),
-        JsonText::Object if !utf8 || marks > 1 => SidecarCheck::Repairable(NOT_UTF8),
+        JsonText::Object if !utf8 || marks > 1 => not_utf8,
         JsonText::Object if packed > 1 => SidecarCheck::Repairable(PACKED_AGAIN),
         JsonText::Object if !as_named => SidecarCheck::Misnamed { gz: packed == 1 },
         // Nothing wrong: the first look was given other bytes.
@@ -1598,7 +1608,7 @@ fn refused(mut data: Vec<u8>, gz: bool, cap: u64) -> SidecarCheck {
         // Shift_JIS, Big5 and GBK have characters whose second byte is a backslash, which
         // breaks the text for this look alone. A cut one lacks its end.
         JsonText::Broken if !utf8 && text.starts_with('{') && text.trim_end().ends_with('}') => {
-            SidecarCheck::Repairable(NOT_UTF8)
+            not_utf8
         }
         // Nested deeper than Bunko reads.
         JsonText::Broken
@@ -1692,9 +1702,10 @@ fn holds_jxl(cbz: &Path) -> bool {
         .is_ok_and(|entries| entries.iter().any(|e| suffix_lower(&e.filename) == ".jxl"))
 }
 
-/// `_remove_corrupt_sidecars`: delete every damaged library sidecar; returns how many. The
-/// look at start ([`crate::ocr::unusable`]) with no model in view: it leaves alone what
-/// cannot be read, what was changed lately, and what a WebDAV write holds (`locks`).
+/// `_remove_corrupt_sidecars`: delete the damaged library sidecars that `db` shows to be
+/// Bunko's own output; returns how many. The look at start ([`crate::ocr::unusable`]) with
+/// no model in view: it leaves alone what may hold corrections, what cannot be read, what
+/// was changed lately, and what a WebDAV write holds (`locks`).
 pub fn remove_corrupt_sidecars(
     library: &Path,
     db: Option<&Database>,
@@ -3046,7 +3057,8 @@ mod tests {
             assert_eq!(is_valid_sidecar(&path), read, "{name}");
         }
         settle(&lib.join("S"));
-        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 3);
+        let own = all_bunkos_own(&lib);
+        assert_eq!(remove_corrupt_sidecars(&lib, Some(&own), &no_locks()), 3);
         let mut left: Vec<String> = std::fs::read_dir(lib.join("S"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -3086,7 +3098,8 @@ mod tests {
         std::fs::write(lib.join("S/E.MOKURO"), b"\xEF\xBB\xBF{\"pages\": []}").unwrap();
         std::fs::write(lib.join("S/F.mokuro.gz"), gz(b"\xEF\xBB\xBF{}")).unwrap();
         settle(&lib.join("S"));
-        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 2);
+        let own = all_bunkos_own(&lib);
+        assert_eq!(remove_corrupt_sidecars(&lib, Some(&own), &no_locks()), 2);
         let mut left: Vec<String> = std::fs::read_dir(lib.join("S"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -3109,10 +3122,10 @@ mod tests {
         std::fs::write(lib.join("S/deep.mokuro"), nest(100_000)).unwrap();
         std::fs::write(lib.join("S/nested.mokuro"), nest(200)).unwrap();
         settle(&lib.join("S"));
-        let lib2 = lib.clone();
+        let (lib2, own) = (lib.clone(), all_bunkos_own(&lib));
         let removed = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
-            .spawn(move || remove_corrupt_sidecars(&lib2, None, &no_locks()))
+            .spawn(move || remove_corrupt_sidecars(&lib2, Some(&own), &no_locks()))
             .unwrap()
             .join()
             .unwrap();
@@ -3159,6 +3172,28 @@ mod tests {
         }
     }
 
+    /// A database that has every file of `S` as Bunko's own output, as Bunko wrote it.
+    fn all_bunkos_own(lib: &Path) -> Database {
+        let file = lib.with_file_name("mokuro.db");
+        let db = Database::open(&file).unwrap();
+        let raw = rusqlite::Connection::open(&file).unwrap();
+        for e in std::fs::read_dir(lib.join("S")).unwrap() {
+            let e = e.unwrap();
+            let rel = format!("S/{}", e.file_name().to_string_lossy());
+            let written = mtime(&e.path()).duration_since(std::time::UNIX_EPOCH);
+            db.record_ocr_sidecar(&bunko_db::OcrSidecar {
+                sidecar_path: rel.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+            let set = "UPDATE ocr_sidecars SET written_at = datetime(?, 'unixepoch') \
+                       WHERE sidecar_path = ?";
+            raw.execute(set, (written.unwrap().as_secs() as i64, rel))
+                .unwrap();
+        }
+        db
+    }
+
     fn gzipped(text: &[u8]) -> Vec<u8> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(text).unwrap();
@@ -3191,33 +3226,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lib = tmp.path().join("library");
         std::fs::create_dir_all(lib.join("S")).unwrap();
-        let db = Database::open(tmp.path().join("mokuro.db")).unwrap();
         let locked = ["S/good.mokuro", "S/good.mokuro.gz", "S/odd.fast.mokuro"];
         std::fs::write(lib.join(locked[0]), br#"{"pages": []}"#).unwrap();
         std::fs::write(lib.join(locked[1]), gzipped(br#"{"pages": []}"#)).unwrap();
         std::fs::write(lib.join(locked[2]), br#"{"pages": ["#).unwrap();
         std::fs::write(lib.join("S/bad.mokuro"), br#"{"pages": ["#).unwrap();
-        for rel in locked.iter().copied().chain(["S/bad.mokuro"]) {
-            db.record_ocr_sidecar(&bunko_db::OcrSidecar {
-                sidecar_path: rel.into(),
-                volume_key: "S/V.cbz".into(),
-                generation_id: "g".into(),
-                generation_name: "g".into(),
-                machine: "local".into(),
-                account: None,
-                engine: None,
-                detector: None,
-                precision: None,
-                runner_build: None,
-                pages: None,
-                failed_pages: None,
-                archive_size: None,
-                archive_mtime_ns: None,
-                written_at: String::new(),
-            })
-            .unwrap();
-        }
         settle(&lib.join("S"));
+        let db = all_bunkos_own(&lib);
         let mode = |bits| {
             for rel in locked {
                 let bits = std::fs::Permissions::from_mode(bits);
@@ -3358,7 +3373,7 @@ mod tests {
                 check_failing(&data, gz, 9, 0, K::Other)
             };
             assert_eq!(whole(valid), SidecarCheck::Valid);
-            assert_eq!(whole(odd), SidecarCheck::Repairable(NOT_UTF8));
+            assert_eq!(whole(odd), SidecarCheck::BadCharacters);
             assert_eq!(whole(bad), SidecarCheck::Invalid);
         }
     }
@@ -3471,7 +3486,8 @@ mod tests {
     }
 
     /// What the check calls valid is what the metadata pass can use, and a text that can
-    /// still be got out of a file by hand is no damaged one.
+    /// still be got out of a file by hand is no damaged one. A text with bytes in it that
+    /// are not UTF-8 is told from a whole one saved as UTF-16.
     #[test]
     fn a_text_that_can_be_repaired_by_hand_is_not_damaged() {
         let good = r#"{"title": "第一巻", "pages": [{"blocks": [{"lines": ["あい", "うえ"]}]}]}"#;
@@ -3499,7 +3515,7 @@ mod tests {
             )
         };
         let join = |parts: &[&[u8]]| parts.concat();
-        use SidecarCheck::{Invalid, Misnamed, NotOcr, Repairable, Valid};
+        use SidecarCheck::{BadCharacters, Invalid, Misnamed, NotOcr, Repairable, Valid};
         let cases: Vec<(&str, &str, Vec<u8>, SidecarCheck)> = vec![
             ("whole", "mokuro", good.into(), Valid),
             ("a mark", "mokuro", format!("{mark}{good}").into(), Valid),
@@ -3570,17 +3586,24 @@ mod tests {
                 join(&[good.as_bytes(), &other.as_bytes()[30..]]),
                 Repairable(MORE_BEHIND),
             ),
-            (
-                "a flipped bit",
-                "mokuro",
-                flipped.clone(),
-                Repairable(NOT_UTF8),
-            ),
+            ("a flipped bit", "mokuro", flipped.clone(), BadCharacters),
             (
                 "a flipped bit, packed",
                 "mokuro.gz",
                 gzipped(&flipped),
-                Repairable(NOT_UTF8),
+                BadCharacters,
+            ),
+            (
+                "a flipped bit behind a mark",
+                "mokuro",
+                join(&[mark.as_bytes(), &flipped]),
+                BadCharacters,
+            ),
+            (
+                "a flipped bit and bytes behind",
+                "mokuro.gz",
+                join(&[&gzipped(&flipped), b"left over"]),
+                Repairable(MORE_BEHIND),
             ),
             (
                 "UTF-16 LE",
@@ -3601,6 +3624,18 @@ mod tests {
                 Repairable(NOT_UTF8),
             ),
             (
+                "UTF-16 with a broken character",
+                "mokuro",
+                utf16(mark, |u| {
+                    if u == 0x3044 {
+                        [0, 0xd8]
+                    } else {
+                        u.to_le_bytes()
+                    }
+                }),
+                Repairable(NOT_UTF8),
+            ),
+            (
                 "UTF-16, packed",
                 "mokuro.gz",
                 gzipped(&utf16(mark, u16::to_le_bytes)),
@@ -3616,19 +3651,19 @@ mod tests {
                 "Shift_JIS",
                 "mokuro",
                 in_code_page(b"\x83\x5c", b"\x95\x5c"),
-                Repairable(NOT_UTF8),
+                BadCharacters,
             ),
             (
                 "Shift_JIS, packed",
                 "mokuro.gz",
                 gzipped(&in_code_page(b"\x83\x5c", b"\x95\x5c")),
-                Repairable(NOT_UTF8),
+                BadCharacters,
             ),
             (
                 "Big5",
                 "mokuro",
                 in_code_page(b"\xa5\x5c", b"\xa5\x5c"),
-                Repairable(NOT_UTF8),
+                BadCharacters,
             ),
             (
                 "cut Shift_JIS",
@@ -3685,8 +3720,12 @@ mod tests {
             let used = bunko_library::sidecar::compile_sidecar(&path);
             let used = used.is_some_and(|text| text.pages.is_some());
             assert_eq!(got == Valid, used, "{what}");
+            // Nobody's: it stays, whatever it is. Bunko's own: a damaged one goes.
             settle(&lib.join("S"));
-            remove_corrupt_sidecars(&lib, None, &no_locks());
+            assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 0);
+            assert_eq!(std::fs::read(&path).unwrap(), *data, "{what}");
+            let own = all_bunkos_own(&lib);
+            remove_corrupt_sidecars(&lib, Some(&own), &no_locks());
             let left = std::fs::read(&path).ok();
             assert_eq!(left.as_ref(), (got != Invalid).then_some(data), "{what}");
         }
@@ -3720,7 +3759,8 @@ mod tests {
         );
         std::fs::write(lib.join("S/old.mokuro"), b"{").unwrap();
         set_mtime(&lib.join("S/old.mokuro"), an_hour_ago());
-        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 1);
+        let own = all_bunkos_own(&lib);
+        assert_eq!(remove_corrupt_sidecars(&lib, Some(&own), &no_locks()), 1);
         assert!(!lib.join("S/old.mokuro").exists());
         assert!(future.exists());
         writer.write_all(&good[20..]).unwrap();
@@ -3729,7 +3769,8 @@ mod tests {
         // Never finished: gone at a later start.
         std::fs::write(&copied, &good[..20]).unwrap();
         settle(&lib.join("S"));
-        assert_eq!(remove_corrupt_sidecars(&lib, None, &no_locks()), 2);
+        let own = all_bunkos_own(&lib);
+        assert_eq!(remove_corrupt_sidecars(&lib, Some(&own), &no_locks()), 2);
     }
 
     /// Only the file that was judged is removed: not one put in its place since, nor
@@ -3750,11 +3791,12 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             set_mtime(&path, old);
         }
+        let own = all_bunkos_own(&lib);
         let dav = bunko_dav::PathWriteLocks::new();
         let locks: crate::ocr::types::PathLocks =
             Arc::new(crate::ocr::types::DavLocks(dav.clone()));
         let writing = dav.try_lock(&lib.join("S/HELD.mokuro")).unwrap();
-        let removed = remove_corrupt_sidecars_with(&lib, None, &locks, &|path| {
+        let removed = remove_corrupt_sidecars_with(&lib, Some(&own), &locks, &|path| {
             let (bytes, mtime) = match path.file_stem().unwrap().to_str().unwrap() {
                 "longer" => (longer, old),
                 "same_size" => (same_size, old + Duration::from_secs(1)),
@@ -3770,7 +3812,7 @@ mod tests {
         }
         assert_eq!(dav.held_count(), 1, "the sweep's own locks are let go");
         drop(writing);
-        assert_eq!(remove_corrupt_sidecars(&lib, None, &locks), 1);
+        assert_eq!(remove_corrupt_sidecars(&lib, Some(&own), &locks), 1);
         assert!(!lib.join("S/held.mokuro").exists());
     }
 
@@ -3918,8 +3960,9 @@ mod tests {
         std::fs::write(lib.join("S/crc.mokuro.gz"), wrong).unwrap();
         std::fs::write(lib.join("S/whole.mokuro.gz"), &whole).unwrap();
         settle(&lib.join("S"));
+        let own = all_bunkos_own(&lib);
         assert_eq!(
-            remove_corrupt_sidecars(&lib, None, &no_locks()),
+            remove_corrupt_sidecars(&lib, Some(&own), &no_locks()),
             whole.len() + 1
         );
         assert_eq!(std::fs::read_dir(lib.join("S")).unwrap().count(), 1);
