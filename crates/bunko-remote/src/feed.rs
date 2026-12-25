@@ -39,7 +39,9 @@
 //! indexed nodes, in a FULL_SYNC sweep or within [`FeedConfig::suspect_window`] in
 //! STEADY, or a root removed, renamed or moved, put the engine in
 //! [`EngineState::Suspect`]. The removals are stashed, not applied, until
-//! [`FeedHandle::confirm_suspect`] or two consecutive full re-lists agree on them.
+//! [`FeedHandle::confirm_suspect`] or two consecutive full re-lists agree on them. The
+//! index shows their folders until then, and what Bunko has to write there waits
+//! ([`FeedHandle::holds_back`]).
 //! A duplicate merge, by the reader or anyone, is never a catastrophe: only removals
 //! that make a library path disappear count (a trashed shadowed copy, an emptied
 //! duplicate folder count 0), and a root member that is vacated (every node in it
@@ -88,6 +90,14 @@
 //! one run (the fake), an earlier page of the run, which the next page of the same
 //! run, fetched at once, corrects.
 //!
+//! **What a driver that compares listings cannot miss**: it reports as removed what its
+//! last snapshot holds and a listing no longer shows, and a file Bunko wrote is in no
+//! snapshot before a listing showed it. So on a path-id provider the driver is told what
+//! the index holds before it is asked for changes ([`Backend::held`]): everything after
+//! the start and after a FULL_SYNC (whose cursor is older than its listing), then each
+//! node Bunko wrote since. What it then misses it confirms with the server like any other
+//! removal. Removals held back (D19) are not told: they are missing already.
+//!
 //! Lock order: the commit window, then the index. [`FeedState`] methods run with the
 //! index locked and must not lock it themselves; [`CloudHooks`], the foreign-JSON
 //! callback and the sinks run unlocked (the commit window released too).
@@ -106,9 +116,11 @@ use tokio::sync::{OwnedRwLockWriteGuard, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::backend::{BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Pid, RNode};
-use crate::index::{Index, IndexChange, ROOT_EID, RelPath};
-use crate::names::{CONTROL_FILES, is_series_queue_path, nfc};
+use crate::backend::{
+    BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Held, Pid, RNode,
+};
+use crate::index::{Index, IndexChange, KIND_DIR, ROOT_EID, RelPath};
+use crate::names::{CONTROL_FILES, answers_for, is_series_queue_path, mark, nfc};
 
 /// Consecutive failures before the engine reports [`EngineState::Offline`].
 const OFFLINE_AFTER: u32 = 3;
@@ -188,8 +200,9 @@ pub trait FeedState: Send + Sync {
     fn keep_on_sweep(&self, _pid: &str) -> bool {
         false
     }
-    /// The upsert matches a ledger row exactly on `(pid, parent_pid, name, cver)`:
-    /// Bunko's own write, already announced at publish (D21). `name` is NFC.
+    /// The upsert matches a ledger row on `(pid, parent_pid, name, cver)`, exactly but for
+    /// the mark of a weak tag the row has: Bunko's own write, already announced at publish
+    /// (D21). `name` is NFC.
     fn is_own_echo(&self, _pid: &str, _parent_pid: Option<&str>, _name: &str, _cver: &str) -> bool {
         false
     }
@@ -456,8 +469,11 @@ fn reader_change(c: &IndexChange) -> bool {
 
 /// A main or layer sidecar: `.mokuro`, `.mokuro.gz`, `.<layer>.mokuro`.
 fn is_sidecar(rel: &RelPath) -> bool {
-    let n = last_seg(rel).to_ascii_lowercase();
-    n.ends_with(".mokuro") || n.ends_with(".mokuro.gz")
+    use bunko_core::sidecar_names::{Suffix, suffix_of};
+    matches!(
+        suffix_of(last_seg(rel)),
+        Some(Suffix::Mokuro | Suffix::MokuroGz)
+    )
 }
 
 /// `series.json` in any spelling the filename fold joins (`ſeries.json`).
@@ -581,17 +597,21 @@ const OWN_WRITES_MAX: usize = 65_536;
 /// Rounds of re-reads for one page: each further round needs yet another own write of
 /// a node the page holds, committed while the round's re-reads ran.
 const RESTAT_ROUNDS: u32 = 3;
+/// How many looks for a node Bunko wrote the driver is to be told of: it is noted just
+/// before the index has it, and one that Bunko moved away or deleted is never there.
+const UNTOLD_LOOKS: u32 = 8;
 
 /// The own writes (COMMITTED ledger and index rewrites) that landed while a STEADY page
 /// was being fetched and applied, so the page is not trusted over them (module docs,
 /// "Own writes after a page was cut"). Only the page on its way is remembered: a fetch
-/// that begins forgets the last one's.
-#[derive(Default)]
+/// that begins forgets the last one's. Beside it, the own writes the driver is still to be
+/// told of ([`Core::tell_held`]).
 struct OwnWrites {
     inner: Mutex<OwnInner>,
+    /// The provider's ids are paths: only such a driver is told.
+    path_ids: bool,
 }
 
-#[derive(Default)]
 struct OwnInner {
     /// Counts every own write; a fetch or a re-read is stamped with it as it begins.
     seq: u64,
@@ -601,9 +621,33 @@ struct OwnInner {
     by_pid: HashMap<Pid, (u64, bool)>,
     /// The map was full at this `seq`: every node counts as written since.
     all_since: Option<u64>,
+    /// The driver is to be told everything the index holds.
+    tell_all: bool,
+    /// Own writes the driver was not told of: pid → (the write moved or removed a folder,
+    /// how often the index did not have the node when it was to be told).
+    untold: HashMap<Pid, (bool, u32)>,
 }
 
 impl OwnWrites {
+    fn new(path_ids: bool) -> OwnWrites {
+        OwnWrites {
+            inner: Mutex::new(OwnInner {
+                seq: 0,
+                open: false,
+                by_pid: HashMap::new(),
+                all_since: None,
+                tell_all: true,
+                untold: HashMap::new(),
+            }),
+            path_ids,
+        }
+    }
+
+    /// Tell the driver everything the index holds, at the next look.
+    fn tell_all(&self) {
+        self.inner.lock().tell_all = true;
+    }
+
     /// A page's fetch begins: forget what came before, remember from now on. Returns
     /// the stamp of what the page will say.
     fn open(&self) -> u64 {
@@ -632,6 +676,14 @@ impl OwnWrites {
     fn note(&self, pid: &str, subtree: bool) {
         let mut g = self.inner.lock();
         g.seq += 1;
+        if self.path_ids {
+            if g.untold.len() >= OWN_WRITES_MAX {
+                g.untold.clear();
+                g.tell_all = true;
+            }
+            let e = g.untold.entry(pid.to_string()).or_default();
+            *e = (e.0 | subtree, 0);
+        }
         if !g.open {
             return;
         }
@@ -709,6 +761,12 @@ struct Core<B: Backend> {
     own: Arc<OwnWrites>,
     /// Called when an index write found the disk full ([`Feed::on_disk_full`]).
     on_full: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The error the provider answers with now ([`FeedHandle::failing`]).
+    failing: Arc<Mutex<Option<String>>>,
+    /// The folders among the stashed removals ([`FeedHandle::holds_back`]).
+    held_back: Arc<Mutex<HashSet<RelPath>>>,
+    /// The first sync of this run is over ([`FeedHandle::wait_synced`]).
+    synced: watch::Sender<bool>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -738,6 +796,62 @@ impl<B: Backend> Core<B> {
             }),
             _ => held.is_some(),
         }
+    }
+
+    /// Tell the driver what the index holds and no listing may have shown it (module docs,
+    /// "What a driver that compares listings cannot miss"), but for the roots and the
+    /// removals in `stash`.
+    fn tell_held(&self, stash: &BTreeSet<Pid>) -> rusqlite::Result<()> {
+        if !self.caps.path_ids {
+            return Ok(());
+        }
+        let mut held: Vec<Held> = Vec::new();
+        {
+            let of = |n: RNode| Held {
+                pid: n.pid,
+                version: n.version,
+                is_dir: n.is_dir,
+            };
+            let idx = self.index.lock();
+            let mut own = self.own.inner.lock();
+            if own.tell_all {
+                held = idx
+                    .conn()
+                    .prepare("SELECT pid, version, kind FROM node")?
+                    .query_map([], |r| {
+                        Ok(Held {
+                            pid: r.get(0)?,
+                            version: r.get(1)?,
+                            is_dir: r.get::<_, i64>(2)? == KIND_DIR,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                own.tell_all = false;
+            }
+            own.untold.retain(|pid, (subtree, misses)| {
+                let Some(n) = idx.node(pid) else {
+                    *misses += 1;
+                    return *misses < UNTOLD_LOOKS;
+                };
+                let mut dirs: Vec<Pid> = (*subtree && n.is_dir)
+                    .then(|| pid.clone())
+                    .into_iter()
+                    .collect();
+                held.push(of(n));
+                while let Some(d) = dirs.pop() {
+                    let below = idx.nodes_under(&d);
+                    dirs.extend(below.iter().filter(|n| n.is_dir).map(|n| n.pid.clone()));
+                    held.extend(below.into_iter().map(of));
+                }
+                false
+            });
+            let roots = idx.roots();
+            held.retain(|n| !stash.contains(&n.pid) && !roots.contains(&n.pid));
+        }
+        if !held.is_empty() {
+            self.backend.held(held);
+        }
+        Ok(())
     }
 
     fn abs(&self, rel: &RelPath) -> PathBuf {
@@ -1110,22 +1224,38 @@ impl<B: Backend> Core<B> {
 
     /// A path-id provider only: `stale` is what a full listing no longer shows and a
     /// sweep is about to remove. Ask the provider for the top of each such subtree
-    /// ([`Index::removal_tops`]), one call at a time; one that is still there means
-    /// the listing was not the whole tree (a server that cut it short), and nothing
-    /// may be swept on its word.
+    /// ([`Index::removal_tops`]), one call at a time; one that is still there (an answer
+    /// about another entry does not say so, [`answers_for`]) means the listing was not the
+    /// whole tree (a server that cut it short), and nothing may be swept on its word.
     async fn confirm_sweep(&self, stale: &HashSet<Pid>) -> Result<(), BErr> {
         if stale.is_empty() {
             return Ok(());
         }
         let tops = self.index.lock().removal_tops(stale);
         for pid in tops {
-            if self.backend.stat(&pid).await?.is_some_and(|n| !n.trashed) {
+            // Nothing is below a file: the listing showed one where the folder was, and some
+            // servers have another answer than "not there" for a path that goes on after it.
+            if self.caps.path_ids && self.below_a_file(&pid, stale) {
+                continue;
+            }
+            let node = self.backend.stat(&pid).await?;
+            if node.is_some_and(|n| !n.trashed && answers_for(&n.pid, &pid)) {
                 return Err(BErr::Transient(format!(
                     "the full listing left out {pid:?}, which is still there; nothing is swept"
                 )));
             }
         }
         Ok(())
+    }
+
+    /// The folder `pid` was in is a file now, as the listing just taken shows.
+    fn below_a_file(&self, pid: &str, stale: &HashSet<Pid>) -> bool {
+        let idx = self.index.lock();
+        let parent = idx.node(pid).and_then(|n| n.parent);
+        parent
+            .filter(|p| !stale.contains(p))
+            .and_then(|p| idx.node(&p))
+            .is_some_and(|p| !p.is_dir)
     }
 
     /// Commit one FULL_SYNC chunk and deliver what it produced.
@@ -1304,10 +1434,12 @@ impl<B: Backend> Feed<B> {
     /// the store (`Index` is `Send`, not `Sync`).
     pub fn new(backend: Arc<B>, index: Arc<Mutex<Index>>, cfg: FeedConfig) -> Feed<B> {
         let caps = backend.caps();
+        index.lock().set_path_ids(caps.path_ids);
         let (state_tx, _) = watch::channel(EngineState::Init);
         Feed {
             core: Core {
                 backend,
+                own: Arc::new(OwnWrites::new(caps.path_ids)),
                 caps,
                 index,
                 sinks: Arc::new(Sinks::default()),
@@ -1320,8 +1452,10 @@ impl<B: Backend> Feed<B> {
                 signals: Arc::new(Signals::new(cfg.active_for)),
                 cfg,
                 commit_gate: Arc::new(RwLock::new(())),
-                own: Arc::default(),
                 on_full: None,
+                failing: Arc::default(),
+                held_back: Arc::default(),
+                synced: watch::channel(false).0,
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1395,6 +1529,9 @@ impl<B: Backend> Feed<B> {
             push: self.core.caps.push,
             poll: (self.core.cfg.poll_active, self.core.cfg.poll_idle),
             own: self.core.own.clone(),
+            failing: self.core.failing.clone(),
+            held_back: self.core.held_back.clone(),
+            synced: self.core.synced.subscribe(),
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1448,6 +1585,9 @@ pub struct FeedHandle {
     /// `(active, idle)` poll intervals.
     poll: (Duration, Duration),
     own: Arc<OwnWrites>,
+    failing: Arc<Mutex<Option<String>>>,
+    held_back: Arc<Mutex<HashSet<RelPath>>>,
+    synced: watch::Receiver<bool>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1457,6 +1597,37 @@ impl FeedHandle {
     /// The engine's current state.
     pub fn state(&self) -> EngineState {
         self.state_rx.borrow().clone()
+    }
+
+    /// The provider's last error to the feed, until it answers again.
+    pub fn failing(&self) -> Option<String> {
+        self.failing.lock().clone()
+    }
+
+    /// Is `rel` in a folder whose removal is stashed ([`EngineState::Suspect`])? The index
+    /// shows the folder, and the storage has it no more: a write there could only fail.
+    pub(crate) fn holds_back(&self, rel: &RelPath) -> bool {
+        let held = self.held_back.lock();
+        !held.is_empty()
+            && (1..rel.segments().len()).any(|k| {
+                RelPath::from_segments(rel.segments()[..k].iter().cloned())
+                    .is_some_and(|dir| held.contains(&dir))
+            })
+    }
+
+    /// Bunko itself deleted the folder `dir`, and the index has it no more: one made there
+    /// afterwards is another.
+    pub(crate) fn folder_removed(&self, dir: &RelPath) {
+        let mut held = self.held_back.lock();
+        held.retain(|d| !d.segments().starts_with(dir.segments()));
+    }
+
+    /// The first sync of this run is over: the index is whole. It is so too while removals
+    /// are held back from before, but not while the library's folder itself is in doubt.
+    pub(crate) async fn wait_synced(&self) -> Result<(), watch::error::RecvError> {
+        let mut synced = self.synced.clone();
+        synced.wait_for(|s| *s).await?;
+        Ok(())
     }
 
     /// A receiver that sees every state change.
@@ -1708,10 +1879,24 @@ impl<B: Backend> Engine<B> {
         if !self.stash.is_empty() {
             self.suspect = true;
             self.next_relist = Some(Instant::now() + self.core.cfg.suspect_relist);
+            self.publish_stash();
         }
         // Hooks queued before a crash.
         self.core.drain_hooks();
         Ok(())
+    }
+
+    /// The stash has changed: tell which folders are in it. One of a name that another
+    /// folder has too (Drive) counts while it is the one a write would go into.
+    fn publish_stash(&self) {
+        let idx = self.core.index.lock();
+        let shown = |pid: &Pid| {
+            let e = idx.entry_by_pid(pid)?;
+            (e.is_dir && e.winner_pid.as_ref() == Some(pid)).then(|| idx.path_of(e.eid))?
+        };
+        let dirs = self.stash.iter().filter_map(shown).collect();
+        // Under the index lock: an own delete after this takes its folder out again.
+        *self.core.held_back.lock() = dirs;
     }
 
     fn publish_state(&self) {
@@ -1742,11 +1927,18 @@ impl<B: Backend> Engine<B> {
                 true
             }
         });
+        let whole = self.phase == Phase::Steady && !self.root_suspect;
+        if whole && !self.reauth && self.failures < OFFLINE_AFTER {
+            self.core
+                .synced
+                .send_if_modified(|s| !std::mem::replace(s, true));
+        }
     }
 
     fn ok(&mut self) {
         if self.failures != 0 {
             self.failures = 0;
+            *self.core.failing.lock() = None;
             self.publish_state();
         }
     }
@@ -1844,6 +2036,7 @@ impl<B: Backend> Engine<B> {
             Fail::B(BErr::CursorLost) => self.phase = Phase::FullSync,
             Fail::B(e) => {
                 tracing::warn!("feed: {e}");
+                *self.core.failing.lock() = Some(e.to_string());
                 self.backoff().await;
             }
         }
@@ -2112,22 +2305,32 @@ impl<B: Backend> Engine<B> {
         }
 
         let fstate = self.core.fstate.clone();
-        let (stale, visible, total) = {
+        let (stale, kept, visible, total) = {
             let idx = self.core.index.lock();
-            let stale: Vec<Pid> = idx
+            let (kept, stale): (Vec<Pid>, Vec<Pid>) = idx
                 .stale_pids(generation)
                 .into_iter()
-                .filter(|p| !fstate.keep_on_sweep(p))
-                .collect();
+                .partition(|p| fstate.keep_on_sweep(p));
             // Unplaced leftovers (children of a removed folder) leave silently, and so
             // does a stale copy whose path another node keeps.
-            let visible = idx.visible_loss(&stale.iter().cloned().collect());
-            (stale, visible, idx.node_count())
+            // What the sweep keeps for now is missing too, and the next look for changes
+            // removes it: the two together are one loss.
+            let counted = if stale.is_empty() { &[][..] } else { &kept[..] };
+            let missing = stale.iter().chain(counted).cloned().collect();
+            let visible = idx.visible_loss(&missing);
+            (stale, kept, visible, idx.node_count())
         };
-        let set: BTreeSet<Pid> = stale.iter().cloned().collect();
+        let mut set: BTreeSet<Pid> = stale.iter().cloned().collect();
         let apply = match mode {
             SyncMode::Apply => true,
             SyncMode::Normal => !self.core.trips(visible, total),
+            SyncMode::Relist if set.is_empty() => {
+                // What is held back can be missing here too and still not be swept, as Bunko
+                // wrote it a while ago only. That is no agreement on nothing: let go, it
+                // would be held back again by the next poll.
+                set.extend(kept.into_iter().filter(|p| self.stash.contains(p)));
+                set.is_empty() && self.prev_relist.as_ref() == Some(&set)
+            }
             SyncMode::Relist => self.prev_relist.as_ref() == Some(&set),
         };
         if apply && self.core.caps.path_ids {
@@ -2187,7 +2390,9 @@ impl<B: Backend> Engine<B> {
             self.prev_relist = Some(set);
             self.next_relist = Some(Instant::now() + self.core.cfg.suspect_relist);
         }
+        self.publish_stash();
         self.bypass = false;
+        self.core.own.tell_all();
         self.cursor = Some(start);
         self.phase = Phase::Steady;
         self.rescan_due = true;
@@ -2211,6 +2416,7 @@ impl<B: Backend> Engine<B> {
                 self.phase = Phase::FullSync;
                 return Ok(());
             };
+            self.core.tell_held(&self.stash)?;
             let stamp = self.core.own.open();
             let page = self.core.backend.changes(&cur).await?;
             #[cfg(feature = "testing")]
@@ -2388,12 +2594,15 @@ impl<B: Backend> Engine<B> {
         // A change that was not Bunko's own write: a reader writing to the provider
         // directly, which keeps the poll cadence active (§5.3).
         let mut foreign = false;
+        let mut restashed = false;
         let (stashed, counted) = {
             let core = &self.core;
             let idx = core.index.lock();
             let roots: HashSet<Pid> = idx.roots().into_iter().collect();
             let nested: HashSet<Pid> = idx.nested_roots().into_iter().collect();
             let generation = idx.generation();
+            // The root's name as its node shows it.
+            let folder = nfc(mark(core.cfg.folder.as_bytes()).as_bytes());
             if check {
                 // Under the index lock, as an own write's index rewrite is: one that
                 // is not noted yet lands after this page.
@@ -2423,7 +2632,7 @@ impl<B: Backend> Engine<B> {
                     match it {
                         ChangeItem::Upsert(n)
                             if !n.trashed
-                                && nfc(&n.name_raw) == core.cfg.folder
+                                && nfc(&n.name_raw) == folder
                                 && idx.node(&pid).and_then(|o| o.parent) == n.parent =>
                         {
                             idx.upsert(&tx, n, generation, core.caps.mtime_granularity_ns)?;
@@ -2440,7 +2649,7 @@ impl<B: Backend> Engine<B> {
                     ChangeItem::Upsert(n) => {
                         if n.is_dir
                             && !nested.contains(&n.pid)
-                            && nfc(&n.name_raw) == core.cfg.folder
+                            && nfc(&n.name_raw) == folder
                             && n.parent
                                 .as_deref()
                                 .and_then(|p| idx.entry_by_pid(p))
@@ -2448,7 +2657,7 @@ impl<B: Backend> Engine<B> {
                         {
                             root_found = true;
                         }
-                        self.stash.remove(&n.pid);
+                        restashed |= self.stash.remove(&n.pid);
                         foreign |= core.apply_upsert(&idx, &tx, n, generation, &mut out)?;
                     }
                 }
@@ -2512,6 +2721,10 @@ impl<B: Backend> Engine<B> {
             }
             self.suspect = true;
             self.stash.extend(stashed);
+            restashed = true;
+        }
+        if restashed {
+            self.publish_stash();
         }
         self.core.emit(&out);
         self.core.drain_hooks();
@@ -2536,6 +2749,7 @@ impl<B: Backend> Engine<B> {
         }
         drop(gate);
         self.stash.clear();
+        self.publish_stash();
         self.suspect = false;
         self.prev_relist = None;
         self.next_relist = None;

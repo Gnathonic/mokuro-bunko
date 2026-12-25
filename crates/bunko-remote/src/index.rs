@@ -32,7 +32,7 @@ use crate::names::{CONTROL_FILES, effective_mtime_ns, fold, fold_path_pid, is_sa
 pub const ROOT_EID: i64 = 1;
 
 const KIND_FILE: i64 = 0;
-const KIND_DIR: i64 = 1;
+pub(crate) const KIND_DIR: i64 = 1;
 const ROLE_WINNER: i64 = 0;
 const ROLE_MEMBER: i64 = 1;
 const ROLE_SHADOWED: i64 = 2;
@@ -44,9 +44,15 @@ const DIR_BUMP_NS: i64 = 1_000;
 /// from an older rule is recomputed at open.
 const WINNER_RULE: &str = "2";
 /// The filename fold the stored `entry.fold` column holds (meta `fold_rule`). 2: full
-/// Unicode case folding; 3: and the default-ignorable code points dropped
-/// ([`bunko_core::names::fold_name`]). An index from an older rule is refolded at open.
-const FOLD_RULE: &str = "3";
+/// Unicode case folding; 3: and the default-ignorable code points dropped; 4: fold v2,
+/// the one generated table on UCD 17.0.0 ([`bunko_core::names::fold_name`]). An index
+/// from an older rule is refolded at open; names it newly joins become fold groups.
+const FOLD_RULE: &str = "4";
+/// Which provider names are shown, and how (meta `name_rule`). 1: every one, by its mark
+/// ([`crate::names::mark`]). An index without the current one asks for one full listing at
+/// open (`full_sync_pending`): the refold above needs none, so it is listed again once for
+/// both, and serves what it holds until then.
+const NAME_RULE: &str = "1";
 /// Subtrees larger than this are not walked for [`Index::subtree_loss`].
 const LOSS_CAP: i64 = 20_000;
 
@@ -79,9 +85,9 @@ INSERT OR IGNORE INTO entry(eid, parent_eid, name, fold, kind, mtime_ns, members
 
 /// A library path under the merged root: NFC segments, `[]` for the root itself.
 ///
-/// Every segment passes [`is_safe_segment`] (no `..`, `.`, separators or control
-/// characters): the constructors refuse anything else, so a `RelPath` can always be
-/// joined under the store root without aliasing or escaping it.
+/// Every segment passes [`is_safe_segment`] (a clean name: no `..`, `.`, separators or
+/// control characters): the constructors refuse anything else, so a `RelPath` can always
+/// be joined under the store root without aliasing or escaping it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelPath(Vec<String>);
 
@@ -204,7 +210,7 @@ pub enum ConflictKind {
     DupFile,
     FileVsDir,
     NestedRoot,
-    /// A provider name that cannot be a path segment (`..`, `a/b`, control chars):
+    /// A node whose name is not a clean one ([`is_safe_segment`]), which no driver gives:
     /// the node and its subtree are not indexed.
     InvalidName,
 }
@@ -268,6 +274,8 @@ pub struct Index {
     /// Folders created during this full sync: their children's arrival is not a
     /// change, so their listed mtime stands.
     fresh: RefCell<HashSet<i64>>,
+    /// The provider's ids are paths ([`Index::set_path_ids`]).
+    path_ids: Cell<bool>,
     /// A test's injected "no space" ([`IndexFault`]).
     fault: Option<IndexFault>,
 }
@@ -396,6 +404,7 @@ impl Index {
             granularity_ns: Cell::new(DEFAULT_GRANULARITY_NS),
             full_sync: Cell::new(false),
             fresh: RefCell::new(HashSet::new()),
+            path_ids: Cell::new(false),
             fault: fault.cloned(),
         };
         if let Some(g) = idx.meta_get("generation").and_then(|v| v.parse().ok()) {
@@ -427,6 +436,18 @@ impl Index {
                      ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                     [FOLD_RULE],
                 )?;
+                Ok(())
+            })?;
+        }
+        if idx.meta_get("name_rule").as_deref() != Some(NAME_RULE) {
+            idx.savepoint(|c| {
+                for (k, v) in [("full_sync_pending", "1"), ("name_rule", NAME_RULE)] {
+                    c.execute(
+                        "INSERT INTO meta(k, v) VALUES(?1, ?2) \
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        [k, v],
+                    )?;
+                }
                 Ok(())
             })?;
         }
@@ -639,8 +660,19 @@ impl Index {
         Ok(out)
     }
 
+    /// Whether the provider's ids are paths ([`BackendCaps::path_ids`]), which says what
+    /// becomes of the nodes below a removed one ([`remove`](Self::remove)).
+    ///
+    /// [`BackendCaps::path_ids`]: crate::backend::BackendCaps::path_ids
+    pub fn set_path_ids(&self, on: bool) {
+        self.path_ids.set(on);
+    }
+
     /// Forget a node (gone from the provider). Its children stay known but unplaced
-    /// until it comes back (an untrash) or a sweep drops them.
+    /// until it comes back (an untrash) or a sweep drops them. Not where ids are paths:
+    /// a folder that comes to have this id is another one, and the feed names what is in
+    /// it, so everything below goes too. The root's children stay in any case: a full
+    /// listing follows its removal.
     pub fn remove(&self, tx: &Transaction<'_>, pid: &str) -> rusqlite::Result<Vec<IndexChange>> {
         let c: &Connection = tx;
         let mut out = Vec::new();
@@ -651,6 +683,9 @@ impl Index {
             self.detach(c, pid, &mut out)?;
         }
         c.execute("DELETE FROM node WHERE pid = ?1", [pid])?;
+        if self.path_ids.get() && row.eid != Some(ROOT_EID) {
+            self.forget_below(tx, pid)?;
+        }
         if row.eid == Some(ROOT_EID) {
             let roots: Vec<Pid> = self.roots().into_iter().filter(|p| p != pid).collect();
             self.set_pid_list(c, "roots_json", &roots)?;
@@ -662,6 +697,17 @@ impl Index {
             self.set_pid_list(c, "nested_roots_json", &nested)?;
         }
         Ok(out)
+    }
+
+    /// Path-id providers: forget the unplaced nodes below the path `pid`, where nothing of
+    /// an earlier folder is any more.
+    pub fn forget_below(&self, tx: &Transaction<'_>, pid: &str) -> rusqlite::Result<()> {
+        // Every id that begins with `<pid>/`: `0` is the character after `/`.
+        tx.prepare_cached(
+            "DELETE FROM node WHERE pid >= ?1 || '/' AND pid < ?1 || '0' AND eid IS NULL",
+        )?
+        .execute([pid])?;
+        Ok(())
     }
 
     /// End of a full sync: remove every node not seen since `generation`, except the
@@ -1271,6 +1317,15 @@ impl Index {
         })
     }
 
+    /// Every op some entry is marked with.
+    pub(crate) fn pending_ops(&self) -> Vec<String> {
+        let ops = self
+            .conn
+            .prepare("SELECT DISTINCT pending_op FROM entry WHERE pending_op IS NOT NULL")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect());
+        soft(ops, "pending_ops").unwrap_or_default()
+    }
+
     /// Where the entry marked with op `op` is now (it moves with its folder).
     pub fn pending_path(&self, op: &str) -> Option<RelPath> {
         let eid: i64 = soft(
@@ -1286,13 +1341,15 @@ impl Index {
 
     /// Path-id providers (WebDAV): a move of `old` to `new` renamed every pid in its
     /// subtree. Rewrite the subtree's pids so the entries (and pending markers under
-    /// them) stay put; the moved node's own upsert then relocates it. Nothing is done
-    /// when `new` is already indexed (the feed got there first).
+    /// them) stay put; the moved node's own upsert then relocates it. Nodes still known
+    /// below `new` are an earlier folder's: they go. Nothing is done when `new` is already
+    /// indexed (the feed got there first).
     pub fn rebase_pids(&self, tx: &Transaction<'_>, old: &str, new: &str) -> rusqlite::Result<()> {
         let c: &Connection = tx;
         if old == new || self.node_row(c, new)?.is_some() {
             return Ok(());
         }
+        self.forget_below(tx, new)?;
         let n = old.chars().count() as i64;
         let under = "(pid = ?1 OR substr(pid, 1, ?3 + 1) = ?1 || '/')";
         c.execute(

@@ -40,8 +40,142 @@
   such as "the library storage is unavailable". A signed-in admin also reads the storage's
   own message (the operating system's, for a library on the server's disk), and the
   server's log has it whoever asked. Statuses and `Retry-After` stay.
+- **Before it removes a copy, a merge of two spellings of a series, or of duplicate
+  folders, in a cloud library checks that the other copy is there.** Before it moves a
+  file, it checks the folder the file goes into. A file that somebody renamed or moved
+  since the merge was planned stays where it was put. If a check does not show what the
+  merge was planned for, the file stays where it is and the merge is planned again. A
+  volume Bunko's index does not show yet waits, and the rest of the series is merged.
+- **"Keep this copy" and "Keep that copy" say what they remove.** The question names the
+  files that go, to the provider's trash where it has one. When the
+  copy you keep has no archive, the other archive stays. A folder with something in it is
+  not removed for a file of the same name; the message says what to do instead. Between
+  two folders, the question says that the other one goes with everything in it.
+- **With Bunko on Windows, a path with a backslash in it is refused** (400), in a request
+  and in the `Destination` of a `MOVE` or `COPY`. No file there can have one in its name;
+  folders are separated by `/`.
+- **A new file or folder whose name the library storage does not take is refused at once:**
+  OneDrive takes no `" * : < > ? \ |` in a name, and a library folder on Windows has the
+  rules of Windows. The answer is 400, before the upload is read, and Bunko keeps nothing
+  of it. Files the storage already has under such a name can be used as before.
+  A new name that Bunko would show another way (`X: 1`, or one with a `\` in it) is refused
+  in the same way. A WebDAV server that changes only some characters in a name still gets
+  new files with the others: on Nextcloud, `Re:Zero 1.cbz` gets its cover and its OCR.
+- **Bunko lists files and folders of a cloud library or a library folder under nearly any
+  name.** `Re:Zero 1.cbz` is shown as it is. What cannot be in a path on every system is
+  shown with a mark: `Ranma 1/2` on Google Drive or MEGA is `Ranma 1␛／2`, and a `\`, a `:`
+  after a single first letter, a control character or a byte that is not UTF-8 has a mark
+  of its own. The storage keeps its names, and what Bunko writes beside such a file gets
+  the real name. A name that has a `␛` in it already is shown with two, and counts as a new
+  file.
+  [The table](docs/configuration.md#names-bunko-shows-another-way) is in the documentation.
+  A connected library is listed again once at the first start, and answers with what it
+  knows meanwhile; volumes new to Bunko are read by OCR as usual. A library folder on
+  Windows leaves out names that end in a dot or a space and device names like `CON`; the
+  documentation names one more case.
+- **A folder of a cloud library or a library folder is removed as empty only when the
+  storage says that nothing is in it.** A file the storage reports an error for, a link or a
+  file on MEGA that does not decrypt counts. After a merge
+  of two spellings of a series, or of duplicate folders, an emptied folder with something
+  like this in it stays, under the name `fate (not merged)`, and the series takes uploads and
+  OCR. If the storage does not rename it, or does not say what is in it, the storage status
+  says so. A client that deletes such a folder, or on a WebDAV server a series with such a
+  file or one Bunko did not show yet in it, gets a 409, and nothing is removed. "Keep this
+  copy" between two folders on a WebDAV server keeps to the same. Bunko can only go by what
+  the storage answers.
+  [What to do with such a folder](docs/configuration.md#folders-that-hold-something-bunko-cannot-list)
+  is in the documentation.
+- **On a WebDAV server or in a library folder, a delete or a rename touches only the kind it
+  was asked for.** If a folder has taken a file's place by then, or a file a folder's, it
+  stays as it is: Bunko answers 412 or 409 and lists what is there. A volume whose archive
+  stays keeps its OCR text and its cover.
+- **A WebDAV server that moves or deletes only a part of a folder (207) has not done it:** the
+  request fails, and Bunko shows what is where.
+- **A volume whose OCR result the library storage refuses for good,** for its name or its
+  size, or because something Bunko cannot list has the name already, fails with that reason
+  and is read again only after growing pauses. Bunko keeps no copy of the result. If the
+  storage refused the upload itself, and not the name beforehand, the storage status names
+  the file too, once.
+- **Different `.DS_Store`, `Thumbs.db` or `desktop.ini` files in both folders do not stop a
+  merge of a cloud library's folders.** The one of the folder that stays is kept.
+- **When two spellings of a series in a cloud library are merged, one OCR queue file
+  (`.mokuro-series-queue.json`) stays,** the one readers go by, and the other goes to the
+  trash. Two of them do not hold the emptied folder back, and the storage status does not
+  ask which one to keep; such a question that is there already goes away. One the storage
+  does not let Bunko read does not hold the volumes back either.
+- **A stop while a merge of a MEGA library's folders replaces a file leaves one file of that
+  name.** The next start finds the new one that was sent, and the replaced one goes to the
+  trash.
+- **When the library storage refuses an upload, a move or a delete for good, Bunko keeps
+  nothing of it.** The request fails, and no copy stays in the outbox and no entry among
+  the storage's conflicts. What Bunko writes by itself, such as an OCR result, is still
+  listed there; a result that was to replace an older one is listed once, without a copy.
+- **Which names are one name is decided by one rule everywhere, shared with Mokuro Reader.**
+  Capitals, accents written in either Unicode form, `ß` and `ss`, `ı` and `i`, and
+  characters that show nothing (a zero width space) no longer make two names, wherever
+  Bunko compares names: files and series folders, owners, OCR, covers, the catalog, a cloud
+  library's index (updated in place at the first start, nothing is downloaded again) and
+  `doctor`. Which names of plain English letters are the same does not change.
+- **Which files belong to a volume is decided by the same rule.** `STRASSE.mokuro` beside
+  `Straße.cbz` is its OCR file, `V.WEBP` the cover of `V.cbz`, and an OCR layer's id may be
+  in capitals (`V.GCV.mokuro` is layer `gcv`, `V.EDIT.mokuro` an account's own correction
+  `edit`). The catalog lists such layers too. Bunko writes to the spelling already there.
+  No file is renamed or moved for this, but for a `V.EDIT.mokuro` in a library on the
+  server's disk: like `V.edit.mokuro`, it goes to the account that last wrote it. For such a
+  library `mokuro-bunko doctor` lists the files concerned. Two series folders that this rule
+  makes one (`Straße/` and `STRASSE/`) have one owner, the one recorded last. If their
+  names also differ in spaces and each has its own owner, the series is shared: nobody
+  owns it, and each account keeps control of its own volumes. `doctor` names the records
+  that went. More in [the migration page](docs/MIGRATING-0.7.md).
+- **An account's own correction is always listed as `<volume>.edit.mokuro`,** the name
+  every Mokuro Reader shows, whatever else the folder holds. Shared corrections
+  (`V.curated.mokuro`) are one file for everyone: if the folder has it under a name that
+  Mokuro Reader up to 1.12 does not show (`V.Curated.mokuro`), a save under the usual
+  name is refused (409, `case-variant`), and the answer says which rename helps and who
+  can do it.
+- **The `ambiguous-name` refusals are gone.** One kind of new name is still refused (409,
+  `unsupported-name`): one whose `.cbz`, `.mokuro`, `.mokuro.gz`, `.webp` or `.nocover`
+  ending is spelled with a character that shows nothing or only looks like the letter.
+  Mokuro Reader would not see such a file. One that is there already keeps working.
+- **Mokuro Reader up to 1.12 compares names more strictly,** so it does not show a few of
+  these files as part of their volume; `doctor` says which, with a rename that helps.
+  `/login/api/me` and the marker file of a cloud library say which rule the server
+  follows (`sidecar_rule: 2`).
+- **The admin panel names the OCR files that Bunko cannot use and that keep a volume from
+  getting its text,** with the reason, under Overview; the log does too. Bunko looks at
+  start and every five minutes. What it then does in a library on the server's disk:
+  - A file it cannot read, for example for want of permission, is renamed to
+    `<name>.unreadable` after 15 minutes, when the volume's archive can be read, and OCR
+    makes the text again. The renamed file keeps any corrections. Bunko never deletes it
+    or puts it back, and says when it can be read again.
+  - A damaged file is deleted, and OCR makes the text again: at start if the file has not
+    changed for ten minutes, else once it has stayed the same for 15 minutes. At start this
+    goes for every damaged `.mokuro` file, corrections, files made by hand and names in
+    capitals (`V.MOKURO`) too; the log names each, and OCR makes only its own again. One
+    byte order mark at the start of a file is no damage.
+  - A file whose text is still there stays: one with the wrong name (compressed without
+    `.gz`, or `.gz` and not compressed), compressed more than once, not saved as
+    UTF-8 (but as UTF-16 or Shift_JIS, for example) or with a few wrong characters, or
+    with other data behind the text.
+  - When more than five files that block OCR cannot be read, none is renamed. No damaged
+    file is deleted while more than five OCR files of any kind cannot be read. A folder
+    that cannot be listed counts as one. Nor is a file renamed while five renamed ones are
+    in the library.
+
+  In a connected folder or a cloud library Bunko renames and deletes nothing. There it
+  checks the main file (`<volume>.mokuro`) of each volume that is directly in a series'
+  folder, and names folders that have an OCR file's name.
+  [Troubleshooting](docs/troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)
+  says what to do about them and how to put one back.
+- **When an OCR file can be read again, its text appears,** also when the file's size and
+  date are the same.
+- **The log names an archive that cannot be read when its cover is to be made.** Bunko
+  tries again later, at the latest after a restart.
 
 ### Fixed
+- **Renaming a volume with `#` or `?` in its name**, such as `Vol #2`, **takes your
+  corrections along.** A `MOVE` or `COPY` onto `series.json`, a queue file or the marker
+  file is refused in every series, whatever characters its name has.
 - **A series' queue file no longer misses a volume that finished while the library was
   being looked through.** When that look ended just as the volume's OCR result was put in
   place, the volume could be missing from the file's list of finished volumes, and Mokuro
@@ -50,6 +184,10 @@
   download of the program that gets no more data fails and is tried again later. The
   server stops without waiting for an update check; it still waits for an automatic
   update that is being installed.
+- **Windows: corrections can be saved for a volume of a cloud library whose name Windows
+  does not take,** such as `Who?`, and a library with results for such a volume can be
+  disconnected with an export. In Bunko's own folder for the corrections, the character is
+  written as `␛` and three digits.
 - **Windows: the portable version keeps its copy of ONNX Runtime in its own `data`
   folder**, however you start it. If that folder cannot be written to, the copy stays in
   your user profile, as before.
@@ -178,10 +316,96 @@
   restarts once into the new version.
 - **On older Linux systems (cgroup v1), a memory limit set on a parent group now counts**
   when Bunko works out how much memory a machine has.
+- **On a WebDAV or OneDrive library, one folder that refuses writes holds up its own files,
+  not the whole library.** What Bunko made for that folder waits on this machine, and
+  `catalog.json`, the list of all series, waits with it. Bunko tries the files again, and
+  after three refusals the storage status says so. The same holds for a WebDAV server that
+  answers 405 when its disk is full. Bunko asks you to sign in again only when the library
+  folder itself refuses (on OneDrive, the drive's root). If your account can write nowhere
+  in the library, new OCR work waits and the storage status says why.
+  [Known limits](docs/configuration.md#folders-bunko-may-not-write-to).
+- **A WebDAV server that wants a folder's final slash can be used as it comes** (Apache,
+  nginx). Bunko connects to it, series are moved, renamed, merged and deleted there, and
+  Bunko's own test folders do not stay behind. If an earlier version left `.bunko-probe-d`
+  in the library folder, it goes at the next start.
+- **A volume whose name is nearly as long as a disk allows can be saved on a WebDAV server,**
+  with its OCR and its cover. It no longer holds up `catalog.json` for the whole library,
+  and neither does a file whose own name gets too long for the disk. A new name of more than
+  255 bytes is refused before the file is sent, unless the server keeps such names.
+- **In a cloud library or a library folder, a file or folder that is moved onto another one,
+  or a file copied onto one, replaces it only while the storage still has it.** Otherwise
+  the answer is 412, and nothing is removed. A move on a WebDAV server to a name that a
+  folder has taken by then gets the same answer.
+- **On a WebDAV server, a file in the place of a folder no longer keeps Bunko from showing
+  what changes there.**
+- **When a WebDAV server refuses to delete something (409), the request fails,** and Bunko
+  goes on listing what is there.
+- **A file whose name a WebDAV server takes for another file's no longer holds up the
+  library once it is gone.** Nextcloud does this with a name whose bytes are not UTF-8.
+  Bunko goes on showing what changes on the server. A request to rename or delete such a file
+  is refused, and the other file stays as it is.
+- **A file or folder that Bunko wrote to a WebDAV server or into a library folder is no
+  longer listed once somebody else removed it there,** however soon that was, and also when
+  Bunko was not running. An entry left from before goes at the next start. Bunko asks the
+  storage first: what is still there stays listed.
+- **On a WebDAV server that marks a file's version as weak for its first second (Apache),
+  Bunko goes on knowing the files it wrote.** It does not take them for somebody else's,
+  does not write a series' OCR queue file again for it, and removes its copy of what it
+  sent soon after, not only at the next start.
+- **A cloud file whose name is stored in decomposed Unicode (macOS writes names this way)
+  is replaced in place.** An upload over it leaves one file of that name.
+- **Bunko can start while the WebDAV server or MEGA cannot be reached.** The library is
+  shown as Bunko last saw it, the storage status says that the storage cannot be reached
+  and gives the last error, and Bunko keeps trying. Once the storage answers, the library
+  is current again without a restart. The start waits up to 10 seconds for the storage
+  before the web pages open. A password the WebDAV server refuses is still named as the
+  problem and is not tried again: connect the library again with the right one. The same
+  goes for a MEGA session that has ended. When Bunko connects, a server that takes a
+  request and does not answer it for 30 seconds counts as one that cannot be reached, and
+  one that is too busy to write is asked again what it can do.
+- **While Bunko holds back the removal of many files that went from a cloud library or a
+  library folder at once, what it has to write into their folders waits.** It is not made
+  again every few seconds, and the rest of the library is written meanwhile, also after a
+  restart. Once the folders are back, those files are written. What Bunko itself wrote
+  within the last hour can stay listed until Bunko lists the whole library again.
 - **An upload no longer fails because Bunko closes the library at that moment.** It was
   marked as failed and never sent, although the file was still there. It is now sent at
   the next start. On MEGA, the old version of a file replaced at that moment is now
   removed at the next start instead of staying beside the new one.
+- **On a cloud library, a file Bunko wrote and then removed is no longer listed.** An entry
+  left from before goes at the next start. Renaming a file Bunko has just written always
+  works, and a cover Bunko made stays with its volume when the volume is moved over
+  another one.
+- **On a WebDAV server or in a library folder, a folder made or put where a deleted one was
+  shows its own files only.** Files put back there from a backup are listed, also when they
+  look to the storage as they did before. So is what Bunko renamed and somebody else put back
+  under its old name. An OCR result or a cover that still waited for
+  the deleted folder is not sent into the new one; the storage status names it.
+- **While the library storage is full, the files Bunko has waiting send nothing between two
+  tries,** which are 5 to 60 minutes apart. Each try is made with another of them, so one
+  that is too large for the space left does not hold back the rest. Only the small file that
+  says which Bunko manages the library is still tried as usual.
+- **A new file of Bunko's that a cloud library or a library folder refused, for want of space
+  or for another reason, is dropped when you delete it,** as one never sent. So is one
+  whose upload broke off.
+- **Deleting, moving or renaming a volume or a series no longer fails because Bunko is
+  writing beside it at that moment,** such as a cover or an OCR result. A `DELETE`, `MOVE`,
+  `COPY` or `MKCOL` waits up to five seconds for a write to the same file or folder and is
+  then answered by what is there. When that write takes longer, or a volume or another file
+  was uploaded or replaced meanwhile that the request would remove, the answer is 423 as
+  before and nothing is changed. The text and cover of a volume, and its corrections when
+  the volume goes, are deleted also when they are newer. A `COPY` of a folder keeps other
+  writes out of its destination until it is done.
+- **A folder is not copied or moved onto a folder it is in** (403).
+- **When a volume is deleted while its OCR result is being saved, that result is not
+  kept,** also when another volume has the name by then.
+- **A file that Bunko makes by itself and the storage refuses is listed once in the storage
+  status,** however often it is made again: an OCR result, a cover, a `series.json` or an
+  OCR queue file. The entry goes once the storage takes the file.
+- **A library folder that is suddenly empty counts as away,** as one whose disk or share is
+  not mounted: the library is offline, and nothing is removed or written until its files
+  are back. If you emptied the folder on purpose, put any file into it, or disconnect the
+  library.
 
 ## [0.8.0-beta.3] - 2026-12-17
 

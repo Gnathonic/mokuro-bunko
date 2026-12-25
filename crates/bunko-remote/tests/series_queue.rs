@@ -7,13 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::series_queue::{SeriesQueueSource, SeriesQueueTiming, SnapshotFuture};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker};
-use bunko_remote::{ApiClass, BErr, Backend, RemoteStore, RemoteStoreConfig};
+use bunko_remote::{
+    ApiClass, BErr, Backend, CaseMergePolicy, MergeChoice, RemoteStore, RemoteStoreConfig,
+};
 use bunko_sched::series_queue::{LiveJob, LiveState, RowDesc, SeriesLive, Snapshot};
 use bunko_store::{Durability, LibraryStore, Mode, MountGuard, Origin, WriteIntent, fs};
 use parking_lot::Mutex;
@@ -51,6 +53,8 @@ struct Src {
     hold: AtomicBool,
     /// … and this says one was asked for since.
     held: AtomicBool,
+    /// The queue's clock is this many seconds ahead of the wall clock.
+    ahead: AtomicU64,
 }
 
 impl SeriesQueueSource for Src {
@@ -61,7 +65,7 @@ impl SeriesQueueSource for Src {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let mut s = self.snap.lock().clone();
-            s.now = wall();
+            s.now = wall() + self.ahead.load(Ordering::Acquire) as f64;
             Some(s)
         })
     }
@@ -657,6 +661,126 @@ fn foreign_files_are_rewritten_and_leftovers_deleted() {
     assert_eq!(t.uploads(), n + 1);
 }
 
+/// More leftovers than a window's burst, in folders that refuse the delete: each is tried
+/// once a window and no more, and however long that goes on, a series that owes a file
+/// gets it.
+#[test]
+fn leftovers_that_may_not_be_deleted_keep_no_file_waiting() {
+    const STRAYS: usize = 25;
+    let foreign: &[u8] = br#"{"v":2,"instance_id":"another-bunko","rev":1,"vols":{}}"#;
+    let names: Vec<(String, String)> = (0..STRAYS)
+        .map(|i| (format!("S{i:02}/v.cbz"), format!("S{i:02}/{FILE}")))
+        .collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("Zeta/Zeta 1.cbz", b"zip")];
+    for (cbz, stray) in &names {
+        files.push((cbz, b"zip"));
+        files.push((stray, foreign));
+    }
+    // 20 writes and deletes a window.
+    let t = T::new(FakeBackend::webdav_plain(), &files, no_tune);
+    let folders: Vec<String> = (0..STRAYS).map(|i| format!("{FOLDER}/S{i:02}")).collect();
+    let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+    t.fake.refuse_writes_in(&folders);
+    t.connect();
+    let deletes = || t.fake.calls(FakeOp::Trash);
+    // Hours go by, a few windows at each: what waited that long would be written first.
+    for hours in 1..=4 {
+        let n = deletes();
+        wait_until("a few windows", || deletes() >= n + 2 * STRAYS);
+        t.src.ahead.store(hours * 3700, Ordering::Release);
+    }
+    let n = deletes();
+    wait_until("another window", || deletes() > n + STRAYS);
+    t.src
+        .set(|s| put_series(s, "Zeta", vec![("Zeta 1", queued(None))]));
+    wait_until("the owed file", || t.file("Zeta").is_some());
+    for (_, stray) in &names {
+        assert!(t.fake.node_at(&format!("{FOLDER}/{stray}")).is_some());
+    }
+}
+
+/// A leftover's delete that is refused is not tried again on the spot.
+#[test]
+fn a_refused_delete_of_a_leftover_is_tried_once_a_window() {
+    let foreign = br#"{"v":2,"instance_id":"another-bunko","rev":1,"vols":{}}"#;
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[
+            ("Gamma/Gamma 1.cbz", b"zip"),
+            ("Gamma/.mokuro-series-queue.json", foreign),
+        ],
+        |c| c.queue_floor = Some(Duration::from_secs(3600)),
+    );
+    t.fake.refuse_writes_in(&[&format!("{FOLDER}/Gamma")]);
+    t.connect();
+    let state = || t.s().series_queue().unwrap().status_json();
+    wait_until("the window's burst", || {
+        t.fake.calls(FakeOp::Trash) > 0 && state()["backlog"] == 0
+    });
+    assert_eq!(t.fake.calls(FakeOp::Trash), 1);
+    t.fake.refuse_writes_in(&[]);
+}
+
+/// A server that answers a leftover's delete as one it will never do: window after
+/// window, no conflict row and no failed op is left behind.
+#[test]
+fn a_delete_refused_for_good_leaves_no_row_each_window() {
+    const REFUSED: usize = 5;
+    let foreign = br#"{"v":2,"instance_id":"another-bunko","rev":1,"vols":{}}"#;
+    let stray = "Gamma/.mokuro-series-queue.json";
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[("Gamma/Gamma 1.cbz", b"zip"), (stray, foreign)],
+        no_tune,
+    );
+    for _ in 0..REFUSED {
+        t.fake.fail_next(
+            FakeOp::Trash,
+            bunko_remote::BErr::Fatal("not allowed (405)".into()),
+        );
+    }
+    t.connect();
+    wait_until("the leftover gone", || {
+        t.fake.node_at(&format!("{FOLDER}/{stray}")).is_none()
+    });
+    assert_eq!(t.fake.calls(FakeOp::Trash), REFUSED + 1, "one try a window");
+    t.idle();
+    assert_eq!(t.s().conflicts(), []);
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+}
+
+/// The same for Bunko's own file, due to go once its series owes nothing.
+#[test]
+fn a_refused_delete_of_an_expired_file_does_not_wait_first_in_line() {
+    let t = T::new(
+        FakeBackend::webdav_plain(),
+        &[("Alpha/Alpha 1.cbz", b"zip")],
+        no_tune,
+    );
+    t.src
+        .set(|s| put_series(s, "Alpha", vec![("Alpha 1", queued(None))]));
+    t.connect();
+    wait_until("Alpha's file", || t.file("Alpha").is_some());
+    t.idle();
+    t.src.set(|s| put_series(s, "Alpha", vec![]));
+    wait_until("nothing owed in it", || {
+        t.file("Alpha").is_some_and(|f| f["vols"] == json!({}))
+    });
+    t.idle();
+    t.fake.refuse_writes_in(&[&format!("{FOLDER}/Alpha")]);
+    // Past the time a finished volume stays listed.
+    t.src.ahead.store(30 * 86400, Ordering::Release);
+    let deletes = || t.fake.calls(FakeOp::DeletePermanent);
+    wait_until("the refused delete", || deletes() > 0);
+    let state = || t.s().series_queue().unwrap().status_json();
+    wait_until("no mark left over", || state()["backlog"] == 0);
+    let n = deletes();
+    wait_until("a try in a later window", || deletes() > n);
+    assert!(t.file("Alpha").is_some());
+    t.fake.refuse_writes_in(&[]);
+    wait_until("the file gone", || t.file("Alpha").is_none());
+}
+
 #[test]
 fn the_marker_carries_the_queue_block_and_no_root_queue_file() {
     let t = T::new(
@@ -1016,6 +1140,31 @@ fn a_rewritten_file_stays_own_through_feed_polls_on_every_provider() {
     }
 }
 
+/// A server that lists a new file with a weak tag and drops the mark later (Apache): the
+/// file is still this sink's own, and a quiet queue does not write it again.
+#[test]
+fn a_file_whose_tag_loses_its_weak_mark_is_not_written_again() {
+    let fake = FakeBackend::webdav_plain();
+    fake.weak_new_versions(true);
+    let t = T::new(fake, &[("Gamma/Gamma 1.cbz", b"zip")], no_tune);
+    t.src
+        .set(|s| put_series(s, "Gamma", vec![("Gamma 1", queued(None))]));
+    t.connect();
+    wait_until("Gamma's file", || t.file("Gamma").is_some());
+    t.idle();
+    let weak = || {
+        let m = fs::metadata(t.abs("Gamma/.mokuro-series-queue.json")).unwrap();
+        m.version().unwrap().as_str().starts_with("W/")
+    };
+    assert!(weak());
+    let n = t.uploads();
+    t.fake.weak_new_versions(false);
+    t.s().feed().poll_now();
+    wait_until("the version without the mark", || !weak());
+    quiet(&t, Duration::from_millis(1200));
+    assert_eq!(t.uploads(), n, "written again");
+}
+
 // ---- the upgrade from the root queue file, and a source with no answer yet ---------
 
 /// The root queue file a 0.8 pre-release wrote.
@@ -1214,4 +1363,244 @@ fn the_sink_status_says_why_nothing_is_written_yet() {
     wait_until("fenced", || state() == "fenced");
     t.s().set_lease_gate(Arc::new(|| true));
     wait_until("idle again", || state() == "idle");
+}
+
+// ---- two spellings of a series ------------------------------------------------------
+
+/// Two spellings merge; no OCR is anywhere near them.
+struct Merging;
+
+impl CaseMergePolicy for Merging {
+    fn prefer_main(&self, _: &std::path::Path, _: &std::path::Path) -> MergeChoice {
+        MergeChoice::Block
+    }
+}
+
+/// The storages that hold `kingdom/` beside `Kingdom/`.
+fn two_spellings() -> Vec<(&'static str, FakeBackend)> {
+    vec![
+        ("drive_like", FakeBackend::drive_like()),
+        ("mega_like", FakeBackend::mega_like()),
+        (
+            "mega_keeps_old",
+            FakeBackend::mega_like().replace_keeps_old(),
+        ),
+        ("webdav_plain", FakeBackend::webdav_plain()),
+        ("webdav_cas", FakeBackend::webdav_cas()),
+        ("folder_like", FakeBackend::folder_like()),
+    ]
+}
+
+fn merge_quickly(c: &mut RemoteStoreConfig) {
+    c.quiet = Duration::from_millis(100);
+    c.merge_interval = Duration::from_millis(50);
+}
+
+impl T {
+    /// `kingdom/` with a queue file that names Vol 2 done; then the older `Kingdom/`
+    /// arrives, and its queue file names Vol 1 as owed. No merge runs yet.
+    fn a_file_in_each_spelling(fake: FakeBackend, name: &str) -> T {
+        let t = T::new(fake, &[("kingdom/Vol 2.cbz", b"two")], merge_quickly);
+        t.src
+            .set(|s| put_series(s, "kingdom", vec![("Vol 2", queued(None))]));
+        t.connect();
+        wait_until("the file in kingdom/", || t.file("kingdom").is_some());
+        t.fake
+            .reader_put(&format!("{FOLDER}/kingdom/Vol 2.mokuro"), b"{}");
+        t.src.set(|s| put_series(s, "kingdom", vec![]));
+        wait_until("Vol 2 done", || {
+            t.file("kingdom")
+                .is_some_and(|k| k["done"].get("Vol 2").is_some())
+        });
+        t.idle();
+        t.an_older_kingdom_arrives();
+        t.src
+            .set(|s| put_series(s, "Kingdom", vec![("Vol 1", queued(None))]));
+        wait_until("the file in Kingdom/", || t.file("Kingdom").is_some());
+        t.idle();
+        assert!(t.file("kingdom").is_some(), "{name}: a file in each");
+        t
+    }
+
+    fn an_older_kingdom_arrives(&self) {
+        let dir = self.fake.reader_mkdir(&format!("{FOLDER}/Kingdom"));
+        let old = bunko_remote::fake::EPOCH_MS - 1_000_000;
+        self.fake.set_times(&dir.pid, old, old);
+        self.fake
+            .reader_put(&format!("{FOLDER}/Kingdom/Vol 1.cbz"), b"one");
+        self.s().feed().poll_now();
+        wait_until("both spellings in the index", || {
+            fs::is_file(self.abs("Kingdom/Vol 1.cbz")) && fs::is_file(self.abs("kingdom/Vol 2.cbz"))
+        });
+    }
+
+    /// The names in the library folder `dir`.
+    fn names(&self, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(self.abs(dir))
+            .unwrap()
+            .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// `Kingdom/` is the only spelling and has `files`; there is nothing to decide.
+    fn assert_merged(&self, name: &str, files: &[&str]) {
+        wait_until(&format!("{name}: kingdom/ gone"), || {
+            self.fake.node_at(&format!("{FOLDER}/kingdom")).is_none()
+                && !fs::exists(self.abs("kingdom"))
+                && !self.s().merge_busy(&self.abs("Kingdom"))
+        });
+        assert_eq!(self.names("Kingdom"), files, "{name}");
+        assert!(
+            self.s().conflicts().is_empty(),
+            "{name}: {:?}",
+            self.s().conflicts()
+        );
+    }
+}
+
+/// The queue file of a series follows the spelling that wins, so each spelling can hold
+/// one by the time they merge: the losing one goes, and what it said is in the other.
+#[test]
+fn a_queue_file_in_each_spelling_ends_as_one() {
+    for (name, fake) in two_spellings() {
+        let t = T::a_file_in_each_spelling(fake, name);
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["vols"].get("Vol 1").is_some(), "{name}: {k}");
+        assert!(k["done"].get("Vol 2").is_some(), "{name}: {k}");
+        // The sink knows the file as its own: it has nothing to write again.
+        quiet(&t, Duration::from_millis(600));
+    }
+}
+
+/// The same when Bunko starts again before the merge.
+#[test]
+fn a_queue_file_in_each_spelling_ends_as_one_after_a_restart() {
+    for (name, fake) in two_spellings() {
+        let mut t = T::a_file_in_each_spelling(fake, name);
+        t.stop();
+        t.start();
+        t.connect();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+        // Then the sink writes on in it.
+        t.src.set(|s| {
+            let vols = vec![("Vol 1", queued(None)), ("Vol 3", queued(None))];
+            put_series(s, "Kingdom", vols)
+        });
+        wait_until(&format!("{name}: Vol 3 in the file"), || {
+            t.file("Kingdom")
+                .is_some_and(|k| k["vols"].get("Vol 3").is_some())
+        });
+        t.idle();
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["done"].get("Vol 2").is_some(), "{name}: {k}");
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz", "Vol 2.mokuro"]);
+    }
+}
+
+/// The losing spelling has the only queue file: it moves in and stays the sink's own.
+#[test]
+fn the_only_queue_file_moves_in_with_the_volumes() {
+    for (name, fake) in two_spellings() {
+        let t = T::new(fake, &[("kingdom/Vol 2.cbz", b"two")], merge_quickly);
+        t.src
+            .set(|s| put_series(s, "kingdom", vec![("Vol 2", queued(None))]));
+        t.connect();
+        wait_until("the file in kingdom/", || t.file("kingdom").is_some());
+        t.idle();
+        let n = t.uploads();
+        t.an_older_kingdom_arrives();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz"]);
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["vols"].get("Vol 2").is_some(), "{name}: {k}");
+        quiet(&t, Duration::from_millis(600));
+        assert_eq!(t.uploads(), n, "{name}: written again");
+    }
+}
+
+/// Somebody renames `Kingdom 1/` to `kingdom/`, beside `Kingdom/`, while the sink holds
+/// what it wrote for both: a list of the volumes of `Kingdom 1/` does not take the place
+/// of the one that is about `Kingdom/`, however new it is.
+#[test]
+fn a_series_renamed_by_hand_into_another_ones_spelling_does_not_bring_its_list() {
+    for (name, fake) in two_spellings() {
+        let t = T::new(
+            fake,
+            &[
+                ("Kingdom/Vol 1.cbz", b"one"),
+                ("Kingdom 1/Vol 2.cbz", b"two"),
+            ],
+            merge_quickly,
+        );
+        t.src
+            .set(|s| put_series(s, "Kingdom", vec![("Vol 1", queued(None))]));
+        t.connect();
+        wait_until("the file in Kingdom/", || t.file("Kingdom").is_some());
+        t.idle();
+        t.src
+            .set(|s| put_series(s, "Kingdom 1", vec![("Vol 2", queued(None))]));
+        wait_until("the file in Kingdom 1/", || t.file("Kingdom 1").is_some());
+        t.idle();
+        // The scheduler has not looked at the library since: it still says what it said.
+        t.src.hold.store(true, Ordering::Release);
+        t.fake
+            .reader_rename(&format!("{FOLDER}/Kingdom 1"), &format!("{FOLDER}/kingdom"));
+        t.s().feed().poll_now();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        t.assert_merged(name, &[FILE, "Vol 1.cbz", "Vol 2.cbz"]);
+        let k = t.file("Kingdom").unwrap();
+        assert!(k["vols"].get("Vol 1").is_some(), "{name}: {k}");
+        // Then it finds the volume there, and the file names both.
+        t.src.set(|s| {
+            put_series(s, "Kingdom 1", vec![]);
+            put_series(
+                s,
+                "Kingdom",
+                vec![("Vol 1", queued(None)), ("Vol 2", queued(None))],
+            );
+        });
+        t.src.hold.store(false, Ordering::Release);
+        wait_until("both volumes in the file", || {
+            t.file("Kingdom")
+                .is_some_and(|k| k["vols"].as_object().unwrap().len() == 2)
+        });
+        t.idle();
+        assert!(t.s().conflicts().is_empty(), "{name}");
+    }
+}
+
+/// Somebody corrects the spelling of a series' folder by hand: the file goes along, and is
+/// written on where it is now.
+#[test]
+fn a_folder_respelled_by_hand_keeps_one_queue_file() {
+    for (name, fake) in two_spellings() {
+        let t = T::new(fake, &[("kingdom/Vol 1.cbz", b"one")], merge_quickly);
+        t.src
+            .set(|s| put_series(s, "kingdom", vec![("Vol 1", queued(None))]));
+        t.connect();
+        t.s().set_case_merge_policy(Arc::new(Merging));
+        wait_until("the file in kingdom/", || t.file("kingdom").is_some());
+        t.idle();
+        t.fake
+            .reader_rename(&format!("{FOLDER}/kingdom"), &format!("{FOLDER}/Kingdom"));
+        t.s().feed().poll_now();
+        t.src.set(|s| {
+            put_series(
+                s,
+                "Kingdom",
+                vec![("Vol 1", queued(None)), ("Vol 2", queued(None))],
+            )
+        });
+        wait_until("Vol 2 in the file", || {
+            t.file("Kingdom")
+                .is_some_and(|k| k["vols"].get("Vol 2").is_some())
+        });
+        t.idle();
+        t.assert_merged(name, &[FILE, "Vol 1.cbz"]);
+    }
 }

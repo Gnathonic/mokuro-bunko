@@ -1,7 +1,9 @@
 //! Per-path write locks (0.5.2 batch 5 `_PathWriteLocks`, spec §8.7).
 //!
-//! Non-blocking: a write that finds its path (or an ancestor or descendant of it) held
-//! fails at once with 423 instead of queueing. Keys are the folded components of the
+//! Asking for a lock never blocks: a PUT that finds its path (or an ancestor or
+//! descendant of it) held fails at once with 423. A DELETE, MKCOL, COPY or MOVE asks
+//! again for a while first ([`PathWriteLocks::wait`]): Bunko's own writers hold a
+//! volume's names for a moment only. Keys are the folded components of the
 //! resolved path (the one filename fold, `bunko_core::names::fold_name`), so `Series/Vol.CBZ`
 //! conflicts with `series/vol.cbz`, and a decomposed spelling with the composed one: one
 //! name is one entry on every host. Reads never take these locks: they see the old file until the atomic
@@ -10,14 +12,76 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 type Key = Vec<String>;
+
+/// How long a request waits for the locks of another write, all its waits together.
+const WAIT: Duration = Duration::from_secs(5);
+/// How often it asks again meanwhile.
+const ASK_AGAIN: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Default, Clone)]
 pub struct PathWriteLocks {
     held: Arc<Mutex<Vec<Key>>>,
+    waits: Arc<Waits>,
+}
+
+#[derive(Debug)]
+struct Waits {
+    limit: Mutex<Duration>,
+    waiting: AtomicUsize,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            limit: Mutex::new(WAIT),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Counts one waiting request while it lives.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The locks of one operation, read from the disk once ([`resolved`]).
+#[derive(Debug, Clone)]
+pub(crate) struct LockKeys(Vec<Key>);
+
+impl LockKeys {
+    pub(crate) fn of(paths: &[&Path]) -> Self {
+        let mut keys: Vec<Key> = paths.iter().map(|p| key_of(p)).collect();
+        keys.sort();
+        // A rename that only changes case names one entry twice, and the keys are
+        // case-folded: lock it once, or it conflicts with itself (0.5.2 answered 423;
+        // 0.5.3 `_try_acquire_all`).
+        keys.dedup();
+        Self(keys)
+    }
+
+    /// Two of them conflict with each other (a MOVE onto its own ancestor): nobody ever
+    /// gets them all (0.5.2 failed it too).
+    fn clash(&self) -> bool {
+        (1..self.0.len()).any(|i| self.0[..i].iter().any(|k| conflicts(k, &self.0[i])))
+    }
 }
 
 /// Holds the locks of one operation; released on drop.
@@ -25,6 +89,12 @@ pub struct PathWriteLocks {
 pub struct WriteLockGuard {
     locks: PathWriteLocks,
     keys: Vec<Key>,
+}
+
+impl WriteLockGuard {
+    pub(crate) fn is_of(&self, keys: &LockKeys) -> bool {
+        self.keys == keys.0
+    }
 }
 
 impl Drop for WriteLockGuard {
@@ -92,29 +162,48 @@ impl PathWriteLocks {
 
     /// Acquire every path or none (deterministic order, as 0.5.2 `_try_acquire_all`).
     pub fn try_lock_all(&self, paths: &[&Path]) -> Option<WriteLockGuard> {
-        let mut keys: Vec<Key> = paths.iter().map(|p| key_of(p)).collect();
-        keys.sort();
-        // A rename that only changes case names one entry twice, and the keys are
-        // case-folded: lock it once, or it conflicts with itself (0.5.2 answered 423;
-        // 0.5.3 `_try_acquire_all`).
-        keys.dedup();
+        self.try_keys(&LockKeys::of(paths))
+    }
+
+    pub(crate) fn try_keys(&self, keys: &LockKeys) -> Option<WriteLockGuard> {
         let mut held = self.held.lock();
-        for (i, key) in keys.iter().enumerate() {
-            if held.iter().any(|h| conflicts(h, key)) {
-                return None;
-            }
-            // Two of the requested paths conflicting with each other (a MOVE onto its own
-            // ancestor) is still one operation's business: 0.5.2 failed it too.
-            if keys[..i].iter().any(|k| conflicts(k, key)) {
-                return None;
-            }
+        if keys.clash() || keys.0.iter().any(|k| held.iter().any(|h| conflicts(h, k))) {
+            return None;
         }
-        held.extend(keys.iter().cloned());
+        held.extend(keys.0.iter().cloned());
         drop(held);
         Some(WriteLockGuard {
             locks: self.clone(),
-            keys,
+            keys: keys.0.clone(),
         })
+    }
+
+    /// Ask for `keys` again until the time to wait, counted from `since`, is over; `None`
+    /// when another write holds one of them all along. Nothing is held meanwhile, no lock
+    /// and no thread, and dropping the future ends the wait.
+    pub(crate) async fn wait(&self, keys: &LockKeys, since: Instant) -> Option<WriteLockGuard> {
+        let _waiting = Waiting::new(&self.waits.waiting);
+        while !keys.clash() {
+            let limit = *self.waits.limit.lock();
+            let left = limit
+                .checked_sub(since.elapsed())
+                .filter(|d| !d.is_zero())?;
+            tokio::time::sleep(left.min(ASK_AGAIN)).await;
+            if let Some(guard) = self.try_keys(keys) {
+                return Some(guard);
+            }
+        }
+        None
+    }
+
+    /// How long a request waits for its locks, all its waits together (tests).
+    pub fn set_wait(&self, limit: Duration) {
+        *self.waits.limit.lock() = limit;
+    }
+
+    /// Number of requests waiting for a lock (tests).
+    pub fn waiting_count(&self) -> usize {
+        self.waits.waiting.load(Ordering::SeqCst)
     }
 
     /// Number of held locks (tests).
@@ -126,7 +215,7 @@ impl PathWriteLocks {
 /// One reading-history writer per account at a time. A history PUT measures the
 /// account's tree to know the room it has left, so another PUT of the same account
 /// must not measure until the first has landed: two files written side by side would
-/// each fit in that room and together overrun the cap. Waits, unlike the path locks:
+/// each fit in that room and together overrun the cap. Waits, unlike for its path lock:
 /// the reader writes its history one file after another, and a second device of the
 /// same account only queues behind the first.
 #[derive(Debug, Default, Clone)]
@@ -161,18 +250,6 @@ impl AccountWriteLocks {
     pub async fn lock(&self, base: PathBuf) -> AccountWriteGuard {
         let mutex = self.held.lock().entry(base.clone()).or_default().clone();
         let guard = mutex.lock_owned().await;
-        AccountWriteGuard {
-            locks: self.clone(),
-            key: base,
-            guard: Some(guard),
-        }
-    }
-
-    /// [`Self::lock`], from blocking code (a `spawn_blocking` thread, never an async
-    /// task).
-    pub fn blocking_lock(&self, base: PathBuf) -> AccountWriteGuard {
-        let mutex = self.held.lock().entry(base.clone()).or_default().clone();
-        let guard = mutex.blocking_lock_owned();
         AccountWriteGuard {
             locks: self.clone(),
             key: base,

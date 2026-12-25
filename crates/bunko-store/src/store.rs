@@ -245,6 +245,19 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn writable(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
+    /// Would a new entry be taken under `p`'s name, whatever is listed there now? Asked
+    /// before that one is removed to make room (a COPY over a file, a MOVE of a folder
+    /// over another): a provider may refuse a name it lists. `Err` is the error the new
+    /// entry would fail with. Default: yes.
+    fn takes_name(&self, _p: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    /// Does the storage still have what is listed at `p`? Asked before something is removed
+    /// to make room for it (a MOVE of a folder over another). `Err` is the error the move
+    /// of `p` would fail with. Default: yes.
+    fn still_there(&self, _p: &Path) -> io::Result<()> {
+        Ok(())
+    }
     /// Is there room to take in a `len`-byte write at `p` now (a remote store's
     /// free-space floor)? `Err` is the error its publish would fail with (507), so a
     /// client that states its length hears it before it sends the body. Default: yes.
@@ -259,8 +272,11 @@ pub trait LibraryStore: Send + Sync + 'static {
         false
     }
     /// Why a remote store that is reachable still wants no new OCR work claimed: its
-    /// outbox holds more than its hold (`storage-outbox-full`), or its disk is under
-    /// the free-space floor with nothing left to evict (`storage-disk-low`). Running
+    /// outbox holds more than its hold (`storage-outbox-full`), its disk is under the
+    /// free-space floor with nothing left to evict (`storage-disk-low`), another Bunko
+    /// holds the library (`storage-lease`), or this one's claim failed: its marker was not
+    /// taken (`storage-not-writable`), or who holds the library could not be read
+    /// (`storage-offline`). Running
     /// work finishes either way. Default: none.
     fn claims_held(&self) -> Option<&'static str> {
         None

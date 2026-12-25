@@ -628,7 +628,9 @@ fn open_cloud() -> Cloud {
 impl Cloud {
     /// A Deferred OCR result for `rel`, through the store.
     fn publish(&self, rel: &str, bytes: &[u8]) {
-        let staged = self.base.join(format!("staged-{}", rel.replace('/', "_")));
+        let staged = self
+            .base
+            .join(format!("staged-{}", rel.replace(['/', '?', ':'], "_")));
         std::fs::write(&staged, bytes).unwrap();
         let w = WriteIntent::new(
             Mode::CreateNew,
@@ -762,6 +764,33 @@ fn wizard_signs_out_offline_and_resumes_only_on_the_original_library() {
     let node = fake.node_at(&path).unwrap();
     assert_eq!(fake.content(&node.pid).unwrap(), b"pending OCR");
     assert!(!folder.join("Series/Vol 1.mokuro").exists());
+}
+
+/// The export's index names each result's place in the library, whatever the result had
+/// to be called on this disk meanwhile.
+#[test]
+fn an_export_names_the_places_windows_could_not() {
+    bunko_core::local_names::use_windows_rules();
+    for (name, flat) in [
+        ("Who?", "Who_"),
+        ("Re:Zero 1", "Re_Zero 1"),
+        ("Ranma 1␛／2", "Ranma 1␛／2"),
+    ] {
+        let c = open_cloud();
+        c.fake.throttle_for(Duration::from_secs(120));
+        c.publish(&format!("Series/{name}.mokuro"), b"{}");
+        let report = c.control.disconnect(&DisconnectMode::Export).unwrap();
+        let out = report.export_dir.unwrap();
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("index.json")).unwrap()).unwrap();
+        let op = index[0]["op"].as_u64().expect("the file names its op");
+        let file = format!("{op}-Series__{flat}.mokuro");
+        assert_eq!(
+            index,
+            json!([{"file": file, "dest": format!("Series/{name}.mokuro"), "op": op}])
+        );
+        assert_eq!(std::fs::read(out.join(&file)).unwrap(), b"{}");
+    }
 }
 
 /// Wait: results still owed are counted and nothing happens; Export copies them into
@@ -1266,7 +1295,13 @@ mod folder_library {
             format!("There is no folder at {} yet. Create it?", shown(&fresh))
         );
         assert!(!fresh.exists(), "the Check alone makes nothing");
+        // What a store of this folder knew of the one that was there before goes.
+        let id = bunko_server::storage::store_id("folder", "", &shown(&fresh), ROOT);
+        let snapshot = bunko_remote::folder::snapshot_path(&base.join("cloud").join(id));
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot, b"{}").unwrap();
         let made = c.create_folder().await.unwrap();
+        assert!(!snapshot.exists());
         assert!(made.created && made.found, "{made:?}");
         assert_eq!((made.volumes, made.series), (0, 0));
         assert!(fresh.is_dir());

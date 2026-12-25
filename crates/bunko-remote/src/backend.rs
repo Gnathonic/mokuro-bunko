@@ -11,7 +11,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 
-/// A provider id. WebDAV: the path relative to the mount URL (a move changes it).
+/// A provider id. WebDAV: the path relative to the mount URL (a move changes it), its
+/// names as Bunko shows them.
 pub type Pid = String;
 
 /// One provider object (file or folder) as the provider lists it.
@@ -20,7 +21,10 @@ pub struct RNode {
     pub pid: Pid,
     /// `None` only when a root candidate's own parent is unknown.
     pub parent: Option<Pid>,
-    /// The provider's name bytes (may be NFD); the index stores the NFC form.
+    /// The provider's name bytes (may be NFD); the index stores the NFC form. The store
+    /// gets them as [`crate::names::mark`] shows them: from a driver with
+    /// [`BackendCaps::path_ids`] at once, from any other by way of
+    /// [`crate::governor::Governed`].
     pub name_raw: Vec<u8>,
     pub is_dir: bool,
     pub size: u64,
@@ -132,7 +136,9 @@ pub struct BackendCaps {
     pub mtime_granularity_ns: i64,
     pub simple_upload_max: u64,
     pub chunk_multiple: u64,
-    /// WebDAV: pid == path, so a move changes the pid.
+    /// WebDAV: pid == path, so a move changes the pid. Its segments are names as Bunko
+    /// shows them ([`crate::names::mark`]); every other driver deals in the provider's
+    /// own names.
     pub path_ids: bool,
     /// One folder can hold two items of one name (Drive, MEGA): duplicate folders
     /// and files exist, and the reader's dedup merges them.
@@ -145,6 +151,39 @@ pub struct BackendCaps {
     /// files can share one, and a rewrite at the same size within one tick of the
     /// clock keeps it.
     pub content_versions: bool,
+    /// [`Backend::trash`] removes for good, with everything in the folder: a WebDAV
+    /// `DELETE`. The other drivers have a bin.
+    pub trash_is_final: bool,
+}
+
+/// What a folder holds that Bunko does not list ([`Backend::contents`]). A leftover that
+/// is certainly nobody's any more ([`crate::names::junk_after`]) is not counted at all:
+/// it may go with the folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unlisted {
+    /// Such a leftover that is not old enough yet, or a file still being written: a look
+    /// at a later time tells more.
+    pub young: bool,
+    /// Anything else: a name no path can hold, an entry the storage reports an error for
+    /// or gives no address, a link, a file that does not decrypt.
+    pub other: bool,
+}
+
+#[cfg(any(feature = "folder", feature = "webdav", feature = "testing"))]
+impl Unlisted {
+    /// Count the plain file `name`, last written at `mtime_ms`, as of `now_ms` on the
+    /// same clock. One without a usable time is no leftover: nothing says how old it is.
+    pub(crate) fn file(&mut self, name: &str, mtime_ms: Option<i64>, now_ms: i64) {
+        let left = |after: Duration| {
+            let after = i64::try_from(after.as_millis()).ok()?;
+            let age = now_ms - mtime_ms.filter(|t| *t > 0)?;
+            (age >= -after).then_some(age < after)
+        };
+        match crate::names::junk_after(name).and_then(left) {
+            Some(young) => self.young |= young,
+            None => self.other = true,
+        }
+    }
 }
 
 /// Where an upload goes.
@@ -247,9 +286,29 @@ pub enum BErr {
     Fatal(String),
 }
 
+/// A node as the index holds it ([`Backend::held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub pid: Pid,
+    pub version: String,
+    pub is_dir: bool,
+}
+
+impl BErr {
+    /// It passes by itself: the provider is away, or wants a pause.
+    pub fn passes(&self) -> bool {
+        matches!(
+            self,
+            BErr::Transient(_) | BErr::Throttled(_) | BErr::TransferQuota(_) | BErr::DailyLimit(_)
+        )
+    }
+}
+
 /// A cloud provider. Ranges are HTTP-style: `(first, Some(last))` with `last`
 /// inclusive, or `(first, None)` to the end.
 pub trait Backend: Send + Sync + 'static {
+    /// What the provider can do. A driver that has to ask (WebDAV) gives the least there
+    /// is until the provider has answered; the CAS, pin and replace flags change then.
     fn caps(&self) -> BackendCaps;
     /// The governor's limits for this provider (§5.11 Defaults).
     fn limits(&self) -> crate::governor::Limits {
@@ -275,6 +334,20 @@ pub trait Backend: Send + Sync + 'static {
         dir: &str,
         sink: &mut (dyn FnMut(RNode) + Send),
     ) -> impl Future<Output = Result<(), BErr>> + Send;
+    /// Everything that really is in the folder `dir`: `sink` gets what
+    /// [`Backend::list_dir`] gives, the answer says what that leaves out. Asked before a
+    /// folder is removed because it is empty. An answer that does not say what `dir`
+    /// itself is counts as an error. By default a driver leaves nothing out.
+    fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> impl Future<Output = Result<Unlisted, BErr>> + Send {
+        async move {
+            self.list_dir(dir, sink).await?;
+            Ok(Unlisted::default())
+        }
+    }
     /// The live children of `parent` named exactly `name`, and the provider's clock.
     fn find_named(
         &self,
@@ -282,12 +355,23 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
     ) -> impl Future<Output = Result<(Vec<RNode>, ServerTime), BErr>> + Send;
     fn changes(&self, c: &Cursor) -> impl Future<Output = Result<ChangePage, BErr>> + Send;
+    /// Nodes the index holds, told by the feed of a path-id provider before it asks for
+    /// changes: all of them after a start or a full listing, then what Bunko wrote. A
+    /// driver that compares listings reports the removal of these too, although no listing
+    /// may have shown them. The same node may be told again. By default a driver has no use
+    /// for it.
+    fn held(&self, _nodes: Vec<Held>) {}
     /// Push backends: return when the feed has moved past `c`, or after `max`.
     fn wait_change(
         &self,
         c: &Cursor,
         max: Duration,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
+    /// Bunko removed `pid` or moved it away: its index knows nothing at or below it any
+    /// more. The next change page names what is there by then, also what looks as it did
+    /// before: needed from a driver that finds changes by comparing two listings. A
+    /// provider's own feed names it as it is.
+    fn removed(&self, _pid: &str) {}
     fn stat(&self, pid: &str) -> impl Future<Output = Result<Option<RNode>, BErr>> + Send;
     fn read(
         &self,
@@ -322,13 +406,29 @@ pub trait Backend: Send + Sync + 'static {
                 .await
         }
     }
+    /// May a new entry be called `name` (`at_root`: directly in the library folder)?
+    /// [`BErr::InvalidName`] when the provider would refuse the name, or would not
+    /// give it back as it was sent. The store asks this before it takes the bytes of a
+    /// new file, and never about an entry that is listed: that one keeps its name.
+    ///
+    /// Answered without a request, except where only the server can tell (WebDAV, once
+    /// per connection): then any other error means that it could not be asked now. By
+    /// default every name is taken.
+    fn accepts_name(
+        &self,
+        _name: &str,
+        _at_root: bool,
+    ) -> impl Future<Output = Result<(), BErr>> + Send {
+        async { Ok(()) }
+    }
     fn mkdir(
         &self,
         parent: &str,
         name: &str,
         op: &OpCtx,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
-    /// Move and/or rename.
+    /// Move and/or rename. For a folder ask [`Backend::update_folder`], as with
+    /// [`Backend::trash`].
     fn update(
         &self,
         pid: &str,
@@ -336,6 +436,15 @@ pub trait Backend: Send + Sync + 'static {
         name: Option<&str>,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
+    /// [`Backend::update`] for what the caller was asked to move as a folder.
+    fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> impl Future<Output = Result<RNode, BErr>> + Send {
+        async move { self.update(pid, parent, name, None).await }
+    }
     /// Server-side copy; `Unsupported` where the provider has none.
     fn copy(
         &self,
@@ -343,13 +452,19 @@ pub trait Backend: Send + Sync + 'static {
         parent: &str,
         name: &str,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
-    /// Move to the provider's trash (D16).
+    /// Move to the provider's trash (D16). For a folder ask [`Backend::trash_folder`]: where
+    /// the id is the path, a folder can have taken the place of the file `pid` by now, and
+    /// this never asks a server a second time for one it refused.
     fn trash(
         &self,
         pid: &str,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
-    /// Permanent delete: Bunko's own ledger versions only (D16).
+    /// [`Backend::trash`] for what the caller was asked to remove as a folder.
+    fn trash_folder(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send {
+        async move { self.trash(pid, None).await }
+    }
+    /// Permanent delete of a file: Bunko's own ledger versions only (D16).
     fn delete_permanent(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send;
     fn quota(&self) -> impl Future<Output = Result<Option<bunko_store::Capacity>, BErr>> + Send;
 }

@@ -76,7 +76,7 @@ pub const MAX_UNUSED_CODES: u32 = 5;
 pub const PAIRING_OFFER_MAX_VOLUMES: u64 = 10;
 
 /// Archive extensions the Check counts as volumes: every one, not only the `.cbz` that
-/// anchors sidecars (rule v1) — the Check counts what the folder holds.
+/// anchors sidecars (rule 2) — the Check counts what the folder holds.
 const VOLUME_EXTS: &[&str] = &bunko_core::sidecar_names::ARCHIVE_EXTENSIONS;
 
 /// The name a provider is shown by.
@@ -344,8 +344,10 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 }
 
 fn is_volume(name: &[u8]) -> bool {
-    let name = String::from_utf8_lossy(name).to_lowercase();
-    VOLUME_EXTS.iter().any(|ext| name.ends_with(ext))
+    let name = String::from_utf8_lossy(name);
+    VOLUME_EXTS
+        .iter()
+        .any(|ext| bunko_core::sidecar_names::strip_suffix_folded(&name, ext).is_some())
 }
 
 /// A connection check runs before the store exists. Report only aggregate
@@ -513,12 +515,15 @@ pub fn folder_report(
 }
 
 /// The folder's top level holds a folder named like the reader's own (`mokuro-reader`
-/// in any case): the person likely picked its parent.
+/// in any spelling the one fold joins): the person likely picked its parent.
 async fn nested_reader_folder<B: Backend>(b: &B, folder: &str) -> bool {
-    let want = folder.to_lowercase();
+    let want = bunko_core::names::fold_name(folder);
     let mut found = false;
     let mut sink = |n: RNode| {
-        if n.is_dir && !n.trashed && String::from_utf8_lossy(&n.name_raw).to_lowercase() == want {
+        if n.is_dir
+            && !n.trashed
+            && bunko_core::names::fold_name(&String::from_utf8_lossy(&n.name_raw)) == want
+        {
             found = true;
         }
     };
@@ -642,6 +647,7 @@ impl ProviderOps for LiveOps {
                             allow_bunko_backend_for_tests: false,
                             state_dir: scratch.to_path_buf(),
                             disable_cas: false,
+                            probe_timeout: None,
                         },
                     )
                     .await?;
@@ -1556,7 +1562,7 @@ impl Connector {
         }
         let ours = our_instances(&self.0.cloud_dir);
         let scratch = self.scratch_dir();
-        let (_, mut check) = self
+        let (account, mut check) = self
             .0
             .ops
             .inspect(backend, &auth, &folder, true, &scratch, (&ours).into())
@@ -1567,6 +1573,11 @@ impl Connector {
                 }
                 (e, _) => e.to_string(),
             })?;
+        if check.created && backend == LibraryBackend::Folder {
+            let id = store_id(super::folder::PROVIDER, "", &account.id, &folder);
+            bunko_remote::folder::made_anew(&self.0.cloud_dir.join(id))
+                .map_err(|e| format!("Bunko's record of the old folder cannot be removed: {e}"))?;
+        }
         if let Some(p) = pairing.as_deref() {
             check.pairing_advice(p);
         }

@@ -1200,6 +1200,7 @@ impl Backend for GDriveBackend {
             duplicate_names: true,
             // `md5Checksum`: the bytes' own hash.
             content_versions: true,
+            trash_is_final: false,
         }
     }
 

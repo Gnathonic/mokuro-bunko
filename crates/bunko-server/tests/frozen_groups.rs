@@ -5,7 +5,7 @@
 //! folders, with sidecars, covers, numbered orphans, a corrupt sidecar, a kept upgrade
 //! layer, physical and per-account corrections and upload records for both members;
 //! beside them a series spelled like a reader's per-user name. Every WebDAV write
-//! method against every member, the files rule v1 gives their archives (and would give,
+//! method against every member, the files rule 2 gives their archives (and would give,
 //! once written), the folders holding them, and every background pass (the OCR walk and
 //! install, the upgrade, the orphan and kept-layer sweeps, the corrupt-sidecar sweep,
 //! covers and `.nocover` markers, correction adoption, the compile) then leave every
@@ -287,7 +287,7 @@ fn build(env: &Env) -> bool {
         env.write("S/v.webp", b"hidden cover");
         env.write("S/v.hayai.mokuro", sealed(HAYAI));
     }
-    // T: two spellings of one archive's primary sidecar (rule v1 gives both to
+    // T: two spellings of one archive's primary sidecar (rule 2 gives both to
     // `Vol.cbz`), and the layer an earlier beta's upgrade kept.
     env.write("T/Vol.cbz", cbz(3, "t"));
     env.write("T/VOL.mokuro", HAYAI);
@@ -409,6 +409,15 @@ fn collect(env: &Env, rel: &str, row: Generation, upgrade: bool) -> Outcome {
     bunko_server::ocr::collect::run(req).outcome
 }
 
+/// Date the corrupt sidecars back: the sweep leaves one changed lately alone.
+fn settle_corrupt(env: &Env) {
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for rel in ["S/V.fast.mokuro", "Kingdom/a.mokuro", "History/h.mokuro"] {
+        let file = std::fs::File::options().write(true).open(env.lib(rel));
+        file.unwrap().set_modified(hour_ago).unwrap();
+    }
+}
+
 /// Every background pass over the library, as the server runs them.
 async fn background_passes(env: &Env) {
     let library = env.library();
@@ -496,8 +505,9 @@ async fn background_passes(env: &Env) {
     assert_eq!((report.moved, report.removed, report.left), (0, 0, 1));
     // The corrupt-sidecar sweep: `S/V.fast.mokuro`, `Kingdom/a.mokuro` and
     // `History/h.mokuro` are corrupt, and frozen or no library entry.
+    settle_corrupt(env);
     assert_eq!(
-        bunko_server::thumbs::remove_corrupt_sidecars(&library, Some(&env.services.db)),
+        bunko_server::thumbs::remove_corrupt_sidecars(&library, Some(&env.services.db), &locks),
         0
     );
     // Covers and `.nocover` markers.
@@ -564,7 +574,7 @@ async fn every_write(env: &Env) -> Vec<String> {
         "T/vol.mokuro",
         "Kingdom/a.cbz",
         "kingdom/a.cbz",
-        // Files rule v1 gives the frozen archives, listed or not yet.
+        // Files rule 2 gives the frozen archives, listed or not yet.
         "S/V.mokuro",
         "S/v.mokuro",
         "S/v.webp",
@@ -782,8 +792,11 @@ async fn a_frozen_group_is_left_exactly_as_it_is() {
         let history = tree(&env.lib("History"));
         // The ordinary series' corrupt sidecars go (`S/V.fast.mokuro`,
         // `Kingdom/a.mokuro`), never `History/h.mokuro`.
+        settle_corrupt(&env);
+        let locks: bunko_server::ocr::types::PathLocks =
+            Arc::new(bunko_library::service::NoPathLocks);
         assert_eq!(
-            bunko_server::thumbs::remove_corrupt_sidecars(&env.lib(""), None),
+            bunko_server::thumbs::remove_corrupt_sidecars(&env.lib(""), None, &locks),
             2
         );
         assert!(env.lib("S/V.fast.mokuro").symlink_metadata().is_err());

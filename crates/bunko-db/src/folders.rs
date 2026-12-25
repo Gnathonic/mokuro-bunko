@@ -4,8 +4,12 @@
 //! The account whose request created a folder owns it for good; a folder that existed
 //! before the table gets the one uploader of its tracked volumes, once
 //! ([`Database::finish_series_folder_adoption`]). Records are keyed by the series-identity
-//! fold ([`fold_series_title_key`]), so `Dr Stone/`, `dr  stone/` and an NFD spelling are
-//! one folder. Owner names compare ignoring ASCII case, as account names do.
+//! key ([`fold_series_title_key`]: the filename fold, trimmed, whitespace runs collapsed),
+//! so `Dr Stone/`, `dr  stone/`, `STRASSE/` beside `Straße/` and an NFD spelling are one
+//! folder. Owner names compare ignoring ASCII case, as account names do. The key is
+//! asked again at every open ([`rekey_series_folder_owners`]): a record keyed by an
+//! older key moves to its current one, and of records that come to share a key at most
+//! one is kept, the others reported ([`Database::series_owner_merges`]).
 //!
 //! A record says nothing about whether its folder still exists: the server checks the
 //! listing before it acts on one (a folder can go without a hook: a crash, a delete in
@@ -14,7 +18,11 @@
 use crate::database::Database;
 use crate::error::Result;
 use crate::uploads::fold_series_title_key;
+use bunko_core::names::fold_name;
 use rusqlite::{Connection, OptionalExtension, params};
+
+/// The audit action recording a series owner record the rekey merged into another.
+pub const SERIES_OWNER_MERGED: &str = "series_owner_merged";
 
 /// One owned folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +77,182 @@ fn forget(conn: &Connection, key: &str) -> Result<bool> {
     )? > 0)
 }
 
+/// A series owner record the rekey at open ([`rekey_series_folder_owners`]) dropped for
+/// sharing its series key with a later one: `folder_name`'s record by `owner` went; the
+/// latest, `latest_folder`'s by `latest_owner`, stayed when `kept`, else went too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesOwnerMerge {
+    pub folder_name: String,
+    pub owner: String,
+    pub latest_folder: String,
+    pub latest_owner: String,
+    pub kept: bool,
+}
+
+/// Bring every `series_folder_owners` record under its current series key
+/// ([`key_of`]): a record keyed otherwise (an older key: before fold v2, `Straße/` and
+/// `STRASSE/` were two series) moves to its key, and where several records come to
+/// share one, the latest recorded is kept and every other is dropped, each logged and
+/// written to the audit log ([`SERIES_OWNER_MERGED`], which doctor reports). The latest,
+/// as a later creator's record replaces a series' one in [`put`]: Bunko makes no second
+/// spelling of a listed folder, so an earlier record of the same name by the filename
+/// fold is of a folder that went without a hook. Names that fold tells apart (the key
+/// joins their spaces too: `Weiß Kreuz/`, `WEISS  KREUZ/`) can both be listed: when their
+/// latest records name different accounts none is kept, and the series is shared, as one
+/// that two accounts' folders join is ([`joined_part_agrees`]).
+/// Of records of one moment the smallest folder name is kept: should both folders be
+/// there, it is the one a request reaches ([`bunko_core::sidecar_names::case_losers`]).
+/// Idempotent; inside the caller's write transaction. A record whose folder name keys to
+/// nothing stays as it is. Returns the merges made.
+pub(crate) fn rekey_series_folder_owners(conn: &Connection) -> Result<Vec<SeriesOwnerMerge>> {
+    type Row = (i64, String, String, String, String);
+    let rows: Vec<Row> = conn
+        .prepare(
+            "SELECT rowid, series_key, folder_name, owner_username, recorded_at \
+             FROM series_folder_owners ORDER BY recorded_at DESC, folder_name, rowid",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut by_key: std::collections::BTreeMap<String, Vec<&Row>> = Default::default();
+    for row in &rows {
+        if let Some(key) = key_of(&row.2) {
+            by_key.entry(key).or_default().push(row);
+        }
+    }
+    let mut merges = Vec::new();
+    for (key, group) in by_key {
+        let latest = group[0];
+        // The latest record of each folder ([`fold_name`]) is by one account.
+        let mut folders = std::collections::HashSet::new();
+        let kept = group
+            .iter()
+            .filter(|row| folders.insert(fold_name(row.2.trim_matches('/'))))
+            .all(|row| row.3.eq_ignore_ascii_case(&latest.3));
+        if group.len() == 1 && latest.1 == key {
+            continue;
+        }
+        for row in &group {
+            conn.execute("DELETE FROM series_folder_owners WHERE rowid = ?", [row.0])?;
+        }
+        if kept {
+            conn.execute(
+                "INSERT INTO series_folder_owners (series_key, folder_name, owner_username, \
+                 recorded_at) VALUES (?, ?, ?, ?) ON CONFLICT(series_key) DO UPDATE SET \
+                 folder_name = excluded.folder_name, \
+                 owner_username = excluded.owner_username, \
+                 recorded_at = excluded.recorded_at",
+                params![key, latest.2, latest.3, latest.4],
+            )?;
+        }
+        for row in &group[1..] {
+            let merge = SeriesOwnerMerge {
+                folder_name: row.2.clone(),
+                owner: row.3.clone(),
+                latest_folder: latest.2.clone(),
+                latest_owner: latest.3.clone(),
+                kept,
+            };
+            tracing::warn!(
+                "[LIBRARY] Series owner records: {:?} (owned by {}) is one series with {:?} \
+                 (owned by {}) under the one filename fold; {}",
+                merge.folder_name,
+                merge.owner,
+                merge.latest_folder,
+                merge.latest_owner,
+                if kept {
+                    "the later record is kept"
+                } else {
+                    "neither record is kept, the series has no owner"
+                }
+            );
+            let details = crate::audit::AuditDetails::new()
+                .with("latest_folder", merge.latest_folder.as_str())
+                .with("latest_owner", merge.latest_owner.as_str())
+                .with("kept", kept);
+            conn.execute(
+                "INSERT INTO audit_logs (actor_username, action, target_type, target_path, \
+                 target_username, details) VALUES (NULL, ?, 'series_folder', ?, ?, ?)",
+                params![
+                    SERIES_OWNER_MERGED,
+                    merge.folder_name,
+                    merge.owner,
+                    details.to_json()
+                ],
+            )?;
+            merges.push(merge);
+        }
+    }
+    Ok(merges)
+}
+
+/// The merges [`rekey_series_folder_owners`] recorded in the audit log (still within
+/// its retention), oldest first.
+fn recorded_merges(conn: &Connection) -> Result<Vec<SeriesOwnerMerge>> {
+    let rows: Vec<(String, String, Option<String>)> = conn
+        .prepare(
+            "SELECT target_path, target_username, details FROM audit_logs \
+             WHERE action = ? ORDER BY id",
+        )?
+        .query_map([SERIES_OWNER_MERGED], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(folder_name, owner, details)| {
+            let details: serde_json::Value = details
+                .as_deref()
+                .and_then(|d| serde_json::from_str(d).ok())
+                .unwrap_or_default();
+            let field = |k: &str| details[k].as_str().unwrap_or_default().to_string();
+            SeriesOwnerMerge {
+                folder_name,
+                owner,
+                latest_folder: field("latest_folder"),
+                latest_owner: field("latest_owner"),
+                kept: details["kept"] == true,
+            }
+        })
+        .collect())
+}
+
+/// [`Database::series_owner_merges`] of the database file at `path`, opened read-only
+/// (doctor: nothing is created or migrated); empty when there is no such file.
+pub fn series_owner_merges_at(path: &std::path::Path) -> Result<Vec<SeriesOwnerMerge>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let has_audit = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_audit {
+        return Ok(Vec::new());
+    }
+    recorded_merges(&conn)
+}
+
 impl Database {
+    /// The series owner records the rekey at open merged into another (doctor's "Series
+    /// owner records merged by the rekey"), oldest first.
+    pub fn series_owner_merges(&self) -> Result<Vec<SeriesOwnerMerge>> {
+        self.read(recorded_merges)
+    }
+
     /// The recorded owner of the series folder `folder` (any spelling).
     pub fn series_folder_owner(&self, folder: &str) -> Result<Option<String>> {
         let Some(key) = key_of(folder) else {
@@ -252,6 +435,157 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use crate::testutil::temp_db;
+
+    /// Records keyed before fold v2 (`straße` and `strasse` were two series) are rekeyed
+    /// at the next open, in place: the latest record of a folder is kept (its creator could
+    /// not have made it while the other was listed), of records made at once the
+    /// smallest spelling; the others are reported (logged, audited,
+    /// `series_owner_merges`), and a later open changes nothing.
+    #[test]
+    fn the_rekey_at_open_keeps_the_latest_record() {
+        let (dir, db) = temp_db();
+        let path = dir.path().join("mokuro.db");
+        db.write(|conn| {
+            for (key, folder, owner, at) in [
+                ("strasse", "STRASSE", "bob", "2026-01-01 00:00:00"),
+                ("stra\u{df}e", "Stra\u{df}e", "alice", "2026-01-02 00:00:00"),
+                ("wei\u{df}", "Wei\u{df}", "alice", "2026-01-02 00:00:00"),
+                ("weiss", "WEISS", "bob", "2026-01-02 00:00:00"),
+                ("dr stone", "Dr Stone", "carol", "2026-01-03 00:00:00"),
+                ("x\u{200b}y", "X\u{200B}Y", "dave", "2026-01-04 00:00:00"),
+            ] {
+                conn.execute(
+                    "INSERT INTO series_folder_owners (series_key, folder_name, \
+                     owner_username, recorded_at) VALUES (?, ?, ?, ?)",
+                    rusqlite::params![key, folder, owner, at],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.series_owner_merges().unwrap().is_empty());
+        drop(db);
+        let db = crate::Database::open(&path).unwrap();
+        let rows = db.list_series_folder_owners().unwrap();
+        let got: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.series_key.as_str(),
+                    r.folder_name.as_str(),
+                    r.owner.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("dr stone", "Dr Stone", "carol"),
+                ("strasse", "Stra\u{df}e", "alice"),
+                ("weiss", "WEISS", "bob"),
+                ("xy", "X\u{200B}Y", "dave"),
+            ]
+        );
+        assert_eq!(
+            db.series_folder_owner("STRASSE").unwrap().as_deref(),
+            Some("alice")
+        );
+        let merged = vec![
+            super::SeriesOwnerMerge {
+                folder_name: "STRASSE".into(),
+                owner: "bob".into(),
+                latest_folder: "Stra\u{df}e".into(),
+                latest_owner: "alice".into(),
+                kept: true,
+            },
+            super::SeriesOwnerMerge {
+                folder_name: "Wei\u{df}".into(),
+                owner: "alice".into(),
+                latest_folder: "WEISS".into(),
+                latest_owner: "bob".into(),
+                kept: true,
+            },
+        ];
+        assert_eq!(db.series_owner_merges().unwrap(), merged);
+        drop(db);
+        // Read-only, as doctor reads it; and a later open merges nothing more.
+        assert_eq!(super::series_owner_merges_at(&path).unwrap(), merged);
+        let db = crate::Database::open(&path).unwrap();
+        assert_eq!(db.series_owner_merges().unwrap(), merged);
+        assert_eq!(db.list_series_folder_owners().unwrap().len(), 4);
+        assert!(
+            super::series_owner_merges_at(&dir.path().join("none.db"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Two folder names the filename fold tells apart (the series key joins their spaces
+    /// too) can both be listed, so neither record is the one of a folder that is gone:
+    /// their series keeps an owner only when both name the same account. Of the records of
+    /// one folder the latest still stands for it.
+    #[test]
+    fn the_rekey_gives_no_account_another_ones_folder() {
+        let (dir, db) = temp_db();
+        let path = dir.path().join("mokuro.db");
+        db.write(|conn| {
+            for (key, folder, owner, day) in [
+                ("wei\u{df} kreuz", "Wei\u{df} Kreuz", "alice", 1),
+                ("weiss kreuz", "WEISS  KREUZ", "bob", 2),
+                ("gro\u{df} tag", "Gro\u{df} Tag", "carol", 1),
+                ("gross tag", "GROSS  TAG", "Carol", 2),
+                ("stra\u{df}e a", "Stra\u{df}e A", "bob", 1),
+                ("strasse a", "STRASSE A", "alice", 2),
+                ("stra\u{17f}se a", "Stra\u{17f}se  A", "alice", 3),
+            ] {
+                conn.execute(
+                    "INSERT INTO series_folder_owners (series_key, folder_name, \
+                     owner_username, recorded_at) VALUES (?, ?, ?, ?)",
+                    rusqlite::params![key, folder, owner, format!("2026-01-0{day} 00:00:00")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        // The second open finds nothing more to do.
+        drop(crate::Database::open(&path).unwrap());
+        let db = crate::Database::open(&path).unwrap();
+        let rows = db.list_series_folder_owners().unwrap();
+        let got: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.series_key.as_str(),
+                    r.folder_name.as_str(),
+                    r.owner.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("gross tag", "GROSS  TAG", "Carol"),
+                ("strasse a", "Stra\u{17f}se  A", "alice"),
+            ]
+        );
+        for spelling in ["Wei\u{df} Kreuz", "WEISS  KREUZ"] {
+            assert_eq!(db.series_folder_owner(spelling).unwrap(), None);
+        }
+        let merges = db.series_owner_merges().unwrap();
+        assert_eq!(merges.len(), 4, "{merges:?}");
+        assert!(
+            merges.contains(&super::SeriesOwnerMerge {
+                folder_name: "Wei\u{df} Kreuz".into(),
+                owner: "alice".into(),
+                latest_folder: "WEISS  KREUZ".into(),
+                latest_owner: "bob".into(),
+                kept: false,
+            }),
+            "{merges:?}"
+        );
+        assert_eq!(merges.iter().filter(|m| !m.kept).count(), 1);
+    }
 
     #[test]
     fn one_record_for_every_spelling_of_a_series() {

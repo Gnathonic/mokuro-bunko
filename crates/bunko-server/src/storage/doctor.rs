@@ -2,9 +2,10 @@
 //! Google pairing (and a pairing change waiting for its Disconnect), whether the spool
 //! can hold what OCR spools at once, how the credentials file is protected, a local
 //! series named like the reader's reading history (0.8), names a local library holds in
-//! two spellings (case variants, which only a case-sensitive disk can hold), and files
-//! the filename fold ties to a volume that sidecar names rule v1 does not give it.
-//! Offline: no provider is asked.
+//! two spellings (case variants, which only a case-sensitive disk can hold), the volume
+//! files released Mokuro Reader (1.12 and earlier) reads otherwise than sidecar names
+//! rule 2, the volume files spelled unlike their archive, and the series owner records
+//! the rekey to the one fold merged. Offline: no provider is asked.
 
 use std::path::Path;
 
@@ -96,6 +97,8 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
             None,
         ));
         out.extend(case_variant_rows(&config.storage.layout().library()));
+        out.extend(name_reading_rows(&config.storage.layout().library()));
+        out.extend(series_owner_merge_rows(&config.storage.layout().database()));
         out.extend(credentials_row(&config.storage.layout().cloud_dir()));
         return out;
     }
@@ -108,6 +111,7 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
         let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
         out.push(spool_row(config, store_dir.as_deref(), live, &OsDisk));
         out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
+        out.extend(series_owner_merge_rows(&config.storage.layout().database()));
         out.extend(credentials_row(&cloud));
         return out;
     }
@@ -160,6 +164,7 @@ pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
     out.push(spool_row(config, store_dir.as_deref(), live, &OsDisk));
     out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
+    out.extend(series_owner_merge_rows(&config.storage.layout().database()));
     out.extend(credentials_row(&cloud));
     out
 }
@@ -288,8 +293,7 @@ pub fn reserved_series_rows(library: &Path, cloud_folder: Option<&str>) -> Vec<R
                 .ok()?
                 .flatten()
                 .filter(|e| {
-                    bunko_library::pyunicode::lower(&e.file_name().to_string_lossy())
-                        .ends_with(".cbz")
+                    bunko_library::sidecar::is_cbz_name(&e.file_name().to_string_lossy())
                 })
                 .count();
             (archives > 0).then(|| {
@@ -331,22 +335,12 @@ pub fn reserved_series_rows(library: &Path, cloud_folder: Option<&str>) -> Vec<R
 /// case-variant group, [`bunko_core::fold_groups`]). Bunko reaches one spelling of a
 /// name, the byte-smallest; the others are hidden from DAV and the catalog. The whole
 /// group is frozen until it is merged by hand: the members, the winner included, the
-/// files rule v1 gives their archives (named in the row) and everything inside a member
+/// files rule 2 gives their archives (named in the row) and everything inside a member
 /// folder are never written, moved, deleted or re-keyed, by a client (409) or by Bunko
 /// (no OCR, cover, sweep or adoption). Also the hidden names a case-only rename leaves behind when
 /// it is interrupted between its two steps (`.bunko-case-<token>-<name>`), with the
-/// rename that finishes it. Also, one Warn row each, a file the filename fold ties to a
-/// listed volume's files that sidecar names rule v1 does not give it (`STRASSE.mokuro`
-/// beside `Straße.cbz`, `V.EDIT.mokuro` beside `V.cbz`: Bunko writes nothing for the
-/// volume in its place) or that only the fold gives a volume file suffix
-/// ([`bunko_core::sidecar_names::fold_disputed`]), and one the fold makes one name with
-/// a personal or curated layer name while it is no such layer (`X.ed\u{200B}it.mokuro`,
-/// its volume listed or not: [`bunko_core::sidecar_names::shadows_reserved_layer`]), or
-/// an archive whose OCR file could only be such a name (`X.ed\u{200B}it.cbz`). Also,
-/// one Warn row per pair, two archives the fold makes one volume name while they spell
-/// it otherwise (`Stra\u{df}e.cbz` beside `STRASSE.curated.cbz`,
-/// [`bunko_core::sidecar_names::volume_name_tie_pairs`]). Walks
-/// folders only (no file is read). A remote store merges its own case variants (spec §5.9): not for it.
+/// rename that finishes it. Walks folders only (no file is read). A remote store merges
+/// its own case variants (spec §5.9): not for it.
 pub fn case_variant_rows(library: &Path) -> Vec<Row> {
     let mut out = Vec::new();
     let mut todo = vec![String::new()];
@@ -466,91 +460,6 @@ pub fn case_variant_rows(library: &Path) -> Vec<Row> {
                 )),
             ));
         }
-        // Names the filename fold ties to a volume's files without rule v1 doing so
-        // (`STRASSE.mokuro` beside `Straße.cbz`, `V.EDIT.mokuro` beside `V.cbz`), and
-        // names only the fold gives a volume file suffix. A frozen group's are its row's.
-        let files: Vec<&str> = reachable
-            .iter()
-            .filter(|(_, is_dir)| !is_dir)
-            .map(|(n, _)| n.as_str())
-            .collect();
-        for name in &files {
-            if groups.is_frozen(name) {
-                continue;
-            }
-            let disputed = bunko_core::sidecar_names::fold_disputed(name, &files);
-            let path = dir.join(name);
-            if disputed.is_empty() {
-                if bunko_core::sidecar_names::shadows_reserved_layer(name, &files).is_some() {
-                    let what = if bunko_core::sidecar_names::shadowing_archive(name).is_some() {
-                        "an archive whose OCR file would be an account's correction or the curated layer of the volume of the shorter stem, but its OCR file is no such layer by the sidecar naming rule Mokuro Reader shares"
-                    } else {
-                        "an account's correction or the curated layer of a volume of that stem, but no such layer by the sidecar naming rule Mokuro Reader shares: requests for those layers never reach it"
-                    };
-                    out.push(row(
-                        Verdict::Warn,
-                        "Ambiguous name",
-                        format!(
-                            "{} is one name on every host (Bunko joins names as case-insensitive filesystems do) with {what}, and Bunko writes no such name",
-                            child(name)
-                        ),
-                        Some(format!("Delete {} or rename it apart.", path.display())),
-                    ));
-                }
-                continue;
-            }
-            out.push(if disputed == [name.to_string()] {
-                row(
-                    Verdict::Warn,
-                    "Ambiguous name",
-                    format!(
-                        "{} ends in a volume file suffix (.cbz, .mokuro, .mokuro.gz, .webp, .nocover) only as case-insensitive filesystems join names: it is no volume's file, and Bunko writes no such name",
-                        child(name)
-                    ),
-                    Some(format!("Rename or delete {}.", path.display())),
-                )
-            } else {
-                let volumes = disputed
-                    .iter()
-                    .map(|n| child(n))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                row(
-                    Verdict::Warn,
-                    "Ambiguous name",
-                    format!(
-                        "{} is one name with a file of {volumes} on every host (Bunko joins names as case-insensitive filesystems do), but not that volume's file by the sidecar naming rule Mokuro Reader shares: Bunko writes nothing for the volume in its place, and only the volume's controller or an editor may change or delete it",
-                        child(name)
-                    ),
-                    Some(format!(
-                        "If it is that volume's file, rename {} to the volume's exact stem with a lowercase layer id; otherwise delete it or rename it apart.",
-                        path.display()
-                    )),
-                )
-            });
-        }
-        // Two archives the fold makes one volume name, spelled otherwise
-        // (`Stra\u{df}e.cbz` beside `STRASSE.curated.cbz`): no request writes a file of
-        // either volume until one is renamed or deleted. A frozen group's are its row's.
-        for (a, b) in bunko_core::sidecar_names::volume_name_tie_pairs(&files) {
-            if groups.is_frozen(a) || groups.is_frozen(b) {
-                continue;
-            }
-            out.push(row(
-                Verdict::Warn,
-                "Ambiguous volume names",
-                format!(
-                    "{} and {} are one volume name on every host (Bunko joins names as case-insensitive filesystems do; a nested archive such as <stem>.curated.cbz is the volume <stem>'s), spelled otherwise: reads serve both, no request writes a file of either volume (409) until one of the archives is renamed or deleted, and Bunko writes none of its own files where the other volume's name is listed",
-                    child(a),
-                    child(b)
-                ),
-                Some(format!(
-                    "Rename {} or {} (with its sidecars, cover and layers) so that both spell the volume name alike or the names differ, or delete the one that should not be there (MIGRATING-0.7.md, \"One volume name per fold\").",
-                    dir.join(a).display(),
-                    dir.join(b).display()
-                )),
-            ));
-        }
         for (name, is_dir) in reachable {
             if *is_dir && !losers.contains(name) {
                 todo.push(child(name));
@@ -558,6 +467,264 @@ pub fn case_variant_rows(library: &Path) -> Vec<Row> {
         }
     }
     out
+}
+
+/// How the volume files of a local library read (sidecar names rule 2, one fold), for
+/// the admin: nothing here is refused or changed, every name keeps working.
+///
+/// * "Released readers read these differently": a listed file rule 2 gives a volume
+///   that Mokuro Reader up to 1.12 does not see at all (Info: `STRASSE.mokuro` beside
+///   `Straße.cbz`, a name whose volume-file suffix only its fold shows; up to 1.10 an NFD
+///   `Café.mokuro` beside an NFC `Café.cbz`; 1.11 and 1.12 a layer id not in lowercase,
+///   `V.GCV.mokuro`), or shows as a layer of another archive (Warn: a crafted or
+///   hand-made nested archive, `STRASSE.fix.cbz` beside `Straße.cbz`; renaming that
+///   archive clears it)
+///   ([`bunko_core::sidecar_names::legacy::released_differences`]).
+/// * "Volume files spelled unlike their archive": a listed sidecar, cover, no-cover
+///   marker or layer that rule 2 gives an archive whose stem it spells otherwise
+///   (`vol 1.mokuro` beside `Vol 1.cbz`), with the case-only rename that spells it
+///   alike (Info).
+///
+/// A frozen fold group's files are its own row's. Walks folders only (no file is read).
+pub fn name_reading_rows(library: &Path) -> Vec<Row> {
+    use bunko_core::sidecar_names::legacy::{DiffKind, Reading, released_differences};
+    use bunko_core::sidecar_names::{Folder, VolumeFile, split_layer, strip_suffix_folded};
+    let mut out = Vec::new();
+    let mut todo = vec![String::new()];
+    while let Some(rel) = todo.pop() {
+        let dir = if rel.is_empty() {
+            library.to_path_buf()
+        } else {
+            library.join(&rel)
+        };
+        let Ok(entries) = bunko_store::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut listed: Vec<(String, bool)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                Some((name, e.file_type().is_ok_and(|t| t.is_dir())))
+            })
+            .filter(|(n, _)| {
+                !n.starts_with('.')
+                    && !(rel.is_empty() && bunko_core::reader_tree::is_per_user_root_name(n))
+            })
+            .collect();
+        listed.sort();
+        let child = |name: &str| {
+            if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            }
+        };
+        let groups = bunko_library::fsutil::fold_groups(
+            &dir,
+            listed.iter().map(|(n, is_dir)| (n.as_str(), *is_dir)),
+        );
+        let files: Vec<&str> = listed
+            .iter()
+            .filter(|(n, is_dir)| !is_dir && !groups.is_frozen(n))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let mut reported: std::collections::HashSet<&str> = Default::default();
+        let reads = |r: &Reading<'_>| match r {
+            Reading::Primary { archive } => format!("the OCR file of {}", child(archive)),
+            Reading::Layer { archive, id } => format!("layer {id} of {}", child(archive)),
+            Reading::Orphan => "no volume's file".to_string(),
+        };
+        for diff in released_differences(&files) {
+            reported.insert(diff.name);
+            let path = dir.join(diff.name);
+            out.push(match diff.kind() {
+                DiffKind::Unseen => row(
+                    Verdict::Info,
+                    "Released readers read these differently",
+                    format!(
+                        "{} is {} (sidecar names rule 2, one fold), but Mokuro Reader {} do not see it",
+                        child(diff.name),
+                        reads(&diff.rule2),
+                        diff.readers
+                    ),
+                    respelled(&files, diff.name).map(|to| {
+                        format!(
+                            "Optional: rename {} to {} (a case-only rename) so released readers see it too.",
+                            path.display(),
+                            dir.join(to).display()
+                        )
+                    }),
+                ),
+                DiffKind::Misread => row(
+                    Verdict::Warn,
+                    "Released readers read these differently",
+                    format!(
+                        "{} is {} (sidecar names rule 2, one fold), but Mokuro Reader {} show it as {}",
+                        child(diff.name),
+                        reads(&diff.rule2),
+                        diff.readers,
+                        reads(&diff.released)
+                    ),
+                    match &diff.rule2 {
+                        Reading::Primary { archive } | Reading::Layer { archive, .. } => {
+                            Some(format!(
+                                "Rename {} (with its sidecars, cover and layers) so its name no longer reads as another volume's layer.",
+                                dir.join(archive).display()
+                            ))
+                        }
+                        Reading::Orphan => None,
+                    },
+                ),
+            });
+        }
+        // An archive, cover or no-cover marker whose suffix only the fold shows
+        // (`V.cb\u{200B}z`): released readers match those on the lowercase (an OCR
+        // file's reading is the diff above).
+        let unseen_suffix = |name: &str| {
+            use bunko_core::sidecar_names::{Suffix, suffix_of};
+            suffix_of(name).is_some_and(|suffix| {
+                !matches!(suffix, Suffix::Mokuro | Suffix::MokuroGz)
+                    && !name.to_lowercase().ends_with(suffix.as_str())
+            })
+        };
+        for name in &files {
+            if !reported.contains(name) && unseen_suffix(name) {
+                reported.insert(name);
+                out.push(row(
+                    Verdict::Info,
+                    "Released readers read these differently",
+                    format!(
+                        "{} ends in a volume file suffix only once folded: Bunko reads it by its fold, but Mokuro Reader 1.12 and earlier do not see it as a volume file",
+                        child(name)
+                    ),
+                    Some(format!(
+                        "Optional: rename {} so its suffix is spelled out.",
+                        dir.join(name).display()
+                    )),
+                ));
+            }
+        }
+        let folder = Folder::new(&files);
+        for archive in &files {
+            let Some(stem) = bunko_core::sidecar_names::cbz_stem(archive) else {
+                continue;
+            };
+            for (name, file) in folder.volume_files(archive) {
+                if reported.contains(name) {
+                    continue;
+                }
+                let (raw_stem, to) = match &file {
+                    VolumeFile::Layer { id, gz } => (
+                        split_layer(name).map(|(s, _, _)| s),
+                        format!("{stem}.{id}.mokuro{}", if *gz { ".gz" } else { "" }),
+                    ),
+                    VolumeFile::Primary { gz } => {
+                        let suffix = if *gz { ".mokuro.gz" } else { ".mokuro" };
+                        (strip_suffix_folded(name, suffix), format!("{stem}{suffix}"))
+                    }
+                    VolumeFile::Cover => {
+                        (strip_suffix_folded(name, ".webp"), format!("{stem}.webp"))
+                    }
+                    VolumeFile::NoCover => (
+                        strip_suffix_folded(name, ".nocover"),
+                        format!("{stem}.nocover"),
+                    ),
+                };
+                if raw_stem.is_none_or(|s| s == stem) || files.contains(&to.as_str()) {
+                    continue;
+                }
+                out.push(row(
+                    Verdict::Info,
+                    "Volume files spelled unlike their archive",
+                    format!(
+                        "{} is a file of {} (sidecar names rule 2, one fold), spelled otherwise",
+                        child(name),
+                        child(archive)
+                    ),
+                    Some(format!(
+                        "Optional: rename {} to {} (a case-only rename).",
+                        dir.join(name).display(),
+                        dir.join(&to).display()
+                    )),
+                ));
+            }
+        }
+        for (name, is_dir) in &listed {
+            if *is_dir && !groups.is_hidden(name) {
+                todo.push(child(name));
+            }
+        }
+    }
+    out
+}
+
+/// The spelling an unseen `.mokuro` (primary or layer) of `files` takes to be seen by
+/// released readers too: its archive's stem, the id folded; `None` when that name is
+/// listed already (two files would be one).
+fn respelled(files: &[&str], name: &str) -> Option<String> {
+    use bunko_core::sidecar_names::{Folder, VolumeFile, cbz_stem};
+    let folder = Folder::new(files);
+    let archive = folder.display_archive(name)?;
+    let stem = cbz_stem(archive)?;
+    let to = folder
+        .volume_files(archive)
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, file)| match file {
+            VolumeFile::Primary { gz } => format!("{stem}.mokuro{}", if gz { ".gz" } else { "" }),
+            VolumeFile::Layer { id, gz } => {
+                format!("{stem}.{id}.mokuro{}", if gz { ".gz" } else { "" })
+            }
+            VolumeFile::Cover => format!("{stem}.webp"),
+            VolumeFile::NoCover => format!("{stem}.nocover"),
+        })?;
+    (to != name && !files.contains(&to.as_str())).then_some(to)
+}
+
+/// "Series owner records merged by the rekey": the records the database's rekey to
+/// the one fold ([`bunko_db::series_owner_merges_at`], read-only) dropped for a later
+/// one of the same series (`STRASSE/` and `Straße/`), or together with it, one Warn row
+/// each.
+pub fn series_owner_merge_rows(database: &Path) -> Vec<Row> {
+    let merges = match bunko_db::series_owner_merges_at(database) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::debug!("series owner merges: {e}");
+            return Vec::new();
+        }
+    };
+    merge_rows(merges)
+}
+
+fn merge_rows(merges: Vec<bunko_db::SeriesOwnerMerge>) -> Vec<Row> {
+    merges
+        .into_iter()
+        .map(|m| {
+            let (outcome, hint) = if m.kept {
+                (
+                    format!("the later record is kept, {} owns both", m.latest_owner),
+                    format!(
+                        "Nothing to do if {} should keep it: the two spellings are one series, and the kept record decides who may add to it ({} keeps their own volumes either way).",
+                        m.latest_owner, m.owner
+                    ),
+                )
+            } else {
+                (
+                    "neither record is kept, the series has no owner".to_string(),
+                    "Nothing to do if the series may be shared: each account keeps its own volumes, and every uploader may add to it.".to_string(),
+                )
+            };
+            row(
+                Verdict::Warn,
+                "Series owner records merged by the rekey",
+                format!(
+                    "{}/ (owned by {}) is one series with {}/ (owned by {}) under the one filename fold: {outcome}",
+                    m.folder_name, m.owner, m.latest_folder, m.latest_owner
+                ),
+                Some(hint),
+            )
+        })
+        .collect()
 }
 
 /// `storage.library.spool_gb` against 2 × lanes × the largest archive (the biggest one
@@ -1089,10 +1256,13 @@ mod tests {
         );
     }
 
-    /// A file the filename fold ties to a volume's files without rule v1 doing so (made
-    /// before the volume, by hand, or by 0.7) is named, with the volume; nothing else is.
+    /// The dispute and tie sections are gone with rule v1 (rule 2 decides on the one
+    /// fold: nothing is ambiguous). What doctor reports instead decides nothing: the
+    /// files released readers (1.12 and earlier) read otherwise, unseen (Info, with the
+    /// respelling that makes them seen) or misread as another archive's layer (Warn,
+    /// naming the archive to rename), and the volume files spelled unlike their archive.
     #[test]
-    fn ambiguous_names_are_reported() {
+    fn released_readers_and_spellings_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let library = dir.path().join("library");
         bunko_store::fs::create_dir_all(library.join("S")).unwrap();
@@ -1100,94 +1270,161 @@ mod tests {
             "V.cbz",
             "V.mokuro",
             "V.webp",
-            "V.EDIT.mokuro",
+            "V.GCV.mokuro",
             "Stra\u{df}e.cbz",
             "STRASSE.mokuro",
+            "W.cbz",
             "W.mo\u{212A}uro",
-            "X.ed\u{200B}it.mokuro",
+            "X.cb\u{200B}z",
+            "Caf\u{e9}.cbz",
+            "Cafe\u{301}.fix.cbz",
+            "Caf\u{e9}.fix.mokuro",
+            "Vol 1.cbz",
+            "vol 1.mokuro",
             "Y.cura\u{200B}ted.cbz",
             "Notes.txt",
         ] {
             bunko_store::fs::write(library.join("S").join(name), "x").unwrap();
         }
-        let mut rows: Vec<Row> = case_variant_rows(&library)
-            .into_iter()
-            .filter(|r| r.label == "Ambiguous name")
-            .collect();
-        rows.sort_by(|a, b| a.detail.cmp(&b.detail));
-        let details: Vec<&str> = rows.iter().map(|r| r.detail.as_str()).collect();
-        assert_eq!(rows.len(), 5, "{details:?}");
-        // An archive whose OCR file could only stand in for `Y`'s curated layer.
+        let rows = case_variant_rows(&library);
         assert!(
-            details.iter().any(|d| d.starts_with(
-                "S/Y.cura\u{200B}ted.cbz is one name on every host (Bunko joins names as case-insensitive filesystems do) with an archive"
-            )),
-            "{details:?}"
+            rows.iter()
+                .all(|r| !r.label.contains("Ambiguous") && r.label != "Case variants"),
+            "{rows:?}"
         );
-        // One name with an account's correction of a volume `X`, listed or not.
+        let rows = name_reading_rows(&library);
+        let find = |label: &str, name: &str| {
+            rows.iter()
+                .filter(|r| r.label == label && r.detail.starts_with(&format!("S/{name} ")))
+                .collect::<Vec<_>>()
+        };
+        let released = "Released readers read these differently";
+        let unseen = find(released, "STRASSE.mokuro");
+        assert_eq!(unseen.len(), 1, "{rows:?}");
+        assert_eq!(unseen[0].verdict, Verdict::Info);
         assert!(
-            details
-                .iter()
-                .any(|d| d.starts_with("S/X.ed\u{200B}it.mokuro is one name on every host")),
-            "{details:?}"
-        );
-        assert!(
-            details
-                .iter()
-                .any(|d| d.starts_with("S/V.EDIT.mokuro is one name with a file of S/V.cbz")),
-            "{details:?}"
+            unseen[0]
+                .detail
+                .contains("the OCR file of S/Stra\u{df}e.cbz")
+                && unseen[0].detail.contains("Reader 1.12 and earlier"),
+            "{unseen:?}"
         );
         assert!(
-            details
-                .iter()
-                .any(|d| d
-                    .starts_with("S/STRASSE.mokuro is one name with a file of S/Stra\u{df}e.cbz")),
-            "{details:?}"
+            unseen[0]
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("Stra\u{df}e.mokuro"),
+            "{unseen:?}"
+        );
+        let misread = find(released, "Caf\u{e9}.fix.mokuro");
+        assert_eq!(misread.len(), 1, "{rows:?}");
+        assert_eq!(misread[0].verdict, Verdict::Warn);
+        assert!(
+            misread[0].detail.contains("layer fix of S/Caf\u{e9}.cbz"),
+            "{misread:?}"
         );
         assert!(
-            details
-                .iter()
-                .any(|d| d.starts_with("S/W.mo\u{212A}uro ends in")),
-            "{details:?}"
+            misread[0]
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("Cafe\u{301}.fix.cbz"),
+            "{misread:?}"
         );
-        assert!(rows.iter().all(|r| r.verdict == Verdict::Warn));
+        // A layer id as written: only 1.11 and 1.12 ask for it in lowercase.
+        let id = find(released, "V.GCV.mokuro");
+        assert_eq!(id.len(), 1, "{rows:?}");
+        assert_eq!(id[0].verdict, Verdict::Info);
+        assert!(id[0].detail.contains("Reader 1.11 and 1.12"), "{id:?}");
+        assert!(
+            id[0].hint.as_deref().unwrap().contains("V.gcv.mokuro"),
+            "{id:?}"
+        );
+        let suffix = find(released, "X.cb\u{200B}z");
+        assert_eq!(suffix.len(), 1, "{rows:?}");
+        assert_eq!(suffix[0].verdict, Verdict::Info);
+        let spelled = find("Volume files spelled unlike their archive", "vol 1.mokuro");
+        assert_eq!(spelled.len(), 1, "{rows:?}");
+        assert!(
+            spelled[0].hint.as_deref().unwrap().contains("Vol 1.mokuro"),
+            "{spelled:?}"
+        );
+        // Released readers read these as Bunko does: no row.
+        for name in ["V.mokuro", "V.webp", "W.mo\u{212A}uro", "Notes.txt"] {
+            assert!(
+                rows.iter()
+                    .all(|r| !r.detail.starts_with(&format!("S/{name} "))),
+                "{name}: {rows:?}"
+            );
+        }
+        assert_eq!(rows.len(), 5, "{rows:?}");
     }
 
-    /// Two archives the fold makes one volume name, spelled otherwise (made before this
-    /// release, or by hand), are named together, once per pair; archives of one volume
-    /// name as spelled are not.
+    /// The series owner records the database's rekey merged are reported for every kind
+    /// of library: the database is on this computer whatever holds the volumes.
     #[test]
-    fn archives_of_one_volume_name_spelled_otherwise_are_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = dir.path().join("library");
-        bunko_store::fs::create_dir_all(library.join("S")).unwrap();
-        for name in [
-            "Stra\u{df}e.cbz",
-            "STRASSE.curated.cbz",
-            "X.cbz",
-            "X\u{200B}.edit.cbz",
-            "V.cbz",
-            "V.curated.cbz",
-            "W.cbz",
+    fn series_owner_merges_are_reported_for_every_library() {
+        for backend in [
+            LibraryBackend::Local,
+            LibraryBackend::Folder,
+            LibraryBackend::GDrive,
         ] {
-            bunko_store::fs::write(library.join("S").join(name), "x").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let c = cloud_config(dir.path(), backend);
+            let path = c.storage.layout().database();
+            bunko_store::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = bunko_db::Database::open(&path).unwrap();
+            db.with_writer_connection(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO series_folder_owners VALUES \
+                     ('strasse', 'STRASSE', 'bob', '2026-01-01 00:00:00'), \
+                     ('stra\u{df}e', 'Stra\u{df}e', 'alice', '2026-01-02 00:00:00')",
+                )
+            })
+            .unwrap();
+            drop(db);
+            drop(bunko_db::Database::open(&path).unwrap());
+            let merged = "STRASSE/ (owned by bob) is one series with Stra\u{df}e/";
+            let rows = checks(&c);
+            assert_eq!(
+                rows.iter().filter(|r| r.detail.starts_with(merged)).count(),
+                1,
+                "{backend:?}: {rows:?}"
+            );
         }
-        let mut details: Vec<String> = case_variant_rows(&library)
-            .into_iter()
-            .filter(|r| r.label == "Ambiguous volume names")
-            .inspect(|r| assert_eq!(r.verdict, Verdict::Warn))
-            .map(|r| r.detail)
-            .collect();
-        details.sort();
-        assert_eq!(details.len(), 2, "{details:?}");
-        assert!(
-            details[0]
-                .starts_with("S/STRASSE.curated.cbz and S/Stra\u{df}e.cbz are one volume name"),
-            "{details:?}"
+    }
+
+    /// Read-only, from a database or none.
+    #[test]
+    fn series_owner_merges_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mokuro.db");
+        assert!(series_owner_merge_rows(&path).is_empty());
+        let db = bunko_db::Database::open(&path).unwrap();
+        db.record_series_folder_owner("Dr Stone", "alice").unwrap();
+        drop(db);
+        assert!(series_owner_merge_rows(&path).is_empty());
+        let merge = |folder: &str, latest: &str, kept| bunko_db::SeriesOwnerMerge {
+            folder_name: folder.into(),
+            owner: "alice".into(),
+            latest_folder: latest.into(),
+            latest_owner: "bob".into(),
+            kept,
+        };
+        let rows = merge_rows(vec![
+            merge("Stra\u{df}e", "STRASSE", true),
+            merge("Wei\u{df} Kreuz", "WEISS  KREUZ", false),
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.verdict == Verdict::Warn));
+        assert_eq!(
+            rows[0].detail,
+            "Stra\u{df}e/ (owned by alice) is one series with STRASSE/ (owned by bob) under the one filename fold: the later record is kept, bob owns both"
         );
-        assert!(
-            details[1].starts_with("S/X.cbz and S/X\u{200B}.edit.cbz are one volume name"),
-            "{details:?}"
+        assert_eq!(
+            rows[1].detail,
+            "Wei\u{df} Kreuz/ (owned by alice) is one series with WEISS  KREUZ/ (owned by bob) under the one filename fold: neither record is kept, the series has no owner"
         );
     }
 

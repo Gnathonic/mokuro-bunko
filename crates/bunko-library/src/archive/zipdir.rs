@@ -491,7 +491,14 @@ impl Read for MemberReader {
 
 /// Open `entry` of the archive at `path` for streaming (`ZipFile.open`).
 pub fn open_member(path: &Path, entry: &ZipEntry) -> Result<MemberReader, ZipError> {
-    let mut file = File::open(path)?;
+    open_member_in(File::open(path)?, entry)
+}
+
+/// [`open_member`] over any seekable reader of the archive.
+pub fn open_member_in(
+    mut file: impl Read + Seek + Send + 'static,
+    entry: &ZipEntry,
+) -> Result<MemberReader, ZipError> {
     file.seek(SeekFrom::Start(entry.header_offset))?;
     let header = read_up_to(&mut file, SIZE_FILE_HEADER)?;
     if header.len() != SIZE_FILE_HEADER {

@@ -110,6 +110,21 @@ async fn a_damaged_zip_then_the_same_damage_again() {
     assert_eq!(elsewhere["retry"], true);
 }
 
+/// An archive whose suffix only the fold shows is an archive: replacing it checks the
+/// upload like any other.
+#[tokio::test]
+async fn a_damaged_zip_over_an_archive_whose_suffix_the_fold_shows() {
+    let env = env();
+    let listed = env.lib("S/V9.cb\u{200B}z");
+    std::fs::create_dir_all(env.lib("S")).unwrap();
+    std::fs::write(&listed, cbz_bytes(1)).unwrap();
+    let target = "/mokuro-reader/S/V9.cb%E2%80%8Bz";
+    let r = put(&env, target, &damaged_cbz(), &[]).await;
+    assert_eq!(r.code(), 422, "{}", r.text());
+    assert_eq!(r.json()["reason"], "archive-damaged");
+    assert_eq!(std::fs::read(&listed).unwrap(), cbz_bytes(1));
+}
+
 #[tokio::test]
 async fn a_zip_cut_short_with_no_length_and_not_a_zip() {
     let env = env();
@@ -397,6 +412,7 @@ async fn a_get_during_an_upload_sees_the_old_file_and_writes_conflict() {
         old
     );
     // Concurrent writers of the same path (or its folder) get 423.
+    env.dav.write_locks().set_wait(Duration::ZERO);
     let r = env
         .req(Some("uploader"), "PUT", TARGET, &[], &cbz_bytes(1))
         .await;

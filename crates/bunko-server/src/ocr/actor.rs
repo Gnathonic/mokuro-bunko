@@ -23,7 +23,7 @@ const BOARD_EVERY: Duration = Duration::from_millis(250);
 pub type RunningJobs = Arc<RwLock<Arc<Vec<Map<String, Value>>>>>;
 
 /// The failing volumes ([`Scheduler::failing_volumes`]) as last published (each tick),
-/// for the catalog's "OCR failed" badge: casefolded relative path → public text.
+/// for the catalog's "OCR failed" badge: folded relative path → public text.
 pub type FailingVolumes = Arc<RwLock<Arc<std::collections::HashMap<String, String>>>>;
 
 /// What every owed volume is still owed ([`Scheduler::owed_board`]): the rows, without

@@ -4,6 +4,7 @@
 use bunko_core::reader_tree;
 pub use bunko_core::reader_tree::READER_ROOT;
 use bunko_core::sidecar_names::{self, LayerClass};
+pub use bunko_dav::destination_path;
 
 fn normalized(path: &str) -> String {
     format!("/{}", path.trim_matches('/'))
@@ -93,7 +94,8 @@ pub fn top_level_folder(path: &str) -> Option<String> {
 }
 
 /// The [`LayerClass`] of the layer id a library file's name carries
-/// (`S/V.edit.mokuro` → Personal), the id exact as written (rule v1). Listing-free:
+/// (`S/V.edit.mokuro`, `S/V.EDIT.mokuro` → Personal), the id read folded (rule 2).
+/// Listing-free:
 /// the name alone cannot tell a layer from a dotted volume's primary, which
 /// `AuthBackend::is_volume_primary` asks the folder about.
 pub fn layer_class_of_path(path: &str) -> Option<LayerClass> {
@@ -137,24 +139,6 @@ pub fn is_series_file_path(path: &str) -> bool {
 
 pub fn is_compiled_metadata_path(path: &str) -> bool {
     is_catalog_file_path(path) || is_series_file_path(path)
-}
-
-/// The path part of a `Destination` header (absolute URI or bare path, percent-encoded).
-pub fn destination_path(header: &str) -> Option<String> {
-    let decoded = percent_encoding::percent_decode_str(header)
-        .decode_utf8()
-        .ok()?
-        .into_owned();
-    let path = if let Some(rest) = decoded.split_once("://").map(|(_, r)| r) {
-        match rest.find('/') {
-            Some(i) => rest[i..].to_string(),
-            None => String::new(),
-        }
-    } else {
-        decoded
-    };
-    let path = path.split(['?', '#']).next().unwrap_or("").to_string();
-    (!path.is_empty()).then_some(path)
 }
 
 #[cfg(test)]
@@ -230,8 +214,11 @@ mod tests {
             class("/mokuro-reader/S/V.hayai.mokuro"),
             Some(LayerClass::Other)
         );
-        // Exact ids: `EDIT` is no layer id.
-        assert_eq!(class("/mokuro-reader/S/V.EDIT.mokuro"), None);
+        // Ids are read folded (sidecar names rule 2): `EDIT` is `edit`.
+        assert_eq!(
+            class("/mokuro-reader/S/V.EDIT.mokuro"),
+            Some(LayerClass::Personal)
+        );
         for p in [
             "/mokuro-reader/S/V.mokuro",
             "/mokuro-reader/S/V.edit.cbz",
@@ -320,15 +307,5 @@ mod tests {
             assert_eq!(series_folder_of(p), None, "{p}");
             assert_eq!(top_level_folder(p), None, "{p}");
         }
-    }
-
-    #[test]
-    fn destination() {
-        assert_eq!(
-            destination_path("http://h:1/mokuro-reader/a%20b/c.cbz").as_deref(),
-            Some("/mokuro-reader/a b/c.cbz")
-        );
-        assert_eq!(destination_path("/x/y").as_deref(), Some("/x/y"));
-        assert_eq!(destination_path("").as_deref(), None);
     }
 }

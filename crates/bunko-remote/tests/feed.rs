@@ -65,11 +65,16 @@ impl CloudHooks for Rec {
 #[derive(Default)]
 struct Echoes {
     names: Mutex<HashSet<String>>,
+    /// Pids a sweep leaves alone (files Bunko wrote a while ago only).
+    kept: Mutex<HashSet<String>>,
 }
 
 impl FeedState for Echoes {
     fn is_own_echo(&self, _pid: &str, _parent: Option<&str>, name: &str, _cver: &str) -> bool {
         self.names.lock().contains(name)
+    }
+    fn keep_on_sweep(&self, pid: &str) -> bool {
+        self.kept.lock().contains(pid)
     }
 }
 
@@ -677,6 +682,64 @@ async fn restart_resumes_from_the_persisted_cursor() {
     assert_eq!(f.calls(FakeOp::ListAll), lists, "no full sync");
 }
 
+/// A driver whose ids are paths is told what the index holds, the root left out: all of it
+/// after the start and after a full sync, not again on each poll. Removals held back are
+/// not told. A driver with ids of its own is told nothing.
+#[tokio::test(start_paused = true)]
+async fn a_path_id_driver_is_told_what_the_index_holds() {
+    let told = |f: &FakeBackend| {
+        let mut pids = f.take_held();
+        pids.sort();
+        pids
+    };
+    let held = |series: std::ops::Range<usize>| {
+        let mut pids = Vec::new();
+        for i in series {
+            pids.push(format!("mokuro-reader/S{i}"));
+            pids.extend((0..4).map(|j| format!("mokuro-reader/S{i}/v{j}.cbz")));
+        }
+        pids
+    };
+    let poll = Duration::from_secs(60);
+
+    let f = Arc::new(FakeBackend::webdav_plain());
+    seed_series(&f, 6, 4);
+    let mut r = rig_with(f.clone(), config(), None);
+    r.ready().await;
+    tokio::time::sleep(poll).await;
+    assert_eq!(told(&f), held(0..6));
+    tokio::time::sleep(5 * poll).await;
+    assert!(told(&f).is_empty());
+
+    f.lose_cursor();
+    r.feed.poll_now();
+    r.until(|e| *e == WatchEvent::Rescan).await;
+    tokio::time::sleep(poll).await;
+    assert_eq!(told(&f), held(0..6));
+
+    for i in 3..6 {
+        f.reader_delete(&format!("mokuro-reader/S{i}"));
+    }
+    r.feed
+        .wait_for(|s| matches!(s, EngineState::Suspect { .. }), LONG)
+        .await
+        .unwrap();
+    let Rig { dir, feed, .. } = r;
+    feed.shutdown().await;
+    told(&f);
+    let r = rig_with(f.clone(), config(), Some(dir));
+    tokio::time::sleep(poll).await;
+    assert!(matches!(r.feed.state(), EngineState::Suspect { .. }));
+    assert_eq!(told(&f), held(0..3));
+
+    let f = FakeBackend::drive_like();
+    seed_series(&f, 2, 2);
+    let mut r = rig(f);
+    r.ready().await;
+    tokio::time::sleep(poll).await;
+    assert!(r.fake.take_held().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn missing_root_waits_unless_create_if_missing() {
     let r = rig(FakeBackend::drive_like());
@@ -850,6 +913,44 @@ async fn steady_suspect_clears_after_two_agreeing_relists() {
     );
 }
 
+/// A sweep leaves files alone that Bunko wrote a while ago only. That such ones are missing
+/// from the listings is no agreement that nothing is: their removal stays held back for as
+/// long, and is applied then.
+#[tokio::test(start_paused = true)]
+async fn a_held_back_removal_of_files_a_sweep_keeps_waits_until_it_does_not() {
+    let f = FakeBackend::webdav_cas();
+    seed_series(&f, 4, 10);
+    let mut r = rig(f);
+    r.ready().await;
+    let gone: Vec<String> = (0..10)
+        .map(|j| format!("S{}/v{}.cbz", j % 4, j / 4))
+        .collect();
+    for g in &gone {
+        let path = format!("mokuro-reader/{g}");
+        let pid = r.fake.node_at(&path).unwrap().pid;
+        r.echoes.kept.lock().insert(pid);
+        r.fake.reader_delete(&path);
+    }
+    let mut rx = r.feed.subscribe();
+    r.feed
+        .wait_for(|s| matches!(s, EngineState::Suspect { .. }), LONG)
+        .await
+        .unwrap();
+    let lists = r.fake.calls(FakeOp::ListAll);
+    let let_go = rx.wait_for(|s| *s == EngineState::Steady);
+    let let_go = tokio::time::timeout(Duration::from_secs(3000), let_go).await;
+    assert!(let_go.is_err(), "nothing is let go meanwhile");
+    assert!(r.fake.calls(FakeOp::ListAll) >= lists + 4);
+    assert!(gone.iter().all(|g| r.has(g)));
+
+    r.echoes.kept.lock().clear();
+    r.steady().await;
+    assert!(!gone.iter().any(|g| r.has(g)));
+    let evs = r.drain();
+    let removals = |e: &&WatchEvent| matches!(e, WatchEvent::Removed { .. });
+    assert_eq!(evs.iter().filter(removals).count(), 10);
+}
+
 #[tokio::test(start_paused = true)]
 async fn removed_folder_leftovers_do_not_trip_d19() {
     // Drive reports only the trashed folder; its children stay as unplaced rows
@@ -951,6 +1052,55 @@ async fn root_renamed_goes_suspect() {
         .await
         .unwrap();
     assert!(!r.has("A"));
+}
+
+/// The files a sweep leaves alone are missing all the same, and count for D19.
+#[tokio::test(start_paused = true)]
+async fn new_files_count_when_a_listing_misses_too_much() {
+    let shipped = || FeedConfig {
+        suspect_min_removals: FeedConfig::new(ROOT, "mokuro-reader").suspect_min_removals,
+        ..config()
+    };
+    for (name, make) in [
+        ("drive_like", FakeBackend::drive_like as fn() -> FakeBackend),
+        ("webdav_plain", FakeBackend::webdav_plain),
+        ("folder_like", FakeBackend::folder_like),
+    ] {
+        let f = Arc::new(make());
+        for i in 0..300 {
+            f.reader_put(&format!("mokuro-reader/S{}/v{}.cbz", i / 5, i % 5), b"zip");
+        }
+        let mut r = rig_with(f.clone(), shipped(), None);
+        r.ready().await;
+        // 240 of 300 go, half of them written a while ago only.
+        for i in 0..240 {
+            let path = format!("mokuro-reader/S{}/v{}.cbz", i / 5, i % 5);
+            if i % 2 == 0 {
+                let pid = f.node_at(&path).unwrap().pid;
+                r.echoes.kept.lock().insert(pid);
+            }
+            f.reader_delete(&path);
+        }
+        f.lose_cursor();
+        r.feed.poll_now();
+        let held = r
+            .feed
+            .wait_for(
+                |s| matches!(s, EngineState::Suspect { .. }),
+                Duration::from_secs(300),
+            )
+            .await;
+        assert!(held.is_ok(), "{name}: {held:?}");
+        for i in 0..300 {
+            let p = format!("S{}/v{}.cbz", i / 5, i % 5);
+            assert!(r.has(&p), "{name}: {p}");
+        }
+        let evs = r.drain();
+        assert!(
+            !evs.iter().any(|e| matches!(e, WatchEvent::Removed { .. })),
+            "{name}: {evs:?}"
+        );
+    }
 }
 
 // ---- errors ---------------------------------------------------------------------

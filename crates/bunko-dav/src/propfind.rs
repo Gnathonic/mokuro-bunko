@@ -331,9 +331,7 @@ fn write_live_prop(out: &mut String, res: &Resource, name: &str) -> bool {
                         Some(crate::paths::uri_name(path))
                     }
                 }
-                Resource::Folder { phys, .. } | Resource::File { phys, .. } => {
-                    phys.file_name().and_then(|n| n.to_str())
-                }
+                Resource::Folder { .. } | Resource::File { .. } => res.own_name(),
             };
             let owned;
             let dn = match borrowed {

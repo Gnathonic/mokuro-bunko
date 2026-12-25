@@ -10,6 +10,14 @@
 //!
 //! The `own` set — `(pid, cver)` pairs the ledger holds with `echo_only = 0` — is
 //! kept in memory as well, because every metadata answer consults it.
+//!
+//! **Weak tags.** A WebDAV server can give a file a weak entity tag just after it was
+//! written and drop the mark later (Apache: `W/"x"` in the first second, then `"x"`). A
+//! row recorded with the mark is met by the same tag without it: the version Bunko wrote
+//! ([`StateDb::is_own`]), its echo ([`StateDb::echo_of`]) and its delete
+//! ([`StateDb::is_own_delete`]). Not the other way round, and not where a file is about to
+//! go for good ([`StateDb::is_own_proven`]): two contents written in one moment can have
+//! the same weak tag, so it is no proof of the bytes.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -21,6 +29,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::cache::now_ms;
+use crate::names::fold;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -71,6 +80,12 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The form a row can have that the listed `cver` meets besides its own: the tag with the
+/// mark of a weak one (module docs, "Weak tags"). For a weak `cver` a form no server gives.
+fn weak_form(cver: &str) -> String {
+    format!("W/{cver}")
 }
 
 /// One ledger row.
@@ -458,21 +473,39 @@ impl StateDb {
         Ok(())
     }
 
+    /// Path-id providers: the folder `pid` is gone, and every version below it with it.
+    /// Those rows go: a file that is put there later is not Bunko's for having the path
+    /// and the version of one that was.
+    pub fn ledger_forget_below(&self, pid: &str) -> std::io::Result<()> {
+        self.with("ledger_forget_below", |c| {
+            // Every id that begins with `<pid>/`: `0` is the character after `/`.
+            c.execute(
+                "DELETE FROM ledger WHERE pid >= ?1 || '/' AND pid < ?1 || '0'",
+                [pid],
+            )
+            .map(|_| ())
+        })?;
+        let prefix = format!("{pid}/");
+        self.own.lock().retain(|(p, _)| !p.starts_with(&prefix));
+        Ok(())
+    }
+
     /// `(pid, cver)` is a version Bunko wrote (not an `echo_only` row).
     pub fn is_own(&self, pid: &str, cver: &str) -> bool {
-        self.own
-            .lock()
-            .contains(&(pid.to_string(), cver.to_string()))
+        let own = self.own.lock();
+        own.contains(&(pid.to_string(), cver.to_string()))
+            || own.contains(&(pid.to_string(), weak_form(cver)))
     }
 
     /// `(pid, cver)` is a file version Bunko wrote *and proved* (D16): a ledger row
     /// that is not `echo_only` or trashed and records the sha256 of the bytes Bunko
     /// staged — written only when the provider's hash, a pinned re-download, or the
     /// write response's size and hash showed those bytes landed. Folders, lease
-    /// markers and moved or trashed foreign files never qualify. The only versions
-    /// Bunko may delete permanently.
+    /// markers and moved or trashed foreign files never qualify, and neither does a
+    /// version known by a weak tag, whether the row has it or `cver` is one. The only
+    /// versions Bunko may delete permanently.
     pub fn is_own_proven(&self, pid: &str, cver: &str) -> bool {
-        self.is_own(pid, cver)
+        !cver.starts_with("W/")
             && self
                 .with("is_own_proven", |c| {
                     c.query_row(
@@ -488,27 +521,28 @@ impl StateDb {
                 .is_some()
     }
 
-    /// The feed's upsert matches a ledger row exactly (D20).
-    pub fn is_echo(&self, pid: &str, parent: Option<&str>, name: &str, cver: &str) -> bool {
-        self.with("is_echo", |c| {
-            c.query_row(
-                "SELECT 1 FROM ledger WHERE pid = ?1 AND cver = ?2 AND name = ?3 AND parent_pid IS ?4",
-                params![pid, cver, name, parent],
-                |_| Ok(()),
-            )
-            .optional()
+    /// The versions, as the ledger has them, that the feed's upsert is the echo of (D20):
+    /// empty when no row matches it exactly but for the mark of a weak tag.
+    pub fn echo_of(&self, pid: &str, parent: Option<&str>, name: &str, cver: &str) -> Vec<String> {
+        self.with("echo_of", |c| {
+            c.prepare(
+                "SELECT cver FROM ledger WHERE pid = ?1 AND cver IN (?2, ?5) AND name = ?3 \
+                 AND parent_pid IS ?4",
+            )?
+            .query_map(params![pid, cver, name, parent, weak_form(cver)], |r| {
+                r.get(0)
+            })?
+            .collect()
         })
-        .ok()
-        .flatten()
-        .is_some()
+        .unwrap_or_default()
     }
 
     /// The removal of `pid` at `cver` is Bunko's own trash or delete.
     pub fn is_own_delete(&self, pid: &str, cver: &str) -> bool {
         self.with("is_own_delete", |c| {
             c.query_row(
-                "SELECT 1 FROM ledger WHERE pid = ?1 AND cver = ?2 AND trashed = 1",
-                params![pid, cver],
+                "SELECT 1 FROM ledger WHERE pid = ?1 AND cver IN (?2, ?3) AND trashed = 1 LIMIT 1",
+                params![pid, cver, weak_form(cver)],
                 |_| Ok(()),
             )
             .optional()
@@ -555,6 +589,18 @@ impl StateDb {
         pid: Option<&str>,
         detail: &str,
     ) -> Option<i64> {
+        self.conflict_note(kind, path, pid, detail)
+            .map(|(id, _)| id)
+    }
+
+    /// [`StateDb::conflict_once`], and whether the row is new.
+    pub(crate) fn conflict_note(
+        &self,
+        kind: ConflictRow,
+        path: &str,
+        pid: Option<&str>,
+        detail: &str,
+    ) -> Option<(i64, bool)> {
         self.with("conflict_once", |c| {
             let found: Option<i64> = c
                 .query_row(
@@ -564,13 +610,13 @@ impl StateDb {
                 )
                 .optional()?;
             if let Some(id) = found {
-                return Ok(id);
+                return Ok((id, false));
             }
             c.execute(
                 "INSERT INTO conflict(kind, path, pid, detail, first_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![kind.as_str(), path, pid, detail, now_ms()],
             )?;
-            Ok(c.last_insert_rowid())
+            Ok((c.last_insert_rowid(), true))
         })
         .ok()
     }
@@ -602,6 +648,23 @@ impl StateDb {
             .collect()
         })
         .unwrap_or_default()
+    }
+
+    /// Whether an unresolved conflict of `kind` is at the library path `path` (ASCII case
+    /// aside).
+    pub fn conflict_at(&self, kind: ConflictRow, path: &str) -> bool {
+        self.with("conflict_at", |c| {
+            c.query_row(
+                "SELECT 1 FROM conflict WHERE kind = ?1 AND lower(path) = lower(?2) \
+                 AND resolved = 0 LIMIT 1",
+                params![kind.as_str(), path],
+                |_| Ok(()),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten()
+        .is_some()
     }
 
     /// Mark every unresolved conflict of one of `kinds` at the library path `path`
@@ -657,7 +720,8 @@ impl StateDb {
 
     /// A `case-merge-blocked` row with its two sides (library paths): `this` (the
     /// losing spelling's files) and `that` (the winner's), in one transaction, unless
-    /// an unresolved row for `path` exists. Returns the row's id.
+    /// an unresolved row for `path` exists (it stays; only the spelling of a blocking
+    /// folder is put right). Returns the row's id.
     pub fn merge_block_add(
         &self,
         path: &str,
@@ -678,7 +742,28 @@ impl StateDb {
                 )
                 .optional()?;
             let id = match found {
-                Some(id) => id,
+                Some(id) => {
+                    // 0.8.0-beta.3 recorded such a folder in the file's spelling, which no
+                    // "Keep" button finds. Only the spelling is put right.
+                    if detail == crate::merge::FILE_VS_FOLDER {
+                        let old: Option<(String, String)> = tx
+                            .query_row(
+                                "SELECT this, that FROM merge_block WHERE conflict_id = ?1",
+                                [id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        if old.is_some_and(|(a, b)| {
+                            a == j(this) && b != j(that) && fold(&b) == fold(&j(that))
+                        }) {
+                            tx.execute(
+                                "UPDATE merge_block SET that = ?2 WHERE conflict_id = ?1",
+                                params![id, j(that)],
+                            )?;
+                        }
+                    }
+                    id
+                }
                 None => {
                     tx.execute(
                         "INSERT INTO conflict(kind, path, pid, detail, first_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -696,6 +781,25 @@ impl StateDb {
             Ok(id)
         })
         .ok()
+    }
+
+    /// A `case-merge-blocked` row without copies to choose from: the folder `pid` stays at
+    /// `path`, and `detail` says why. An unresolved row for `path` says this from now on, and
+    /// its two sides go: a side the storage could not give a new name is not one to remove.
+    pub fn merge_block_without_copies(&self, path: &str, pid: &str, detail: &str) {
+        let kind = ConflictRow::CaseMergeBlocked;
+        let Some(id) = self.conflict_once(kind, path, Some(pid), detail) else {
+            return;
+        };
+        let _ = self.with("merge_block_without_copies", |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE conflict SET pid = ?2, detail = ?3 WHERE id = ?1",
+                params![id, pid, detail],
+            )?;
+            tx.execute("DELETE FROM merge_block WHERE conflict_id = ?1", [id])?;
+            tx.commit()
+        });
     }
 
     /// `(kind, path, detail)` of every unresolved conflict.
@@ -944,5 +1048,97 @@ mod tests {
         // Opening again adds nothing twice.
         let db = StateDb::open(&path).unwrap();
         assert_eq!(db.submissions_pending().len(), 2);
+    }
+
+    /// A row with a weak tag is met by the same tag without the mark, never the other way
+    /// round, and never as the proof a permanent delete needs.
+    #[test]
+    fn a_tag_that_loses_its_weak_mark_is_bunkos_own_but_no_proof() {
+        const WEAK: &str = "W/\"a-1\"";
+        const STRONG: &str = "\"a-1\"";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let db = StateDb::open(&path).unwrap();
+        let put = |pid: &str, cver: &str| {
+            db.ledger_put(&LedgerRow {
+                pid: pid.into(),
+                cver: cver.into(),
+                parent_pid: Some("S".into()),
+                name: "f".into(),
+                sha256: Some("a".repeat(64)),
+                op_id: None,
+                trashed: false,
+                echo_only: false,
+            })
+            .unwrap();
+        };
+        put("S/weak", WEAK);
+        put("S/strong", STRONG);
+        let reopened = StateDb::open(&path).unwrap();
+        for db in [&db, &reopened] {
+            assert!(db.is_own("S/weak", WEAK));
+            assert!(db.is_own("S/weak", STRONG));
+            assert!(!db.is_own("S/weak", "\"a-2\""));
+            assert!(db.is_own("S/strong", STRONG));
+            assert!(!db.is_own("S/strong", WEAK));
+        }
+        let echo = |pid: &str, name: &str, cver: &str| db.echo_of(pid, Some("S"), name, cver);
+        // As the ledger has it: that is what the write's op waits for.
+        assert_eq!(echo("S/weak", "f", STRONG), [WEAK]);
+        assert_eq!(echo("S/weak", "f", WEAK), [WEAK]);
+        assert_eq!(echo("S/strong", "f", STRONG), [STRONG]);
+        assert!(echo("S/strong", "f", WEAK).is_empty());
+        assert!(echo("S/weak", "g", STRONG).is_empty());
+
+        assert!(db.is_own_proven("S/strong", STRONG));
+        assert!(!db.is_own_proven("S/strong", WEAK));
+        assert!(!db.is_own_proven("S/weak", STRONG));
+        assert!(!db.is_own_proven("S/weak", WEAK));
+
+        assert!(!db.is_own_delete("S/weak", STRONG));
+        db.ledger_trash("S/weak").unwrap();
+        db.ledger_trash("S/strong").unwrap();
+        assert!(db.is_own_delete("S/weak", STRONG));
+        assert!(db.is_own_delete("S/strong", STRONG));
+        assert!(!db.is_own_delete("S/strong", WEAK));
+        assert!(!db.is_own("S/weak", STRONG));
+    }
+
+    /// The versions Bunko wrote below a deleted folder are over with it, also after a
+    /// restart; the folder's own row and ids that only begin alike stay.
+    #[test]
+    fn what_was_below_a_deleted_folder_is_not_own_any_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let mut db = StateDb::open(&path).unwrap();
+        for pid in ["S", "S/a", "S/sub/b", "S 2/a", "S.x", "S0"] {
+            db.ledger_put(&LedgerRow {
+                pid: pid.into(),
+                cver: "v".into(),
+                parent_pid: None,
+                name: pid.into(),
+                sha256: None,
+                op_id: None,
+                trashed: false,
+                echo_only: false,
+            })
+            .unwrap();
+        }
+        db.ledger_forget_below("S").unwrap();
+        for _ in 0..2 {
+            for (pid, own) in [
+                ("S", true),
+                ("S/a", false),
+                ("S/sub/b", false),
+                ("S 2/a", true),
+                ("S.x", true),
+                ("S0", true),
+            ] {
+                assert_eq!(db.is_own(pid, "v"), own, "{pid}");
+                assert_eq!(db.ledger_rows(pid).len(), usize::from(own), "{pid}");
+            }
+            drop(db);
+            db = StateDb::open(&path).unwrap();
+        }
     }
 }

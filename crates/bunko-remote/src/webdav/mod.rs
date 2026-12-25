@@ -7,8 +7,26 @@
 //! ignored. The root named like the folder's last segment is the folder itself (pid
 //! `""`); any other root name is a child of it.
 //!
+//! **Names.** The segments of a pid are names as Bunko shows them ([`mark`]); an address
+//! holds the server's own bytes again. What a mark turns back to is checked once more
+//! ([`path_name`]) before it goes into an address: never a `/`, never `.` or `..`, not
+//! beside a `\` either. An entry with such a name is not listed.
+//!
 //! **Versions.** `version` = `cver` = `getetag` (or `<lastmod ms>-<size>` without one);
 //! `pin` = the ETag when it is strong and the probe showed `If-Match` is honoured.
+//!
+//! **Weak tags.** Apache marks the tag of a file written within the last second as weak,
+//! `W/"x"`, and gives `"x"` later: until then the file can change again and keep its tag.
+//! The mark stays in the version, as listed. A weak tag is good for one thing, to know a
+//! file Bunko wrote by it (`state.rs`, "Weak tags"), and is not trusted where the bytes
+//! have to be the ones meant:
+//! - conditional writes: `If-Match` compares strongly, so no weak tag ever meets it. A
+//!   server whose probe file has one is sent no `If-Match` at all;
+//! - ranges and pins: such a version has no pin, so a read is checked with a stat after
+//!   it, and the tag without the mark is another version there;
+//! - what was read before: a listing that shows the tag without the mark brings a change,
+//!   and the file is read again;
+//! - the proof that a file is Bunko's own before it is deleted for good.
 //!
 //! **Change feed.** WebDAV has none that every server serves, so the cursor is a
 //! generation of a snapshot (pid → version, is_dir) persisted in
@@ -18,6 +36,12 @@
 //! diffs against the snapshot. The snapshot of the cursor passed in is kept until the
 //! caller moves on to the returned cursor, so a repeated call (delivery is at least
 //! once) diffs from the same base again.
+//!
+//! What the index holds and no listing has shown yet (a file Bunko just wrote) joins the
+//! snapshot before the comparison (`held.rs`), so that its removal is reported too. What
+//! Bunko removed itself ([`Backend::removed`]) counts as changed there: put back with the
+//! ETag it had, it is named again. With Depth 1 the folders above both are listed even when
+//! their ETags are the old ones.
 //!
 //! **Listings cut short.** A server that gives up on a listing part-way has already
 //! sent its 207. Go's `x/net/webdav` (rclone's `serve webdav`, and most Go servers)
@@ -33,40 +57,70 @@
 //!   name the listing shows in another spelling, which a server that folds case would
 //!   still answer for). One that is still there means the listing was cut short: it is
 //!   taken again, and after [`LIST_ATTEMPTS`] the call fails as transient with nothing
-//!   reported and the cursor where it was.
+//!   reported and the cursor where it was. An answer about another entry ([`answers_for`])
+//!   is not one that says it is still there. An entry no listing has ever shown (`held.rs`)
+//!   says nothing about the listing if it is there: a server can hide a name. It stays in
+//!   the index, and the driver lets go of it.
 //!
 //! A full listing ([`Backend::list_all`]) has nothing to compare against here: the
 //! feed confirms what its sweep would remove the same way (`feed.rs`, FULL_SYNC).
 //!
 //! **Writes.** With the probe's blessing, a create sends `If-None-Match: *` and a
 //! replace with `if_cver` sends `If-Match`; otherwise the bytes go to
-//! `.<name>.bunko-<op>.tmp` first and a MOVE (`Overwrite: T` for a replace, `F` for a
+//! a temporary name ([`temp_name`]) first and a MOVE (`Overwrite: T` for a replace, `F` for a
 //! create) puts them in place. Every write ends with a PROPFIND Depth 0 of the target
 //! (a PUT response may lack an ETag), except the Status fast path
 //! ([`Backend::overwrite`], queue file v2 §6.6): a PUT with `If-Match` whose answer's
 //! `ETag` the probe saw read as the listing's `getetag` ([`PutEtag`]) is its own
 //! version, so that write is one request.
+//!
+//! A MOVE or DELETE answered 207 is done only when nothing is left where the node was.
+//!
+//! **Before the first request.** A driver made by [`WebDavBackend::new`] has not asked the
+//! server anything. The first request of any call runs the capability probe before it goes
+//! out; while the probe fails, so does every call, with the probe's error, and nothing else
+//! is sent. Until then the caps are the least there is, which every server fits.
+//!
+//! **Folders and their final `/`.** Some servers want it in a folder's address (Apache
+//! redirects to it, nginx answers 409 or 400), and what the others do with the short
+//! address is theirs. So a DELETE, MOVE or COPY goes out with the short one, and once more
+//! with the `/` (in the `Destination` too) when the server refused the first and shows a
+//! folder there. A DELETE or MOVE that was asked for as a file's ([`Backend::trash`],
+//! [`Backend::delete_permanent`], [`Backend::update`]) is never sent again like that: it
+//! fails, and the folder stays. A DELETE answered 409 is a refusal, not a missing node.
+//!
+//! **Refusals.** A 401 is about the sign-in; a 403 is about the item asked for, and a
+//! server gives it for one folder the account may not write to. So a 403 stops the store
+//! ([`BErr::AuthRevoked`]) only when the library folder itself refuses too, which one
+//! PROPFIND Depth 0 of it tells (`refused`); otherwise it is a transient failure of that
+//! call alone. A 405 for a PUT is what a folder in the file's place answers (RFC 4918
+//! §9.7.2), but some servers also answer it for a full disk or a read-only folder: it is a
+//! name conflict only when a folder is found there, else a transient failure (`not_put`).
 
 mod probe;
 mod xml;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use futures_util::StreamExt;
 use parking_lot::{Mutex, RwLock};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, OpCtx, Pid, RNode,
-    RemoteBody, ServerTime, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Held, OpCtx, Pid,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
-use crate::names::fold_path_pid;
+use crate::held::{Told, never_listed, outdate};
+use crate::names::{answers_for, fold_path_pid, is_path_name, mark, path_name};
+use crate::ready::Ready;
 
 pub use probe::{Probe, PutEtag};
 use xml::DavEntry;
@@ -106,6 +160,10 @@ fn is_cut_short(e: &BErr) -> bool {
     matches!(e, BErr::Transient(m) if m.starts_with(CUT_SHORT))
 }
 
+/// The time a request of the capability probe has by default. A server that takes it and
+/// never answers counts as one that cannot be reached.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How to reach the WebDAV library.
 #[derive(Clone, Default)]
 pub struct WebDavConfig {
@@ -125,6 +183,8 @@ pub struct WebDavConfig {
     /// Never use `If-Match` / `If-None-Match`, whatever the probe found (tests, and
     /// servers that misreport them).
     pub disable_cas: bool,
+    /// How long a request of the capability probe may take ([`PROBE_TIMEOUT`]).
+    pub probe_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for WebDavConfig {
@@ -141,6 +201,7 @@ impl std::fmt::Debug for WebDavConfig {
             )
             .field("state_dir", &self.state_dir)
             .field("disable_cas", &self.disable_cas)
+            .field("probe_timeout", &self.probe_timeout)
             .finish()
     }
 }
@@ -183,14 +244,28 @@ pub struct WebDavBackend {
     state_dir: PathBuf,
     disable_cas: bool,
     allow_bunko: bool,
+    probe_timeout: Duration,
+    /// The capability probe has run ([`WebDavBackend::ready`]).
+    ready: Ready<()>,
     probe: RwLock<Probe>,
     caps: RwLock<BackendCaps>,
     /// The roots last located, created or listed (what the snapshot covers).
     roots: Mutex<Vec<Pid>>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
+    /// What the index holds and what Bunko removed, for the next comparison.
+    told: Told,
+    /// The kinds of names the server keeps, once a new name needed the answer
+    /// ([`probe::names`]). Locked while the probe runs: it runs once.
+    names: tokio::sync::Mutex<Option<probe::NameKinds>>,
 }
 
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+tokio::task_local! {
+    /// Set while [`WebDavBackend::ready`] runs the probe: its requests are the ones every
+    /// other request waits for.
+    static PROBING: ();
+}
 
 fn unique_token() -> String {
     let t = SystemTime::now()
@@ -239,14 +314,16 @@ fn retry_after(resp: &Response) -> Option<Duration> {
     Some(at.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
-/// The error a non-2xx answer means (spec §5.11 and the research's G).
+/// The error a non-2xx answer means (spec §5.11 and the research's G). For a 403 ask
+/// [`WebDavBackend::checked`], which looks at the library folder first.
 fn status_err(resp: &Response) -> BErr {
     let s = resp.status();
     match s.as_u16() {
         401 => BErr::AuthExpired,
         403 => BErr::AuthRevoked,
         404 | 410 => BErr::NotFound,
-        // A missing parent (MKCOL, PUT, MOVE destination).
+        // A missing parent (MKCOL, PUT, MOVE destination). [`WebDavBackend::delete`] has its
+        // own answer for it.
         409 => BErr::NotFound,
         412 => BErr::PreconditionFailed,
         413 => BErr::TooLarge,
@@ -267,14 +344,6 @@ fn status_err(resp: &Response) -> BErr {
                 .unwrap_or("?")
         )),
         c => BErr::Fatal(format!("unexpected answer {c}")),
-    }
-}
-
-fn ok_or_err(resp: Response) -> Result<Response, BErr> {
-    if resp.status().is_success() {
-        Ok(resp)
-    } else {
-        Err(status_err(&resp))
     }
 }
 
@@ -301,6 +370,11 @@ fn rfc3339_ms(s: &str) -> Option<i64> {
     Some((t.unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
+/// May a server answer this for a folder only because its address has no final `/`?
+fn wants_slash(s: StatusCode) -> bool {
+    s.is_redirection() || matches!(s.as_u16(), 400 | 405 | 409)
+}
+
 /// `a/b/c` -> (`a/b`, `c`); `c` -> (``, `c`).
 fn split_pid(pid: &str) -> (&str, &str) {
     match pid.rsplit_once('/') {
@@ -317,11 +391,12 @@ fn join_pid(parent: &str, name: &str) -> Pid {
     }
 }
 
-fn check_name(name: &str) -> Result<(), BErr> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-        return Err(BErr::InvalidName);
-    }
-    Ok(())
+/// The bytes a disk allows for a name.
+const LONGEST_NAME: usize = 255;
+
+/// The server's own name behind a shown one.
+fn own_name(name: &str) -> Result<Vec<u8>, BErr> {
+    path_name(name).ok_or(BErr::InvalidName)
 }
 
 /// Is `pid` inside `root` (or the root itself)?
@@ -347,6 +422,14 @@ fn sanitize_op(op: &str) -> String {
         .take(64)
         .collect();
     if s.is_empty() { unique_token() } else { s }
+}
+
+/// The name an upload to `dest` (a pid) has on the server until it is whole. It does not
+/// grow with the file's own name, which may be as long as a name can be there. Each file
+/// has another one, whichever Bunko counts the ops, and a new try of an op the same.
+fn temp_name(dest: &str, op: &str) -> String {
+    let file = hex::encode(&Sha256::digest(dest.as_bytes())[..8]);
+    format!(".bunko-{file}-{}.tmp", sanitize_op(op))
 }
 
 /// Skip `skip` bytes, then pass at most `take` (a server that answered a Range request
@@ -405,6 +488,7 @@ fn caps_from(p: &Probe, disable_cas: bool) -> BackendCaps {
         duplicate_names: false,
         // An ETag (often the host's mtime and size), or `<lastmod ms>-<size>`.
         content_versions: false,
+        trash_is_final: true,
     }
 }
 
@@ -446,9 +530,17 @@ pub fn is_loopback_authority(authority: &str) -> bool {
 }
 
 impl WebDavBackend {
-    /// Check the URL, run the capability probe and refuse what the config does not
-    /// allow (`http://`, a Bunko server).
+    /// [`WebDavBackend::new`], and the server's answer to the capability probe: refuses a
+    /// Bunko server too.
     pub async fn connect(cfg: WebDavConfig) -> Result<Self, BErr> {
+        let backend = Self::new(cfg)?;
+        backend.ready().await?;
+        Ok(backend)
+    }
+
+    /// Check the URL and refuse what the config does not allow (`http://`). Sends nothing:
+    /// the server is asked by [`WebDavBackend::ready`], or by the first call.
+    pub fn new(cfg: WebDavConfig) -> Result<Self, BErr> {
         let url = cfg.url.trim();
         let (scheme, rest) = url
             .split_once("://")
@@ -501,7 +593,7 @@ impl WebDavBackend {
             .user_agent(concat!("mokuro-bunko/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| BErr::Fatal(format!("http client: {e}")))?;
-        let backend = WebDavBackend {
+        Ok(WebDavBackend {
             client,
             origin: format!("{}://{authority}", scheme.to_ascii_lowercase()),
             base,
@@ -510,14 +602,37 @@ impl WebDavBackend {
             state_dir: cfg.state_dir,
             disable_cas: cfg.disable_cas,
             allow_bunko: cfg.allow_bunko_backend_for_tests,
+            probe_timeout: cfg.probe_timeout.unwrap_or(PROBE_TIMEOUT),
+            ready: Ready::default(),
             probe: RwLock::new(Probe::default()),
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
-        };
-        let p = probe::run(&backend).await?;
-        backend.set_probe(p);
-        Ok(backend)
+            told: Told::default(),
+            names: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// Run the capability probe, unless the server has answered it before.
+    pub fn ready(&self) -> Pin<Box<dyn Future<Output = Result<(), BErr>> + Send + '_>> {
+        Box::pin(async move {
+            let ask = PROBING.scope((), async {
+                let p = probe::run(self).await?;
+                self.set_probe(p);
+                Ok(())
+            });
+            self.ready.get_or_ask(ask).await.map(|_| ())
+        })
+    }
+
+    /// The library folder is there. Where the probe had nowhere to write, before somebody made
+    /// it, it runs again.
+    async fn probe_new_folder(&self) -> Result<(), BErr> {
+        if !self.probe.read().folder_exists {
+            let p = PROBING.scope((), probe::run(self)).await?;
+            self.set_probe(p);
+        }
+        Ok(())
     }
 
     /// What the capability probe found.
@@ -531,26 +646,58 @@ impl WebDavBackend {
         *self.probe.write() = p;
     }
 
-    /// The encoded absolute path of `pid` (a trailing slash for a collection).
-    fn path_of(&self, pid: &str, dir: bool) -> String {
-        let mut out = String::new();
-        for seg in self
-            .base
-            .iter()
-            .map(String::as_str)
-            .chain(pid.split('/').filter(|s| !s.is_empty()))
+    /// May a new file or folder be called `name` (the bytes the server would get)?
+    ///
+    /// On a server that runs on Windows a `:` can open another stream of a file and a
+    /// `\` can lead into another folder; others refuse such a name or change it. One that is
+    /// longer than most disks allow makes some answer with an error and then break off
+    /// every listing of the folder for a while. So such a name, and one with a control
+    /// character or a byte that is not UTF-8, is refused until the server has been seen to
+    /// keep names like it ([`probe::names`], asked once per connection). One that ends in
+    /// `:$DATA` is always refused: on Windows it is another way to write the name before it.
+    async fn keeps_name(&self, name: &[u8]) -> Result<(), BErr> {
+        const STREAM: &[u8] = b":$DATA";
+        let kinds = probe::NameKinds::of(name);
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        if name.len() >= STREAM.len()
+            && name[name.len() - STREAM.len()..].eq_ignore_ascii_case(STREAM)
         {
+            return Err(BErr::InvalidName);
+        }
+        let mut slot = self.names.lock().await;
+        let kept = match *slot {
+            Some(kept) => kept,
+            None => *slot.insert(probe::names(self).await?),
+        };
+        if kinds.within(kept) {
+            Ok(())
+        } else {
+            Err(BErr::InvalidName)
+        }
+    }
+
+    /// The encoded absolute path of `pid` (a trailing slash for a collection), with the
+    /// server's own names in it; [`BErr::InvalidName`] for a pid no listing gives.
+    fn path_of(&self, pid: &str, dir: bool) -> Result<String, BErr> {
+        let mut out = String::new();
+        for seg in &self.base {
             out.push('/');
-            out.extend(utf8_percent_encode(seg, SEGMENT));
+            out.extend(percent_encode(seg.as_bytes(), SEGMENT));
+        }
+        for seg in pid.split('/').filter(|s| !s.is_empty()) {
+            out.push('/');
+            out.extend(percent_encode(&own_name(seg)?, SEGMENT));
         }
         if dir || out.is_empty() {
             out.push('/');
         }
-        out
+        Ok(out)
     }
 
-    fn url(&self, pid: &str, dir: bool) -> String {
-        format!("{}{}", self.origin, self.path_of(pid, dir))
+    fn url(&self, pid: &str, dir: bool) -> Result<String, BErr> {
+        Ok(format!("{}{}", self.origin, self.path_of(pid, dir)?))
     }
 
     /// The pid an href names, or `None` when it is outside the folder (or not a path).
@@ -569,38 +716,29 @@ impl WebDavBackend {
             return None;
         };
         let path = path.split(['?', '#']).next().unwrap_or("");
-        let mut segs = Vec::new();
+        let mut segs: Vec<Vec<u8>> = Vec::new();
         for raw in path.split('/').filter(|s| !s.is_empty()) {
-            let seg = percent_decode_str(raw).decode_utf8().ok()?;
-            // A decoded segment is one name: `%2F`, `%5C`, `..` or control characters
-            // would make the pid split differently from the server's path.
-            if seg == "."
-                || seg == ".."
-                || seg.contains(['/', '\\'])
-                || seg.chars().any(|c| c.is_control())
-            {
+            // A decoded segment is one name. One that would read as more in an address
+            // (`%2F`, `..`) is refused, so no pid leads elsewhere than its entry.
+            let seg: Vec<u8> = percent_decode_str(raw).collect();
+            if !is_path_name(&seg) {
                 return None;
             }
-            segs.push(seg.into_owned());
+            segs.push(seg);
         }
         if segs.len() < self.base.len() {
             return None;
         }
+        let (base, rest) = segs.split_at(self.base.len());
         // Case-insensitive hosts may answer in another spelling of the folder path.
-        let same = self
-            .base
-            .iter()
-            .zip(&segs)
-            .all(|(a, b)| a == b || a.to_lowercase() == b.to_lowercase());
+        let same = self.base.iter().zip(base).all(|(a, b)| {
+            a.as_bytes() == b
+                || std::str::from_utf8(b).is_ok_and(|b| a.to_lowercase() == b.to_lowercase())
+        });
         if !same {
             return None;
         }
-        let rest = &segs[self.base.len()..];
-        // Names under the folder must be safe library segments (the index refuses the
-        // rest anyway; refusing here keeps them out of pids altogether).
-        if !rest.iter().all(|s| crate::names::is_safe_segment(s)) {
-            return None;
-        }
+        let rest: Vec<String> = rest.iter().map(|s| mark(s)).collect();
         Some(rest.join("/"))
     }
 
@@ -610,7 +748,8 @@ impl WebDavBackend {
         }
         let pid = self.pid_from_href(&e.href)?;
         let (parent, name) = if pid.is_empty() {
-            (None, self.base.last().cloned().unwrap_or_default())
+            let root = self.base.last().map(|l| mark(l.as_bytes()));
+            (None, root.unwrap_or_default())
         } else {
             let (p, n) = split_pid(&pid);
             (Some(p.to_string()), n.to_string())
@@ -656,6 +795,14 @@ impl WebDavBackend {
         headers: &[(&str, String)],
         body: Option<reqwest::Body>,
     ) -> Result<Response, BErr> {
+        let probing = PROBING.try_with(|_| ()).is_ok();
+        if self.ready.get().is_none() && !probing {
+            self.ready().await.map_err(|e| match e {
+                // The same password would be sent again with every call: stop them all.
+                BErr::AuthExpired => BErr::AuthRevoked,
+                e => e,
+            })?;
+        }
         let mut req = self
             .client
             .request(method(m), url)
@@ -666,12 +813,92 @@ impl WebDavBackend {
         if let Some(b) = body {
             req = req.body(b);
         }
+        if probing {
+            // Every call waits for the probe, and it sends only small things.
+            req = req.timeout(self.probe_timeout);
+        }
         tracing::trace!(m, url, "webdav request");
         req.send().await.map_err(net_err)
     }
 
-    /// PROPFIND `pid`, streaming each response to `on`. Errors on a non-2xx answer.
+    /// The response to a call for `item` when it is a success, else the error it means.
+    async fn checked(&self, resp: Response, item: &str) -> Result<Response, BErr> {
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let e = status_err(&resp);
+        drop(resp);
+        Err(match e {
+            BErr::AuthRevoked => self.refused(item).await,
+            e => e,
+        })
+    }
+
+    /// What a 403 for `item` means: a lost sign-in only when the library folder refuses
+    /// too. A fault during that look says nothing about the sign-in. The message names
+    /// the item: only the log and an admin read it.
+    async fn refused(&self, item: &str) -> BErr {
+        let url = match self.url("", true) {
+            Ok(url) => url,
+            Err(e) => return e,
+        };
+        let look = self
+            .send(
+                "PROPFIND",
+                &url,
+                &[
+                    ("depth", "0".into()),
+                    ("content-type", "application/xml; charset=utf-8".into()),
+                ],
+                Some(xml::PROPFIND_NODE.into()),
+            )
+            .await;
+        let root = match look {
+            Ok(resp) if resp.status().is_success() => "the library folder itself answers",
+            Ok(resp) => match status_err(&resp) {
+                BErr::AuthExpired | BErr::AuthRevoked => return BErr::AuthRevoked,
+                e @ BErr::Throttled(_) => return e,
+                _ => "the library folder could not be checked",
+            },
+            Err(_) => "the library folder could not be checked",
+        };
+        BErr::Transient(format!(
+            "the server refuses access to {item:?} (403); {root}"
+        ))
+    }
+
+    /// What a 405 for a PUT means: a name conflict only when a folder is there.
+    async fn not_put(&self, pid: &str) -> BErr {
+        match self.stat(pid).await {
+            Ok(Some(n)) if n.is_dir => BErr::NameConflict,
+            Err(e @ (BErr::AuthExpired | BErr::AuthRevoked | BErr::Throttled(_))) => e,
+            _ => BErr::Transient(
+                "the server does not take the file (405): its storage may be full, or the folder read-only"
+                    .into(),
+            ),
+        }
+    }
+
+    /// PROPFIND `pid`, streaming each response that names something to `on`. Errors on a
+    /// non-2xx answer.
     async fn propfind(
+        &self,
+        pid: &str,
+        dir: bool,
+        depth: &str,
+        body: &'static str,
+        on: &mut (dyn FnMut(DavEntry) + Send),
+    ) -> Result<ServerTime, BErr> {
+        self.propfind_all(pid, dir, depth, body, &mut |e| {
+            if !e.href.is_empty() {
+                on(e);
+            }
+        })
+        .await
+    }
+
+    /// [`Self::propfind`] with the responses that have no href too.
+    async fn propfind_all(
         &self,
         pid: &str,
         dir: bool,
@@ -682,7 +909,7 @@ impl WebDavBackend {
         let resp = self
             .send(
                 "PROPFIND",
-                &self.url(pid, dir),
+                &self.url(pid, dir)?,
                 &[
                     ("depth", depth.to_string()),
                     ("content-type", "application/xml; charset=utf-8".into()),
@@ -690,7 +917,7 @@ impl WebDavBackend {
                 Some(body.into()),
             )
             .await?;
-        let resp = ok_or_err(resp)?;
+        let resp = self.checked(resp, pid).await?;
         let t = server_time(&resp);
         let stream = resp
             .bytes_stream()
@@ -718,9 +945,26 @@ impl WebDavBackend {
             .await;
         match r {
             Ok(t) => Ok((first.and_then(|e| self.node_from(&e)), t)),
-            Err(BErr::NotFound) => Ok((None, ServerTime(now_ms()))),
+            // A pid no listing gives names nothing.
+            Err(BErr::NotFound | BErr::InvalidName) => Ok((None, ServerTime(now_ms()))),
             Err(e) => Err(e),
         }
+    }
+
+    /// The node at `pid`, a file or a folder ([`Self::stat_node`]).
+    async fn look(&self, pid: &str) -> Result<(Option<RNode>, ServerTime), BErr> {
+        let r = self.stat_node(pid, false).await;
+        // Apache answers a folder asked for without its final `/` with a redirect to it.
+        // Only a folder found there counts, or an error that says more than the redirect
+        // (a pause, a lost connection, a refused sign-in): else the first answer stays.
+        if let Err(BErr::Fatal(_)) = &r {
+            match self.stat_node(pid, true).await {
+                Ok((Some(n), t)) if n.is_dir => return Ok((Some(n), t)),
+                Ok(_) | Err(BErr::Fatal(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        r
     }
 
     /// Stream `root`'s subtree (the root itself when `include_root`). With `prune`, a
@@ -822,7 +1066,7 @@ impl WebDavBackend {
         if self.base.last().is_some_and(|l| l == name) {
             String::new()
         } else {
-            name.to_string()
+            mark(name.as_bytes())
         }
     }
 
@@ -859,13 +1103,12 @@ impl WebDavBackend {
         ];
         headers.extend(cond.iter().cloned());
         let resp = self
-            .send("PUT", &self.url(pid, false), &headers, Some(body))
+            .send("PUT", &self.url(pid, false)?, &headers, Some(body))
             .await?;
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
-            // RFC 4918 §9.7.2: a PUT onto a collection.
-            return Err(BErr::NameConflict);
+            return Err(self.not_put(pid).await);
         }
-        let resp = ok_or_err(resp)?;
+        let resp = self.checked(resp, pid).await?;
         let h = resp.headers();
         let text = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
         Ok(PutReply {
@@ -898,9 +1141,20 @@ impl WebDavBackend {
         }
     }
 
-    async fn delete_quietly(&self, pid: &str) {
-        if let Err(e) = self.send("DELETE", &self.url(pid, false), &[], None).await {
-            tracing::debug!(pid, %e, "webdav: could not remove a staging file");
+    /// Remove a file (`dir`: a folder) of Bunko's own.
+    async fn delete_quietly(&self, pid: &str, dir: bool) {
+        let r = match self.url(pid, dir) {
+            Ok(url) => self.send("DELETE", &url, &[], None).await,
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(r) if r.status().is_success() || r.status() == StatusCode::NOT_FOUND => {}
+            Ok(r) => tracing::warn!(
+                pid,
+                status = r.status().as_u16(),
+                "webdav: the server does not remove a temporary file or folder of Bunko's"
+            ),
+            Err(e) => tracing::debug!(pid, %e, "webdav: could not remove a staging file"),
         }
     }
 
@@ -910,20 +1164,154 @@ impl WebDavBackend {
         from: &str,
         to: &str,
         overwrite: bool,
+        folder: bool,
         if_match: Option<&str>,
     ) -> Result<(), BErr> {
-        let mut headers = vec![
-            ("destination", self.url(to, false)),
-            ("overwrite", if overwrite { "T" } else { "F" }.to_string()),
-        ];
-        if let Some(t) = if_match {
-            headers.push(("if-match", quote_tag(t)));
+        let ask = async |dir: bool| {
+            let mut headers = vec![
+                ("destination", self.url(to, dir)?),
+                ("overwrite", if overwrite { "T" } else { "F" }.to_string()),
+            ];
+            if let Some(t) = if_match {
+                headers.push(("if-match", quote_tag(t)));
+            }
+            self.send(m, &self.url(from, dir)?, &headers, None).await
+        };
+        let mut resp = ask(false).await?;
+        // Only a staged file goes over something: a folder never does.
+        if !overwrite && wants_slash(resp.status()) {
+            if self.folder_at(from).await? {
+                if !folder {
+                    // It has the file's place by now, and stays.
+                    return Err(BErr::PreconditionFailed);
+                }
+                resp = ask(true).await?;
+            } else if self.folder_at(to).await? {
+                // Apache redirects a file away from the folder that has the name.
+                return Err(BErr::NameConflict);
+            }
         }
-        let resp = self.send(m, &self.url(from, false), &headers, None).await?;
-        ok_or_err(resp).map(drop)
+        let resp = match self.checked(resp, &format!("{from} -> {to}")).await {
+            Err(BErr::PreconditionFailed) if !overwrite => {
+                // Overwrite: F (the destination exists) or If-Match (the source changed).
+                let taken = if_match.is_none()
+                    || (to.to_lowercase() != from.to_lowercase() && self.stat(to).await?.is_some());
+                return Err(match taken {
+                    true => BErr::NameConflict,
+                    false => BErr::PreconditionFailed,
+                });
+            }
+            r => r?,
+        };
+        if m == "MOVE" {
+            self.all_gone(resp.status(), from).await?;
+        }
+        Ok(())
     }
 
-    /// The bytes to `.<name>.bunko-<op>.tmp`, then MOVE into place.
+    /// Move and/or rename `pid`, asked for as a folder or as a file.
+    async fn relocate(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+        folder: bool,
+        if_cver: Option<&str>,
+    ) -> Result<RNode, BErr> {
+        if pid.is_empty() {
+            return Err(BErr::Unsupported);
+        }
+        let (cur_parent, cur_name) = split_pid(pid);
+        let new_name = name.unwrap_or(cur_name);
+        // A move to another folder keeps the name, whatever it is.
+        if new_name != cur_name {
+            self.accepts_name(new_name, false).await?;
+        }
+        let dest = join_pid(parent.unwrap_or(cur_parent), new_name);
+        if dest == pid {
+            return self.stat(pid).await?.ok_or(BErr::NotFound);
+        }
+        let tag = if_cver.filter(|_| self.caps.read().cas_overwrite);
+        self.move_or_copy("MOVE", pid, &dest, false, folder, tag)
+            .await?;
+        self.written(&dest).await
+    }
+
+    /// DELETE `pid`, asked for as a folder or as a file.
+    async fn delete(&self, pid: &str, folder: bool, if_cver: Option<&str>) -> Result<(), BErr> {
+        if pid.is_empty() {
+            return Err(BErr::Unsupported);
+        }
+        let mut headers = Vec::new();
+        if let Some(t) = if_cver.filter(|_| self.caps.read().cas_overwrite) {
+            headers.push(("if-match", quote_tag(t)));
+        }
+        let mut resp = self
+            .send("DELETE", &self.url(pid, false)?, &headers, None)
+            .await?;
+        if wants_slash(resp.status()) && self.folder_at(pid).await? {
+            if !folder {
+                // It has the file's place by now, and stays.
+                return Err(BErr::PreconditionFailed);
+            }
+            resp = self
+                .send("DELETE", &self.url(pid, true)?, &headers, None)
+                .await?;
+        }
+        if resp.status() == StatusCode::CONFLICT {
+            return Err(match self.missing(pid).await? {
+                true => BErr::NotFound,
+                false => BErr::Fatal(format!("the server refused to delete {pid:?} (409)")),
+            });
+        }
+        let status = self.checked(resp, pid).await?.status();
+        self.all_gone(status, pid).await
+    }
+
+    /// Does the server show a folder at `pid`? An error only when it says more than the
+    /// refusal that led here (a pause, a lost connection, a refused sign-in).
+    async fn folder_at(&self, pid: &str) -> Result<bool, BErr> {
+        match self.stat_node(pid, true).await {
+            Ok((n, _)) => Ok(n.is_some_and(|n| n.is_dir && answers_for(&n.pid, pid))),
+            Err(BErr::Fatal(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Does the server say that nothing is at `pid`, whether as a file or as a folder?
+    async fn missing(&self, pid: &str) -> Result<bool, BErr> {
+        for dir in [false, true] {
+            let headers = [
+                ("depth", "0".into()),
+                ("content-type", "application/xml; charset=utf-8".into()),
+            ];
+            let body = Some(xml::PROPFIND_NODE.into());
+            let resp = self
+                .send("PROPFIND", &self.url(pid, dir)?, &headers, body)
+                .await?;
+            if !matches!(resp.status().as_u16(), 404 | 410) {
+                return match self.checked(resp, pid).await {
+                    Ok(_) | Err(BErr::Fatal(_) | BErr::NotFound) => Ok(false),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+        Ok(true)
+    }
+
+    /// A MOVE or DELETE of `pid` that took only a part of it is answered 207, with what
+    /// stayed behind in the body (RFC 4918 §9.6.1, §9.9.4). Whether `pid` is still there is
+    /// what counts.
+    async fn all_gone(&self, status: StatusCode, pid: &str) -> Result<(), BErr> {
+        if status == StatusCode::MULTI_STATUS && self.stat(pid).await?.is_some() {
+            return Err(BErr::Fatal(format!(
+                "the server took only a part of {pid:?} away (207)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The bytes to a temporary name ([`temp_name`]) beside it, then MOVE into place.
     async fn put_via_temp(
         &self,
         parent: &str,
@@ -932,29 +1320,30 @@ impl WebDavBackend {
         op: &OpCtx,
         overwrite: bool,
     ) -> Result<(), BErr> {
-        let tmp = join_pid(
-            parent,
-            &format!(".{name}.bunko-{}.tmp", sanitize_op(&op.op_id)),
-        );
+        own_name(name)?; // before a byte is sent
         let dest = join_pid(parent, name);
+        let tmp = join_pid(parent, &temp_name(&dest, &op.op_id));
         if let Err(e) = self.put_file(&tmp, src, &[]).await {
-            self.delete_quietly(&tmp).await;
+            self.delete_quietly(&tmp, false).await;
             return Err(e);
         }
         if let Err(e) = self
-            .move_or_copy("MOVE", &tmp, &dest, overwrite, None)
+            .move_or_copy("MOVE", &tmp, &dest, overwrite, false, None)
             .await
         {
-            self.delete_quietly(&tmp).await;
-            return Err(e);
+            self.delete_quietly(&tmp, false).await;
+            return Err(match e {
+                // As a server with conditional requests answers a create.
+                BErr::NameConflict => BErr::PreconditionFailed,
+                e => e,
+            });
         }
         Ok(())
     }
 
     async fn written(&self, pid: &str) -> Result<RNode, BErr> {
-        self.stat_node(pid, false)
+        self.stat(pid)
             .await?
-            .0
             .ok_or_else(|| BErr::Transient(format!("{pid} is not visible after the write")))
     }
 
@@ -1025,6 +1414,27 @@ impl WebDavBackend {
         Ok(entries)
     }
 
+    /// What was told goes into `base`, which the listing is compared with. A folder above it
+    /// is not taken as unchanged by its ETag then: the snapshot does not know what went in
+    /// it, or what came back to it.
+    fn take_told(&self, base: &mut Generation) {
+        let Generation { roots, entries, .. } = base;
+        let covered =
+            |pid: &str| !is_internal(pid) && roots.iter().any(|r| pid != r && under(pid, r));
+        let news = self.told.take_into(entries, covered);
+        let probe = self.probe();
+        if probe.depth_infinity || !probe.nested_propagation {
+            return;
+        }
+        for pid in news {
+            let mut at = pid.as_str();
+            while !at.is_empty() {
+                at = split_pid(at).0;
+                outdate(entries, at);
+            }
+        }
+    }
+
     /// List the roots of `base` and diff against it: the change items and the entries
     /// of the next generation. Fails with [`cut_short`] when the listing leaves out
     /// something that is still there.
@@ -1043,7 +1453,8 @@ impl WebDavBackend {
             .keys()
             .filter(|p| !entries.contains_key(*p))
             .collect();
-        self.confirm_removed(base, &entries, &removed).await?;
+        let hidden = self.confirm_removed(base, &entries, &removed).await?;
+        removed.retain(|p| !hidden.contains(*p));
         // Children before their folders.
         removed.sort_by_key(|p| {
             std::cmp::Reverse(p.matches('/').count() + usize::from(!p.is_empty()))
@@ -1058,38 +1469,52 @@ impl WebDavBackend {
 
     /// `removed` is what `base` held and the listing (`listed`) no longer shows. Ask
     /// the server about the top of each missing subtree, one request at a time; one
-    /// that answers means the listing was cut short ([`cut_short`]).
+    /// that is still there means the listing was cut short ([`cut_short`]), or, where no
+    /// listing has ever shown it, that the server hides it: those are returned.
     ///
-    /// Not asked about: what went missing with its folder, and a name the listing
-    /// shows in another spelling (a case-only rename on a server that folds case: the
-    /// old spelling still answers there, and the listing has explained its absence).
+    /// Not asked about: what went missing with its folder, what was in a folder whose place
+    /// a file has now (nothing is below a file, and not every server says 404 there), and a
+    /// name the listing shows in another spelling (a case-only rename on a server that folds
+    /// case: the old spelling still answers there, and the listing has explained its absence).
     async fn confirm_removed(
         &self,
         base: &Generation,
         listed: &BTreeMap<Pid, (String, bool)>,
         removed: &[&Pid],
-    ) -> Result<(), BErr> {
+    ) -> Result<HashSet<Pid>, BErr> {
+        let mut hidden = HashSet::new();
         if removed.is_empty() {
-            return Ok(());
+            return Ok(hidden);
         }
         let shown: HashSet<String> = listed.keys().map(|p| fold_path_pid(p)).collect();
+        let below_a_file = |pid: &str| {
+            let mut above = pid.match_indices('/').map(|(i, _)| &pid[..i]);
+            above.any(|dir| listed.get(dir).is_some_and(|(_, is_dir)| !is_dir))
+        };
         let unexplained: BTreeSet<&str> = removed
             .iter()
             .map(|p| p.as_str())
-            .filter(|p| !shown.contains(&fold_path_pid(p)))
+            .filter(|p| !shown.contains(&fold_path_pid(p)) && !below_a_file(p))
             .collect();
-        for pid in &unexplained {
-            if !pid.is_empty() && unexplained.contains(split_pid(pid).0) {
+        // Folders come before what is in them.
+        for pid in unexplained.iter().copied() {
+            let parent = split_pid(pid).0;
+            if !pid.is_empty() && unexplained.contains(parent) && !hidden.contains(parent) {
                 continue;
             }
-            let is_dir = base.entries.get(*pid).is_some_and(|e| e.1);
-            if self.stat_node(pid, is_dir).await?.0.is_some() {
+            let entry = base.entries.get(pid);
+            let (node, _) = self.stat_node(pid, entry.is_some_and(|e| e.1)).await?;
+            if !node.is_some_and(|n| answers_for(&n.pid, pid)) {
+                continue;
+            }
+            if !entry.is_some_and(|e| never_listed(&e.0)) {
                 return Err(cut_short(format!(
                     "it left out {pid:?}, which is still there"
                 )));
             }
+            hidden.insert(pid.to_string());
         }
-        Ok(())
+        Ok(hidden)
     }
 }
 
@@ -1133,14 +1558,13 @@ impl Backend for WebDavBackend {
                 "{}@{}{}",
                 self.username,
                 self.origin,
-                self.path_of("", true)
+                self.path_of("", true)?
             ),
             label: format!("{} on {host}", self.username),
         })
     }
 
     async fn locate_roots(&self, name: &str) -> Result<Vec<RNode>, BErr> {
-        check_name(name)?;
         let pid = self.root_pid(name);
         let (node, _) = self.stat_node(&pid, true).await?;
         let found: Vec<RNode> = node
@@ -1148,26 +1572,24 @@ impl Backend for WebDavBackend {
             .into_iter()
             .collect();
         if !found.is_empty() {
+            self.probe_new_folder().await?;
             self.track_roots(&[pid]);
         }
         Ok(found)
     }
 
     async fn create_root(&self, name: &str) -> Result<RNode, BErr> {
-        check_name(name)?;
         let pid = self.root_pid(name);
-        let resp = self.send("MKCOL", &self.url(&pid, true), &[], None).await?;
+        let resp = self
+            .send("MKCOL", &self.url(&pid, true)?, &[], None)
+            .await?;
         match resp.status().as_u16() {
             405 => return Err(BErr::NameConflict),
             _ => {
-                ok_or_err(resp)?;
+                self.checked(resp, &pid).await?;
             }
         }
-        if !self.probe.read().folder_exists {
-            // The probe had nowhere to write: run it again in the new folder.
-            let p = probe::run(self).await?;
-            self.set_probe(p);
-        }
+        self.probe_new_folder().await?;
         let node = self
             .stat_node(&pid, true)
             .await?
@@ -1228,10 +1650,63 @@ impl Backend for WebDavBackend {
         Ok(())
     }
 
+    /// Every response counts: a failed one, one without an address or with one that is no
+    /// place in `dir`. One good response is `dir` itself; without it the answer says
+    /// nothing about the folder.
+    async fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> Result<Unlisted, BErr> {
+        let mut is_dir = false;
+        let mut left = Unlisted::default();
+        // Bunko's own leftovers, judged once the answer's own time is known.
+        let mut files: Vec<(String, Option<i64>)> = Vec::new();
+        let now = self
+            .propfind_all(dir, true, "1", xml::PROPFIND_NODE, &mut |e| {
+                // A raw `?` or `#` is part of a name the server did not escape: cut there,
+                // `series/#extras/` would read as `series/`.
+                let node = (!e.href.contains(['?', '#']))
+                    .then(|| self.node_from(&e))
+                    .flatten();
+                match node {
+                    Some(n) if n.pid == dir && !is_dir => is_dir = n.is_dir,
+                    Some(n) if n.pid != dir && n.parent.as_deref() == Some(dir) => {
+                        if !is_internal(&n.pid) {
+                            sink(n);
+                        } else if n.is_dir {
+                            left.other = true;
+                        } else {
+                            let at = e.last_modified.as_deref().and_then(http_date_ms);
+                            files.push((split_pid(&n.pid).1.to_string(), at));
+                        }
+                    }
+                    _ => left.other = true,
+                }
+            })
+            .await?;
+        if !is_dir {
+            return Err(BErr::Fatal(format!(
+                "the server's answer for {dir:?} does not say that it is a folder"
+            )));
+        }
+        for (name, at) in files {
+            left.file(&name, at, now.0);
+        }
+        Ok(left)
+    }
+
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
-        check_name(name)?;
+        let own = own_name(name)?;
         let pid = join_pid(parent, name);
-        let (node, t) = self.stat_node(&pid, false).await?;
+        let (node, t) = match self.look(&pid).await {
+            // Some servers refuse any request with a name no disk of theirs holds.
+            Err(e @ (BErr::Transient(_) | BErr::Fatal(_))) if own.len() > LONGEST_NAME => {
+                self.keeps_name(&own).await?;
+                return Err(e);
+            }
+            r => r?,
+        };
         match node {
             Some(n) => Ok((
                 (n.name_raw == name.as_bytes() && n.parent.as_deref() == Some(parent))
@@ -1248,6 +1723,10 @@ impl Backend for WebDavBackend {
                 }
             }
         }
+    }
+
+    fn held(&self, nodes: Vec<Held>) {
+        self.told.tell(nodes);
     }
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
@@ -1270,6 +1749,7 @@ impl Backend for WebDavBackend {
         } else if snap.base.gen_no != gen_no {
             return Ok(ChangePage::CursorLost);
         }
+        self.take_told(&mut snap.base);
         let base = snap.base.clone();
         let mut attempt = 1;
         let (items, entries) = loop {
@@ -1298,12 +1778,16 @@ impl Backend for WebDavBackend {
         })
     }
 
+    fn removed(&self, pid: &str) {
+        self.told.removed(pid);
+    }
+
     async fn wait_change(&self, _c: &Cursor, _max: Duration) -> Result<(), BErr> {
         Err(BErr::Unsupported)
     }
 
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
-        Ok(self.stat_node(pid, false).await?.0)
+        Ok(self.look(pid).await?.0)
     }
 
     async fn read(
@@ -1324,7 +1808,7 @@ impl Backend for WebDavBackend {
             headers.push(("if-match", quote_tag(p)));
         }
         let resp = self
-            .send("GET", &self.url(pid, false), &headers, None)
+            .send("GET", &self.url(pid, false)?, &headers, None)
             .await?;
         match resp.status() {
             StatusCode::PARTIAL_CONTENT => Ok(body_stream(resp, 0, None)),
@@ -1340,7 +1824,10 @@ impl Backend for WebDavBackend {
             StatusCode::RANGE_NOT_SATISFIABLE => Err(BErr::Fatal(format!(
                 "range {range:?} not satisfiable for {pid}"
             ))),
-            _ => Err(status_err(&resp)),
+            _ => Err(match self.checked(resp, pid).await {
+                Err(e) => e,
+                Ok(resp) => BErr::Fatal(format!("unexpected answer {}", resp.status().as_u16())),
+            }),
         }
     }
 
@@ -1353,7 +1840,7 @@ impl Backend for WebDavBackend {
         let caps = self.caps();
         let pid = match to {
             UploadTarget::New { parent, name } => {
-                check_name(name)?;
+                self.accepts_name(name, false).await?;
                 let pid = join_pid(parent, name);
                 let r = if caps.cas_create {
                     self.put_file(&pid, src, &[("if-none-match", "*".into())])
@@ -1366,7 +1853,7 @@ impl Backend for WebDavBackend {
                     Ok(()) => pid,
                     // A folder in the way is a name conflict, a file a lost race.
                     Err(BErr::PreconditionFailed) => {
-                        return Err(match self.stat_node(&pid, false).await?.0 {
+                        return Err(match self.stat(&pid).await? {
                             Some(n) if n.is_dir => BErr::NameConflict,
                             _ => BErr::PreconditionFailed,
                         });
@@ -1420,14 +1907,20 @@ impl Backend for WebDavBackend {
         }
     }
 
+    async fn accepts_name(&self, name: &str, _at_root: bool) -> Result<(), BErr> {
+        self.keeps_name(&own_name(name)?).await
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
-        check_name(name)?;
+        self.accepts_name(name, false).await?;
         let pid = join_pid(parent, name);
-        let resp = self.send("MKCOL", &self.url(&pid, true), &[], None).await?;
+        let resp = self
+            .send("MKCOL", &self.url(&pid, true)?, &[], None)
+            .await?;
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(BErr::NameConflict);
         }
-        ok_or_err(resp)?;
+        self.checked(resp, &pid).await?;
         self.stat_node(&pid, true)
             .await?
             .0
@@ -1441,68 +1934,36 @@ impl Backend for WebDavBackend {
         name: Option<&str>,
         if_cver: Option<&str>,
     ) -> Result<RNode, BErr> {
-        if pid.is_empty() {
-            return Err(BErr::Unsupported);
-        }
-        let (cur_parent, cur_name) = split_pid(pid);
-        let new_name = name.unwrap_or(cur_name);
-        check_name(new_name)?;
-        let dest = join_pid(parent.unwrap_or(cur_parent), new_name);
-        if dest == pid {
-            return self.stat_node(pid, false).await?.0.ok_or(BErr::NotFound);
-        }
-        let tag = if_cver.filter(|_| self.caps.read().cas_overwrite);
-        match self.move_or_copy("MOVE", pid, &dest, false, tag).await {
-            Ok(()) => {}
-            Err(BErr::PreconditionFailed) => {
-                // Overwrite: F (the destination exists) or If-Match (the source changed).
-                let taken = tag.is_none()
-                    || (dest.to_lowercase() != pid.to_lowercase()
-                        && self.stat_node(&dest, false).await?.0.is_some());
-                return Err(if taken {
-                    BErr::NameConflict
-                } else {
-                    BErr::PreconditionFailed
-                });
-            }
-            Err(e) => return Err(e),
-        }
-        self.written(&dest).await
+        self.relocate(pid, parent, name, false, if_cver).await
+    }
+
+    async fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<RNode, BErr> {
+        self.relocate(pid, parent, name, true, None).await
     }
 
     async fn copy(&self, pid: &str, parent: &str, name: &str) -> Result<RNode, BErr> {
-        check_name(name)?;
+        self.accepts_name(name, false).await?;
         let dest = join_pid(parent, name);
-        match self.move_or_copy("COPY", pid, &dest, false, None).await {
-            Ok(()) => {}
-            Err(BErr::PreconditionFailed) => return Err(BErr::NameConflict),
-            Err(e) => return Err(e),
-        }
+        self.move_or_copy("COPY", pid, &dest, false, true, None)
+            .await?;
         self.written(&dest).await
     }
 
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
-        if pid.is_empty() {
-            return Err(BErr::Unsupported);
-        }
-        let mut headers = Vec::new();
-        if let Some(t) = if_cver.filter(|_| self.caps.read().cas_overwrite) {
-            headers.push(("if-match", quote_tag(t)));
-        }
-        let resp = self
-            .send("DELETE", &self.url(pid, false), &headers, None)
-            .await?;
-        ok_or_err(resp).map(drop)
+        self.delete(pid, false, if_cver).await
+    }
+
+    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+        self.delete(pid, true, None).await
     }
 
     async fn delete_permanent(&self, pid: &str) -> Result<(), BErr> {
-        if pid.is_empty() {
-            return Err(BErr::Unsupported);
-        }
-        let resp = self
-            .send("DELETE", &self.url(pid, false), &[], None)
-            .await?;
-        ok_or_err(resp).map(drop)
+        self.delete(pid, false, None).await
     }
 
     async fn quota(&self) -> Result<Option<bunko_store::Capacity>, BErr> {
@@ -1585,28 +2046,89 @@ mod tests {
             state_dir: PathBuf::new(),
             disable_cas: false,
             allow_bunko: false,
+            probe_timeout: PROBE_TIMEOUT,
+            ready: Ready::default(),
             probe: RwLock::new(Probe::default()),
             caps: RwLock::new(caps_from(&Probe::default(), true)),
             roots: Mutex::new(Vec::new()),
             snap: tokio::sync::Mutex::new(None),
+            told: Told::default(),
+            names: tokio::sync::Mutex::new(None),
         }
     }
 
     #[test]
     fn hrefs_with_smuggled_separators_or_foreign_hosts_are_refused() {
         let b = backend("https://h/dav/", "mokuro-reader");
-        // %2F / %5C inside one segment, encoded dot-dot, control characters
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/a%2Fb/v.cbz"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/a%5Cb"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/%2e%2e/x"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/a%07b"), None);
-        assert_eq!(b.pid_from_href("/dav/mokuro-reader/C%3Ax"), None);
+        // %2F inside one segment, NUL, encoded dots, dots beside a backslash
+        for bad in [
+            "a%2Fb/v.cbz",
+            "a%00",
+            "%2e%2e/x",
+            "%2e/x",
+            "..%5Cx",
+            "a%5C..%5Cb",
+            "a%5C..%20%5Cb",
+            "a%5C%2e",
+        ] {
+            assert_eq!(
+                b.pid_from_href(&format!("/dav/mokuro-reader/{bad}")),
+                None,
+                "{bad}"
+            );
+        }
         // an absolute href must name our own server
         assert_eq!(b.pid_from_href("https://evil/dav/mokuro-reader/x"), None);
         assert_eq!(
             b.pid_from_href("HTTPS://H/dav/mokuro-reader/x"),
             Some("x".into())
         );
+    }
+
+    /// Every other name is listed, and its address holds the server's own bytes again.
+    #[test]
+    fn a_listed_name_is_shown_and_its_address_is_the_servers_own() {
+        let b = backend("https://h/dav/", "mokuro-reader");
+        for (href, pid) in [
+            ("Re%3AZero/Re%3AZero%201.cbz", "Re:Zero/Re:Zero 1.cbz"),
+            ("C%3Ax", "C␛：x"),
+            ("a%5Cb", "a␛＼b"),
+            ("a%07b", "a␛007b"),
+            ("Icon%0D", "Icon␛013"),
+            ("caf%E9/1.cbz", "caf␛233/1.cbz"),
+            ("a%C2%85b", "a\u{85}b"),
+            ("%E2%90%9B", "␛␛"),
+            ("Cafe%CC%81", "Cafe\u{301}"),
+        ] {
+            let href = format!("/dav/mokuro-reader/{href}");
+            assert_eq!(b.pid_from_href(&href).as_deref(), Some(pid), "{href}");
+            assert_eq!(b.path_of(pid, false).unwrap(), href);
+        }
+    }
+
+    /// A mark can hold what no address may: checked again once it is turned back.
+    #[test]
+    fn no_address_is_made_of_a_mark_that_leads_elsewhere() {
+        let b = backend("https://h/dav/", "mokuro-reader");
+        for bad in [
+            "␛",
+            "␛046",
+            "␛046␛046",
+            "S/␛046␛046/x",
+            "a␛／b",
+            "␛000",
+            "a␛＼..␛＼b",
+            "..␛＼x",
+            // Not marks, or not clean.
+            "a\\b",
+            "..",
+            "S/../x",
+            "C:x",
+            "␛x",
+            "␛097",
+        ] {
+            assert_eq!(b.path_of(bad, false), Err(BErr::InvalidName), "{bad}");
+        }
     }
 
     #[test]
@@ -1624,6 +2146,7 @@ mod tests {
             allow_http: false,
             allow_bunko_backend_for_tests: false,
             disable_cas: false,
+            probe_timeout: None,
             state_dir: PathBuf::new(),
         };
         assert!(!format!("{cfg:?}").contains("s3cret"));
@@ -1660,11 +2183,11 @@ mod tests {
         );
         assert_eq!(b.pid_from_href("relative/x"), None);
         assert_eq!(
-            b.path_of("S/v 1#.cbz", false),
+            b.path_of("S/v 1#.cbz", false).unwrap(),
             "/remote.php/dav/files/u%20x/mokuro-reader/S/v%201%23.cbz"
         );
         assert_eq!(
-            b.path_of("", true),
+            b.path_of("", true).unwrap(),
             "/remote.php/dav/files/u%20x/mokuro-reader/"
         );
         assert_eq!(b.root_pid("mokuro-reader"), "");
@@ -1672,13 +2195,24 @@ mod tests {
             backend("https://h/", "").root_pid("mokuro-reader"),
             "mokuro-reader"
         );
-        assert_eq!(backend("https://h", "").path_of("", true), "/");
+        assert_eq!(backend("https://h", "").path_of("", true).unwrap(), "/");
     }
 
     #[test]
     fn internal_names_and_paths() {
         assert!(is_internal(".bunko-probe-d/x"));
         assert!(is_internal("S/.v.cbz.bunko-op1.tmp"));
+        // An upload on its way: known as one whatever the file and the op are called.
+        let long = "巻".repeat(82);
+        for (pid, op) in [("S/v.cbz", "17"), (&long, &"o".repeat(200)), ("x", "")] {
+            let name = temp_name(pid, op);
+            assert!(name.len() <= 100 && is_internal(&name), "{name}");
+            assert!(crate::names::is_reserved_name(&name), "{name}");
+            assert!(crate::names::junk_after(&name).is_some(), "{name}");
+        }
+        assert_eq!(temp_name("S/v.cbz", "17"), temp_name("S/v.cbz", "17"));
+        assert_ne!(temp_name("S/v.cbz", "17"), temp_name("S/w.cbz", "17"));
+        assert_ne!(temp_name("S/v.cbz", "17"), temp_name("S/v.cbz", "18"));
         assert!(!is_internal("S/.hidden"));
         assert!(under("a/b", "a"));
         assert!(!under("ab", "a"));

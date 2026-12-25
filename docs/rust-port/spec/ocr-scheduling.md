@@ -970,6 +970,8 @@ submit**, so a rename only affects later submits.
    one recorded at claim/restamp, or file gone; no recorded stamp ⇒ only existence
    matters, `watcher.py:2236-2243`) → audit rejection `_DISCARDED`, rmtree,
    `release_ocr_job(reason=_DISCARDED, retry_this_scan=True)`.
+   **0.8:** checked again before step 3's move, under the write locks of the
+   archive and of the sidecar. Both are held until the file is in place.
 3. Read sidecar facts (provenance) **before** normalising; compute destination;
    `error = install_session_sidecar(...)` (`processor.py:1861-1886`):
    - not valid JSON (gz-aware) → "the <row> sidecar it wrote is not readable

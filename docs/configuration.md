@@ -276,6 +276,92 @@ All the numbers must be above 0. Passwords and tokens are never kept in
 `storage.library` keys are set in the file or with
 `mokuro-bunko config set storage.library.<key> <value>`.
 
+#### Folders Bunko may not write to
+
+Bunko's account should be able to write to the whole library. On WebDAV and OneDrive,
+one folder that refuses it does not stop the rest: what Bunko made for that folder waits
+on this machine and is tried again at least every five minutes. After three refusals the
+storage status says how many files wait and names the first one, with the storage's last
+answer. Tries made while the storage is offline do not count toward the three. If the
+account cannot write to the library at all, new OCR work waits (the queue says
+`storage-not-writable`). Known limits:
+
+- `catalog.json`, the list of all series, stays as it is until the folder takes writes,
+  also for series in other folders. The folder's own `series.json` does too.
+- The waiting files count toward `outbox_hold_mb`. A few hundred of them can keep newer
+  results for other folders waiting for a long time.
+- A new OCR result that must replace an outdated sidecar there does not wait: it is thrown
+  away, and Bunko reads the volume again after a pause that grows to an hour, then six
+  hours, a day and a week. Once the folder takes writes, **Retry failed volumes** in the
+  admin panel starts these volumes at once.
+- A merge of two spellings of one series that needs a change in such a folder waits, and
+  the merges after it wait too. Until the folder takes writes, neither spelling takes
+  uploads or OCR, also where one of the two can be written to. The storage status shows
+  that merge as "in progress" under **Recent merges**; its list of problems does not name
+  it.
+- If the account may not even list the folder, Bunko cannot follow changes in the library:
+  the status says the storage cannot be reached, and new OCR work waits. On WebDAV, the
+  log says which folder it is.
+
+Give the account write access, or move the folder out of the library.
+
+#### Names Bunko shows another way
+
+A cloud library or a library folder can hold names that no path can. Bunko lists these
+files too and shows such a name with a mark, a `␛` and what it stands for. The storage
+keeps its own name, and what Bunko puts beside the file gets the real name as well.
+
+| In the storage | In Bunko |
+|---|---|
+| `Ranma 1/2` (Google Drive, MEGA) | `Ranma 1␛／2` |
+| `Fate\Zero` | `Fate␛＼Zero` |
+| `X: 1` (one letter and a `:` at the start, also after dots) | `X␛： 1` |
+| a control character, or a byte that is not UTF-8 | `␛` and three digits, such as `Icon␛013` |
+| `␛` | `␛␛` |
+
+Any other name is shown as it is, `Re:Zero 1` too.
+
+- Mokuro Reader connected to the storage itself shows the name the storage has. If it
+  differs from the one in this table, the reader takes them for two titles.
+- A client that makes a new file or folder over WebDAV gives the name as Bunko shows it:
+  `X␛： 1`, not `X: 1`, which is refused (400).
+- A new file with a `:`, a `\`, a control character or a byte that is not UTF-8 in its name
+  needs a storage that takes it. A WebDAV server is asked once, with five small files in a
+  folder of Bunko's own, and may take some of the four and not the others; OneDrive and a
+  library folder on Windows take none of them. If the
+  storage does not take the name, a volume of that name can be read, moved and deleted, but
+  gets no cover, and its OCR result cannot be saved: the OCR of the volume fails with that
+  reason. It is tried again after pauses that grow to a week, or when you choose **Retry
+  failed volumes** in the admin panel. A name the storage takes, given to the volume there,
+  settles it.
+- On Windows, a library folder can hold names that end in a dot or a space, or that Windows
+  keeps for devices (`CON`), when another system made them. Bunko does not list these.
+- On WebDAV and in a library folder, Bunko does not list a name with a `\` beside a part of
+  only dots or spaces, such as `x\..\y.cbz`: some systems read it as the way to another file.
+
+#### Folders that hold something Bunko cannot list
+
+A folder can hold something no listing shows: a file the storage reports an error for, a
+link in a library folder, a file on MEGA that does not decrypt, one of the names above that
+Bunko does not list. Bunko does not remove such a folder as if it were empty.
+
+- After a merge of two spellings of a series (`Fate` and `fate`), or of two folders of one
+  name, the emptied folder is removed. If it still holds something like this, it stays in
+  its place under the name `fate (not merged)`. Look at it where the library is stored, move
+  what you want to keep into the series, and delete the folder there.
+- If the storage does not let Bunko rename the folder, both spellings stay, and the storage
+  status names the folder and the reason. Until one of them is gone, neither takes uploads or
+  OCR.
+- If the storage does not say what is in one of the two folders, they are not merged, and
+  after a while the storage status says so. The merge follows by itself once it does.
+- Deleting a folder that looks empty but is not, or on a WebDAV server any series with such a
+  file in it, is refused (409), and nothing is removed. Delete it where the library is stored.
+  The same goes for "Keep this copy" and "Keep that copy" between two folders.
+- On a WebDAV server the delete is also refused for a file that Bunko does not show yet. It
+  looks for it at once: delete the folder again when you have seen what is in it.
+- Leftovers go with the folder: a part of an upload of Bunko's own that is more than a day
+  old, and a browser's `.crswap` file after ten minutes.
+
 #### Signing in to Google Drive or OneDrive
 
 The setup wizard, the admin panel's Library overview and
@@ -372,6 +458,10 @@ folders may be chosen depends on who chooses:
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a
   cloud folder that disappears is.
+- **An empty folder** where the library was counts as missing too: that is what the
+  folder a share belongs on looks like while the share is not mounted. The library is
+  offline until its files are back. If you emptied the folder on purpose, hidden files
+  included, put any file into it, or disconnect the library.
 - **Names**: the library's paths are case-insensitive and case-preserving on every
   host, as on Windows. On Windows, Bunko cannot write a name Windows refuses
   (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): that write shows as failed in

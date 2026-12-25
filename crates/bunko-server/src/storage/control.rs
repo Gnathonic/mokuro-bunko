@@ -53,6 +53,8 @@ pub struct StorageControl {
     busy: Mutex<()>,
     /// Physical correction files nobody owns, from the startup sweep (D27).
     unowned_corrections: AtomicUsize,
+    /// The notices about OCR files Bunko cannot use, from the last look at them.
+    ocr_files: Mutex<Vec<Value>>,
     /// The folder field's looks: one at a time per client.
     pub looks: super::folder_look::OneLook,
 }
@@ -96,6 +98,7 @@ impl StorageControl {
             restart_pending: AtomicBool::new(false),
             busy: Mutex::new(()),
             unowned_corrections: AtomicUsize::new(0),
+            ocr_files: Mutex::default(),
             looks: Default::default(),
         });
         // "Use this account's library instead": the old store's Disconnect, drained.
@@ -188,10 +191,9 @@ impl StorageControl {
             }),
         };
         let lib = &config.storage.library;
-        if let Some(p) = self.unowned_problem(lib)
-            && let Some(problems) = v["problems"].as_array_mut()
-        {
-            problems.push(p);
+        if let Some(problems) = v["problems"].as_array_mut() {
+            problems.extend(self.ocr_files.lock().iter().cloned());
+            problems.extend(self.unowned_problem(lib));
         }
         v["connect"] = self.connector.status().as_json();
         v["restart_pending"] = json!(self.restart_pending());
@@ -206,6 +208,11 @@ impl StorageControl {
     /// The startup sweep's count of physical correction files nobody owns (D27).
     pub fn set_unowned_corrections(&self, n: usize) {
         self.unowned_corrections.store(n, Ordering::SeqCst);
+    }
+
+    /// The notices of a look at the OCR files (`crate::ocr::unusable`).
+    pub fn set_ocr_files(&self, problems: Vec<Value>) {
+        *self.ocr_files.lock() = problems;
     }
 
     /// The `unowned-corrections` problem: physical correction files nobody sees. In a
@@ -349,7 +356,7 @@ impl StorageControl {
             return Ok(0);
         };
         let creds = CredentialStore::open(&self.cloud_dir).map_err(|e| e.to_string())?;
-        // An unreachable WebDAV server can have a saved sign-in but no mount.
+        // A library that could not be opened can have a saved sign-in but no mount.
         let mut id = active.map(str::to_owned);
         if id.is_none() {
             for key in creds.store_ids().map_err(|e| e.to_string())? {
@@ -614,9 +621,19 @@ fn hhmm(t: std::time::SystemTime) -> String {
     format!("{:02}:{:02} UTC", t.hour(), t.minute())
 }
 
+/// A storage's answer as one line of a hint: the page keeps line breaks, and an answer can be
+/// a whole page of HTML or JSON.
+fn one_line(answer: &str) -> String {
+    answer.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A waiting write that failed this often while the library answered is a problem to show.
+const REFUSED_AFTER: u32 = 3;
+
 /// The store's `problems[]` (§11): kinds `storage-auth`, `storage-offline`,
 /// `storage-throttled`, `storage-full`, `storage-transfer-quota`, `storage-conflict`,
-/// `storage-lease`. Each `{kind, severity, text, hint}`.
+/// `storage-lease`, `storage-not-writable`, `storage-refused`. Each
+/// `{kind, severity, text, hint}`.
 pub fn storage_problems(
     h: &StoreHandle,
     health: &Health,
@@ -674,14 +691,18 @@ pub fn storage_problems(
             "warn",
             "The library folder cannot be reached: Bunko keeps retrying".into(),
             Some(format!(
-                "Is the drive or network share connected? Bunko looks at {path}."
+                "Is the drive or network share connected? Bunko looks at {path}. If you \
+                 emptied that folder on purpose, put any file into it."
             )),
         ),
         Health::Offline => push(
             "storage-offline",
             "warn",
             format!("{name} cannot be reached: Bunko keeps retrying"),
-            None,
+            h.store
+                .as_ref()
+                .and_then(|s| s.feed_failing())
+                .map(|e| format!("The last try: {}", one_line(&e))),
         ),
         Health::Degraded { retry_at } => push(
             "storage-throttled",
@@ -731,6 +752,56 @@ pub fn storage_problems(
             Some("Check the folder, then apply the removals in Storage.".into()),
         ),
         _ => {}
+    }
+    // The library answers, and still something of Bunko's cannot go on.
+    let answers = matches!(
+        health,
+        Health::Online | Health::Syncing { .. } | Health::Suspect
+    );
+    if let Some(store) = h.store.as_ref().filter(|_| answers) {
+        if let Some(error) = store.claim_refused() {
+            push(
+                "storage-not-writable",
+                "fail",
+                "Bunko cannot write to this library: new OCR work waits".into(),
+                Some(format!(
+                    "Bunko keeps trying. If this stays, its account needs write access to the library folder. The last answer: {}",
+                    one_line(&error)
+                )),
+            );
+        }
+        if let Some(error) = store.claim_unread() {
+            push(
+                "storage-offline",
+                "warn",
+                "Bunko could not check whether another Bunko uses this library: new OCR work waits"
+                    .into(),
+                Some(format!(
+                    "Bunko tries again by itself. The last answer: {}",
+                    one_line(&error)
+                )),
+            );
+        }
+        let refused: Vec<_> = store
+            .outbox()
+            .into_iter()
+            .filter(|o| matches!(o.state, "PREFLIGHT" | "UPLOADING") && o.attempts >= REFUSED_AFTER)
+            .collect();
+        if let Some(first) = refused.first() {
+            push(
+                "storage-refused",
+                "warn",
+                format!(
+                    "The library does not take {} of Bunko's files ({}): they wait and are tried again",
+                    refused.len(),
+                    first.dest
+                ),
+                Some(format!(
+                    "Bunko's account needs write access to the folder, and the storage needs room. The last answer: {}",
+                    one_line(first.last_error.as_deref().unwrap_or("none"))
+                )),
+            );
+        }
     }
     // The disk under Bunko's own data (its caches, index and outbox), not the
     // provider's storage.

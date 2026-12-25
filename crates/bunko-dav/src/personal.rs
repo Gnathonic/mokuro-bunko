@@ -1,7 +1,7 @@
 //! Personal correction layers (D27): `<Vol>.edit[-n].mokuro` is one account's own.
 //!
-//! A library path whose name reads as a personal layer (exact id, sidecar names rule
-//! v1) and is no listed archive's primary resolves per caller: the cloud-root owner's
+//! A library path whose name reads as a personal layer (its id folded, sidecar names rule
+//! 2) and is no listed archive's primary resolves per caller: the cloud-root owner's
 //! is the physical file beside the archive (a cloud-direct reader shares it), any other
 //! account's is its overlay `users/<u>/edits/<library rel>`. Nobody sees another
 //! account's copy, anonymous sees none. A listing shows one only beside its `.cbz`.
@@ -10,11 +10,18 @@
 //! or merges takes every account's overlays along, a collision moving in as the next
 //! free `edit-<n>`; a deleted archive or folder takes them with it. An archive renamed
 //! over DAV also takes the cloud-root owner's physical correction along.
+//!
+//! An overlay's folders and file are named after the library's, and on Windows a name
+//! the disk does not take is written another way ([`bunko_core::local_names`]). Every
+//! name read from `users/` is turned back into the library's before it is compared.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use bunko_core::local_names::{library_name, local_name};
 use bunko_core::reader_tree;
+use bunko_core::sidecar_names::legacy::{Reading, Released, released_reading};
 use bunko_core::sidecar_names::{self, LayerClass, SidecarClass};
 use bunko_store::fs;
 
@@ -27,10 +34,50 @@ pub const EDITS_DIR: &str = "edits";
 /// A correction (or curated) layer PUT is at most this big.
 pub const MAX_LAYER_BYTES: u64 = 32 << 20;
 
-/// `(stem, id, gz)` when `name` reads as a personal layer, listing-free.
-pub(crate) fn personal_name(name: &str) -> Option<(&str, &str, bool)> {
+/// `(stem, id, gz)` when `name` reads as a personal layer, listing-free; the id folded
+/// (rule 2: `V.EDIT.mokuro` is layer `edit`).
+pub(crate) fn personal_name(name: &str) -> Option<(&str, Cow<'_, str>, bool)> {
     sidecar_names::split_layer(name)
         .filter(|(_, id, _)| sidecar_names::layer_class(id) == LayerClass::Personal)
+}
+
+/// The name a new layer file `name` of a library folder listing `names` is given
+/// (sidecar names rule 2, R9): `<listed archive stem>.<folded id>.mokuro[.gz]`, so
+/// `V.EDIT.mokuro` and `V.ed\u{200B}it.mokuro` are written as `V.edit.mokuro` (the
+/// archive's own stem when one is listed, else the name's): the one spelling released
+/// Mokuro Readers pair with the volume too, whatever else the folder lists.
+pub(crate) fn canonical_name<'a>(name: &'a str, names: &[String]) -> Cow<'a, str> {
+    let Some((raw_stem, id, gz)) = sidecar_names::split_layer(name) else {
+        return Cow::Borrowed(name);
+    };
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let stem = sidecar_names::Folder::new(&refs)
+        .display_archive(name)
+        .and_then(sidecar_names::cbz_stem)
+        .unwrap_or(raw_stem);
+    let written = format!("{stem}.{id}.mokuro{}", if gz { ".gz" } else { "" });
+    if written == name {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(written)
+    }
+}
+
+/// Does the folder listing `names` list `name` in some spelling?
+fn lists(names: &[String], name: &str) -> bool {
+    let folded = crate::fold_name(name);
+    names.iter().any(|n| crate::fold_name(n) == folded)
+}
+
+/// The spelling of the cloud-root owner's physical correction `name` in a library folder
+/// listing `names`: a listed one keeps its own (the request path has it already,
+/// [`crate::path_case`]), a new one takes its [`canonical_name`].
+pub(crate) fn physical_name<'a>(name: &'a str, names: &[String]) -> Cow<'a, str> {
+    if lists(names, name) {
+        Cow::Borrowed(name)
+    } else {
+        canonical_name(name, names)
+    }
 }
 
 /// The names of a library folder's FILES (through the store: an index read on a cloud
@@ -45,6 +92,21 @@ pub(crate) fn names_in(dir: &Path) -> Vec<String> {
         .filter(|e| !e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| !paths::is_staging_name(n))
+        .collect()
+}
+
+/// The entries of a folder under `users/<u>/edits`: the library's name of each, and its
+/// own name on this disk. Blocking.
+pub(crate) fn overlay_entries(dir: &Path) -> Vec<(String, fs::DirEntry)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let name = library_name(&e.file_name().to_string_lossy()).into_owned();
+            (name, e)
+        })
         .collect()
 }
 
@@ -96,14 +158,16 @@ pub(crate) fn overlay_spells_otherwise(
         return false;
     };
     let folded = crate::fold_name(name);
-    names_in(&dir)
-        .iter()
-        .any(|n| n != name && crate::fold_name(n) == folded)
+    names_in(&dir).iter().any(|n| {
+        let n = library_name(n);
+        n != name && crate::fold_name(&n) == folded
+    })
 }
 
 /// `rel` (a library rel, each segment the library's listed spelling of the entry, or
 /// of one gone) below the overlay base `base`, every segment that names an existing
-/// overlay entry in its listed spelling (any case). An overlay folder spelled otherwise
+/// overlay entry in its listed spelling (any case), as it is on this disk, and every
+/// other one under its [`local_name`]. An overlay folder spelled otherwise
 /// than the segment that the library lists, beside the segment, as a folder of its own
 /// belongs to that folder and is never taken: on a case-sensitive disk holding both
 /// `Kingdom/` and `kingdom/`, `edits/kingdom/` stays `kingdom/`'s whatever happens to
@@ -116,36 +180,32 @@ pub(crate) fn overlay_spells_otherwise(
 /// there for the segment's entry until the shadowed folder is merged (or gone, when
 /// its overlay folder becomes the name's).
 fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
-    let mut parts: Vec<String> = rel.split('/').map(str::to_string).collect();
-    if parts.iter().any(|p| p == "." || p == "..") {
+    if rel.split('/').any(|p| p == "." || p == "..") {
         return Some(rel.to_string());
     }
+    let mut parts: Vec<String> = rel.split('/').map(|p| local_name(p).into_owned()).collect();
     let mut library_dir = Some(library.to_path_buf());
     let mut overlay_dir = base.to_path_buf();
     let last = parts.iter().rposition(|p| !p.is_empty());
-    for (index, part) in parts.iter_mut().enumerate() {
-        let segment = part.clone();
+    for ((index, part), segment) in parts.iter_mut().enumerate().zip(rel.split('/')) {
         if segment.is_empty() {
             continue;
         }
         // Scan the overlay folder first: when it does not exist or has no case-variant
         // match (the overwhelming majority of requests), skip listing `library_dir`.
-        let folded = crate::fold_name(&segment);
-        let alike: Vec<String> = fs::read_dir(&overlay_dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|n| *n == segment || crate::fold_name(n) == folded)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let folded = crate::fold_name(segment);
+        // The library's name of each, and its name on this disk.
+        let alike: Vec<(String, String)> = overlay_entries(&overlay_dir)
+            .into_iter()
+            .filter(|(n, _)| n == segment || crate::fold_name(n) == folded)
+            .filter_map(|(n, e)| Some((n, e.file_name().into_string().ok()?)))
+            .collect();
         if alike.is_empty() {
             break;
         }
         // Only scan the library folder when an overlay entry has a different spelling
         // than `segment` (exact matches are always ours).
-        let listed_here: Vec<String> = if alike.iter().any(|n| *n != segment) {
+        let listed_here: Vec<String> = if alike.iter().any(|(n, _)| n != segment) {
             library_dir
                 .as_deref()
                 .and_then(|d| fs::read_dir(d).ok())
@@ -160,30 +220,27 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
         } else {
             Vec::new()
         };
-        // The correction file itself: an overlay spelled otherwise that rule v1 gives
+        // The correction file itself: an overlay spelled otherwise that rule 2 gives
         // to another archive of the library folder (a hidden case variant's own
         // correction, named by its exact stem) is that archive's, never this one's.
         let others_file = |n: &String| {
             Some(index) == last
-                && personal_name(&segment).is_some()
+                && personal_name(segment).is_some()
                 && library_dir
                     .as_deref()
-                    .is_some_and(|d| owned_by_another(d, &segment, n))
+                    .is_some_and(|d| owned_by_another(d, segment, n))
         };
-        let (mut ours, theirs): (Vec<String>, Vec<String>) = alike
+        let (mut ours, theirs): (Vec<_>, Vec<_>) = alike
             .into_iter()
-            .partition(|n| *n == segment || (!listed_here.contains(n) && !others_file(n)));
+            .partition(|(n, _)| n == segment || (!listed_here.contains(n) && !others_file(n)));
         if ours.is_empty() && !theirs.is_empty() {
             return None;
         }
         ours.sort();
-        let chosen = if ours.contains(&segment) {
-            Some(segment.clone())
-        } else {
-            ours.into_iter().next()
-        };
-        library_dir = library_dir.map(|d| d.join(&segment));
-        let Some(chosen) = chosen else {
+        let exact = ours.iter().position(|(n, _)| n == segment);
+        let chosen = ours.into_iter().nth(exact.unwrap_or(0));
+        library_dir = library_dir.map(|d| d.join(segment));
+        let Some((_, chosen)) = chosen else {
             break;
         };
         overlay_dir.push(&chosen);
@@ -192,7 +249,7 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Does rule v1, over the library folder `dir`'s files, give the overlay name `other` to
+/// Does rule 2, over the library folder `dir`'s files, give the overlay name `other` to
 /// an archive that `segment` (a correction name) is not the correction of? Then `other`
 /// is that archive's correction (`v.edit.mokuro` is the hidden `v.cbz`'s beside a
 /// reachable `V.cbz`), however alike the two names fold.
@@ -211,19 +268,45 @@ fn owned_by_another(dir: &Path, segment: &str, other: &str) -> bool {
 }
 
 /// A library file that is a personal correction.
+///
+/// Both paths are library-relative, the folder as resolved on disk. Its archive may be
+/// missing: such a correction is never listed nor written, but it is still the caller's.
 #[derive(Debug, Clone)]
 pub(crate) struct PersonalFile {
-    /// Library-relative, the folder as resolved on disk. Its archive may be missing:
-    /// such a correction is never listed nor written, but it is still the caller's.
+    /// The cloud-root owner's, a physical file of the folder ([`physical_name`]).
     pub rel: String,
+    /// Any other account's, below its `edits/` ([`canonical_name`]): a file made by hand
+    /// in the shared folder (`V.EDIT.mokuro`) never lends it its spelling. One the
+    /// overlay folder lists already keeps its own ([`overlay_path`]).
+    pub overlay: String,
 }
 
-/// What a PUT of `name` into the library folder `names` must pass (D27, plan §1
-/// "Overlay and curated PUT"): `None` for a file the rules do not cover.
-pub(crate) fn layer_put_rule(name: &str, names: &[String]) -> Option<Result<(), LayerRefusal>> {
+/// The listed file that is one name with the layer `name`, `name` itself not listed,
+/// when Mokuro Reader 1.11 and 1.12 pair it with no volume (`V.EDIT.mokuro`,
+/// `STRASSE.curated.mokuro` beside `Straße.cbz`): a client that asks for `name` does not
+/// see that file, and neither would anyone else on such a reader.
+fn unpaired_spelling<'n>(name: &str, names: &'n [String]) -> Option<&'n str> {
+    if names.iter().any(|n| n == name) {
+        return None;
+    }
+    let folded = crate::fold_name(name);
+    let listed = names.iter().find(|n| crate::fold_name(n) == folded)?;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    (released_reading(Released::Rule1, listed, &refs) == Reading::Orphan).then_some(listed)
+}
+
+/// What a PUT of `name` (as the client spelled it) into the library folder `names` must
+/// pass (D27, plan §1 "Overlay and curated PUT"): `None` for a file the rules do not
+/// cover. `owner`: the caller is the cloud-root owner, whose correction is a file of the
+/// folder itself, as the curated layer is everyone's.
+pub(crate) fn layer_put_rule(
+    name: &str,
+    names: &[String],
+    owner: bool,
+) -> Option<Result<(), LayerRefusal>> {
     let (_, id, gz) = sidecar_names::split_layer(name)?;
     if !matches!(
-        sidecar_names::layer_class(id),
+        sidecar_names::layer_class(&id),
         LayerClass::Personal | LayerClass::Curated
     ) {
         return None;
@@ -233,17 +316,34 @@ pub(crate) fn layer_put_rule(name: &str, names: &[String]) -> Option<Result<(), 
         // A dotted volume's own primary (rule 4).
         SidecarClass::Primary { .. } => return None,
         _ if gz => Err(LayerRefusal::Gzip),
-        // Stored as written: one spelling per account and volume (critique C18).
-        _ if !name.ends_with(".mokuro") => Err(LayerRefusal::NoVolume),
-        SidecarClass::Layer { .. } => Ok(()),
+        // A new one has the plain suffix (critique C18).
+        _ if !name.ends_with(".mokuro") && !names.iter().any(|n| n == name) => {
+            Err(LayerRefusal::NoVolume)
+        }
+        SidecarClass::Layer { id, .. } => {
+            let shared = owner || sidecar_names::layer_class(&id) == LayerClass::Curated;
+            match unpaired_spelling(name, names).filter(|_| shared) {
+                Some(listed) => Err(LayerRefusal::Respell {
+                    listed: listed.to_string(),
+                    to: canonical_name(name, names).into_owned(),
+                }),
+                None => Ok(()),
+            }
+        }
         SidecarClass::Orphan => Err(LayerRefusal::NoVolume),
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LayerRefusal {
     Gzip,
     NoVolume,
+    /// The shared folder lists the file as `listed`, which the client does not see as
+    /// this layer: to be renamed to `to` first ([`unpaired_spelling`]).
+    Respell {
+        listed: String,
+        to: String,
+    },
 }
 
 /// Is this body a correction layer: a JSON object with a `pages` array and no
@@ -346,13 +446,44 @@ impl PersonalOverlays {
         Some((folder, sidecar_names::cbz_stem(name)?))
     }
 
-    /// The overlays in `dir` that belong to the archive `cbz_name` of the library
-    /// folder `folder_rel`, as rule v1 sweeps them: an exact stem, or a folded one when
-    /// no other archive there has that spelling.
-    fn owned(&self, dir: &Path, folder_rel: &str, cbz_name: &str) -> Vec<(String, String)> {
-        let overlays: Vec<String> = names_in(dir)
+    /// Is the folder `dir` one of overlays, whose names are [`local_name`]s? (Else it is
+    /// the library's.)
+    fn is_overlay(&self, dir: &Path) -> bool {
+        dir.starts_with(&self.users)
+    }
+
+    /// The entry of the folder `dir` that is `name` (a library name) in any spelling, by
+    /// its name on this disk.
+    fn entry_named(&self, dir: &Path, name: &str) -> Option<String> {
+        if !self.is_overlay(dir) {
+            return crate::path_case::on_disk_name(dir, name, false);
+        }
+        crate::path_case::on_disk_name(dir, &local_name(name), false).or_else(|| {
+            // Two spellings of one name may be written unlike each other.
+            let folded = crate::fold_name(name);
+            overlay_entries(dir)
+                .into_iter()
+                .find(|(n, _)| crate::fold_name(n) == folded)
+                .and_then(|(_, e)| e.file_name().into_string().ok())
+        })
+    }
+
+    /// The files in `dir` (of overlays, or of the library) that are corrections of the
+    /// archive `cbz_name` of the library folder `folder_rel`, as rule 2 sweeps them: an
+    /// exact stem, or a folded one when no other archive there has that spelling. Each
+    /// is its path and its layer id.
+    fn owned(&self, dir: &Path, folder_rel: &str, cbz_name: &str) -> Vec<(PathBuf, String)> {
+        let listed = names_in(dir).into_iter();
+        let files: Vec<(String, PathBuf)> = if self.is_overlay(dir) {
+            listed
+                .map(|n| (library_name(&n).into_owned(), dir.join(n)))
+                .collect()
+        } else {
+            listed.map(|n| (n.clone(), dir.join(n))).collect()
+        };
+        let overlays: Vec<(String, PathBuf)> = files
             .into_iter()
-            .filter(|n| personal_name(n).is_some())
+            .filter(|(n, _)| personal_name(n).is_some())
             .collect();
         if overlays.is_empty() {
             return Vec::new();
@@ -363,25 +494,24 @@ impl PersonalOverlays {
             .filter(|n| {
                 sidecar_names::ARCHIVE_EXTENSIONS
                     .iter()
-                    .any(|e| sidecar_names::strip_suffix_ci(n, e).is_some())
+                    .any(|e| sidecar_names::strip_suffix_folded(n, e).is_some())
             })
             .collect();
         // The archive itself may already have gone (a delete) or moved (a rename).
         if !names.iter().any(|n| n == cbz_name) {
             names.push(cbz_name.to_string());
         }
-        names.extend(overlays.iter().cloned());
+        names.extend(overlays.iter().map(|(n, _)| n.clone()));
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let listing = sidecar_names::Folder::new(&refs);
         listing
             .volume_files(cbz_name)
             .into_iter()
             .filter_map(|(name, file)| match file {
-                sidecar_names::VolumeFile::Layer { id, .. }
-                    if overlays.iter().any(|o| o == name) =>
-                {
-                    Some((name.to_string(), id.to_string()))
-                }
+                sidecar_names::VolumeFile::Layer { id, .. } => overlays
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, path)| (path.clone(), id.to_string())),
                 _ => None,
             })
             .collect()
@@ -400,21 +530,23 @@ impl PersonalOverlays {
                 1 => id.to_string(),
                 n => format!("edit-{n}"),
             };
-            let dest = to_dir.join(format!("{stem}.{id}.mokuro"));
+            let name = format!("{stem}.{id}.mokuro");
+            let dest = if self.is_overlay(to_dir) {
+                to_dir.join(&*local_name(&name))
+            } else {
+                to_dir.join(&name)
+            };
             // Already there: the same file under the same name.
             if dest.file_name() == from.file_name() && crate::path_case::same_file(from, &dest) {
                 return Some(from.to_path_buf());
             }
             // Free in every spelling, or taken only by the source itself (a case-only
             // rename, which `fs::rename` carries out on every host).
-            let free = |dest: &Path| {
-                let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                match crate::path_case::on_disk_name(to_dir, name, false) {
-                    None => true,
-                    Some(listed) => crate::path_case::same_file(from, &to_dir.join(listed)),
-                }
+            let free = || match self.entry_named(to_dir, &name) {
+                None => true,
+                Some(listed) => crate::path_case::same_file(from, &to_dir.join(listed)),
             };
-            if !free(&dest) {
+            if !free() {
                 continue;
             }
             let Some(_guard) = self.locks.try_lock_all(&[from, &dest]) else {
@@ -425,7 +557,7 @@ impl PersonalOverlays {
                 return None;
             };
             // Taken meanwhile (a PUT that held its lock): the next one.
-            if !free(&dest) {
+            if !free() {
                 continue;
             }
             return match fs::rename(from, &dest) {
@@ -443,7 +575,7 @@ impl PersonalOverlays {
     /// layer and are no listed archive's primary (rule 4). On a library on this disk,
     /// and in a cloud library with no progress user, nobody sees them. Nothing a
     /// case-variant group freezes is among them ([`bunko_core::fold_groups`]: a member,
-    /// the winner included, a file rule v1 gives an archive of the group, anything
+    /// the winner included, a file rule 2 gives an archive of the group, anything
     /// inside a member folder): adopting one would move it out of the group. Blocking
     /// (an index walk on a cloud library).
     pub fn physical_corrections(&self) -> Vec<String> {
@@ -504,7 +636,8 @@ impl PersonalOverlays {
             return false;
         }
         let (folder, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        let Some((stem, id, false)) = personal_name(name) else {
+        let name = canonical_name(name, &names_in(&self.library.join(folder)));
+        let Some((stem, id, false)) = personal_name(&name) else {
             return false;
         };
         let Some(base) = edits_base(&self.users, username) else {
@@ -518,7 +651,7 @@ impl PersonalOverlays {
                 None => return false,
             }
         };
-        self.move_one(&self.library.join(rel), &to_dir, stem, id)
+        self.move_one(&self.library.join(rel), &to_dir, stem, &id)
             .is_some()
     }
 
@@ -549,8 +682,8 @@ impl PersonalOverlays {
                 continue;
             };
             let to_dir = base.join(&to_rel);
-            for (name, id) in &owned {
-                self.move_one(&dir.join(name), &to_dir, new_stem, id);
+            for (path, id) in &owned {
+                self.move_one(path, &to_dir, new_stem, id);
             }
             if !old_folder.is_empty() && dir != to_dir {
                 self.drop_if_empty(&dir);
@@ -561,10 +694,10 @@ impl PersonalOverlays {
         }
     }
 
-    /// Rename the overlay folders of `have` (below `base`, listed spellings) whose
-    /// spelling differs from `want`'s only in case, segment by segment, to `want`'s
-    /// spelling. A distinct folder already spelled that way (a case-sensitive disk)
-    /// takes the other's overlays instead ([`Self::merge_dir`]).
+    /// Rename the overlay folders of `have` (below `base`, as listed on this disk) whose
+    /// spelling differs from that of `want` (a library rel) only in case, segment by
+    /// segment, to `want`'s spelling. A distinct folder already spelled that way (a
+    /// case-sensitive disk) takes the other's overlays instead ([`Self::merge_dir`]).
     fn respell(&self, base: &Path, have: &str, want: &str) {
         let have: Vec<&str> = have.split('/').filter(|s| !s.is_empty()).collect();
         let want: Vec<&str> = want.split('/').filter(|s| !s.is_empty()).collect();
@@ -573,8 +706,14 @@ impl PersonalOverlays {
         }
         let mut parent = base.to_path_buf();
         for (h, w) in have.iter().zip(&want) {
-            if h != w && crate::fold_name(h) == crate::fold_name(w) {
-                let (from, to) = (parent.join(h), parent.join(w));
+            let name = library_name(h);
+            if name == *w {
+                parent.push(h);
+                continue;
+            }
+            let to = parent.join(&*local_name(w));
+            if crate::fold_name(&name) == crate::fold_name(w) {
+                let from = parent.join(h);
                 if fs::exists(&to) && !crate::path_case::same_file(&from, &to) {
                     self.merge_dir(&from, &to);
                 } else {
@@ -594,7 +733,7 @@ impl PersonalOverlays {
                     }
                 }
             }
-            parent.push(w);
+            parent = to;
         }
     }
 
@@ -613,13 +752,8 @@ impl PersonalOverlays {
             return;
         };
         let dir = self.library.join(old_folder);
-        for (name, id) in self.owned(&dir, old_folder, paths::uri_name(old)) {
-            self.move_one(
-                &dir.join(&name),
-                &self.library.join(new_folder),
-                new_stem,
-                &id,
-            );
+        for (path, id) in self.owned(&dir, old_folder, paths::uri_name(old)) {
+            self.move_one(&path, &self.library.join(new_folder), new_stem, &id);
         }
     }
 
@@ -643,11 +777,10 @@ impl PersonalOverlays {
             };
             let dir = base.join(rel);
             let owned = self.owned(&dir, folder, &name);
-            for (file, _) in &owned {
-                let path = dir.join(file);
-                match self.locks.try_lock(&path) {
+            for (path, _) in &owned {
+                match self.locks.try_lock(path) {
                     Some(_guard) => {
-                        let _ = fs::remove_file(&path);
+                        let _ = fs::remove_file(path);
                     }
                     None => tracing::warn!(
                         "[DAV] a correction is being written: {} is kept",
@@ -684,20 +817,20 @@ impl PersonalOverlays {
                 continue;
             };
             let to_parent = base.join(to_parent);
+            let renamed = to_parent.join(&*local_name(new_name));
             let to = match resolve_existing(&self.library, &base, new) {
                 Some(to_rel) if !crate::path_case::same_file(&from, &base.join(&to_rel)) => {
                     base.join(to_rel)
                 }
-                Some(_) => to_parent.join(new_name),
+                Some(_) => renamed,
                 // Only the source's own folder holds the new name in another spelling
                 // (a case fix, or a case merge whose losing folder is gone): renamed.
                 None if from.parent() == Some(to_parent.as_path())
-                    && from
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| crate::fold_name(n) == crate::fold_name(new_name)) =>
+                    && from.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        crate::fold_name(&library_name(n)) == crate::fold_name(new_name)
+                    }) =>
                 {
-                    to_parent.join(new_name)
+                    renamed
                 }
                 None => continue,
             };
@@ -726,19 +859,15 @@ impl PersonalOverlays {
     /// Move every overlay below `from` into the same place below `to`, then drop the
     /// emptied folders.
     fn merge_dir(&self, from: &Path, to: &Path) {
-        let Ok(entries) = fs::read_dir(from) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let (path, name) = (
-                entry.path(),
-                entry.file_name().to_string_lossy().into_owned(),
-            );
+        for (name, entry) in overlay_entries(from) {
+            let path = entry.path();
             if fs::is_dir(&path) {
-                let into = crate::path_case::on_disk_name(to, &name, false).unwrap_or(name);
+                let into = self
+                    .entry_named(to, &name)
+                    .unwrap_or_else(|| local_name(&name).into_owned());
                 self.merge_dir(&path, &to.join(into));
             } else if let Some((stem, id, _)) = personal_name(&name) {
-                self.move_one(&path, to, stem, id);
+                self.move_one(&path, to, stem, &id);
             }
         }
         let _ = fs::remove_dir(from);
@@ -791,6 +920,64 @@ mod tests {
         ] {
             assert!(!is_layer_body(bad), "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    /// Names no Windows disk takes, on the disk this runs on: a correction is written,
+    /// found, moved with its volume and its folder, and dropped with them.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn overlays_of_names_windows_refuses() {
+        bunko_core::local_names::use_windows_rules();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (library, users) = (base.join("library"), base.join("users"));
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&users).unwrap();
+        let at = |rel: &str| overlay_path(&library, &users, "alice", rel).unwrap();
+        for name in ["Re:Zero 1", "Who?", "NUL"] {
+            let path = at(&format!("CON/{name}.edit.mokuro"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, name).unwrap();
+        }
+        let edits = edits_base(&users, "alice").unwrap();
+        let listed = |folder: &str| {
+            let mut names = names_in(&edits.join(folder));
+            names.sort();
+            names
+        };
+        assert_eq!(
+            listed("␛067ON"),
+            [
+                "Re␛058Zero 1.edit.mokuro",
+                "Who␛063.edit.mokuro",
+                "␛078UL.edit.mokuro"
+            ]
+        );
+        let overlays = PersonalOverlays::new(library.clone(), users.clone(), PathWriteLocks::new());
+        overlays.rename_volume("CON/NUL.cbz", "CON/a|b*.cbz");
+        overlays.rename_volume("CON/Who?.cbz", "What? /Aux.cbz");
+        overlays.rename_prefix("CON", "con");
+        let read = |rel: &str| std::fs::read_to_string(at(rel)).unwrap();
+        assert_eq!(read("con/a|b*.edit.mokuro"), "NUL");
+        assert_eq!(read("con/Re:Zero 1.edit.mokuro"), "Re:Zero 1");
+        assert_eq!(read("What? /Aux.edit.mokuro"), "Who?");
+        assert!(edits.join("␛099on").is_dir() && !edits.join("␛067ON").exists());
+        // Merged into a folder that is there, then dropped: one volume, and the rest.
+        overlays.rename_prefix("con", "What? ");
+        assert_eq!(
+            listed("What␛063␛032"),
+            [
+                "Re␛058Zero 1.edit.mokuro",
+                "a␛124b␛042.edit.mokuro",
+                "␛065ux.edit.mokuro"
+            ]
+        );
+        assert!(!edits.join("␛099on").exists());
+        overlays.forget_volume("What? /Re:Zero 1.cbz");
+        assert_eq!(listed("What␛063␛032").len(), 2);
+        overlays.forget_prefix("What? ");
+        assert_eq!(listed(""), [""; 0]);
+        assert!(std::fs::read_dir(&edits).unwrap().next().is_none());
     }
 
     /// The startup walk never descends a symlinked folder (like the index's scan): a
@@ -847,6 +1034,7 @@ mod tests {
     fn put_rules() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let here = names(&["V.cbz", "D.edit.cbz", "Z.zip"]);
+        let layer_put_rule = |name, names: &[String]| super::layer_put_rule(name, names, false);
         assert_eq!(layer_put_rule("V.edit.mokuro", &here), Some(Ok(())));
         assert_eq!(layer_put_rule("v.edit-3.mokuro", &here), Some(Ok(())));
         assert_eq!(layer_put_rule("V.curated.mokuro", &here), Some(Ok(())));
@@ -862,9 +1050,53 @@ mod tests {
             layer_put_rule("Z.edit.mokuro", &here),
             Some(Err(LayerRefusal::NoVolume))
         );
-        // Not a correction: a dotted volume's primary, another id, the exact-case rule.
+        // Not a correction: a dotted volume's primary, another id.
         assert_eq!(layer_put_rule("D.edit.mokuro", &here), None);
         assert_eq!(layer_put_rule("V.hayai.mokuro", &here), None);
-        assert_eq!(layer_put_rule("V.EDIT.mokuro", &here), None);
+        // Sidecar names rule 2 reads ids folded: `V.EDIT.mokuro` is the correction.
+        assert_eq!(layer_put_rule("V.EDIT.mokuro", &here), Some(Ok(())));
+    }
+
+    /// A layer the shared folder lists under a name Mokuro Reader 1.11 and 1.12 pair with
+    /// no volume is not written by a client that asks for another spelling: the curated
+    /// layer for everyone, a correction for the cloud-root owner alone. The listed
+    /// spelling, whatever its suffix, is.
+    #[test]
+    fn put_rule_beside_a_spelling_readers_do_not_pair() {
+        let here: Vec<String> = [
+            "Stra\u{df}e.cbz",
+            "STRASSE.curated.mokuro",
+            "V.cbz",
+            "V.EDIT.mokuro",
+            "v.curated.MOKURO",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let respell = |listed: &str, to: &str| {
+            Some(Err(LayerRefusal::Respell {
+                listed: listed.into(),
+                to: to.into(),
+            }))
+        };
+        for owner in [false, true] {
+            assert_eq!(
+                layer_put_rule("stra\u{df}e.curated.mokuro", &here, owner),
+                respell("STRASSE.curated.mokuro", "Stra\u{df}e.curated.mokuro")
+            );
+            for name in [
+                "STRASSE.curated.mokuro",
+                "V.curated.mokuro",
+                "v.curated.MOKURO",
+                "V.EDIT.mokuro",
+                "V.edit-2.mokuro",
+            ] {
+                assert_eq!(layer_put_rule(name, &here, owner), Some(Ok(())), "{name}");
+            }
+        }
+        assert_eq!(
+            layer_put_rule("V.edit.mokuro", &here, true),
+            respell("V.EDIT.mokuro", "V.edit.mokuro")
+        );
+        assert_eq!(layer_put_rule("V.edit.mokuro", &here, false), Some(Ok(())));
     }
 }

@@ -693,6 +693,176 @@ async fn corrections_are_the_owners_cloud_file_and_everyone_elses_overlay() {
     );
 }
 
+/// The owner's correction is moved or copied onto another one, under a name the cloud
+/// does not take for a new file: the answer is 400, and both stay. One that keeps its name
+/// in another folder is moved there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_keeps_its_place_when_the_cloud_refuses_another_its_name() {
+    let fake = library_fake();
+    for (rel, text) in [
+        ("Series/Who*.edit.mokuro", "first"),
+        ("Series/Who*.edit-2.mokuro", "second"),
+        ("Other/Who*.edit.mokuro", "third"),
+        ("Series/Vol 2.edit.mokuro", "fourth"),
+        ("Other/Vol 2.edit.mokuro", "fifth"),
+    ] {
+        fake.reader_put(&format!("{ROOT}/{rel}"), &correction(text));
+    }
+    fake.refuse_in_new_names("*");
+    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    let first = "/mokuro-reader/Series/Who%2A.edit.mokuro";
+    let second = "/mokuro-reader/Series/Who%2A.edit-2.mokuro";
+    let third = "/mokuro-reader/Other/Who%2A.edit.mokuro";
+    for method in ["MOVE", "COPY"] {
+        let headers = [("destination", second), ("overwrite", "T")];
+        let (status, body) = e.req(Some("owner"), method, first, &headers, b"").await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, 400, "{method}: {body}");
+        for (path, text) in [(first, "first"), (second, "second")] {
+            assert_eq!(
+                e.get("owner", path).await,
+                (200, correction(text)),
+                "{method} {path}"
+            );
+        }
+        let kept = cloud_bytes(&fake, "Series/Who*.edit-2.mokuro");
+        assert_eq!(kept, Some(correction("second")), "{method}");
+    }
+    let headers = [("destination", third), ("overwrite", "T")];
+    let (status, body) = e.req(Some("owner"), "MOVE", first, &headers, b"").await;
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(e.get("owner", third).await, (200, correction("first")));
+    assert_eq!(e.get("owner", first).await.0, 404);
+
+    // One that is gone from the cloud, and that the library shows still, replaces nothing.
+    let path = format!("{ROOT}/Series/Vol 2.edit.mokuro");
+    let _unread = fake.hold_page_with(&fake.node_at(&path).unwrap().pid);
+    fake.reader_delete(&path);
+    let onto = "/mokuro-reader/Other/Vol%202.edit.mokuro";
+    let headers = [("destination", onto), ("overwrite", "T")];
+    for method in ["MOVE", "COPY"] {
+        let from = "/mokuro-reader/Series/Vol%202.edit.mokuro";
+        let (status, body) = e.req(Some("owner"), method, from, &headers, b"").await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, 412, "{method}: {body}");
+        let kept = cloud_bytes(&fake, "Other/Vol 2.edit.mokuro");
+        assert_eq!(kept, Some(correction("fifth")), "{method}");
+    }
+}
+
+/// A volume in the cloud may have a name Windows does not take for a file. Another
+/// account's correction of it is kept on this disk under a name it does take, follows
+/// the volume, and is served and listed under the library's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_of_a_volume_windows_could_not_name() {
+    bunko_core::local_names::use_windows_rules();
+    let fake = library_fake();
+    fake.reader_put(&format!("{ROOT}/Wait.../Who?.cbz"), b"who");
+    fn quick(c: &mut bunko_remote::RemoteStoreConfig) {
+        tune(c);
+        c.quiet = Duration::from_millis(300);
+        c.poll_active = Duration::from_millis(100);
+        c.poll_idle = Duration::from_millis(100);
+    }
+    let e = env_tuned(LibraryBackend::GDrive, Some(fake.clone()), quick).await;
+    let edit = "/mokuro-reader/Wait.../Who%3F.edit.mokuro";
+    let (status, body) = e
+        .req(Some("other"), "PUT", edit, &[], &correction("who"))
+        .await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let overlay = |rel: &str| e.users(&format!("other/edits/{rel}"));
+    assert_eq!(
+        std::fs::read(overlay("Wait..␛046/Who␛063.edit.mokuro")).unwrap(),
+        correction("who")
+    );
+    assert_eq!(e.get("other", edit).await, (200, correction("who")));
+    for path in ["/mokuro-reader/Wait.../", "/mokuro-reader/"] {
+        let list = e.propfind("other", path, "infinity").await;
+        assert_eq!(list.matches("/Who%3F.edit.mokuro<").count(), 1, "{list}");
+    }
+
+    let store = e.services.storage.as_ref().unwrap().fake_store().unwrap();
+    fake.reader_rename(
+        &format!("{ROOT}/Wait.../Who?.cbz"),
+        &format!("{ROOT}/Wait.../Why?.cbz"),
+    );
+    store.feed().poll_now();
+    eventually("the correction follows the volume", || {
+        overlay("Wait..␛046/Why␛063.edit.mokuro").exists()
+    })
+    .await;
+    fake.reader_rename(&format!("{ROOT}/Wait..."), &format!("{ROOT}/What?"));
+    store.feed().poll_now();
+    eventually("the correction follows the folder", || {
+        overlay("What␛063/Why␛063.edit.mokuro").exists()
+    })
+    .await;
+    let edit = "/mokuro-reader/What%3F/Why%3F.edit.mokuro";
+    assert_eq!(e.get("other", edit).await, (200, correction("who")));
+}
+
+/// The same for a name with a `:` in it and one that is shown with a mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_of_a_volume_with_a_colon_or_a_mark() {
+    bunko_core::local_names::use_windows_rules();
+    let fake = library_fake();
+    let root = fake.node_at(ROOT).unwrap().pid;
+    fake.reader_put(&format!("{ROOT}/Re:Zero/Re:Zero 1.cbz"), b"rem");
+    let ranma = fake.reader_mkdir_in(&root, "Ranma 1/2");
+    fake.reader_put_in(&ranma.pid, "Ranma 1/2 v1.cbz", b"ranma");
+    fn quick(c: &mut bunko_remote::RemoteStoreConfig) {
+        tune(c);
+        c.quiet = Duration::from_millis(300);
+        c.poll_active = Duration::from_millis(100);
+        c.poll_idle = Duration::from_millis(100);
+    }
+    let e = env_tuned(LibraryBackend::GDrive, Some(fake.clone()), quick).await;
+    let mark = "%E2%90%9B%EF%BC%8F";
+    for (folder, edit, overlay) in [
+        (
+            "/mokuro-reader/Re%3AZero/".to_string(),
+            "Re%3AZero%201.edit.mokuro".to_string(),
+            "Re␛058Zero/Re␛058Zero 1.edit.mokuro",
+        ),
+        (
+            format!("/mokuro-reader/Ranma%201{mark}2/"),
+            format!("Ranma%201{mark}2%20v1.edit.mokuro"),
+            "Ranma 1␛␛／2/Ranma 1␛␛／2 v1.edit.mokuro",
+        ),
+    ] {
+        let path = format!("{folder}{edit}");
+        let (status, body) = e
+            .req(Some("other"), "PUT", &path, &[], &correction("mine"))
+            .await;
+        assert_eq!(status, 201, "{path}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            std::fs::read(e.users("other/edits").join(overlay)).unwrap(),
+            correction("mine")
+        );
+        assert_eq!(e.get("other", &path).await, (200, correction("mine")));
+        assert_eq!(e.get("boss", &path).await.0, 404, "{path}");
+        let list = e.propfind("other", &folder, "1").await;
+        assert_eq!(list.matches(&format!("/{edit}<")).count(), 1, "{list}");
+    }
+    // The account that owns the cloud folder has its own in the cloud, under its name.
+    let path = format!("/mokuro-reader/Ranma%201{mark}2/Ranma%201{mark}2%20v1.edit.mokuro");
+    let (status, _) = e
+        .req(Some("owner"), "PUT", &path, &[], &correction("cloud"))
+        .await;
+    assert_eq!(status, 201);
+    let own = bunko_remote::Backend::find_named(&*fake, &ranma.pid, "Ranma 1/2 v1.edit.mokuro");
+    assert_eq!(own.await.unwrap().0.len(), 1);
+
+    let store = e.services.storage.as_ref().unwrap().fake_store().unwrap();
+    fake.reader_rename(&format!("{ROOT}/Re:Zero"), &format!("{ROOT}/Re:Zero EX"));
+    store.feed().poll_now();
+    eventually("the correction follows the folder", || {
+        e.users("other/edits/Re␛058Zero EX/Re␛058Zero 1.edit.mokuro")
+            .exists()
+    })
+    .await;
+}
+
 /// Another account's corrections follow changes made directly in the cloud folder (a
 /// cloud-direct reader renaming or deleting): an archive rename, a folder rename, an
 /// archive delete and a folder delete each carry or drop them (B3.4).
@@ -968,6 +1138,47 @@ async fn the_cause_of_a_4xx_is_logged_and_said_to_an_admin_only() {
     assert!(lines[0].contains("answered 412") && !cause.is_empty());
 }
 
+/// An upload to a folder that refuses writes is a 503 to try again later. Only an admin's
+/// answer says what the storage answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_to_a_refusing_folder_says_the_storages_answer_to_an_admin_only() {
+    let fake = Arc::new(FakeBackend::webdav_plain());
+    fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), b"volume");
+    let e = env_tuned(LibraryBackend::WebDav, Some(fake.clone()), |c| {
+        no_poll(c);
+        c.retry_base = std::time::Duration::from_millis(1);
+    })
+    .await;
+    e.services
+        .db
+        .create_user("editor", "pass1234", Role::Editor, UserStatus::Active, "")
+        .unwrap();
+    bridge_polled(&e, &fake).await;
+    fake.refuse_writes_in(&[&format!("{ROOT}/Series")]);
+    for user in ["editor", "boss"] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/mokuro-reader/Series/notes.txt")
+            .header("host", "localhost:8080")
+            .header("authorization", basic(user))
+            .header("content-length", 4)
+            .body(Body::from("mine"))
+            .unwrap();
+        let resp = e.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 503, "{user}");
+        assert!(resp.headers().contains_key("retry-after"), "{user}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let verdict: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(verdict["retry"], true, "{user}: {verdict}");
+        let detail = verdict["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("The upload was not stored: the library storage is unavailable"),
+            "{user}: {detail}"
+        );
+        assert_eq!(detail.contains("(403)"), user == "boss", "{user}: {detail}");
+    }
+}
+
 /// A COPY whose source changed behind the index is the same retry as a GET: the client
 /// sent no precondition, so it answers 503 with a short Retry-After, never 412, and
 /// copies the new bytes once Bunko has listed the library again.
@@ -1058,318 +1269,6 @@ async fn a_large_file_changed_behind_the_index_is_a_retry_before_any_header() {
         assert_eq!(status, 503);
         assert!(Instant::now() < until, "the new version is read");
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// In a cloud library too: an archive only the filename fold makes `X.<layer>.cbz`
-/// (`X.ed\u{200B}it.cbz`) is created by nobody, so once `X.cbz` is there every account's
-/// correction of `X` (the cloud-root owner's in the cloud folder, the others' here) and
-/// its controller's curated publish are written. Beside one made in the cloud, the
-/// accounts whose corrections stay on this disk are never refused for it either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_archive_the_fold_ties_to_a_layer_never_blocks_that_layer_in_the_cloud() {
-    fn enc(path: &str) -> String {
-        const SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS.add(b' ');
-        percent_encoding::utf8_percent_encode(path, SET).to_string()
-    }
-    let cases = [
-        ("X.ed\u{200B}it.cbz", "X.edit.mokuro"),
-        ("X.ed\u{131}t.cbz", "X.edit.mokuro"),
-        ("X.edit-\u{200B}2.cbz", "X.edit-2.mokuro"),
-        ("X.cura\u{200B}ted.cbz", "X.curated.mokuro"),
-    ];
-    let fake = library_fake();
-    // Shared folders, made in the cloud: anyone may add to them.
-    for i in 0..cases.len() {
-        fake.reader_put(&format!("{ROOT}/U{i}/notes.txt"), b"shared");
-    }
-    fake.reader_put(&format!("{ROOT}/H/X.ed\u{200B}it.cbz"), &cbz(1));
-    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
-    for name in ["alice", "bob"] {
-        e.services
-            .db
-            .create_user(name, "pass1234", Role::Uploader, UserStatus::Active, "")
-            .unwrap();
-    }
-    let put = |user: &'static str, path: String, body: Vec<u8>| {
-        let e = &e;
-        async move {
-            let (status, body) = e.req(Some(user), "PUT", &enc(&path), &[], &body).await;
-            (status, String::from_utf8_lossy(&body).into_owned())
-        }
-    };
-    for (i, (archive, layer)) in cases.iter().enumerate() {
-        let folder = format!("/mokuro-reader/U{i}");
-        let (status, body) = put("bob", format!("{folder}/{archive}"), cbz(1)).await;
-        assert_eq!(status, 409, "bob PUT {archive:?}: {body}");
-        assert!(body.contains("ambiguous-name"), "{body}");
-        let (status, body) = put("alice", format!("{folder}/X.cbz"), cbz(1)).await;
-        assert_eq!(status, 201, "alice PUT X.cbz: {body}");
-        let path = format!("{folder}/{layer}");
-        let users: &[&'static str] = if layer.contains("curated") {
-            &["alice"]
-        } else {
-            &["owner", "other", "alice", "bob"]
-        };
-        for user in users {
-            let mine = format!(r#"{{"pages":[],"by":"{user}"}}"#).into_bytes();
-            let (status, body) = put(user, path.clone(), mine.clone()).await;
-            assert!(
-                matches!(status, 201 | 204),
-                "{user} PUT {path:?} after {archive:?}: {status} {body}"
-            );
-            assert_eq!(
-                e.get(user, &enc(&path)).await,
-                (200, mine),
-                "{user} {path:?}"
-            );
-        }
-    }
-    // Beside one made in the cloud: the corrections kept on this disk.
-    let (status, body) = put("alice", "/mokuro-reader/H/X.cbz".into(), cbz(1)).await;
-    assert_eq!(status, 201, "alice PUT H/X.cbz: {body}");
-    for user in ["other", "alice", "bob"] {
-        let mine = format!(r#"{{"pages":[],"by":"{user}"}}"#).into_bytes();
-        let path = "/mokuro-reader/H/X.edit.mokuro".to_string();
-        let (status, body) = put(user, path.clone(), mine.clone()).await;
-        assert!(
-            matches!(status, 201 | 204),
-            "{user} PUT {path:?}: {status} {body}"
-        );
-        assert_eq!(e.get(user, &path).await, (200, mine), "{user}");
-        assert!(e.users(&format!("{user}/edits/H/X.edit.mokuro")).exists());
-    }
-}
-
-/// In a cloud library too: one volume name per filename fold, whichever came first
-/// (`STRASSE.curated.cbz` and `Straße.cbz` are one volume name), and a pair made in
-/// the cloud folder holds both volumes' files while it is read as ever.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_volume_name_per_fold_in_the_cloud() {
-    fn enc(path: &str) -> String {
-        const SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS.add(b' ');
-        percent_encoding::utf8_percent_encode(path, SET).to_string()
-    }
-    let (squat, volume) = ("STRASSE.curated.cbz", "Stra\u{df}e.cbz");
-    let fake = library_fake();
-    for folder in ["A", "B"] {
-        fake.reader_put(&format!("{ROOT}/{folder}/notes.txt"), b"shared");
-    }
-    for name in [squat, volume] {
-        fake.reader_put(&format!("{ROOT}/P/{name}"), &cbz(1));
-    }
-    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
-    for name in ["alice", "bob"] {
-        e.services
-            .db
-            .create_user(name, "pass1234", Role::Uploader, UserStatus::Active, "")
-            .unwrap();
-    }
-    let send = |user: &'static str, method: &'static str, path: String, body: Vec<u8>| {
-        let e = &e;
-        async move {
-            let (status, body) = e.req(Some(user), method, &enc(&path), &[], &body).await;
-            (status, String::from_utf8_lossy(&body).into_owned())
-        }
-    };
-    let layer = br#"{"pages":[]}"#.to_vec();
-    // The squatter first: the volume is refused, the squatter keeps its archive.
-    let (status, body) = send("bob", "PUT", format!("/mokuro-reader/A/{squat}"), cbz(1)).await;
-    assert_eq!(status, 201, "bob PUT {squat:?}: {body}");
-    let (status, body) = send("alice", "PUT", format!("/mokuro-reader/A/{volume}"), cbz(1)).await;
-    assert_eq!(status, 409, "alice PUT {volume:?}: {body}");
-    assert!(body.contains("ambiguous-name"), "{body}");
-    let (status, body) = send("bob", "DELETE", format!("/mokuro-reader/A/{squat}"), vec![]).await;
-    assert_eq!(status, 204, "bob DELETE {squat:?}: {body}");
-    // The volume first: the squatter is refused, the volume's layers are written.
-    let (status, body) = send("alice", "PUT", format!("/mokuro-reader/B/{volume}"), cbz(1)).await;
-    assert_eq!(status, 201, "alice PUT {volume:?}: {body}");
-    let (status, body) = send("alice", "PUT", format!("/mokuro-reader/B/{squat}"), cbz(1)).await;
-    assert_eq!(status, 409, "alice PUT {squat:?}: {body}");
-    assert!(body.contains("ambiguous-name"), "{body}");
-    let (status, body) = send(
-        "alice",
-        "PUT",
-        "/mokuro-reader/B/Stra\u{df}e.curated.mokuro".into(),
-        layer.clone(),
-    )
-    .await;
-    assert_eq!(status, 201, "alice PUT the curated layer: {body}");
-    // A pair made in the cloud: read, never written to.
-    for name in [squat, volume] {
-        let (status, _) = send("boss", "GET", format!("/mokuro-reader/P/{name}"), vec![]).await;
-        assert_eq!(status, 200, "GET {name:?}");
-    }
-    let (status, body) = send(
-        "boss",
-        "PUT",
-        "/mokuro-reader/P/Stra\u{df}e.curated.mokuro".into(),
-        layer.clone(),
-    )
-    .await;
-    assert_eq!(status, 409, "PUT beside the pair: {body}");
-    assert!(body.contains("ambiguous-name"), "{body}");
-    assert!(
-        fake.node_at(&format!("{ROOT}/P/Stra\u{df}e.curated.mokuro"))
-            .is_none()
-    );
-}
-
-/// In a cloud library too, the volume name is the first archive's to land: one that
-/// lands while another archive of that volume name is still uploading refuses that
-/// upload when it would be published (409 `ambiguous-name`), in either order, and the
-/// pairs whose sidecar names only the fold joins (`X.5.cbz` and `X\u{200B}.cbz`,
-/// `Q.cura\u{200B}ted.curated.cbz` and `Q.curated.cbz`, a final sigma) are one volume
-/// name like the rest.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_volume_name_taken_mid_upload_refuses_the_upload_in_the_cloud() {
-    fn enc(path: &str) -> String {
-        const SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS.add(b' ');
-        percent_encoding::utf8_percent_encode(path, SET).to_string()
-    }
-    let pairs = [
-        ("STRASSE.curated.cbz", "Stra\u{df}e.cbz"),
-        ("X.5.cbz", "X\u{200B}.cbz"),
-        ("Q.cura\u{200B}ted.curated.cbz", "Q.curated.cbz"),
-        (
-            "\u{39F}\u{394}\u{39F}\u{3C2}.gcv.cbz",
-            "\u{39F}\u{394}\u{39F}\u{3A3}.cbz",
-        ),
-    ];
-    let fake = library_fake();
-    for i in 0..pairs.len() {
-        for folder in ["A", "B", "C"] {
-            fake.reader_put(&format!("{ROOT}/{folder}{i}/notes.txt"), b"shared");
-        }
-    }
-    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
-    for name in ["alice", "bob"] {
-        e.services
-            .db
-            .create_user(name, "pass1234", Role::Uploader, UserStatus::Active, "")
-            .unwrap();
-    }
-    let send = |user: &'static str, method: &'static str, path: String, body: Vec<u8>| {
-        let e = &e;
-        async move {
-            let (status, body) = e.req(Some(user), method, &enc(&path), &[], &body).await;
-            (status, String::from_utf8_lossy(&body).into_owned())
-        }
-    };
-    // A PUT whose body is held open once the server has read its first bytes.
-    type Tx = tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>;
-    let slow = |user: &'static str, path: String, body: Vec<u8>| {
-        let app = e.app.clone();
-        async move {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|item| (item, rx))
-            });
-            let req = Request::builder()
-                .method("PUT")
-                .uri(enc(&path))
-                .header("host", "localhost:8080")
-                .header("authorization", basic(user))
-                .header("content-length", body.len().to_string())
-                .body(Body::from_stream(stream))
-                .unwrap();
-            let task = tokio::spawn(async move {
-                let resp = app.oneshot(req).await.unwrap();
-                let status = resp.status().as_u16();
-                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-                (status, String::from_utf8_lossy(&bytes).into_owned())
-            });
-            let third = body.len() / 3;
-            let tx: Tx = tx;
-            for part in [&body[..third], &body[third..2 * third]] {
-                tokio::time::timeout(
-                    Duration::from_secs(20),
-                    tx.send(Ok(axum::body::Bytes::copy_from_slice(part))),
-                )
-                .await
-                .expect("the upload is read")
-                .expect("the upload is not answered before its body");
-            }
-            let rest = body[2 * third..].to_vec();
-            move || async move {
-                tx.send(Ok(axum::body::Bytes::from(rest))).await.unwrap();
-                drop(tx);
-                task.await.unwrap()
-            }
-        }
-    };
-    for (i, (squat, volume)) in pairs.iter().enumerate() {
-        // The volume mid-upload when the squatter lands.
-        let finish = slow("alice", format!("/mokuro-reader/A{i}/{volume}"), cbz(2)).await;
-        let (status, body) =
-            send("bob", "PUT", format!("/mokuro-reader/A{i}/{squat}"), cbz(1)).await;
-        assert_eq!(status, 201, "bob PUT {squat:?}: {body}");
-        let (status, body) = finish().await;
-        assert_eq!(status, 409, "alice's {volume:?} after {squat:?}: {body}");
-        assert!(body.contains("ambiguous-name"), "{body}");
-        assert!(fake.node_at(&format!("{ROOT}/A{i}/{volume}")).is_none());
-        let (status, body) = send(
-            "bob",
-            "DELETE",
-            format!("/mokuro-reader/A{i}/{squat}"),
-            vec![],
-        )
-        .await;
-        assert_eq!(status, 204, "bob DELETE {squat:?}: {body}");
-        // The squatter mid-upload (by the admin, who controls everything) when the
-        // volume lands; and either way round at once, by name alone.
-        let finish = slow("boss", format!("/mokuro-reader/B{i}/{squat}"), cbz(1)).await;
-        let (status, body) = send(
-            "alice",
-            "PUT",
-            format!("/mokuro-reader/B{i}/{volume}"),
-            cbz(2),
-        )
-        .await;
-        assert_eq!(status, 201, "alice PUT {volume:?}: {body}");
-        let (status, body) = finish().await;
-        assert_eq!(status, 409, "boss's {squat:?} after {volume:?}: {body}");
-        assert!(body.contains("ambiguous-name"), "{body}");
-        assert!(fake.node_at(&format!("{ROOT}/B{i}/{squat}")).is_none());
-        let stem = volume.strip_suffix(".cbz").unwrap();
-        for layer in ["curated", "gcv"] {
-            let (status, body) = send(
-                "alice",
-                "PUT",
-                format!("/mokuro-reader/B{i}/{stem}.{layer}.mokuro"),
-                br#"{"pages":[]}"#.to_vec(),
-            )
-            .await;
-            assert_eq!(status, 201, "alice PUT her {layer} layer: {body}");
-        }
-        for (first, second) in [(squat, volume), (volume, squat)] {
-            let folder = format!("C{i}");
-            let (status, body) = send(
-                "boss",
-                "PUT",
-                format!("/mokuro-reader/{folder}/{first}"),
-                cbz(1),
-            )
-            .await;
-            assert_eq!(status, 201, "PUT {first:?}: {body}");
-            let (status, body) = send(
-                "boss",
-                "PUT",
-                format!("/mokuro-reader/{folder}/{second}"),
-                cbz(1),
-            )
-            .await;
-            assert_eq!(status, 409, "PUT {second:?} after {first:?}: {body}");
-            assert!(body.contains("ambiguous-name"), "{body}");
-            let (status, body) = send(
-                "boss",
-                "DELETE",
-                format!("/mokuro-reader/{folder}/{first}"),
-                vec![],
-            )
-            .await;
-            assert_eq!(status, 204, "DELETE {first:?}: {body}");
-        }
     }
 }
 

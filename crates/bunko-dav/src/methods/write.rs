@@ -3,12 +3,14 @@
 //! collection or vice versa (409), and the virtual roots are never moved, copied or
 //! deleted (403).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bunko_store::fs;
 use http::StatusCode;
 use serde_json::json;
+use tokio::time::Instant;
 
 use super::{
     Effects, Req, audit, blocking, check_dav_locks, eval_if, file_audit_target,
@@ -17,13 +19,197 @@ use super::{
 };
 use crate::paths::{self, PathClass};
 use crate::propfind::resource_key;
-use crate::resource::{FileKind, Resource};
+use crate::resource::{FileKind, Resource, Stat};
 use crate::response::{self, DavError, DavResult, Resp};
+use crate::write_locks::{LockKeys, WriteLockGuard};
 use crate::{Inner, sidecars};
+use bunko_core::names;
 use bunko_core::reader_tree::{self, HistoryShape};
-use bunko_core::sidecar_names;
+use bunko_core::sidecar_names::{self, LayerClass, SidecarClass, Suffix};
 
-pub(crate) async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
+/// What a request keeps from one try to the next ([`answer`]).
+#[derive(Default)]
+pub(crate) struct Turn {
+    /// The locks it waited for, until [`hold`] takes them.
+    guard: Option<WriteLockGuard>,
+    /// What it would have removed when it came ([`leaving`]).
+    seen: Option<HashSet<(PathBuf, String)>>,
+    /// The locks its last try did not get.
+    refused: Option<Refused>,
+}
+
+struct Refused {
+    /// `None`: no use to wait for them.
+    keys: Option<LockKeys>,
+    target: (&'static str, String),
+    operation: &'static str,
+    destination: Option<String>,
+}
+
+/// Answer a DELETE, MKCOL, COPY or MOVE. One whose write locks another write holds has
+/// changed nothing yet ([`hold`] comes before every change): it waits for them without
+/// holding anything, and is then answered from the start, this time under its locks, so
+/// that nothing read before the wait counts. When they do not come free in time: 423.
+pub(crate) async fn answer(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
+    let mut since = None;
+    loop {
+        let result = match req.method.as_str() {
+            "DELETE" => delete(inner, req).await,
+            "MKCOL" => mkcol(inner, req).await,
+            method => copy_move(inner, req, method == "MOVE").await,
+        };
+        let Some(refused) = req.turn.lock().refused.take() else {
+            return result;
+        };
+        let since = *since.get_or_insert_with(Instant::now);
+        let guard = match &refused.keys {
+            Some(keys) => inner.write_locks.wait(keys, since).await,
+            None => None,
+        };
+        let Some(guard) = guard else {
+            return Err(write_lock_conflict(
+                req,
+                refused.target,
+                refused.operation,
+                refused.destination.as_deref(),
+            ));
+        };
+        req.turn.lock().guard = Some(guard);
+        if let Some(resp) = super::refusal(inner, req).await {
+            return Ok(resp);
+        }
+    }
+}
+
+/// The write locks of `paths` for the whole of a request that removes or replaces `goes`:
+/// taken before its first change, and never waited for here. An error ends this try, and
+/// [`answer`] waits. A request that waited removes only what was there when it came: with
+/// a file uploaded or replaced since, all of it stays (423). Blocking.
+fn hold(
+    inner: &Inner,
+    req: &Req,
+    paths: &[&Path],
+    goes: Option<&Resource>,
+    target: (&'static str, String),
+    operation: &'static str,
+    destination: Option<&str>,
+) -> DavResult<WriteLockGuard> {
+    // Before the locks: what the writer that holds them brings is not the request's.
+    let goes = goes
+        .map(|res| leaving(res, operation == "delete"))
+        .unwrap_or_default();
+    let keys = LockKeys::of(paths);
+    let mut turn = req.turn.lock();
+    let waited_for = turn.guard.take().filter(|g| g.is_of(&keys));
+    let unseen = turn.seen.as_ref().is_some_and(|seen| !goes.is_subset(seen));
+    if !unseen && let Some(guard) = waited_for.or_else(|| inner.write_locks.try_keys(&keys)) {
+        return Ok(guard);
+    }
+    turn.seen.get_or_insert(goes);
+    turn.refused = Some(Refused {
+        keys: (!unseen).then_some(keys),
+        target,
+        operation,
+        destination: destination.map(str::to_string),
+    });
+    Err(DavError::status(StatusCode::LOCKED))
+}
+
+/// The files that go with `res`, each with its version, but none that Bunko writes itself
+/// ([`bunko_writes`]): text and covers go with their volume, and a `deleted` one goes also
+/// when Bunko has just made it again (Mokuro Reader deletes them before the volume). A
+/// folder that cannot be listed is one of them. Blocking.
+fn leaving(res: &Resource, deleted: bool) -> HashSet<(PathBuf, String)> {
+    let mut out = HashSet::new();
+    let mut folders = Vec::new();
+    match res {
+        Resource::Virtual { .. } => {}
+        Resource::File { phys, stat, .. } => {
+            if !(deleted && made_by_bunko(phys)) {
+                out.insert((phys.clone(), stat.file_etag()));
+            }
+            if is_cbz(phys) {
+                let volume = sidecar_names::volume_stems([paths::file_name(phys).as_str()]);
+                add_files(sidecars::siblings(phys), &volume, &mut out);
+            }
+        }
+        Resource::Folder { phys, .. } => folders.push(phys.clone()),
+    }
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            out.insert((folder, String::new()));
+            continue;
+        };
+        let (below, files): (Vec<_>, Vec<_>) = entries
+            .flatten()
+            .partition(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+        folders.extend(below.iter().map(|e| e.path()));
+        let files: Vec<PathBuf> = files.iter().map(|e| e.path()).collect();
+        let names: Vec<String> = files.iter().map(|f| paths::file_name(f)).collect();
+        let volumes = sidecar_names::volume_stems(names.iter().map(String::as_str));
+        add_files(files, &volumes, &mut out);
+    }
+    out
+}
+
+/// [`bunko_writes`] for the file `phys`, by the volumes beside it.
+fn made_by_bunko(phys: &Path) -> bool {
+    let Some(Ok(entries)) = phys.parent().map(fs::read_dir) else {
+        return false;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|e| paths::file_name(&e.path()))
+        .collect();
+    let volumes = sidecar_names::volume_stems(names.iter().map(String::as_str));
+    bunko_writes(&paths::file_name(phys), &volumes)
+}
+
+fn add_files(files: Vec<PathBuf>, volumes: &HashSet<String>, out: &mut HashSet<(PathBuf, String)>) {
+    for file in files {
+        if !bunko_writes(&paths::file_name(&file), volumes) {
+            let version = fs::symlink_metadata(&file).map(|m| Stat::from_meta(&m).file_etag());
+            out.insert((file, version.unwrap_or_default()));
+        }
+    }
+}
+
+/// Is `name` one that Bunko writes into a series folder itself: the text and the cover of
+/// one of its `volumes` (their folded stems), or a file about the series? A correction and
+/// the shared `curated` layer are people's.
+fn bunko_writes(name: &str, volumes: &HashSet<String>) -> bool {
+    match sidecar_names::classify(name, volumes) {
+        SidecarClass::Primary { .. } => return true,
+        SidecarClass::Layer { id, .. } => {
+            return sidecar_names::layer_class(&id) == LayerClass::Other;
+        }
+        SidecarClass::Orphan => {}
+    }
+    let of_a_volume = |suffix: Suffix| {
+        sidecar_names::strip_suffix_folded(name, suffix.as_str())
+            .is_some_and(|stem| volumes.contains(&names::fold_name(stem)))
+    };
+    of_a_volume(Suffix::Webp)
+        || of_a_volume(Suffix::NoCover)
+        || paths::is_staging_name(name)
+        || names::is_fixed_name(name, "series.json")
+        || names::is_fixed_name(name, names::SERIES_QUEUE_FILE)
+}
+
+/// The audit target of what a request names.
+fn audit_target(inner: &Inner, res: &Resource) -> (&'static str, String) {
+    match res {
+        Resource::File {
+            path,
+            kind: FileKind::Personal,
+            ..
+        } => personal_audit_target(path),
+        Resource::File { path, phys, .. } => file_audit_target(inner, path, phys),
+        _ => folder_audit_target(inner, res.path(), res.phys()),
+    }
+}
+
+async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     if is_virtual_root(&req.path) {
         return Err(DavError::new(
             StatusCode::FORBIDDEN,
@@ -59,7 +245,11 @@ pub(crate) async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     blocking(move || {
         ownership_holds(&req2)?;
         let mut effects = Effects::default();
-        delete_resource(&inner2, &req2, &res, &mut effects)?;
+        if let Some(phys) = res.phys() {
+            let target = audit_target(&inner2, &res);
+            let _guard = hold(&inner2, &req2, &[phys], Some(&res), target, "delete", None)?;
+            delete_resource(&inner2, &req2, &res, &mut effects)?;
+        }
         inner2.locks.remove_tree(&key);
         inner2.dead.remove_tree(&key);
         effects.fire(&inner2, &req2);
@@ -70,7 +260,7 @@ pub(crate) async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
 }
 
 /// Delete one file or folder with every side effect (0.5.2 `MokuroFileResource.delete` /
-/// `MokuroFolderResource.delete`). Blocking.
+/// `MokuroFolderResource.delete`). The caller holds its write lock ([`hold`]). Blocking.
 fn delete_resource(
     inner: &Inner,
     req: &Req,
@@ -91,9 +281,6 @@ fn delete_resource(
                 return Ok(());
             }
             let target = folder_audit_target(inner, path, Some(phys));
-            let Some(_guard) = inner.write_locks.try_lock(phys) else {
-                return Err(write_lock_conflict(req, target, "delete", None));
-            };
             // A frozen case-variant group is never deleted (checked again under the
             // lock: one made since the request was let through).
             if crate::path_case::frozen_inside(phys).is_some() {
@@ -126,22 +313,23 @@ fn delete_file(
         return Ok(());
     }
     let target = file_audit_target(inner, vpath, phys);
-    let Some(_guard) = inner.write_locks.try_lock(phys) else {
-        return Err(write_lock_conflict(req, target, "delete", None));
-    };
     let rel = inner.roots.library_rel(phys);
     primary_leaving(inner, req, phys);
     // Only a library archive is a volume with sidecars and records.
     let cbz = rel.is_some() && is_cbz(phys);
-    if cbz {
-        for sidecar in sidecars::siblings(phys) {
-            let _ = fs::remove_file(&sidecar);
-        }
-    }
+    let siblings = if cbz {
+        sidecars::siblings(phys)
+    } else {
+        Vec::new()
+    };
     match fs::remove_file(phys) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
+    }
+    // Only now: an archive that stays keeps them.
+    for sidecar in siblings {
+        let _ = fs::remove_file(&sidecar);
     }
     if cbz {
         effects.note_removed(inner, phys);
@@ -168,9 +356,6 @@ fn delete_personal(
     effects: &mut Effects,
 ) -> DavResult<()> {
     let target = personal_audit_target(vpath);
-    let Some(_guard) = inner.write_locks.try_lock(phys) else {
-        return Err(write_lock_conflict(req, target, "delete", None));
-    };
     match fs::remove_file(phys) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -181,7 +366,7 @@ fn delete_personal(
     Ok(())
 }
 
-pub(crate) async fn mkcol(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
+async fn mkcol(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     if req.content_length() != 0 {
         return Err(DavError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -240,10 +425,8 @@ pub(crate) async fn mkcol(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             // answers 409 as RFC 4918 has it (OWN-6, as C9 for a PUT). A concurrent
             // MKCOL of the same folder is not an error. The name is held (the folded
             // write lock a PUT of it takes too) from the check to the create.
-            let Some(_guard) = inner2.write_locks.try_lock(&dir) else {
-                let target = folder_audit_target(&inner2, parent.path(), parent.phys());
-                return Err(write_lock_conflict(&req2, target, "mkdir", None));
-            };
+            let target = folder_audit_target(&inner2, parent.path(), parent.phys());
+            let _guard = hold(&inner2, &req2, &[&dir], None, target, "mkdir", None)?;
             if other_spelling_listed(&dir, false) {
                 return Err(mapped_url());
             }
@@ -291,10 +474,8 @@ static SERIES_FOLDER_CREATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(()
 /// nothing. Blocking.
 fn create_series_folder(inner: &Inner, req: &Req, dir: &Path) -> DavResult<()> {
     let _one = SERIES_FOLDER_CREATE.lock();
-    let Some(_guard) = inner.write_locks.try_lock(dir) else {
-        let target = folder_audit_target(inner, &format!("/{}", crate::paths::READER_ROOT), None);
-        return Err(write_lock_conflict(req, target, "mkdir", None));
-    };
+    let target = folder_audit_target(inner, &format!("/{}", crate::paths::READER_ROOT), None);
+    let _guard = hold(inner, req, &[dir], None, target, "mkdir", None)?;
     if other_spelling_listed(dir, true) {
         return Err(mapped_url());
     }
@@ -440,7 +621,8 @@ fn other_spelling_listed(dir: &Path, top: bool) -> bool {
     crate::path_case::spelled_otherwise(parent, name, top)
 }
 
-/// The `Destination` header as a decoded path (WsgiDAV rules; spec §8.3.7).
+/// The `Destination` header as a decoded path (split first, decoded after:
+/// [`paths::Destination`]), with the host check of spec §8.3.7.
 pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
     let raw = req.header("destination").ok_or_else(|| {
         DavError::new(
@@ -448,19 +630,8 @@ pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
             "Missing required Destination header.",
         )
     })?;
-    let (netloc, path) = match raw.find("://") {
-        Some(i) => {
-            let rest = &raw[i + 3..];
-            match rest.find('/') {
-                Some(j) => (Some(&rest[..j]), &rest[j..]),
-                None => (Some(rest), "/"),
-            }
-        }
-        None => (None, raw),
-    };
-    // Query and fragment are not part of the path.
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    if let Some(netloc) = netloc {
+    let dest = paths::Destination::split(raw);
+    if let Some(netloc) = dest.authority {
         let netloc = netloc.to_ascii_lowercase();
         let host = req
             .header("host")
@@ -474,8 +645,8 @@ pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
             ));
         }
     }
-    let decoded = paths::decode_request_path(path)
-        .filter(|p| !p.split(['/', '\\']).any(|seg| seg == ".."))
+    let decoded = dest
+        .decoded_path()
         .ok_or_else(|| DavError::new(StatusCode::BAD_REQUEST, "Invalid Destination header."))?;
     if !decoded.starts_with('/') {
         return Err(DavError::new(
@@ -486,7 +657,7 @@ pub(crate) fn destination_path(req: &Req) -> DavResult<String> {
     Ok(decoded)
 }
 
-pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Resp> {
+async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Resp> {
     let user = req.username();
     if is_virtual_root(&req.path) {
         return Err(DavError::new(
@@ -666,7 +837,7 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
         }
         // Stored under the one spelling a PUT takes: a plain `.mokuro` (critique C18).
         if dest_kind == FileKind::Personal {
-            if sidecar_names::strip_suffix_ci(&dest_name, ".gz").is_some() {
+            if sidecar_names::strip_suffix_folded(&dest_name, ".gz").is_some() {
                 return Err(DavError::new(
                     StatusCode::FORBIDDEN,
                     "Corrections are saved as plain .mokuro files.",
@@ -698,7 +869,40 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                     "Cannot copy/move source below itself",
                 ));
             }
+            // What the source lacks goes from the destination first: the source with it.
+            if src.is_collection() && dest.is_some() && physically_below(src_phys, &dest_phys) {
+                return Err(DavError::new(
+                    StatusCode::FORBIDDEN,
+                    "Cannot copy/move a folder onto one it is in",
+                ));
+            }
         }
+        // One hold for all of it: the destination never goes, nor does a part of a folder
+        // arrive, before the rest is free to follow.
+        let both = is_move || dest_kind == FileKind::Personal;
+        let target = if both {
+            audit_target(&inner2, &src)
+        } else if src.is_collection() {
+            folder_audit_target(&inner2, &dest_norm, Some(&dest_phys))
+        } else {
+            file_audit_target(&inner2, &dest_norm, &dest_phys)
+        };
+        let ends: Vec<&Path> = src
+            .phys()
+            .filter(|_| both)
+            .into_iter()
+            .chain([dest_phys.as_path()])
+            .chain(dest.as_ref().and_then(Resource::phys))
+            .collect();
+        let guard = hold(
+            &inner2,
+            &req2,
+            &ends,
+            dest.as_ref(),
+            target,
+            if is_move { "move" } else { "copy" },
+            Some(&dest_norm),
+        )?;
         let mut effects = Effects::default();
         let status = match &src {
             Resource::File {
@@ -708,6 +912,12 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                 ..
             } => {
                 if let Some(d) = &dest {
+                    // As for a library file or folder: the account may own the cloud
+                    // folder, and its corrections are files there.
+                    if !is_move || phys.file_name() != dest_phys.file_name() {
+                        fs::takes_name(&dest_phys)?;
+                    }
+                    fs::still_there(phys)?;
                     delete_resource(&inner2, &req2, d, &mut effects)?;
                 }
                 move_personal(
@@ -740,16 +950,14 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
                     StatusCode::NO_CONTENT
                 } else {
                     if let Some(d) = &dest {
+                        // The copy is a new file under that name: a store that does not
+                        // take it, or has no original any more, says so while the old one
+                        // is still there.
+                        fs::takes_name(&dest_phys)?;
+                        fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
-                    copy_file(
-                        &inner2,
-                        &req2,
-                        phys,
-                        (&dest_norm, &dest_phys),
-                        dest_exists,
-                        &mut effects,
-                    )?;
+                    copy_file(&inner2, &req2, phys, &dest_norm, &dest_phys, &mut effects)?;
                     if dest_exists {
                         StatusCode::NO_CONTENT
                     } else {
@@ -760,6 +968,11 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
             Resource::Folder { path, phys, .. } => {
                 if is_move {
                     if let Some(d) = &dest {
+                        // As for a copy; a folder that keeps its name brings it along.
+                        if phys.file_name() != dest_phys.file_name() {
+                            fs::takes_name(&dest_phys)?;
+                        }
+                        fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, &mut effects)?;
                     }
                     move_folder(
@@ -791,6 +1004,7 @@ pub(crate) async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> D
             }
             Resource::Virtual { .. } => return Err(DavError::status(StatusCode::FORBIDDEN)),
         };
+        drop(guard);
         if is_move {
             let key = resource_key(&src, req2.username());
             inner2.locks.remove_tree(&key);
@@ -847,11 +1061,7 @@ fn move_file(
     effects: &mut Effects,
 ) -> DavResult<()> {
     let target = file_audit_target(inner, src_v, src);
-    let Some(_guard) = inner.write_locks.try_lock_all(&[src, dest]) else {
-        return Err(write_lock_conflict(req, target, "move", Some(dest_v)));
-    };
     dest_spelling_allowed(inner, req, Some(src), dest)?;
-    let _publish = archive_name_held(inner, dest, Some(src))?;
     let old_rel = inner.roots.library_rel(src);
     let new_rel = inner.roots.library_rel(dest);
     primary_leaving(inner, req, src);
@@ -889,27 +1099,6 @@ fn move_file(
     Ok(())
 }
 
-/// One volume name per fold, asked again right before a COPY or MOVE puts an archive at
-/// `dest` in a library folder ([`super::archive_name_check`]), under that folder's
-/// archive publish lock, which the returned guard holds until the rename is done: an
-/// archive that landed since dispatch judged the listing keeps its volume name (409).
-fn archive_name_held(
-    inner: &Inner,
-    dest: &Path,
-    source: Option<&Path>,
-) -> DavResult<Option<crate::AccountWriteGuard>> {
-    if !super::lands_library_archive(inner, dest) {
-        return Ok(None);
-    }
-    let held = inner
-        .archive_publishes
-        .blocking_lock(super::archive_publish_key(dest));
-    match super::archive_name_check(dest, source) {
-        Some(detail) => Err(DavError::new(StatusCode::CONFLICT, &detail)),
-        None => Ok(Some(held)),
-    }
-}
-
 /// MOVE or COPY of the caller's own correction to another of its correction names
 /// (D27): the file only, no record of any kind.
 fn move_personal(
@@ -922,9 +1111,6 @@ fn move_personal(
 ) -> DavResult<()> {
     let target = personal_audit_target(src_v);
     let operation = if is_move { "move" } else { "copy" };
-    let Some(_guard) = inner.write_locks.try_lock_all(&[src, dest]) else {
-        return Err(write_lock_conflict(req, target, operation, Some(dest_v)));
-    };
     dest_spelling_allowed(inner, req, Some(src), dest)?;
     if is_move {
         if let Some(parent) = dest.parent() {
@@ -947,27 +1133,15 @@ fn move_personal(
 
 /// 0.5.2 file `copy_move_single(is_move=False)`: the copy is untracked (no owner row);
 /// sidecars are not copied. Written to a staging file and renamed (never a torn file).
-///
-/// `replacing`: the destination was a listed file, deleted just before (an archive's
-/// name already listed is never refused by one volume name per fold).
 fn copy_file(
     inner: &Inner,
     req: &Req,
     src: &Path,
-    (dest_v, dest): (&str, &Path),
-    replacing: bool,
+    dest_v: &str,
+    dest: &Path,
     effects: &mut Effects,
 ) -> DavResult<()> {
-    let target = file_audit_target(inner, dest_v, dest);
-    let Some(_guard) = inner.write_locks.try_lock(dest) else {
-        return Err(write_lock_conflict(req, target, "copy", Some(dest_v)));
-    };
     dest_spelling_allowed(inner, req, None, dest)?;
-    let _publish = if replacing {
-        None
-    } else {
-        archive_name_held(inner, dest, None)?
-    };
     copy_one(src, dest)?;
     effects.note_arrived(inner, dest);
     forget_ocr_records(req, inner.roots.library_rel(dest).as_deref(), false);
@@ -1027,9 +1201,6 @@ fn move_folder(
     effects: &mut Effects,
 ) -> DavResult<()> {
     let target = folder_audit_target(inner, src_v, Some(src));
-    let Some(_guard) = inner.write_locks.try_lock_all(&[src, dest]) else {
-        return Err(write_lock_conflict(req, target, "move", Some(dest_v)));
-    };
     dest_spelling_allowed(inner, req, Some(src), dest)?;
     not_frozen_now(inner, &[src, dest])?;
     let old_prefix = inner.roots.library_rel(src);
@@ -1102,7 +1273,8 @@ fn cbz_under(dir: &Path) -> Vec<PathBuf> {
 
 /// Generic folder COPY: `Depth: infinity` copies the tree (files as file COPY); a
 /// destination collection is not merged into (its members missing from the source go
-/// first, RFC 4918 9.8.4); `Depth: 0` creates only the folder.
+/// first, RFC 4918 9.8.4); `Depth: 0` creates only the folder. The caller holds the
+/// destination to the end ([`hold`]).
 #[allow(clippy::too_many_arguments)]
 fn copy_folder(
     inner: &Inner,
@@ -1114,30 +1286,20 @@ fn copy_folder(
     infinity: bool,
     effects: &mut Effects,
 ) -> DavResult<()> {
-    // Locked file by file, as 0.5.2 (each copy takes its destination's lock).
     let Some(src_phys) = src.phys() else {
         return Err(DavError::status(StatusCode::FORBIDDEN));
     };
-    // A new destination folder: its name is held from the check to the create.
-    let made = match dest {
-        Some(_) => None,
-        None => {
-            let Some(guard) = inner.write_locks.try_lock(dest_phys) else {
-                let target = folder_audit_target(inner, dest_v, Some(dest_phys));
-                return Err(write_lock_conflict(req, target, "copy", Some(dest_v)));
-            };
-            dest_spelling_allowed(inner, req, None, dest_phys)?;
-            Some(guard)
-        }
-    };
+    if dest.is_none() {
+        dest_spelling_allowed(inner, req, None, dest_phys)?;
+    }
     not_frozen_now(inner, &[src_phys, dest_phys])?;
-    if let Some(existing) = dest
-        && infinity
-    {
-        prune_unmatched(inner, req, existing, src_phys, dest_phys, effects)?;
+    if infinity {
+        takes_names_below(inner, src_phys, dest_phys)?;
+        if let Some(existing) = dest {
+            prune_unmatched(inner, req, existing, src_phys, dest_phys, effects)?;
+        }
     }
     fs::create_dir_all(dest_phys)?;
-    drop(made);
     effects.touch(dest_v, Some(dest_phys));
     if !infinity {
         return Ok(());
@@ -1175,21 +1337,64 @@ fn copy_folder(
             let (f, t, v) = (e.path(), to.join(&at), format!("{vto}/{at}"));
             match fs::metadata(&f) {
                 Ok(m) if m.is_dir() => {
-                    // Never descend into a symlink leading out of the library.
-                    if fs::canonicalize(&f).is_ok_and(|c| {
-                        c.starts_with(&inner.roots.library) && !dest_phys.starts_with(&c)
-                    }) {
+                    if copies_folder(inner, &f, dest_phys) {
                         fs::create_dir_all(&t)?;
                         stack.push((f, t, v));
                     }
                 }
                 Ok(_) => {
                     if exists {
+                        fs::takes_name(&t)?;
                         delete_file(inner, req, &v, &t, effects)?;
                     }
-                    copy_file(inner, req, &f, (&v, &t), exists, effects)?;
+                    copy_file(inner, req, &f, &v, &t, effects)?;
                 }
                 Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Does a COPY onto `dest` go into the folder `f` of its source? Never into a symlink
+/// leading out of the library, nor into a folder that holds `dest`.
+fn copies_folder(inner: &Inner, f: &Path, dest: &Path) -> bool {
+    fs::canonicalize(f).is_ok_and(|c| c.starts_with(&inner.roots.library) && !dest.starts_with(&c))
+}
+
+/// Does the store take the name of every file and folder that a COPY of `src` makes below
+/// `dest`? Asked before anything there goes or is made, so that a refusal leaves all as it
+/// is. A folder that is there already is not made: it keeps its name.
+fn takes_names_below(inner: &Inner, src: &Path, dest: &Path) -> DavResult<()> {
+    if !bunko_store::mount::is_remote(dest) {
+        return Ok(());
+    }
+    let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&from) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let f = e.path();
+            let Ok(is_dir) = fs::metadata(&f).map(|m| m.is_dir()) else {
+                continue;
+            };
+            if paths::is_staging_name(&name) || (is_dir && !copies_folder(inner, &f, dest)) {
+                continue;
+            }
+            // The entry it is copied onto. One of the other kind goes first
+            // ([`prune_unmatched`]).
+            let onto = crate::path_case::on_disk_name(&to, &name, false)
+                .map(|listed| to.join(listed))
+                .filter(|t| fs::metadata(t).is_ok_and(|m| m.is_dir() == is_dir));
+            let there = is_dir && onto.is_some();
+            let t = onto.unwrap_or_else(|| to.join(&name));
+            if !there {
+                fs::takes_name(&t)?;
+            }
+            if is_dir {
+                stack.push((f, t));
             }
         }
     }

@@ -16,6 +16,7 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::get;
+use bunko_core::names::fold_name;
 use bunko_library::compat::normalize_volume_title_key;
 use bunko_library::manifest::{build_volume_manifest, damage_by_volume_title, with_ocr_sha256};
 use bunko_library::pyjson::{self, DumpOptions, JsonValue};
@@ -411,8 +412,8 @@ fn reading_status(progress: &Map<String, Value>) -> Value {
         .into()
 }
 
-/// Pre-index running jobs by casefolded `relative_cbz` so `get_series` does O(J + V)
-/// lookups instead of O(J * V) casefolding per volume.
+/// Pre-index running jobs by folded `relative_cbz` ([`fold_name`]) so `get_series` does
+/// O(J + V) lookups instead of O(J * V) folds per volume.
 fn active_jobs_by_rel(
     progress: Option<&Map<String, Value>>,
 ) -> std::collections::HashMap<String, &Map<String, Value>> {
@@ -426,7 +427,7 @@ fn active_jobs_by_rel(
     };
     for entry in iter_jobs {
         if let Some(rel) = entry.get("relative_cbz").and_then(Value::as_str) {
-            map.entry(pyunicode::casefold(rel)).or_insert(entry);
+            map.entry(fold_name(rel)).or_insert(entry);
         }
     }
     map
@@ -500,7 +501,7 @@ fn get_series(deps: &LibraryDeps, name: &str) -> Response {
     let Some(response) = deps.runtime.index().with_series(name, |series| {
         let progress = active_progress(deps);
         let active_jobs = active_jobs_by_rel(progress.as_ref());
-        let series_folded = (!active_jobs.is_empty()).then(|| pyunicode::casefold(name));
+        let series_folded = (!active_jobs.is_empty()).then(|| fold_name(name));
         let damage = damage_by_volume_title(&series_dir);
         let mut volumes: Vec<Value> = Vec::with_capacity(series.volumes.len());
         let mut series_cover = Value::Null;
@@ -516,7 +517,7 @@ fn get_series(deps: &LibraryDeps, name: &str) -> Response {
                 let mut key = String::with_capacity(sf.len() + 1 + volume.name.len() + 4);
                 key.push_str(sf);
                 key.push('/');
-                key.push_str(&pyunicode::casefold(&volume.name));
+                key.push_str(&fold_name(&volume.name));
                 key.push_str(".cbz");
                 active_jobs.get(&key).copied()
             });
@@ -891,6 +892,15 @@ fn build_manifest(deps: &LibraryDeps, series: &str, volume: &str, headers: &Head
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running job is found by the name the library files it under, however either
+    /// spells it: the one filename fold.
+    #[test]
+    fn running_jobs_are_keyed_by_the_filename_fold() {
+        let progress = json!({"jobs": [{"relative_cbz": "Straße/Cafe\u{301} ı.CBZ"}]});
+        let jobs = active_jobs_by_rel(progress.as_object());
+        assert!(jobs.contains_key(&fold_name("STRASSE/Café I.cbz")));
+    }
 
     #[test]
     fn direct_catalog_library_json_is_byte_identical_to_serde_value_tree() {

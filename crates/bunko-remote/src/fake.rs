@@ -21,8 +21,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx,
+    Pid, RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 
 /// The fake server clock's value at construction (unix ms).
@@ -132,12 +132,14 @@ pub enum FakeOp {
     StartCursor,
     ListAll,
     ListDir,
+    Contents,
     FindNamed,
     Changes,
     WaitChange,
     Stat,
     Read,
     Upload,
+    AcceptsName,
     Mkdir,
     Update,
     Copy,
@@ -200,6 +202,8 @@ struct FNode {
     version: u64,
     cver: u64,
     trashed: bool,
+    /// No listing and no feed page shows it ([`FakeBackend::reader_put_sealed`]).
+    sealed: bool,
 }
 
 #[derive(Default)]
@@ -233,13 +237,29 @@ struct State {
     read_log: Vec<FakeRead>,
     /// A misbehaving provider: these bytes answer every read of the pid.
     serve_instead: HashMap<Pid, Bytes>,
+    /// [`FakeBackend::fail_reads_of`].
+    failing_reads: HashMap<Pid, BErr>,
     upload_log: Vec<String>,
     /// A misbehaving provider: this many next uploads store their bytes with the
     /// last one dropped.
     mangle_uploads: usize,
+    /// A misbehaving provider: this many next replaces store nothing and are answered
+    /// as if they had.
+    lose_replaces: usize,
+    /// `(folder, file)`: files that are in a second folder too ([`FakeBackend::also_in`]).
+    second_parents: Vec<(Pid, Pid)>,
     /// A misbehaving provider: `list_all` leaves these nodes and what is below them
     /// out, and still answers `Ok`.
     unlisted: HashSet<Pid>,
+    /// Writes to these nodes and to what is directly in them are refused.
+    refusing: HashSet<Pid>,
+    /// Characters the provider refuses in a new name.
+    refused_chars: &'static str,
+    /// Versions after this one have the mark of a weak entity tag
+    /// ([`FakeBackend::weak_new_versions`]).
+    weak_after: Option<u64>,
+    /// Pids told by [`Backend::held`] since [`FakeBackend::take_held`].
+    held: Vec<Pid>,
 }
 
 /// The in-memory provider.
@@ -271,6 +291,7 @@ fn base_caps() -> BackendCaps {
         path_ids: false,
         duplicate_names: false,
         content_versions: true,
+        trash_is_final: false,
     }
 }
 
@@ -320,6 +341,7 @@ impl FakeBackend {
                 path_ids: true,
                 // A WebDAV host's ETag (or mtime and size) names no file's bytes.
                 content_versions: false,
+                trash_is_final: true,
                 ..base_caps()
             },
             ids: Ids::Path,
@@ -456,6 +478,7 @@ impl FakeBackend {
                 version: 0,
                 cver: 0,
                 trashed: false,
+                sealed: false,
             },
         );
         FakeBackend {
@@ -473,10 +496,29 @@ impl FakeBackend {
 
     // ---- knobs ------------------------------------------------------------------
 
+    /// The provider refuses a new name that holds one of `chars` (OneDrive refuses `?`).
+    /// Names already there, and those the `reader_*` helpers make, stay as they are.
+    pub fn refuse_in_new_names(&self, chars: &'static str) {
+        self.state.lock().refused_chars = chars;
+    }
+
     /// The next `n` uploads store their bytes minus the last one (and answer with
     /// that node), as a provider that corrupts a transfer would.
     pub fn mangle_uploads(&self, n: usize) {
         self.state.lock().mangle_uploads = n;
+    }
+
+    /// The next `n` uploads over an existing file keep the old bytes and answer with the
+    /// node as it is, as a server that says "stored" without storing would.
+    pub fn lose_replaces(&self, n: usize) {
+        self.state.lock().lose_replaces = n;
+    }
+
+    /// The file `pid` is in the folder `dir` too, as a Drive file from before September
+    /// 2020 may be: one id in two listings, its first parent everywhere else.
+    pub fn also_in(&self, pid: &str, dir: &str) {
+        let mut st = self.state.lock();
+        st.second_parents.push((dir.to_string(), pid.to_string()));
     }
 
     /// Every backend call waits this long first.
@@ -538,6 +580,47 @@ impl FakeBackend {
     pub fn leave_out_of_listings(&self, paths: &[&str]) {
         let mut st = self.state.lock();
         st.unlisted = paths
+            .iter()
+            .map(|p| {
+                st.resolve(&self.profile, p)
+                    .unwrap_or_else(|| panic!("no node at {p}"))
+            })
+            .collect();
+    }
+
+    /// Files written from now on have the mark of a weak entity tag in their version
+    /// (`W/c7`), as Apache gives it for a new file. `false` ends it: each of them changes to
+    /// the version without the mark. For a profile without conditional writes and pins.
+    pub fn weak_new_versions(&self, on: bool) {
+        {
+            let mut st = self.state.lock();
+            if on {
+                st.weak_after = Some(st.next_ver);
+                return;
+            }
+            let Some(after) = st.weak_after.take() else {
+                return;
+            };
+            let mut files: Vec<Pid> = st
+                .nodes
+                .values()
+                .filter(|n| !n.is_dir && n.cver > after)
+                .map(|n| n.pid.clone())
+                .collect();
+            files.sort();
+            for pid in files {
+                st.log_upsert(&self.profile, &pid);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Uploads and deletes of the nodes at `paths`, and of anything directly in them, are
+    /// refused the way a driver answers for one folder the account may not write to; reads
+    /// go on. An empty `paths` ends it.
+    pub fn refuse_writes_in(&self, paths: &[&str]) {
+        let mut st = self.state.lock();
+        st.refusing = paths
             .iter()
             .map(|p| {
                 st.resolve(&self.profile, p)
@@ -608,6 +691,15 @@ impl FakeBackend {
         };
     }
 
+    /// Every read of `pid` fails with `e`; `None` ends it.
+    pub fn fail_reads_of(&self, pid: &str, e: Option<BErr>) {
+        let mut st = self.state.lock();
+        match e {
+            Some(e) => st.failing_reads.insert(pid.to_string(), e),
+            None => st.failing_reads.remove(pid),
+        };
+    }
+
     /// Account storage limit in bytes; `None` (the default) reports no quota.
     pub fn set_quota(&self, total: Option<u64>) {
         self.state.lock().quota = total;
@@ -633,6 +725,11 @@ impl FakeBackend {
         let mut st = self.state.lock();
         st.calls.clear();
         st.read_log.clear();
+    }
+
+    /// Pids passed to [`Backend::held`] since the last call, in order.
+    pub fn take_held(&self) -> Vec<Pid> {
+        std::mem::take(&mut self.state.lock().held)
     }
 
     /// Pids passed to [`Backend::trash`], in order.
@@ -798,6 +895,21 @@ impl FakeBackend {
         };
         self.notify.notify_waiters();
         out
+    }
+
+    /// The reader puts a file at `path` that no client of this provider can list (one that
+    /// does not decrypt on MEGA, one a WebDAV server reports an error for): only
+    /// [`Backend::contents`] says that something is there. It moves and goes with its
+    /// folder like any other. Its name and time count there as a driver counts them.
+    pub fn reader_put_sealed(&self, path: &str, bytes: &[u8]) -> Pid {
+        let (parent, name) = split(path);
+        let now = self.now_ms();
+        let mut st = self.state.lock();
+        let dir = st.mkdir_p(&self.profile, parent, now);
+        let data = Bytes::copy_from_slice(bytes);
+        let pid = st.insert(&self.profile, &dir, name, false, data, now);
+        st.nodes.get_mut(&pid).expect("just made").sealed = true;
+        pid
     }
 
     // ---- the reader, by pid (duplicate names) ------------------------------------
@@ -991,9 +1103,9 @@ fn join(parent: &str, name: &str) -> String {
     }
 }
 
-/// The case-insensitive name rule.
+/// The case-insensitive name rule: the one fold (which normalizes on its own).
 fn fold(name: &[u8]) -> String {
-    crate::names::fold(&crate::names::nfc(name))
+    crate::names::fold(&String::from_utf8_lossy(name))
 }
 
 impl State {
@@ -1023,6 +1135,8 @@ impl State {
     fn rnode(&self, prof: &Profile, pid: &str) -> RNode {
         let n = &self.nodes[pid];
         let file = !n.is_dir;
+        let weak = file && self.weak_after.is_some_and(|v| n.cver > v);
+        let mark = if weak { "W/" } else { "" };
         RNode {
             pid: n.pid.clone(),
             parent: n.parent.clone(),
@@ -1031,8 +1145,8 @@ impl State {
             size: n.data.len() as u64,
             base_mtime_ms: n.mtime_ms,
             created_ms: n.created_ms,
-            version: format!("v{}", n.version),
-            cver: format!("c{}", n.cver),
+            version: format!("{mark}v{}", n.version),
+            cver: format!("{mark}c{}", n.cver),
             pin: (file && prof.caps.pinned_read).then(|| format!("c{}", n.cver)),
             hash: prof
                 .caps
@@ -1044,12 +1158,30 @@ impl State {
     }
 
     fn log_upsert(&mut self, prof: &Profile, pid: &str) {
-        let n = self.rnode(prof, pid);
-        self.log.push(ChangeItem::Upsert(n));
+        if !self.nodes[pid].sealed {
+            let n = self.rnode(prof, pid);
+            self.log.push(ChangeItem::Upsert(n));
+        }
     }
 
     fn live(&self, pid: &str) -> Option<&FNode> {
         self.nodes.get(pid).filter(|n| !n.trashed)
+    }
+
+    /// [`FakeBackend::refuse_writes_in`]: may `pid`, or something new in it, be written?
+    fn may_write(&self, pid: &str) -> Result<(), BErr> {
+        let parent = self.nodes.get(pid).and_then(|n| n.parent.as_deref());
+        if self.refusing.contains(pid) || parent.is_some_and(|p| self.refusing.contains(p)) {
+            return Err(BErr::Transient("refused here (403)".into()));
+        }
+        Ok(())
+    }
+
+    fn check_new_name(&self, name: &str) -> Result<(), BErr> {
+        if name.contains(|c| self.refused_chars.contains(c)) {
+            return Err(BErr::InvalidName);
+        }
+        Ok(())
     }
 
     fn live_dir(&self, pid: &str) -> Result<(), BErr> {
@@ -1151,6 +1283,7 @@ impl State {
                 version: v,
                 cver: v,
                 trashed: false,
+                sealed: false,
             },
         );
         self.children
@@ -1541,7 +1674,7 @@ impl Backend for FakeBackend {
                 stack.extend(st.live_children(r).into_iter().rev());
             }
             while let Some(p) = stack.pop() {
-                if st.unlisted.contains(&p) {
+                if st.unlisted.contains(&p) || st.nodes[&p].sealed {
                     continue;
                 }
                 stack.extend(st.live_children(&p).into_iter().rev());
@@ -1563,12 +1696,26 @@ impl Backend for FakeBackend {
         self.enter(FakeOp::ListDir).await?;
         let nodes: Vec<RNode> = {
             let st = self.state.lock();
-            st.live_dir(dir)?;
+            // Drive searches with `trashed=false`: a folder in the bin lists as empty.
+            let binned =
+                self.profile.trash_flags && st.nodes.contains_key(dir) && !st.live_ancestry(dir);
+            if !binned {
+                st.live_dir(dir)?;
+            }
             let mut v: Vec<RNode> = st
                 .live_children(dir)
                 .iter()
+                .filter(|c| !binned && !st.nodes[*c].sealed)
                 .map(|c| st.rnode(&self.profile, c))
                 .collect();
+            for (_, p) in st.second_parents.iter().filter(|(d, _)| d == dir) {
+                if st.live(p).is_some() {
+                    v.push(RNode {
+                        parent: Some(dir.to_string()),
+                        ..st.rnode(&self.profile, p)
+                    });
+                }
+            }
             if st.reverse_lists {
                 v.reverse();
             }
@@ -1576,6 +1723,25 @@ impl Backend for FakeBackend {
         };
         nodes.into_iter().for_each(sink);
         Ok(())
+    }
+
+    /// Calls [`Backend::list_dir`] too (a call of its own in the counts).
+    async fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> Result<Unlisted, BErr> {
+        self.enter(FakeOp::Contents).await?;
+        self.list_dir(dir, sink).await?;
+        let st = self.state.lock();
+        let mut rest = Unlisted::default();
+        for c in st.live_children(dir) {
+            let n = &st.nodes[&c];
+            if n.sealed {
+                rest.file(&crate::names::nfc(&n.name), Some(n.mtime_ms), self.now_ms());
+            }
+        }
+        Ok(rest)
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
@@ -1590,6 +1756,11 @@ impl Backend for FakeBackend {
             .filter(|n: &RNode| !st.search_hidden.contains(&n.pid))
             .collect();
         Ok((found, ServerTime(self.now_ms())))
+    }
+
+    fn held(&self, nodes: Vec<Held>) {
+        let pids = nodes.into_iter().map(|n| n.pid);
+        self.state.lock().held.extend(pids);
     }
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
@@ -1653,10 +1824,11 @@ impl Backend for FakeBackend {
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
         self.enter(FakeOp::Stat).await?;
         let st = self.state.lock();
-        Ok(st
-            .nodes
-            .contains_key(pid)
-            .then(|| st.rnode(&self.profile, pid)))
+        Ok(st.nodes.contains_key(pid).then(|| RNode {
+            // Drive's `trashed` covers a file whose folder (or one above) is in the trash.
+            trashed: !st.live_ancestry(pid),
+            ..st.rnode(&self.profile, pid)
+        }))
     }
 
     async fn read(
@@ -1671,6 +1843,9 @@ impl Backend for FakeBackend {
             range,
         });
         self.enter(FakeOp::Read).await?;
+        if let Some(e) = self.state.lock().failing_reads.get(pid).cloned() {
+            return Err(e);
+        }
         let lie = self.state.lock().serve_instead.get(pid).cloned();
         if let Some(d) = lie {
             return Ok(body(d));
@@ -1735,8 +1910,13 @@ impl Backend for FakeBackend {
                 st.mangle_uploads -= 1;
                 data = data.slice(..data.len() - 1);
             }
+            st.may_write(match &to {
+                UploadTarget::New { parent, .. } => parent,
+                UploadTarget::Replace { pid, .. } => pid,
+            })?;
             let pid = match to {
                 UploadTarget::New { parent, name } => {
+                    st.check_new_name(name)?;
                     st.live_dir(parent)?;
                     match st.name_taken(prof, parent, name, None) {
                         Some(existing) if st.nodes[&existing].is_dir => {
@@ -1767,6 +1947,10 @@ impl Backend for FakeBackend {
                         return Err(BErr::NotFound);
                     }
                     st.check_cas(prof, pid, if_cver)?;
+                    if st.lose_replaces > 0 {
+                        st.lose_replaces -= 1;
+                        return Ok(st.rnode(prof, pid));
+                    }
                     if prof.replace_keeps_old {
                         st.check_quota(data.len() as u64, 0)?;
                         let n = st.nodes[pid].clone();
@@ -1787,9 +1971,24 @@ impl Backend for FakeBackend {
         })
     }
 
+    async fn accepts_name(&self, name: &str, _at_root: bool) -> Result<(), BErr> {
+        // No request: no latency, no throttling.
+        let mut st = self.state.lock();
+        *st.calls.entry(FakeOp::AcceptsName).or_default() += 1;
+        if let Some(e) = st
+            .fail
+            .get_mut(&FakeOp::AcceptsName)
+            .and_then(VecDeque::pop_front)
+        {
+            return Err(e);
+        }
+        st.check_new_name(name)
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
         self.enter(FakeOp::Mkdir).await?;
         self.mutate(FakeOp::Mkdir, |st, prof, now| {
+            st.check_new_name(name)?;
             st.live_dir(parent)?;
             if st.name_taken(prof, parent, name, None).is_some() {
                 return Err(BErr::NameConflict);
@@ -1817,7 +2016,13 @@ impl Backend for FakeBackend {
             let new_name = name
                 .map(str::to_string)
                 .unwrap_or_else(|| String::from_utf8_lossy(&n.name).into_owned());
-            st.live_dir(&new_parent)?;
+            if new_name.as_bytes() != n.name {
+                st.check_new_name(&new_name)?;
+            }
+            // Whether Drive takes a move into a folder in the bin is not known: here it does.
+            if !(prof.trash_flags && st.nodes.get(&new_parent).is_some_and(|d| d.is_dir)) {
+                st.live_dir(&new_parent)?;
+            }
             st.check_cas(prof, pid, if_cver)?;
             if st.is_ancestor_or_self(pid, &new_parent) {
                 return Err(BErr::Fatal("move into itself".into()));
@@ -1844,6 +2049,7 @@ impl Backend for FakeBackend {
                 Some(n) => n.data.clone(),
                 None => return Err(BErr::NotFound),
             };
+            st.check_new_name(name)?;
             st.live_dir(parent)?;
             if st.name_taken(prof, parent, name, None).is_some() {
                 return Err(BErr::NameConflict);
@@ -1859,6 +2065,7 @@ impl Backend for FakeBackend {
         self.enter(FakeOp::Trash).await?;
         self.mutate(FakeOp::Trash, |st, prof, _now| {
             st.live(pid).ok_or(BErr::NotFound)?;
+            st.may_write(pid)?;
             st.check_cas(prof, pid, if_cver)?;
             st.trash(prof, pid);
             st.trashed_log.push(pid.to_string());
@@ -1872,6 +2079,7 @@ impl Backend for FakeBackend {
             if !st.nodes.contains_key(pid) {
                 return Err(BErr::NotFound);
             }
+            st.may_write(pid)?;
             st.remove_subtree(pid);
             st.deleted_log.push(pid.to_string());
             Ok(())

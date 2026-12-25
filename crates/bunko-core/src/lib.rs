@@ -5,15 +5,15 @@
 //! optional `tokio` feature adds [`mem::spawn_blocking`], the way the server's crates hand
 //! work to tokio's blocking pool.
 
-pub mod casefold_table;
 pub mod config;
 pub mod engines;
 #[cfg(test)]
 mod fold_fastpath_diff;
 pub mod fold_groups;
+pub mod fold_table;
 pub mod generations;
 pub mod gpu_packs;
-pub mod ignorable_table;
+pub mod local_names;
 pub mod mem;
 pub mod names;
 pub mod open_retry;

@@ -128,8 +128,9 @@ impl From<std::io::Error> for DavError {
 impl DavError {
     /// A store's errors by class (spec §3.5): a precondition 412, an outage, a quota,
     /// the lease or a lapsed sign-in 503 with `Retry-After` (never 401: the reader would
-    /// blame its own login), a full store 507, a refused name 400. The answer says a
-    /// fixed text; the error's own message is the `cause`.
+    /// blame its own login), a full store 507, a refused name 400, a folder that is not
+    /// empty, or a file and folder taken for the other, 409. The answer says a fixed text;
+    /// the error's own message is the `cause`.
     pub fn from_io(e: &std::io::Error) -> Self {
         use bunko_store::ErrorClass;
         let unavailable = |what: &str, after: Option<std::time::Duration>| DavError {
@@ -187,6 +188,16 @@ impl DavError {
                 "the library storage does not take this name",
                 e,
             ),
+            _ if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                DavError::of_store(StatusCode::CONFLICT, "the folder is not empty", e)
+            }
+            // It was the other kind when the request came.
+            _ if e.kind() == std::io::ErrorKind::IsADirectory => {
+                DavError::of_store(StatusCode::CONFLICT, "this is a folder", e)
+            }
+            _ if e.kind() == std::io::ErrorKind::NotADirectory => {
+                DavError::of_store(StatusCode::CONFLICT, "this is a file", e)
+            }
             _ if e.kind() == std::io::ErrorKind::PermissionDenied => DavError::of_store(
                 StatusCode::FORBIDDEN,
                 "the library storage does not allow this",
@@ -434,6 +445,20 @@ mod tests {
             let d = DavError::from_io(&e);
             assert_eq!((d.status.as_u16(), d.context.as_str()), (status, text));
             assert_eq!(d.cause, Some(e.to_string()));
+        }
+    }
+
+    /// A file or folder that was the other kind when the request came is no fault of the
+    /// server.
+    #[test]
+    fn the_other_kind_is_a_conflict() {
+        for kind in [
+            io::ErrorKind::IsADirectory,
+            io::ErrorKind::NotADirectory,
+            io::ErrorKind::DirectoryNotEmpty,
+        ] {
+            let d = DavError::from_io(&io::Error::new(kind, "S/v.cbz"));
+            assert_eq!(d.status.as_u16(), 409, "{kind}");
         }
     }
 }

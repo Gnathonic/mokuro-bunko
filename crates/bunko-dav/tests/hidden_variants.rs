@@ -1,10 +1,10 @@
 //! One rule for which names exist, on every host: decided from the folder listings,
 //! never by opening the requested spelling. A case-sensitive disk (or a remote store)
 //! can hold two spellings of a name; the one no request reaches is hidden, and so are
-//! the files rule v1 gives to a hidden archive (its sidecars, cover and corrections,
+//! the files rule 2 gives to a hidden archive (its sidecars, cover and corrections,
 //! named by its exact stem). Nothing hidden is ever shown or read through another
 //! spelling, and the whole group is frozen: every write to a member (the winner
-//! included), to a file rule v1 gives either, or to a folder holding them, answers 409
+//! included), to a file rule 2 gives either, or to a folder holding them, answers 409
 //! until the variants are merged by hand. No request makes a second spelling of a
 //! name.
 //!
@@ -44,9 +44,19 @@ async fn req(
 
 /// The same as the cloud-root owner (its corrections are the physical files).
 async fn as_owner(env: &Env, method: &str, path: &str, body: &[u8]) -> Resp {
+    as_owner_with(env, method, path, &[], body).await
+}
+
+async fn as_owner_with(
+    env: &Env,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Resp {
     let mut ctx = env.ctx(Some("admin"));
     ctx.owns_cloud_root = true;
-    let (mut parts, body) = request(method, path, &[], body).into_parts();
+    let (mut parts, body) = request(method, path, headers, body).into_parts();
     env.dav.path_case().rewrite_request(&mut parts);
     env.send_ctx(ctx, Request::from_parts(parts, body)).await
 }
@@ -309,7 +319,7 @@ async fn a_folder_holding_a_hidden_entry_is_never_deleted_whole() {
     );
 }
 
-/// An account's correction of a hidden archive (`edits/S/v.edit.mokuro`, rule v1's for
+/// An account's correction of a hidden archive (`edits/S/v.edit.mokuro`, rule 2's for
 /// `v.cbz`) is never the reachable `V.cbz`'s: not listed beside it, not read, written or
 /// deleted through `V.edit.mokuro`.
 #[tokio::test]
@@ -528,12 +538,62 @@ async fn per_user_files_exist_by_the_listing() {
     );
 }
 
-/// An account sees its own corrections beside the library files, so a library file
-/// spelled like one of them (`v.EDIT.mokuro` beside alice's `V.edit.mokuro`, a name rule
-/// v1 does not read as a correction) would be a second spelling in its listings: the
-/// write is refused (409), the same on every host, and nothing is made.
+/// The cloud-root owner's correction is the file in the shared folder, read by whoever
+/// opens that folder directly. While it is listed under a name Mokuro Reader 1.11 and
+/// 1.12 do not pair with the volume (`V.EDIT.mokuro`, made by hand), a client asking for
+/// `V.edit.mokuro` is told to rename it instead of saving where it sees nothing; one
+/// writing to the listed name saves. Everyone else's own copy is not concerned.
 #[tokio::test]
-async fn a_library_name_an_accounts_correction_spells_otherwise_is_refused() {
+async fn the_owners_correction_is_saved_only_where_the_client_sees_it() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("S")).unwrap();
+    std::fs::write(env.lib("S/V.cbz"), b"v").unwrap();
+    std::fs::write(env.lib("S/V.EDIT.mokuro"), layer("hand")).unwrap();
+    let (usual, listed) = (
+        "/mokuro-reader/S/V.edit.mokuro",
+        "/mokuro-reader/S/V.EDIT.mokuro",
+    );
+    let put = as_owner(&env, "PUT", usual, &layer("owner")).await;
+    assert_eq!(put.code(), 409, "{}", put.text());
+    assert_eq!(put.json()["reason"], "case-variant");
+    // The file is this account's own: it is the one that may rename it.
+    let detail = put.json()["detail"].as_str().unwrap().to_string();
+    assert!(
+        detail.contains("Rename that file to \"V.edit.mokuro\""),
+        "{detail}"
+    );
+    assert_eq!(
+        std::fs::read(env.lib("S/V.EDIT.mokuro")).unwrap(),
+        layer("hand")
+    );
+    let got = as_owner(&env, "GET", usual, b"").await;
+    assert_eq!((got.code(), got.body), (200, layer("hand")));
+    let put = as_owner(&env, "PUT", listed, &layer("owner")).await;
+    assert_eq!(put.code(), 204, "{}", put.text());
+    assert_eq!(names(&env.lib("S")), ["V.EDIT.mokuro", "V.cbz"]);
+    let put = req(&env, Some("alice"), "PUT", usual, &[], &layer("alice")).await;
+    assert_eq!(put.code(), 201, "{}", put.text());
+    assert_eq!(
+        names(&env.base.join("users/alice/edits/S")),
+        ["V.edit.mokuro"]
+    );
+    // Renamed as told, the owner's saves under the usual name too.
+    let headers = [("destination", dest(usual))];
+    let headers = headers.each_ref().map(|(k, v)| (*k, v.as_str()));
+    let moved = as_owner_with(&env, "MOVE", listed, &headers, b"").await;
+    assert!(matches!(moved.code(), 201 | 204), "{}", moved.text());
+    let put = as_owner(&env, "PUT", usual, &layer("renamed")).await;
+    assert_eq!(put.code(), 204, "{}", put.text());
+    assert_eq!(names(&env.lib("S")), ["V.cbz", "V.edit.mokuro"]);
+}
+
+/// An account sees its own corrections beside the library files. A name spelled
+/// otherwise than one of them (`v.EDIT.mokuro` beside alice's `V.edit.mokuro`) is, by
+/// sidecar names rule 2 (ids folded), that very correction: the write replaces it in
+/// alice's copy, in its listed spelling, the same on every host, and nothing is made in
+/// the library.
+#[tokio::test]
+async fn a_correction_spelled_otherwise_is_that_correction() {
     let env = Env::new();
     std::fs::create_dir_all(env.lib("S")).unwrap();
     std::fs::write(env.lib("S/V.cbz"), b"v").unwrap();
@@ -556,8 +616,14 @@ async fn a_library_name_an_accounts_correction_spells_otherwise_is_refused() {
         &layer("again"),
     )
     .await;
-    assert_eq!(put.code(), 409, "{}", put.text());
+    assert_eq!(put.code(), 204, "{}", put.text());
     assert_eq!(names(&env.lib("S")), ["V.cbz"]);
+    let overlay = env.base.join("users/alice/edits/S");
+    assert_eq!(names(&overlay), ["V.edit.mokuro"]);
+    assert_eq!(
+        std::fs::read(overlay.join("V.edit.mokuro")).unwrap(),
+        layer("again")
+    );
     let listing = req(
         &env,
         Some("alice"),

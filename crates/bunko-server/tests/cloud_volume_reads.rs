@@ -165,7 +165,7 @@ fn a_cloud_cover_costs_the_directory_and_one_member() {
     );
     match got {
         Cover::Image(b) => assert!(b == cover, "the first sorted image"),
-        Cover::None(why) => panic!("no cover: {why}"),
+        other => panic!("no cover: {other:?}"),
     }
     assert!(
         bytes < 3 * MIB + cover.len() as u64,
@@ -173,6 +173,51 @@ fn a_cloud_cover_costs_the_directory_and_one_member() {
         log.len()
     );
     assert_eq!(t.store.cache_stats().spools, 0, "no download");
+}
+
+/// A cover the storage would not take the name of is not made: the volume is not read, and
+/// nothing waits or fails in the outbox. The others get theirs.
+#[test]
+fn a_cover_whose_name_the_storage_refuses_is_not_made() {
+    let page = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bunko-ocr/tests/fixtures/jxl/page-rgb.jxl"),
+    )
+    .unwrap();
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    w.start_file("001.jxl", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    w.write_all(&page).unwrap();
+    let zip = w.finish().unwrap().into_inner();
+    let t = T::start(&[("S/Re:Zero 1.cbz", &zip), ("S/v1.cbz", &zip)]);
+    // As the server registers it with the store.
+    bunko_store::register_classifier(|e| {
+        let refused = matches!(e.downcast_ref(), Some(bunko_remote::BErr::InvalidName));
+        refused.then_some(bunko_store::ErrorClass::InvalidName)
+    });
+    t.store.backend().refuse_in_new_names(":");
+    t.store.backend().reset_calls();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let covers = Arc::new(bunko_server::thumbs::Thumbnails::default());
+    let task = {
+        let _in = rt.enter();
+        covers.spawn_remote(t.root.clone(), stop.clone())
+    };
+    let made = t.root.join("S/v1.webp");
+    let t0 = std::time::Instant::now();
+    while !bunko_store::fs::is_file(&made) || covers.pending() > 0 {
+        assert!(t0.elapsed() < WAIT, "no cover");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.cancel();
+    rt.block_on(task).unwrap();
+    assert!(t.store.wait_outbox_idle(WAIT));
+    let log = t.store.backend().read_log();
+    let refused = &t.pids["S/Re:Zero 1.cbz"];
+    assert!(log.iter().all(|r| r.pid != *refused), "{log:?}");
+    assert!(t.store.outbox().iter().all(|o| o.state != "FAILED"));
+    assert!(t.store.conflicts().is_empty(), "{:?}", t.store.conflicts());
 }
 
 #[test]

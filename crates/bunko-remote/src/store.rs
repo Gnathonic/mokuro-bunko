@@ -52,6 +52,7 @@ use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::ThreadId;
 use std::time::{Duration, SystemTime};
 
+use bunko_core::local_names::local_name;
 use bunko_store::{
     Caps, DirEntry, File, FoldedChild, Health, LibraryStore, LocalPath, Meta, OpenOptions,
     Published, ReadDir, RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink,
@@ -76,8 +77,8 @@ use crate::outbox::{Failpoint, Gate, Op, OpSummary};
 use crate::series_queue::{SeriesQueueSink, SeriesQueueSource, SeriesQueueTiming};
 use crate::state::StateDb;
 use crate::status::{
-    DEFAULT_TTL, Fence, Lease, LeaseConfig, LeaseEvent, LeaseHandle, LeaseRecord, LeaseStore,
-    MEGA_TTL, SqliteLeaseStore,
+    DEFAULT_TTL, Fence, Lease, LeaseConfig, LeaseEvent, LeaseFault, LeaseHandle, LeaseRecord,
+    LeaseStore, MEGA_TTL, SqliteLeaseStore,
 };
 
 thread_local! {
@@ -527,7 +528,6 @@ pub(crate) struct Core<B: Backend> {
     pub gov: Arc<Governor>,
     /// Deferred writes above this many outbox bytes fail with `StorageFull`.
     pub outbox_max: u64,
-    pub caps: BackendCaps,
     pub index: Arc<Mutex<Index>>,
     pub blobs: Arc<BlobCache>,
     pub zipdir: Arc<ZipDirCache>,
@@ -554,6 +554,9 @@ pub(crate) struct Core<B: Backend> {
     /// The id of the op the worker took (0: none); set and read under `ops`, so a
     /// newer write never supersedes the op being sent (outbox.rs `stage_deferred`).
     pub running: AtomicU64,
+    /// Deferred ops staged but not yet shown in the index ([`Core::save_staged`]): the
+    /// worker leaves them alone. Lock order: the index, `ops`, this.
+    pub unshown: Mutex<HashSet<u64>>,
     /// One op runs at a time: the worker's, or a Sync caller's (the barrier).
     pub exec: tokio::sync::Mutex<()>,
     /// The commit window, shared with the feed ([`Feed::with_commit_gate`]): an op
@@ -563,7 +566,8 @@ pub(crate) struct Core<B: Backend> {
     /// this, then the index.
     pub commit_gate: Arc<tokio::sync::RwLock<()>>,
     pub wake: tokio::sync::Notify,
-    /// `(pid, cver)` echoes the feed delivered (COMMITTED → CONFIRMED).
+    /// `(pid, cver)`, as the ledger has it, of the echoes the feed delivered
+    /// (COMMITTED → CONFIRMED).
     pub echoed: Arc<Mutex<HashSet<(String, String)>>>,
     pub gate: Mutex<Option<Gate>>,
     pub fence: OnceLock<Fence>,
@@ -644,13 +648,15 @@ impl FeedState for LedgerFeed {
     }
 
     fn is_own_echo(&self, pid: &str, parent_pid: Option<&str>, name: &str, cver: &str) -> bool {
-        let echo = self.state.is_echo(pid, parent_pid, name, cver);
-        if echo {
-            self.echoed
-                .lock()
-                .insert((pid.to_string(), cver.to_string()));
+        let rows = self.state.echo_of(pid, parent_pid, name, cver);
+        if rows.is_empty() {
+            return false;
         }
-        echo
+        // As the write recorded it: its op waits for that version.
+        self.echoed
+            .lock()
+            .extend(rows.into_iter().map(|cver| (pid.to_string(), cver)));
+        true
     }
 
     fn is_own_delete(&self, pid: &str, cver: &str) -> bool {
@@ -693,13 +699,18 @@ impl LeaseStore for StateLease {
 }
 
 impl<B: Backend> Core<B> {
+    /// What the provider can do, as the driver knows it now.
+    pub(crate) fn caps(&self) -> BackendCaps {
+        self.backend.caps()
+    }
+
     /// One read of `v` pinned to the indexed version (D24): `range` is inclusive.
     pub(crate) async fn read_pinned(
         &self,
         v: &Ver,
         range: Option<(u64, u64)>,
     ) -> Result<Vec<u8>, BErr> {
-        let pinned = self.caps.pinned_read && v.pin.is_some();
+        let pinned = self.caps().pinned_read && v.pin.is_some();
         let pin = if pinned { v.pin.as_deref() } else { None };
         // The bound comes first: never ask for, or buffer, more than the indexed
         // version holds.
@@ -759,7 +770,7 @@ impl<B: Backend> Core<B> {
     pub(crate) async fn download(self: Arc<Self>, entry: SpoolPinGuard, v: Ver) {
         let e = entry.entry.clone();
         let mut r = self.download_inner(&e, &v).await;
-        let pinned = self.caps.pinned_read && v.pin.is_some();
+        let pinned = self.caps().pinned_read && v.pin.is_some();
         if !pinned && matches!(r, Err(BErr::Transient(_))) && self.check_version(&v).await.is_err()
         {
             r = Err(BErr::PreconditionFailed);
@@ -805,7 +816,7 @@ impl<B: Backend> Core<B> {
             .room
             .attempt("spool create", v.size, || std::fs::File::create(&e.path))
             .map_err(local)?;
-        let pinned = self.caps.pinned_read && v.pin.is_some();
+        let pinned = self.caps().pinned_read && v.pin.is_some();
         let pin = if pinned { v.pin.as_deref() } else { None };
         let mut body = self.backend.read(&v.pid, pin, None).await?;
         let mut h = Hasher::new(v.hash.as_ref().map(|x| x.0));
@@ -1134,7 +1145,6 @@ impl<B: Backend> RemoteStore<B> {
             backend,
             gov,
             outbox_max: budgets.outbox_max,
-            caps,
             index,
             blobs,
             zipdir: zipdir.clone(),
@@ -1166,6 +1176,7 @@ impl<B: Backend> RemoteStore<B> {
             ops,
             seq: AtomicU64::new(0),
             running: AtomicU64::new(0),
+            unshown: Mutex::new(HashSet::new()),
             exec: tokio::sync::Mutex::new(()),
             commit_gate,
             wake: tokio::sync::Notify::new(),
@@ -1231,7 +1242,7 @@ impl<B: Backend> RemoteStore<B> {
             handle.spawn(start_lease(core.clone(), cfg.clone(), lease.clone()));
         }
         // The merge thread also runs duplicate merges where the provider has them.
-        let merges = cfg.case_merge || (cfg.dedup && core.caps.duplicate_names);
+        let merges = cfg.case_merge || (cfg.dedup && core.caps().duplicate_names);
         let store = Arc::new_cyclic(|me| RemoteStore {
             me: me.clone(),
             cfg,
@@ -1340,9 +1351,10 @@ impl<B: Backend> RemoteStore<B> {
     }
 
     /// Disconnect step 1, "Export to a folder" (§7): copy the bytes of every op that
-    /// still owes its write (HELD and FAILED ones included) to `<to>/<library path>`.
-    /// A name already taken in `to` gets ` (<op id>)` before its extension. Moves and
-    /// trashes carry no bytes and are skipped. Returns the files written.
+    /// still owes its write (HELD and FAILED ones included) to `<to>/<library path>`,
+    /// each name as this disk takes it ([`bunko_core::local_names`]). A name already
+    /// taken in `to` gets ` (<op id>)` before its extension. Moves and trashes carry no
+    /// bytes and are skipped. Returns the files written.
     pub fn export_outbox(&self, to: &Path) -> io::Result<Vec<PathBuf>> {
         let ops: Vec<Op> = self
             .core
@@ -1367,17 +1379,17 @@ impl<B: Backend> RemoteStore<B> {
             if !src.is_file() {
                 continue;
             }
-            let mut dest = to.join(op.dest.to_string());
+            let rel = op.dest.to_string();
+            let mut dest = to.to_path_buf();
+            dest.extend(rel.split('/').map(|s| local_name(s).into_owned()));
             if dest.exists() {
-                let stem = dest
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let ext = dest
+                let name = Path::new(rel.rsplit('/').next().unwrap_or_default());
+                let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+                let ext = name
                     .extension()
                     .map(|e| format!(".{}", e.to_string_lossy()))
                     .unwrap_or_default();
-                dest.set_file_name(format!("{stem} ({}){ext}", op.id));
+                dest.set_file_name(&*local_name(&format!("{stem} ({}){ext}", op.id)));
             }
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -1494,6 +1506,15 @@ impl<B: Backend> RemoteStore<B> {
             .is_ok()
     }
 
+    /// Wait (as [`Self::wait_steady`]) until the first sync of this run is over. The index
+    /// is whole then, also while removals from before are held back.
+    pub fn wait_synced(&self, timeout: Duration) -> bool {
+        self.block_on("wait_synced", async {
+            let synced = self.core.feed.wait_synced();
+            matches!(tokio::time::timeout(timeout, synced).await, Ok(Ok(())))
+        })
+    }
+
     pub fn config(&self) -> &RemoteStoreConfig {
         &self.cfg
     }
@@ -1529,17 +1550,58 @@ impl<B: Backend> RemoteStore<B> {
 
     /// Why new OCR work waits though the store is reachable (the scheduler's hold
     /// reason): the disk is under the free-space floor and evicting the spool and the
-    /// blobs could not lift it (`storage-disk-low`), or Deferred writes waiting in the
-    /// outbox exceed `outbox_hold_mb` (`storage-outbox-full`). Evicts nothing (the
+    /// blobs could not lift it (`storage-disk-low`), another Bunko holds the library,
+    /// whatever the change feed's state (`storage-lease`), the library did not take this
+    /// Bunko's marker, so no result could land ([`Self::claim_refused`],
+    /// `storage-not-writable`), its markers could not be read ([`Self::claim_unread`],
+    /// `storage-offline`), or Deferred writes waiting in the outbox exceed
+    /// `outbox_hold_mb` (`storage-outbox-full`). Evicts nothing (the
     /// floor acts when the store writes: a claim's spool does). Checked on every
     /// scheduler tick, so claims resume within a second of space returning.
     pub fn claims_held(&self) -> Option<&'static str> {
         if !self.core.room.could_clear_floor() {
             Some("storage-disk-low")
+        } else if matches!(
+            self.lease.get().map(LeaseHandle::event),
+            Some(LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. })
+        ) {
+            Some("storage-lease")
+        } else if self.claim_refused().is_some() {
+            Some("storage-not-writable")
+        } else if self.claim_unread().is_some() {
+            Some("storage-offline")
         } else if self.outbox_bytes() > self.core.budgets.outbox_hold {
             Some("storage-outbox-full")
         } else {
             None
+        }
+    }
+
+    /// The error the library gave this Bunko's marker, while nothing may be written
+    /// because of it: the last claim (or heartbeat, once its lease ran out) was not
+    /// taken, whoever held the library before. The lease tries again by itself. A claim
+    /// that failed on a lost sign-in or a throttle does not count: the store's health
+    /// says so while it lasts. Nor does a library this Bunko releases.
+    pub fn claim_refused(&self) -> Option<String> {
+        self.claim_failed(LeaseFault::NotWritten)
+    }
+
+    /// The error of the last look at the library's markers, while nothing may be written
+    /// because of it: whether another Bunko uses the library is not known. The lease
+    /// looks again by itself.
+    pub fn claim_unread(&self) -> Option<String> {
+        self.claim_failed(LeaseFault::NotRead)
+    }
+
+    fn claim_failed(&self, by: LeaseFault) -> Option<String> {
+        let lease = self.lease.get()?;
+        match lease.event() {
+            LeaseEvent::HeartbeatFailed { error, fault }
+                if fault == by && !self.core.fence_open() && !lease.fence().is_shut() =>
+            {
+                Some(error)
+            }
+            _ => None,
         }
     }
 
@@ -1715,6 +1777,18 @@ impl<B: Backend> RemoteStore<B> {
         Ok(rel)
     }
 
+    /// [`Self::rel`] of an entry about to be made at `p`: a name that no entry is shown
+    /// under is one the storage does not take (400), not a missing file.
+    pub(crate) fn new_rel(&self, p: &Path) -> io::Result<RelPath> {
+        self.rel(p).map_err(|e| {
+            if p.starts_with(&self.cfg.root) {
+                berr_to_io(BErr::InvalidName)
+            } else {
+                e
+            }
+        })
+    }
+
     pub(crate) fn lookup(&self, p: &Path) -> io::Result<Entry> {
         let rel = self.rel(p)?;
         self.core
@@ -1732,7 +1806,7 @@ impl<B: Backend> RemoteStore<B> {
                 size: op.size,
                 mtime_ns: crate::names::effective_mtime_ns(
                     op.created_at,
-                    self.core.caps.mtime_granularity_ns,
+                    self.core.caps().mtime_granularity_ns,
                     &op.op_id(),
                     &sha,
                 ),
@@ -1802,6 +1876,11 @@ impl<B: Backend> RemoteStore<B> {
     /// The bytes of a small file version and their sha256: the blob cache, else one
     /// pinned read (provider hash verified) that fills it.
     pub(crate) fn small_bytes(&self, v: &Ver) -> io::Result<(Vec<u8>, [u8; 32])> {
+        self.small_version(v).map_err(berr_to_io)
+    }
+
+    /// [`Self::small_bytes`] with the provider's own error.
+    pub(crate) fn small_version(&self, v: &Ver) -> Result<(Vec<u8>, [u8; 32]), BErr> {
         let cached = |s: &Self| {
             let sha = s.core.blobs.lookup(&v.pid, &v.cver)?;
             s.core.blobs.read(&sha).map(|d| (d, sha))
@@ -1813,12 +1892,10 @@ impl<B: Backend> RemoteStore<B> {
         if let Some(hit) = cached(self) {
             return Ok(hit);
         }
-        let data = self
-            .block_on("open", self.core.read_pinned(v, None))
-            .map_err(berr_to_io)?;
+        let data = self.block_on("open", self.core.read_pinned(v, None))?;
         let mut h = Hasher::new(v.hash.as_ref().map(|x| x.0));
         h.update(&data);
-        let sha = h.finish(v.hash.as_ref()).map_err(berr_to_io)?;
+        let sha = h.finish(v.hash.as_ref())?;
         if let Err(e) = self.core.blobs.insert(&v.pid, &v.cver, &data, sha) {
             tracing::warn!("blob cache insert: {e}");
         }
@@ -1867,8 +1944,7 @@ async fn start_lease<B: Backend>(
     if adopted.wait_for(|a| *a).await.is_err() {
         return;
     }
-    let mut rx = core.feed.subscribe();
-    if rx.wait_for(|s| *s == EngineState::Steady).await.is_err() {
+    if core.feed.wait_synced().await.is_err() {
         return;
     }
     let root = loop {
@@ -1908,12 +1984,12 @@ async fn start_lease<B: Backend>(
         .cloned()
         .collect();
     lc.per_user_files = cfg.per_user_files.clone();
-    let mega = core.caps.push && !core.caps.atomic_replace;
+    let mega = core.caps().push && !core.caps().atomic_replace;
     lc.ttl = cfg
         .lease_ttl
         .unwrap_or(if mega { MEGA_TTL } else { DEFAULT_TTL });
     lc.heartbeat_new_node = mega;
-    lc.dedup = cfg.dedup && core.caps.duplicate_names;
+    lc.dedup = cfg.dedup && core.caps().duplicate_names;
     // The marker follows the canonical root: readers look in `roots()[0]`.
     let index = core.index.clone();
     let mut lease = Lease::new(core.backend.clone(), root, lc, store, cfg.dir.join("lease"))
@@ -2006,10 +2082,10 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
             remote: true,
             symlinks: false,
             local_paths: false,
-            atomic_replace: self.core.caps.atomic_replace,
-            server_copy: self.core.caps.server_copy,
+            atomic_replace: self.core.caps().atomic_replace,
+            server_copy: self.core.caps().server_copy,
             trash_on_delete: true,
-            content_versions: self.core.caps.content_versions,
+            content_versions: self.core.caps().content_versions,
         }
     }
 
@@ -2258,14 +2334,38 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     }
 
     /// A Sync write needs the lease fence open (§9.2): otherwise the error its
-    /// publish would give (this Bunko still claiming, or another one holding it).
+    /// publish would give (this Bunko still claiming, or another one holding it). A
+    /// new name must be one the provider takes ([`Self::check_new_name`]).
     fn writable(&self, p: &Path) -> io::Result<()> {
-        self.rel(p)?;
+        let rel = self.new_rel(p)?;
         if self.core.fence_open() {
-            Ok(())
+            self.check_new_name(&rel)
         } else {
             Err(self.core.fence_refusal())
         }
+    }
+
+    /// As [`Self::writable`], but a listed name is asked about too: the caller removes
+    /// its entry next.
+    fn takes_name(&self, p: &Path) -> io::Result<()> {
+        let rel = self.new_rel(p)?;
+        if self.core.fence_open() {
+            self.check_name_anew(&rel)
+        } else {
+            Err(self.core.fence_refusal())
+        }
+    }
+
+    /// A write that waits to be sent moves as it is; anything else the provider is asked for.
+    fn still_there(&self, p: &Path) -> io::Result<()> {
+        let (rel, e) = (self.rel(p)?, self.lookup(p)?);
+        let Some(pid) = e.winner_pid else {
+            return Ok(());
+        };
+        let core = self.core.clone();
+        self.block_on("move", async move {
+            core.still_there(&rel, &pid, e.is_dir).await
+        })
     }
 
     /// Room for `len` bytes above the free-space floor, after evicting the spool and

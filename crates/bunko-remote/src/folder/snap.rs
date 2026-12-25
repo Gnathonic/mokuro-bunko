@@ -3,22 +3,20 @@
 //! generation the caller holds, `next` the one the last `changes` call returned, kept
 //! until the caller moves on to it (delivery is at least once).
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{Cursor, Pid};
+use crate::held::Entries;
 
 pub(crate) const SNAPSHOT_FILE: &str = "folder-snapshot.json";
-
-/// pid → (version, is_dir), the root (`""`) included.
-pub(crate) type Entries = BTreeMap<Pid, (String, bool)>;
 
 /// One generation of the snapshot.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Generation {
     pub gen_no: u64,
+    /// The root (`""`) included.
     pub entries: Entries,
 }
 
@@ -29,6 +27,30 @@ pub(crate) struct SnapFile {
     pub base: Generation,
     /// The generation the last `changes` call returned, until the caller uses it.
     pub next: Option<Generation>,
+    /// The folder held something when it was last there ([`SnapFile::held`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<bool>,
+}
+
+impl SnapFile {
+    fn newest(&self) -> &Generation {
+        self.next.as_ref().unwrap_or(&self.base)
+    }
+
+    /// The newest listing shows more than the folder itself.
+    pub(crate) fn holds_something(&self) -> bool {
+        self.newest().entries.keys().any(|p| !p.is_empty())
+    }
+
+    /// Did the folder hold something when it was last there? A listing without the folder
+    /// itself was made while that was gone and says nothing: then as `before`.
+    pub(crate) fn held(&self, before: bool) -> bool {
+        if self.newest().entries.contains_key("") {
+            self.holds_something()
+        } else {
+            before
+        }
+    }
 }
 
 pub(crate) fn load(state_dir: &Path) -> Option<SnapFile> {

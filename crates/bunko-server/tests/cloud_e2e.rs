@@ -217,6 +217,9 @@ async fn an_unocrd_cloud_volume_is_ocrd_and_everything_lands_in_the_cloud() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("storage");
     let fake = fake_library();
+    // A folder whose name no path can hold gets its files too.
+    let ranma = fake.reader_mkdir_in(&fake.node_at(ROOT).unwrap().pid, "Ranma 1/2");
+    fake.reader_put_in(&ranma.pid, "Ranma 1/2 v1.cbz", &cbz(2));
     let server = Server::start(&base, &fake, Some(quick), |_| {}).await;
     let store = server.store();
 
@@ -270,6 +273,18 @@ async fn an_unocrd_cloud_volume_is_ocrd_and_everything_lands_in_the_cloud() {
         ".mokuro-series-queue.json",
     ] {
         assert_eq!(copies(&fake, "Series", name).await, 1, "{name}");
+    }
+    for name in [
+        "Ranma 1/2 v1.mokuro",
+        "Ranma 1/2 v1.webp",
+        "series.json",
+        ".mokuro-series-queue.json",
+    ] {
+        let until = Instant::now() + Duration::from_secs(30);
+        while fake.find_named(&ranma.pid, name).await.unwrap().0.len() != 1 {
+            assert!(Instant::now() < until, "{name} is beside its volume");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     // Nothing on disk under the synthetic root.
     assert!(!server.services.core.layout.library().exists());
@@ -594,6 +609,52 @@ async fn an_emptied_cloud_folder_retires_its_series_file_only_while_online() {
     assert!(!catalog.to_string().contains("\"Gone\""), "{catalog}");
     assert!(store.conflicts().is_empty(), "{:?}", store.conflicts());
     fake.set_list_hook(None);
+    server.stop().await;
+}
+
+/// Removals are held back when the server starts again. What the storage has is in the
+/// index all the same: new volumes get their OCR and covers, not only once the hold ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_removals_are_held_back_starts_the_library_services() {
+    use bunko_store::{Health, LibraryStore as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let fake = fake_library();
+    for i in 0..10 {
+        fake.reader_put(&format!("{ROOT}/Other/f{i}.jpg"), b"x");
+    }
+    let server = Server::start(&base, &fake, Some(touchy), |_| {}).await;
+    let store = server.store();
+    eventually("the library services", Duration::from_secs(60), || {
+        store.adopted() && server.services.library.is_started()
+    })
+    .await;
+    fake.reader_delete(&format!("{ROOT}/Other"));
+    store.feed().poll_now();
+    eventually("suspect", Duration::from_secs(10), || {
+        store.health() == Health::Suspect
+    })
+    .await;
+    drop(store);
+    server.stop().await;
+
+    let server = Server::start(&base, &fake, Some(touchy), |_| {}).await;
+    let store = server.store();
+    eventually("the library services", Duration::from_secs(60), || {
+        server.services.library.is_started()
+    })
+    .await;
+    fake.reader_put(&format!("{ROOT}/Series/Vol 3.cbz"), &cbz(1));
+    store.feed().poll_now();
+    eventually("its OCR and cover", Duration::from_secs(60), || {
+        node(&fake, "Series/Vol 3.mokuro").is_some() && node(&fake, "Series/Vol 3.webp").is_some()
+    })
+    .await;
+    assert_eq!(store.health(), Health::Suspect);
+    let held = server.services.core.layout.library().join("Other/f1.jpg");
+    assert!(bunko_store::fs::exists(held), "still listed");
+    drop(store);
     server.stop().await;
 }
 

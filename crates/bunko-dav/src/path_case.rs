@@ -14,11 +14,9 @@
 //! `kingdom/Vol 13.cbz` lands in (or reads) `Kingdom/`, and every layer below -- the auth
 //! gate's ownership checks, the series.json PUT, the DAV handler, the database rows keyed
 //! by library path -- sees one spelling for one file. A segment that names nothing keeps
-//! the client's spelling: that is the case-preserving half. Except for a personal or
-//! curated layer name (`V.edit.mokuro`, `V.curated.mokuro`): it never takes the spelling
-//! of a listed entry that is one name with it but no such layer (`V.ed\u{200B}it.mokuro`,
-//! `V.EDIT.mokuro`), so auth and DAV classify the layer the request names, an account's
-//! own correction staying its own.
+//! the client's spelling: that is the case-preserving half. A layer id is read on the
+//! same fold (sidecar names rule 2), so the listed spelling of a personal or curated layer
+//! (`V.EDIT.mokuro` for `V.edit.mokuro`) is that layer still, to auth and to DAV.
 //!
 //! A folder that already holds two or more spellings of one name (only a case-sensitive
 //! disk or a remote store can) is addressed through ONE of them, whatever the request
@@ -26,7 +24,7 @@
 //! store's oldest spelling, the one its case merge keeps), else the byte-smallest. The
 //! others are shadowed. Such a case-variant group is frozen until it is merged by hand
 //! ([`bunko_core::fold_groups`], [`frozen`]): every write to a member, the winner
-//! included, to a file rule v1 gives (or would give) an archive of it, or to a folder
+//! included, to a file rule 2 gives (or would give) an archive of it, or to a folder
 //! holding one answers 409 (`crate::methods`); reads still reach the winner.
 //!
 //! The per-user names at the reader root (`history`, `goals.json`, ...) are reserved in
@@ -79,7 +77,7 @@ fn listing(parent: &Path, top: bool) -> Option<Vec<(String, bool)>> {
 
 /// The fold groups of `parent`'s listing `entries`
 /// ([`bunko_core::fold_groups::FoldGroups`]): which names no request reaches (every
-/// spelling of a name but the one [`on_disk_name`] picks, and every file rule v1 gives
+/// spelling of a name but the one [`on_disk_name`] picks, and every file rule 2 gives
 /// to a shadowed archive) and which the freeze holds (no write touches them until the
 /// case variants are merged by hand).
 fn groups_in(parent: &Path, entries: &[(String, bool)]) -> FoldGroups {
@@ -101,7 +99,7 @@ fn hidden_in(parent: &Path, entries: &[(String, bool)]) -> std::collections::Has
 
 /// Where the library path `rel` (below `library`, as PathCase resolved it) meets the
 /// freeze ([`bunko_core::fold_groups::frozen_along`]): a segment that is a member of a
-/// case-variant group, or a file rule v1 gives (or would give, once written) to an
+/// case-variant group, or a file rule 2 gives (or would give, once written) to an
 /// archive such a group freezes, in any folder on the way. Every write to it answers
 /// 409. From the listings alone, so every host answers alike.
 pub(crate) fn frozen(library: &Path, rel: &str) -> Option<Frozen> {
@@ -116,17 +114,12 @@ pub(crate) fn frozen(library: &Path, rel: &str) -> Option<Frozen> {
     })
 }
 
-/// Whether the listed file `on_disk` could be hidden by a shadowed archive: rule v1
-/// gives an archive only `.mokuro`, `.mokuro.gz`, `.webp` and `.nocover` files, matched
-/// on the listed spelling (ASCII case only, as [`bunko_core::sidecar_names`] does). Asked
-/// of the listed name, never the requested one: a request may spell the suffix in
-/// characters the filename fold joins to it (`.mo\u{212A}uro`, a Kelvin sign) and still
-/// reach the sidecar.
+/// Whether the listed file `on_disk` could be hidden by a shadowed archive: rule 2 gives
+/// an archive only `.mokuro`, `.mokuro.gz`, `.webp` and `.nocover` files, the suffix read
+/// on the fold (`.mo\u{212A}uro`, a Kelvin sign, is `.mokuro`).
 fn may_be_hidden_by_archive(on_disk: &str) -> bool {
-    use bunko_core::sidecar_names::{split_mokuro, strip_suffix_ci};
-    split_mokuro(on_disk).is_some()
-        || strip_suffix_ci(on_disk, ".webp").is_some()
-        || strip_suffix_ci(on_disk, ".nocover").is_some()
+    use bunko_core::sidecar_names::{Suffix, suffix_of};
+    suffix_of(on_disk).is_some_and(|suffix| suffix != Suffix::Cbz)
 }
 
 #[cfg(test)]
@@ -303,7 +296,7 @@ fn finish_on_disk_name(
         return None;
     }
     // One spelling, and nothing can hide it: a folder, a folder with no archive, or a
-    // file rule v1 gives no archive.
+    // file rule 2 gives no archive.
     if variants.len() == 1
         && (variants[0].1 || !saw_cbz || !may_be_hidden_by_archive(&variants[0].0))
     {
@@ -320,7 +313,7 @@ fn finish_on_disk_name(
 /// listed names fold alike (only a case-sensitive disk or a remote store can hold them),
 /// the store's [`case_winner`] when it is listed (a remote store's oldest spelling, the
 /// one its case merge keeps), else the byte-smallest. The other spellings, and the files
-/// rule v1 gives to a shadowed archive ([`hidden_in`]), are never addressed. The listing
+/// rule 2 gives to a shadowed archive ([`hidden_in`]), are never addressed. The listing
 /// is always checked live: no probe, no stale marker across request boundaries.
 ///
 /// At the library root (`top`) a name that folds to a per-user name (`History`,
@@ -800,26 +793,6 @@ pub(crate) fn listed_entry(library: &Path, relative: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
-/// Is `requested` a personal or curated layer name (`V.edit.mokuro`, `V.curated.mokuro`,
-/// exact as rule v1 reads ids: [`sidecar_names::reserved_layer_of`]) that the listed
-/// entry `listed` of `parent`, one name with it by the fold, is not
-/// (`V.ed\u{200B}it.mokuro`, `V.EDIT.mokuro`, made by hand or before 0.8)? Then a
-/// request for the layer keeps its own spelling: it is an account's own correction or
-/// the shared layer, never that entry (whose bytes another account wrote). From the
-/// listing.
-///
-/// [`sidecar_names::reserved_layer_of`]: bunko_core::sidecar_names::reserved_layer_of
-fn layer_spelled_otherwise(parent: &Path, requested: &str, listed: &str) -> bool {
-    use bunko_core::sidecar_names::{LayerClass, layer_class, reserved_layer_of, split_layer};
-    if !split_layer(requested).is_some_and(|(_, id, _)| layer_class(id) != LayerClass::Other) {
-        return false;
-    }
-    let files = crate::personal::names_in(parent);
-    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-    let class = reserved_layer_of(requested, &refs);
-    class.is_some() && reserved_layer_of(listed, &refs) != class
-}
-
 fn resolve(base: &Path, relative: &str, keep: Option<&str>, top_reserved: bool) -> String {
     let mut parts: Vec<String> = relative.split('/').map(str::to_string).collect();
     if parts.iter().any(|p| p == "..") {
@@ -843,9 +816,6 @@ fn resolve(base: &Path, relative: &str, keep: Option<&str>, top_reserved: bool) 
             break;
         };
         let is_last = position + 1 == named.len();
-        if is_last && on_disk != part && layer_spelled_otherwise(&parent, &part, &on_disk) {
-            break;
-        }
         if is_last
             && on_disk != part
             && keep.is_some_and(|k| {
@@ -927,6 +897,11 @@ fn per_user_rewrite(path: &str) -> Option<String> {
     (canonical != relative).then(|| format!("{LIBRARY_PREFIX}{canonical}"))
 }
 
+/// On a request whose path [`PathCase::rewrite_request`] respelled: the decoded path as
+/// the client sent it.
+#[derive(Debug, Clone)]
+pub(crate) struct AsSent(pub String);
+
 /// The request-edge rewrite (0.5.3 `PathCaseMiddleware`).
 #[derive(Debug, Clone)]
 pub struct PathCase {
@@ -982,6 +957,7 @@ impl PathCase {
             && let Some(uri) = with_path(&parts.uri, &paths::quote_path(&canonical))
         {
             parts.uri = uri;
+            parts.extensions.insert(AsSent(path));
         }
         if matches!(parts.method.as_str(), "MOVE" | "COPY") {
             let keep = if parts.method.as_str() == "MOVE" {
@@ -993,7 +969,7 @@ impl PathCase {
         }
     }
 
-    /// Canonicalize the `Destination` header, split the way the DAV layer reads it.
+    /// Canonicalize the path of the `Destination` header.
     fn rewrite_destination(&self, parts: &mut Parts, keep: Option<&str>) {
         let Some(header) = parts
             .headers
@@ -1002,17 +978,8 @@ impl PathCase {
         else {
             return;
         };
-        let path_start = match header.find("://") {
-            Some(i) => match header[i + 3..].find('/') {
-                Some(j) => i + 3 + j,
-                None => return,
-            },
-            None => 0,
-        };
-        let path_end = header[path_start..]
-            .find(['?', '#'])
-            .map_or(header.len(), |k| path_start + k);
-        let Some(path) = paths::decode_request_path(&header[path_start..path_end]) else {
+        let dest = paths::Destination::split(header);
+        let Some(path) = dest.decoded_path() else {
             return;
         };
         let canonical = self.canonical_path(&path, keep);
@@ -1021,9 +988,9 @@ impl PathCase {
         }
         let rewritten = format!(
             "{}{}{}",
-            &header[..path_start],
+            dest.prefix,
             paths::quote_path(&canonical),
-            &header[path_end..]
+            dest.suffix
         );
         if let Ok(value) = http::HeaderValue::from_str(&rewritten) {
             parts.headers.insert("destination", value);

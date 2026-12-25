@@ -462,8 +462,8 @@ fn series_folders(
 /// The listed archives `username` controls in the series folders it does not own (D1),
 /// by series then stem: those auth lets it publish the curated layer of. A volume is
 /// controlled when every archive governing its `<stem>.curated.mokuro` (the nearest
-/// listed one, by either fold: `sidecar_names::governing_archives_by_either_fold`, as
-/// auth asks) is its recorded upload; in a series
+/// listed one, by rule 2: `sidecar_names::governing_archives`, as auth asks) is its
+/// recorded upload; in a series
 /// another account owns, only while that layer is listed (a new one there is refused).
 /// `owned` and `closed` are the series keys of its own and other accounts' records,
 /// `live` those listed at the root. Archives directly in a series folder only; a folder
@@ -476,7 +476,7 @@ fn curated_volumes(
     owned: &HashSet<String>,
     closed: &HashSet<String>,
 ) -> Vec<CuratedVolume> {
-    use bunko_core::sidecar_names::{cbz_stem, governing_archives_by_either_fold};
+    use bunko_core::sidecar_names::{cbz_stem, fold, governing_archives};
     use bunko_db::uploads::fold_series_title_key;
     use bunko_library::fsutil::ListedPath;
     use std::collections::BTreeSet;
@@ -523,10 +523,11 @@ fn curated_volumes(
                 continue;
             };
             let layer = format!("{stem}.curated.mokuro");
-            if closed.contains(&key) && !listed.contains(&layer.as_str()) {
+            let layer_fold = fold(&layer);
+            if closed.contains(&key) && !listed.iter().any(|n| fold(n) == layer_fold) {
                 continue;
             }
-            let governors = governing_archives_by_either_fold(&layer, &listed);
+            let governors = governing_archives(&layer, &listed);
             let mine = !governors.is_empty()
                 && governors.iter().all(|g| {
                     crate::backend::volume_owner_in(db, &walk, &format!("{folder}/{g}"))
@@ -559,6 +560,7 @@ fn identity_body(db: &bunko_db::Database, library: &std::path::Path, user: &User
         "permissions": permissions(user.role, folders),
         "per_user_files": bunko_core::reader_tree::advertised(),
         "per_user_layers": bunko_core::sidecar_names::per_user_layers(),
+        "sidecar_rule": bunko_core::sidecar_names::SIDECAR_RULE,
         "version": bunko_core::VERSION,
     })
 }
@@ -602,6 +604,10 @@ async fn me(State(d): State<AccountsDeps>, client: Client, headers: HeaderMap) -
                 // The layer ids each account keeps its own copy of (D27): a reader
                 // pushes its corrections only when `edit` is listed.
                 "per_user_layers": bunko_core::sidecar_names::per_user_layers(),
+                // The sidecar names rule this server reads names by (2: one fold,
+                // `interop/contract/sidecar-names.json`). Informational: a reader logs
+                // when it is newer than its own and never gates on it.
+                "sidecar_rule": bunko_core::sidecar_names::SIDECAR_RULE,
                 // Reported only by builds that keep history per account (0.7.8 on): a
                 // reader turns history sync on from the numeric core.
                 "version": bunko_core::VERSION,

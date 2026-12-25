@@ -2452,3 +2452,808 @@ fn library_budgets_from_the_config_reach_the_store_and_its_status() {
         "{disk}"
     );
 }
+
+/// A cloud library, its store open, and a scheduler over it whose local OCR worker the
+/// test plays ([`Played::tick`]).
+struct Played {
+    dir: tempfile::TempDir,
+    fake: Arc<FakeBackend>,
+    remote: Arc<bunko_remote::RemoteStore<FakeBackend>>,
+    handle: Arc<bunko_server::storage::StoreHandle>,
+    sched: Scheduler,
+    clock: Arc<bunko_sched::rate::ManualClock>,
+    now: f64,
+    ops: tokio::sync::mpsc::UnboundedReceiver<Op>,
+    local: String,
+    /// The jobs whose OCR ran, in order.
+    ran: Vec<Job>,
+    _mount: bunko_store::MountGuard,
+}
+
+impl Played {
+    fn start(
+        fake: Arc<FakeBackend>,
+        tune: fn(&mut bunko_remote::RemoteStoreConfig),
+        rows: Vec<bunko_core::generations::Generation>,
+        upgrades: bool,
+    ) -> Played {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("storage");
+        bunko_server::storage::testing::register_tuned(&base, fake.clone(), Some(tune));
+        let config = cloud_config(base.clone(), true);
+        let layout = config.storage.layout();
+        layout.ensure_directories().unwrap();
+        let (store, mount, handle) = bunko_server::storage::open_library_store(&config, &layout)
+            .unwrap()
+            .unwrap();
+        assert!(handle.wait_steady(Duration::from_secs(20)));
+        let layout = layout.with_library_root(store.root());
+        let remote = handle.fake_store().unwrap().clone();
+        let upgrade = Arc::new(bunko_server::ocr::upgrade::Upgrade::new(
+            layout.library(),
+            None,
+            Arc::new(FileFacts),
+            Arc::new(bunko_library::service::NoPathLocks),
+            "mokuro-bunko test".into(),
+        ));
+        upgrade.configure(
+            &bunko_core::config::UpgradeConfig {
+                enabled: upgrades,
+                replace: vec!["mokuro-legacy".into(), "mokuro".into()],
+            },
+            &rows,
+        );
+        let now = ocr_common::t0();
+        let clock = Arc::new(bunko_sched::rate::ManualClock::new(now));
+        let mut s = settings(rows);
+        s.local_processing = true;
+        let mut sched = Scheduler::new(
+            SchedDeps {
+                layout,
+                db: None,
+                facts: Arc::new(FileFacts),
+                locks: Arc::new(bunko_library::service::NoPathLocks),
+                clock: clock.clone(),
+                exec: Exec::Inline,
+                upgrade: Some(upgrade),
+                generator: "mokuro-bunko test".into(),
+                version: "0.8.0-test".into(),
+            },
+            s,
+        );
+        if remote.config().lease {
+            // The claim's answer, before any work is handed out.
+            eventually_sync("the claim's answer", || {
+                remote
+                    .lease()
+                    .is_some_and(|l| l.event() != bunko_remote::status::LeaseEvent::Claiming)
+            });
+        }
+        sched.handle(Msg::Tick);
+        let (tx, ops) = tokio::sync::mpsc::unbounded_channel();
+        let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
+            "engines": ocr_common::ENGINES,
+            "detectors": ["ppocr-manga"],
+            "devices": [{"id": "cpu", "label": "CPU"}],
+            "engine_revisions": ocr_common::current_revisions(ocr_common::ENGINES),
+        }))
+        .unwrap();
+        sched.handle(Msg::LocalUp {
+            ops: tx,
+            catalog,
+            host: bunko_proto::HostInfo {
+                cpu: "Test CPU".into(),
+                backend: "cpu".into(),
+                ..Default::default()
+            },
+        });
+        let local = sched
+            .machines
+            .values()
+            .find(|m| m.local)
+            .unwrap()
+            .pid
+            .clone();
+        Played {
+            dir,
+            fake,
+            remote,
+            handle,
+            sched,
+            clock,
+            now,
+            ops,
+            local,
+            ran: Vec::new(),
+            _mount: mount,
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        let pid = self.local.clone();
+        self.sched.handle(Msg::Event { pid, event });
+    }
+
+    /// `seconds` later: a tick, and the worker does at once whatever it is handed.
+    fn tick(&mut self, seconds: f64) {
+        self.now += seconds;
+        self.clock.set(self.now);
+        self.sched.handle(Msg::Tick);
+        while let Ok(op) = self.ops.try_recv() {
+            match op {
+                Op::OpenSession { sid, .. } => self.event(ready(&sid)),
+                Op::CloseSession { sid } => self.event(exit(&sid, Some(0))),
+                Op::Volume(v) => {
+                    let job = self.sched.sessions[&v.sid].jobs[&v.claim].job.clone();
+                    self.ran.push(job);
+                    self.event(started(&v.sid, &v.claim, 3));
+                    let out = self
+                        .dir
+                        .path()
+                        .join("storage/.processing")
+                        .join(&v.sid)
+                        .join(&v.claim);
+                    std::fs::create_dir_all(&out).unwrap();
+                    let result = out.join(bunko_proto::RESULT_FILE);
+                    let current = bunko_layout::sidecar::engine_revision("hayai-nova");
+                    std::fs::write(&result, hayai_vol3(current, None)).unwrap();
+                    let sha = bunko_server::ocr::collect::sha256_file(&result).unwrap();
+                    self.event(Event::VolumeDone {
+                        sid: v.sid,
+                        id: v.claim,
+                        pages: 3,
+                        failed_pages: 0,
+                        seconds: 2.0,
+                        stats: serde_json::Value::Null,
+                        cpu_pressure: None,
+                        other_cpu: None,
+                        sidecar_sha256: Some(sha),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn cloud_bytes(&self, rel: &str) -> Vec<u8> {
+        let node = self.fake.node_at(&format!("{ROOT}/{rel}")).unwrap();
+        self.fake.content(&node.pid).unwrap()
+    }
+
+    /// The kinds in the storage status' list of problems.
+    fn problems(&self) -> Vec<String> {
+        bunko_server::storage::storage_problems(&self.handle, &self.handle.health(), 0, None)
+            .iter()
+            .map(|p| p["kind"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+/// One folder refuses writes while the library works. OCR that has to go to the cloud at
+/// once there (an outdated main replaced, new OCR beside an EDITED main, an outdated
+/// layer written again) fails with a record, and is tried again after its growing
+/// back-off, not with every scan; what is in the folder stays as it is.
+#[test]
+fn replacing_a_file_in_a_folder_that_refuses_backs_off() {
+    let fake = Arc::new(FakeBackend::drive_like());
+    let old = bunko_layout::sidecar::engine_revision("hayai-nova") - 1;
+    let edited = LEGACY.replacen('{', r#"{"edited": {"by": "mokuro-reader"}, "#, 1);
+    let files = [
+        ("Vol 1.mokuro", LEGACY.to_string()),
+        ("Vol 2.mokuro", edited),
+        ("Vol 3.mokuro", hayai_vol3(old + 1, None)),
+        ("Vol 3.fast.mokuro", hayai_vol3(old, Some("fast"))),
+        // Not what is asked about: the "fast" layer of the others.
+        ("Vol 1.fast.mokuro", "{}".into()),
+        ("Vol 2.fast.mokuro", "{}".into()),
+    ];
+    for (name, text) in &files {
+        fake.reader_put(&format!("{ROOT}/Series/{name}"), text.as_bytes());
+    }
+    for v in 1..=3 {
+        fake.reader_put(&format!("{ROOT}/Series/Vol {v}.cbz"), &cbz(3, 100));
+    }
+    fake.refuse_writes_in(&[&format!("{ROOT}/Series")]);
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.retry_base = Duration::from_millis(1);
+        },
+        vec![primary(), layer("g-2", "fast")],
+        true,
+    );
+    let polls = 40;
+    for _ in 0..polls * 5 {
+        p.tick(p.sched.settings.poll_interval / 5.0);
+    }
+    for (job, record) in [
+        (
+            Job::upgrade("Series/Vol 1.cbz", "g-1"),
+            "Series/Vol 1.cbz@upgrade",
+        ),
+        (
+            Job::upgrade("Series/Vol 2.cbz", "g-1"),
+            "Series/Vol 2.cbz@upgrade",
+        ),
+        (Job::new("Series/Vol 3.cbz", "g-2"), "Series/Vol 3.cbz@fast"),
+    ] {
+        let runs = p.ran.iter().filter(|j| **j == job).count();
+        // After 1, 4 and 16 polls: far from one run a poll.
+        assert!(
+            (2..=4).contains(&runs),
+            "{job:?}: {runs} runs in {polls} polls"
+        );
+        assert!(
+            p.sched.failures[record].to_string().contains("403"),
+            "{:?}",
+            p.sched.failures
+        );
+    }
+    assert_eq!(
+        bunko_store::LibraryStore::health(&*p.remote),
+        bunko_store::Health::Online
+    );
+    for (name, text) in &files {
+        assert_eq!(
+            p.cloud_bytes(&format!("Series/{name}")),
+            text.as_bytes(),
+            "{name}"
+        );
+    }
+
+    // Once the folder takes writes, the next tries land.
+    p.fake.refuse_writes_in(&[]);
+    p.tick(3601.0);
+    for _ in 0..20 {
+        p.tick(1.0);
+    }
+    assert_ne!(p.cloud_bytes("Series/Vol 1.mokuro"), files[0].1.as_bytes());
+    assert_ne!(
+        p.cloud_bytes("Series/Vol 3.fast.mokuro"),
+        files[3].1.as_bytes()
+    );
+    assert!(p.sched.failures.is_empty(), "{:?}", p.sched.failures);
+}
+
+/// The same while the store holds back many removals for the admin (`Suspect`): work is
+/// claimed then too, for days perhaps.
+#[test]
+fn replacing_a_file_in_a_folder_that_refuses_backs_off_while_suspect() {
+    let fake = Arc::new(FakeBackend::drive_like());
+    fake.reader_put(&format!("{ROOT}/Series/Vol 1.mokuro"), LEGACY.as_bytes());
+    fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), &cbz(3, 100));
+    for i in 0..10 {
+        fake.reader_put(&format!("{ROOT}/Other/f{i}.jpg"), b"x");
+    }
+    fake.refuse_writes_in(&[&format!("{ROOT}/Series")]);
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.retry_base = Duration::from_millis(1);
+            c.suspect_min_removals = 3;
+        },
+        vec![primary()],
+        true,
+    );
+    let health = |p: &Played| bunko_store::LibraryStore::health(&*p.remote);
+    for i in 0..10 {
+        p.fake.reader_delete(&format!("{ROOT}/Other/f{i}.jpg"));
+    }
+    p.remote.feed().poll_now();
+    eventually_sync("suspect", || health(&p) == bunko_store::Health::Suspect);
+    let polls = 20;
+    for _ in 0..polls * 5 {
+        p.tick(p.sched.settings.poll_interval / 5.0);
+    }
+    assert_eq!(health(&p), bunko_store::Health::Suspect);
+    // After 1, 4 and 16 polls.
+    let runs = p.ran.len();
+    assert!((2..=4).contains(&runs), "{runs} runs in {polls} polls");
+    assert!(
+        p.sched.failures["Series/Vol 1.cbz@upgrade"]
+            .to_string()
+            .contains("403"),
+        "{:?}",
+        p.sched.failures
+    );
+    assert_eq!(p.cloud_bytes("Series/Vol 1.mokuro"), LEGACY.as_bytes());
+}
+
+/// A result whose name the provider refuses (new OCR beside an EDITED main of a volume with
+/// a `?`, on a provider that takes no new `?`) fails the same way: a record and a growing
+/// back-off, not a run with every scan. The conflicts name it once.
+#[test]
+fn a_result_with_a_name_the_provider_refuses_backs_off() {
+    let fake = Arc::new(FakeBackend::onedrive_like());
+    let edited = LEGACY.replacen('{', r#"{"edited": {"by": "mokuro-reader"}, "#, 1);
+    fake.reader_put(&format!("{ROOT}/Series/Who? 1.mokuro"), edited.as_bytes());
+    fake.reader_put(&format!("{ROOT}/Series/Who? 1.cbz"), &cbz(3, 100));
+    fake.refuse_in_new_names("?");
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.retry_base = Duration::from_millis(1);
+        },
+        vec![primary()],
+        true,
+    );
+    let polls = 20;
+    for _ in 0..polls * 5 {
+        p.tick(p.sched.settings.poll_interval / 5.0);
+    }
+    // After 1, 4 and 16 polls.
+    let runs = p.ran.len();
+    assert!((2..=4).contains(&runs), "{runs} runs in {polls} polls");
+    assert!(
+        p.sched.failures["Series/Who? 1.cbz@upgrade"]
+            .to_string()
+            .contains("invalid name"),
+        "{:?}",
+        p.sched.failures
+    );
+    let conflicts = p.remote.conflicts();
+    assert!(
+        conflicts.len() == 1
+            && conflicts[0].0 == "failed-op"
+            && conflicts[0].1.starts_with("Series/Who? 1."),
+        "{conflicts:?}"
+    );
+    assert!(p.remote.outbox().is_empty(), "{:?}", p.remote.outbox());
+    assert_eq!(p.cloud_bytes("Series/Who? 1.mokuro"), edited.as_bytes());
+}
+
+/// The first OCR result of a volume the storage lists and would not take a new file for: the
+/// volume is not read with every scan either. Whether the storage says so when it is asked
+/// about the name or only when the file is made, and for whichever reason, there is one
+/// record, at most one entry, and no copy of the result left.
+#[test]
+fn a_volume_whose_first_result_is_refused_backs_off() {
+    use bunko_remote::BErr;
+    for (made, why) in [
+        (None, "invalid name"),
+        (Some(BErr::InvalidName), "invalid name"),
+        (Some(BErr::TooLarge), "too large"),
+        // Nothing listed has the name: something Bunko does not list, say.
+        (Some(BErr::NameConflict), "name already exists"),
+        (Some(BErr::PreconditionFailed), "precondition failed"),
+        (Some(BErr::NotFound), "not found"),
+    ] {
+        let asked = made.is_none();
+        let fake = Arc::new(FakeBackend::drive_like());
+        fake.reader_put(&format!("{ROOT}/Series/Re:Zero 1.cbz"), &cbz(3, 100));
+        if let Some(e) = made {
+            let f = Arc::downgrade(&fake);
+            fake.set_call_hook(Some(Arc::new(move |op| {
+                if op == bunko_remote::fake::FakeOp::Upload
+                    && let Some(f) = f.upgrade()
+                {
+                    f.fail_next(op, e.clone());
+                }
+            })));
+        } else {
+            fake.refuse_in_new_names(":");
+        }
+        let mut p = Played::start(
+            fake,
+            |c| {
+                c.lease = false;
+                c.retry_base = Duration::from_millis(1);
+            },
+            vec![primary()],
+            false,
+        );
+        let polls = 20;
+        for _ in 0..polls * 5 {
+            p.tick(p.sched.settings.poll_interval / 5.0);
+            assert!(p.remote.wait_outbox_idle(Duration::from_secs(20)));
+        }
+        // After 1, 4 and 16 polls, and once more where the first was handed over.
+        let runs = p.ran.len();
+        assert!(
+            (2..=5).contains(&runs),
+            "{why}, {asked}: {runs} runs in {polls} polls"
+        );
+        assert!(
+            p.sched.failures["Series/Re:Zero 1.cbz"]
+                .to_string()
+                .contains(why),
+            "{asked}: {:?}",
+            p.sched.failures
+        );
+        let conflicts = p.remote.conflicts();
+        assert_eq!(conflicts.len(), usize::from(!asked), "{conflicts:?}");
+        assert!(p.remote.outbox().is_empty(), "{:?}", p.remote.outbox());
+
+        // Once the storage takes the name, the next try lands, and nothing is left to say.
+        p.fake.refuse_in_new_names("");
+        p.fake.set_call_hook(None);
+        p.tick(3601.0);
+        for _ in 0..20 {
+            p.tick(1.0);
+        }
+        assert!(p.remote.wait_outbox_idle(Duration::from_secs(20)));
+        assert!(!p.cloud_bytes("Series/Re:Zero 1.mokuro").is_empty());
+        assert!(p.sched.failures.is_empty(), "{:?}", p.sched.failures);
+        assert!(
+            p.remote.conflicts().is_empty(),
+            "{:?}",
+            p.remote.conflicts()
+        );
+    }
+}
+
+/// The account may read the library and write nowhere: the marker is refused, so no
+/// result could ever land. New OCR work waits and the status says why; once the library
+/// takes writes, both end by themselves.
+#[test]
+fn a_library_that_takes_no_writes_holds_new_work_and_says_so() {
+    let (fake, _lib) = fake_library();
+    fake.refuse_writes_in(&[ROOT]);
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = true;
+            // Tried again a second after a refusal.
+            c.lease_ttl = Some(Duration::from_secs(12));
+        },
+        vec![primary()],
+        false,
+    );
+    assert!(p.remote.claim_refused().unwrap().contains("403"));
+    assert_eq!(
+        bunko_store::LibraryStore::health(&*p.remote),
+        bunko_store::Health::Online
+    );
+    for _ in 0..5 {
+        p.tick(1.0);
+    }
+    assert!(p.sched.owed.volumes.contains_key("Series/Vol 2.cbz"));
+    assert_eq!(p.ran, [], "no OCR whose result could not land");
+    assert_eq!(p.sched.queue_hold(), Some("storage-not-writable"));
+    assert_eq!(p.problems(), ["storage-not-writable"]);
+
+    p.fake.refuse_writes_in(&[]);
+    eventually_sync("the lease", || p.remote.claim_refused().is_none());
+    p.tick(1.0);
+    p.tick(1.0);
+    assert_eq!(p.sched.queue_hold(), None);
+    assert_eq!(p.ran, [Job::new("Series/Vol 2.cbz", "g-1")]);
+    assert_eq!(p.problems(), Vec::<String>::new());
+    assert!(p.remote.wait_outbox_idle(Duration::from_secs(20)));
+}
+
+/// Another Bunko held the library when this one started, and has now left it: this one's
+/// claim is refused, and that holds new work and shows as well as at a first claim. Once
+/// this one lets the library go, it says no more about it.
+#[test]
+fn a_former_standby_that_may_not_write_holds_new_work_and_says_so() {
+    use bunko_remote::status::LeaseEvent;
+    let (fake, _lib) = fake_library();
+    let marker = format!("{ROOT}/{}", bunko_remote::status::MARKER_NAME);
+    let other = |state: &str| {
+        serde_json::json!({
+            "kind": "mokuro-bunko", "instance_id": "other", "instance_name": "laptop",
+            "epoch": 5, "state": state, "ttl_s": 900,
+        })
+        .to_string()
+    };
+    fake.reader_put(&marker, other("active").as_bytes());
+    fake.refuse_writes_in(&[ROOT]);
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = true;
+            // Tried again a second after a refusal.
+            c.lease_ttl = Some(Duration::from_secs(12));
+        },
+        vec![primary()],
+        false,
+    );
+    let event = |p: &Played| p.remote.lease().map(|l| l.event());
+    assert!(
+        matches!(event(&p), Some(LeaseEvent::Standby { .. })),
+        "{:?}",
+        event(&p)
+    );
+    assert_eq!(p.remote.claim_refused(), None);
+
+    p.fake.reader_put(&marker, other("released").as_bytes());
+    eventually_sync("the claim to be refused", || {
+        matches!(event(&p), Some(LeaseEvent::HeartbeatFailed { .. }))
+    });
+    assert_eq!(
+        bunko_store::LibraryStore::health(&*p.remote),
+        bunko_store::Health::Online
+    );
+    for _ in 0..5 {
+        p.tick(1.0);
+    }
+    assert!(p.sched.owed.volumes.contains_key("Series/Vol 2.cbz"));
+    assert_eq!(p.ran, [], "no OCR whose result could not land");
+    assert_eq!(p.sched.queue_hold(), Some("storage-not-writable"));
+    assert_eq!(p.problems(), ["storage-not-writable"]);
+
+    // From the moment the fence shuts, before the lease task has answered.
+    p.remote.lease().unwrap().fence().shut();
+    assert_eq!(p.remote.claim_refused(), None);
+    p.remote.release_lease(Duration::from_secs(20)).unwrap();
+    assert_eq!(p.remote.claim_refused(), None);
+    assert_eq!(p.problems(), Vec::<String>::new());
+}
+
+/// The library as [`fake_library`], held by another Bunko (`laptop`) whose marker is fresh.
+fn library_of_another() -> Arc<FakeBackend> {
+    let (fake, _lib) = fake_library();
+    let other = serde_json::json!({
+        "kind": "mokuro-bunko", "instance_id": "other", "instance_name": "laptop",
+        "epoch": 5, "state": "active", "ttl_s": 900,
+    });
+    fake.reader_put(
+        &format!("{ROOT}/{}", bunko_remote::status::MARKER_NAME),
+        other.to_string().as_bytes(),
+    );
+    fake
+}
+
+/// A standby whose look at the other Bunko's marker fails wrote nothing and was refused
+/// nothing: the library is still the other one's, as far as this one knows.
+#[test]
+fn a_standby_whose_look_at_the_marker_fails_still_names_the_other_bunko() {
+    use bunko_remote::fake::FakeOp;
+    use bunko_remote::status::LeaseEvent;
+    let mut p = Played::start(
+        library_of_another(),
+        |c| {
+            c.lease = true;
+            // Looked again a second after a failure.
+            c.lease_ttl = Some(Duration::from_secs(12));
+        },
+        vec![primary()],
+        false,
+    );
+    assert_eq!(p.problems(), ["storage-lease"]);
+    for _ in 0..3 {
+        p.fake.fail_next(
+            FakeOp::FindNamed,
+            bunko_remote::BErr::Transient("connection reset".into()),
+        );
+    }
+    let before = p.fake.calls(FakeOp::FindNamed);
+    p.remote.lease().unwrap().check_now();
+    // The second look starts once the first one's failure is told.
+    eventually_sync("a failed look", || {
+        p.fake.calls(FakeOp::FindNamed) >= before + 2
+    });
+    let event = p.remote.lease().unwrap().event();
+    assert!(matches!(event, LeaseEvent::Standby { .. }), "{event:?}");
+    assert_eq!(p.problems(), ["storage-lease"]);
+    p.tick(1.0);
+    assert_eq!(p.sched.queue_hold(), Some("storage-lease"));
+    assert_eq!(p.ran, []);
+}
+
+/// The first claim cannot read who uses the library: new work waits until it can, and the
+/// status speaks of the look, not of write access.
+#[test]
+fn a_first_claim_that_cannot_look_holds_new_work_without_blaming_write_access() {
+    use bunko_remote::fake::FakeOp;
+    let (fake, _lib) = fake_library();
+    for _ in 0..3 {
+        fake.fail_next(
+            FakeOp::FindNamed,
+            bunko_remote::BErr::Transient("connection reset".into()),
+        );
+    }
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = true;
+            c.lease_ttl = Some(Duration::from_secs(12));
+        },
+        vec![primary()],
+        false,
+    );
+    assert_eq!(p.problems(), ["storage-offline"]);
+    assert_eq!(p.remote.claim_refused(), None);
+    p.tick(1.0);
+    assert_eq!(p.sched.queue_hold(), Some("storage-offline"));
+    assert_eq!(p.ran, []);
+
+    eventually_sync("the claim", || {
+        !bunko_store::LibraryStore::claiming(&*p.remote)
+    });
+    p.tick(1.0);
+    p.tick(1.0);
+    assert_eq!(p.sched.queue_hold(), None);
+    assert_eq!(p.ran, [Job::new("Series/Vol 2.cbz", "g-1")]);
+    assert_eq!(p.problems(), Vec::<String>::new());
+}
+
+/// A standby takes no new work either while many removals wait for the admin (`Suspect`).
+#[test]
+fn a_standby_holds_new_work_while_suspect() {
+    let fake = library_of_another();
+    for i in 0..10 {
+        fake.reader_put(&format!("{ROOT}/Other/f{i}.jpg"), b"x");
+    }
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = true;
+            c.suspect_min_removals = 3;
+        },
+        vec![primary()],
+        false,
+    );
+    for i in 0..10 {
+        p.fake.reader_delete(&format!("{ROOT}/Other/f{i}.jpg"));
+    }
+    p.remote.feed().poll_now();
+    eventually_sync("suspect", || {
+        bunko_store::LibraryStore::health(&*p.remote) == bunko_store::Health::Suspect
+    });
+    for _ in 0..5 {
+        p.tick(1.0);
+    }
+    assert!(p.sched.owed.volumes.contains_key("Series/Vol 2.cbz"));
+    assert_eq!(p.sched.queue_hold(), Some("storage-lease"));
+    assert_eq!(p.ran, [], "the other Bunko reads it");
+}
+
+/// A first claim that failed because the sign-in lapsed under it is no library that takes
+/// no writes: once the account is signed in again, work goes on without waiting for the
+/// lease's next try.
+#[test]
+fn a_claim_that_failed_on_a_lapsed_sign_in_holds_no_work_after_it() {
+    use bunko_remote::status::LeaseEvent;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let (fake, _lib) = fake_library();
+    // The first upload is the marker: nothing else may be sent before it.
+    fake.fail_next(
+        bunko_remote::fake::FakeOp::Upload,
+        bunko_remote::BErr::AuthRevoked,
+    );
+    bunko_server::storage::testing::register(&base, fake);
+    let config = cloud_config(base, true);
+    let layout = config.storage.layout();
+    layout.ensure_directories().unwrap();
+    let (_store, _mount, handle) = bunko_server::storage::open_library_store(&config, &layout)
+        .unwrap()
+        .unwrap();
+    let remote = handle.fake_store().unwrap().clone();
+    eventually_sync("the claim to fail", || {
+        matches!(
+            remote.lease().map(|l| l.event()),
+            Some(LeaseEvent::HeartbeatFailed { .. })
+        )
+    });
+    remote.reauthorized();
+    eventually_sync("the store back online", || {
+        bunko_store::LibraryStore::health(&*remote) == bunko_store::Health::Online
+    });
+    assert!(
+        bunko_store::LibraryStore::claiming(&*remote),
+        "the lease's next try is not due yet"
+    );
+    assert_eq!(remote.claims_held(), None);
+}
+
+/// A folder that refuses keeps its results waiting, and the storage status names it.
+#[test]
+fn a_refusing_folder_is_among_the_storage_problems() {
+    let (fake, _lib) = fake_library();
+    fake.refuse_writes_in(&[&format!("{ROOT}/Series")]);
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.retry_base = Duration::from_millis(1);
+        },
+        vec![primary()],
+        false,
+    );
+    assert_eq!(p.problems(), Vec::<String>::new());
+    p.tick(1.0);
+    p.tick(1.0);
+    assert_eq!(p.ran, [Job::new("Series/Vol 2.cbz", "g-1")]);
+    eventually_sync("the problem", || p.problems() == ["storage-refused"]);
+    assert!(p.sched.failures.is_empty(), "{:?}", p.sched.failures);
+    p.fake.refuse_writes_in(&[]);
+    assert!(p.remote.wait_outbox_idle(Duration::from_secs(20)));
+    assert_eq!(p.problems(), Vec::<String>::new());
+}
+
+/// The page keeps the line breaks of a problem, so the storage's own answer is put on one
+/// line of it.
+#[test]
+fn a_storages_answer_of_several_lines_is_shown_on_one() {
+    use bunko_remote::fake::FakeOp;
+    let (fake, _lib) = fake_library();
+    let again = Arc::downgrade(&fake);
+    fake.set_call_hook(Some(Arc::new(move |op| {
+        if op == FakeOp::Upload
+            && let Some(fake) = again.upgrade()
+        {
+            let answer = "<html>\n  <h1>Busy</h1>\r\n</html>\n";
+            fake.fail_next(op, bunko_remote::BErr::Transient(answer.into()));
+        }
+    })));
+    let mut p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.retry_base = Duration::from_millis(1);
+        },
+        vec![primary()],
+        false,
+    );
+    p.tick(1.0);
+    p.tick(1.0);
+    eventually_sync("the problem", || p.problems() == ["storage-refused"]);
+    let shown =
+        bunko_server::storage::storage_problems(&p.handle, &p.handle.health(), 0, None).remove(0);
+    let hint = shown["hint"].as_str().unwrap();
+    assert!(hint.contains("<html> <h1>Busy</h1> </html>"), "{hint}");
+    assert!(!hint.contains('\n'), "{hint}");
+}
+
+/// The same while many removals wait for the admin (`Suspect`), and while the whole
+/// library is listed again: the pause between two tries grows, and the status names the
+/// folder.
+#[test]
+fn a_refusing_folder_backs_off_and_is_named_while_suspect_or_listing() {
+    for listing in [false, true] {
+        let (fake, _lib) = fake_library();
+        for i in 0..10 {
+            fake.reader_put(&format!("{ROOT}/Other/f{i}.jpg"), b"x");
+        }
+        fake.refuse_writes_in(&[&format!("{ROOT}/Series")]);
+        let mut p = Played::start(
+            fake,
+            |c| {
+                c.lease = false;
+                c.retry_base = Duration::from_millis(50);
+                c.suspect_min_removals = 3;
+            },
+            vec![primary()],
+            false,
+        );
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        if listing {
+            let wait = std::sync::Mutex::new(wait);
+            p.fake.set_list_hook(Some(Arc::new(move |_| {
+                let _ = wait.lock().unwrap().recv();
+            })));
+            p.fake.lose_cursor();
+        } else {
+            for i in 0..10 {
+                p.fake.reader_delete(&format!("{ROOT}/Other/f{i}.jpg"));
+            }
+        }
+        let there = |p: &Played| match bunko_store::LibraryStore::health(&*p.remote) {
+            bunko_store::Health::Syncing { .. } => listing,
+            bunko_store::Health::Suspect => !listing,
+            _ => false,
+        };
+        p.remote.feed().poll_now();
+        eventually_sync("the state", || there(&p));
+        p.tick(1.0);
+        p.tick(1.0);
+        assert_eq!(p.ran, [Job::new("Series/Vol 2.cbz", "g-1")]);
+        // Pauses of 0.1, 0.2, 0.4, 0.8 and 1.6 s. One that does not grow is 0.3 s at most.
+        let uploads = || p.fake.calls(bunko_remote::fake::FakeOp::Upload);
+        eventually_sync("the first try", || uploads() > 0);
+        std::thread::sleep(Duration::from_secs(3));
+        let tries = uploads();
+        assert!(tries <= 6, "listing: {listing}: {tries} tries in 3 s");
+        eventually_sync("the problem", || {
+            p.problems().iter().any(|k| k == "storage-refused")
+        });
+        assert!(there(&p), "listing: {listing}");
+        drop(go_on);
+    }
+}

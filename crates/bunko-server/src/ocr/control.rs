@@ -437,13 +437,13 @@ impl OcrControl {
         self.0.running_jobs.read().clone()
     }
 
-    /// The public text of `rel`'s OCR failure (library-relative archive path, any case),
+    /// The public text of `rel`'s OCR failure (library-relative archive path, any spelling),
     /// as the scheduler last published it; None when it is not failing.
     pub fn failing_volume(&self, rel: &str) -> Option<String> {
         self.0
             .failing
             .read()
-            .get(&bunko_library::pyunicode::casefold(rel))
+            .get(&bunko_core::names::fold_name(rel))
             .cloned()
     }
 

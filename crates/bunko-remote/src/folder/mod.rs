@@ -13,7 +13,8 @@
 //! **Versions.** Files: `version` = `cver` = `<mtime_ns>-<size>`; folders: `"dir"`.
 //!
 //! **Change feed.** A persisted snapshot diff (`<state_dir>/folder-snapshot.json`), as
-//! WebDAV's; a filesystem watcher only wakes the feed early ([`watch`]).
+//! WebDAV's (what the index holds and no walk has shown yet joins it, `held.rs`); a
+//! filesystem watcher only wakes the feed early ([`watch`]).
 //!
 //! **Hidden.** Bunko's internal names (`names::is_reserved_name`: staged uploads,
 //! probe and case-rename leftovers, the trash), Chromium's `*.crswap` swap files, a
@@ -32,6 +33,7 @@
 //! folder is not detected: the probe looks at the folder itself.
 
 mod fsops;
+pub use fsops::rename_noreplace;
 mod journal;
 mod memo;
 mod probe;
@@ -54,14 +56,15 @@ use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, OpCtx, Pid,
-    RNode, RemoteBody, ServerTime, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, HashKind, Held, OpCtx,
+    Pid, RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
 use crate::governor::Limits;
+use crate::held::{Entries, Told, never_listed};
 use crate::names::{fold, fold_path_pid, nfc};
 
 use fsops::{Act, io_err};
-use snap::{Entries, Generation, SnapFile};
+use snap::{Generation, SnapFile};
 
 /// A folder's version (its mtime moves on every child change; the index bumps folder
 /// mtimes itself).
@@ -142,6 +145,8 @@ pub struct FolderProbe {
 pub struct FolderBackend {
     inner: Arc<Inner>,
     snap: tokio::sync::Mutex<Option<SnapFile>>,
+    /// What the index holds and what Bunko removed, for the next comparison.
+    told: Told,
     /// cursor → the watcher's event count when its walk started.
     marks: Mutex<VecDeque<(String, u64)>>,
 }
@@ -166,6 +171,8 @@ struct Knobs {
     spell_exact: std::sync::atomic::AtomicBool,
     /// Runs once in the next replace, after its copy and before its rename.
     before_replace: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the next look for changes, after its walk.
+    after_walk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Inner {
@@ -183,6 +190,8 @@ struct Inner {
     case_lock: Mutex<()>,
     /// The case-rename journal was replayed (on the first sight of the folder).
     replayed: std::sync::atomic::AtomicBool,
+    /// The folder held something when it was last there (Bunko's marker at least).
+    held: std::sync::atomic::AtomicBool,
     /// Folders whose names that are not UTF-8 were logged.
     warned: Mutex<HashSet<PathBuf>>,
     watch: watch::Watch,
@@ -303,11 +312,19 @@ fn unreachable_err(why: &str) -> BErr {
 }
 
 /// A name the folder driver never lists (and never creates): Bunko's internal names,
-/// Chromium's swap files, and at the top the names a filesystem keeps for itself.
+/// Chromium's swap files, and at the top the names a filesystem keeps for itself, each
+/// in every spelling the one fold joins (as [`crate::names::is_reserved_name`] reads
+/// them), so no spelling of one is listed while another is hidden.
 pub(crate) fn hidden_name(name: &str, at_root: bool) -> bool {
-    crate::names::is_reserved_name(name)
-        || name.to_ascii_lowercase().ends_with(".crswap")
-        || (at_root && ROOT_SYSTEM.iter().any(|s| s.eq_ignore_ascii_case(name)))
+    if crate::names::is_reserved_name(name) {
+        return true;
+    }
+    let folded = bunko_core::names::folded(name);
+    folded.ends_with(".crswap")
+        || (at_root
+            && ROOT_SYSTEM
+                .iter()
+                .any(|s| bunko_core::names::folded(s) == folded))
 }
 
 /// `candidate` is a Chromium swap file of `name`: `<name>.crswap`, or
@@ -341,19 +358,51 @@ fn unsettled_for(mtime: SystemTime, now: SystemTime) -> Option<Duration> {
     }
 }
 
-/// One path segment the driver can address: a single normal component.
-fn seg_ok(seg: &str) -> bool {
-    if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['/', '\0']) {
-        return false;
+/// The entry `name` of a folder as Bunko shows it ([`crate::names::mark`]); `None` for
+/// one that no path of this driver may hold ([`disk_name`]), which is not listed.
+fn shown_name(name: &OsStr) -> Option<String> {
+    #[cfg(unix)]
+    let raw = std::os::unix::ffi::OsStrExt::as_bytes(name);
+    #[cfg(not(unix))]
+    let raw = name.to_str()?.as_bytes();
+    let shown = crate::names::mark(raw);
+    disk_name(&shown).is_some().then_some(shown)
+}
+
+/// The name on disk behind a shown one. What the marks turn back to is checked again
+/// ([`crate::names::path_name`]), and must be a single normal component whose path opens
+/// that very entry ([`windows_opens`]).
+fn disk_name(shown: &str) -> Option<OsString> {
+    let raw = crate::names::path_name(shown)?;
+    #[cfg(unix)]
+    let name: OsString = std::os::unix::ffi::OsStringExt::from_vec(raw);
+    #[cfg(not(unix))]
+    let name: OsString = String::from_utf8(raw).ok()?.into();
+    if cfg!(windows) && !name.to_str().is_some_and(windows_opens) {
+        return None;
     }
-    if cfg!(windows) && seg.contains(['\\', ':']) {
-        return false;
-    }
-    let mut c = Path::new(seg).components();
+    let mut c = Path::new(&name).components();
     matches!(
         (c.next(), c.next()),
-        (Some(Component::Normal(part)), None) if part == OsStr::new(seg)
+        (Some(Component::Normal(part)), None) if part == name
     )
+    .then_some(name)
+}
+
+/// Does a path that ends in `name` open the entry called so on Windows? Not when it ends
+/// in a dot or a space (Windows drops those and opens another entry), not for a device
+/// name, and not with a `\` or `:` in it. Another system may have made such an entry on
+/// the disk.
+fn windows_opens(name: &str) -> bool {
+    !name.contains(['\\', ':'])
+        && !name.ends_with(['.', ' '])
+        && !crate::names::is_windows_device_name(name)
+}
+
+/// May Bunko use the path of a directory entry called `name`? On Windows that of some
+/// names leads to another entry ([`windows_opens`]).
+fn has_own_path(name: &OsStr) -> bool {
+    !cfg!(windows) || name.to_str().is_none_or(windows_opens)
 }
 
 /// Names Windows cannot hold: `<>:"|?*\`, control characters, a trailing dot or
@@ -362,16 +411,18 @@ fn windows_name_ok(name: &str) -> bool {
     !name
         .chars()
         .any(|c| "<>:\"|?*\\".contains(c) || (c as u32) < 0x20)
-        && !name.ends_with(['.', ' '])
-        && !crate::names::is_windows_device_name(name)
+        && windows_opens(name)
 }
 
-/// A name the driver may create (`at_root`: directly in the library folder).
-fn check_name(name: &str, at_root: bool) -> Result<(), BErr> {
-    if !seg_ok(name) || hidden_name(name, at_root) || (cfg!(windows) && !windows_name_ok(name)) {
+/// The name on disk of a new entry shown as `name` (`at_root`: directly in the library
+/// folder); [`BErr::InvalidName`] for one the driver may not create.
+fn check_name(name: &str, at_root: bool) -> Result<OsString, BErr> {
+    let disk = disk_name(name).ok_or(BErr::InvalidName)?;
+    if hidden_name(name, at_root) || (cfg!(windows) && !disk.to_str().is_some_and(windows_name_ok))
+    {
         return Err(BErr::InvalidName);
     }
-    Ok(())
+    Ok(disk)
 }
 
 fn node_of(pid: Pid, parent: Option<Pid>, name: &str, m: &Metadata) -> RNode {
@@ -554,6 +605,16 @@ impl Inner {
     fn root_state(&self) -> RootState {
         match std::fs::metadata(&self.root) {
             Ok(m) if m.is_dir() => {
+                // The folder a share or a disk belongs on, while that is not mounted.
+                // Before the probe, which writes there and is to see the library's disk.
+                if self.held.load(Ordering::Acquire)
+                    && std::fs::read_dir(&self.root).is_ok_and(|mut d| d.next().is_none())
+                {
+                    return RootState::Unreachable(format!(
+                        "{} is empty now, without even Bunko's own file: is it mounted?",
+                        self.root.display()
+                    ));
+                }
                 if !self.hidden().ran {
                     self.run_probe(false);
                 }
@@ -618,10 +679,7 @@ impl Inner {
             return Some(p);
         }
         for seg in pid.split('/') {
-            if !seg_ok(seg) {
-                return None;
-            }
-            p.push(seg);
+            p.push(disk_name(seg)?);
         }
         Some(p)
     }
@@ -678,9 +736,9 @@ impl Inner {
         let mut p = self.root.clone();
         let segs: Vec<&str> = pid.split('/').collect();
         for seg in &segs[..segs.len().saturating_sub(1)] {
-            if !seg_ok(seg) {
+            let Some(seg) = disk_name(seg) else {
                 return Ok(Way::Blocked);
-            }
+            };
             p.push(seg);
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
@@ -754,11 +812,11 @@ impl Inner {
         }
         if self.needs_exact() {
             let mut dir = self.root.clone();
-            for seg in &segs {
+            for seg in segs.iter().filter_map(|s| disk_name(s)) {
                 let mut fresh = false;
                 loop {
                     match self.dir_names(&dir, fresh) {
-                        Ok(names) if names.contains(OsStr::new(seg)) => break,
+                        Ok(names) if names.contains(&seg) => break,
                         // The file is there but the listing read a moment ago lacks the
                         // name: made since then, or spelled otherwise. Read it again.
                         Ok(_) if !fresh => fresh = true,
@@ -774,7 +832,7 @@ impl Inner {
         let writing = self.writing(pid, &m, || {
             std::fs::read_dir(dir).is_ok_and(|rd| {
                 rd.flatten()
-                    .any(|e| e.file_name().to_str().is_some_and(|n| is_swap_of(n, name)))
+                    .any(|e| shown_name(&e.file_name()).is_some_and(|n| is_swap_of(&n, name)))
             })
         });
         if writing {
@@ -856,46 +914,72 @@ impl Inner {
         node_of(pid.to_string(), Some(parent.to_string()), name, m)
     }
 
-    /// The listed children of the folder `dir_pid` (at `dir_abs`), sorted by name.
-    fn list_children(&self, dir_abs: &Path, dir_pid: &str) -> std::io::Result<Vec<RNode>> {
+    /// The listed children of the folder `dir_pid` (at `dir_abs`), sorted by name, and
+    /// what else is there.
+    fn list_children(
+        &self,
+        dir_abs: &Path,
+        dir_pid: &str,
+    ) -> std::io::Result<(Vec<RNode>, Unlisted)> {
         let at_root = dir_pid.is_empty();
+        let mut left = Unlisted::default();
         let mut all: HashSet<String> = HashSet::new();
         let mut kept: Vec<(String, std::fs::DirEntry)> = Vec::new();
-        let mut not_utf8 = false;
+        let mut unusable = false;
         for e in std::fs::read_dir(dir_abs)? {
             let e = e?;
-            let Ok(name) = e.file_name().into_string() else {
-                not_utf8 = true;
+            let Some(name) = shown_name(&e.file_name()) else {
+                unusable = true;
                 continue;
             };
             all.insert(name.clone());
-            let Ok(t) = e.file_type() else { continue };
-            if t.is_symlink() || !(t.is_file() || t.is_dir()) || hidden_name(&name, at_root) {
-                continue;
+            match e.file_type() {
+                Ok(t) if t.is_file() && hidden_name(&name, at_root) => {
+                    let written = e.metadata().and_then(|m| m.modified()).ok();
+                    left.file(&name, written.map(|t| ns_of(t) / 1_000_000), now_ms());
+                }
+                Ok(t) if (t.is_file() || t.is_dir()) && !hidden_name(&name, at_root) => {
+                    kept.push((name, e));
+                }
+                _ => left.other = true,
             }
-            kept.push((name, e));
         }
-        if not_utf8 && self.warned.lock().insert(dir_abs.to_path_buf()) {
+        left.other |= unusable;
+        if unusable && self.warned.lock().insert(dir_abs.to_path_buf()) {
             tracing::warn!(
-                "folder: {} holds names that are not UTF-8; they are skipped",
+                "folder: {} holds entries whose names Bunko cannot open; they are not listed",
                 dir_abs.display()
             );
         }
         let mut out = Vec::with_capacity(kept.len());
         for (name, e) in kept {
             // Without following links (lstat on Unix, the directory data on Windows).
-            let Ok(m) = e.metadata() else { continue };
+            let Ok(m) = e.metadata() else {
+                left.other = true;
+                continue;
+            };
             if m.file_type().is_symlink() {
+                left.other = true;
                 continue;
             }
             let pid = join_pid(dir_pid, &name);
             if self.writing(&pid, &m, || all.iter().any(|n| is_swap_of(n, &name))) {
+                left.young = true;
                 continue;
             }
             out.push(node_of(pid, Some(dir_pid.to_string()), &name, &m));
         }
         out.sort_by(|a, b| a.name_raw.cmp(&b.name_raw));
-        Ok(out)
+        Ok((out, left))
+    }
+
+    /// [`Self::list_children`] of the folder `dir`, for a caller that asked for it.
+    fn list_folder(&self, dir: &str) -> Result<(Vec<RNode>, Unlisted), BErr> {
+        let abs = self.exact_dir(dir)?;
+        self.list_children(&abs, dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => BErr::NotFound,
+            _ => BErr::Transient(format!("cannot list {dir}: {e}")),
+        })
     }
 
     /// Everything below `top` (the folder `top_pid`), parents before children. A folder
@@ -913,7 +997,7 @@ impl Inner {
         let mut first = true;
         while let Some((pid, abs)) = stack.pop() {
             let kids = match self.list_children(&abs, &pid) {
-                Ok(k) => k,
+                Ok((k, _)) => k,
                 Err(e) if first => {
                     return Err(match e.kind() {
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
@@ -948,10 +1032,10 @@ impl Inner {
             first = false;
             let mut subdirs = Vec::new();
             for n in kids {
-                if n.is_dir {
-                    let mut p = abs.clone();
-                    p.push(String::from_utf8_lossy(&n.name_raw).as_ref());
-                    subdirs.push((n.pid.clone(), p));
+                if n.is_dir
+                    && let Some(name) = disk_name(split_pid(&n.pid).1)
+                {
+                    subdirs.push((n.pid.clone(), abs.join(name)));
                 }
                 nodes.push(n);
             }
@@ -975,6 +1059,11 @@ impl Inner {
             }
         };
         let (mut nodes, carried) = match self.walk("", self.root.clone(), carry) {
+            Ok(r) if r.0.is_empty() => match self.root_state() {
+                // Emptied since the look above.
+                RootState::Unreachable(why) => return Err(unreachable_err(&why)),
+                _ => r,
+            },
             Ok(r) => r,
             Err(BErr::NotFound) => {
                 return match self.root_state() {
@@ -995,10 +1084,17 @@ impl Inner {
 
     /// `removed` is what `base` held and the walk (`listed`) no longer shows: the top
     /// of each missing subtree must really be gone. Not asked about: what went with
-    /// its folder, and a name the walk shows in another spelling.
-    fn confirm_removed(&self, listed: &Entries, removed: &[Pid]) -> Result<(), BErr> {
+    /// its folder, and a name the walk shows in another spelling. What is there although no
+    /// walk has ever shown it is returned (it can have come during this one).
+    fn confirm_removed(
+        &self,
+        base: &Entries,
+        listed: &Entries,
+        removed: &[Pid],
+    ) -> Result<HashSet<Pid>, BErr> {
+        let mut hidden = HashSet::new();
         if removed.is_empty() {
-            return Ok(());
+            return Ok(hidden);
         }
         let shown: HashSet<String> = listed.keys().map(|p| fold_path_pid(p)).collect();
         let unexplained: BTreeSet<&str> = removed
@@ -1006,40 +1102,45 @@ impl Inner {
             .map(String::as_str)
             .filter(|p| !shown.contains(&fold_path_pid(p)))
             .collect();
-        for pid in &unexplained {
-            if !pid.is_empty() && unexplained.contains(split_pid(pid).0) {
+        // Folders come before what is in them.
+        for pid in unexplained.iter().copied() {
+            let parent = split_pid(pid).0;
+            if !pid.is_empty() && unexplained.contains(parent) && !hidden.contains(parent) {
                 continue;
             }
-            if self.exact(pid)?.is_some() {
+            if self.exact(pid)?.is_none() {
+                continue;
+            }
+            if !base.get(pid).is_some_and(|e| never_listed(&e.0)) {
                 return Err(cut_short(format!(
                     "it left out {pid:?}, which is still there"
                 )));
             }
+            hidden.insert(pid.to_string());
         }
-        Ok(())
+        Ok(hidden)
     }
 
-    /// The node just created as `name` in `parent` (at `parent_abs`), in its on-disk
-    /// spelling (read back from the folder where the filesystem rewrites names).
-    fn read_back(&self, parent: &str, parent_abs: &Path, name: &str) -> Result<RNode, BErr> {
-        let mut on_disk = name.to_string();
+    /// The node just created as `name` in `parent` (at `made`), in its on-disk spelling
+    /// (read back from the folder where the filesystem rewrites names).
+    fn read_back(&self, parent: &str, made: &Path, name: &str) -> Result<RNode, BErr> {
+        let (mut on_disk, mut path) = (name.to_string(), made.to_path_buf());
         if self.probe().rewrites_names {
             let want = nfc(name.as_bytes());
-            let made = parent_abs.join(name);
-            if let Ok(rd) = std::fs::read_dir(parent_abs) {
+            if let Some(Ok(rd)) = made.parent().map(std::fs::read_dir) {
                 for e in rd.flatten() {
-                    if let Ok(n) = e.file_name().into_string()
+                    if let Some(n) = shown_name(&e.file_name())
                         && nfc(n.as_bytes()) == want
-                        && fsops::same_file(&e.path(), &made).unwrap_or(false)
+                        && fsops::same_file(&e.path(), made).unwrap_or(false)
                     {
-                        on_disk = n;
+                        (on_disk, path) = (n, e.path());
                         break;
                     }
                 }
             }
         }
         let pid = join_pid(parent, &on_disk);
-        let m = std::fs::symlink_metadata(parent_abs.join(&on_disk))
+        let m = std::fs::symlink_metadata(&path)
             .map_err(|e| BErr::Transient(format!("{pid} is not visible after the write: {e}")))?;
         Ok(node_of(pid, Some(parent.to_string()), &on_disk, &m))
     }
@@ -1112,7 +1213,7 @@ impl Inner {
         let mut file_same_spelling = false;
         if let Ok(rd) = std::fs::read_dir(parent_abs) {
             for e in rd.flatten() {
-                let Ok(n) = e.file_name().into_string() else {
+                let Some(n) = shown_name(&e.file_name()) else {
                     continue;
                 };
                 if fold(&nfc(n.as_bytes())) != want {
@@ -1141,10 +1242,10 @@ impl Inner {
         size: u64,
         sha256: [u8; 32],
     ) -> Result<RNode, BErr> {
-        check_name(name, parent.is_empty())?;
+        let disk = check_name(name, parent.is_empty())?;
         let parent_abs = self.exact_dir(parent)?;
         let pid = join_pid(parent, name);
-        let dest = parent_abs.join(name);
+        let dest = parent_abs.join(disk);
         let tmp = Self::temp_in(&parent_abs);
         let r = (|| {
             self.write_temp(&tmp, src, size, sha256, None, &pid)?;
@@ -1171,7 +1272,7 @@ impl Inner {
         self.forget_dirs();
         fsops::fsync_dir(&parent_abs);
         self.memo.keep_only(&pid, &cver);
-        let node = self.read_back(parent, &parent_abs, name)?;
+        let node = self.read_back(parent, &dest, name)?;
         if node.pid != pid {
             self.memo.rebase(&pid, &node.pid);
         }
@@ -1234,13 +1335,13 @@ impl Inner {
     }
 
     fn mkdir(&self, parent: &str, name: &str) -> Result<RNode, BErr> {
-        check_name(name, parent.is_empty())?;
+        let disk = check_name(name, parent.is_empty())?;
         let parent_abs = self.exact_dir(parent)?;
-        let pid = join_pid(parent, name);
-        std::fs::create_dir(parent_abs.join(name)).map_err(|e| io_err(&e, Act::Create, &pid))?;
+        let made = parent_abs.join(disk);
+        std::fs::create_dir(&made).map_err(|e| io_err(&e, Act::Create, &join_pid(parent, name)))?;
         self.forget_dirs();
         fsops::fsync_dir(&parent_abs);
-        self.read_back(parent, &parent_abs, name)
+        self.read_back(parent, &made, name)
     }
 
     /// The path `pid` resolves to segment by segment under the filesystem's folding
@@ -1254,8 +1355,8 @@ impl Inner {
                 if !e.file_type().is_ok_and(|t| !t.is_symlink()) {
                     return None;
                 }
-                let n = e.file_name().into_string().ok()?;
-                (fold(&nfc(n.as_bytes())) == want).then_some(n)
+                let n = shown_name(&e.file_name())?;
+                (fold(&nfc(n.as_bytes())) == want).then(|| e.file_name())
             })?;
             cur.push(hit);
         }
@@ -1288,7 +1389,10 @@ impl Inner {
         is_dir: bool,
     ) -> Result<(), BErr> {
         let _g = self.case_lock.lock();
-        let (src, dest) = (parent_abs.join(from), parent_abs.join(to));
+        let (Some(src), Some(dest)) = (disk_name(from), disk_name(to)) else {
+            return Err(BErr::InvalidName);
+        };
+        let (src, dest) = (parent_abs.join(src), parent_abs.join(dest));
         match std::fs::symlink_metadata(&dest) {
             // Both spellings exist (a case-sensitive host): two names.
             Ok(_) if !fsops::same_file(&src, &dest).unwrap_or(false) => {
@@ -1395,7 +1499,12 @@ impl Inner {
         let (cur_parent, cur_name) = split_pid(pid);
         let to_parent = new_parent.unwrap_or(cur_parent);
         let to_name = new_name.unwrap_or(cur_name);
-        check_name(to_name, to_parent.is_empty())?;
+        // A move to another folder keeps the name, whatever it is.
+        let to_disk = if to_name == cur_name && !hidden_name(to_name, to_parent.is_empty()) {
+            disk_name(to_name).ok_or(BErr::InvalidName)?
+        } else {
+            check_name(to_name, to_parent.is_empty())?
+        };
         let dest = join_pid(to_parent, to_name);
         let Some(m) = self.exact(pid)? else {
             return self.already_moved(pid, &dest);
@@ -1414,12 +1523,13 @@ impl Inner {
             return Ok(self.with_hash(self.node_at(pid, &m)));
         }
         let src_abs = self.abs_or_missing(pid)?;
+        let dest_abs = to_parent_abs.join(to_disk);
         let case_only = to_parent == cur_parent
             && fold(&nfc(to_name.as_bytes())) == fold(&nfc(cur_name.as_bytes()));
         if case_only {
             self.case_rename(cur_parent, &to_parent_abs, cur_name, to_name, m.is_dir())?;
         } else {
-            rename_new(&src_abs, &to_parent_abs.join(to_name), m.is_dir()).map_err(|e| {
+            rename_new(&src_abs, &dest_abs, m.is_dir()).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
                     BErr::NameConflict
                 } else {
@@ -1432,13 +1542,13 @@ impl Inner {
             }
         }
         self.forget_dirs();
-        let node = self.read_back(to_parent, &to_parent_abs, to_name)?;
+        let node = self.read_back(to_parent, &dest_abs, to_name)?;
         self.memo.rebase(pid, &node.pid);
         Ok(self.with_hash(node))
     }
 
     fn copy(&self, pid: &str, parent: &str, name: &str) -> Result<RNode, BErr> {
-        check_name(name, parent.is_empty())?;
+        let disk = check_name(name, parent.is_empty())?;
         let sm = self.exact(pid)?.ok_or(BErr::NotFound)?;
         if sm.is_dir() {
             return Err(BErr::Unsupported);
@@ -1446,6 +1556,7 @@ impl Inner {
         let src_abs = self.abs_or_missing(pid)?;
         let parent_abs = self.exact_dir(parent)?;
         let dest = join_pid(parent, name);
+        let dest_abs = parent_abs.join(disk);
         let tmp = Self::temp_in(&parent_abs);
         let r = (|| {
             std::fs::copy(&src_abs, &tmp).map_err(|e| io_err(&e, Act::Create, &dest))?;
@@ -1465,7 +1576,7 @@ impl Inner {
             if let Some(h) = &hash {
                 self.memo.put(&dest, &cver, h);
             }
-            match rename_new(&tmp, &parent_abs.join(name), false) {
+            match rename_new(&tmp, &dest_abs, false) {
                 Ok(()) => Ok(cver),
                 Err(e) => {
                     self.memo.forget(&dest, &cver);
@@ -1484,7 +1595,7 @@ impl Inner {
         self.forget_dirs();
         fsops::fsync_dir(&parent_abs);
         self.memo.keep_only(&dest, &cver);
-        let node = self.read_back(parent, &parent_abs, name)?;
+        let node = self.read_back(parent, &dest_abs, name)?;
         if node.pid != dest {
             // A filesystem that rewrote the name: the memo follows its spelling.
             self.memo.rebase(&dest, &node.pid);
@@ -1504,14 +1615,7 @@ impl Inner {
             return Err(BErr::PreconditionFailed);
         }
         let abs = self.abs_or_missing(pid)?;
-        let r = trash::trash(
-            &self.root,
-            pid,
-            &abs,
-            m.is_dir(),
-            SystemTime::now(),
-            &token(8),
-        );
+        let r = trash::trash(&self.root, &abs, m.is_dir(), SystemTime::now(), &token(8));
         self.forget_dirs();
         r?;
         self.memo.drop_tree(pid);
@@ -1592,7 +1696,10 @@ fn sweep_leftovers(root: &Path) {
                     {
                         gone += 1;
                     }
-                } else if !t.is_symlink() && lower != crate::names::FOLDER_TRASH_DIR {
+                } else if !t.is_symlink()
+                    && lower != crate::names::FOLDER_TRASH_DIR
+                    && has_own_path(&e.file_name())
+                {
                     stack.push((e.path(), false));
                 }
                 continue;
@@ -1647,9 +1754,13 @@ impl FolderBackend {
             }
         }
         let memo_dir = state_dir.clone();
-        let memo = bunko_core::mem::spawn_blocking(move || memo::Memo::open(&memo_dir))
-            .await
-            .map_err(|e| BErr::Fatal(e.to_string()))?;
+        let (memo, held) = bunko_core::mem::spawn_blocking(move || {
+            let held =
+                snap::load(&memo_dir).is_some_and(|s| s.held.unwrap_or_else(|| s.held(true)));
+            (memo::Memo::open(&memo_dir), held)
+        })
+        .await
+        .map_err(|e| BErr::Fatal(e.to_string()))?;
         let inner = Arc::new(Inner {
             watch: watch::Watch::new(root.clone()),
             root,
@@ -1663,6 +1774,7 @@ impl FolderBackend {
             dirs_gen: AtomicU64::new(0),
             case_lock: Mutex::new(()),
             replayed: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::atomic::AtomicBool::new(held),
             warned: Mutex::new(HashSet::new()),
             last_purge: Mutex::new(None),
             settles: Mutex::new(None),
@@ -1672,6 +1784,7 @@ impl FolderBackend {
         let b = FolderBackend {
             inner,
             snap: tokio::sync::Mutex::new(None),
+            told: Told::default(),
             marks: Mutex::new(VecDeque::new()),
         };
         let r = b
@@ -1749,7 +1862,11 @@ impl FolderBackend {
     async fn diff(&self, base: Arc<Generation>) -> Result<(Vec<ChangeItem>, Entries, u64), BErr> {
         self.run(WALK_LIMIT, move |i| {
             let events = i.watch.events();
-            let (nodes, entries) = i.snapshot(Some(&base))?;
+            let (nodes, mut entries) = i.snapshot(Some(&base))?;
+            #[cfg(feature = "testing")]
+            if let Some(f) = i.knobs.after_walk.lock().take() {
+                f();
+            }
             let mut items: Vec<ChangeItem> = nodes
                 .into_iter()
                 .filter(|n| base.entries.get(&n.pid) != Some(&(n.version.clone(), n.is_dir)))
@@ -1761,8 +1878,11 @@ impl FolderBackend {
                 .filter(|p| !entries.contains_key(*p))
                 .cloned()
                 .collect();
-            i.confirm_removed(&entries, &removed)?;
-            let mut order: Vec<&Pid> = removed.iter().collect();
+            let hidden = i.confirm_removed(&base.entries, &entries, &removed)?;
+            let mut order: Vec<&Pid> = removed.iter().filter(|p| !hidden.contains(*p)).collect();
+            // Looked for again in the next walk.
+            let missed = base.entries.iter().filter(|(p, _)| hidden.contains(*p));
+            entries.extend(missed.map(|(p, e)| (p.clone(), e.clone())));
             snap::children_first(&mut order);
             items.extend(
                 order
@@ -1774,8 +1894,11 @@ impl FolderBackend {
         .await
     }
 
-    async fn save_snap(&self, snap: SnapFile) -> Result<(), BErr> {
+    async fn save_snap(&self, mut snap: SnapFile) -> Result<(), BErr> {
         let dir = self.inner.state_dir.clone();
+        let held = snap.held(self.inner.held.load(Ordering::Acquire));
+        self.inner.held.store(held, Ordering::Release);
+        snap.held = Some(held);
         blocking(OP_LIMIT, move || {
             snap::save(&dir, &snap)
                 .map_err(|e| BErr::Fatal(format!("cannot save the folder snapshot: {e}")))
@@ -1812,6 +1935,11 @@ impl FolderBackend {
     pub fn before_next_replace_rename(&self, f: impl FnOnce() + Send + 'static) {
         *self.inner.knobs.before_replace.lock() = Some(Box::new(f));
     }
+
+    /// Tests: `f` runs inside the next look for changes, after its walk.
+    pub fn after_next_walk(&self, f: impl FnOnce() + Send + 'static) {
+        *self.inner.knobs.after_walk.lock() = Some(Box::new(f));
+    }
 }
 
 impl Backend for FolderBackend {
@@ -1833,6 +1961,7 @@ impl Backend for FolderBackend {
             duplicate_names: false,
             // `<mtime_ns>-<size>`.
             content_versions: false,
+            trash_is_final: false,
         }
     }
 
@@ -1886,6 +2015,8 @@ impl Backend for FolderBackend {
             .run(OP_LIMIT, |i| {
                 std::fs::create_dir(&i.root).map_err(|e| io_err(&e, Act::Create, ""))?;
                 i.forget_dirs();
+                // Bunko's own new folder is empty as it should be.
+                i.held.store(false, Ordering::Release);
                 i.run_probe(true);
                 match i.root_state() {
                     RootState::Dir(m) => Ok(i.root_node(&m)),
@@ -1913,6 +2044,7 @@ impl Backend for FolderBackend {
             epoch: token(16),
             base: Generation { gen_no: 1, entries },
             next: None,
+            held: None,
         };
         self.save_snap(snap.clone()).await?;
         let c = snap::cursor_of(&snap.epoch, snap.base.gen_no);
@@ -1940,6 +2072,13 @@ impl Backend for FolderBackend {
                         i.exact_dir(&root)?
                     };
                     match i.walk(&root, abs, None) {
+                        Ok((nodes, _)) if root.is_empty() && nodes.is_empty() => {
+                            match i.root_state() {
+                                // Emptied since the look above.
+                                RootState::Unreachable(why) => Err(unreachable_err(&why)),
+                                _ => Ok(nodes),
+                            }
+                        }
                         Err(BErr::NotFound) if root.is_empty() => match i.root_state() {
                             RootState::Unreachable(why) => Err(unreachable_err(&why)),
                             _ => Err(BErr::NotFound),
@@ -1954,34 +2093,26 @@ impl Backend for FolderBackend {
     }
 
     async fn list_dir(&self, dir: &str, sink: &mut (dyn FnMut(RNode) + Send)) -> Result<(), BErr> {
+        self.contents(dir, sink).await.map(drop)
+    }
+
+    async fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> Result<Unlisted, BErr> {
         let dir = dir.to_string();
-        let nodes = self
-            .run(OP_LIMIT, move |i| {
-                let abs = i.exact_dir(&dir)?;
-                i.list_children(&abs, &dir).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                        BErr::NotFound
-                    }
-                    _ => BErr::Transient(format!("cannot list {dir}: {e}")),
-                })
-            })
-            .await?;
+        let (nodes, left) = self.run(OP_LIMIT, move |i| i.list_folder(&dir)).await?;
         nodes.into_iter().for_each(sink);
-        Ok(())
+        Ok(left)
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
         let (parent, name) = (parent.to_string(), name.to_string());
         let nodes = self
             .run(OP_LIMIT, move |i| {
-                let abs = i.exact_dir(&parent)?;
                 let want = nfc(name.as_bytes());
-                let kids = i.list_children(&abs, &parent).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                        BErr::NotFound
-                    }
-                    _ => BErr::Transient(format!("cannot list {parent}: {e}")),
-                })?;
+                let (kids, _) = i.list_folder(&parent)?;
                 Ok(kids
                     .into_iter()
                     .filter(|n| nfc(&n.name_raw) == want)
@@ -1990,6 +2121,10 @@ impl Backend for FolderBackend {
             })
             .await?;
         Ok((nodes, ServerTime(now_ms())))
+    }
+
+    fn held(&self, nodes: Vec<Held>) {
+        self.told.tell(nodes);
     }
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
@@ -2011,6 +2146,13 @@ impl Backend for FolderBackend {
             snap.base = snap.next.take().expect("checked");
         } else if snap.base.gen_no != gen_no {
             return Ok(ChangePage::CursorLost);
+        }
+        let nothing = !snap.holds_something();
+        self.told
+            .take_into(&mut snap.base.entries, |pid| !pid.is_empty());
+        if nothing && snap.holds_something() {
+            // A library only Bunko wrote in: the next start is to know that it holds files.
+            self.save_snap(snap.clone()).await?;
         }
         let base = Arc::new(snap.base.clone());
         let mut attempt = 1;
@@ -2052,6 +2194,10 @@ impl Backend for FolderBackend {
             next: cursor,
             more: false,
         })
+    }
+
+    fn removed(&self, pid: &str) {
+        self.told.removed(pid);
     }
 
     /// Returns once the watcher saw a change after the walk behind `c` started and the
@@ -2195,6 +2341,10 @@ impl Backend for FolderBackend {
         }
     }
 
+    async fn accepts_name(&self, name: &str, at_root: bool) -> Result<(), BErr> {
+        check_name(name, at_root).map(drop)
+    }
+
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {
         let (parent, name) = (parent.to_string(), name.to_string());
         self.run(OP_LIMIT, move |i| i.mkdir(&parent, &name)).await
@@ -2257,9 +2407,19 @@ pub fn account_id(path: &Path) -> String {
     lexical(path).to_string_lossy().into_owned()
 }
 
-/// For tests: the path the change-feed snapshot is kept at.
+/// The path the change-feed snapshot is kept at (for tests).
 pub fn snapshot_path(state_dir: &Path) -> PathBuf {
     state_dir.join(snap::SNAPSHOT_FILE)
+}
+
+/// Bunko has made the library folder anew at the owner's word: the store at `state_dir`
+/// forgets that there were files in it, or it would take the empty folder for one that is
+/// away. It lists the folder again.
+pub fn made_anew(state_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(snapshot_path(state_dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -2299,6 +2459,41 @@ mod tests {
             snapshot_path(Path::new("state")),
             Path::new("state").join("folder-snapshot.json")
         );
+    }
+
+    /// A walk can leave out what comes while it runs. Where no walk has shown it, that is no
+    /// reason to take the walk again, and what is in it is asked about for itself.
+    #[tokio::test]
+    async fn what_came_during_the_walk_is_not_missed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lib");
+        std::fs::create_dir_all(path.join("S")).unwrap();
+        std::fs::write(path.join("S/1.cbz"), b"one").unwrap();
+        let b = FolderBackend::connect(FolderConfig {
+            path,
+            root_name: "mokuro-reader".into(),
+            state_dir: tmp.path().join("state"),
+            watch: false,
+        })
+        .await
+        .unwrap();
+        let told = Told::default();
+        told.tell(
+            ["S", "S/1.cbz", "S/2.cbz"]
+                .map(|pid| Held {
+                    pid: pid.into(),
+                    version: "v1".into(),
+                    is_dir: pid == "S",
+                })
+                .into(),
+        );
+        let mut base = Entries::new();
+        let missing = told.take_into(&mut base, |_| true);
+        let ask = |base: &Entries| b.inner.confirm_removed(base, &Entries::new(), &missing);
+        let there = HashSet::from(["S".to_string(), "S/1.cbz".to_string()]);
+        assert_eq!(ask(&base).unwrap(), there);
+        base.insert("S/1.cbz".into(), ("v1".into(), false));
+        assert!(is_cut_short(&ask(&base).unwrap_err()));
     }
 
     #[tokio::test]
@@ -2342,6 +2537,9 @@ mod tests {
             "a<b", "a:b", "q?", "dot.", "space ", "CON", "nul.txt", "tab\t",
         ] {
             assert!(!windows_name_ok(n), "{n:?}");
+        }
+        for n in ["dot.", "space ", "CON", "nul.txt", "COM¹.cbz", "LPT²"] {
+            assert!(!windows_opens(n), "{n:?}");
         }
         for n in ["Vol 1.cbz", "ガ", "...a", "Why!"] {
             assert!(windows_name_ok(n), "{n:?}");

@@ -2,13 +2,16 @@
 //! folder, driven through `bunko_store::fs` from std threads, with the watcher on and
 //! the feed's poll intervals at an hour, so only the watcher brings outside changes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bunko_remote::Backend;
 use bunko_remote::folder::{FolderBackend, FolderConfig};
 use bunko_remote::series_queue::{SeriesQueueSource, SnapshotFuture};
 use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker};
+#[cfg(target_os = "linux")]
+use bunko_remote::{CaseMergePolicy, MergeChoice};
 use bunko_remote::{RemoteStore, RemoteStoreConfig};
 use bunko_store::{Durability, LibraryStore, Mode, MountGuard, Origin, WriteIntent, fs};
 use tempfile::TempDir;
@@ -92,8 +95,14 @@ impl T {
         cfg
     }
 
-    /// Open (or reopen, after [`T::stop`]): a new backend, as after a restart.
+    /// [`Self::open`], and the folder is indexed.
     fn start(&mut self) {
+        self.open();
+        assert!(self.s().wait_steady(WAIT), "{:?}", self.s().engine_state());
+    }
+
+    /// Open (or reopen, after [`T::stop`]): a new backend, as after a restart.
+    fn open(&mut self) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -110,7 +119,6 @@ impl T {
         let store = RemoteStore::open_shared(self.cfg(), Arc::new(backend)).unwrap();
         self.mount = Some(bunko_store::mount(store.clone() as Arc<dyn LibraryStore>));
         self.store = Some(store);
-        assert!(self.s().wait_steady(WAIT), "{:?}", self.s().engine_state());
     }
 
     /// A crash: the store goes away without any further writes.
@@ -160,6 +168,21 @@ impl T {
                 Durability::Deferred,
             ),
         )
+    }
+
+    /// A file Bunko makes by itself.
+    fn derived(&self, rel: &str, origin: Origin, bytes: &[u8]) {
+        let src = self.local("derived", bytes);
+        let w = WriteIntent::new(Mode::Replace { base: None }, origin, Durability::Deferred);
+        fs::publish(&src, self.abs(rel), &w).unwrap();
+    }
+
+    /// Two looks for changes, one after the other.
+    fn look(&self) {
+        for _ in 0..2 {
+            self.s().feed().poll_now();
+            std::thread::sleep(Duration::from_millis(700));
+        }
     }
 
     /// Every file in the library folder whose name contains `needle`, outside the
@@ -230,6 +253,286 @@ fn a_store_write_lands_in_the_folder() {
         std::fs::read(t.disk("New Series/Vol 1.mokuro")).unwrap(),
         b"x"
     );
+}
+
+/// Everything in `from` is in `to` now. Tried for a while: Windows moves no folder while a
+/// file in it is being read.
+fn move_all(from: &Path, to: &Path) {
+    wait_until("the move", || {
+        std::fs::read_dir(from)
+            .unwrap()
+            .flatten()
+            .filter(|e| std::fs::rename(e.path(), to.join(e.file_name())).is_err())
+            .count()
+            == 0
+    });
+}
+
+/// The library folder is there and empty, as the one a share belongs on is while the share
+/// is not mounted: at the first start after an update that lists every library once, at any
+/// other start, or while Bunko runs. The library is offline, stays as it was, and nothing is
+/// put into the folder; with the files there again Bunko goes on.
+fn found_empty(found: &str) {
+    let files: [(&str, &[u8]); 4] = [
+        ("S/Vol 1.cbz", b"zip"),
+        ("S/Vol 1.mokuro", b"{}"),
+        ("S/Vol 2.cbz", b"zip"),
+        ("T/Vol 1.cbz", b"zip"),
+    ];
+    // Also a library that Bunko filled by itself.
+    for from_outside in [true, false] {
+        let seed: &[(&str, &[u8])] = if from_outside { &files } else { &[] };
+        let mut t = T::with(seed, lease_quick);
+        wait_until("the marker", || t.disk(MARKER_NAME).exists());
+        wait_until("the library", || {
+            t.s().health() == bunko_store::Health::Online
+        });
+        for (rel, bytes) in files.iter().filter(|_| !from_outside) {
+            wait_until("a folder", || {
+                fs::create_dir_all(t.abs(rel).parent().unwrap()).is_ok()
+            });
+            t.publish(rel, bytes).unwrap();
+        }
+        t.idle();
+        t.look();
+        let case = format!("{found}, from outside: {from_outside}");
+        let aside = t.tmp.path().join("the share");
+        std::fs::create_dir(&aside).unwrap();
+        if found == "running" {
+            move_all(&t.lib, &aside);
+            t.s().feed().poll_now();
+        } else {
+            t.stop();
+            move_all(&t.lib, &aside);
+            if found == "the first start" {
+                rusqlite::Connection::open(t.state_dir().join("index.sqlite"))
+                    .unwrap()
+                    .execute("DELETE FROM meta WHERE k = 'name_rule'", [])
+                    .unwrap();
+            }
+            t.open();
+        }
+        wait_until(&case, || t.s().health() == bunko_store::Health::Offline);
+        // More looks, each after the quiet time.
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(600));
+            t.s().feed().poll_now();
+        }
+        let there: Vec<_> = std::fs::read_dir(&t.lib).unwrap().flatten().collect();
+        assert!(there.is_empty(), "{case}: {there:?}");
+        for (rel, _) in files {
+            assert!(fs::exists(t.abs(rel)), "{case}: {rel}");
+        }
+        assert_eq!(t.s().health(), bunko_store::Health::Offline, "{case}");
+
+        move_all(&aside, &t.lib);
+        wait_until("the library", || {
+            t.s().feed().poll_now();
+            t.s().health() == bunko_store::Health::Online
+        });
+        for (rel, bytes) in files {
+            assert_eq!(fs::read(t.abs(rel)).unwrap(), bytes, "{case}: {rel}");
+        }
+        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    }
+}
+
+#[test]
+fn a_library_folder_found_empty_at_the_first_start_is_left_alone() {
+    found_empty("the first start");
+}
+
+#[test]
+fn a_library_folder_found_empty_at_a_start_is_left_alone() {
+    found_empty("a start");
+}
+
+#[test]
+fn a_library_folder_that_becomes_empty_is_left_alone() {
+    found_empty("running");
+}
+
+/// The folder itself goes for a moment, as one a system makes and removes with the share, and
+/// is there and empty then: still away, also after a restart or an update in between.
+#[test]
+fn a_library_folder_that_is_gone_and_then_empty_is_left_alone() {
+    for (restart, by_beta3) in [(false, false), (true, false), (true, true)] {
+        let mut t = T::with(
+            &[("S/Vol 1.cbz", b"zip"), ("T/Vol 1.cbz", b"zip")],
+            lease_quick,
+        );
+        wait_until("the marker", || t.disk(MARKER_NAME).exists());
+        t.look();
+        let aside = t.tmp.path().join("the share");
+        wait_until("the move", || std::fs::rename(&t.lib, &aside).is_ok());
+        t.look();
+        if restart {
+            t.stop();
+            if by_beta3 {
+                // What an earlier version left: it does not say whether the folder held files.
+                let at = bunko_remote::folder::snapshot_path(&t.state_dir());
+                let mut snap: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+                assert!(snap["next"]["entries"].as_object().unwrap().is_empty());
+                assert!(snap.as_object_mut().unwrap().remove("held").is_some());
+                std::fs::write(&at, snap.to_string()).unwrap();
+            }
+            t.open();
+        }
+        std::fs::create_dir(&t.lib).unwrap();
+        for _ in 0..4 {
+            t.look();
+        }
+        assert_eq!(
+            std::fs::read_dir(&t.lib).unwrap().count(),
+            0,
+            "{restart} {by_beta3}"
+        );
+        for rel in ["S/Vol 1.cbz", "T/Vol 1.cbz"] {
+            assert!(fs::exists(t.abs(rel)), "{restart} {by_beta3}: {rel}");
+        }
+        move_all(&aside, &t.lib);
+        // Bunko may hold back the removals it saw until its next full listing.
+        wait_until("the library", || {
+            t.s().feed().poll_now();
+            t.s().health() != bunko_store::Health::Offline
+        });
+        t.look();
+        for rel in ["S/Vol 1.cbz", "T/Vol 1.cbz"] {
+            assert_eq!(
+                fs::read(t.abs(rel)).unwrap(),
+                b"zip",
+                "{restart} {by_beta3}: {rel}"
+            );
+        }
+    }
+}
+
+/// An owner who removed the library folder has Bunko make a new one ("Create it", another
+/// driver on the same path): that one is empty as it should be, and is used.
+#[test]
+fn a_library_folder_that_bunko_made_again_is_used() {
+    let mut t = T::with(&[("S/Vol 1.cbz", b"zip")], lease_quick);
+    wait_until("the marker", || t.disk(MARKER_NAME).exists());
+    t.look();
+    t.stop();
+    std::fs::remove_dir_all(&t.lib).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let b = FolderBackend::connect(FolderConfig {
+            path: t.lib.clone(),
+            root_name: FOLDER.into(),
+            state_dir: t.tmp.path().join("check"),
+            watch: false,
+        })
+        .await
+        .unwrap();
+        b.create_root(FOLDER).await.unwrap();
+    });
+    bunko_remote::folder::made_anew(&t.state_dir()).unwrap();
+    t.open();
+    wait_until("the empty library", || {
+        t.s().feed().poll_now();
+        t.s().health() == bunko_store::Health::Online && !fs::exists(t.abs("S/Vol 1.cbz"))
+    });
+}
+
+/// Writes of a `series.json` that an earlier version kept as failed go at the start; what is
+/// said about another write of it stays.
+#[test]
+fn failed_series_json_writes_from_before_go_at_the_next_start() {
+    let mut t = T::new(&[("S/Vol 1.cbz", b"zip")]);
+    t.stop();
+    let db = rusqlite::Connection::open(t.state_dir().join("state.sqlite")).unwrap();
+    for id in [100, 101] {
+        db.execute(
+            "INSERT INTO outbox (op_id, seq, kind, dest, mode, origin, durability, parent_pid, state, created_at, size)
+             VALUES (?1, ?1, 'put', 'S/series.json', 'replace', 'compiler', 'deferred', 'S', 'FAILED', 1, 2)",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conflict(kind,path,detail,first_seen)
+             VALUES('failed-op', 'S/series.json', 'Bunko may not write', 2)",
+            [],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO conflict(kind,path,detail,first_seen)
+         VALUES('lost-write', 'S/series.json', 'unreadable', 2)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    t.start();
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+    let left = t.s().conflicts();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].2, "unreadable");
+}
+
+/// What Bunko makes again by itself and a series folder refuses is one entry for each file,
+/// however often it is made; nothing of it is kept, and the entry goes with the next write
+/// that lands.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_series_folder_that_takes_no_writes_is_listed_once_for_each_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new(&[("S/Vol 1.cbz", b"zip"), ("T/Vol 1.cbz", b"zip")]);
+    let mode = |m: u32| {
+        std::fs::set_permissions(t.disk("S"), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o555);
+    if std::fs::write(t.disk("S/probe"), b"").is_ok() {
+        // Permissions do not hold for root.
+        return;
+    }
+    let made = [
+        ("S/series.json", Origin::Compiler),
+        ("S/.mokuro-series-queue.json", Origin::Status),
+    ];
+    let write = |round: u32| {
+        for (rel, origin) in &made {
+            let bytes = format!("{{\"round\":{round}}}");
+            t.derived(rel, origin.clone(), bytes.as_bytes());
+        }
+        t.idle();
+    };
+    for round in 1..=4 {
+        write(round);
+    }
+    let mut listed: Vec<String> = t.s().conflicts().into_iter().map(|c| c.1).collect();
+    listed.sort();
+    assert_eq!(listed, ["S/.mokuro-series-queue.json", "S/series.json"]);
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+
+    mode(0o755);
+    write(9);
+    for (rel, _) in &made {
+        assert_eq!(
+            std::fs::read(t.disk(rel)).unwrap(),
+            b"{\"round\":9}",
+            "{rel}"
+        );
+    }
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+}
+
+/// The queue file of a series folder that was gone when Bunko wrote it: the entry this
+/// left goes at the next start. Nobody could clear it.
+#[test]
+fn an_entry_about_a_queue_file_goes_at_the_next_start() {
+    let mut t = T::new(&[("S/Vol 1.cbz", b"zip"), ("T/Vol 1.cbz", b"zip")]);
+    let aside = t.tmp.path().join("S aside");
+    std::fs::rename(t.disk("S"), &aside).unwrap();
+    t.derived("S/.mokuro-series-queue.json", Origin::Status, b"{}");
+    wait_until("the entry", || !t.s().conflicts().is_empty());
+    std::fs::rename(&aside, t.disk("S")).unwrap();
+    t.stop();
+    t.start();
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
 }
 
 #[test]
@@ -491,4 +794,53 @@ fn an_own_delete_stays_deleted_when_a_walk_from_before_it_applies() {
     t.s().feed().set_page_hook(None);
     assert!(!fs::exists(t.abs("S/v.cbz")));
     assert!(fs::exists(t.abs("S/keep.cbz")));
+}
+
+/// A queue file Bunko may not read, in the losing one of two spellings of a series: the
+/// volumes and the file move in, and the folder goes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queue_file_without_read_permission_does_not_hold_a_merge_back() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Merge;
+    impl CaseMergePolicy for Merge {
+        fn prefer_main(&self, _: &std::path::Path, _: &std::path::Path) -> MergeChoice {
+            MergeChoice::Block
+        }
+    }
+    const FILE: &str = ".mokuro-series-queue.json";
+    for in_both in [false, true] {
+        let file = format!("kingdom/{FILE}");
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("Kingdom/Vol 1.cbz", b"one"),
+            ("kingdom/Vol 2.cbz", b"two"),
+            (&file, b"{}"),
+        ];
+        let other = format!("Kingdom/{FILE}");
+        if in_both {
+            files.push((&other, b"{\"v\":2}"));
+        }
+        let t = T::with(&files, |c| {
+            c.quiet = Duration::from_millis(100);
+            c.merge_interval = Duration::from_millis(50);
+        });
+        let none = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(t.disk(&file), none).unwrap();
+        t.s().set_case_merge_policy(Arc::new(Merge));
+        // Either spelling may be the winner here.
+        let there = |rel: &str| t.disk(rel).exists();
+        wait_until("one folder", || there("Kingdom") != there("kingdom"));
+        let one = if there("Kingdom") {
+            "Kingdom"
+        } else {
+            "kingdom"
+        };
+        for name in ["Vol 1.cbz", "Vol 2.cbz", FILE] {
+            assert!(there(&format!("{one}/{name}")), "{in_both}: {name}");
+        }
+        wait_until("the merge to end", || {
+            !t.s().merge_busy(&t.abs(&format!("{one}/Vol 1.cbz")))
+        });
+        assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    }
 }

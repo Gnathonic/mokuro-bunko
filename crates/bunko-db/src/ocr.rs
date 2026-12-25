@@ -63,11 +63,9 @@ const OCR_COLUMNS: &str = "sidecar_path, volume_key, generation_id, generation_n
     account, engine, detector, precision, runner_build, pages, failed_pages, archive_size, \
     archive_mtime_ns, written_at";
 
-/// `S/Vol 1` of the archive key `S/Vol 1.cbz` (`.cbz` in any case).
+/// `S/Vol 1` of the archive key `S/Vol 1.cbz` (`.cbz` in any spelling).
 fn archive_stem(key: &str) -> Option<String> {
-    let cut = key.len().checked_sub(4)?;
-    (key.is_char_boundary(cut) && key[cut..].eq_ignore_ascii_case(".cbz"))
-        .then(|| key[..cut].to_string())
+    bunko_core::sidecar_names::cbz_stem(key).map(str::to_string)
 }
 
 fn head(prefix: &str) -> Option<(String, i64)> {
@@ -388,6 +386,14 @@ mod tests {
         assert_eq!(
             db.rename_ocr_sidecars_of_volume("a.zip", "b.zip").unwrap(),
             0
+        );
+        // An archive suffix is read on the one fold.
+        db.record_ocr_sidecar(&row("S/V.mokuro", "S/V.cb\u{200B}z", "g"))
+            .unwrap();
+        assert_eq!(
+            db.rename_ocr_sidecars_of_volume("S/V.cb\u{200B}z", "S/V.cbz")
+                .unwrap(),
+            1
         );
     }
 }

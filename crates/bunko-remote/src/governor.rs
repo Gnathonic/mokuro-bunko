@@ -28,13 +28,15 @@
 //!   [`Governor::reauthorized`]. `StorageFull` → `Blocked(StorageFull)`: uploads,
 //!   folder creation and copies fail at once (the outbox keeps its ops) until a probe
 //!   write, let through every [`Limits::storage_probe`] (doubling to
-//!   [`Limits::storage_probe_max`]), succeeds. `TransferQuota` →
+//!   [`Limits::storage_probe_max`]), succeeds. The lease marker is neither stopped nor a
+//!   probe. `TransferQuota` →
 //!   `Blocked(TransferQuota)`: downloads fail at once until a probe download after the
 //!   provider's delay or [`Limits::transfer_probe`] (30 min, doubling to 6 h).
 //! - **The api log.** Every call is recorded (class, status, ms, units, bytes) in a
 //!   24 h ring, flushed to `index.sqlite`'s `api_log` table; [`Governor::stats`] sums
 //!   it per class over the last hour and day.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -52,9 +54,10 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::backend::{
-    AccountInfo, BErr, Backend, BackendCaps, ChangePage, Cursor, OpCtx, Pid, RNode, RemoteBody,
-    ServerTime, UploadSource, UploadTarget,
+    AccountInfo, BErr, Backend, BackendCaps, ChangeItem, ChangePage, Cursor, Held, OpCtx, Pid,
+    RNode, RemoteBody, ServerTime, Unlisted, UploadSource, UploadTarget,
 };
+use crate::names::{mark, unmark};
 
 /// How long the api log keeps entries.
 pub const LOG_SPAN: Duration = Duration::from_secs(24 * 3600);
@@ -737,6 +740,14 @@ impl Governor {
             .map(|t| t - now)
     }
 
+    /// While the storage is full: whether its next probe is due, so that a write sent now
+    /// would be let through as that. `None`: it is not full.
+    pub fn storage_probe_due(&self) -> Option<bool> {
+        let st = self.st.lock();
+        let b = st.storage.as_ref()?;
+        Some(!b.probing && Instant::now() >= b.probe_at)
+    }
+
     /// Wait (without taking anything) until a call of `class` costing `units` would
     /// not wait for a pause or the budget. Hard stops do not wait: their calls fail
     /// at once.
@@ -810,7 +821,11 @@ impl Governor {
                     return Err(BErr::AuthRevoked);
                 }
                 let mut probe = None;
+                // The lease marker is a few bytes in the place of as many, and Bunko may
+                // not even delete once it is too old: it is always tried, and proves
+                // nothing for another write.
                 if kind.needs_space()
+                    && class != ApiClass::Lease
                     && let Some(b) = &st.storage
                 {
                     if now < b.probe_at || b.probing {
@@ -983,6 +998,8 @@ impl Governor {
                                 );
                             }
                             st.reauth = true;
+                        }
+                        BErr::StorageFull if p.class == ApiClass::Lease && st.storage.is_some() => {
                         }
                         BErr::StorageFull => {
                             let backoff = match &st.storage {
@@ -1170,15 +1187,21 @@ impl Drop for Queued {
 
 // ---- the governed backend -------------------------------------------------------
 
-/// A [`Backend`] whose every call goes through a [`Governor`].
+/// A [`Backend`] whose every call goes through a [`Governor`], and the door names pass:
+/// the store sees the names [`mark`] makes of the provider's own, and what it sends is
+/// turned back. A driver whose ids are paths ([`BackendCaps::path_ids`]) shows such names
+/// itself, because its ids are made of them.
 pub struct Governed<B: Backend> {
     inner: Arc<B>,
     gov: Arc<Governor>,
+    /// Names are marked here.
+    marks: bool,
 }
 
 impl<B: Backend> Governed<B> {
     pub fn new(inner: Arc<B>, gov: Arc<Governor>) -> Governed<B> {
-        Governed { inner, gov }
+        let marks = !inner.caps().path_ids;
+        Governed { inner, gov, marks }
     }
 
     /// The driver itself (calls on it bypass the governor).
@@ -1188,6 +1211,30 @@ impl<B: Backend> Governed<B> {
 
     pub fn governor(&self) -> &Arc<Governor> {
         &self.gov
+    }
+
+    /// `n` with its name as Bunko shows it.
+    fn show(&self, n: &mut RNode) {
+        if self.marks {
+            n.name_raw = mark(&n.name_raw).into_bytes();
+        }
+    }
+
+    fn shown(&self, mut n: RNode) -> RNode {
+        self.show(&mut n);
+        n
+    }
+
+    /// The provider's own name behind the shown `name`; [`BErr::InvalidName`] for one
+    /// that no provider name is shown as, or that is no text.
+    fn own_name<'a>(&self, name: &'a str) -> Result<Cow<'a, str>, BErr> {
+        if !self.marks {
+            return Ok(name.into());
+        }
+        unmark(name)
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .map(Cow::Owned)
+            .ok_or(BErr::InvalidName)
     }
 }
 
@@ -1259,16 +1306,22 @@ impl<B: Backend> Backend for Governed<B> {
         self.gov
             .run(CallKind::List, self.inner.locate_roots(name))
             .await
+            .map(|found| found.into_iter().map(|n| self.shown(n)).collect())
     }
 
     async fn create_root(&self, name: &str) -> Result<RNode, BErr> {
         self.gov
             .run(CallKind::Create, self.inner.create_root(name))
             .await
+            .map(|n| self.shown(n))
     }
 
     async fn start_cursor(&self) -> Result<Cursor, BErr> {
         self.gov.run(CallKind::Get, self.inner.start_cursor()).await
+    }
+
+    fn held(&self, nodes: Vec<Held>) {
+        self.inner.held(nodes)
     }
 
     async fn list_all(
@@ -1276,25 +1329,56 @@ impl<B: Backend> Backend for Governed<B> {
         roots: &[Pid],
         sink: &mut (dyn FnMut(RNode) + Send),
     ) -> Result<(), BErr> {
+        let mut sink = |n| sink(self.shown(n));
         self.gov
-            .run(CallKind::List, self.inner.list_all(roots, sink))
+            .run(CallKind::List, self.inner.list_all(roots, &mut sink))
             .await
     }
 
     async fn list_dir(&self, dir: &str, sink: &mut (dyn FnMut(RNode) + Send)) -> Result<(), BErr> {
+        let mut sink = |n| sink(self.shown(n));
         self.gov
-            .run(CallKind::List, self.inner.list_dir(dir, sink))
+            .run(CallKind::List, self.inner.list_dir(dir, &mut sink))
+            .await
+    }
+
+    async fn contents(
+        &self,
+        dir: &str,
+        sink: &mut (dyn FnMut(RNode) + Send),
+    ) -> Result<Unlisted, BErr> {
+        let mut sink = |n| sink(self.shown(n));
+        self.gov
+            .run(CallKind::List, self.inner.contents(dir, &mut sink))
             .await
     }
 
     async fn find_named(&self, parent: &str, name: &str) -> Result<(Vec<RNode>, ServerTime), BErr> {
-        self.gov
-            .run(CallKind::Get, self.inner.find_named(parent, name))
-            .await
+        let name = self.own_name(name)?;
+        let (found, at) = self
+            .gov
+            .run(CallKind::Get, self.inner.find_named(parent, &name))
+            .await?;
+        Ok((found.into_iter().map(|n| self.shown(n)).collect(), at))
     }
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
-        self.gov.run(CallKind::Changes, self.inner.changes(c)).await
+        let mut page = self
+            .gov
+            .run(CallKind::Changes, self.inner.changes(c))
+            .await?;
+        if let ChangePage::Page { items, .. } = &mut page {
+            for item in items {
+                if let ChangeItem::Upsert(n) = item {
+                    self.show(n);
+                }
+            }
+        }
+        Ok(page)
+    }
+
+    fn removed(&self, pid: &str) {
+        self.inner.removed(pid);
     }
 
     async fn wait_change(&self, c: &Cursor, max: Duration) -> Result<(), BErr> {
@@ -1304,7 +1388,8 @@ impl<B: Backend> Backend for Governed<B> {
     }
 
     async fn stat(&self, pid: &str) -> Result<Option<RNode>, BErr> {
-        self.gov.run(CallKind::Get, self.inner.stat(pid)).await
+        let node = self.gov.run(CallKind::Get, self.inner.stat(pid)).await?;
+        Ok(node.map(|n| self.shown(n)))
     }
 
     async fn read(
@@ -1332,10 +1417,18 @@ impl<B: Backend> Backend for Governed<B> {
         op: &mut OpCtx,
     ) -> Result<RNode, BErr> {
         let size = upload_size(&src);
+        let own;
+        let to = match to {
+            UploadTarget::New { parent, name } => {
+                own = self.own_name(name)?;
+                UploadTarget::New { parent, name: &own }
+            }
+            to => to,
+        };
         self.gov
             .run_bytes(CallKind::Upload, size, self.inner.upload(to, src, op))
             .await
-            .map(|(n, _)| n)
+            .map(|(n, _)| self.shown(n))
     }
 
     async fn overwrite(
@@ -1353,13 +1446,22 @@ impl<B: Backend> Backend for Governed<B> {
                 self.inner.overwrite(pid, if_cver, src, op),
             )
             .await
-            .map(|(n, _)| n)
+            .map(|(n, _)| self.shown(n))
+    }
+
+    /// Not a governed call: nearly always there is no request in it. The few WebDAV
+    /// makes, once per connection, are like those of its connect probe.
+    async fn accepts_name(&self, name: &str, at_root: bool) -> Result<(), BErr> {
+        let name = self.own_name(name)?;
+        self.inner.accepts_name(&name, at_root).await
     }
 
     async fn mkdir(&self, parent: &str, name: &str, op: &OpCtx) -> Result<RNode, BErr> {
+        let name = self.own_name(name)?;
         self.gov
-            .run(CallKind::Create, self.inner.mkdir(parent, name, op))
+            .run(CallKind::Create, self.inner.mkdir(parent, &name, op))
             .await
+            .map(|n| self.shown(n))
     }
 
     async fn update(
@@ -1369,23 +1471,49 @@ impl<B: Backend> Backend for Governed<B> {
         name: Option<&str>,
         if_cver: Option<&str>,
     ) -> Result<RNode, BErr> {
+        let name = name.map(|n| self.own_name(n)).transpose()?;
         self.gov
             .run(
                 CallKind::Update,
-                self.inner.update(pid, parent, name, if_cver),
+                self.inner.update(pid, parent, name.as_deref(), if_cver),
             )
             .await
+            .map(|n| self.shown(n))
+    }
+
+    async fn update_folder(
+        &self,
+        pid: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<RNode, BErr> {
+        let name = name.map(|n| self.own_name(n)).transpose()?;
+        self.gov
+            .run(
+                CallKind::Update,
+                self.inner.update_folder(pid, parent, name.as_deref()),
+            )
+            .await
+            .map(|n| self.shown(n))
     }
 
     async fn copy(&self, pid: &str, parent: &str, name: &str) -> Result<RNode, BErr> {
+        let name = self.own_name(name)?;
         self.gov
-            .run(CallKind::Create, self.inner.copy(pid, parent, name))
+            .run(CallKind::Create, self.inner.copy(pid, parent, &name))
             .await
+            .map(|n| self.shown(n))
     }
 
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
         self.gov
             .run(CallKind::Delete, self.inner.trash(pid, if_cver))
+            .await
+    }
+
+    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+        self.gov
+            .run(CallKind::Delete, self.inner.trash_folder(pid))
             .await
     }
 
