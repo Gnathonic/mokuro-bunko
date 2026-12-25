@@ -2812,7 +2812,7 @@ fn held_back_removals_are_among_the_storage_problems() {
     );
     assert_eq!(
         root.1,
-        "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing. If you moved it on purpose, disconnect the library in Storage and connect it again."
+        "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing."
     );
 }
 

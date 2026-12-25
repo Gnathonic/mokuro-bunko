@@ -88,7 +88,7 @@ server's disk:
 | `… and cannot be renamed (…)` | Tries again at every look | Give Bunko the right to write in the folder, or move the file out of the library |
 | `… and a folder above it cannot be listed (…)` | Leaves the file until the folder can be listed | Repair the folder's permissions or owner, else the disk or the network share |
 | `damaged` | Deletes the file if it is Bunko's own and has not changed since Bunko wrote it. Any other may hold corrections: Bunko renames it to `<name>.unreadable`, but not while the volume's archive cannot be read. OCR then makes the text again. This happens at start if the file has not changed for ten minutes, else once it has stayed the same for 15 minutes | If it was renamed and you want what is in it, repair it and put it back (see below) |
-| `has characters that are not UTF-8` | Renames the file in the same way, also one that Bunko wrote: the text is there, but some of its characters are damaged, or all of it is in another encoding (Shift_JIS, for example) | Save it as UTF-8, look for damaged characters, and put it back (see below) |
+| `has characters that are not UTF-8` | Renames the file in the same way, also one that Bunko wrote: the text is there, but some of its characters are damaged, or all of it is in another encoding (Shift_JIS, for example). Until OCR has made the new text, Mokuro Reader shows none for this volume, also where it showed this one | Save it as UTF-8, look for damaged characters, and put it back (see below). Do that too when no OCR runs for this server: nothing makes the text again there |
 | `compressed, but its name has no .gz`, `not compressed, but its name has .gz` | Leaves it: the text is whole | Correct the name: `<volume>.mokuro.gz` for a compressed file, else `<volume>.mokuro`. Do not compress it again |
 | `compressed more than once` | Leaves it: the text is whole | Unpack it until it is plain text, and name that `<volume>.mokuro` |
 | `not saved as plain UTF-8` | Leaves it: the text is whole, but saved as UTF-16 or with more than one byte-order mark | Save it again as UTF-8 without a byte-order mark |
@@ -113,8 +113,14 @@ it goes on by itself.
 
 While five renamed files that it could not read are in the library, even when they can be
 read again, Bunko renames no more that cannot be read: put them back, move them out or
-delete them first. Damaged files and those with characters that are not UTF-8 do not count
-here, and are still renamed.
+delete them first. Files it renamed as damaged or for their characters do not count here,
+and more of those are still renamed. After a restart Bunko goes by what a renamed file
+holds then: one that you have repaired counts until you put it back, one that is damaged
+does not.
+
+When something puts the same damaged file back again and again (a mirror of another
+folder, for example), Bunko keeps one renamed copy of it. OCR makes the text again each
+time, so repair the file where it comes from.
 
 **Not on the page** (some of it is in the log): a volume or a model gets no text either
 
@@ -149,7 +155,9 @@ The page says `can be read again` when it can (Bunko looks once an hour, and at 
 Then, in the volume's folder:
 
 1. Move the new file (`<volume>.mokuro`) out of the library, if there is one.
-2. Take `.unreadable` (or `.unreadable-2`, …) off the end of the renamed file's name.
+2. Take `.unreadable` (or `.unreadable-2`, …) off the end of the renamed file's name. If
+   the name was too long for that ending, `…` stands in place of its beginning: put the
+   beginning back too, so that the name is the volume's again.
 
 If you do not need it, delete it. It also stays when you delete the volume alone.
 

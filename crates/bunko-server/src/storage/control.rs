@@ -646,7 +646,12 @@ fn held_removals(folder: bool, engine: Option<EngineState>) -> (&'static str, &'
             } else {
                 "The cloud folder was removed, renamed or moved: Bunko holds the removal of its files"
             },
-            "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing. If you moved it on purpose, disconnect the library in Storage and connect it again.",
+            // Not every cloud service finds a folder in a new place or under a new name.
+            if folder {
+                "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing. If you moved it on purpose, disconnect the library in Storage and connect the folder in its new place."
+            } else {
+                "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing."
+            },
         );
     }
     if folder {
@@ -873,4 +878,29 @@ pub fn storage_problems(
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A library folder is chosen by its path, so a moved one can be connected in its new
+    /// place. A cloud service is asked for the folder by name, and not all of it by each:
+    /// the page promises nothing there.
+    #[test]
+    fn only_a_moved_library_folder_can_be_connected_again() {
+        let moved = Some(EngineState::Suspect {
+            pending_removals: 0,
+            root_changed: true,
+        });
+        let back = "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing.";
+        assert_eq!(held_removals(false, moved.clone()).1, back);
+        let (text, hint) = held_removals(true, moved);
+        assert_eq!(
+            text,
+            "The library folder was removed or renamed: Bunko holds the removal of its files"
+        );
+        let connect = "If you moved it on purpose, disconnect the library in Storage and connect the folder in its new place.";
+        assert_eq!(hint, format!("{back} {connect}"));
+    }
 }

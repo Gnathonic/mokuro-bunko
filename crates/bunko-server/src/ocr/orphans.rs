@@ -307,13 +307,20 @@ fn sweep_one(
     } else {
         // The orphan's exact bytes, under the name a reader matches, free in the
         // listing taken under the locks.
+        let stamp = super::types::stamp_of(&path);
         let bytes = sidecar::read_capped(&path, sidecar::MAX_SIDECAR_BYTES)
             .map_err(|e| format!("could not read it: {e}"))?;
         let intent = WriteIntent::new(Mode::CreateNew, Origin::Upgrade, Durability::Sync);
         let tmp = target.with_file_name(format!(".{canonical}.orphan.tmp"));
         super::upgrade::stage_and_publish(&tmp, &target, &bytes, &intent)
             .map_err(|e| format!("could not publish it as {canonical}: {e}"))?;
-        if let (Some(db), Some(row), Some(target_rel)) = (db, &row, rel_of(library, &target)) {
+        // The new row is as young as the new file, which says "as Bunko wrote it" (see
+        // [`super::unusable`]). An orphan somebody has changed since gets none.
+        let own = bunko_layout::seal::is_sealed(&bytes)
+            || super::unusable::bunkos_own(library, db, &path, stamp);
+        if let (Some(db), Some(row), Some(target_rel), true) =
+            (db, &row, rel_of(library, &target), own)
+        {
             let mut moved = row.clone();
             moved.sidecar_path = target_rel;
             let _ = db.record_ocr_sidecar(&moved);

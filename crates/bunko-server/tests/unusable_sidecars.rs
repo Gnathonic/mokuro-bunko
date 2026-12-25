@@ -994,6 +994,36 @@ fn a_file_with_bad_characters_is_renamed() {
     }
 }
 
+/// Readers keep the progress in a volume by the id in its main file, and read past a bad
+/// character: the new text has the id that was in the renamed file. A layer's is not the
+/// volume's.
+#[test]
+fn a_volume_keeps_its_id_when_its_file_is_renamed() {
+    let text = |id: &str| {
+        let mut text =
+            format!("\u{feff}{{\"volume_uuid\":\"{id}\",\"pages\":[],\"x\":\"").into_bytes();
+        text.extend(b"\xff\"}");
+        text
+    };
+    let mut e = Env::new(vec![default_generation("g-1"), layer("g-2", "zoom")]);
+    for volume in ["V", "W"] {
+        e.write(&format!("S/{volume}.cbz"), &cbz(1));
+    }
+    e.write("S/V.mokuro", &text("from-v"));
+    e.write("S/W.MOKURO.gz", &gzipped(&text("from-w")));
+    e.write("S/V.zoom.mokuro", &text("from-a-layer"));
+    e.db.remember_volume_uuid("S/W.cbz", "an-older-one")
+        .unwrap();
+    for _ in 0..4 {
+        e.look();
+    }
+    for (volume, id) in [("V", "from-v"), ("W", "from-w")] {
+        let made = e.install(&format!("S/{volume}.cbz"), 0);
+        assert!(matches!(made, Outcome::Installed(_)), "{made:?}");
+        assert_eq!(e.json(&format!("S/{volume}.mokuro"))["volume_uuid"], id);
+    }
+}
+
 /// The files a look deletes or renames, and whether they are Bunko's own output.
 const EACH_KIND: [(&[u8], bool); 4] = [
     (DAMAGED, true),
@@ -1148,6 +1178,64 @@ fn a_damaged_file_with_a_long_name_is_deleted() {
     assert_eq!(e.names("S"), ["x"]);
 }
 
+/// Nor does a long name hold up OCR when the file may hold corrections or cannot be read:
+/// without room for the ending the new name loses its beginning, never its end, which tells
+/// one volume from the next.
+#[test]
+fn a_file_with_a_long_name_is_renamed() {
+    let titles = ["V".repeat(243), "\u{5dfb}".repeat(81)];
+    let texts = [DAMAGED, BAD_BYTE, BROKEN];
+    let volumes: Vec<String> = titles
+        .iter()
+        .flat_map(|title| (1..=3).map(move |n| format!("{title} {n}")))
+        .collect();
+    let mut e = Env::of(&[]);
+    e.write("S/x", b"x");
+    let cbz_of = |v: &str| format!("S/{v}.cbz");
+    for volume in &volumes {
+        if std::fs::write(e.lib(&cbz_of(volume)), cbz(1)).is_err() {
+            eprintln!("skipped: this disk takes no such name");
+            return;
+        }
+    }
+    let bad: Vec<_> = volumes.iter().zip(texts.iter().cycle()).collect();
+    // The second time the first name is taken, by another file.
+    for round in [1, 2] {
+        for (volume, text) in &bad {
+            let text = [*text, " ".repeat(round).as_bytes()].concat();
+            e.write(&format!("S/{volume}.mokuro"), &text);
+        }
+        for _ in 0..4 {
+            e.look();
+        }
+        for (volume, text) in &bad {
+            assert_eq!(e.owed(&cbz_of(volume)), ["g-1"], "{:?}", e.notices());
+            let title: String = volume.chars().skip(40).collect();
+            let ending = [".mokuro.unreadable", ".mokuro.unreadable-2"][round - 1];
+            let names = e.names("S");
+            let kept = names
+                .iter()
+                .find(|n| n.ends_with(&format!("{title}{ending}")));
+            let kept = kept.unwrap_or_else(|| panic!("{title}{ending}: {names:?}"));
+            let text = [*text, " ".repeat(round).as_bytes()].concat();
+            assert_eq!(std::fs::read(e.lib(&format!("S/{kept}"))).unwrap(), text);
+        }
+    }
+    let cut = e.names("S").iter().any(|n| n.starts_with('\u{2026}'));
+    assert!(cut, "{:?}", e.names("S"));
+    // Known for renamed ones after a restart too.
+    for start in [false, true] {
+        if start {
+            e.start();
+        }
+        let notices = e.notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].1.starts_with("12 OCR files"), "{notices:?}");
+        let said = "If a name begins with \u{201c}\u{2026}\u{201d} in place of its beginning, it was too long: put its beginning back too.\n";
+        assert!(notices[0].2.contains(said), "{notices:?}");
+    }
+}
+
 /// Nothing is deleted when a folder on the way can no longer be listed at that moment: it
 /// may hold another spelling.
 #[test]
@@ -1263,7 +1351,7 @@ fn no_more_than_five_files_are_renamed() {
         let last = format!("S/{}.mokuro", some[4]);
         if some[0] != "00" {
             let said = format!(
-                "{last}: {}. Bunko does not rename it while 5 renamed files that it could not read are in the library.",
+                "{last}: {}. Bunko does not rename it while 5 renamed files that it could not read, or that are whole again, are in the library.",
                 broken()
             );
             assert!(e.notices()[0].2.contains(&said), "{:?}", e.notices());
@@ -1388,6 +1476,78 @@ fn many_damaged_files_do_not_hold_up_ocr() {
         e.write("S/19.mokuro", text);
         restart(&mut e);
         assert!(owed(&e, &volumes[19..]));
+    }
+}
+
+/// A mirror that puts the same bad file back again and again leaves one renamed copy of it,
+/// not one with every run. Another content, or another volume's file, gets its own.
+#[test]
+fn the_same_file_put_back_is_kept_once() {
+    for text in [DAMAGED, BAD_BYTE] {
+        let mut e = Env::of(&["V", "W"]);
+        let one = ["V.cbz", "V.mokuro.unreadable", "W.cbz"];
+        for run in 0..4 {
+            e.write("S/V.mokuro", text);
+            e.hour_old("S/V.mokuro");
+            if run % 2 == 0 {
+                e.start();
+            } else {
+                for _ in 0..4 {
+                    e.look();
+                }
+            }
+            assert_eq!(e.names("S"), one, "{run}");
+            assert_eq!(e.owed("S/V.cbz"), ["g-1"]);
+            assert_eq!(e.changed.borrow_mut().drain(..).count(), 1);
+            let made = e.install("S/V.cbz", 0);
+            assert!(matches!(made, Outcome::Installed(_)), "{made:?}");
+        }
+        let kept = std::fs::read(e.lib("S/V.mokuro.unreadable"));
+        assert_eq!(kept.unwrap(), text);
+
+        let mut other = text.to_vec();
+        other[text.len() / 2] ^= 1;
+        e.write("S/V.mokuro", &other);
+        e.hour_old("S/V.mokuro");
+        e.write("S/W.mokuro", text);
+        for _ in 0..4 {
+            e.look();
+        }
+        let second = std::fs::read(e.lib("S/V.mokuro.unreadable-2"));
+        assert_eq!(second.unwrap(), other);
+        let kept = std::fs::read(e.lib("S/W.mokuro.unreadable"));
+        assert_eq!(kept.unwrap(), text);
+    }
+}
+
+/// While Bunko runs, a renamed file counts for the reason it was renamed for: five that
+/// were damaged and are repaired stop none, and five that could not be read stop the next
+/// also when the disk gives them back damaged.
+#[test]
+fn renamed_files_count_for_the_reason_they_were_renamed_for() {
+    let volumes = ["A", "B", "C", "D", "E", "F"];
+    for (text, then, stops) in [(DAMAGED, GOOD, false), (BROKEN, DAMAGED, true)] {
+        let mut e = Env::of(&volumes);
+        for name in &volumes[..5] {
+            e.write(&format!("S/{name}.mokuro"), text);
+        }
+        for _ in 0..4 {
+            e.look();
+        }
+        for name in &volumes[..5] {
+            e.write(&format!("S/{name}.mokuro.unreadable"), then);
+        }
+        e.write("S/F.mokuro", BROKEN);
+        for _ in 0..4 {
+            e.look();
+        }
+        assert_eq!(e.lib("S/F.mokuro").exists(), stops);
+        let said = format!(
+            "S/F.mokuro: {}. Bunko does not rename it while 5 renamed files that it could not read, or that are whole again, are in the library.",
+            broken()
+        );
+        let hint = &e.notices()[0].2;
+        assert_eq!(hint.contains(&said), stops, "{hint}");
     }
 }
 

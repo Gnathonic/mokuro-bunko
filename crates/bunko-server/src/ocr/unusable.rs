@@ -8,9 +8,8 @@
 //! models) block nothing. On a library on this disk:
 //!
 //! * A damaged file (read whole, and no JSON) is deleted when Bunko can show that it is its
-//!   own output, as it wrote it ([`bunkos_own`]), and OCR makes it again. Any other may
-//!   hold corrections: it is renamed when it is a blocker, else it stays, and the admin is
-//!   told of it.
+//!   own output, as it wrote it ([`bunkos_own`]). Any other may hold corrections: it is
+//!   renamed when it is a blocker, else it stays, and the admin is told of it.
 //! * A blocker with bytes in its text that are not UTF-8 is renamed, whoever wrote it.
 //! * The look at start reads every sidecar, and deletes or renames those of these two kinds
 //!   that were left unchanged for [`SETTLED`]; a blocker found later, or a file the start
@@ -23,8 +22,9 @@
 //!
 //! The new name is `<name>.unreadable`, and a file gets it only when the volume's archive
 //! can be read: with a wrong user or a lost mount the archives fail too. No reader and no
-//! OCR lookup takes it for a sidecar. Bunko never deletes a renamed file nor puts it back;
-//! it says when one can be read again.
+//! OCR lookup takes it for a sidecar. OCR then makes the text again. Bunko never puts a
+//! renamed file back; it says when one can be read again. Nor does it delete one, but for a
+//! second copy of the same content under the same name ([`Looks::renamed_before`]).
 //!
 //! A file is deleted or renamed only when, read once more, it is still what the look
 //! found, and never in a folder that could not be listed to the end.
@@ -36,8 +36,9 @@
 //! personal layers would keep OCR waiting for good. And while the library holds
 //! [`MAX_UNREAD`] renamed files, readable again or not, no more that cannot be read are
 //! renamed: a fault that comes and goes would set the library aside in steps. Files with
-//! damaged content are no such sign ([`bad_content`]): a renamed one takes no place among
-//! those, and none is stopped by them.
+//! damaged content are no such sign ([`bad_content`]): one renamed for that takes no place
+//! among those, and none is stopped by them. Why a file was renamed is known until a
+//! restart; from then on what it holds decides.
 //!
 //! Frozen case-variant groups (`bunko_core::fold_groups`) are left out, and the companion
 //! files macOS writes ([`is_companion`]).
@@ -45,6 +46,7 @@
 //! A connected folder or cloud library is only reported on ([`Looks::report`], D13).
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,6 +77,9 @@ const NAMED: usize = 5;
 /// What a renamed file gets behind its whole name (`.unreadable-2` when that is taken, and
 /// so on).
 const SUFFIX: &str = ".unreadable";
+/// What a new name begins with when its own beginning had to go to make room for
+/// [`SUFFIX`]: the end tells one volume of a series from the next.
+const CUT: char = '…';
 /// How long a damaged file must have been left unchanged before the look at start deletes
 /// or renames it: a later one may be a file somebody is still writing.
 const SETTLED: Duration = Duration::from_secs(10 * 60);
@@ -140,6 +145,9 @@ struct File {
     looks: u32,
     /// The archive whose OCR it blocks.
     archive: Option<PathBuf>,
+    /// Whether its content is the trouble. A renamed file keeps the reason it was renamed
+    /// for; after a restart that is judged by what it holds then.
+    for_content: bool,
 }
 
 impl File {
@@ -175,10 +183,15 @@ fn bad_content(check: &SidecarCheck) -> bool {
 /// (`cp -p`, a file dropped on a share), as the copied one was. A folder that is moved
 /// keeps both, a file copied or moved on its own has no row. Anything else may hold
 /// corrections, also when there is no database to ask.
-fn bunkos_own(at: &At, path: &Path, stamp: Option<Stamp>) -> bool {
+pub(super) fn bunkos_own(
+    library: &Path,
+    db: Option<&Database>,
+    path: &Path,
+    stamp: Option<Stamp>,
+) -> bool {
     let row = || {
-        let rel = rel_of(at.library, path)?;
-        at.db?.ocr_sidecar_written_at(&rel).unwrap_or_else(|e| {
+        let rel = rel_of(library, path)?;
+        db?.ocr_sidecar_written_at(&rel).unwrap_or_else(|e| {
             warn!("could not look up who wrote {rel}: {e}");
             None
         })
@@ -239,7 +252,8 @@ impl Looks {
         let mut removed = 0;
         for (path, mut file) in std::mem::take(&mut self.files) {
             let bad = bad_content(&file.check);
-            let own = file.check == SidecarCheck::Invalid && bunkos_own(at, &path, file.stamp);
+            let own = file.check == SidecarCheck::Invalid
+                && bunkos_own(at.library, at.db, &path, file.stamp);
             if too_many || (keep_damaged && bad) {
                 file.looks = 0;
             }
@@ -353,7 +367,10 @@ impl Looks {
     fn read_renamed(&mut self, at: &At, listing: &mut Listing, again: bool) {
         let mut last = std::mem::take(&mut self.renamed);
         for path in std::mem::take(&mut listing.renamed) {
-            let file = again_unless(last.remove(&path), at, &path, |_| !again);
+            let last = last.remove(&path);
+            let reason = last.as_ref().map(|l| l.for_content);
+            let mut file = again_unless(last, at, &path, |_| !again);
+            file.for_content = reason.unwrap_or(file.for_content);
             if file.check != SidecarCheck::Gone {
                 self.renamed.insert(path, file);
             }
@@ -376,22 +393,35 @@ impl Looks {
                 ", and the volume's archive cannot be read either ({e})"
             ));
         }
-        // Judged by what they hold now: after a restart nothing else is known of them.
-        let unread = self.renamed.values().filter(|f| !bad_content(&f.check));
+        let renamed = self.renamed.values();
+        let unread = renamed.filter(|f| unreadable(f) || !f.for_content);
         if !bad_content(&file.check) && unread.count() >= MAX_UNREAD {
             return Err(format!(
-                ". Bunko does not rename it while {MAX_UNREAD} renamed files that it could not read are in the library"
+                ". Bunko does not rename it while {MAX_UNREAD} renamed files that it could not read, or that are whole again, are in the library"
             ));
         }
         let later = || Err(". Bunko renames it if this stays so".to_string());
         if !file.time_has_come(start) {
             return later();
         }
-        match take_away(at, path, file, || rename(at, path, file.stamp)) {
+        let renamed = take_away(at, path, file, || {
+            if file.check == SidecarCheck::BadCharacters {
+                keep_volume_id(at, path, cbz);
+            }
+            rename(at, path, file.stamp)
+        });
+        match renamed {
             Ok(Some(to)) => {
                 let (from, to_name) = (path.display(), to.display());
                 let why = trouble(&file.check).unwrap_or_default();
                 warn!("Renamed a sidecar that cannot be used: {from} -> {to_name}: {why}");
+                if let Some(first) = self.renamed_before(&to, file)
+                    && fs::remove_file(&to).is_ok()
+                {
+                    let first = first.display();
+                    info!("Removed {to_name}: {first} is the same file, renamed before");
+                    return Ok(());
+                }
                 let check = file.check.clone();
                 self.renamed.insert(
                     to,
@@ -414,13 +444,33 @@ impl Looks {
         }
     }
 
+    /// The file renamed before that had the name of `to` and has its content, byte for byte.
+    /// Whatever puts a bad file back again and again (a mirror) would else add a copy of it
+    /// with every run.
+    fn renamed_before(&self, to: &Path, file: &File) -> Option<&Path> {
+        if !bad_content(&file.check) {
+            return None;
+        }
+        let was = |p: &Path| Some(fold_name(name_before(p.file_name()?.to_str()?)?));
+        let size = |f: &File| f.stamp.map(|(size, _)| size);
+        let same = |path: &Path| matches!((fs::read(path), fs::read(to)), (Ok(a), Ok(b)) if a == b);
+        let mut renamed = self.renamed.iter();
+        let first = renamed.find(|(path, f)| {
+            path.parent() == to.parent()
+                && size(f) == size(file)
+                && was(path) == was(to)
+                && same(path)
+        });
+        first.map(|(path, _)| path.as_path())
+    }
+
     fn renamed_files(&self, at: &At) -> Option<Value> {
         let files: Vec<(String, String)> = self
             .renamed
             .iter()
             .map(|(path, file)| {
                 let state = match trouble(&file.check) {
-                    // As it was when it was renamed.
+                    // What its new name says.
                     Some(why) if unreadable(file) || bad_content(&file.check) => why,
                     Some(why) => format!("can be read again, but is {why}"),
                     None => "can be read again".into(),
@@ -439,8 +489,14 @@ impl Looks {
                 "Any corrections are in the renamed files only. Bunko never deletes them or puts them back. To put one back",
             ),
         };
+        let begins = |p: &PathBuf| p.file_name()?.to_str()?.chars().next();
+        let cut = if self.renamed.keys().any(|p| begins(p) == Some(CUT)) {
+            " If a name begins with “…” in place of its beginning, it was too long: put its beginning back too."
+        } else {
+            ""
+        };
         let hint = format!(
-            "OCR can make this text again. {keeps} once it is repaired, move the new file out of the library and take {SUFFIX} off its name.\n{}",
+            "OCR can make this text again. {keeps} once it is repaired, move the new file out of the library and take {SUFFIX} off its name.{cut}\n{}",
             named(&files)
         );
         Some(json!({"kind": "ocr-files-renamed", "severity": "warn", "text": text, "hint": hint}))
@@ -576,6 +632,7 @@ fn judge(at: &At, path: &Path, last: Option<&File>) -> File {
     let same = last.filter(|l| l.found(&check, stamp));
     File {
         looks: 1 + same.map_or(0, |l| l.looks),
+        for_content: bad_content(&check),
         check,
         stamp,
         archive: None,
@@ -669,19 +726,38 @@ fn take_away<T>(
 /// Delete `path` by way of the name [`rename`] gives it, which tells whether it is still
 /// the file that was read.
 fn remove(at: &At, path: &Path, stamp: Option<Stamp>) -> io::Result<Option<()>> {
-    let away = match rename(at, path, stamp) {
-        // No room for the ending.
-        Err(e) if e.kind() == io::ErrorKind::InvalidFilename => {
-            return fs::remove_file(path).map(Some);
-        }
-        away => away?,
+    let Some(away) = rename(at, path, stamp)? else {
+        return Ok(None);
     };
-    let Some(away) = away else { return Ok(None) };
     let removed = fs::remove_file(&away);
     if removed.is_err() {
         put_back(&away, path);
     }
     removed.map(Some)
+}
+
+/// Remember the id in a volume's main file that leaves its name, as when one is deleted over
+/// WebDAV: the new text gets it. Readers keep the progress in the volume by it, and they
+/// read past a character that is not UTF-8.
+fn keep_volume_id(at: &At, path: &Path, cbz: &Path) {
+    let id = || {
+        let (stem, _) = split_mokuro(path.file_name()?.to_str()?)?;
+        let volume = sidecar::py_stem(cbz.file_name()?.to_str()?);
+        // A layer's id is not the volume's.
+        if fold_name(stem) != fold_name(volume) {
+            return None;
+        }
+        let bytes = sidecar::read_sidecar_bytes(path).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let text: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        let id = text.get("volume_uuid")?.as_str()?;
+        (!id.contains(char::REPLACEMENT_CHARACTER)).then(|| id.to_string())
+    };
+    if let (Some(db), Some(volume), Some(id)) = (at.db, rel_of(at.library, cbz), id())
+        && let Err(e) = db.remember_volume_uuid(&volume, &id)
+    {
+        warn!("could not remember the id of {volume}: {e}");
+    }
 }
 
 /// Give a file the name back that [`rename`] took from it.
@@ -705,17 +781,19 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Give `path` the first name with [`SUFFIX`] that is free: its folder, listed to the end,
-/// has it in no spelling, and asked for the name itself says there is no such file.
+/// has it in no spelling, and asked for the name itself says there is no such file. A name
+/// the disk has no room for loses its beginning ([`shorter`]).
 ///
 /// Whoever writes there without WebDAV's lock (a share, a sync tool) may have put a good
 /// file in its place since it was read: whatever has another size or time than `stamp`
 /// goes back (`Ok(None)`).
 fn rename(at: &At, path: &Path, stamp: Option<Stamp>) -> io::Result<Option<PathBuf>> {
     let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
     let mut suffix = SUFFIX.to_string();
     let mut n = 1;
     loop {
-        let mut to = path.file_name().unwrap_or_default().to_os_string();
+        let mut to = name.clone();
         to.push(&suffix);
         let fold = fold_name(&to.to_string_lossy());
         let to = path.with_file_name(to);
@@ -727,6 +805,10 @@ fn rename(at: &At, path: &Path, stamp: Option<Stamp>) -> io::Result<Option<PathB
             }
             match fs::symlink_metadata(&to) {
                 Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::InvalidFilename => {
+                    name = shorter(&name).ok_or(e)?;
+                    continue;
+                }
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 Err(_) if taken => {}
                 Err(_) => match rename_to_free(path, &to) {
@@ -743,6 +825,16 @@ fn rename(at: &At, path: &Path, stamp: Option<Stamp>) -> io::Result<Option<PathB
         n += 1;
         suffix = format!("{SUFFIX}-{n}");
     }
+}
+
+/// `name` without its first character, [`CUT`] in its place; `None` once nothing is left of
+/// the volume's name.
+fn shorter(name: &OsStr) -> Option<OsString> {
+    let name = name.to_str()?;
+    let mut rest = name.strip_prefix(CUT).unwrap_or(name).chars();
+    rest.next()?;
+    split_mokuro(rest.as_str())?;
+    Some(format!("{CUT}{}", rest.as_str()).into())
 }
 
 /// Why OCR could not read the volume either, `None` when its archive opens and has pages.

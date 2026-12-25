@@ -2440,7 +2440,7 @@ in the database, and the next upload into the folder compiles the file again wit
 them. A `series.json` placed there by hand, carrying facts Bunko has no record of,
 is left alone. In a cloud library the file goes to the provider's trash (a version
 Bunko wrote itself is deleted), and only while the library is online and in step:
-not during a full sync, not while it waits for removals to be confirmed, not while
+not during a full sync, not while Bunko holds many removals back, not while
 another Bunko holds the library. A pass held back that way looks again a minute
 later, and keeps doing so until the library is back in step.
 

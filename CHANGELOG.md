@@ -153,11 +153,13 @@
     changed for ten minutes, else once it has stayed the same for 15 minutes. One that
     does not hold up OCR (a correction, a file made by hand, that of a model that is
     switched off) stays where it is, and the page names it until it is repaired or gone.
-  - A damaged file that Bunko wrote itself, and that nobody changed since, is deleted, and
-    OCR makes the text again. The log names each. One byte order mark at the start of a
-    file is no damage.
+    When the same file is put back again and again, Bunko keeps one renamed copy.
+  - A damaged file that Bunko wrote itself, and that nobody changed since, is deleted. When
+    it held up OCR, OCR makes the text again. The log names each. One byte order mark at
+    the start of a file is no damage.
   - A file that holds up OCR and has characters that are not UTF-8, a few damaged ones or
-    all of them (Shift_JIS, for example), is renamed as well.
+    all of them (Shift_JIS, for example), is renamed as well. The new text gets the id
+    that Mokuro Reader knew the volume by, so nobody loses their place in it.
   - A file whose text is whole stays: one with the wrong name (compressed without `.gz`,
     or `.gz` and not compressed), compressed more than once, saved as UTF-16, or with
     other data behind the text.
