@@ -451,14 +451,21 @@ impl Looks {
         if !bad_content(&file.check) {
             return None;
         }
-        let was = |p: &Path| Some(fold_name(name_before(p.file_name()?.to_str()?)?));
+        let name = |p: &Path| p.file_name().and_then(OsStr::to_str).map(str::to_owned);
+        let new = name(to)?;
         let size = |f: &File| f.stamp.map(|(size, _)| size);
         let same = |path: &Path| matches!((fs::read(path), fs::read(to)), (Ok(a), Ok(b)) if a == b);
+        // A link holds nothing itself, and may lead to `to`.
+        let link = |p: &Path| fs::symlink_metadata(p).map_or(true, |m| m.is_symlink());
         let mut renamed = self.renamed.iter();
         let first = renamed.find(|(path, f)| {
+            // [`rename`] took a free name: one listed as that has gone since, and the disk
+            // may give `to` for it, in any spelling.
+            let other = |n: &String| fold_name(n) != fold_name(&new) && same_before(n, &new);
             path.parent() == to.parent()
                 && size(f) == size(file)
-                && was(path) == was(to)
+                && name(path).as_ref().is_some_and(other)
+                && (!link(path) || link(to))
                 && same(path)
         });
         first.map(|(path, _)| path.as_path())
@@ -835,6 +842,19 @@ fn shorter(name: &OsStr) -> Option<OsString> {
     rest.next()?;
     split_mokuro(rest.as_str())?;
     Some(format!("{CUT}{}", rest.as_str()).into())
+}
+
+/// Whether two renamed files had one name. Of a name that [`shorter`] cut only the end is
+/// left, and how much of it depends on the number behind [`SUFFIX`].
+fn same_before(a: &str, b: &str) -> bool {
+    let (Some(a), Some(b)) = (name_before(a), name_before(b)) else {
+        return false;
+    };
+    let ends = |cut: &str, whole: &str| {
+        let end = cut.strip_prefix(CUT);
+        end.is_some_and(|end| whole.strip_prefix(CUT).unwrap_or(whole).ends_with(end))
+    };
+    fold_name(a) == fold_name(b) || ends(a, b) || ends(b, a)
 }
 
 /// Why OCR could not read the volume either, `None` when its archive opens and has pages.

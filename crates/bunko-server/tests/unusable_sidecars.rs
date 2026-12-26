@@ -1520,6 +1520,98 @@ fn the_same_file_put_back_is_kept_once() {
     }
 }
 
+/// The same for names too long for the ending: each new name is cut as it needs, so the
+/// second is cut shorter than the first, or is the first one to be cut.
+#[test]
+fn a_long_name_put_back_is_kept_once() {
+    let titles = ["V".repeat(245), "V".repeat(237), "\u{5dfb}".repeat(81)];
+    for title in titles {
+        for text in [DAMAGED, BAD_BYTE] {
+            let mut e = Env::of(&[]);
+            e.write("S/x", b"x");
+            let archive = format!("S/{title}.cbz");
+            if std::fs::write(e.lib(&archive), cbz(1)).is_err() {
+                eprintln!("skipped: this disk takes no such name");
+                return;
+            }
+            let mut first = Vec::new();
+            for run in 0..4 {
+                let file = format!("S/{title}.mokuro");
+                e.write(&file, text);
+                e.hour_old(&file);
+                e.start();
+                assert!(!e.lib(&file).exists(), "{run}: {:?}", e.notices());
+                let mut kept = e.names("S");
+                kept.retain(|n| n.contains(".unreadable"));
+                assert_eq!(kept.len(), 1, "{run}: {kept:?}");
+                if run == 0 {
+                    first = kept;
+                } else {
+                    assert_eq!(kept, first, "{run}");
+                }
+            }
+            let kept = std::fs::read(e.lib(&format!("S/{}", first[0])));
+            assert_eq!(kept.unwrap(), text);
+        }
+    }
+}
+
+/// The copy a look has on its list can be gone by the time the same file is renamed again.
+/// The new one then gets its name, and is no second copy of itself.
+#[test]
+fn a_renamed_file_is_no_copy_of_itself() {
+    // A disk that ignores case finds the new file by the old spelling too.
+    for earlier in ["S/V.mokuro.unreadable", "S/V.mokuro.UNREADABLE"] {
+        let mut e = Env::of(&["V"]);
+        e.write(earlier, DAMAGED);
+        e.write("S/V.mokuro", DAMAGED);
+        e.hour_old("S/V.mokuro");
+        let (path, earlier) = (e.lib("S/V.mokuro"), e.lib(earlier));
+        let reads = Cell::new(0);
+        e.look_as(true, &|p| {
+            if p == path {
+                reads.set(reads.get() + 1);
+                if reads.get() == 2 {
+                    std::fs::remove_file(&earlier).unwrap();
+                }
+            }
+            read(p)
+        });
+        assert_eq!(reads.get(), 2);
+        assert_eq!(e.names("S"), ["V.cbz", "V.mokuro.unreadable"]);
+        let kept = std::fs::read(e.lib("S/V.mokuro.unreadable"));
+        assert_eq!(kept.unwrap(), DAMAGED);
+    }
+}
+
+/// A link has no content of its own: a file is not removed because a renamed link leads to
+/// the same. A link put back again and again is still kept once.
+#[cfg(unix)]
+#[test]
+fn a_renamed_link_is_no_copy() {
+    let mut e = Env::of(&["V"]);
+    let elsewhere = e.library().with_file_name("elsewhere.mokuro");
+    std::fs::write(&elsewhere, DAMAGED).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let file = std::fs::File::options().write(true).open(&elsewhere);
+    file.unwrap().set_modified(old).unwrap();
+    for _ in 0..2 {
+        std::os::unix::fs::symlink(&elsewhere, e.lib("S/V.mokuro")).unwrap();
+        e.start();
+        assert_eq!(e.names("S"), ["V.cbz", "V.mokuro.unreadable"]);
+    }
+    // The real file is kept beside the link, and is then the copy that counts.
+    for _ in 0..2 {
+        e.write("S/V.mokuro", DAMAGED);
+        e.hour_old("S/V.mokuro");
+        e.start();
+        let kept = ["V.cbz", "V.mokuro.unreadable", "V.mokuro.unreadable-2"];
+        assert_eq!(e.names("S"), kept);
+        let second = std::fs::symlink_metadata(e.lib("S/V.mokuro.unreadable-2"));
+        assert!(second.unwrap().is_file());
+    }
+}
+
 /// While Bunko runs, a renamed file counts for the reason it was renamed for: five that
 /// were damaged and are repaired stop none, and five that could not be read stop the next
 /// also when the disk gives them back damaged.

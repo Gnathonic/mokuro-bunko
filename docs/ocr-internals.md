@@ -924,8 +924,9 @@ There is one row per file on disk. A re-run replaces it. It is deleted when
 the file goes: its volume is deleted or moved away over WebDAV, the sidecar
 itself is deleted or overwritten over WebDAV, or Bunko deletes it as damaged or
 renames it because it cannot be used. A series folder moved over WebDAV takes its rows
-with it. A sidecar with no row has an unknown producer (it predates the table, or
-arrived some other way) and is never attributed.
+with it. A sidecar with no row has an unknown producer (it predates the table, it was
+changed since Bunko wrote it and has got a new name at an upgrade, or it arrived some
+other way) and is never attributed.
 
 The row also tells Bunko its own output from a file that may hold corrections. A damaged
 sidecar is deleted only when it has a row and is as old as the row (up to a minute older,
