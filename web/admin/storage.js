@@ -57,7 +57,7 @@ function stHealth(st) {
         case 'offline': return 'Offline: retrying' + (st.synced_at ? ' (last in sync ' + stAgo(st.synced_at) + ')' : '');
         case 'needs-reauth': return st.connected ? 'Needs sign-in' : 'Not connected';
         case 'blocked': return 'Paused: ' + (h.reason || 'quota');
-        case 'suspect': return 'Holding removals (many files disappeared at once)';
+        case 'suspect': return 'Holding removals (' + (st.sync?.root_changed ? 'the library folder is not in its place' : 'many files disappeared at once') + ')';
         case 'lease-held': return (h.by || 'Another Bunko') + ' is using this library';
         default: return h.state || '-';
     }

@@ -1264,6 +1264,7 @@ pub struct SidecarWatch {
     library: Arc<crate::library::LibraryRuntime>,
     locks: crate::ocr::types::PathLocks,
     control: Arc<crate::storage::StorageControl>,
+    ocr: crate::ocr::OcrControl,
     looks: crate::ocr::unusable::Looks,
     every: Duration,
 }
@@ -1276,6 +1277,7 @@ impl SidecarWatch {
             library: services.library.clone(),
             locks: Arc::new(DavPathLocks(services.dav.write_locks().clone())),
             control: services.storage_control.clone(),
+            ocr: services.ocr.clone(),
             looks: Default::default(),
             every: services.sidecar_look_every,
         }
@@ -1291,6 +1293,7 @@ impl SidecarWatch {
             locks: &self.locks,
             rows: &rows,
             changed: &|path| self.library.on_library_change(path),
+            ocr: &|| self.ocr.can_run(),
             check: &crate::ocr::unusable::read,
         };
         let online = |s: &crate::storage::StoreHandle| s.health() == bunko_store::Health::Online;
@@ -1312,12 +1315,17 @@ impl SidecarWatch {
     }
 
     /// A look every [`Services::sidecar_look_every`], until `stop`.
+    /// The second comes as soon as OCR can run when a file waits for that: this server's own
+    /// is not up yet at the first.
     async fn run(mut self, stop: CancellationToken) {
+        let mut first = true;
         loop {
             tokio::select! {
                 _ = stop.cancelled() => return,
                 _ = tokio::time::sleep(self.every) => {}
+                _ = self.ocr.until_it_can_run(), if first && self.looks.wait_for_ocr() => {}
             }
+            first = false;
             let look = bunko_core::mem::spawn_blocking(move || {
                 self.look(false);
                 self
