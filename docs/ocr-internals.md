@@ -931,7 +931,9 @@ other way) and is never attributed.
 The row also tells Bunko its own output from a file that may hold corrections. A damaged
 sidecar is deleted only when it has a row and is as old as the row (up to a minute older,
 for the wait between the file's last byte and its place in the library). Any other, one
-changed since or one with no row, is renamed when it holds up OCR, and else stays (see
+changed since or one with no row, is renamed when it holds up OCR, and else stays. Neither
+is done while nothing can run OCR, while the volume's archive is there but cannot be read,
+or while the file still names pages that the archive does not have (see
 [troubleshooting](troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)).
 
 On the admin card's History line, a machine's share of a generation comes

@@ -1320,6 +1320,21 @@ impl OcrControl {
         self.ask(|s| s.processing_hold()).await.flatten()
     }
 
+    /// Whether OCR can run now ([`Self::processing_hold`]): this server's own is up, or a
+    /// processor is connected. A scheduler that does not run or answer says no. From a
+    /// blocking thread.
+    pub fn can_run(&self) -> bool {
+        self.ask_blocking(Duration::from_secs(10), |s| s.processing_hold().is_none())
+            .unwrap_or(false)
+    }
+
+    /// Waits until OCR can run.
+    pub async fn until_it_can_run(&self) {
+        while self.ask(|s| s.processing_hold().is_none()).await != Some(true) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// `queue_hold()`: `no-processor` | `benchmarking` | `paused` | None.
     pub async fn queue_hold(&self) -> Option<&'static str> {
         self.ask(|s| s.queue_hold()).await.flatten()

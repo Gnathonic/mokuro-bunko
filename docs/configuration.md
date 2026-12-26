@@ -1647,7 +1647,9 @@ have the same holes. This is checked when the archive arrives and on each
 periodic library walk, against the `.mokuro` beside it at that moment, so
 upload the `.mokuro` first. Replace the archive with a complete one and the other rows pick
 it up. A volume without a `.mokuro` is never held back: its primary sidecar
-is read from the archive itself.
+is read from the archive itself. In a library on the server's disk, a damaged `.mokuro`
+that still names such pages is not renamed or deleted until the archive is complete (see
+[troubleshooting](troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)).
 
 Set the list in the admin panel (OCR models), in the config file, or
 as JSON:

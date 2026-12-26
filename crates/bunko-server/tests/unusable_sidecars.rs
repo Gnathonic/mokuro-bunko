@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -215,12 +216,17 @@ fn gzipped(text: &[u8]) -> Vec<u8> {
 
 /// A volume archive of `pages` pages.
 fn cbz(pages: usize) -> Vec<u8> {
+    let names: Vec<String> = (1..=pages).map(|n| format!("{n:03}.png")).collect();
+    cbz_of(&names)
+}
+
+/// A volume archive with these images.
+fn cbz_of(names: &[String]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();
     zip.start_file("info.txt", options).unwrap();
-    for i in 0..pages {
-        zip.start_file(format!("{:03}.png", i + 1), options)
-            .unwrap();
+    for name in names {
+        zip.start_file(name.as_str(), options).unwrap();
         zip.write_all(b"not really an image").unwrap();
     }
     zip.finish().unwrap().into_inner()
@@ -247,6 +253,8 @@ struct Env {
     dav: bunko_dav::PathWriteLocks,
     /// A look that has no database.
     without_db: bool,
+    /// Whether OCR can run.
+    ocr: Rc<Cell<bool>>,
     rows: Vec<Generation>,
     looks: Looks,
     /// The files that left their name, or could be read again.
@@ -270,6 +278,7 @@ impl Env {
             db,
             dav: Default::default(),
             without_db: false,
+            ocr: Rc::new(Cell::new(true)),
             rows,
             looks: Looks::default(),
             changed: RefCell::default(),
@@ -358,6 +367,7 @@ impl Env {
             locks: &locks,
             rows: &self.rows,
             changed: &changed,
+            ocr: &|| self.ocr.get(),
             check,
         };
         self.looks.look(&at, start)
@@ -2395,6 +2405,538 @@ fn the_notices() {
     );
 }
 
+// A volume whose archive lacks pages, and a server where no OCR can run.
+
+/// The text of three pages, `001.png` to `003.png`, with `line` in each.
+fn three_pages(line: &[u8]) -> Vec<u8> {
+    let mut text = br#"{"version":"0.2.5","volume_uuid":"old","pages":["#.to_vec();
+    for n in 1..=3 {
+        let sep = if n > 1 { "," } else { "" };
+        text.extend(format!(r#"{sep}{{"img_path":"{n:03}.png","blocks":[{{"lines":[""#).bytes());
+        text.extend(line);
+        text.extend(br#""]}]}"#);
+    }
+    text.extend(b"]}");
+    text
+}
+
+/// Files with bad content that name three pages: the file's name, its bytes, what the page
+/// says of it, and how it counts the pages that `S/V.cbz` lacks.
+fn three_pages_damaged() -> [(&'static str, Vec<u8>, &'static str, &'static str); 5] {
+    let whole = three_pages(b"a line");
+    let cut = whole[..whole.len() - 12].to_vec();
+    // The second byte of these characters is a backslash.
+    let shift_jis = three_pages(b"\x95\x5c\x83\x5c\x95\x5c");
+    let long: String = (0..9000u32)
+        .map(|n| (n * 7919 % 10007).to_string())
+        .collect();
+    let long = [&whole[..whole.len() - 6], long.as_bytes()].concat();
+    let gz = gzipped(&long);
+    let mut wrong_sum = gz.clone();
+    wrong_sum[gz.len() - 8] ^= 1;
+    [
+        ("V.mokuro", three_pages(b"a corr\xffction"), BAD, ""),
+        ("V.mokuro", shift_jis, BAD, "at least "),
+        ("V.mokuro", cut, "damaged", "at least "),
+        (
+            "V.mokuro.gz",
+            gz[..gz.len() / 2].to_vec(),
+            "damaged",
+            "at least ",
+        ),
+        ("V.mokuro.gz", wrong_sum, "damaged", "at least "),
+    ]
+}
+
+const BAD: &str = "has characters that are not UTF-8";
+
+/// How the page words that the archive of a volume lacks `pages` ("2 pages").
+fn lacks(pages: &str) -> String {
+    format!(
+        ", and names {pages} that the volume's archive does not have. Replace the archive with a complete one."
+    )
+}
+
+/// While the archive lacks pages that the file still names, the file stays, Bunko's own
+/// too: OCR could not make the text of those pages again. The page says so. With a complete
+/// archive in its place the file goes at the next look.
+#[test]
+fn a_file_that_names_missing_pages_stays() {
+    for (name, bytes, why, about) in three_pages_damaged() {
+        for (start, own) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut e = Env::of(&["V"]);
+            let file = format!("S/{name}");
+            e.write(&file, &bytes);
+            if start {
+                e.hour_old(&file);
+            }
+            if own {
+                e.own(&file);
+            }
+            let said = blocks(&format!(
+                "{file}: {why}{}",
+                lacks(&format!("{about}2 pages"))
+            ));
+            for look in 0..6 {
+                let removed = if start && look == 0 {
+                    e.start()
+                } else {
+                    e.look()
+                };
+                assert_eq!(removed, 0);
+                assert_eq!(e.names("S"), ["V.cbz", name], "{why} {start} {own}");
+                assert_eq!(e.notice(), said);
+            }
+            assert_eq!(std::fs::read(e.lib(&file)).unwrap(), bytes);
+            assert!(e.changed.borrow().is_empty());
+            e.write("S/V.cbz", &cbz(2));
+            e.look();
+            let one = blocks(&format!(
+                "{file}: {why}{}",
+                lacks(&format!("{about}1 page"))
+            ));
+            assert_eq!(e.notice(), one);
+
+            e.write("S/V.cbz", &cbz(3));
+            let deleted = own && why == "damaged";
+            assert_eq!(e.look(), usize::from(deleted));
+            assert!(!e.lib(&file).exists());
+            let kept = e.lib(&format!("{file}.unreadable"));
+            assert_eq!(kept.exists(), !deleted);
+            assert_eq!(e.owed("S/V.cbz"), ["g-1"]);
+        }
+    }
+}
+
+/// With a complete archive the same files go as any other, also when its pages only have
+/// other names than the file gives them.
+#[test]
+fn a_damaged_file_of_a_complete_volume_goes() {
+    let complete = [
+        cbz(3),
+        cbz_of(&["a.png", "b.png", "c.png"].map(String::from)),
+    ];
+    for (name, bytes, why, _) in three_pages_damaged() {
+        for (archive, own) in complete.iter().flat_map(|a| [(a, false), (a, true)]) {
+            let mut e = Env::of(&[]);
+            let file = format!("S/{name}");
+            e.write("S/V.cbz", archive);
+            e.write(&file, &bytes);
+            e.hour_old(&file);
+            if own {
+                e.own(&file);
+            }
+            let deleted = own && why == "damaged";
+            assert_eq!(e.start(), usize::from(deleted), "{why}: {:?}", e.notices());
+            assert!(!e.lib(&file).exists(), "{why}: {:?}", e.notices());
+            assert_eq!(e.lib(&format!("{file}.unreadable")).exists(), !deleted);
+        }
+    }
+}
+
+/// Wrong bytes in a compressed file change what comes behind them, names of pages too:
+/// such a name is no page that a complete archive lacks.
+#[test]
+fn a_gzip_with_wrong_bytes_of_a_complete_volume_goes() {
+    let page = |n: u32| {
+        let line: String = (0..100)
+            .map(|i| (i * n * 7919 % 10007).to_string())
+            .collect();
+        format!(r#"{{"img_path":"{n:03}.png","blocks":[{{"lines":["{line}"]}}]}}"#)
+    };
+    let pages: Vec<String> = (1..=200).map(page).collect();
+    let gz = gzipped(format!(r#"{{"pages":[{}]}}"#, pages.join(",")).as_bytes());
+    let e = &mut Env::of(&[]);
+    let archive = cbz(200);
+    for n in 1..=30 {
+        let mut wrong = gz.clone();
+        wrong[gz.len() / 32 * n] ^= 1 << (n % 8);
+        e.write(&format!("S/V{n}.cbz"), &archive);
+        e.write(&format!("S/V{n}.mokuro.gz"), &wrong);
+        e.hour_old(&format!("S/V{n}.mokuro.gz"));
+    }
+    e.start();
+    let stay: Vec<String> = e.names("S");
+    let stay: Vec<&String> = stay.iter().filter(|n| n.ends_with(".gz")).collect();
+    assert!(stay.is_empty(), "{stay:?}: {:?}", e.notices());
+}
+
+/// Pages that are numbered anew in each chapter, in an archive with one more folder around
+/// them: a file cut off in the second chapter names none that is missing.
+#[test]
+fn a_cut_off_file_with_chapters_of_a_complete_volume_goes() {
+    let names: Vec<String> = (0..60)
+        .map(|n| format!("c{}/{:03}.png", n / 20 + 1, n % 20 + 1))
+        .collect();
+    let pages = names[..30]
+        .iter()
+        .map(|n| format!(r#"{{"img_path":"{n}"}},"#));
+    let cut = format!(r#"{{"pages":[{}"#, pages.collect::<String>());
+    let mut e = Env::of(&[]);
+    let images: Vec<String> = names.iter().map(|n| format!("Vol 1/{n}")).collect();
+    e.write("S/V.cbz", &cbz_of(&images));
+    e.write("S/V.mokuro", cut.as_bytes());
+    e.hour_old("S/V.mokuro");
+    e.start();
+    assert!(!e.lib("S/V.mokuro").exists(), "{:?}", e.notices());
+}
+
+/// A file that waits for its archive or for OCR is read whole for four looks, then once an
+/// hour. A new archive is seen at the next look.
+#[test]
+fn a_waiting_file_is_read_once_an_hour() {
+    for ocr in [true, false] {
+        let mut e = Env::of(&["V", "W"]);
+        let damaged = &three_pages_damaged()[2].1;
+        for name in ["V", "W"] {
+            e.write(&format!("S/{name}.mokuro"), damaged);
+        }
+        e.ocr.set(ocr);
+        e.start();
+        for _ in 1..4 {
+            e.look();
+        }
+        // One that names no page, seen when it is read again.
+        let mut other = DAMAGED.to_vec();
+        other.resize(damaged.len(), b' ');
+        e.rewrite("S/V.mokuro", &other);
+        let reads = Cell::new(0);
+        let counted = |path: &Path| {
+            reads.set(reads.get() + 1);
+            read(path)
+        };
+        let said = e.notice();
+        for look in 4..unusable::RENAMED_EVERY - 1 {
+            e.look_as(false, &counted);
+            assert_eq!((reads.get(), e.notice()), (0, said.clone()), "{look}");
+        }
+        e.ocr.set(true);
+        e.write("S/W.cbz", &cbz(3));
+        e.look_as(false, &counted);
+        assert!(e.lib("S/W.mokuro.unreadable").exists());
+        e.look_as(false, &counted);
+        assert!(e.lib("S/V.mokuro.unreadable").exists());
+    }
+}
+
+/// The same while the archive cannot be read.
+#[test]
+fn a_file_with_a_damaged_archive_is_read_once_an_hour() {
+    let mut e = Env::of(&["V"]);
+    e.write("S/V.cbz", b"no archive");
+    e.write("S/V.mokuro", DAMAGED);
+    e.start();
+    for _ in 1..4 {
+        e.look();
+    }
+    let reads = Cell::new(0);
+    let counted = |path: &Path| {
+        reads.set(reads.get() + 1);
+        read(path)
+    };
+    for look in 4..unusable::RENAMED_EVERY - 1 {
+        e.look_as(false, &counted);
+        assert_eq!(reads.get(), 0, "{look}");
+    }
+    e.write("S/V.cbz", &cbz(1));
+    e.look_as(false, &counted);
+    assert_eq!(e.names("S"), ["V.cbz", "V.mokuro.unreadable"]);
+}
+
+/// Bunko's own damaged file that blocks nothing waits for the archive too, and so does any
+/// of its own whose archive cannot be read: nobody can tell then whether it lacks pages.
+#[test]
+fn bunkos_own_damaged_files_wait_for_the_archive() {
+    let damaged = &three_pages_damaged()[2].1;
+    let mut e = Env::of(&["V", "W", "X"]);
+    e.write("S/V.mokuro", GOOD);
+    e.write("S/W.cbz", b"no archive");
+    e.write("S/X.cbz", b"no archive");
+    let files = [
+        "S/V.old.mokuro",
+        "S/W.old.mokuro",
+        "S/X.mokuro",
+        "S/gone.mokuro",
+    ];
+    for file in files {
+        e.write(file, damaged);
+        e.hour_old(file);
+        e.own(file);
+    }
+    // One without an archive goes.
+    assert_eq!(e.start(), 1);
+    assert!(!e.lib("S/gone.mokuro").exists());
+    let unread = "damaged, and the volume's archive cannot be read either (damaged).";
+    for _ in 0..6 {
+        let notices = e.notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].2.ends_with(&format!("\nS/X.mokuro: {unread}")));
+        assert_eq!(
+            (notices[1].0.as_str(), notices[1].1.as_str()),
+            (
+                "warn",
+                "2 damaged OCR files wait for their volumes' archives"
+            )
+        );
+        assert_eq!(
+            notices[1].2,
+            format!(
+                "They do not hold up OCR. Once the archives are whole and OCR can run, Bunko deletes them.\nS/V.old.mokuro: damaged{}\nS/W.old.mokuro: {unread}",
+                lacks("at least 2 pages")
+            )
+        );
+        assert_eq!(e.look(), 0);
+    }
+    e.write("S/W.cbz", &cbz(3));
+    e.write("S/X.cbz", &cbz(3));
+    assert_eq!(e.look(), 2);
+    assert_eq!(
+        e.notice(),
+        format!(
+            "warn: 1 damaged OCR file waits for its volume's archive — It does not hold up OCR. Once the archive is whole and OCR can run, Bunko deletes it.\nS/V.old.mokuro: damaged{}",
+            lacks("at least 2 pages")
+        )
+    );
+    e.write("S/V.cbz", &cbz(3));
+    assert_eq!(e.look(), 1);
+    assert!(e.notices().is_empty(), "{:?}", e.notices());
+}
+
+/// The archive and OCR are asked once more right before the file goes.
+#[test]
+fn a_file_stays_when_its_archive_or_ocr_goes_in_the_meantime() {
+    for (archive_goes, own) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut e = Env::of(&[]);
+        e.write("S/V.cbz", &cbz(3));
+        e.write("S/V.mokuro", &three_pages_damaged()[2].1);
+        e.hour_old("S/V.mokuro");
+        if own {
+            e.own("S/V.mokuro");
+        }
+        let (cbz_path, ocr) = (e.lib("S/V.cbz"), e.ocr.clone());
+        let reads = Cell::new(0);
+        let removed = e.look_as(true, &|path| {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 && archive_goes {
+                std::fs::write(&cbz_path, cbz(1)).unwrap();
+            } else if reads.get() == 2 {
+                ocr.set(false);
+            }
+            read(path)
+        });
+        assert_eq!((removed, reads.get()), (0, 2));
+        assert_eq!(e.names("S"), ["V.cbz", "V.mokuro"]);
+    }
+}
+
+/// An archive is replaced in two steps by many: deleted, and put there anew. Bunko's own
+/// damaged file that waited for it is not deleted in between.
+#[test]
+fn a_file_waits_while_its_archive_is_replaced() {
+    let mut e = Env::of(&["V"]);
+    e.write("S/V.mokuro", &three_pages_damaged()[2].1);
+    e.hour_old("S/V.mokuro");
+    e.own("S/V.mokuro");
+    e.start();
+    for _ in 1..6 {
+        e.look();
+    }
+    std::fs::remove_file(e.lib("S/V.cbz")).unwrap();
+    for _ in 1..4 {
+        assert_eq!(e.look(), 0);
+    }
+    e.write("S/V.cbz", &cbz(2));
+    for _ in 0..6 {
+        assert_eq!(e.look(), 0);
+        assert!(e.notice().contains("names at least 1 page that"));
+    }
+    // One that does not come back takes the file with it, as ever.
+    std::fs::remove_file(e.lib("S/V.cbz")).unwrap();
+    assert_eq!((0..6).map(|_| e.look()).sum::<usize>(), 1);
+}
+
+/// The same whenever the archive goes: before a look that reads the file again, and before
+/// the first look at which OCR can run, which else goes on as the look at start.
+#[test]
+fn a_file_waits_for_its_archive_from_any_look_on() {
+    for (looks, ocr) in (1..=13).map(|n| (n, true)).chain([(1, false), (2, false)]) {
+        let mut e = Env::of(&["V", "W"]);
+        for file in ["S/V.mokuro", "S/W.mokuro"] {
+            e.write(file, &three_pages_damaged()[2].1);
+            e.hour_old(file);
+            e.own(file);
+        }
+        e.write("S/W.cbz", &cbz(if ocr { 1 } else { 3 }));
+        e.ocr.set(ocr);
+        e.start();
+        for _ in 1..looks {
+            e.look();
+        }
+        e.ocr.set(true);
+        std::fs::remove_file(e.lib("S/V.cbz")).unwrap();
+        for _ in 0..3 {
+            e.look();
+            assert!(e.lib("S/V.mokuro").exists(), "{looks} {ocr}");
+        }
+        assert_eq!(e.lib("S/W.mokuro").exists(), ocr);
+    }
+}
+
+/// Nor does it go sooner when its archive goes while no OCR can run: that the look at start
+/// saw it counts no more, and a file that came later has to stay the same as ever.
+#[test]
+fn a_file_without_its_archive_waits_as_long_without_ocr() {
+    let mut e = Env::of(&["V"]);
+    let damaged = &three_pages_damaged()[2].1;
+    let own = |e: &mut Env, file: &str| {
+        e.write(file, damaged);
+        e.hour_old(file);
+        e.own(file);
+    };
+    e.write("S/X.cbz", &cbz(3));
+    own(&mut e, "S/V.mokuro");
+    own(&mut e, "S/W.mokuro");
+    e.ocr.set(false);
+    e.start();
+    std::fs::remove_file(e.lib("S/V.cbz")).unwrap();
+    own(&mut e, "S/X.mokuro");
+    e.look();
+    e.look();
+    e.ocr.set(true);
+    // Only the one that nothing but OCR held back goes on as at start.
+    assert_eq!(e.look(), 1);
+    assert_eq!(e.names("S"), ["V.mokuro", "X.cbz", "X.mokuro"]);
+    e.look();
+    assert_eq!(e.look(), 1);
+    assert_eq!(e.names("S"), ["X.cbz"]);
+}
+
+/// Folder names in Shift_JIS cannot be compared, but there are more pages than images.
+#[test]
+fn a_file_whose_page_names_cannot_be_read_stays() {
+    let names = [
+        &b"\x95\x5c\x88\xea/1"[..],
+        b"\x95\x5c\x88\xea/2",
+        b"\x95\x5c\x93\xf1/1",
+    ];
+    let names = names.map(|n| [b"{\"img_path\":\"", n, b".png\"}"].concat());
+    let pages = names.join(&b","[..]);
+    let text = [&b"{\"pages\":["[..], &pages, b"]}"].concat();
+    let mut e = Env::of(&[]);
+    // The folders of two chapters look the same once their bytes are lost.
+    let images = ["一/1.png", "一/2.png", "二/1.png"].map(String::from);
+    e.write("S/V.cbz", &cbz_of(&images[..2]));
+    e.write("S/V.mokuro", &text);
+    e.hour_old("S/V.mokuro");
+    e.start();
+    let said = blocks(&format!("S/V.mokuro: {BAD}{}", lacks("at least 1 page")));
+    assert_eq!(e.notice(), said);
+    e.write("S/V.cbz", &cbz_of(&images));
+    for _ in 1..unusable::TRIES {
+        e.look();
+    }
+    assert!(e.lib("S/V.mokuro.unreadable").exists());
+}
+
+/// A reader takes `<archive>.webp` for the cover: a file that names it names no page.
+#[test]
+fn a_file_that_names_the_cover_goes() {
+    let mut e = Env::of(&[]);
+    let images = ["001.png", "002.png", "V.webp"].map(String::from);
+    e.write("S/V.cbz", &cbz_of(&images));
+    let pages = images.map(|n| format!(r#"{{"img_path":"{n}"}},"#)).concat();
+    e.write("S/V.mokuro", format!(r#"{{"pages":[{pages}"#).as_bytes());
+    e.hour_old("S/V.mokuro");
+    e.start();
+    assert!(e.lib("S/V.mokuro.unreadable").exists(), "{:?}", e.notices());
+}
+
+/// While no OCR can run nothing would make a text again: no file is renamed or deleted,
+/// whatever is wrong with it. The page names those that block OCR as ever, and why they
+/// stay. Once OCR can run, the next look goes on.
+#[test]
+fn without_ocr_no_file_goes() {
+    let mut e = Env::of(&["U", "V", "W", "X"]);
+    for (name, bytes) in [
+        ("U.mokuro", DAMAGED),
+        ("V.mokuro", DAMAGED),
+        ("W.mokuro", BAD_BYTE),
+        ("X.mokuro", BROKEN),
+        ("X.old.mokuro", DAMAGED),
+    ] {
+        e.write(&format!("S/{name}"), bytes);
+        e.hour_old(&format!("S/{name}"));
+    }
+    e.own("S/U.mokuro");
+    e.own("S/X.old.mokuro");
+    e.ocr.set(false);
+    let all = e.names("S");
+    assert_eq!(e.start(), 0);
+    let stays = |does: &str| {
+        format!(
+            "Bunko {does} it once OCR can run: this server runs none now, and no processor is connected."
+        )
+    };
+    for _ in 0..6 {
+        assert_eq!(e.names("S"), all);
+        assert_eq!(
+            e.notice(),
+            format!(
+                "fail: 4 files block OCR: Bunko cannot use them — OCR for them waits until the files are repaired or moved out of the library. They may hold corrections, so keep a copy before you delete them.\nS/U.mokuro: damaged. {}\nS/V.mokuro: damaged. {}\nS/W.mokuro: {BAD}. {}\nS/X.mokuro: {}. {}",
+                stays("deletes"),
+                stays("renames"),
+                stays("renames"),
+                broken(),
+                stays("renames")
+            )
+        );
+        assert_eq!(e.look(), 0);
+    }
+    assert!(e.changed.borrow().is_empty());
+
+    e.ocr.set(true);
+    assert_eq!(e.look(), 2);
+    let mut left: Vec<String> = ["V", "W", "X"]
+        .iter()
+        .map(|v| format!("{v}.mokuro.unreadable"))
+        .chain(["U", "V", "W", "X"].iter().map(|v| format!("{v}.cbz")))
+        .collect();
+    left.sort();
+    assert_eq!(e.names("S"), left);
+}
+
+/// What the look at start would have done, had OCR been able to run, the first look at
+/// which it can does. A file that is new waits as ever.
+#[test]
+fn the_first_look_with_ocr_goes_on_as_at_start() {
+    let mut e = Env::of(&["U", "V", "W", "X"]);
+    for name in ["U", "V", "W"] {
+        e.write(&format!("S/{name}.mokuro"), DAMAGED);
+    }
+    e.hour_old("S/U.mokuro");
+    e.hour_old("S/V.mokuro");
+    e.own("S/U.mokuro");
+    e.ocr.set(false);
+    assert_eq!(e.start(), 0);
+    assert!(e.looks.wait_for_ocr());
+    // Whoever copies this one in may have given it its old date before its end is there.
+    e.write("S/X.mokuro", DAMAGED);
+    e.hour_old("S/X.mokuro");
+    e.ocr.set(true);
+    assert_eq!(e.look(), 1);
+    assert!(!e.looks.wait_for_ocr());
+    let left = [
+        "U.cbz",
+        "V.cbz",
+        "V.mokuro.unreadable",
+        "W.cbz",
+        "W.mokuro",
+        "X.cbz",
+        "X.mokuro",
+    ];
+    assert_eq!(e.names("S"), left);
+}
+
 // 12 and 15, and the running server.
 
 mod server {
@@ -2405,7 +2947,57 @@ mod server {
     use bunko_remote::fake::{FakeBackend, FakeOp};
     use bunko_server::app::start_library_services;
     use bunko_server::app::{ServeOptions, Services, SidecarWatch, assemble};
+    use bunko_server::ocr::sched::{Msg, RegisterInput, RegisterOutcome};
+    use bunko_server::ocr::{LocalChannels, LocalProcessorFactory, LocalStart};
     use tokio_util::sync::CancellationToken;
+
+    /// What the start of this server's own OCR does.
+    #[derive(Clone, Copy)]
+    enum OwnOcr {
+        /// Comes up, and can run no model.
+        Up,
+        /// Goes on for as long as the test runs.
+        Starts,
+        /// Fails after a moment.
+        Fails,
+    }
+
+    impl LocalProcessorFactory for OwnOcr {
+        fn start(&self, _: &Path, cancel: CancellationToken) -> LocalStart {
+            let own = *self;
+            Box::pin(async move {
+                match own {
+                    OwnOcr::Up => {}
+                    OwnOcr::Starts => cancel.cancelled().await,
+                    OwnOcr::Fails => tokio::time::sleep(Duration::from_millis(500)).await,
+                }
+                if !matches!(own, OwnOcr::Up) {
+                    return Err("no OCR in this test".into());
+                }
+                let (ops, held_ops) = tokio::sync::mpsc::channel(64);
+                let (held_events, events) = tokio::sync::mpsc::channel(1);
+                tokio::spawn(async move {
+                    let _held = (held_ops, held_events);
+                    std::future::pending::<()>().await
+                });
+                Ok(LocalChannels {
+                    ops,
+                    events,
+                    catalog: Default::default(),
+                    host: Default::default(),
+                    finished: None,
+                    changed: None,
+                })
+            })
+        }
+    }
+
+    fn with_ocr(ocr: OwnOcr) -> ServeOptions {
+        ServeOptions {
+            local: Some(Arc::new(ocr)),
+            ..Default::default()
+        }
+    }
 
     struct Server {
         dir: tempfile::TempDir,
@@ -2427,7 +3019,7 @@ mod server {
             fake: Option<&Arc<FakeBackend>>,
             fill: impl FnOnce(&Path),
         ) -> Server {
-            Server::with(&ServeOptions::default(), backend, fake, fill).await
+            Server::with(&with_ocr(OwnOcr::Up), backend, fake, fill).await
         }
 
         async fn with(
@@ -2553,7 +3145,8 @@ mod server {
         notice.split("before you delete ").nth(1).unwrap()
     }
 
-    /// A started server looks at once, and the admin's storage status has the notice.
+    /// A started server looks at once, and again when its own OCR is up. The admin's
+    /// storage status has the notices.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_started_server_shows_what_blocks_ocr() {
         let server = Server::new(LibraryBackend::Local, None, |library| {
@@ -2571,9 +3164,8 @@ mod server {
         })
         .await;
         server.start();
-        eventually("the first look", || !server.notices().is_empty()).await;
+        eventually("the first looks", || server.notices().len() == 3).await;
         let notices = server.notices();
-        assert_eq!(notices.len(), 3, "{notices:?}");
         assert_eq!(named(&notices[0]), "it.\nS/V.mokuro: not an OCR file.");
         assert!(notices[1].ends_with("\nS/V.curated.mokuro: damaged."));
         assert!(notices[2].ends_with("\nS/W.mokuro.unreadable: damaged."));
@@ -2598,7 +3190,7 @@ mod server {
                 debounce: Duration::from_millis(50),
                 ..Default::default()
             }),
-            ..Default::default()
+            ..with_ocr(OwnOcr::Up)
         };
         let mut server = Server::with(&options, LibraryBackend::Local, None, |library| {
             put(library, "S/V.cbz", &cbz(1));
@@ -2631,6 +3223,110 @@ mod server {
         .await;
     }
 
+    /// A server that runs no OCR itself leaves the files where they are until a processor
+    /// is connected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_without_ocr_waits_for_a_processor() {
+        let options = ServeOptions::default();
+        let mut server = Server::with(&options, LibraryBackend::Local, None, |library| {
+            put(library, "S/V.cbz", &cbz(1));
+            put(library, "S/V.mokuro", DAMAGED);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(library.join("S/V.mokuro"));
+            let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+            file.unwrap().set_modified(hour_ago).unwrap();
+        })
+        .await;
+        server.services.sidecar_look_every = Duration::from_millis(100);
+        server.start();
+        eventually("the first look", || !server.notices().is_empty()).await;
+        let file = server.dir.path().join("storage/library/S/V.mokuro");
+        for _ in 0..10 {
+            let notices = server.notices();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert_eq!(
+                named(&notices[0]),
+                "it.\nS/V.mokuro: damaged. Bunko renames it once OCR can run: this server runs none now, and no processor is connected."
+            );
+            assert!(file.exists());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let ocr = &server.services.ocr;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let body = serde_json::json!({
+            "protocol": 3, "name": "one", "host": {}, "max_sessions": 1,
+            "catalog": {"engines": ["hayai-nova"], "devices": [{"id": "cpu", "label": "CPU"}]},
+        });
+        let username = "one".to_string();
+        let input = RegisterInput {
+            username: username.clone(),
+            body,
+            account_stamp: None,
+        };
+        ocr.send(Msg::Register { input, reply });
+        let RegisterOutcome::Ok(registered) = answer.await.unwrap() else {
+            panic!("the processor was refused");
+        };
+        let (ops, _ops) = tokio::sync::mpsc::unbounded_channel();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        ocr.send(Msg::SocketOpen {
+            pid: registered.processor_id,
+            username,
+            ops,
+            reply,
+        });
+        answer.await.unwrap().unwrap();
+        eventually("the file to go", || !file.exists()).await;
+        assert!(file.with_file_name("V.mokuro.unreadable").exists());
+    }
+
+    /// The start of this server's own OCR may fail: until it is up no file goes, the look
+    /// at start included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_whose_ocr_does_not_start_keeps_the_files() {
+        let options = with_ocr(OwnOcr::Fails);
+        let server = Server::with(&options, LibraryBackend::Local, None, |library| {
+            put(library, "S/V.cbz", &cbz(1));
+            put(library, "S/V.mokuro", DAMAGED);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(library.join("S/V.mokuro"));
+            let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+            file.unwrap().set_modified(hour_ago).unwrap();
+        })
+        .await;
+        server.start();
+        eventually("the first look", || !server.notices().is_empty()).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let notices = server.notices();
+        assert!(
+            notices[0].contains("Bunko renames it once OCR can run"),
+            "{notices:?}"
+        );
+        let file = server.dir.path().join("storage/library/S/V.mokuro");
+        assert!(file.exists());
+    }
+
+    /// OCR can run once this server's own is up, not while that starts or when it failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn when_ocr_can_run() {
+        for (options, can) in [
+            (ServeOptions::default(), false),
+            (with_ocr(OwnOcr::Starts), false),
+            (with_ocr(OwnOcr::Fails), false),
+            (with_ocr(OwnOcr::Up), true),
+        ] {
+            let server = Server::with(&options, LibraryBackend::Local, None, |_| {}).await;
+            let ocr = &server.services.ocr;
+            ocr.start(server.stop.clone());
+            let up = tokio::time::timeout(Duration::from_secs(3), ocr.until_it_can_run()).await;
+            assert_eq!(up.is_ok(), can);
+            assert_eq!(bunko_core::mem::block_in_place(|| ocr.can_run()), can);
+        }
+    }
+
     /// The library is told of a file that went, whether a watcher sees it or not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_series_of_a_file_that_went_is_compiled_again() {
@@ -2642,7 +3338,9 @@ mod server {
             put(library, "S/V.mokuro", DAMAGED);
         })
         .await;
-        // Not started: nothing watches.
+        // The library is not started: nothing watches.
+        server.services.ocr.start(server.stop.clone());
+        server.services.ocr.until_it_can_run().await;
         let library = &server.services.library;
         let mut watch = SidecarWatch::of(&server.services);
         for _ in 0..unusable::TRIES {
@@ -2729,6 +3427,7 @@ mod server {
             locks: &locks,
             rows: &rows(),
             changed: &|path| changed.borrow_mut().push(path.to_path_buf()),
+            ocr: &|| true,
             check: &unusable::read,
         };
         let mut looks = Looks::default();
@@ -2784,6 +3483,7 @@ mod server {
             locks: &locks,
             rows: &rows(),
             changed: &|path| changed.borrow_mut().push(path.to_path_buf()),
+            ocr: &|| true,
             check: &unusable::read,
         };
         let mut looks = Looks::default();

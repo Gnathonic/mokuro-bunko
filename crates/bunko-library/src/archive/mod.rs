@@ -310,8 +310,6 @@ fn walk_pages(
 /// be read at all (unknown, not cacheable); `Some(vec![])` = damaged (every
 /// page missing).
 pub fn reader_image_names(cbz_path: &Path) -> Option<Vec<String>> {
-    let stem = file_stem(cbz_path);
-    let cover = format!("{}.webp", pyunicode::lower(&stem));
     let entries = match zipdir::list_entries(cbz_path) {
         Ok(entries) => entries,
         Err(ZipError::Io(_)) => return None,
@@ -320,6 +318,7 @@ pub fn reader_image_names(cbz_path: &Path) -> Option<Vec<String>> {
         // those archives either, so they count as damaged too.
         Err(ZipError::BadZip(_) | ZipError::Unsupported(_)) => return Some(Vec::new()),
     };
+    let is_cover = cover_names(cbz_path);
     let mut names = Vec::new();
     for entry in entries {
         let name = entry.filename;
@@ -329,16 +328,24 @@ pub fn reader_image_names(cbz_path: &Path) -> Option<Vec<String>> {
         if !compat::is_image_extension(&compat::trailing_extension(&name)) {
             continue;
         }
-        let basename = match name.rsplit('/').next() {
-            Some(last) if !last.is_empty() => last,
-            _ => name.as_str(),
-        };
-        if pyunicode::lower(basename) == cover {
-            continue;
+        if !is_cover(&name) {
+            names.push(name);
         }
-        names.push(name);
     }
     Some(names)
+}
+
+/// Tells the names in the archive at `cbz_path` that a reader takes for its cover, and for
+/// no page: `<archive>.webp`, in any folder.
+pub fn cover_names(cbz_path: &Path) -> impl Fn(&str) -> bool + use<> {
+    let cover = format!("{}.webp", pyunicode::lower(&file_stem(cbz_path)));
+    move |name| {
+        let basename = match name.rsplit('/').next() {
+            Some(last) if !last.is_empty() => last,
+            _ => name,
+        };
+        pyunicode::lower(basename) == cover
+    }
 }
 
 #[cfg(test)]

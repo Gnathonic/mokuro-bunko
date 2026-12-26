@@ -1558,12 +1558,13 @@ fn compiled(text: &bunko_library::sidecar::CompiledSidecar) -> SidecarCheck {
     }
 }
 
+/// Compressed more often than this is no text.
+pub(crate) const MAX_PACKED: u32 = 4;
+
 /// Why the metadata pass refuses `data`, a whole file (so any error is its content's). A
 /// text that is still there in some form may hold corrections, and is not called damaged.
 fn refused(mut data: Vec<u8>, gz: bool, cap: u64) -> SidecarCheck {
     use bunko_library::sidecar::{JsonText, compile_sidecar_from, gunzip_whole_members};
-    /// Compressed more often than this is no text.
-    const MAX_PACKED: u32 = 4;
     let (mut packed, mut more) = (0, false);
     while packed < MAX_PACKED && data.starts_with(b"\x1f\x8b") {
         let again = packed > 0;
@@ -1623,7 +1624,7 @@ fn refused(mut data: Vec<u8>, gz: bool, cap: u64) -> SidecarCheck {
 
 /// How much of a text in a form Bunko never writes (compressed again, UTF-16) is held in
 /// memory to judge it, beside the file as read. A longer one is not judged, and stays.
-const MAX_ODD: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_ODD: u64 = 64 * 1024 * 1024;
 
 const MORE_BEHIND: &str = "longer than its text, with other data behind it";
 const NOT_UTF8: &str = "not saved as plain UTF-8";
@@ -1631,7 +1632,7 @@ const PACKED_AGAIN: &str = "compressed more than once";
 
 /// How to read `data` as UTF-16, if it looks like that: by its mark, or by a `{` of two
 /// bytes.
-fn utf16_unit(data: &[u8]) -> Option<fn([u8; 2]) -> u16> {
+pub(crate) fn utf16_unit(data: &[u8]) -> Option<fn([u8; 2]) -> u16> {
     match data {
         [0xff, 0xfe, ..] | [b'{', 0, ..] => Some(u16::from_le_bytes),
         [0xfe, 0xff, ..] | [0, b'{', ..] => Some(u16::from_be_bytes),
@@ -1639,19 +1640,23 @@ fn utf16_unit(data: &[u8]) -> Option<fn([u8; 2]) -> u16> {
     }
 }
 
+/// What stands in a [`decoded`] text for a byte that was not UTF-8: a character that JSON
+/// takes in a string and file names do not use.
+pub(crate) const LOST: char = '\u{7f}';
+
 /// `data` as text, and whether it was UTF-8. UTF-16 is decoded; other bytes that are no
-/// UTF-8 become `?`, so that the rest can be judged.
-fn decoded(mut data: Vec<u8>) -> (String, bool) {
+/// UTF-8 become [`LOST`], so that the rest can be judged.
+pub(crate) fn decoded(mut data: Vec<u8>) -> (String, bool) {
     if let Some(unit) = utf16_unit(&data) {
         let units = data.as_chunks::<2>().0.iter().map(|pair| unit(*pair));
-        let chars = char::decode_utf16(units).map(|c| c.unwrap_or('?'));
+        let chars = char::decode_utf16(units).map(|c| c.unwrap_or(LOST));
         return (chars.collect(), false);
     }
     let (mut utf8, mut from) = (true, 0);
     while let Err(e) = std::str::from_utf8(&data[from..]) {
         let at = from + e.valid_up_to();
         from = e.error_len().map_or(data.len(), |n| at + n);
-        data[at..from].fill(b'?');
+        data[at..from].fill(LOST as u8);
         utf8 = false;
     }
     (String::from_utf8(data).unwrap_or_default(), utf8)
@@ -1728,6 +1733,7 @@ fn remove_corrupt_sidecars_with(
         locks,
         rows: &[],
         changed: &|_| {},
+        ocr: &|| true,
         check: &|path| {
             let seen = check_sidecar_seen(path, bunko_library::sidecar::MAX_SIDECAR_BYTES);
             before_removal(path);

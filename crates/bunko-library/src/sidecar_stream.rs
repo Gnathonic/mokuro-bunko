@@ -81,6 +81,14 @@ pub fn compile_sidecar_from(file: impl Read, gz: bool, cap: u64) -> Option<Compi
     }
 }
 
+/// [`compile_sidecar_from`] of a text in memory. `None` also with more than `max_pages`
+/// pages: a page that says nothing takes more memory in the list than in the text.
+pub fn compile_text(text: &str, max_pages: usize) -> Option<CompiledSidecar> {
+    let mut scan = Scanner::new(text.as_bytes(), u64::MAX);
+    scan.max_pages = max_pages;
+    scan.parse_root().ok()
+}
+
 /// Parse and hash a raw (already gunzipped) sidecar byte stream within `cap` bytes.
 pub(crate) fn compile_sidecar_reader<R: Read>(reader: R, cap: u64) -> Option<CompiledSidecar> {
     Scanner::new(reader, cap).parse_root().ok()
@@ -309,6 +317,7 @@ impl StringSink for CharCounter {
 struct Scanner<R: Read> {
     reader: R,
     cap: u64,
+    max_pages: usize,
     bytes_read: u64,
     hasher: Sha256,
     buf: Vec<u8>,
@@ -327,6 +336,7 @@ impl<R: Read> Scanner<R> {
         Self {
             reader,
             cap,
+            max_pages: usize::MAX,
             bytes_read: 0,
             hasher: Sha256::new(),
             buf: vec![0u8; BUF_CAP + 4],
@@ -959,6 +969,9 @@ impl<R: Read> Scanner<R> {
                 }
             }
             count += 1;
+            if count > self.max_pages {
+                return Err(());
+            }
             self.skip_ws()?;
             match self.peek_byte()? {
                 Some(b',') => {

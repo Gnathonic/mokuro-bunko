@@ -7,27 +7,34 @@
 //! ([`super::owed::done_by`]). Other sidecars (corrections, hand-made layers, disabled
 //! models) block nothing. On a library on this disk:
 //!
+//! * Nothing is renamed or deleted while no OCR can run ([`At::ocr`]), or while the archive
+//!   of its volume is there but cannot be read: nothing would make the text again.
+//! * Nor is a file with bad content, Bunko's own included, while the part of it that can
+//!   still be read names pages the archive does not have: OCR could not make the text of
+//!   those again. Both are asked at each look ([`File::waits_for_archive`]); the names are
+//!   read again when the file is, or once the archive has another size or time.
 //! * A damaged file (read whole, and no JSON) is deleted when Bunko can show that it is its
 //!   own output, as it wrote it ([`bunkos_own`]). Any other may hold corrections: it is
 //!   renamed when it is a blocker, else it stays, and the admin is told of it.
 //! * A blocker with bytes in its text that are not UTF-8 is renamed, whoever wrote it.
-//! * The look at start reads every sidecar, and deletes or renames those of these two kinds
-//!   that were left unchanged for [`SETTLED`]; a blocker found later, or a file the start
-//!   left, goes after [`TRIES`] looks in a row with the same size and time, so a file still
+//! * The look at start reads every sidecar, and deletes or renames those of these two
+//!   kinds that were left unchanged for [`SETTLED`]. While no OCR can run (this server's
+//!   own starts after that look) they wait for a later look at which it can. Any other
+//!   file goes after [`TRIES`] looks in a row with the same size and time, so a file still
 //!   being copied in is safe.
 //! * A blocker that cannot be opened or read is renamed after as many looks.
 //! * A blocker that is too large, no OCR file, or a whole text that can be repaired by hand
 //!   (packed otherwise than its name says, UTF-16, …) stays, as does a folder that takes
 //!   the name.
 //!
-//! The new name is `<name>.unreadable`, and a file gets it only when the volume's archive
-//! can be read: with a wrong user or a lost mount the archives fail too. No reader and no
-//! OCR lookup takes it for a sidecar. OCR then makes the text again. Bunko never puts a
-//! renamed file back; it says when one can be read again. Nor does it delete one, but for a
-//! second copy of the same content under the same name ([`Looks::renamed_before`]).
+//! The new name is `<name>.unreadable`. No reader and no OCR lookup takes it for a sidecar.
+//! OCR then makes the text again. Bunko never puts a renamed file back; it says when one can
+//! be read again. Nor does it delete one, but for a second copy of the same content under
+//! the same name ([`Looks::renamed_before`]).
 //!
 //! A file is deleted or renamed only when, read once more, it is still what the look
-//! found, and never in a folder that could not be listed to the end.
+//! found, with the archive and OCR asked again too, and never in a folder that could not
+//! be listed to the end.
 //!
 //! With more than [`MAX_UNREAD`] files that cannot be read (renamed ones count too, and
 //! folders that cannot be listed) the cause is the disk or a permission: nothing is
@@ -55,12 +62,13 @@ use bunko_core::generations::{Generation, enabled_generations};
 use bunko_core::names::fold_name;
 use bunko_core::sidecar_names::{Folder, split_mokuro};
 use bunko_db::Database;
-use bunko_library::{fsutil, sidecar};
+use bunko_library::{archive, compat, fsutil, sidecar};
 use bunko_store::fs;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use super::owed::{self, PageSuffixes};
+use super::page_names;
 use super::types::{PathLocks, Stamp, rel_of};
 use crate::thumbs::{SidecarCheck, check_sidecar_seen, stamp_of};
 
@@ -99,6 +107,9 @@ pub struct At<'a> {
     pub rows: &'a [Generation],
     /// Told of each file that left its name, or can be read again.
     pub changed: &'a dyn Fn(&Path),
+    /// Whether something can make a text again now ([`super::OcrControl::can_run`]). Asked
+    /// when there is a file to delete or rename.
+    pub ocr: &'a dyn Fn() -> bool,
     /// How a file is read: [`read`] (tests: a small cap, a disk that fails).
     pub check: &'a dyn Fn(&Path) -> (SidecarCheck, Option<Stamp>),
 }
@@ -134,6 +145,8 @@ pub struct Looks {
     renamed: BTreeMap<PathBuf, File>,
     /// More than [`MAX_UNREAD`] at the last look.
     too_many: bool,
+    /// At the last look a file stayed only because no OCR could run.
+    wait_for_ocr: bool,
     problems: Vec<Value>,
 }
 
@@ -143,11 +156,25 @@ struct File {
     stamp: Option<Stamp>,
     /// How many looks in a row found it so, with that size and time.
     looks: u32,
+    /// Whether the look at start found it so, and nothing has held it back since but that
+    /// no OCR can run, or an archive that is there.
+    since_start: bool,
     /// The archive whose OCR it blocks.
     archive: Option<PathBuf>,
     /// Whether its content is the trouble. A renamed file keeps the reason it was renamed
     /// for; after a restart that is judged by what it holds then.
     for_content: bool,
+    /// What it waited for at the last look, all else let it go.
+    waits: Option<Wait>,
+    /// What [`lacking`] said, with the size and time of the archive then, while it waits.
+    lacks: Option<(Option<Stamp>, Option<String>)>,
+}
+
+/// What can keep a file that would go: its volume's archive, or that no OCR can run.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    Archive,
+    Ocr,
 }
 
 impl File {
@@ -158,11 +185,35 @@ impl File {
         self.stamp == stamp && kind(&self.check) == kind(check)
     }
 
+    /// Its looks count from the next one on.
+    fn start_again(&mut self) {
+        self.looks = 0;
+        self.since_start = false;
+    }
+
     /// Whether it was found so often enough, or, at start, a file with damaged content was
     /// left unchanged for long enough.
     fn time_has_come(&self, start: bool) -> bool {
         self.looks >= TRIES
             || (start && bad_content(&self.check) && self.stamp.is_some_and(settled))
+    }
+
+    /// [`waits_for_archive`], the names in the file read once for each archive.
+    fn waits_for_archive(&mut self, path: &Path, cbz: &Path) -> Option<String> {
+        let unread = archive_unread(cbz);
+        if unread.is_some() || !bad_content(&self.check) {
+            return unread;
+        }
+        let now = stamp_at(cbz);
+        let why = match self.lacks.take() {
+            Some((then, why)) if then == now => why,
+            _ => match lacking(path, cbz) {
+                Ok(why) => why,
+                Err(e) => return Some(e),
+            },
+        };
+        self.lacks = Some((now, why.clone()));
+        why
     }
 }
 
@@ -210,6 +261,12 @@ impl Looks {
         self.problems.clone()
     }
 
+    /// Whether the last look left a file only because no OCR could run, that would have
+    /// gone at start.
+    pub fn wait_for_ocr(&self) -> bool {
+        self.wait_for_ocr
+    }
+
     /// One look at a library on this disk: everything is read first, then acted on. How
     /// many damaged files it deleted.
     pub fn look(&mut self, at: &At, start: bool) -> usize {
@@ -249,14 +306,28 @@ impl Looks {
 
         let mut blocking = listing.folders_shown(at);
         let mut kept = Vec::new();
+        let mut waiting = Vec::new();
+        // Files that waited for OCR go as at start, had it been able to run then.
+        let waited = std::mem::take(&mut self.wait_for_ocr);
+        // Asked for each file, until the answer is no.
+        let mut ocr = true;
         let mut removed = 0;
         for (path, mut file) in std::mem::take(&mut self.files) {
             let bad = bad_content(&file.check);
             let own = file.check == SidecarCheck::Invalid
                 && bunkos_own(at.library, at.db, &path, file.stamp);
+            file.since_start |= start;
             if too_many || (keep_damaged && bad) {
-                file.looks = 0;
+                file.start_again();
             }
+            let blocks = file.archive.is_some();
+            let acts = own || (blocks && (bad || (unreadable(&file) && !too_many)));
+            let cbz = file
+                .archive
+                .as_ref()
+                .or_else(|| listing.archives.get(&path));
+            let cbz = cbz.cloned();
+            let cbz = cbz.as_deref();
             let acted = match (&file.archive, listing.closed(&path)) {
                 // Damaged, and it may hold corrections: kept where it is.
                 (None, _) if file.check == SidecarCheck::Invalid && !own => {
@@ -270,11 +341,38 @@ impl Looks {
                     ". Bunko does not {} it while more than {MAX_UNREAD} OCR files or folders cannot be read (the log names them)",
                     if own { "delete" } else { "rename" }
                 )),
-                _ if own => delete(at, &path, &file, start),
-                (Some(cbz), _) if bad || (unreadable(&file) && !too_many) => {
-                    self.set_aside(at, &path, &file, cbz, start)
+                _ if !acts => Err(String::new()),
+                _ => {
+                    // It is there again soon, when it is being replaced.
+                    if cbz.is_none() && file.waits == Some(Wait::Archive) {
+                        file.start_again();
+                    }
+                    let start = start || (waited && file.since_start);
+                    file.waits = None;
+                    if let Some(why) = cbz.and_then(|cbz| file.waits_for_archive(&path, cbz)) {
+                        file.waits = Some(Wait::Archive);
+                        if !blocks {
+                            waiting.push((shown(at, &path), format!("damaged{why}")));
+                        }
+                        Err(why)
+                    } else {
+                        ocr = ocr && (at.ocr)();
+                        if ocr {
+                            file.lacks = None;
+                        } else {
+                            file.waits = Some(Wait::Ocr);
+                            self.wait_for_ocr |= file.time_has_come(file.since_start);
+                        }
+                        match cbz {
+                            _ if !ocr => Err(format!(
+                                ". Bunko {} it once OCR can run: this server runs none now, and no processor is connected",
+                                if own { "deletes" } else { "renames" }
+                            )),
+                            Some(cbz) if !own => self.set_aside(at, &path, &file, cbz, start),
+                            _ => delete(at, &path, &file, cbz, start),
+                        }
+                    }
                 }
-                _ => Err(String::new()),
             };
             let Err(more) = acted else {
                 removed += usize::from(own);
@@ -291,6 +389,7 @@ impl Looks {
         let above = too_many.then(|| too_many_unread(closed, unread));
         self.problems = above.into_iter().chain(blocking_files(blocking)).collect();
         self.problems.extend(kept_files(&kept));
+        self.problems.extend(waiting_files(&waiting));
         self.problems.extend(self.renamed_files(at));
         removed
     }
@@ -341,7 +440,8 @@ impl Looks {
     }
 
     /// Every sidecar at start; later the blockers, and what an earlier look found damaged
-    /// or could not read. A damaged file that stays is then read once an hour.
+    /// or could not read. A damaged file that blocks nothing, or that waits for its archive
+    /// or for OCR, is read once an hour from the fourth look on.
     fn read_sidecars(&mut self, at: &At, listing: &mut Listing, start: bool, hourly: bool) {
         let mut last = std::mem::take(&mut self.files);
         for path in std::mem::take(&mut listing.sidecars) {
@@ -352,8 +452,9 @@ impl Looks {
             if !start && archive.is_none() && !was.as_ref().is_some_and(bad) {
                 continue;
             }
-            let stays = |f: &File| f.check == SidecarCheck::Invalid && f.looks >= TRIES;
-            let known = |f: &File| !hourly && archive.is_none() && stays(f);
+            let stays = |f: &File| bad_content(&f.check) && f.looks >= TRIES;
+            let waits = |f: &File| archive.is_none() || f.waits.is_some();
+            let known = |f: &File| !hourly && stays(f) && waits(f);
             let file = again_unless(was, at, &path, known);
             if file.check == SidecarCheck::Gone {
                 continue;
@@ -378,8 +479,7 @@ impl Looks {
         self.renamed.extend(listing.not_given(last));
     }
 
-    /// Rename a blocker once its time has come, when OCR can read its volume. `Err`: what
-    /// the page says besides.
+    /// Rename a blocker once its time has come. `Err`: what the page says besides.
     fn set_aside(
         &mut self,
         at: &At,
@@ -388,11 +488,6 @@ impl Looks {
         cbz: &Path,
         start: bool,
     ) -> Result<(), String> {
-        if let Some(e) = archive_trouble(cbz) {
-            return Err(format!(
-                ", and the volume's archive cannot be read either ({e})"
-            ));
-        }
         let renamed = self.renamed.values();
         let unread = renamed.filter(|f| unreadable(f) || !f.for_content);
         if !bad_content(&file.check) && unread.count() >= MAX_UNREAD {
@@ -404,7 +499,7 @@ impl Looks {
         if !file.time_has_come(start) {
             return later();
         }
-        let renamed = take_away(at, path, file, || {
+        let renamed = take_away(at, path, file, Some(cbz), || {
             if file.check == SidecarCheck::BadCharacters {
                 keep_volume_id(at, path, cbz);
             }
@@ -428,6 +523,8 @@ impl Looks {
                     File {
                         check,
                         archive: None,
+                        waits: None,
+                        lacks: None,
                         ..*file
                     },
                 );
@@ -516,6 +613,8 @@ struct Listing {
     sidecars: Vec<PathBuf>,
     /// Each blocker with its archive.
     blockers: HashMap<PathBuf, PathBuf>,
+    /// Each sidecar that has an archive, with that.
+    archives: HashMap<PathBuf, PathBuf>,
     /// Folders that take the name of a file an enabled model still has to write.
     folders: Vec<PathBuf>,
     renamed: Vec<PathBuf>,
@@ -556,6 +655,9 @@ impl Listing {
             if *is_dir {
                 self.add(&path, false, rows);
             } else if split_mokuro(name).is_some() {
+                if let Some(cbz) = folder.display_archive(name) {
+                    self.archives.insert(path.clone(), dir.join(cbz));
+                }
                 self.sidecars.push(path);
             } else if name_before(name).is_some() {
                 self.renamed.push(path);
@@ -639,10 +741,13 @@ fn judge(at: &At, path: &Path, last: Option<&File>) -> File {
     let same = last.filter(|l| l.found(&check, stamp));
     File {
         looks: 1 + same.map_or(0, |l| l.looks),
+        since_start: same.is_some_and(|l| l.since_start),
         for_content: bad_content(&check),
         check,
         stamp,
         archive: None,
+        waits: last.and_then(|l| l.waits),
+        lacks: None,
     }
 }
 
@@ -673,12 +778,18 @@ fn settled((_, mtime_ns): Stamp) -> bool {
 
 /// Delete a damaged file of Bunko's own once its time has come. `Err`: as
 /// [`Looks::set_aside`].
-fn delete(at: &At, path: &Path, file: &File, start: bool) -> Result<(), String> {
+fn delete(
+    at: &At,
+    path: &Path,
+    file: &File,
+    cbz: Option<&Path>,
+    start: bool,
+) -> Result<(), String> {
     let later = || Err(". Bunko deletes it if this stays so".to_string());
     if !file.time_has_come(start) {
         return later();
     }
-    match take_away(at, path, file, || remove(at, path, file.stamp)) {
+    match take_away(at, path, file, cbz, || remove(at, path, file.stamp)) {
         Ok(Some(())) => {
             info!("Removed corrupt mokuro sidecar: {}", path.display());
             Ok(())
@@ -695,12 +806,14 @@ fn delete(at: &At, path: &Path, file: &File, start: bool) -> Result<(), String> 
 
 /// The one step for both, a delete and a rename. The look may have read the file long
 /// ago, and a share can give wrong bytes once: it is read again, and only what is found
-/// again is acted on. Under the WebDAV write lock no upload and no OCR install replaces
-/// the file between this and `act`. `Ok(None)`: not now; a later look tries again.
+/// again is acted on, while its volume's archive and OCR still allow it. Under the WebDAV
+/// write lock no upload and no OCR install replaces the file between this and `act`.
+/// `Ok(None)`: not now; a later look tries again.
 fn take_away<T>(
     at: &At,
     path: &Path,
     file: &File,
+    cbz: Option<&Path>,
     act: impl FnOnce() -> io::Result<Option<T>>,
 ) -> io::Result<Option<T>> {
     let Some(_guard) = at.locks.try_lock(path) else {
@@ -710,13 +823,15 @@ fn take_away<T>(
     let still = || {
         let (check, stamp) = read_now(at, path);
         file.found(&check, stamp)
+            && cbz.is_none_or(|cbz| waits_for_archive(path, file, cbz).is_none())
+            && (at.ocr)()
     };
     let changed =
         stamp_at(path) != file.stamp || fsutil::is_frozen_path(at.library, path)? || !still();
     let done = if changed { None } else { act()? };
     if done.is_none() {
         info!(
-            "Sidecar changed since it was read, left for now: {}",
+            "Sidecar left for now, something changed since it was read: {}",
             path.display()
         );
         return Ok(None);
@@ -867,6 +982,53 @@ fn archive_trouble(cbz: &Path) -> Option<String> {
     }
 }
 
+/// What about the volume's archive keeps a file where it is, `None` when nothing does.
+/// Without the archive OCR cannot make the text again. Nor can it make that of pages the
+/// archive lacks ([`lacking`]).
+fn waits_for_archive(path: &Path, file: &File, cbz: &Path) -> Option<String> {
+    archive_unread(cbz).or_else(|| {
+        let bad = bad_content(&file.check);
+        bad.then(|| lacking(path, cbz).unwrap_or_else(Some))?
+    })
+}
+
+const UNREAD: &str = ", and the volume's archive cannot be read either";
+
+fn archive_unread(cbz: &Path) -> Option<String> {
+    archive_trouble(cbz).map(|e| format!("{UNREAD} ({e})"))
+}
+
+/// The pages that the part of a damaged file that can still be read names and the archive
+/// lacks: the file is all there is of their text, and a reader may still show it. `Err`:
+/// what could not be read to tell.
+fn lacking(path: &Path, cbz: &Path) -> Result<Option<String>, String> {
+    let mut read = match page_names::read(path, sidecar::MAX_SIDECAR_BYTES) {
+        Ok(read) => read,
+        Err(e) => {
+            let why = format!(" and cannot be read ({})", said(&e.to_string()));
+            // That stays so while the file does.
+            let too_large = e.kind() == io::ErrorKind::FileTooLarge;
+            return if too_large { Ok(Some(why)) } else { Err(why) };
+        }
+    };
+    let images = archive::reader_image_names(cbz).ok_or(UNREAD)?;
+    let is_cover = archive::cover_names(cbz);
+    read.names
+        .retain(|name| !is_cover(&name.replace('\\', "/")));
+    let about = match read.named {
+        compat::Named::All => "",
+        _ => "at least ",
+    };
+    let pages = match compat::count_missing_pages(&read.names, read.lost, &images, read.named) {
+        0 => return Ok(None),
+        1 => "1 page".to_string(),
+        n => format!("{n} pages"),
+    };
+    Ok(Some(format!(
+        ", and names {about}{pages} that the volume's archive does not have. Replace the archive with a complete one"
+    )))
+}
+
 fn log(path: &Path, check: &SidecarCheck) {
     let path = path.display();
     match check {
@@ -972,6 +1134,24 @@ fn kept_files(files: &[(String, String)]) -> Option<Value> {
         n => (
             format!("{n} damaged OCR files may hold corrections, so Bunko keeps them"),
             "They do not hold up OCR. Repair them, or move them out of the library.",
+        ),
+    };
+    let hint = format!("{what}\n{}", named(files));
+    Some(json!({"kind": "ocr-files-kept", "severity": "warn", "text": text, "hint": hint}))
+}
+
+/// Bunko's own damaged files that block nothing and stay for their volume's archive
+/// ([`waits_for_archive`]).
+fn waiting_files(files: &[(String, String)]) -> Option<Value> {
+    let (text, what) = match files.len() {
+        0 => return None,
+        1 => (
+            "1 damaged OCR file waits for its volume's archive".to_string(),
+            "It does not hold up OCR. Once the archive is whole and OCR can run, Bunko deletes it.",
+        ),
+        n => (
+            format!("{n} damaged OCR files wait for their volumes' archives"),
+            "They do not hold up OCR. Once the archives are whole and OCR can run, Bunko deletes them.",
         ),
     };
     let hint = format!("{what}\n{}", named(files));

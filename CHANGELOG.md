@@ -145,18 +145,27 @@
   getting its text,** with the reason, under Overview; the log does too. Bunko looks at
   start and every five minutes. What it then does in a library on the server's disk:
   - A file it cannot read, for example for want of permission, is renamed to
-    `<name>.unreadable` after 15 minutes, when the volume's archive can be read, and OCR
+    `<name>.unreadable` after 10 to 15 minutes, when the volume's archive can be read, and OCR
     makes the text again. The renamed file keeps any corrections. Bunko never deletes it
     or puts it back, and says when it can be read again.
+  - While no OCR can run (this server runs none, and no processor is connected), no file is
+    renamed or deleted: nothing would make the text again. The page says so, and Bunko goes
+    on once OCR can run.
+  - A damaged file, or one with characters that are not UTF-8, stays as long as Bunko can
+    tell that it names pages the volume's archive does not have, also when Bunko wrote it:
+    OCR could not make the text of those pages again. The page says how many it knows of.
+    Replace the archive with a complete one, and Bunko goes on.
   - A damaged file that may hold corrections is renamed in the same way: any that Bunko
-    did not write, or that was changed since. This happens at start if the file has not
-    changed for ten minutes, else once it has stayed the same for 15 minutes. One that
-    does not hold up OCR (a correction, a file made by hand, that of a model that is
-    switched off) stays where it is, and the page names it until it is repaired or gone.
-    When the same file is put back again and again, Bunko keeps one renamed copy.
-  - A damaged file that Bunko wrote itself, and that nobody changed since, is deleted. When
-    it held up OCR, OCR makes the text again. The log names each. One byte order mark at
-    the start of a file is no damage.
+    did not write, or that was changed since. This happens at start, or at the first look
+    at which OCR can run, if the file has not changed for ten minutes, else once it has
+    stayed the same for 10 to 15 minutes. One that does not hold up OCR (a correction, a file
+    made by hand, that of a model that is switched off) stays where it is, and the page
+    names it until it is repaired or gone. When the same file is put back again and again,
+    Bunko keeps one renamed copy.
+  - A damaged file that Bunko wrote itself, and that nobody changed since, is deleted, but
+    not while the volume's archive is there and cannot be read. When it held up OCR, OCR
+    makes the text again. The log names each. One byte order mark at the start of a file is
+    no damage.
   - A file that holds up OCR and has characters that are not UTF-8, a few damaged ones or
     all of them (Shift_JIS, for example), is renamed as well. The new text gets the id
     that Mokuro Reader knew the volume by, so nobody loses their place in it.
