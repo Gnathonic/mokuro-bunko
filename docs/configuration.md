@@ -457,7 +457,8 @@ folders may be chosen depends on who chooses:
 - **A missing folder** (an unplugged disk, a share that is down) makes the library
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a
-  cloud folder that disappears is.
+  cloud folder that disappears is: Bunko removes nothing until it is back under its old
+  name.
 - **An empty folder** where the library was counts as missing too: that is what the
   folder a share belongs on looks like while the share is not mounted. The library is
   offline until its files are back. If you emptied the folder on purpose, hidden files
@@ -1646,7 +1647,9 @@ have the same holes. This is checked when the archive arrives and on each
 periodic library walk, against the `.mokuro` beside it at that moment, so
 upload the `.mokuro` first. Replace the archive with a complete one and the other rows pick
 it up. A volume without a `.mokuro` is never held back: its primary sidecar
-is read from the archive itself.
+is read from the archive itself. In a library on the server's disk, a damaged `.mokuro`
+that still names such pages is not renamed or deleted until the archive is complete (see
+[troubleshooting](troubleshooting.md#bunko-says-that-a-file-blocks-ocr-or-that-it-renamed-one)).
 
 Set the list in the admin panel (OCR models), in the config file, or
 as JSON:
@@ -2439,7 +2442,7 @@ in the database, and the next upload into the folder compiles the file again wit
 them. A `series.json` placed there by hand, carrying facts Bunko has no record of,
 is left alone. In a cloud library the file goes to the provider's trash (a version
 Bunko wrote itself is deleted), and only while the library is online and in step:
-not during a full sync, not while it waits for removals to be confirmed, not while
+not during a full sync, not while Bunko holds many removals back, not while
 another Bunko holds the library. A pass held back that way looks again a minute
 later, and keeps doing so until the library is back in step.
 

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::pyjson::{self, JsonObject, JsonValue};
 pub use crate::sidecar_stream::{
     CompiledPages, CompiledSidecar, JsonText, compile_sidecar, compile_sidecar_capped,
-    compile_sidecar_from, judge_text,
+    compile_sidecar_from, compile_text, judge_text,
 };
 
 /// Archive extensions a volume can have (`VOLUME_ARCHIVE_EXTENSIONS`). Only `.cbz`
@@ -583,6 +583,28 @@ pub fn gunzip_whole_members(data: &[u8], cap: u64) -> io::Result<(Vec<u8>, bool)
             Ok((gunzip_python(members, cap)?, !rest.is_empty()))
         }
     }
+}
+
+/// What gzip `data` inflates to up to the first error in it, and whether that error is
+/// another than its end being missing: some of `data` is wrong then, and so may be what it
+/// inflated to from there on. An error when that is more than `cap` bytes. Counted first,
+/// so that no more is held than it takes.
+pub fn gunzip_start(data: &[u8], cap: u64) -> io::Result<(Vec<u8>, bool)> {
+    let inflated = || {
+        // Given in small pieces: what the piece with the error inflates to is lost.
+        let pieces = io::BufReader::with_capacity(256, data);
+        flate2::bufread::MultiGzDecoder::new(pieces).take(cap.saturating_add(1))
+    };
+    let mut counted = inflated();
+    let wrong = io::copy(&mut counted, &mut io::sink())
+        .is_err_and(|e| e.kind() != io::ErrorKind::UnexpectedEof);
+    let len = cap.saturating_add(1) - counted.limit();
+    if len > cap {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let mut out = vec![0; len as usize];
+    inflated().read_exact(&mut out)?;
+    Ok((out, wrong))
 }
 
 /// Read the raw JSON bytes of a sidecar (gunzipped when the name ends `.gz`), at most

@@ -11,7 +11,8 @@
 //!   [`sidecar_facts`] — what each sidecar says, read once per version of the file;
 //!   [`orphans`] — sweeping the `<stem>_<n>.mokuro` files older collectors wrote;
 //!   [`provenance`] — keeping a sealed block through an older reader's rewrite;
-//!   [`unusable`] — the OCR files Bunko cannot use, which would block OCR.
+//!   [`unusable`] — the OCR files Bunko cannot use, which would block OCR, and
+//!   [`page_names`] — the pages such a file still names.
 //! * [`api`] — `/_processor/*` (protocol v3); [`queue_api`] + [`shape`] — `/queue`;
 //!   [`queue_file`] — `/mokuro-reader/.mokuro-queue.json` (and, through it, each
 //!   series' queue file v2, [`series_queue`]); [`admin`] — `OcrAdmin`.
@@ -24,6 +25,7 @@ pub mod collect;
 pub mod control;
 pub mod orphans;
 pub mod owed;
+mod page_names;
 pub mod profiles;
 pub mod provenance;
 pub mod pyjson;

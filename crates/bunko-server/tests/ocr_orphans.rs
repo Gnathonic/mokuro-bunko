@@ -138,6 +138,47 @@ fn provably_bunkos_orphans_are_renamed_or_removed_and_others_stay_counted() {
     assert_eq!(h.s.orphans_unproven, 0);
 }
 
+/// A 0.7 orphan that somebody changed since Bunko wrote it (it is newer than its row, and
+/// has no seal to tell) takes the canonical name like any other, but not the row: there it
+/// would count as Bunko's own output, unchanged, and be deleted when it is damaged.
+#[test]
+fn an_orphan_changed_since_bunko_wrote_it_loses_its_row() {
+    let mut h = harness_db(vec![primary()], Arc::new(FileFacts), None);
+    let lib = h.library();
+    let db = h.db.clone().unwrap();
+    for (series, text) in [
+        ("Changed", LEGACY.to_string()),
+        ("Same", LEGACY.to_string()),
+        ("Sealed", sealed(HAYAI)),
+    ] {
+        h.add(&format!("{series}/V1.cbz"), 3);
+        let file = lib.join(format!("{series}/V1_2.mokuro"));
+        std::fs::write(&file, text).unwrap();
+        db.record_ocr_sidecar(&bunko_db::OcrSidecar {
+            sidecar_path: format!("{series}/V1_2.mokuro"),
+            volume_key: format!("{series}/V1.cbz"),
+            generation_id: "g-1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        if series != "Same" {
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            let file = std::fs::File::options().write(true).open(file);
+            file.unwrap().set_modified(later).unwrap();
+        }
+    }
+
+    h.at(0.0);
+
+    for (series, own) in [("Changed", false), ("Same", true), ("Sealed", true)] {
+        assert_eq!(listing(&lib.join(series)), ["V1.cbz", "V1.mokuro"]);
+        let row = db.get_ocr_sidecar(&format!("{series}/V1.mokuro")).unwrap();
+        assert_eq!(row.is_some(), own, "{series}");
+        let old = db.get_ocr_sidecar(&format!("{series}/V1_2.mokuro"));
+        assert!(old.unwrap().is_none(), "{series}");
+    }
+}
+
 /// A numbered name is not proof the collector numbered it: a reader renaming `V1 (2)` to
 /// `V1_2` uploads the new main (sealed again: C5, or the 0.8 reader's carried block)
 /// before it moves the archive, and a walk can land in between. Only a file whose

@@ -409,14 +409,27 @@ fn collect(env: &Env, rel: &str, row: Generation, upgrade: bool) -> Outcome {
     bunko_server::ocr::collect::run(req).outcome
 }
 
-/// Date the corrupt sidecars back: the sweep leaves one changed lately alone.
+/// The corrupt sidecars as Bunko's own output of an hour ago: the sweep deletes no other,
+/// and leaves one changed lately alone.
 fn settle_corrupt(env: &Env) {
     let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
-    for rel in ["S/V.fast.mokuro", "Kingdom/a.mokuro", "History/h.mokuro"] {
+    let written = hour_ago.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let raw = rusqlite::Connection::open(env.storage.join("mokuro.db")).unwrap();
+    for rel in CORRUPT {
         let file = std::fs::File::options().write(true).open(env.lib(rel));
         file.unwrap().set_modified(hour_ago).unwrap();
+        let row = bunko_db::OcrSidecar {
+            sidecar_path: rel.into(),
+            ..Default::default()
+        };
+        env.services.db.record_ocr_sidecar(&row).unwrap();
+        let set = "UPDATE ocr_sidecars SET written_at = datetime(?, 'unixepoch') \
+                   WHERE sidecar_path = ?";
+        raw.execute(set, (written.as_secs() as i64, rel)).unwrap();
     }
 }
+
+const CORRUPT: [&str; 3] = ["S/V.fast.mokuro", "Kingdom/a.mokuro", "History/h.mokuro"];
 
 /// Every background pass over the library, as the server runs them.
 async fn background_passes(env: &Env) {
@@ -510,6 +523,9 @@ async fn background_passes(env: &Env) {
         bunko_server::thumbs::remove_corrupt_sidecars(&library, Some(&env.services.db), &locks),
         0
     );
+    for rel in CORRUPT {
+        env.services.db.forget_ocr_sidecar(rel).unwrap();
+    }
     // Covers and `.nocover` markers.
     let candidates = bunko_server::thumbs::thumbnail_candidates(&library);
     assert_eq!(candidates, [library.join("Free/F.cbz")], "{candidates:?}");
@@ -796,7 +812,11 @@ async fn a_frozen_group_is_left_exactly_as_it_is() {
         let locks: bunko_server::ocr::types::PathLocks =
             Arc::new(bunko_library::service::NoPathLocks);
         assert_eq!(
-            bunko_server::thumbs::remove_corrupt_sidecars(&env.lib(""), None, &locks),
+            bunko_server::thumbs::remove_corrupt_sidecars(
+                &env.library(),
+                Some(&env.services.db),
+                &locks
+            ),
             2
         );
         assert!(env.lib("S/V.fast.mokuro").symlink_metadata().is_err());

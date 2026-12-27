@@ -374,6 +374,182 @@ pub fn count_matched_pages(page_paths: &[Option<String>], file_paths: &[String])
     matched
 }
 
+/// What a list of the pages that a damaged `.mokuro` names is worth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Named {
+    /// These are all its pages.
+    All,
+    /// It may name more.
+    #[default]
+    Some,
+    /// It may name more, and some of these names may be wrong.
+    Doubtful,
+}
+
+/// How many pages of a damaged `.mokuro` have no image in the archive: of those it still
+/// `names`, and of `lost` more whose names cannot be read.
+///
+/// As [`count_matched_pages`], but each image is one page's only. A page has the image of
+/// its whole path, else a free one of its stem from its own folder. One from another folder
+/// can be its own only when its folder may have got another name: the archive does not have
+/// it, and either these are all names, or the archive has no named folder at all, or it is
+/// the folder around the chapters on both sides. The other images are of pages nobody
+/// knows. When fewer than half of the pages have one, and none from its own folder, the pages
+/// must have got other names; then, and when names may be wrong, each of those may be the
+/// page of one. Each may also be that of a lost name.
+///
+/// When the archive has no named folder at all, the ones around everything may have got other
+/// names: the pages are counted without them too, and the larger number is the answer.
+pub fn count_missing_pages(
+    names: &[String],
+    lost: usize,
+    file_paths: &[String],
+    named: Named,
+) -> u64 {
+    // Folders around everything, at most this many.
+    const AROUND: usize = 3;
+    let all = |paths: &[String]| paths.iter().map(|p| normalize_page_path(p)).collect();
+    let (names, images): (Vec<String>, Vec<String>) = (all(names), all(file_paths));
+    let missing = missing_among(&names, lost, &images, named);
+    let folders = |paths: &[String]| -> HashSet<String> {
+        let folders = paths.iter().map(|p| without_padding(folder(p)));
+        folders.collect()
+    };
+    let fits = |names: &[String], images: &[String]| {
+        let images = folders(images);
+        folders(names)
+            .iter()
+            .any(|home| images.iter().any(|f| same_folder(f, home)))
+    };
+    if fits(&names, &images) {
+        return missing;
+    }
+    let without = |paths: &[String]| -> Vec<Vec<String>> {
+        let mut all = vec![paths.to_vec()];
+        while all.len() <= AROUND
+            && let Some(paths) = without_first_folder(&all[all.len() - 1])
+        {
+            all.push(paths);
+        }
+        all
+    };
+    let (names, images) = (without(&names), without(&images));
+    // The fewest folders first.
+    let mut ways: Vec<(usize, usize)> = (0..names.len())
+        .flat_map(|n| (0..images.len()).map(move |i| (n, i)))
+        .collect();
+    ways.sort_by_key(|(n, i)| n + i);
+    let way = ways.iter().find(|(n, i)| fits(&names[*n], &images[*i]));
+    let without = way.map_or(0, |(n, i)| {
+        missing_among(&names[*n], lost, &images[*i], named)
+    });
+    missing.max(without)
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Whether the folders are one, though one may have more folders above it than the other.
+fn same_folder(a: &str, b: &str) -> bool {
+    let ends = |a: &str, b: &str| a.strip_suffix(b).is_some_and(|above| above.ends_with('/'));
+    a == b || ends(a, b) || ends(b, a)
+}
+
+/// `paths` without the folder that all of them are in, `None` when there is none.
+fn without_first_folder(paths: &[String]) -> Option<Vec<String>> {
+    let (first, _) = paths.first()?.split_once('/')?;
+    let rest = |p: &String| Some(p.strip_prefix(first)?.strip_prefix('/')?.to_owned());
+    paths.iter().map(rest).collect()
+}
+
+/// [`count_missing_pages`] with the folders as they are; the paths are normalized.
+fn missing_among(names: &[String], lost: usize, images: &[String], named: Named) -> u64 {
+    let same = same_folder;
+    let above = |a: &str, b: &str| {
+        a != b && (a.is_empty() || b.strip_prefix(a).is_some_and(|b| b.starts_with('/')))
+    };
+    let mut images = images.to_vec();
+    images.sort_unstable();
+    images.dedup();
+    let mut names = names.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    let pages = names.len();
+    let by_name: HashSet<String> = names.iter().cloned().collect();
+    let by_path: HashSet<String> = images.iter().cloned().collect();
+    let unpadded = |paths: &[String]| paths.iter().map(|p| without_padding(p)).collect();
+    let (all_images, all_names): (Vec<String>, Vec<String>) = (unpadded(&images), unpadded(&names));
+    images.retain(|image| !by_name.contains(image));
+    names.retain(|name| !by_path.contains(name));
+    let (images, names): (Vec<String>, Vec<String>) = (unpadded(&images), unpadded(&names));
+
+    // The folders of the images that are free, by stem.
+    let mut free: HashMap<&str, Vec<&str>> = HashMap::new();
+    for image in &images {
+        let of_stem = free.entry(page_stem(image)).or_default();
+        of_stem.push(folder(image));
+    }
+    let mut left = images.len();
+    let mut take = |name: &str, own: &dyn Fn(&str) -> bool| {
+        let of_stem = free.get_mut(page_stem(name));
+        let found = of_stem.and_then(|of| Some(of.swap_remove(of.iter().position(|f| own(f))?)));
+        left -= usize::from(found.is_some());
+        found.is_some()
+    };
+    let mut lack: Vec<&String> = names.iter().collect();
+    lack.retain(|name| !take(name, &|f| same(f, folder(name))));
+    let placed = pages - lack.len();
+
+    let folders: HashSet<&str> = all_images.iter().map(|p| folder(p)).collect();
+    let homes: HashSet<&str> = all_names.iter().map(|p| folder(p)).collect();
+    // The one folder that all others are in.
+    let around = |f: &str, all: &HashSet<&str>| {
+        all.len() > 1 && all.iter().all(|other| *other == f || above(f, other))
+    };
+    let there: HashSet<&str> = homes
+        .iter()
+        .filter(|home| folders.iter().any(|f| same(f, home)))
+        .copied()
+        .collect();
+    let any = named == Named::All || there.is_empty();
+    lack.retain(|name| {
+        let home = folder(name);
+        let outer = |f: &str| {
+            around(home, &homes) && around(f, &folders) && !homes.iter().any(|h| same(f, h))
+        };
+        there.contains(home) || !take(name, &|f| any || outer(f))
+    });
+
+    // One page found in its own folder says that they kept their names.
+    let few = (pages - lack.len()) * 2 < pages;
+    let renamed = named == Named::Doubtful || (few && placed == 0);
+    let (mut missing, mut lost) = (lack.len(), lost);
+    if named == Named::Doubtful {
+        lost = 0;
+    }
+    if renamed {
+        missing = lack.len().saturating_sub(left);
+        left = left.saturating_sub(lack.len());
+    }
+    (missing + lost.saturating_sub(left)) as u64
+}
+
+/// `path` with no zeros before its numbers: `1.jpg` for `001.jpg`.
+fn without_padding(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut in_number = false;
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        let digit_next = chars.peek().is_some_and(char::is_ascii_digit);
+        if c != '0' || in_number || !digit_next {
+            out.push(c);
+            in_number = c.is_ascii_digit();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +580,186 @@ mod tests {
         ];
         let files = vec!["a/p1.png".to_owned(), "a/p2.webp".to_owned()];
         assert_eq!(count_matched_pages(&pages, &files), 2);
+    }
+
+    /// Pages with other names in the archive are not missing when every one can be there. Nor
+    /// is one when an image with its stem is left that can be its own, or when its name may
+    /// be wrong and any is left.
+    #[test]
+    fn missing_pages() {
+        let names = |all: &str| all.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        use Named::*;
+        let two = "a/1.png a/2.png b/1.png b/2.png";
+        let mut wrong = Vec::new();
+        let chapters = "v/a/1.png v/a/2.png v/b/1.png v/b/2.png v/c/1.png v/c/2.png";
+        for (pages, images, named, missing) in [
+            ("1.png 2.png 3.png", "x/1.PNG 1.png 2.webp", All, 1),
+            ("1.png 2.png 3.png", "x/1.PNG 1.png 2.webp", Some, 1),
+            ("1.png 2.png 3.png", "1.png", Some, 2),
+            ("1.png 2.png 3.png", "a.png b.png c.png", All, 0),
+            ("1.png 2.png 3.png", "a.png b.png c.png", Some, 0),
+            ("1.png 2.png 3.png", "a.png b.png c.png d.png", All, 0),
+            ("1.png 2.png 3.png", "a.png b.png c.png d.png", Some, 0),
+            ("1.png 2.png 3.png", "a.png b.png", Some, 1),
+            ("1.png 2.png 3.png", "1.png 2.png c.png d.png", Some, 1),
+            // Cut off in the second chapter, with one folder more in the archive.
+            ("a/1.png a/2.png b/1.png", chapters, Some, 0),
+            ("a/1.png a/2.png b/3.png", chapters, Some, 1),
+            (two, "v/a/1.png v/a/2.png v/b/1.png v/b/2.png", All, 0),
+            (two, "v/a/1.png v/a/2.png v/b/1.png", All, 1),
+            // An image is one page's, and a chapter that is there has its own.
+            (two, "b/1.png b/2.png", All, 2),
+            (two, "b/1.png b/2.png", Some, 2),
+            (two, "a/2.png b/1.png b/2.png", All, 1),
+            (two, "v/a/2.png v/b/1.png v/b/2.png", Some, 1),
+            (two, "a/2.webp b/1.webp b/2.webp c/1.webp c/2.webp", Some, 1),
+            (two, "a/1.png a/2.png b/1.png c/1.png c/2.png", Some, 1),
+            (
+                "v/a/1.png v/a/2.png v/b/1.png",
+                "a/2.png b/1.png b/2.png",
+                Some,
+                1,
+            ),
+            ("1.png 2.png 3.png", "x/1.png x/2.png", Some, 1),
+            // The first chapter is not in the archive: the later ones have pages of their own.
+            (
+                "a/1.png a/2.png b/1.png",
+                "b/1.png b/2.png c/1.png c/2.png",
+                Some,
+                2,
+            ),
+            (
+                "a/1.png a/2.png b/1.png b/2.png c/1.png",
+                "b/1.webp b/2.webp c/1.webp c/2.webp c/3.webp d/1.webp d/2.webp",
+                Some,
+                2,
+            ),
+            // Nor are the pages around the chapters.
+            (
+                "1.png 2.png x/1.png",
+                "x/1.png x/2.png y/1.png y/2.png",
+                Some,
+                2,
+            ),
+            // One folder more, or less, around pages and a chapter with the same names.
+            (
+                "1.png 2.png x/1.png",
+                "v/1.png v/2.png v/x/1.png v/x/2.png",
+                Some,
+                0,
+            ),
+            (
+                "v/1.png v/2.png v/x/1.png",
+                "1.png 2.png x/1.png x/2.png",
+                Some,
+                0,
+            ),
+            (
+                "1.png 2.png x/1.png x/2.png",
+                "v/1.png v/x/1.png v/x/2.png",
+                All,
+                1,
+            ),
+            (
+                "1.png 2.png x/1.png x/2.png",
+                "x/1.png x/2.png y/1.png y/2.png y/z/1.png",
+                Some,
+                2,
+            ),
+            (
+                "1.png 2.png x/1.png",
+                "x/1.png x/2.png x/3.png x/y/1.png x/y/2.png",
+                Some,
+                2,
+            ),
+            // Another folder around them, and one of the pages is not there.
+            (
+                "1.png 2.png 3.png",
+                "v/1.png v/2.png v/4.png v/5.png",
+                Some,
+                1,
+            ),
+            (
+                "v/1.png v/2.png v/3.png",
+                "1.png 2.png 4.png 5.png",
+                Some,
+                1,
+            ),
+            (
+                "v/1.png v/2.png v/3.png",
+                "w/1.png w/2.png w/4.png",
+                Some,
+                1,
+            ),
+            // Another folder around the chapters, and a page or a whole chapter is not there.
+            (
+                "v/a/1.png v/a/2.png v/b/1.png",
+                "w/a/1.png w/b/1.png w/b/2.png",
+                Some,
+                1,
+            ),
+            (
+                "v/a/1.png v/a/2.png v/b/1.png v/b/2.png",
+                "w/a/1.png w/b/1.png w/b/2.png w/b/3.png w/c/1.png w/c/2.png",
+                All,
+                1,
+            ),
+            (
+                "v/a/1.png v/a/2.png v/b/1.png v/b/2.png v/c/1.png",
+                "w/a/1.png w/a/2.png w/c/1.png w/c/2.png w/d/1.png w/d/2.png",
+                Some,
+                2,
+            ),
+            (
+                "v/a/1.png v/a/2.png v/b/1.png",
+                "w/a/1.png w/a/2.png w/b/1.png w/b/2.png",
+                Some,
+                0,
+            ),
+            ("1.png 2.png", "w/1.png w/x/1.png w/x/2.png", All, 1),
+            // Other pages of the archive are not those that it lacks: some kept their names.
+            (
+                "1.png 2.png 3.png 4.png 5.png",
+                "1.png 2.png 6.png 7.png 8.png",
+                All,
+                3,
+            ),
+            // Zeros before the number.
+            ("1.png 2.png 10.png", "001.jpg 002.jpg 010.jpg", Some, 0),
+            ("1.png 2.png 10.png", "001.jpg 010.jpg", Some, 1),
+            ("c1/1.png c2/1.png", "c01/1.png c02/2.png", All, 1),
+            ("1.png 01.png", "1.png", Some, 1),
+            // "3.png" may be "c.png"; two of three cannot be one image.
+            ("1.png 2.png 3.png", "1.png 2.png c.png", Doubtful, 0),
+            ("1.png 2.png 3.png", "1.png c.png", Doubtful, 1),
+            ("1.png 2.png 3.png", "1.png", Doubtful, 2),
+        ] {
+            let found = count_missing_pages(&names(pages), 0, &names(images), named);
+            if found != missing {
+                wrong.push(format!(
+                    "{pages} | {images} | {named:?}: {found}, not {missing}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(count_missing_pages(&[], 0, &names("a.png"), Some), 0);
+    }
+
+    /// Pages whose names cannot be read are missing when there are too few images for them.
+    #[test]
+    fn missing_pages_without_names() {
+        let names = |all: &str| all.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        use Named::*;
+        for (pages, lost, images, named, missing) in [
+            ("1.png", 2, "1.png a.png b.png", Some, 0),
+            ("1.png", 2, "1.png a.png", Some, 1),
+            ("1.png 2.png", 2, "1.png a.png", Some, 2),
+            ("1.png 2.png", 2, "a.png b.png c.png", Some, 1),
+            ("1.png", 2, "1.png", Doubtful, 0),
+        ] {
+            let found = count_missing_pages(&names(pages), lost, &names(images), named);
+            assert_eq!(found, missing, "{pages} {lost} | {images}");
+        }
+        assert_eq!(count_missing_pages(&[], 3, &names("a.png"), Some), 2);
     }
 }

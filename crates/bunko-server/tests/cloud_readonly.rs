@@ -2761,6 +2761,61 @@ fn replacing_a_file_in_a_folder_that_refuses_backs_off_while_suspect() {
     assert_eq!(p.cloud_bytes("Series/Vol 1.mokuro"), LEGACY.as_bytes());
 }
 
+/// While many removals are held back, the storage status says what Bunko does by itself and
+/// what to do about files that should not be gone; for the library folder itself too.
+#[test]
+fn held_back_removals_are_among_the_storage_problems() {
+    let (fake, _lib) = fake_library();
+    for i in 0..10 {
+        fake.reader_put(&format!("{ROOT}/Other/f{i}.jpg"), b"x");
+    }
+    let p = Played::start(
+        fake,
+        |c| {
+            c.lease = false;
+            c.suspect_min_removals = 3;
+        },
+        vec![primary()],
+        false,
+    );
+    let suspect = |root: bool| {
+        eventually_sync("suspect", || {
+            use bunko_remote::EngineState::Suspect;
+            matches!(p.remote.engine_state(), Suspect { root_changed, .. } if root_changed == root)
+        });
+        let problems =
+            bunko_server::storage::storage_problems(&p.handle, &p.handle.health(), 0, None);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0]["kind"], "storage-conflict");
+        let word = |key: &str| problems[0][key].as_str().unwrap().to_string();
+        (word("text"), word("hint"))
+    };
+    for i in 0..10 {
+        p.fake.reader_delete(&format!("{ROOT}/Other/f{i}.jpg"));
+    }
+    p.remote.feed().poll_now();
+    let files = suspect(false);
+    assert_eq!(
+        files.0,
+        "Many files disappeared from the cloud folder at once: Bunko holds those removals"
+    );
+    assert_eq!(
+        files.1,
+        "Bunko lists the folder again every 10 minutes. When two lists in a row miss the same files, it takes them out of the library by itself. If they should not be gone, put them back before that, for example from the provider's trash."
+    );
+    p.fake.reader_rename(ROOT, "elsewhere");
+    p.remote.feed().poll_now();
+    let root = suspect(true);
+    assert_eq!(
+        root.0,
+        "The cloud folder was removed, renamed or moved: Bunko holds the removal of its files"
+    );
+    assert_eq!(
+        root.1,
+        "Put it back in its place, under its old name. Bunko looks every 10 minutes and then goes on by itself; until then it removes nothing."
+    );
+}
+
 /// A result whose name the provider refuses (new OCR beside an EDITED main of a volume with
 /// a `?`, on a provider that takes no new `?`) fails the same way: a record and a growing
 /// back-off, not a run with every scan. The conflicts name it once.
