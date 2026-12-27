@@ -948,7 +948,8 @@ impl Engine {
             let p = next
                 .unwrap_or_else(|_| panic!("only {out:?}"))
                 .expect("alive");
-            out.push(p.strip_prefix("/library").unwrap().display().to_string());
+            let rel = p.strip_prefix("/library").unwrap();
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
         out
     }
