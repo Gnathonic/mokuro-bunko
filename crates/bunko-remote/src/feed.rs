@@ -2099,10 +2099,12 @@ impl<B: Backend> Engine<B> {
             };
         let changed = !moved.is_empty() || !missing.is_empty();
         if changed && !vacated && !self.confirmed {
-            // A root removed, renamed or moved (D19): wait for the admin, or for
-            // the root to be back where it was.
+            // A root removed, renamed or moved (D19): wait for the root to be back
+            // where it was (or for [`FeedHandle::confirm_suspect`]).
             if !self.root_suspect {
-                tracing::warn!("feed: the library root changed; holding until confirmed");
+                tracing::warn!(
+                    "feed: the library folder was removed, renamed or moved; nothing is removed until it is back"
+                );
             }
             self.suspect = true;
             self.root_suspect = true;

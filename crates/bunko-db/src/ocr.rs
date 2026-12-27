@@ -121,6 +121,21 @@ impl Database {
         })
     }
 
+    /// When the row of this sidecar path was written (Unix seconds), `None` without one.
+    pub fn ocr_sidecar_written_at(&self, sidecar_path: &str) -> Result<Option<i64>> {
+        let path = sidecar_path.trim_matches('/');
+        self.read(|conn| {
+            let at: Option<Option<i64>> = conn
+                .prepare_cached(
+                    "SELECT CAST(strftime('%s', written_at) AS INTEGER) FROM ocr_sidecars \
+                     WHERE sidecar_path = ?",
+                )?
+                .query_row([path], |r| r.get(0))
+                .optional()?;
+            Ok(at.flatten())
+        })
+    }
+
     /// Every row, oldest write first.
     pub fn list_ocr_sidecars(&self) -> Result<Vec<OcrSidecar>> {
         self.read(|conn| {
@@ -295,6 +310,10 @@ mod tests {
         assert_eq!(got.detector.as_deref(), Some("ctd"));
         assert_eq!(got.archive_mtime_ns, Some(1_700_000_000_123_456_789));
         assert_eq!(got.written_at.len(), 19);
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+        let written = db.ocr_sidecar_written_at("/S/V1.mokuro").unwrap().unwrap();
+        assert!((now - 60..=now).contains(&written), "{written}");
+        assert_eq!(db.ocr_sidecar_written_at("S/V2.mokuro").unwrap(), None);
         assert_eq!(db.list_ocr_sidecars().unwrap().len(), 3);
         assert_eq!(
             db.ocr_sidecar_producers().unwrap()[0],
