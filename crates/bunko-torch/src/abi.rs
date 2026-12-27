@@ -368,7 +368,12 @@ pub struct PackManifest {
 /// libraries by name on the first convolution, and without them it ends the process.
 /// beta.2's pack carries them, so a beta.2 build refuses beta.1's packs (every variant:
 /// the floor is per release) and installs its own.
-pub const OLDEST_PACK_RELEASE: &str = "0.8.0-beta.2";
+///
+/// 0.8.0-beta.4 moves it again: the packs before it leave a tensor object behind for each
+/// weight at every engine load and, on AMD cards, a runtime record for each copy, and their
+/// Vulkan pack keeps the graphics memory of models it has freed. Those fixes are inside the
+/// packs, so every machine takes beta.4's once.
+pub const OLDEST_PACK_RELEASE: &str = "0.8.0-beta.4";
 
 /// Whether a build of mokuro-bunko `release` opens a pack built by `pack_version`: a
 /// release from [`OLDEST_PACK_RELEASE`] up to `release` itself (never a later one: an
@@ -1126,16 +1131,24 @@ mod tests {
 
     /// O3: packs are tied to the release. 0.8 refuses every 0.7.x pack; the floor first
     /// moved to 0.8.0-beta.1 (L11), then to 0.8.0-beta.2, whose NVIDIA pack carries the
-    /// cuDNN libraries beta.1's lacks.
+    /// cuDNN libraries beta.1's lacks, then to 0.8.0-beta.4, whose packs stop the memory
+    /// growth of engine loads and copies.
     #[test]
-    fn the_floor_is_0_8_0_beta_2() {
-        assert_eq!(OLDEST_PACK_RELEASE, "0.8.0-beta.2");
-        for release in ["0.8.0-beta.2", "0.8.0"] {
-            for old in ["0.7.4", "0.7.12", "0.8.0-beta.1", "v0.8.0-beta.1"] {
+    fn the_floor_is_0_8_0_beta_4() {
+        assert_eq!(OLDEST_PACK_RELEASE, "0.8.0-beta.4");
+        for release in ["0.8.0-beta.4", "0.8.0"] {
+            for old in [
+                "0.7.4",
+                "0.7.12",
+                "0.8.0-beta.1",
+                "0.8.0-beta.2",
+                "0.8.0-beta.3",
+                "v0.8.0-beta.3",
+            ] {
                 assert!(!release_opens_pack(old, release), "{old} in {release}");
             }
-            assert!(release_opens_pack("0.8.0-beta.2", release), "{release}");
-            assert!(release_opens_pack("v0.8.0-beta.2", release), "{release}");
+            assert!(release_opens_pack("0.8.0-beta.4", release), "{release}");
+            assert!(release_opens_pack("v0.8.0-beta.4", release), "{release}");
             assert!(
                 release_opens_pack("", release),
                 "a development pack in {release}"
@@ -1143,18 +1156,18 @@ mod tests {
         }
         assert!(release_opens_pack("0.8.0", "0.8.0"));
         assert!(release_opens_pack("v0.8.0", "0.8.0"));
-        // Never a later release's pack: a 0.8.0-beta.2 build refuses 0.8.0's.
-        assert!(!release_opens_pack("0.8.0", "0.8.0-beta.2"));
-        assert!(!release_opens_pack("v0.8.0", "0.8.0-beta.2"));
+        // Never a later release's pack: a 0.8.0-beta.4 build refuses 0.8.0's.
+        assert!(!release_opens_pack("0.8.0", "0.8.0-beta.4"));
+        assert!(!release_opens_pack("v0.8.0", "0.8.0-beta.4"));
         assert!(release_opens_pack("0.8.0", "0.8.1"));
         assert!(!release_opens_pack("0.8.1", "0.8.0"));
         let e = PackError::Release {
-            found: "0.8.0-beta.1".into(),
+            found: "0.8.0-beta.3".into(),
             wanted: "0.8.0".into(),
         }
         .to_string();
         assert!(
-            e.contains("opens the packs of 0.8.0-beta.2 to 0.8.0") && e.contains("install-ocr"),
+            e.contains("opens the packs of 0.8.0-beta.4 to 0.8.0") && e.contains("install-ocr"),
             "{e}"
         );
     }

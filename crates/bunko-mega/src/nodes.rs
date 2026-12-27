@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::client::Client;
-use crate::crypto::{Fingerprint, NodeAttributes, NodeKey};
+use crate::crypto::{Fields, Fingerprint, NodeAttributes, NodeKey};
 use crate::error::{Error, ErrorCode, Result};
 use crate::protocol::{FileNode, NodeKind, Request};
 
@@ -33,8 +33,8 @@ pub struct Node {
     pub fingerprint: Option<Fingerprint>,
     /// An attribute `t` some clients write.
     pub modified_at: Option<i64>,
-    /// Attribute fields other than `n`, `c`, `t`, kept for renames.
-    pub extra: Option<Box<serde_json::Map<String, serde_json::Value>>>,
+    /// Attribute fields the ones above do not hold as they were written, kept for renames.
+    pub extra: Option<Box<Fields>>,
 }
 
 impl Node {
@@ -44,35 +44,42 @@ impl Node {
         key: NodeKey,
         attrs: NodeAttributes,
     ) -> Node {
-        let fingerprint = attrs.fingerprint();
-        Node {
+        let mut node = Node {
             handle: f.handle.clone(),
             parent,
             kind: f.kind,
             owner: f.user.clone(),
-            name: attrs.name,
+            name: String::new(),
             size: f.size.unwrap_or(0),
             ts: f.ts,
             key,
-            fingerprint,
-            modified_at: attrs.modified_at,
-            extra: (!attrs.other.is_empty()).then(|| Box::new(attrs.other)),
-        }
+            fingerprint: None,
+            modified_at: None,
+            extra: None,
+        };
+        node.set_attributes(attrs);
+        node
     }
 
     /// The attribute block this node carries (for a rename: change `name`, encrypt).
     pub fn attributes(&self) -> NodeAttributes {
-        NodeAttributes {
-            name: self.name.clone(),
-            fingerprint: self.fingerprint.map(|f| f.serialize()),
-            modified_at: self.modified_at,
-            other: self.extra.as_deref().cloned().unwrap_or_default(),
-        }
+        let mut a = NodeAttributes::from(self.extra.as_deref().cloned().unwrap_or_default());
+        a.name = self.name.clone();
+        a.fingerprint = (a.fingerprint).or_else(|| self.fingerprint.map(|f| f.serialize()));
+        a.modified_at = self.modified_at;
+        a
     }
 
     /// Apply an `a`/`u` attribute update.
-    pub fn set_attributes(&mut self, attrs: NodeAttributes) {
-        self.fingerprint = attrs.fingerprint();
+    pub fn set_attributes(&mut self, mut attrs: NodeAttributes) {
+        let fingerprint = attrs.fingerprint();
+        // A `c` this crate would write otherwise, or cannot read, stays as it is.
+        if let Some(c) = attrs.fingerprint.take()
+            && fingerprint.is_none_or(|f| f.serialize() != c)
+        {
+            attrs.other.insert("c".into(), c.into());
+        }
+        self.fingerprint = fingerprint;
         self.modified_at = attrs.modified_at;
         self.name = attrs.name;
         self.extra = (!attrs.other.is_empty()).then(|| Box::new(attrs.other));
@@ -224,6 +231,7 @@ impl<'de> Visitor<'de> for NodesSeed<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::io::Write;
 
     fn snap(body: &str) -> Snapshot {
@@ -247,6 +255,50 @@ mod tests {
         let mut again = 0;
         s.scan(&mut |_| again += 1).unwrap();
         assert_eq!(again, 2);
+    }
+
+    /// What a node's attributes become when it is read and only its name is changed.
+    #[test]
+    fn a_node_carries_its_attributes_as_they_were_written() {
+        use serde_json::json;
+        let f: FileNode = serde_json::from_value(json!(
+            {"h": "FILE0001", "t": 0, "p": "FOLDER01", "a": "", "ts": 1, "u": "u", "s": 1}
+        ))
+        .unwrap();
+        let known = Fingerprint {
+            checksum: [1; 16],
+            modified_at: 1_700_000_000,
+        }
+        .serialize();
+        // The same time in one more byte than it needs.
+        let mut long = crate::crypto::unb64(&known).unwrap();
+        long[16] += 1;
+        long.push(0);
+        let long = crate::crypto::b64(&long);
+        for (c, read) in [
+            (json!(known), true),
+            (json!(long), true),
+            (json!("AAAA"), false),
+            (json!(5), false),
+        ] {
+            let Value::Object(mut fields) =
+                json!({"n": "a.cbz", "c": c, "t": "tag", "des": "note"})
+            else {
+                panic!()
+            };
+            let key = NodeKey::Folder { aes: [0; 16] };
+            let node = Node::new(&f, None, key, fields.clone().into());
+            assert_eq!(node.name, "a.cbz");
+            assert_eq!(node.mtime(), read.then_some(1_700_000_000), "{c}");
+            let mut attrs = node.attributes();
+            attrs.name = "b.cbz".into();
+            fields.insert("n".into(), json!("b.cbz"));
+            assert_eq!(
+                serde_json::to_value(&attrs).unwrap(),
+                Value::Object(fields),
+                "{c}"
+            );
+        }
     }
 
     #[test]

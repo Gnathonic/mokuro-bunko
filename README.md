@@ -234,7 +234,7 @@ mokuro-bunko library disconnect     # leaves every file in the folder where it i
 - The setup wizard and the admin panel's Library overview take the path. **Browse…** lists folders only in a browser on the server's own machine; anywhere else, type the path as the server sees it.
 - From a browser on another computer, only a folder at or under `storage.library.folder_roots` (set in `config.yaml` or `MOKURO_LIBRARY_FOLDER_ROOTS`, none by default) can be chosen. System folders, Bunko's own folders and a folder holding them are refused for everyone ([Which folders](docs/configuration.md#which-folders)).
 - Switching to another folder (or back to This computer) is a different library: the old folder stays as it is.
-- Bunko's removals go to a hidden `.mokuro-bunko-trash` folder inside the library, kept 30 days, which the reader does not list.
+- What somebody else put there, and any whole folder, goes to a hidden `.mokuro-bunko-trash` folder inside the library when it is deleted through Bunko. The reader does not list it, and Bunko deletes it after 30 days. A single file that Bunko itself wrote, a volume uploaded through Bunko too, is deleted at once.
 - In Docker, mount the folder and point Bunko at the mount (Bunko never changes the folder's owner, so set `PUID`/`PGID` to its owner):
 
   ```yaml

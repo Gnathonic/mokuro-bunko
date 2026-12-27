@@ -119,5 +119,8 @@ tempfile.workspace = true
 bunko-dav.workspace = true
 # processor-fake's test volume
 zip.workspace = true
+# misc_cli's backend pack archive (the versions bunko-update reads it with)
+tar = "0.4"
+zstd = "0.14"
 assert_cmd = "2"
 predicates = "3"

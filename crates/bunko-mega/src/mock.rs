@@ -194,6 +194,10 @@ fn node_json(h: &str, n: &MNode) -> Value {
     v
 }
 
+fn fields(key: &NodeKey, n: &MNode) -> serde_json::Map<String, Value> {
+    crypto::decrypt_json(key.aes(), unb64(&n.attr).expect("b64")).expect("attrs")
+}
+
 impl St {
     /// The next node's `ts`: the wall clock (the client ages the lease marker by the
     /// `Date` header), a second past the last stamp at least. `ts` is in seconds, so
@@ -1092,13 +1096,19 @@ impl MockMega {
     }
 
     pub fn rename(&self, h: &str, name: &str) {
+        self.set_attribute(h, "n", json!(name));
+    }
+
+    /// Set one field of the node's attributes (`t`, say) to any JSON value, as another
+    /// client writes it; the other fields stay as they are.
+    pub fn set_attribute(&self, h: &str, field: &str, value: Value) {
         {
             let mut st = self.lock();
             let n = st.nodes.get(h).expect("node").clone();
             let key = st.unwrap(&n);
-            let mut attrs = NodeAttributes::decrypt_b64(key.aes(), &n.attr).expect("attrs");
-            attrs.name = name.into();
-            let at = b64(&attrs.encrypt(key.aes()).expect("attrs"));
+            let mut attrs = fields(&key, &n);
+            attrs.insert(field.into(), value);
+            let at = b64(&crypto::encrypt_json(key.aes(), &attrs).expect("attrs"));
             let ts = st.tick();
             st.nodes.get_mut(h).expect("node").attr = at.clone();
             st.log
@@ -1192,6 +1202,13 @@ impl MockMega {
                 (h.clone(), name, n.clone())
             })
             .collect()
+    }
+
+    /// Every attribute field of `h`, as stored.
+    pub fn attributes(&self, h: &str) -> Option<serde_json::Map<String, Value>> {
+        let st = self.lock();
+        let n = st.nodes.get(h)?;
+        Some(fields(&st.unwrap(n), n))
     }
 
     /// The decrypted name and parent of `h`.

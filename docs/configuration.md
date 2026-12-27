@@ -451,9 +451,13 @@ folders may be chosen depends on who chooses:
   With the CLI, disconnect the old library before changing providers.
 - **Disconnect** leaves every file in the folder where it is; only the marker says
   that this Bunko let it go.
-- **Removed files** go to the hidden `.mokuro-bunko-trash/` folder inside the
-  library, renamed to `*.bunko-trashed`, so no reader lists them. They are kept 30
-  days; until then they can be moved back by hand.
+- **Removed files.** A file that somebody else put in the folder goes to the hidden
+  `.mokuro-bunko-trash/` folder inside the library when it is deleted through Bunko. So
+  does a whole folder, with everything in it, and what a merge removes. The files there
+  are renamed to `*.bunko-trashed`, so no reader lists them, and they can be moved back
+  by hand. After 30 days Bunko deletes what lies there. A single file that Bunko itself
+  wrote does not go there but is deleted at once: an OCR file, a cover, and also a
+  volume uploaded through Bunko. A file that is replaced is overwritten.
 - **A missing folder** (an unplugged disk, a share that is down) makes the library
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a
@@ -465,9 +469,9 @@ folders may be chosen depends on who chooses:
   included, put any file into it, or disconnect the library.
 - **Names**: the library's paths are case-insensitive and case-preserving on every
   host, as on Windows. On Windows, Bunko cannot write a name Windows refuses
-  (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): that write shows as failed in
-  the Library overview, and is not retried. A folder made case-insensitive on its own (`chattr +F`) inside a
-  case-sensitive disk is not noticed.
+  (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): a new file or folder with such a
+  name is refused at once (400). A folder made case-insensitive on its own (`chattr +F`)
+  inside a case-sensitive disk is not noticed.
 - **Links**: symbolic links (and junctions on Windows) inside the library are not
   listed and never followed. Nothing Bunko reads, writes, moves, trashes or deletes
   goes through a linked folder, so a link cannot lead it outside the library; a
@@ -1190,8 +1194,8 @@ finish first.
 release (its `pack.json` says `bunko_version`; a pack built outside a release,
 without one, is accepted as a development pack). Release X's program opens the
 packs of the releases that build the same pack as X, from the oldest such
-release up to X itself (for 0.8.0, 0.8.0-beta.2 and later: the NVIDIA pack of
-0.8.0-beta.1 lacks cuDNN libraries its GPU models need, so no beta.1 pack loads); any other is refused with
+release up to X itself (for 0.8.0, 0.8.0-beta.4 and later: the packs of the
+earlier betas lack its memory fixes, so none of them loads); any other is refused with
 `the backend pack is from mokuro-bunko A, this is B, which opens the packs of O
 to B; run 'mokuro-bunko install-ocr' (with automatic updates on, an update
 installs it)`, and `doctor`, `/control/status` and
@@ -2409,7 +2413,8 @@ CUDA libraries are fetched from NVIDIA's own packages on PyPI (about 1.6 GB),
 each file pinned by sha256. `--from DIR` installs from downloaded files (air-gapped
 hosts); `--list` shows the detected hardware and the installed packs. 0.5.2's
 `--backend cuda|rocm|cpu|auto` still works; `--engines`/`--detector` are ignored.
-Unlike 0.5.2 it fails visibly (non-zero exit) when it cannot install.
+Unlike 0.5.2 it fails visibly (non-zero exit) when it cannot install. A server or
+processor that is running does not notice the new pack by itself: restart it.
 
 #### OCR files and logs
 

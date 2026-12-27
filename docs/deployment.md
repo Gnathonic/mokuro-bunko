@@ -36,6 +36,8 @@ Each release has four downloads (the table at the top of its notes links them):
 - **macOS, Apple silicon only**: full (OCR on the CPU),
   `mokuro-bunko-<version>-macos-arm64.dmg`.
 - **Intel Macs**: no build; use the Docker image.
+- **Android**: no download. The Android build in the source is an unsupported
+  experiment and is not maintained.
 
 **GPU prerequisites.** The backend pack brings libtorch and the GPU runtime
 (the CUDA libraries for NVIDIA, ROCm 7.1 for AMD). The host needs the GPU
@@ -143,9 +145,9 @@ mokuro-bunko install-ocr --variant cpu    # pick the pack yourself (auto, cpu, c
 The pack comes from the release of the same version, checked against the
 signed release manifest; the `cu130` pack's CUDA libraries (about 1.6 GB) are
 fetched from NVIDIA's own packages on PyPI, each pinned by sha256. Sizes on
-disk on Linux: `cpu` about 0.44 GB, `cu130` about 2.7 GB, `rocm7.1` about
+disk on Linux: `cpu` about 0.44 GB, `cu130` about 3.2 GB, `rocm7.1` about
 7.3 GB (less on Windows and macOS); while installing it also needs room for the
-download (about 4.7 GB in all for `cu130`, 10.5 GB for `rocm7.1`). `--from DIR`
+download (about 5.7 GB in all for `cu130`, 11 GB for `rocm7.1`). `--from DIR`
 installs on a host without internet from files downloaded elsewhere: this
 release's pack archive (or its parts), the NVIDIA wheels for `cu130`,
 optionally `release.json` and `release.json.sig` (without them only the pack's
@@ -357,7 +359,8 @@ guesses never locks setup). `mokuro-bunko setup` is a console wizard instead: it
 writes a fresh config file (storage, port, SSL, registration, access method,
 CORS; no OCR step) and can create the admin; it asks before overwriting an
 existing config file. `mokuro-bunko admin add-user NAME --role admin` adds an
-admin directly, also to an existing server (which then needs no setup page).
+admin directly, also to an existing server (which then needs no setup page; see
+[First Admin User](#first-admin-user) for who may join then).
 
 A container can be given its admin password when it is made, as the official
 database images take theirs: `MOKURO_ADMIN_PASSWORD` holds the password itself
@@ -1321,6 +1324,11 @@ hidden; a password given with `--password` would stay in the shell's history):
 ```bash
 mokuro-bunko admin add-user admin --role admin
 ```
+
+The first admin made this way finishes setup without the question who may join, and a config
+file that names no mode lets anyone sign up: set `registration.mode` first
+(`mokuro-bunko config set registration.mode disabled`), restart the server, then add the
+admin. The Docker images set the mode to `disabled` themselves.
 
 Every admin command works on the database of the library whose
 configuration it reads: pass the library's own `--config` (before `admin`)
