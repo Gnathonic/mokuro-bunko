@@ -678,7 +678,9 @@ async fn a_stall_inside_a_trial_loses_it_and_the_fake_sees_it() {
         ..Default::default()
     };
     let (seen, fake) = run_once(config, spec("nar-small", "auto-accuracy", &[]), false).await;
-    assert!(fake.worst_stall() >= pause, "{:?}", fake.worst_stall());
+    // A Windows clock has measured this pause as 699.99 ms.
+    let least = pause - Duration::from_millis(20);
+    assert!(fake.worst_stall() >= least, "{:?}", fake.worst_stall());
     let notes = placement_notes(&seen);
     assert_eq!(
         &notes[..2],
@@ -689,7 +691,7 @@ async fn a_stall_inside_a_trial_loses_it_and_the_fake_sees_it() {
         "{:#?}",
         seen.trials
     );
-    assert!(f(&seen.trials[0]["window_seconds"]) >= pause.as_secs_f64());
+    assert!(f(&seen.trials[0]["window_seconds"]) >= least.as_secs_f64());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
