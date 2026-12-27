@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.8.0-beta.4] - YYYY-MM-DD (date of publishing, to be filled in)
+## [0.8.0-beta.4] - 2026-12-27
 
 OCR no longer uses more and more memory while it works through a long queue, on a
 library server or on a processor. Setup now starts with sign-up closed. A library in
