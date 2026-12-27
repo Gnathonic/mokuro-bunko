@@ -17,7 +17,9 @@ use base64::engine::{DecodePaddingMode, general_purpose};
 use cipher::{
     BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::Sha512;
 
 use crate::error::{Error, Result};
@@ -205,34 +207,104 @@ impl NodeKey {
 }
 
 /// A node's attribute block: `MEGA{json}` NUL-padded, AES-CBC with a zero IV.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+///
+/// Any client may write any JSON value under any name: MEGA's apps keep a node's tags in
+/// `t`, as text, where others write a time. A field that is not of the type below stays
+/// in [`other`](Self::other) as it is, and a rename writes it back.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(from = "Fields")]
 pub struct NodeAttributes {
-    #[serde(rename = "n", default)]
+    /// `n`; empty when there is none.
     pub name: String,
     /// The encoded fingerprint (`c`).
-    #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
-    /// A last-modified time some clients write (`t`).
-    #[serde(rename = "t", default, skip_serializing_if = "Option::is_none")]
+    /// A last-modified time some clients write (`t`, when it is a whole number).
     pub modified_at: Option<i64>,
     /// Every other field, kept so a rename does not drop it.
-    #[serde(flatten)]
-    pub other: serde_json::Map<String, serde_json::Value>,
+    pub other: Fields,
+}
+
+/// Attribute fields by name.
+pub type Fields = serde_json::Map<String, serde_json::Value>;
+
+impl From<Fields> for NodeAttributes {
+    fn from(fields: Fields) -> Self {
+        use serde_json::Value;
+        let mut a = NodeAttributes::default();
+        for (field, value) in fields {
+            match (field.as_str(), value) {
+                ("n", Value::String(name)) => a.name = name,
+                ("c", Value::String(c)) => a.fingerprint = Some(c),
+                ("t", Value::Number(t)) if t.is_i64() => a.modified_at = t.as_i64(),
+                (_, value) => {
+                    a.other.insert(field, value);
+                }
+            }
+        }
+        a
+    }
+}
+
+impl Serialize for NodeAttributes {
+    /// Each name once: a typed field that is set goes before one of that name in `other`.
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let name = !self.name.is_empty() || !self.other.contains_key("n");
+        let mut m = s.serialize_map(None)?;
+        if name {
+            m.serialize_entry("n", &self.name)?;
+        }
+        if let Some(c) = &self.fingerprint {
+            m.serialize_entry("c", c)?;
+        }
+        if let Some(t) = self.modified_at {
+            m.serialize_entry("t", &t)?;
+        }
+        for (field, value) in &self.other {
+            let written = match field.as_str() {
+                "n" => name,
+                "c" => self.fingerprint.is_some(),
+                "t" => self.modified_at.is_some(),
+                _ => false,
+            };
+            if !written {
+                m.serialize_entry(field, value)?;
+            }
+        }
+        m.end()
+    }
+}
+
+/// The JSON inside an attribute block.
+pub(crate) fn decrypt_json<T: DeserializeOwned>(key: &[u8; 16], mut buffer: Vec<u8>) -> Result<T> {
+    check_blocks(&buffer)?;
+    let mut cbc = cbc::Decryptor::<Aes128>::new(key.into(), &Default::default());
+    for chunk in buffer.as_chunks_mut::<16>().0 {
+        cbc.decrypt_block_mut(aes::Block::from_mut_slice(chunk));
+    }
+    if !buffer.starts_with(b"MEGA") {
+        return Err(Error::Crypto("attributes do not start with MEGA".into()));
+    }
+    let len = buffer.iter().take_while(|b| **b != 0).count();
+    serde_json::from_slice(&buffer[4..len])
+        .map_err(|e| Error::Crypto(format!("attributes: {}", crate::error::json_err(&e))))
+}
+
+/// An attribute block holding `fields`.
+pub(crate) fn encrypt_json<T: Serialize>(key: &[u8; 16], fields: &T) -> Result<Vec<u8>> {
+    let mut buffer = b"MEGA".to_vec();
+    serde_json::to_writer(&mut buffer, fields)?;
+    let padding = (16 - buffer.len() % 16) % 16;
+    buffer.resize(buffer.len() + padding, 0);
+    let mut cbc = cbc::Encryptor::<Aes128>::new(key.into(), &Default::default());
+    for chunk in buffer.as_chunks_mut::<16>().0 {
+        cbc.encrypt_block_mut(aes::Block::from_mut_slice(chunk));
+    }
+    Ok(buffer)
 }
 
 impl NodeAttributes {
-    pub fn decrypt(key: &[u8; 16], mut buffer: Vec<u8>) -> Result<Self> {
-        check_blocks(&buffer)?;
-        let mut cbc = cbc::Decryptor::<Aes128>::new(key.into(), &Default::default());
-        for chunk in buffer.as_chunks_mut::<16>().0 {
-            cbc.decrypt_block_mut(aes::Block::from_mut_slice(chunk));
-        }
-        if !buffer.starts_with(b"MEGA") {
-            return Err(Error::Crypto("attributes do not start with MEGA".into()));
-        }
-        let len = buffer.iter().take_while(|b| **b != 0).count();
-        serde_json::from_slice(&buffer[4..len])
-            .map_err(|e| Error::Crypto(format!("attributes: {}", crate::error::json_err(&e))))
+    pub fn decrypt(key: &[u8; 16], buffer: Vec<u8>) -> Result<Self> {
+        decrypt_json(key, buffer)
     }
 
     /// Decrypt the base64 `a`/`at` field.
@@ -241,15 +313,7 @@ impl NodeAttributes {
     }
 
     pub fn encrypt(&self, key: &[u8; 16]) -> Result<Vec<u8>> {
-        let mut buffer = b"MEGA".to_vec();
-        serde_json::to_writer(&mut buffer, self)?;
-        let padding = (16 - buffer.len() % 16) % 16;
-        buffer.resize(buffer.len() + padding, 0);
-        let mut cbc = cbc::Encryptor::<Aes128>::new(key.into(), &Default::default());
-        for chunk in buffer.as_chunks_mut::<16>().0 {
-            cbc.encrypt_block_mut(aes::Block::from_mut_slice(chunk));
-        }
-        Ok(buffer)
+        encrypt_json(key, self)
     }
 
     pub fn fingerprint(&self) -> Option<Fingerprint> {
@@ -829,6 +893,66 @@ mod tests {
         let enc = a.encrypt(&key).unwrap();
         assert!(NodeAttributes::decrypt(&[6u8; 16], enc).is_err());
         assert!(NodeAttributes::decrypt(&key, vec![0u8; 15]).is_err());
+    }
+
+    /// The fields of `json` as [`NodeAttributes`] reads them, and as it writes them back.
+    fn read_and_write(json: serde_json::Value) -> (NodeAttributes, serde_json::Value) {
+        let key = [5u8; 16];
+        let block = encrypt_json(&key, &json).unwrap();
+        let a = NodeAttributes::decrypt(&key, block).unwrap();
+        let back = decrypt_json(&key, a.encrypt(&key).unwrap()).unwrap();
+        (a, back)
+    }
+
+    #[test]
+    fn a_number_t_is_a_time() {
+        let json = serde_json::json!({"n": "a.cbz", "t": 1_700_000_000});
+        let (a, back) = read_and_write(json.clone());
+        assert_eq!(a.modified_at, Some(1_700_000_000));
+        assert!(a.other.is_empty());
+        assert_eq!(back, json);
+    }
+
+    #[test]
+    fn any_other_t_is_kept_as_it_is() {
+        for t in [
+            serde_json::json!("to read,読了,\"x\""),
+            serde_json::json!(""),
+            serde_json::json!("1700000000"),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(1.5),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(["a", {"b": 1}]),
+        ] {
+            let json = serde_json::json!({"n": "a.cbz", "c": "AAAA", "t": t, "des": "note"});
+            let (a, back) = read_and_write(json.clone());
+            assert_eq!(a.name, "a.cbz");
+            assert_eq!(a.modified_at, None);
+            assert_eq!(back, json);
+        }
+    }
+
+    #[test]
+    fn a_name_or_fingerprint_of_another_type_is_kept_as_it_is() {
+        for odd in [
+            serde_json::json!(null),
+            serde_json::json!(7),
+            serde_json::json!({}),
+        ] {
+            let json = serde_json::json!({"n": odd, "c": odd, "fav": 1});
+            let (mut a, back) = read_and_write(json.clone());
+            assert_eq!((a.name.as_str(), a.fingerprint.as_deref()), ("", None));
+            assert_eq!(back, json);
+            // A name given to it takes the place of the odd one.
+            a.name = "b.cbz".into();
+            let json = serde_json::to_string(&a).unwrap();
+            assert_eq!(json.matches("\"n\"").count(), 1);
+            assert!(json.starts_with("{\"n\":\"b.cbz\""), "{json}");
+        }
+        let (a, back) = read_and_write(serde_json::json!({}));
+        assert_eq!(a, NodeAttributes::default());
+        assert_eq!(back, serde_json::json!({"n": ""}));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! not accept.
 #![cfg(feature = "mega")]
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bunko_cloudsim::CloudSim;
@@ -13,8 +15,14 @@ use bunko_remote::backend::{
     BErr, Backend, ChangeItem, ChangePage, Cursor, OpCtx, RNode, Unlisted, UploadSource,
     UploadTarget, read_to_vec,
 };
+use bunko_remote::feed::{CloudHooks, Feed, FeedConfig, FeedHandle, SubmissionResult};
+use bunko_remote::index::{Index, RelPath};
 use bunko_remote::mega::{MegaBackend, MegaConfig, SessionBlob};
+use bunko_store::WatchEvent;
+use parking_lot::Mutex;
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 
 struct Env {
     mock: MegaHandle,
@@ -772,4 +780,312 @@ async fn login_helper_produces_a_resumable_blob() {
     assert_eq!(format!("{blob:?}"), "SessionBlob(<redacted>)");
     let be = MegaBackend::resume(&blob, c).await.unwrap();
     assert_eq!(be.account().await.unwrap().label, "me@example.com");
+}
+
+// ---- attributes other clients write ---------------------------------------------
+
+fn removed_pids(items: &[ChangeItem]) -> Vec<&str> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            ChangeItem::Removed { pid } => Some(pid.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `pid` gets a text `t` (MEGA's apps keep a node's tags there): it stays listed with
+/// everything below it, by the feed, by a tree listed again and by a new session.
+async fn a_text_t_changes_no_listing(e: &Env, pid: &str) {
+    e.be.locate_roots("mokuro-reader").await.unwrap();
+    let mut c = e.be.start_cursor().await.unwrap();
+    let roots = std::slice::from_ref(&e.root);
+    let before = names(&all(&e.be, roots).await);
+
+    e.mock.set_attribute(pid, "t", json!("to read,finished"));
+    let items = drain(&e.be, &mut c).await;
+    assert_eq!(removed_pids(&items), [""; 0]);
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, ChangeItem::Upsert(n) if n.pid == pid)),
+        "{items:?}"
+    );
+    e.mock.push_packet(json!({"a": "zz-new", "n": "x"}));
+    let items = drain(&e.be, &mut c).await;
+    assert_eq!(removed_pids(&items), [""; 0]);
+    assert_eq!(names(&all(&e.be, roots).await), before);
+
+    let blob = SessionBlob::new(e.mock.session_blob());
+    let again = MegaBackend::resume(&blob, cfg(&e.mock, e.tmp.path()))
+        .await
+        .unwrap();
+    again.locate_roots("mokuro-reader").await.unwrap();
+    assert_eq!(names(&all(&again, roots).await), before);
+    assert!(again.stat(pid).await.unwrap().is_some());
+    let got = read_to_vec(again.read(&e.vol, None, None).await.unwrap()).await;
+    assert_eq!(got.unwrap().len(), 300_007);
+}
+
+#[tokio::test]
+async fn a_file_with_a_text_t_is_listed_like_any_other() {
+    let e = env().await;
+    a_text_t_changes_no_listing(&e, &e.vol).await;
+}
+
+#[tokio::test]
+async fn a_folder_with_a_text_t_is_listed_like_any_other() {
+    let e = env().await;
+    a_text_t_changes_no_listing(&e, &e.series).await;
+}
+
+#[tokio::test]
+async fn a_library_folder_with_a_text_t_is_found() {
+    let e = env().await;
+    e.mock.set_attribute(&e.root, "t", json!("manga"));
+    let roots = e.be.locate_roots("mokuro-reader").await.unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].pid, e.root);
+}
+
+/// A rename by Bunko leaves every other attribute as another client wrote it.
+#[tokio::test]
+async fn a_rename_keeps_the_other_attributes() {
+    let e = env().await;
+    let set = [
+        ("t", json!("to read,finished")),
+        ("des", json!("a \"note\"\nwith two lines")),
+        ("lbl", json!("3")),
+        ("fav", json!(1)),
+        ("x", json!({"deep": [1, null, 2.5]})),
+    ];
+    for (field, value) in &set {
+        e.mock.set_attribute(&e.vol, field, value.clone());
+        e.mock.set_attribute(&e.series, field, value.clone());
+    }
+    e.be.locate_roots("mokuro-reader").await.unwrap();
+    for pid in [&e.vol, &e.series] {
+        let mut want = e.mock.attributes(pid).unwrap();
+        for name in ["First", "Second"] {
+            e.be.update(pid, None, Some(name), None).await.unwrap();
+            want.insert("n".into(), json!(name));
+            assert_eq!(e.mock.attributes(pid).unwrap(), want);
+        }
+    }
+}
+
+struct Removals(mpsc::UnboundedSender<PathBuf>);
+
+impl CloudHooks for Removals {
+    fn moved(&self, from: &Path, to: &Path, _is_dir: bool) {
+        panic!("{from:?} -> {to:?}");
+    }
+    fn removed(&self, path: &Path, _is_dir: bool) {
+        let _ = self.0.send(path.to_path_buf());
+    }
+    fn sidecar_overwritten(&self, _path: &Path) {}
+    fn series_submission(&self, _dir: &Path, _bytes: &[u8]) -> SubmissionResult {
+        SubmissionResult::Applied
+    }
+    fn ocr_discarded(&self, _path: &Path) {}
+}
+
+/// The feed engine on the MEGA driver, with its index in `e.tmp`.
+struct Engine {
+    be: Arc<MegaBackend>,
+    index: Arc<Mutex<Index>>,
+    feed: FeedHandle,
+    events: mpsc::UnboundedReceiver<WatchEvent>,
+    removed: mpsc::UnboundedReceiver<PathBuf>,
+}
+
+impl Engine {
+    async fn start(e: &Env) -> Engine {
+        let mut c = cfg(&e.mock, e.tmp.path());
+        c.snapshot_ttl = Duration::ZERO;
+        let blob = SessionBlob::new(e.mock.session_blob());
+        let be = Arc::new(MegaBackend::resume(&blob, c).await.unwrap());
+        let index = Index::open(&e.tmp.path().join("index.sqlite")).unwrap();
+        let index = Arc::new(Mutex::new(index));
+        let (etx, events) = mpsc::unbounded_channel();
+        let (rtx, removed) = mpsc::unbounded_channel();
+        let cfg = FeedConfig {
+            poll_active: Duration::from_millis(200),
+            poll_idle: Duration::from_millis(200),
+            quiet: Duration::from_millis(100),
+            ..FeedConfig::new("/library", "mokuro-reader")
+        };
+        let feed = Feed::new(be.clone(), index.clone(), cfg).with_hooks(Arc::new(Removals(rtx)));
+        feed.add_sink(Arc::new(move |ev| {
+            let _ = etx.send(ev);
+        }));
+        let feed = feed.spawn(&tokio::runtime::Handle::current());
+        let mut engine = Engine {
+            be,
+            index,
+            feed,
+            events,
+            removed,
+        };
+        engine.listed().await;
+        engine
+    }
+
+    /// Wait for the next complete look at the library.
+    async fn listed(&mut self) {
+        let rescan =
+            async { while self.events.recv().await.expect("alive") != WatchEvent::Rescan {} };
+        tokio::time::timeout(Duration::from_secs(20), rescan)
+            .await
+            .expect("listed");
+    }
+
+    /// The removals told up to the one of `last`.
+    async fn removed_until(&mut self, last: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while out.last().is_none_or(|p: &String| p != last) {
+            let next = tokio::time::timeout(Duration::from_secs(20), self.removed.recv()).await;
+            let p = next
+                .unwrap_or_else(|_| panic!("only {out:?}"))
+                .expect("alive");
+            out.push(p.strip_prefix("/library").unwrap().display().to_string());
+        }
+        out
+    }
+
+    fn has(&self, rel: &str) -> bool {
+        let rel = RelPath::parse(rel).unwrap();
+        self.index.lock().lookup(&rel).is_some()
+    }
+}
+
+/// The library after `pid` got a text `t`: followed by the feed, listed again in full
+/// (`Series Z` is really deleted then), and, with `restart`, by a new process first.
+async fn a_text_t_removes_nothing(e: &Env, pid: &str, restart: bool) {
+    let z = e.mock.mkdir(&e.root, "Series Z");
+    let last = e.mock.put(&z, "Vol 1.cbz", b"last");
+    let mut engine = Engine::start(e).await;
+    e.mock.set_attribute(pid, "t", json!("to read"));
+    // The feed is past the change when it shows what came after it.
+    e.mock.put(&e.series, "Vol 2.cbz", b"two");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !engine.has("Series A/Vol 2.cbz") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("followed");
+    if restart {
+        engine.feed.shutdown().await;
+        engine = Engine::start(e).await;
+        assert!(engine.has("Series A/Vol 1.cbz"));
+        let body = engine.be.read(&e.vol, None, None).await.expect("readable");
+        assert_eq!(read_to_vec(body).await.unwrap().len(), 300_007);
+    }
+    e.mock.delete(&last);
+    e.mock.lose_cursor();
+    engine.listed().await;
+    assert_eq!(
+        engine.removed_until("Series Z/Vol 1.cbz").await,
+        ["Series Z/Vol 1.cbz"]
+    );
+    for rel in ["Series A/Vol 1.cbz", "Series A/Vol 1.mokuro"] {
+        assert!(engine.has(rel), "{rel}");
+    }
+    engine.feed.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_file_with_a_text_t_stays_through_a_full_listing() {
+    let e = env().await;
+    a_text_t_removes_nothing(&e, &e.vol, false).await;
+}
+
+#[tokio::test]
+async fn a_folder_with_a_text_t_stays_through_a_full_listing() {
+    let e = env().await;
+    a_text_t_removes_nothing(&e, &e.series, false).await;
+}
+
+#[tokio::test]
+async fn a_file_with_a_text_t_stays_through_a_restart() {
+    let e = env().await;
+    a_text_t_removes_nothing(&e, &e.vol, true).await;
+}
+
+#[tokio::test]
+async fn a_folder_with_a_text_t_stays_through_a_restart() {
+    let e = env().await;
+    a_text_t_removes_nothing(&e, &e.series, true).await;
+}
+
+/// An index from before the name rule (it has no `name_rule`, and an older `fold_rule`) is
+/// listed again in full at its first start, with its cursor still good.
+#[tokio::test]
+async fn an_index_from_before_the_name_rule_keeps_nodes_with_a_text_t() {
+    let e = env().await;
+    let b = e.mock.mkdir(&e.root, "Series B");
+    let b1 = e.mock.put(&b, "Vol 1.cbz", b"b one");
+    let b2 = e.mock.put(&b, "Vol 2.cbz", b"b two");
+    let z = e.mock.mkdir(&e.root, "Series Z");
+    let last = e.mock.put(&z, "Vol 1.cbz", b"last");
+    let kept = [
+        ("Series A/Vol 1.cbz", &e.vol, pattern(300_007)),
+        ("Series B/Vol 1.cbz", &b1, b"b one".to_vec()),
+        ("Series B/Vol 2.cbz", &b2, b"b two".to_vec()),
+    ];
+
+    let engine = Engine::start(&e).await;
+    let tagged = [&e.vol, &b];
+    for pid in tagged {
+        e.mock.set_attribute(pid, "t", json!("to read"));
+    }
+    // The feed is past the change when it shows what came after it.
+    e.mock.put(&e.series, "Vol 2.cbz", b"two");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !engine.has("Series A/Vol 2.cbz") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("followed");
+    engine.feed.shutdown().await;
+    let generation = engine.index.lock().generation();
+    drop(engine.index);
+
+    // Deleted meanwhile: its removal is told together with any other this listing finds.
+    e.mock.delete(&last);
+    {
+        let db = rusqlite::Connection::open(e.tmp.path().join("index.sqlite")).unwrap();
+        let meta = |k: &str| -> String {
+            db.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(meta("full_sync_pending"), "0");
+        assert_ne!(meta("cursor"), "");
+        let gone = db.execute("DELETE FROM meta WHERE k = 'name_rule'", []);
+        assert_eq!(gone.unwrap(), 1);
+        db.execute("UPDATE meta SET v = '3' WHERE k = 'fold_rule'", [])
+            .unwrap();
+    }
+
+    let mut engine = Engine::start(&e).await;
+    assert_eq!(engine.index.lock().generation(), generation + 1, "listed");
+    assert_eq!(
+        engine.removed_until("Series Z/Vol 1.cbz").await,
+        ["Series Z/Vol 1.cbz"]
+    );
+    for (rel, pid, bytes) in &kept {
+        assert!(engine.has(rel), "{rel}");
+        let body = engine.be.read(pid, None, None).await.expect("readable");
+        assert!(read_to_vec(body).await.unwrap() == *bytes, "{rel}");
+    }
+    for pid in tagged {
+        assert_eq!(e.mock.attributes(pid).unwrap()["t"], json!("to read"));
+    }
+    // One listing, and nothing told later.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(engine.removed.try_recv().is_err());
+    assert_eq!(engine.index.lock().generation(), generation + 1);
+    engine.feed.shutdown().await;
 }

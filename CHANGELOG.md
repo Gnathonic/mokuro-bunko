@@ -181,6 +181,8 @@ on Linux about 6 GB free with an NVIDIA card, 12 GB with an AMD card.
     storage does not let Bunko read, and the storage status does not ask which one to keep.
   - If Bunko stops while it replaces a file on MEGA, the next start leaves one file of that
     name, the new one. The replaced one goes to the trash.
+- **A file or folder with a tag from MEGA's apps is read like any other.** When Bunko
+  renames it, its tags, label and description stay.
 - **"Keep this copy" and "Keep that copy" say what they remove.** The question names the
   files that go, to the provider's trash where it has one. When the
   copy you keep has no archive, the other archive stays. A folder with something in it is
