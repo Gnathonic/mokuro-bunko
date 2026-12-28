@@ -249,7 +249,10 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
         );
     }
     let parent = match paths::uri_parent(&req.path) {
-        Some(p) => lookup(inner, &p, req).await?,
+        Some(p) => match lookup(inner, &p, req).await? {
+            None => super::write::series_for_put(inner, req, &p).await?,
+            found => found,
+        },
         None => None,
     };
     let Some(parent) = parent.filter(Resource::is_collection) else {
@@ -517,6 +520,12 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
             .into());
         }
     }
+    // Asked while the file is not there yet: once it is, its name is a listed volume's.
+    let out_of_sight = kind == Some(FileKind::Library) && !existed_before && is_cbz(&dest) && {
+        let rel = inner.roots.library_rel(&dest).unwrap_or_default();
+        let hooks = req.ctx.hooks.clone();
+        super::blocking(move || hooks.is_volume_out_of_sight(&rel)).await?
+    };
     let stored: Stored = staging.commit(&inner.damage, req.username()).await?;
 
     // Committed: the rest reports it and never fails the request. Decide the ETag
@@ -531,7 +540,15 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     let (inner2, req2, dest2) = (inner.clone(), req.clone(), dest.clone());
     let unchanged = stored.unchanged;
     let (follow_up, etag) = match super::blocking(move || {
-        let follow = after_commit(&inner2, &req2, &dest2, kind, existed_before, unchanged);
+        let follow = after_commit(
+            &inner2,
+            &req2,
+            &dest2,
+            kind,
+            existed_before,
+            unchanged,
+            out_of_sight,
+        );
         let etag = if !bunko_store::mount::is_remote(&dest2) {
             #[allow(clippy::disallowed_methods)]
             let local = std::fs::metadata(&dest2)
@@ -674,6 +691,7 @@ fn after_commit(
     kind: Option<FileKind>,
     existed_before: bool,
     unchanged: bool,
+    out_of_sight: bool,
 ) -> Option<crate::PutFollowUp> {
     let target = audit_target_of(inner, kind, &req.path, dest);
     if unchanged {
@@ -701,7 +719,7 @@ fn after_commit(
         return None;
     }
     let rel = inner.roots.library_rel(dest);
-    if let (Some(rel), Some(actor)) = (rel.as_deref(), req.username()) {
+    if let (Some(rel), Some(actor), false) = (rel.as_deref(), req.username(), out_of_sight) {
         req.ctx
             .hooks
             .record_volume_upload(rel, actor, existed_before);

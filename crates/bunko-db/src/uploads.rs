@@ -331,7 +331,9 @@ impl Database {
     /// one and for which `leads_nowhere(key)` holds: the caller's word that the key's
     /// spelling names nothing listed any more (the row of this volume, renamed to another
     /// case outside Bunko, that the owner fold fallback matched). A row left behind would
-    /// hand a later upload of that spelling to its old uploader.
+    /// hand a later upload of that spelling to its old uploader. When the path has a row of
+    /// its own, a row of another spelling is another volume's, which is only not listed: it
+    /// stays.
     pub fn forget_volume_upload_where(
         &self,
         library_relative_path: &str,
@@ -341,8 +343,12 @@ impl Database {
             return Ok(());
         };
         self.write(|conn| {
-            conn.prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
+            let own = conn
+                .prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
                 .execute([&key])?;
+            if own > 0 {
+                return Ok(());
+            }
             for (stale, _) in fold_rows(conn, &key)? {
                 if leads_nowhere(&stale) {
                     conn.prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
@@ -431,9 +437,9 @@ impl Database {
 
     /// [`Self::rename_volume_upload`], where the old row may also be one whose key folds
     /// like the old path's and for which `leads_nowhere(key)` holds (see
-    /// [`Self::forget_volume_upload_where`]): the old path's own row when there is one,
-    /// else the byte-smallest such row (the one the owner fold fallback matched). Every
-    /// other such row is deleted.
+    /// [`Self::forget_volume_upload_where`]): the old path's own row when there is one, and
+    /// every other row stays; else the byte-smallest such row (the one the owner fold
+    /// fallback matched), and the others are deleted.
     pub fn rename_volume_upload_where(
         &self,
         old_library_relative: &str,
@@ -463,14 +469,6 @@ impl Database {
             return Ok(());
         }
         self.write(|conn| {
-            let stale: Vec<String> = match leads_nowhere {
-                Some(pred) => fold_rows(conn, &old_key)?
-                    .into_iter()
-                    .map(|(k, _)| k)
-                    .filter(|k| *k != new_key && pred(k))
-                    .collect(),
-                None => Vec::new(),
-            };
             let row_of = |key: &str| -> rusqlite::Result<Option<(String, String, Option<String>)>> {
                 conn.prepare_cached(
                     "SELECT uploader_username, uploaded_at, last_modified_by FROM volume_uploads \
@@ -480,6 +478,14 @@ impl Database {
                 .optional()
             };
             let mut row = row_of(&old_key)?;
+            let stale: Vec<String> = match leads_nowhere {
+                Some(pred) if row.is_none() => fold_rows(conn, &old_key)?
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .filter(|k| *k != new_key && pred(k))
+                    .collect(),
+                _ => Vec::new(),
+            };
             if row.is_none()
                 && let Some(first) = stale.first()
             {
@@ -715,6 +721,28 @@ mod tests {
             Some("bob")
         );
         assert!(db.can_user_edit_series("ALICE", "Kingdom").unwrap());
+    }
+
+    /// A row in another spelling is taken for the volume's own only when the path has none: a
+    /// volume that goes or moves with its own row leaves the other volume its uploader.
+    #[test]
+    fn a_volume_with_its_own_row_leaves_the_other_spelling() {
+        let (_dir, db) = temp_db();
+        let owner = |rel: &str| db.get_volume_owner_exact(rel).unwrap();
+        db.record_volume_upload("S/Vol 1.cbz", "alice").unwrap();
+        db.record_volume_upload("S/VOL 1.cbz", "bob").unwrap();
+        db.rename_volume_upload_where("S/VOL 1.cbz", "S/VOL 2.cbz", |_| true)
+            .unwrap();
+        assert_eq!(owner("S/Vol 1.cbz").as_deref(), Some("alice"));
+        assert_eq!(owner("S/VOL 2.cbz").as_deref(), Some("bob"));
+        db.record_volume_upload("S/VOL 1.cbz", "bob").unwrap();
+        db.forget_volume_upload_where("S/VOL 1.cbz", |_| true)
+            .unwrap();
+        assert_eq!(owner("S/VOL 1.cbz"), None);
+        assert_eq!(owner("S/Vol 1.cbz").as_deref(), Some("alice"));
+        db.forget_volume_upload_where("S/VOL 1.cbz", |_| true)
+            .unwrap();
+        assert_eq!(owner("S/Vol 1.cbz"), None);
     }
 
     /// The fold fallback folds as the filename fold does, beyond ASCII: a volume or

@@ -21,7 +21,6 @@ use parking_lot::{Mutex, MutexGuard};
 use crate::compat::normalize_volume_title_key;
 use crate::compiler::{
     SeriesFolder, compile_series_volumes, iter_series_folders, orphan_series_files_where,
-    volume_key_for,
 };
 use crate::fsutil;
 use crate::paths::{CATALOG_FILE_NAME, SERIES_FILE_NAME};
@@ -475,7 +474,14 @@ impl MetadataService {
         if fsutil::frozen_path(&self.library_path, &path).is_some() {
             return Ok(false);
         }
-        write_if_changed(&path, &data, self.locks.as_ref())
+        match write_if_changed(&path, &data, self.locks.as_ref()) {
+            Err(WriteError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound && !fsutil::is_dir(&folder.path) =>
+            {
+                Ok(false)
+            }
+            written => written,
+        }
     }
 
     fn publish_catalog(&self, entries: &[(String, SeriesFacts)]) -> Result<bool, WriteError> {
@@ -733,8 +739,9 @@ impl MetadataService {
         drop(self.pass_lock.lock());
     }
 
-    /// `regenerate_all`: recompile every series and the catalog, prune rows
-    /// of vanished volumes/series. Returns the number of files written.
+    /// `regenerate_all`: recompile every series and the catalog, prune the catalog rows
+    /// of vanished series. The compiled entry of a volume that is not listed stays: its
+    /// disk may only be away. Returns the number of files written.
     pub fn recompile_all(&self) -> Result<usize, PassError> {
         self.recompile_all_as(false)
     }
@@ -773,7 +780,6 @@ impl MetadataService {
             let Some(folders) = self.scan_for_pass(pass) else {
                 return Ok((0, false));
             };
-            let mut keep: HashSet<String> = HashSet::new();
             let mut catalog_entries: Vec<(String, SeriesFacts)> = Vec::new();
             let mut aborted = false;
             for folder in &folders {
@@ -792,9 +798,6 @@ impl MetadataService {
                     let (facts, index) = self.row_for(&series_key)?;
                     catalog_entries.push((folder.title.clone(), facts.clone()));
                     let volumes = compile_series_volumes(folder, Some(self.store.as_ref()), true)?;
-                    for volume in &volumes {
-                        keep.insert(volume_key_for(&folder.title, &volume.volume_title));
-                    }
                     self.materialize_catalog_row(folder, &volumes)?;
                     changed += self.publish_series_logged(pass, folder, &facts, &index, &volumes);
                     Ok(())
@@ -804,7 +807,6 @@ impl MetadataService {
             }
             if !aborted && !self.is_stopped() {
                 let _guard = self.pass_lock.lock();
-                self.store.prune_series_entry_cache(&keep)?;
                 // Kept by FOLDER (0.5.3): case-variant folders share a series key but
                 // each has its own catalog row.
                 let folder_names: HashSet<String> =

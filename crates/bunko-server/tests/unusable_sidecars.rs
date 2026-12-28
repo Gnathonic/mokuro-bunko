@@ -3535,7 +3535,7 @@ mod server {
         })
         .await;
         let db = &server.services.db;
-        db.prune_series_entry_cache(&Default::default()).unwrap();
+        db.forget_volume_uuids_under_prefix("S").unwrap();
         let (_, now) = server.look(watch).await;
         assert_eq!(now, notices);
         assert_eq!(fake.calls(FakeOp::Read), 0);

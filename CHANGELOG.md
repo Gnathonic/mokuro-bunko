@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A delete that could not reach the storage answers with an error.** Try it again when the
+  storage is there.
+- **A series keeps its owner, or stays without one, while volumes of it are not there.**
+
 ## [0.8.0-beta.4] - 2026-12-27
 
 OCR no longer uses more and more memory while it works through a long queue, on a

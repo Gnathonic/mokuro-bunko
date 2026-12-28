@@ -547,14 +547,19 @@ fn compiled_without_its_sidecar(object: &JsonObject, stats: &VolumeStats) -> boo
 /// Cache a compiled entry. `frozen`: the volume is in a case-variant group
 /// ([`bunko_core::fold_groups`]); its entry is cached (a read), but its recorded
 /// identity (`volume_identities`) is not re-keyed from it until the group is merged.
+/// Nothing is cached for an archive that went while it was read: its row would say that
+/// Bunko knows a volume that somebody has just deleted.
 fn put_entry(
     store: &dyn MetadataStore,
-    key: &str,
-    series_key: &str,
+    cbz_path: &Path,
+    (key, series_key): (&str, &str),
     entry: &VolumeEntry,
     stats: &VolumeStats,
     frozen: bool,
 ) -> StoreResult<()> {
+    if !fsutil::is_file(cbz_path) {
+        return Ok(());
+    }
     let object = entry_to_object(entry);
     let text = pyjson::dumps(
         &JsonValue::Object(object.clone()),
@@ -686,6 +691,7 @@ pub fn compile_series_volumes(
             continue;
         };
         let key = volume_key_for(&series.title, &volume_title);
+        let keys = (key.as_str(), series_key.as_str());
         let mut entry: Option<VolumeEntry> = None;
         if let Some(store) = store
             && let Some(cached) = cached_object(store, &key, &stats)?
@@ -698,7 +704,7 @@ pub fn compile_series_volumes(
                 && let Some(digest) = sidecar::sidecar_sha256(sidecar)
             {
                 found.mokuro_sha256 = Some(digest);
-                put_entry(store, &key, &series_key, found, &stats, frozen)?;
+                put_entry(store, &cbz_path, keys, found, &stats, frozen)?;
             }
         }
         if entry.is_none()
@@ -706,7 +712,7 @@ pub fn compile_series_volumes(
             && let Some(found) =
                 published_entry(&mut published, &series.path, &volume_title, &stats)
         {
-            put_entry(store, &key, &series_key, &found, &stats, frozen)?;
+            put_entry(store, &cbz_path, keys, &found, &stats, frozen)?;
             entry = Some(found);
         }
         let mut entry = match entry {
@@ -721,7 +727,7 @@ pub fn compile_series_volumes(
                 if let Some(store) = store
                     && cacheable
                 {
-                    put_entry(store, &key, &series_key, &entry, &stats, frozen)?;
+                    put_entry(store, &cbz_path, keys, &entry, &stats, frozen)?;
                 }
                 entry
             }
@@ -842,8 +848,8 @@ pub fn missing_pages_now(
         let key = volume_key_for(series_title, title);
         put_entry(
             store,
-            &key,
-            &normalize_volume_title_key(series_title),
+            cbz_path,
+            (&key, &normalize_volume_title_key(series_title)),
             &entry,
             &stats,
             frozen_volume(cbz_path),
@@ -864,8 +870,8 @@ pub fn missing_pages_now(
         let key = volume_key_for(series_title, &entry.volume_title);
         put_entry(
             store,
-            &key,
-            &normalize_volume_title_key(series_title),
+            cbz_path,
+            (&key, &normalize_volume_title_key(series_title)),
             &entry,
             &stats,
             frozen_volume(cbz_path),

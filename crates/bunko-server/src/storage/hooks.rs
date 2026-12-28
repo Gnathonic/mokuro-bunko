@@ -223,6 +223,10 @@ impl CloudHooks for ServerCloudHooks {
         );
         let (old, new) = (self.rel(from), self.rel(to));
         if is_dir {
+            // Asked while the records are still under the old name.
+            let joins = new
+                .as_deref()
+                .is_some_and(|new| crate::library::owners::joins_hidden(&self.db, &self.root, new));
             // bunko-dav `move_folder`: ownership per volume, then the prefixes.
             let volumes = cbz_under(to);
             if let (Some(old), None) = (old.as_deref(), new.as_deref()) {
@@ -239,13 +243,13 @@ impl CloudHooks for ServerCloudHooks {
                     } else {
                         format!("{old}/{suffix}")
                     };
-                    self.dav.rename_volume_upload(&old_rel, &new_rel);
+                    self.dav.volume_moved(&old_rel, &new_rel, false);
                 }
                 self.dav.rename_ocr_sidecars_under_prefix(old, new);
                 self.dav.rename_volume_uuids_under_prefix(old, new);
                 // After the upload records: a folder joining a series is judged by
                 // the uploaders of what it holds (OWN-5).
-                crate::library::owners::folder_moved(&self.db, &self.root, old, new);
+                crate::library::owners::folder_moved(&self.db, &self.root, old, new, joins);
                 if let Some(o) = &self.overlays {
                     o.rename_prefix(old, new);
                 }
@@ -263,7 +267,7 @@ impl CloudHooks for ServerCloudHooks {
         } else {
             // bunko-dav `move_file`.
             if let (Some(old), Some(new)) = (old.as_deref(), new.as_deref()) {
-                self.dav.rename_volume_upload(old, new);
+                self.dav.volume_moved(old, new, false);
                 if is_cbz(from)
                     && let Some(o) = &self.overlays
                 {
@@ -327,7 +331,7 @@ impl CloudHooks for ServerCloudHooks {
             let Some(new_rel) = self.rel(cbz) else {
                 continue;
             };
-            self.dav.rename_volume_upload(old_rel, &new_rel);
+            self.dav.volume_moved(old_rel, &new_rel, false);
             if let Err(e) = self.db.rename_ocr_sidecars_of_volume(old_rel, &new_rel) {
                 tracing::warn!("case merge: OCR rows of {old_rel}: {e}");
             }
@@ -386,6 +390,18 @@ impl CloudHooks for ServerCloudHooks {
             // back (`primary_sidecar_leaving` needs the bytes); the reader's replacement
             // carries the same `volume_uuid`.
             self.dav.forget_ocr_sidecar(&rel);
+        }
+        self.dav.library_changed(&[path.to_path_buf()]);
+    }
+
+    /// The records stay: they are forgotten when somebody deletes it through Bunko.
+    fn unlisted(&self, path: &Path, is_dir: bool) {
+        tracing::info!("[STORAGE] Not listed any more: {}", path.display());
+        if is_cbz(path) {
+            self.forget_nocover(path);
+        }
+        if is_dir || is_cbz(path) {
+            self.dav.archives_removed(&[path.to_path_buf()]);
         }
         self.dav.library_changed(&[path.to_path_buf()]);
     }

@@ -1511,9 +1511,9 @@ impl<B: Backend> Backend for Governed<B> {
             .await
     }
 
-    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+    async fn trash_folder(&self, pid: &str, archives: &[Pid]) -> Result<(), BErr> {
         self.gov
-            .run(CallKind::Delete, self.inner.trash_folder(pid))
+            .run(CallKind::Delete, self.inner.trash_folder(pid, archives))
             .await
     }
 

@@ -460,8 +460,14 @@ pub trait Backend: Send + Sync + 'static {
         pid: &str,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
-    /// [`Backend::trash`] for what the caller was asked to remove as a folder.
-    fn trash_folder(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send {
+    /// [`Backend::trash`] for what the caller was asked to remove as a folder. `archives`:
+    /// those Bunko shows in it, for a driver that can look for them right before it goes.
+    fn trash_folder(
+        &self,
+        pid: &str,
+        archives: &[Pid],
+    ) -> impl Future<Output = Result<(), BErr>> + Send {
+        let _ = archives;
         async move { self.trash(pid, None).await }
     }
     /// Permanent delete of a file: Bunko's own ledger versions only (D16).

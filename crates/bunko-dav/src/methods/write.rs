@@ -12,6 +12,7 @@ use http::StatusCode;
 use serde_json::json;
 use tokio::time::Instant;
 
+use super::remove::{delete_file, delete_resource, missing, series_is_hidden};
 use super::{
     Effects, Req, audit, blocking, check_dav_locks, eval_if, file_audit_target,
     folder_audit_target, forget_ocr_records, is_cbz, is_virtual_root, lookup, ownership_holds,
@@ -20,7 +21,7 @@ use super::{
 use crate::paths::{self, PathClass};
 use crate::propfind::resource_key;
 use crate::resource::{FileKind, Resource, Stat};
-use crate::response::{self, DavError, DavResult, Resp};
+use crate::response::{self, DEFAULT_RETRY_AFTER, DELETE_RETRY_AFTER, DavError, DavResult, Resp};
 use crate::write_locks::{LockKeys, WriteLockGuard};
 use crate::{Inner, sidecars};
 use bunko_core::names;
@@ -54,7 +55,13 @@ pub(crate) async fn answer(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     let mut since = None;
     loop {
         let result = match req.method.as_str() {
-            "DELETE" => delete(inner, req).await,
+            "DELETE" => delete(inner, req).await.map_err(|e| DavError {
+                retry_after: match e.retry_after {
+                    Some(DEFAULT_RETRY_AFTER) => Some(DELETE_RETRY_AFTER),
+                    after => after,
+                },
+                ..e
+            }),
             "MKCOL" => mkcol(inner, req).await,
             method => copy_move(inner, req, method == "MOVE").await,
         };
@@ -216,9 +223,10 @@ async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             "The library root cannot be deleted.",
         ));
     }
-    let res = lookup(inner, &req.path, req)
-        .await?
-        .ok_or_else(|| DavError::new(StatusCode::NOT_FOUND, &req.path))?;
+    let Some(res) = lookup(inner, &req.path, req).await? else {
+        let (inner, req) = (inner.clone(), req.clone());
+        return blocking(move || missing(&inner, &req, &req.path)).await?;
+    };
     personal_grant_holds(req, res.kind())?;
     if req.content_length() != 0 {
         return Err(DavError::new(
@@ -244,126 +252,25 @@ async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     let (inner2, req2) = (inner.clone(), req.clone());
     blocking(move || {
         ownership_holds(&req2)?;
+        let Some(phys) = res.phys() else {
+            return Err(DavError::status(StatusCode::FORBIDDEN));
+        };
+        let target = audit_target(&inner2, &res);
+        let _guard = hold(&inner2, &req2, &[phys], Some(&res), target, "delete", None)?;
+        if !fs::exists(phys) {
+            return missing(&inner2, &req2, &req2.path);
+        }
         let mut effects = Effects::default();
-        if let Some(phys) = res.phys() {
-            let target = audit_target(&inner2, &res);
-            let _guard = hold(&inner2, &req2, &[phys], Some(&res), target, "delete", None)?;
-            delete_resource(&inner2, &req2, &res, &mut effects)?;
+        let deleted = delete_resource(&inner2, &req2, &res, &mut effects);
+        if deleted.is_ok() {
+            inner2.locks.remove_tree(&key);
+            inner2.dead.remove_tree(&key);
         }
-        inner2.locks.remove_tree(&key);
-        inner2.dead.remove_tree(&key);
+        // Some of it can be gone after an error too.
         effects.fire(&inner2, &req2);
-        Ok::<_, DavError>(())
+        deleted.map(|()| response::empty(StatusCode::NO_CONTENT))
     })
-    .await??;
-    Ok(response::empty(StatusCode::NO_CONTENT))
-}
-
-/// Delete one file or folder with every side effect (0.5.2 `MokuroFileResource.delete` /
-/// `MokuroFolderResource.delete`). The caller holds its write lock ([`hold`]). Blocking.
-fn delete_resource(
-    inner: &Inner,
-    req: &Req,
-    res: &Resource,
-    effects: &mut Effects,
-) -> DavResult<()> {
-    match res {
-        Resource::Virtual { .. } => Ok(()),
-        Resource::File {
-            path,
-            phys,
-            kind: FileKind::Personal,
-            ..
-        } => delete_personal(inner, req, path, phys, effects),
-        Resource::File { path, phys, .. } => delete_file(inner, req, path, phys, effects),
-        Resource::Folder { path, phys, .. } => {
-            if !fs::exists(phys) {
-                return Ok(());
-            }
-            let target = folder_audit_target(inner, path, Some(phys));
-            // A frozen case-variant group is never deleted (checked again under the
-            // lock: one made since the request was let through).
-            if crate::path_case::frozen_inside(phys).is_some() {
-                return Err(frozen_inside());
-            }
-            fs::remove_dir_all(phys)?;
-            if let Some(rel) = inner.roots.library_rel(phys).filter(|r| !r.is_empty()) {
-                req.ctx.hooks.forget_volume_uploads_under_prefix(&rel);
-                req.ctx.hooks.forget_ocr_sidecars_under_prefix(&rel);
-                req.ctx.hooks.forget_volume_uuids_under_prefix(&rel);
-                req.ctx.hooks.series_folder_removed(&rel);
-                inner.overlays().forget_prefix(&rel);
-            }
-            effects.note_removed(inner, phys);
-            effects.touch(path, Some(phys));
-            audit(req, "delete", target, None);
-            Ok(())
-        }
-    }
-}
-
-fn delete_file(
-    inner: &Inner,
-    req: &Req,
-    vpath: &str,
-    phys: &Path,
-    effects: &mut Effects,
-) -> DavResult<()> {
-    if !fs::exists(phys) {
-        return Ok(());
-    }
-    let target = file_audit_target(inner, vpath, phys);
-    let rel = inner.roots.library_rel(phys);
-    primary_leaving(inner, req, phys);
-    // Only a library archive is a volume with sidecars and records.
-    let cbz = rel.is_some() && is_cbz(phys);
-    let siblings = if cbz {
-        sidecars::siblings(phys)
-    } else {
-        Vec::new()
-    };
-    match fs::remove_file(phys) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    // Only now: an archive that stays keeps them.
-    for sidecar in siblings {
-        let _ = fs::remove_file(&sidecar);
-    }
-    if cbz {
-        effects.note_removed(inner, phys);
-        if let Some(rel) = rel.as_deref() {
-            req.ctx.hooks.forget_volume_upload(rel);
-            req.ctx.hooks.forget_volume_uuid(rel);
-            // Every account's corrections of the volume go with it (the owner's
-            // physical one went with the sidecars).
-            inner.overlays().forget_volume(rel);
-        }
-    }
-    forget_ocr_records(req, rel.as_deref(), true);
-    effects.touch(vpath, Some(phys));
-    audit(req, "delete", target, None);
-    Ok(())
-}
-
-/// Delete the caller's own correction (D27): nothing else changes.
-fn delete_personal(
-    inner: &Inner,
-    req: &Req,
-    vpath: &str,
-    phys: &Path,
-    effects: &mut Effects,
-) -> DavResult<()> {
-    let target = personal_audit_target(vpath);
-    match fs::remove_file(phys) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    effects.touch_personal(inner, vpath, phys);
-    audit(req, "delete", target, None);
-    Ok(())
+    .await?
 }
 
 async fn mkcol(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
@@ -402,66 +309,95 @@ async fn mkcol(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
         return Err(DavError::new(StatusCode::FORBIDDEN, "Forbidden"));
     }
     let (inner2, req2) = (inner.clone(), req.clone());
+    blocking(move || make_folder(&inner2, &req2, &parent, &name)).await??;
+    Ok(response::status_page(StatusCode::CREATED, ""))
+}
+
+/// The series folder `path` that a PUT goes into is not there. When the library does not list
+/// volumes that Bunko knows in it, Mokuro Reader's look was answered as a folder, so it sends
+/// no MKCOL: the folder is made here, as MKCOL does. `None`: it is not there.
+pub(super) async fn series_for_put(
+    inner: &Arc<Inner>,
+    req: &Req,
+    path: &str,
+) -> DavResult<Option<Resource>> {
+    let (inner2, req2, asked) = (inner.clone(), req.clone(), path.to_string());
+    let made = blocking(move || {
+        if !series_is_hidden(&req2, &asked) {
+            return Ok(false);
+        }
+        let root = Resource::Virtual {
+            path: format!("/{}", paths::READER_ROOT),
+        };
+        make_folder(&inner2, &req2, &root, paths::uri_name(&asked)).map(|()| true)
+    })
+    .await?;
+    match (made, lookup(inner, path, req).await?) {
+        (Ok(false), _) => Ok(None),
+        // Another upload can have made it at the same moment.
+        (_, Some(folder)) => Ok(Some(folder)),
+        (made, None) => made.map(|_| None),
+    }
+}
+
+/// Makes the folder `name` in `parent` for the account of `req`. Blocking.
+fn make_folder(inner: &Inner, req: &Req, parent: &Resource, name: &str) -> DavResult<()> {
     // A series folder (a top-level library folder) is owned by the request that
     // created it (0.8).
     let series_folder = matches!(parent, Resource::Virtual { .. });
-    blocking(move || {
-        let Some((dir, kind)) = inner2
-            .roots
-            .member_path(&parent, &name, req2.caller())
-            .filter(|(_, kind)| *kind != FileKind::Personal)
-        else {
-            return Err(DavError::new(StatusCode::FORBIDDEN, "Forbidden"));
-        };
-        if kind == FileKind::Library {
-            // An owner rule admitted it: ask again where the folder is made (OWN-6).
-            ownership_holds(&req2)?;
+    let Some((dir, kind)) = inner
+        .roots
+        .member_path(parent, name, req.caller())
+        .filter(|(_, kind)| *kind != FileKind::Personal)
+    else {
+        return Err(DavError::new(StatusCode::FORBIDDEN, "Forbidden"));
+    };
+    if kind == FileKind::Library {
+        // An owner rule admitted it: ask again where the folder is made (OWN-6).
+        ownership_holds(req)?;
+    }
+    if series_folder && kind == FileKind::Library {
+        create_series_folder(inner, req, &dir)?;
+    } else if kind == FileKind::Library {
+        // The parent was checked above, but may have gone since: a MKCOL never
+        // makes it again (an unowned series folder, made by nobody's MKCOL), it
+        // answers 409 as RFC 4918 has it (OWN-6, as C9 for a PUT). A concurrent
+        // MKCOL of the same folder is not an error. The name is held (the folded
+        // write lock a PUT of it takes too) from the check to the create.
+        let target = folder_audit_target(inner, parent.path(), parent.phys());
+        let _guard = hold(inner, req, &[&dir], None, target, "mkdir", None)?;
+        if other_spelling_listed(&dir, false) {
+            return Err(mapped_url());
         }
-        if series_folder && kind == FileKind::Library {
-            create_series_folder(&inner2, &req2, &dir)?;
-        } else if kind == FileKind::Library {
-            // The parent was checked above, but may have gone since: a MKCOL never
-            // makes it again (an unowned series folder, made by nobody's MKCOL), it
-            // answers 409 as RFC 4918 has it (OWN-6, as C9 for a PUT). A concurrent
-            // MKCOL of the same folder is not an error. The name is held (the folded
-            // write lock a PUT of it takes too) from the check to the create.
-            let target = folder_audit_target(&inner2, parent.path(), parent.phys());
-            let _guard = hold(&inner2, &req2, &[&dir], None, target, "mkdir", None)?;
-            if other_spelling_listed(&dir, false) {
-                return Err(mapped_url());
+        let made = fs::create_dir(&dir);
+        match made {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DavError::new(
+                    StatusCode::CONFLICT,
+                    "Parent must be an existing collection.",
+                ));
             }
-            let made = fs::create_dir(&dir);
-            match made {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(DavError::new(
-                        StatusCode::CONFLICT,
-                        "Parent must be an existing collection.",
-                    ));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            // Also creates `users/<u>/` on an account's first use; a concurrent MKCOL of
-            // the same collection is not an error.
-            fs::create_dir_all(&dir)?;
+            Err(e) => return Err(e.into()),
         }
-        let member = paths::join_uri(parent.path(), &name);
-        let target = match kind {
-            FileKind::Progress => ("progress", paths::normalize(&member)),
-            FileKind::Library | FileKind::Personal => {
-                folder_audit_target(&inner2, parent.path(), parent.phys())
-            }
-        };
-        audit(&req2, "mkdir", target, Some(json!({ "path": member })));
-        let mut effects = Effects::default();
-        effects.touch(&member, Some(&dir));
-        effects.fire(&inner2, &req2);
-        Ok(())
-    })
-    .await??;
-    Ok(response::status_page(StatusCode::CREATED, ""))
+    } else {
+        // Also creates `users/<u>/` on an account's first use; a concurrent MKCOL of
+        // the same collection is not an error.
+        fs::create_dir_all(&dir)?;
+    }
+    let member = paths::join_uri(parent.path(), name);
+    let target = match kind {
+        FileKind::Progress => ("progress", paths::normalize(&member)),
+        FileKind::Library | FileKind::Personal => {
+            folder_audit_target(inner, parent.path(), parent.phys())
+        }
+    };
+    audit(req, "mkdir", target, Some(json!({ "path": member })));
+    let mut effects = Effects::default();
+    effects.touch(&member, Some(&dir));
+    effects.fire(inner, req);
+    Ok(())
 }
 
 /// One series folder MKCOL at a time, from its create to its owner record: a store
@@ -574,7 +510,7 @@ fn case_variant() -> DavError {
 
 /// 409: a folder holding a frozen case-variant group is never deleted or replaced
 /// whole.
-fn frozen_inside() -> DavError {
+pub(super) fn frozen_inside() -> DavError {
     DavError::new(
         StatusCode::CONFLICT,
         "This folder holds case variants of one name; Bunko changes none of them until \
@@ -818,7 +754,7 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
     let dest_name = paths::uri_name(&dest_path).to_string();
     let (inner2, req2) = (inner.clone(), req.clone());
     let dest_exists = dest.is_some();
-    let status = blocking(move || -> DavResult<StatusCode> {
+    let work = move |effects: &mut Effects| -> DavResult<StatusCode> {
         let Some((dest_phys, dest_kind)) =
             inner2
                 .roots
@@ -903,7 +839,6 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
             if is_move { "move" } else { "copy" },
             Some(&dest_norm),
         )?;
-        let mut effects = Effects::default();
         let status = match &src {
             Resource::File {
                 path,
@@ -918,7 +853,7 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                         fs::takes_name(&dest_phys)?;
                     }
                     fs::still_there(phys)?;
-                    delete_resource(&inner2, &req2, d, &mut effects)?;
+                    delete_resource(&inner2, &req2, d, effects)?;
                 }
                 move_personal(
                     &inner2,
@@ -926,7 +861,7 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                     (path, phys),
                     (&dest_norm, &dest_phys),
                     is_move,
-                    &mut effects,
+                    effects,
                 )?;
                 // A file MOVE answers 204 like the library's (WsgiDAV `handle_move`).
                 if is_move || dest_exists {
@@ -937,15 +872,7 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
             }
             Resource::File { path, phys, .. } => {
                 if is_move {
-                    move_file(
-                        &inner2,
-                        &req2,
-                        path,
-                        phys,
-                        &dest_norm,
-                        &dest_phys,
-                        &mut effects,
-                    )?;
+                    move_file(&inner2, &req2, path, phys, &dest_norm, &dest_phys, effects)?;
                     // A natively handled file MOVE answers 204 (WsgiDAV `handle_move`).
                     StatusCode::NO_CONTENT
                 } else {
@@ -955,9 +882,9 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                         // is still there.
                         fs::takes_name(&dest_phys)?;
                         fs::still_there(phys)?;
-                        delete_resource(&inner2, &req2, d, &mut effects)?;
+                        delete_resource(&inner2, &req2, d, effects)?;
                     }
-                    copy_file(&inner2, &req2, phys, &dest_norm, &dest_phys, &mut effects)?;
+                    copy_file(&inner2, &req2, phys, &dest_norm, &dest_phys, effects)?;
                     if dest_exists {
                         StatusCode::NO_CONTENT
                     } else {
@@ -973,17 +900,9 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                             fs::takes_name(&dest_phys)?;
                         }
                         fs::still_there(phys)?;
-                        delete_resource(&inner2, &req2, d, &mut effects)?;
+                        delete_resource(&inner2, &req2, d, effects)?;
                     }
-                    move_folder(
-                        &inner2,
-                        &req2,
-                        path,
-                        phys,
-                        &dest_norm,
-                        &dest_phys,
-                        &mut effects,
-                    )?;
+                    move_folder(&inner2, &req2, path, phys, &dest_norm, &dest_phys, effects)?;
                 } else {
                     copy_folder(
                         &inner2,
@@ -993,7 +912,7 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                         &dest_norm,
                         &dest_phys,
                         depth_infinity,
-                        &mut effects,
+                        effects,
                     )?;
                 }
                 if dest_exists {
@@ -1009,8 +928,15 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
             let key = resource_key(&src, req2.username());
             inner2.locks.remove_tree(&key);
         }
-        effects.fire(&inner2, &req2);
         Ok(status)
+    };
+    let (inner, req) = (inner.clone(), req.clone());
+    let status = blocking(move || {
+        let mut effects = Effects::default();
+        let status = work(&mut effects);
+        // Some of the destination can be gone after an error too.
+        effects.fire(&inner, &req);
+        status
     })
     .await??;
     Ok(if status == StatusCode::NO_CONTENT {
@@ -1069,6 +995,8 @@ fn move_file(
         fs::create_dir_all(parent)?;
     }
     let volume = is_cbz(src) && is_cbz(dest) && old_rel.is_some() && new_rel.is_some();
+    let out_of_sight = |new: &str| volume && req.ctx.hooks.is_volume_out_of_sight(new);
+    let out_of_sight = new_rel.as_deref().is_some_and(out_of_sight);
     // Told before the rename and kept until its hook ran: a failed rename drops it here.
     let moving = volume.then(|| req.ctx.hooks.archive_moving(src, dest));
     fs::rename(src, dest)?;
@@ -1081,7 +1009,7 @@ fn move_file(
     }
     effects.note_arrived(inner, dest);
     if let (Some(old), Some(new)) = (old_rel.as_deref(), new_rel.as_deref()) {
-        req.ctx.hooks.rename_volume_upload(old, new);
+        req.ctx.hooks.rename_volume_upload(old, new, out_of_sight);
         // Every account's corrections follow the archive, the cloud-root owner's
         // physical one included. The reader's own MOVE of its `<Old>.edit.mokuro`
         // then finds it already there.
@@ -1205,7 +1133,27 @@ fn move_folder(
     not_frozen_now(inner, &[src, dest])?;
     let old_prefix = inner.roots.library_rel(src);
     let new_prefix = inner.roots.library_rel(dest);
-    let volumes = cbz_under(src);
+    let new = new_prefix.as_deref();
+    let joins = new.is_some_and(|new| req.ctx.hooks.series_folder_moving(new));
+    // Each volume's old and new name, and is the new one that of a volume out of sight?
+    // Only a series that `joins`, or a folder in one, can have such names.
+    let mut volumes = Vec::new();
+    if let (Some(old_prefix), Some(new_prefix)) = (old_prefix.as_deref(), new) {
+        let ask = joins || new_prefix.contains('/');
+        for old in cbz_under(src) {
+            let Some(old_rel) = inner.roots.library_rel(&old) else {
+                continue;
+            };
+            let suffix = old_rel[old_prefix.len().min(old_rel.len())..].trim_start_matches('/');
+            let new_rel = if suffix.is_empty() {
+                new_prefix.to_string()
+            } else {
+                format!("{new_prefix}/{suffix}")
+            };
+            let out_of_sight = ask && req.ctx.hooks.is_volume_out_of_sight(&new_rel);
+            volumes.push((old_rel, new_rel, out_of_sight));
+        }
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1213,17 +1161,8 @@ fn move_folder(
     effects.note_removed(inner, src);
     match (old_prefix.as_deref(), new_prefix.as_deref()) {
         (Some(old_prefix), Some(new_prefix)) => {
-            for old in &volumes {
-                let Some(old_rel) = inner.roots.library_rel(old) else {
-                    continue;
-                };
-                let suffix = old_rel[old_prefix.len().min(old_rel.len())..].trim_start_matches('/');
-                let new_rel = if suffix.is_empty() {
-                    new_prefix.to_string()
-                } else {
-                    format!("{new_prefix}/{suffix}")
-                };
-                req.ctx.hooks.rename_volume_upload(&old_rel, &new_rel);
+            for (old, new, out_of_sight) in &volumes {
+                req.ctx.hooks.rename_volume_upload(old, new, *out_of_sight);
             }
             req.ctx
                 .hooks
@@ -1231,7 +1170,9 @@ fn move_folder(
             req.ctx
                 .hooks
                 .rename_volume_uuids_under_prefix(old_prefix, new_prefix);
-            req.ctx.hooks.series_folder_moved(old_prefix, new_prefix);
+            req.ctx
+                .hooks
+                .series_folder_moved(old_prefix, new_prefix, joins);
             inner.overlays().rename_prefix(old_prefix, new_prefix);
         }
         (Some(old_prefix), None) => {
@@ -1310,10 +1251,7 @@ fn copy_folder(
         dest_v.trim_end_matches('/').to_string(),
     )];
     while let Some((from, to, vto)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&from) else {
-            continue;
-        };
-        let mut entries: Vec<_> = entries.flatten().collect();
+        let mut entries = listed(&from)?;
         entries.sort_by_key(|e| e.file_name());
         // Neither tree holds a case-variant group (the freeze refused the request
         // otherwise): one made since stops the copy.
@@ -1335,21 +1273,21 @@ fn copy_folder(
             let exists = listed.is_some();
             let at = listed.unwrap_or(name);
             let (f, t, v) = (e.path(), to.join(&at), format!("{vto}/{at}"));
-            match fs::metadata(&f) {
-                Ok(m) if m.is_dir() => {
+            match listed_member(&f)? {
+                Some(m) if m.is_dir() => {
                     if copies_folder(inner, &f, dest_phys) {
                         fs::create_dir_all(&t)?;
                         stack.push((f, t, v));
                     }
                 }
-                Ok(_) => {
+                Some(_) => {
                     if exists {
                         fs::takes_name(&t)?;
                         delete_file(inner, req, &v, &t, effects)?;
                     }
                     copy_file(inner, req, &f, &v, &t, effects)?;
                 }
-                Err(_) => {}
+                None => {}
             }
         }
     }
@@ -1371,10 +1309,7 @@ fn takes_names_below(inner: &Inner, src: &Path, dest: &Path) -> DavResult<()> {
     }
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&from) else {
-            continue;
-        };
-        for e in entries.flatten() {
+        for e in listed(&from)? {
             let name = e.file_name().to_string_lossy().into_owned();
             let f = e.path();
             let Ok(is_dir) = fs::metadata(&f).map(|m| m.is_dir()) else {
@@ -1401,6 +1336,30 @@ fn takes_names_below(inner: &Inner, src: &Path, dest: &Path) -> DavResult<()> {
     Ok(())
 }
 
+/// All that a folder of a COPY lists. One that cannot be read is an error, never an empty
+/// one: its members would be missing from the copy, or the destination's taken for
+/// unmatched.
+fn listed(dir: &Path) -> DavResult<Vec<fs::DirEntry>> {
+    fs::read_dir(dir)
+        .and_then(Iterator::collect)
+        .map_err(|e| DavError::from_read_io(&e))
+}
+
+/// What a member is that the source of a COPY lists; `None`: a link to nothing. One that is
+/// gone by now is an error: the whole folder can be (its disk went), so the copy would miss
+/// it, and the destination's be taken for unmatched.
+fn listed_member(path: &Path) -> DavResult<Option<bunko_store::Meta>> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound && fs::symlink_metadata(path).is_ok() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(DavError::from_read_io(&e)),
+    }
+}
+
 /// Delete the members of an existing destination collection that the source lacks.
 fn prune_unmatched(
     inner: &Inner,
@@ -1413,10 +1372,8 @@ fn prune_unmatched(
     let base_v = existing.path().trim_end_matches('/').to_string();
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf(), base_v)];
     while let Some((s, d, v)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else {
-            continue;
-        };
-        let entries: Vec<_> = entries.flatten().collect();
+        let source = listed_pairs(&listed(&s)?);
+        let entries = listed(&d)?;
         let names: Vec<String> = entries
             .iter()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1431,7 +1388,7 @@ fn prune_unmatched(
             }
             // Matched by a source member in any spelling (the one a request reaches
             // there), as on a case-insensitive disk.
-            let Some(sp) = crate::path_case::on_disk_name(&s, &name, false)
+            let Some(sp) = crate::path_case::reachable_in(&s, &source, &name)
                 .filter(|listed| !paths::is_staging_name(listed))
                 .map(|listed| s.join(listed))
             else {
@@ -1440,8 +1397,7 @@ fn prune_unmatched(
             };
             let (dp, vp) = (e.path(), format!("{v}/{name}"));
             let d_is_dir = fs::metadata(&dp).map(|m| m.is_dir()).unwrap_or(false);
-            let s_meta = fs::metadata(&sp).ok();
-            match s_meta {
+            match listed_member(&sp)? {
                 Some(m) if m.is_dir() == d_is_dir => {
                     if d_is_dir {
                         stack.push((sp, dp, vp));
@@ -1474,8 +1430,11 @@ fn prune_one(
     vp: String,
     effects: &mut Effects,
 ) -> DavResult<()> {
-    let Ok(meta) = fs::metadata(&dp) else {
-        return Ok(());
+    let meta = match fs::metadata(&dp) {
+        Ok(meta) => meta,
+        // Gone since, or a link to nothing.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
     let d_is_dir = meta.is_dir();
     let stat = crate::resource::Stat::from_meta(&meta);

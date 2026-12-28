@@ -837,19 +837,27 @@ impl<B: Backend> RemoteStore<B> {
         // is running there may be on its way: it is waited out, so the entry is looked
         // at again as it stands now (a write may have landed since the lookup above).
         self.cancel_deferred_under(&rel)?;
+        let had_node = e.winner_pid.is_some();
         let Some(e) = self.core.index.lock().lookup(&rel) else {
-            return Ok(()); // a local-only pending entry: cancelled above
+            return match had_node {
+                true => Err(self.core.not_shown(&rel)),
+                false => Ok(()), // a local-only pending entry: cancelled above
+            };
         };
         fits(&e)?;
         let Some(pid) = e.winner_pid.clone() else {
             // Still pending: an upload whose outcome is in doubt.
-            let (core, before) = (self.core.clone(), self.core.next_seq());
+            let (core, before, at) = (self.core.clone(), self.core.next_seq(), rel.clone());
             self.block_on("remove", async move {
                 if let Ok(_g) = tokio::time::timeout(BARRIER, core.exec.lock()).await {
-                    core.end_unlanded(&rel, before).await;
+                    core.end_unlanded(&at, before).await;
                 }
             });
-            return Ok(());
+            // It landed all the same, or nobody can say.
+            return match self.core.index.lock().lookup(&rel) {
+                Some(_) => Err(self.core.not_shown(&rel)),
+                None => Ok(()),
+            };
         };
         let own = !e.is_dir
             && e.cver

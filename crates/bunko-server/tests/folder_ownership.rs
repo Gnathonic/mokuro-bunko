@@ -4,6 +4,9 @@
 // Fixtures are set up and checked with std::fs on purpose.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "../../bunko-dav/tests/common/disk.rs"]
+mod disk;
+
 use std::path::PathBuf;
 
 use axum::Router;
@@ -235,6 +238,74 @@ async fn the_creator_of_a_series_folder_owns_it_and_the_record_follows_it() {
     let r = env.mkcol("bob", "/mokuro-reader/Renamed").await;
     assert_eq!(r.status, 201);
     assert_eq!(env.owner("renamed").as_deref(), Some("bob"));
+}
+
+/// Mokuro Reader renames a volume file by file, the cover first. The id stays with the
+/// archive until that moves, and nothing is left behind under the old name.
+#[tokio::test]
+async fn the_id_follows_the_archive_and_not_its_cover() {
+    let env = Env::new();
+    let db = &env.services.db;
+    let id = |rel: &str| db.remembered_volume_uuid(rel).unwrap();
+    assert_eq!(env.mkcol("editor", "/mokuro-reader/S").await.status, 201);
+    let r = env.put("editor", "/mokuro-reader/S/Old.cbz", cbz(2)).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    std::fs::write(env.lib("S/Old.webp"), b"RIFF").unwrap();
+    db.remember_volume_uuid("S/Old.cbz", "id-1").unwrap();
+
+    let step = async |ext: &str| {
+        let (from, to) = (format!("S/Old.{ext}"), format!("S/New.{ext}"));
+        let r = env
+            .mv(
+                "editor",
+                &format!("/mokuro-reader/{from}"),
+                &format!("/mokuro-reader/{to}"),
+            )
+            .await;
+        assert_eq!(r.status, 204, "{ext}: {}", r.text());
+        assert!(env.lib(&to).exists() && !env.lib(&from).exists(), "{ext}");
+    };
+    let known = || -> Vec<String> {
+        let known = db.known_volumes("S").unwrap().into_iter();
+        known.map(|(volume, _)| volume).collect()
+    };
+    step("webp").await;
+    assert_eq!(id("S/Old.cbz").as_deref(), Some("id-1"));
+    assert_eq!(id("S/New.cbz"), None);
+    // Nor does the cover take who uploaded the volume along.
+    assert_eq!(known(), ["S/Old.cbz"]);
+    step("cbz").await;
+    assert_eq!(id("S/New.cbz").as_deref(), Some("id-1"));
+    assert_eq!(known(), ["S/New.cbz"]);
+}
+
+/// Renames of earlier versions left the id under the old name too. It goes with the volume,
+/// alone or with its whole series: nothing counts as hidden after that.
+#[tokio::test]
+async fn an_id_left_under_an_old_name_goes_with_the_volume() {
+    let env = Env::new();
+    let db = &env.services.db;
+    for (rel, answer) in [("T/New.cbz", 204), ("T", 204)] {
+        for folder in ["S", "T"] {
+            let r = env
+                .mkcol("editor", &format!("/mokuro-reader/{folder}"))
+                .await;
+            assert!([201, 405].contains(&r.status), "{}", r.text());
+        }
+        let r = env.put("editor", "/mokuro-reader/T/New.cbz", cbz(2)).await;
+        assert_eq!(r.status, 201, "{}", r.text());
+        for name in ["S/Old.cbz", "T/Old.cbz", "T/New.cbz"] {
+            db.remember_volume_uuid(name, "id-1").unwrap();
+        }
+        let r = env.delete("editor", &format!("/mokuro-reader/{rel}")).await;
+        assert_eq!(r.status, answer, "{rel}: {}", r.text());
+        for folder in ["S", "T"] {
+            assert_eq!(db.known_volumes(folder).unwrap(), [], "{rel}: {folder}");
+        }
+        // The folder of the old name can go.
+        let r = env.delete("editor", "/mokuro-reader/S").await;
+        assert_eq!(r.status, 204, "{rel}: {}", r.text());
+    }
 }
 
 #[tokio::test]
@@ -1178,5 +1249,678 @@ async fn the_curated_layer_is_saved_only_where_the_client_sees_it() {
         let mut want = vec!["X.cbz", listed];
         want.sort();
         assert_eq!(names(&env.lib(&folder)), want);
+    }
+}
+
+/// A DELETE that broke off left the archive listed: its uploader sends it again, and nobody
+/// else may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_uploader_finishes_a_delete_that_broke_off() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("Shared")).unwrap();
+    let v = "/mokuro-reader/Shared/Vol 1.cbz";
+    let r = env.put("alice", v, cbz(2)).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    std::fs::write(env.lib("Shared/Vol 1.mokuro"), b"{}").unwrap();
+    let uploads = || env.services.db.volume_uploads_by("alice").unwrap().len();
+    assert_eq!(uploads(), 1);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let library = std::fs::canonicalize(env.storage.join("library")).unwrap();
+    let (rule, _mounts) = disk::mount(&library, elsewhere.path(), false);
+    *rule.lock() = Some(Box::new(|op, p| {
+        match op == "remove" && p.ends_with("Vol 1.mokuro") {
+            true => Err(std::io::ErrorKind::PermissionDenied.into()),
+            false => Ok(()),
+        }
+    }));
+    let r = env.delete("alice", v).await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert!(env.lib("Shared/Vol 1.cbz").exists());
+    assert_eq!(uploads(), 1);
+    *rule.lock() = None;
+    assert_eq!(env.delete("bob", v).await.status, 403);
+    assert!(env.lib("Shared/Vol 1.mokuro").exists());
+    let r = env.delete("alice", v).await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert_eq!(std::fs::read_dir(env.lib("Shared")).unwrap().count(), 0);
+    assert_eq!(uploads(), 0);
+}
+
+/// The same for a whole series, whose disk went before its last volume: the owner gets an
+/// error, stays the owner although nothing of the series is listed, and sends the DELETE
+/// again when the disk is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_finishes_a_series_delete_that_broke_off() {
+    let env = Env::new();
+    let mine = "/mokuro-reader/Mine";
+    assert_eq!(env.mkcol("alice", mine).await.status, 201);
+    for v in ["Vol 1.cbz", "Vol 2.cbz"] {
+        let r = env.put("alice", &format!("{mine}/{v}"), cbz(2)).await;
+        assert_eq!(r.status, 201, "{}", r.text());
+    }
+    let uploads = || env.services.db.volume_uploads_by("alice").unwrap().len();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let library = std::fs::canonicalize(env.storage.join("library")).unwrap();
+    let away = library.with_file_name("away");
+    let (rule, _mounts) = disk::mount(&library, elsewhere.path(), false);
+    let at = (library.clone(), away.clone());
+    *rule.lock() = Some(Box::new(move |op, p| {
+        if op == "remove" && p.ends_with("Vol 2.cbz") && !at.1.exists() {
+            std::fs::rename(&at.0, &at.1).unwrap();
+            std::fs::create_dir(&at.0).unwrap();
+        }
+        Ok(())
+    }));
+    let r = env.delete("alice", mine).await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    // Nothing of it is listed now, and the volume that did not go is still hers.
+    let depth: &[(&str, &str)] = &[("depth", "0")];
+    for (user, answer) in [("alice", 207), ("editor", 207), ("reader", 404), ("", 404)] {
+        let r = env.send(user, "PROPFIND", mine, depth, vec![]).await;
+        assert_eq!(r.status, answer, "{user:?}: {}", r.text());
+    }
+    let last = format!("{mine}/Vol 2.cbz");
+    let r = env.delete("alice", &last).await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert_eq!(env.delete("bob", &last).await.status, 403);
+    assert_eq!(uploads(), 1);
+    assert_eq!(env.owner("Mine").as_deref(), Some("alice"));
+    *rule.lock() = None;
+    std::fs::remove_dir_all(&library).unwrap();
+    std::fs::rename(&away, &library).unwrap();
+    assert_eq!(env.delete("bob", mine).await.status, 403);
+    let r = env.delete("alice", mine).await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert!(!env.lib("Mine").exists());
+    assert_eq!((uploads(), env.owner("Mine")), (0, None));
+}
+
+/// A series folder whose volumes were moved away over WebDAV goes. One whose volume was
+/// taken out by hand is refused: nobody can tell that from a disk that is away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emptied_series_folder_can_be_deleted() {
+    let env = Env::new();
+    let db = &env.services.db;
+    for s in ["From", "To"] {
+        let r = env.mkcol("editor", &format!("/mokuro-reader/{s}")).await;
+        assert_eq!(r.status, 201, "{}", r.text());
+    }
+    let (from, to) = ("/mokuro-reader/From/V.cbz", "/mokuro-reader/To/V.cbz");
+    assert_eq!(env.put("editor", from, cbz(2)).await.status, 201);
+    db.remember_volume_uuid("From/V.cbz", "id-1").unwrap();
+    let r = env.mv("editor", from, to).await;
+    assert!(matches!(r.status, 201 | 204), "{}", r.text());
+    let r = env.delete("editor", "/mokuro-reader/From").await;
+    assert_eq!(r.status, 204, "{}", r.text());
+
+    std::fs::remove_file(env.lib("To/V.cbz")).unwrap();
+    assert_eq!(env.delete("editor", to).await.status, 503);
+    let r = env.delete("editor", "/mokuro-reader/To").await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert!(r.text().contains("1 volume of this series"), "{}", r.text());
+    assert!(env.lib("To").exists());
+    let id = db.remembered_volume_uuid("To/V.cbz").unwrap();
+    assert_eq!(id.as_deref(), Some("id-1"));
+    // It is back.
+    std::fs::write(env.lib("To/V.cbz"), cbz(2)).unwrap();
+    let r = env.delete("editor", "/mokuro-reader/To").await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert!(db.remembered_volume_uuid("To/V.cbz").unwrap().is_none());
+    assert!(db.volume_uploads_by("editor").unwrap().is_empty());
+}
+
+/// Mokuro Reader looks for the series folder, makes it when it is not there (404), and sends
+/// the volume. That works in a library that was emptied, whatever the server has records of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emptied_library_takes_uploads() {
+    let env = Env::new();
+    let upload = async |series: &str| {
+        let folder = format!("/mokuro-reader/{series}");
+        let depth: &[(&str, &str)] = &[("depth", "0")];
+        let found = env.send("editor", "PROPFIND", &folder, depth, vec![]).await;
+        if found.status == 404 {
+            let made = env.mkcol("editor", &folder).await;
+            assert_eq!(made.status, 201, "{}", made.text());
+        }
+        let v = format!("{folder}/1.cbz");
+        // An error is the end of the upload.
+        assert!([207, 404].contains(&found.status), "{}", found.text());
+        (found.status, env.put("editor", &v, cbz(2)).await.status)
+    };
+    for series in ["A", "B"] {
+        assert_eq!(upload(series).await, (404, 201), "{series}");
+        std::fs::remove_dir_all(env.lib(series)).unwrap();
+    }
+    for (series, found) in [("A", 207), ("New", 404), ("B", 207)] {
+        assert_eq!(upload(series).await, (found, 201), "{series}");
+        assert!(env.lib(series).join("1.cbz").exists(), "{series}");
+    }
+}
+
+/// A volume that is not listed can be on a disk that is away. Whoever uploads another file of
+/// its name does not become its uploader, nor the owner of its series when the upload makes
+/// the folder: only the first uploader, an editor or an admin deletes it, before the first
+/// file is back and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_sent_in_place_of_an_unlisted_volume_stays_its_uploaders() {
+    // What is away, and is there an empty folder in its place? One volume; the series; the
+    // whole library.
+    for (away, left) in [
+        ("Shared/Vol 1.cbz", false),
+        ("Shared", false),
+        ("Shared", true),
+        ("", true),
+    ] {
+        for (by, made) in [("alice", "PUT"), ("editor", "PUT"), ("alice", "MKCOL")] {
+            let what = format!("{away:?} away, a folder left: {left}, {by}, {made}");
+            let env = Env::new();
+            std::fs::create_dir_all(env.lib("Shared")).unwrap();
+            let series = "/mokuro-reader/Shared";
+            let (v, w) = (format!("{series}/Vol 1.cbz"), format!("{series}/Vol 2.cbz"));
+            for path in [&v, &w] {
+                let r = env.put("alice", path, cbz(2)).await;
+                assert_eq!(r.status, 201, "{what}: {}", r.text());
+            }
+            assert_eq!(env.owner("Shared"), None, "{what}");
+            let (place, aside) = (env.lib(away), env.storage.join("away"));
+            std::fs::rename(&place, &aside).unwrap();
+            if left {
+                std::fs::create_dir(&place).unwrap();
+            }
+
+            if made == "MKCOL" {
+                let there = env.lib("Shared").exists();
+                let r = env.mkcol("bob", series).await;
+                assert_eq!(r.status, if there { 405 } else { 201 }, "{what}");
+            }
+            let r = env.put("bob", &v, cbz(3)).await;
+            assert_eq!(r.status, 201, "{what}: {}", r.text());
+            let uploads = |user: &str| env.services.db.volume_uploads_by(user).unwrap();
+            let refused = async |when: &str| {
+                assert_eq!(env.owner("Shared"), None, "{what}, {when}");
+                assert_eq!(
+                    uploads("alice"),
+                    ["Shared/Vol 1.cbz", "Shared/Vol 2.cbz"],
+                    "{what}, {when}"
+                );
+                assert!(uploads("bob").is_empty(), "{what}, {when}");
+                for path in [v.as_str(), w.as_str(), series] {
+                    let r = env.delete("bob", path).await;
+                    assert_eq!(r.status, 403, "{what}, {when}, {path}: {}", r.text());
+                }
+            };
+            refused("meanwhile").await;
+
+            if place.is_dir() {
+                std::fs::remove_dir_all(&place).unwrap();
+            }
+            std::fs::rename(&aside, &place).unwrap();
+            assert_eq!(std::fs::read(env.lib("Shared/Vol 1.cbz")).unwrap(), cbz(2));
+            refused("back").await;
+            let r = env.delete(by, &v).await;
+            assert_eq!(r.status, 204, "{what}: {}", r.text());
+            assert_eq!(uploads("alice"), ["Shared/Vol 2.cbz"], "{what}");
+        }
+    }
+}
+
+/// A series without an owner has none either when its folder is made again in another
+/// spelling, or when an editor moves another account's folder or volume to its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_that_is_away_is_nobodys_to_take() {
+    for how in ["SHARED", "Shared  Words", "a folder", "a volume"] {
+        let env = Env::new();
+        let name = if how == "Shared  Words" {
+            "Shared Words"
+        } else {
+            "Shared"
+        };
+        let series = format!("/mokuro-reader/{name}");
+        std::fs::create_dir_all(env.lib(name)).unwrap();
+        let v = format!("{series}/Vol 1.cbz");
+        assert_eq!(env.put("alice", &v, cbz(2)).await.status, 201, "{how}");
+        let his = "/mokuro-reader/His";
+        assert_eq!(env.mkcol("bob", his).await.status, 201, "{how}");
+        for n in [1, 9] {
+            let r = env.put("bob", &format!("{his}/Vol {n}.cbz"), cbz(3)).await;
+            assert_eq!(r.status, 201, "{how}: {}", r.text());
+        }
+        let aside = env.storage.join("away");
+        std::fs::rename(env.lib(name), &aside).unwrap();
+
+        let r = match how {
+            "a folder" => env.mv("editor", his, &series).await,
+            "a volume" => {
+                assert_eq!(env.mkcol("editor", &series).await.status, 201);
+                let r = env.mv("editor", &format!("{his}/Vol 1.cbz"), &v).await;
+                assert_eq!(r.status, 204, "{}", r.text());
+                assert_eq!(env.owner("His").as_deref(), Some("bob"));
+                r
+            }
+            other => env.mkcol("bob", &format!("/mokuro-reader/{other}")).await,
+        };
+        assert!([201, 204].contains(&r.status), "{how}: {}", r.text());
+        assert_eq!(env.owner(name), None, "{how}");
+
+        for made in [name, how] {
+            if env.lib(made).is_dir() {
+                std::fs::remove_dir_all(env.lib(made)).unwrap();
+            }
+        }
+        std::fs::rename(&aside, env.lib(name)).unwrap();
+        for path in [&v, &series] {
+            let r = env.delete("bob", path).await;
+            assert_eq!(r.status, 403, "{how}, {path}: {}", r.text());
+        }
+        assert_eq!(env.delete("alice", &v).await.status, 204, "{how}");
+    }
+}
+
+/// A folder that is moved to the name of a series whose volumes are away joins it: the
+/// series keeps its owner when the folder was that account's too, as a listed one does.
+#[tokio::test]
+async fn a_folder_moved_to_a_series_that_is_away_joins_it() {
+    for (user, owner) in [("alice", Some("alice")), ("bob", None)] {
+        let env = Env::new();
+        let v = |series: &str| format!("/mokuro-reader/{series}/Vol 1.cbz");
+        for (by, series) in [("alice", "Hers"), (user, "Other")] {
+            let folder = format!("/mokuro-reader/{series}");
+            assert_eq!(env.mkcol(by, &folder).await.status, 201, "{user}");
+            assert_eq!(env.put(by, &v(series), cbz(2)).await.status, 201, "{user}");
+        }
+        std::fs::remove_dir_all(env.lib("Hers")).unwrap();
+        let r = env
+            .mv("editor", "/mokuro-reader/Other", "/mokuro-reader/Hers")
+            .await;
+        assert_eq!(r.status, 201, "{user}: {}", r.text());
+        assert_eq!(env.owner("Hers").as_deref(), owner, "{user}");
+        assert_eq!(env.owner("Other"), None, "{user}");
+        // A series with a volume that was removed by hand takes its owner along.
+        let r = env.mkcol(user, "/mokuro-reader/Part").await;
+        assert_eq!(r.status, 201, "{user}: {}", r.text());
+        assert_eq!(env.put(user, &v("Part"), cbz(2)).await.status, 201);
+        env.services
+            .db
+            .remember_volume_uuid("Part/Vol 0.cbz", "id-0")
+            .unwrap();
+        let r = env
+            .mv("editor", "/mokuro-reader/Part", "/mokuro-reader/Parts")
+            .await;
+        assert_eq!(r.status, 201, "{user}: {}", r.text());
+        assert_eq!(env.owner("Parts").as_deref(), Some(user));
+    }
+}
+
+/// A new series is its maker's, and stays so when it was removed by hand and is uploaded
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_uploaded_again_is_still_its_makers() {
+    let env = Env::new();
+    let series = "/mokuro-reader/Mine";
+    let v = format!("{series}/Vol 1.cbz");
+    assert_eq!(env.mkcol("alice", series).await.status, 201);
+    assert_eq!(env.put("alice", &v, cbz(2)).await.status, 201);
+    assert_eq!(env.owner("Mine").as_deref(), Some("alice"));
+    std::fs::remove_dir_all(env.lib("Mine")).unwrap();
+    assert_eq!(env.put("bob", &v, cbz(2)).await.status, 403);
+    assert_eq!(env.put("alice", &v, cbz(3)).await.status, 201);
+    assert_eq!(env.owner("Mine").as_deref(), Some("alice"));
+    assert_eq!(env.delete("bob", series).await.status, 403);
+    assert_eq!(env.delete("alice", series).await.status, 204);
+}
+
+/// While a disk is away, its series are not anybody's to take: the folder that an upload
+/// makes in its place, in whatever letter case, leaves the owner as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_during_an_outage_does_not_take_over_a_series() {
+    for sent in ["Kingdom", "KINGDOM"] {
+        let env = Env::new();
+        let folder = "/mokuro-reader/Kingdom";
+        assert_eq!(env.mkcol("alice", folder).await.status, 201);
+        let v = format!("{folder}/1.cbz");
+        assert_eq!(env.put("alice", &v, cbz(2)).await.status, 201);
+        let away = env.storage.join("away");
+        std::fs::rename(env.lib(""), &away).unwrap();
+        std::fs::create_dir(env.lib("")).unwrap();
+
+        let meanwhile = format!("/mokuro-reader/{sent}");
+        // Not another uploader's, as before.
+        for r in [
+            env.mkcol("bob", &meanwhile).await,
+            env.put("bob", &format!("{meanwhile}/2.cbz"), cbz(2)).await,
+        ] {
+            assert_eq!(r.status, 403, "{sent}: {}", r.text());
+        }
+        // A look finds the records by the name they have. Either way the folder can be made.
+        let depth: &[(&str, &str)] = &[("depth", "0")];
+        let r = env
+            .send("editor", "PROPFIND", &meanwhile, depth, vec![])
+            .await;
+        let found = if sent == "Kingdom" { 207 } else { 404 };
+        assert_eq!(r.status, found, "{sent}: {}", r.text());
+        let r = env.mkcol("editor", &meanwhile).await;
+        assert_eq!(r.status, 201, "{sent}: {}", r.text());
+        let r = env
+            .put("editor", &format!("{meanwhile}/2.cbz"), cbz(2))
+            .await;
+        assert_eq!(r.status, 201, "{sent}: {}", r.text());
+        assert_eq!(env.owner("Kingdom").as_deref(), Some("alice"), "{sent}");
+        let r = env.delete("editor", &format!("{meanwhile}/2.cbz")).await;
+        assert_eq!(r.status, 204, "{sent}: {}", r.text());
+
+        std::fs::remove_dir_all(env.lib("")).unwrap();
+        std::fs::rename(&away, env.lib("")).unwrap();
+        assert_eq!(env.delete("bob", &v).await.status, 403, "{sent}");
+        let r = env.delete("alice", folder).await;
+        assert_eq!(r.status, 204, "{sent}: {}", r.text());
+        // Deleted, it is anybody's to make.
+        assert_eq!(env.mkcol("bob", folder).await.status, 201, "{sent}");
+        assert_eq!(env.owner("Kingdom").as_deref(), Some("bob"), "{sent}");
+    }
+}
+
+/// Something of the library that is away: on a disk that is not there, say.
+struct Away {
+    place: PathBuf,
+    aside: PathBuf,
+}
+
+impl Away {
+    fn go(env: &Env, rel: &str) -> Away {
+        let (place, aside) = (env.lib(rel), env.storage.join("away"));
+        std::fs::rename(&place, &aside).unwrap();
+        Away { place, aside }
+    }
+
+    /// It is there again, in place of what was put there meanwhile.
+    fn back(self) {
+        if self.place.is_dir() {
+            std::fs::remove_dir_all(&self.place).unwrap();
+        } else {
+            let _ = std::fs::remove_file(&self.place);
+        }
+        std::fs::rename(&self.aside, &self.place).unwrap();
+    }
+}
+
+/// A volume that is away stays its uploader's when another account sends files under its name
+/// in other letter cases, also when Bunko recorded it in another one than the library lists.
+/// The files are its uploader's too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_in_another_letter_case_belongs_to_the_uploader_of_a_volume_that_is_away() {
+    for away in ["Shared", "Shared/VOL 1.cbz", "Shared/Vol 1.cbz"] {
+        for sent in ["VOl 1", "vOL 1", "Vol 1"] {
+            let what = format!("{away} away, {sent}");
+            let env = Env::new();
+            std::fs::create_dir_all(env.lib("Shared")).unwrap();
+            let at = |name: &str| format!("/mokuro-reader/Shared/{name}");
+            for name in ["Vol 1.cbz", "Vol 2.cbz"] {
+                let r = env.put("alice", &at(name), cbz(2)).await;
+                assert_eq!(r.status, 201, "{what}: {}", r.text());
+            }
+            let listed = if away.ends_with("Vol 1.cbz") {
+                "Vol 1.cbz"
+            } else {
+                "VOL 1.cbz"
+            };
+            let place = env.lib("Shared").join(listed);
+            std::fs::rename(env.lib("Shared/Vol 1.cbz"), &place).unwrap();
+            assert_eq!(env.delete("bob", &at(listed)).await.status, 403, "{what}");
+            let disk = Away::go(&env, away);
+
+            // The text comes first, and once more after the book.
+            let sends = [
+                "vol 1.mokuro".into(),
+                format!("{sent}.cbz"),
+                "vol 1.mokuro".into(),
+            ];
+            for (name, status) in sends.iter().zip([201, 201, 403]) {
+                let r = env.put("bob", &at(name), cbz(3)).await;
+                assert_eq!(r.status, status, "{what}, {name}: {}", r.text());
+            }
+            let uploads = |user: &str| env.services.db.volume_uploads_by(user).unwrap();
+            let hers = ["Shared/Vol 1.cbz", "Shared/Vol 2.cbz"];
+            assert_eq!(uploads("alice"), hers, "{what}");
+            assert!(uploads("bob").is_empty(), "{what}");
+            let r = env.delete("bob", &at(&sends[1])).await;
+            assert_eq!(r.status, 403, "{what}: {}", r.text());
+
+            for name in &sends {
+                let _ = std::fs::remove_file(env.lib("Shared").join(name));
+            }
+            disk.back();
+            let r = env.delete("bob", &at(listed)).await;
+            assert_eq!(r.status, 403, "{what}: {}", r.text());
+            assert_eq!(std::fs::read(&place).unwrap(), cbz(2), "{what}");
+            let r = env.delete("alice", &at(listed)).await;
+            assert_eq!(r.status, 204, "{what}: {}", r.text());
+        }
+    }
+}
+
+/// The uploader of a volume that is away sends it again, in the same or in another letter case:
+/// it is still that account's to replace and to delete, and nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_that_is_away_can_be_sent_again_replaced_and_deleted_by_its_uploader() {
+    for away in ["Shared", "Shared/Vol 1.cbz"] {
+        for sent in ["Shared/Vol 1.cbz", "Shared/VOL 1.cbz", "SHARED/vol 1.cbz"] {
+            if away != "Shared" && sent.starts_with("SHARED") {
+                continue;
+            }
+            for delete in [false, true] {
+                let what = format!("{away} away, {sent}, deleted: {delete}");
+                let env = Env::new();
+                let db = &env.services.db;
+                std::fs::create_dir_all(env.lib("Shared")).unwrap();
+                let at = |rel: &str| format!("/mokuro-reader/{rel}");
+                let first = "Shared/Vol 1.cbz";
+                assert_eq!(env.put("alice", &at(first), cbz(2)).await.status, 201);
+                db.remember_volume_uuid(first, "id-1").unwrap();
+                let disk = Away::go(&env, away);
+
+                if sent.starts_with("SHARED") {
+                    let r = env.mkcol("alice", "/mokuro-reader/SHARED").await;
+                    assert_eq!(r.status, 201, "{what}: {}", r.text());
+                }
+                for (user, pages, status) in [("alice", 3, 201), ("bob", 4, 403), ("alice", 5, 204)]
+                {
+                    let r = env.put(user, &at(sent), cbz(pages)).await;
+                    assert_eq!(r.status, status, "{what}, {user}: {}", r.text());
+                }
+                assert_eq!(std::fs::read(env.lib(sent)).unwrap(), cbz(5), "{what}");
+                assert_eq!(db.volume_uploads_by("alice").unwrap().len(), 1, "{what}");
+                let r = env.delete("bob", &at(sent)).await;
+                assert_eq!(r.status, 403, "{what}: {}", r.text());
+                if delete {
+                    let r = env.delete("alice", &at(sent)).await;
+                    assert_eq!(r.status, 204, "{what}: {}", r.text());
+                    assert!(!env.lib(sent).exists(), "{what}");
+                }
+
+                // With the sent one gone, the volume that is there again is still its
+                // uploader's, unless that account had deleted it.
+                if sent.starts_with("SHARED") {
+                    std::fs::remove_dir_all(env.lib("SHARED")).unwrap();
+                } else if !delete {
+                    std::fs::remove_file(env.lib(sent)).unwrap();
+                }
+                disk.back();
+                let r = env.delete("bob", &at(first)).await;
+                assert_eq!(r.status, 403, "{what}: {}", r.text());
+                let status = if delete { 403 } else { 204 };
+                let r = env.delete("alice", &at(first)).await;
+                assert_eq!(r.status, status, "{what}: {}", r.text());
+            }
+        }
+    }
+}
+
+/// The same for a series that Bunko knows only by who uploaded its volumes: a folder made in
+/// another letter case, and a volume sent there, leave it without an owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_in_another_letter_case_leaves_a_series_that_is_away_without_an_owner() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("Shared")).unwrap();
+    let (series, spelled) = ("/mokuro-reader/Shared", "/mokuro-reader/SHARED");
+    let r = env
+        .put("alice", &format!("{series}/Vol 1.cbz"), cbz(2))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let disk = Away::go(&env, "Shared");
+
+    let sent = format!("{spelled}/Vol 1.cbz");
+    assert_eq!(env.mkcol("bob", spelled).await.status, 201);
+    assert_eq!(env.put("bob", &sent, cbz(3)).await.status, 201);
+    assert_eq!(env.delete("bob", &sent).await.status, 403);
+    std::fs::remove_dir_all(env.lib("SHARED")).unwrap();
+    assert_eq!(env.mkcol("bob", series).await.status, 201);
+    assert_eq!(env.owner("Shared"), None);
+
+    disk.back();
+    let r = env.delete("bob", series).await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert!(env.lib("Shared/Vol 1.cbz").exists());
+}
+
+/// Any account can send a text with the id of another volume. That gives it no rights over a
+/// series that is away, whether that has an owner or none, and whether anybody is known to
+/// have uploaded its volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_id_of_a_volume_gives_no_rights_over_its_series_that_is_away() {
+    for (owned, uploaded) in [(true, true), (true, false), (false, true), (false, false)] {
+        let what = format!("owned: {owned}, uploaded: {uploaded}");
+        let env = Env::new();
+        let (hers, his) = ("/mokuro-reader/Hers", "/mokuro-reader/His");
+        if owned {
+            assert_eq!(env.mkcol("alice", hers).await.status, 201, "{what}");
+        } else {
+            std::fs::create_dir_all(env.lib("Hers")).unwrap();
+        }
+        if uploaded {
+            let r = env.put("alice", &format!("{hers}/Vol 1.cbz"), cbz(2)).await;
+            assert_eq!(r.status, 201, "{what}: {}", r.text());
+        } else {
+            std::fs::write(env.lib("Hers/Vol 1.cbz"), cbz(2)).unwrap();
+        }
+        assert_eq!(env.mkcol("bob", his).await.status, 201, "{what}");
+        let r = env.put("bob", &format!("{his}/A.cbz"), cbz(3)).await;
+        assert_eq!(r.status, 201, "{what}: {}", r.text());
+        for volume in ["Hers/Vol 1.cbz", "His/A.cbz"] {
+            let db = &env.services.db;
+            db.remember_volume_uuid(volume, "id-1").unwrap();
+        }
+        let disk = Away::go(&env, "Hers");
+
+        let r = env.mkcol("bob", hers).await;
+        let made = if owned { 403 } else { 201 };
+        assert_eq!(r.status, made, "{what}: {}", r.text());
+        let owner = owned.then_some("alice");
+        assert_eq!(env.owner("Hers").as_deref(), owner, "{what}");
+
+        disk.back();
+        let r = env.delete("bob", hers).await;
+        assert_eq!(r.status, 403, "{what}: {}", r.text());
+        assert!(env.lib("Hers/Vol 1.cbz").exists(), "{what}");
+    }
+}
+
+/// A volume that nobody is known to have uploaded stays so while it is away. A file that is
+/// sent or moved to its name, in any spelling, has no uploader either: an editor deletes it,
+/// the sender does not, before the volume is back and after. Any other name is the sender's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_sent_in_place_of_a_volume_without_an_uploader_has_none() {
+    let (series, his) = ("/mokuro-reader/Copied", "/mokuro-reader/His");
+    for how in ["PUT", "PUT, other case", "MOVE", "MOVE of the folder"] {
+        for late in [false, true] {
+            let what = format!("{how}, deleted late: {late}");
+            let env = Env::new();
+            let db = &env.services.db;
+            std::fs::create_dir_all(env.lib("Copied")).unwrap();
+            std::fs::write(env.lib("Copied/Vol 1.cbz"), cbz(2)).unwrap();
+            db.remember_volume_uuid("Copied/Vol 1.cbz", "id-1").unwrap();
+            let v = format!("{series}/Vol 1.cbz");
+            assert_eq!(env.delete("bob", &v).await.status, 403, "{what}");
+            let disk = Away::go(&env, "Copied");
+
+            let mut sent = v.clone();
+            let r = match how {
+                "PUT" => env.put("bob", &v, cbz(3)).await,
+                "PUT, other case" => {
+                    let spelled = "/mokuro-reader/COPIED";
+                    assert_eq!(env.mkcol("bob", spelled).await.status, 201);
+                    sent = format!("{spelled}/VOL 1.cbz");
+                    env.put("bob", &sent, cbz(3)).await
+                }
+                _ => {
+                    assert_eq!(env.mkcol("bob", his).await.status, 201);
+                    let mine = format!("{his}/Vol 1.cbz");
+                    assert_eq!(env.put("bob", &mine, cbz(3)).await.status, 201);
+                    if how == "MOVE" {
+                        assert_eq!(env.mkcol("bob", series).await.status, 201);
+                        env.mv("editor", &mine, &v).await
+                    } else {
+                        env.mv("editor", his, series).await
+                    }
+                }
+            };
+            assert!([201, 204].contains(&r.status), "{what}: {}", r.text());
+            let uploads = || db.volume_uploads_by("bob").unwrap();
+            assert!(uploads().is_empty(), "{what}");
+            assert_eq!(env.owner("Copied"), None, "{what}");
+            let r = env.delete("bob", &sent).await;
+            assert_eq!(r.status, 403, "{what}: {}", r.text());
+            // A name that Bunko does not know is the sender's.
+            let other = sent.replace("1.cbz", "2.cbz");
+            let r = env.put("bob", &other, cbz(3)).await;
+            assert_eq!(r.status, 201, "{what}: {}", r.text());
+            assert_eq!(uploads().len(), 1, "{what}");
+            assert_eq!(env.delete("bob", &other).await.status, 204, "{what}");
+
+            if late {
+                if how == "PUT, other case" {
+                    std::fs::remove_dir_all(env.lib("COPIED")).unwrap();
+                }
+                disk.back();
+                let r = env.delete("bob", &v).await;
+                assert_eq!(r.status, 403, "{what}: {}", r.text());
+                assert_eq!(std::fs::read(env.lib("Copied/Vol 1.cbz")).unwrap(), cbz(2));
+                sent = v.clone();
+            }
+            let r = env.delete("editor", &sent).await;
+            assert_eq!(r.status, 204, "{what}: {}", r.text());
+        }
+    }
+}
+
+/// A new volume is its sender's, also when its text and cover arrive first, the text twice,
+/// and when the volume was deleted before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_volume_is_its_senders_whatever_arrives_first() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("Shared")).unwrap();
+    let at = |name: &str| format!("/mokuro-reader/Shared/Vol 1.{name}");
+    let text = |pages: &str| {
+        format!(
+            r#"{{"version":"0.2.1","title":"Shared","title_uuid":"t","volume":"Vol 1","volume_uuid":"id-1","pages":[{pages}]}}"#
+        )
+        .into_bytes()
+    };
+    for round in ["new", "deleted before"] {
+        for body in [text(""), text("{}")] {
+            let r = env.put("editor", &at("mokuro"), body).await;
+            assert!([201, 204].contains(&r.status), "{round}: {}", r.text());
+        }
+        let r = env.put("bob", &at("webp"), b"RIFF".to_vec()).await;
+        assert_eq!(r.status, 201, "{round}: {}", r.text());
+        let r = env.put("bob", &at("cbz"), cbz(2)).await;
+        assert_eq!(r.status, 201, "{round}: {}", r.text());
+        let his = env.services.db.volume_uploads_by("bob").unwrap();
+        assert_eq!(his, ["Shared/Vol 1.cbz"], "{round}");
+        for name in ["cbz", "mokuro", "webp"] {
+            let r = env.delete("bob", &at(name)).await;
+            assert!([204, 403].contains(&r.status), "{round}: {}", r.text());
+        }
+        assert!(names(&env.lib("Shared")).is_empty(), "{round}");
     }
 }

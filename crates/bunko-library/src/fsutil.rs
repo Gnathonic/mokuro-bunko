@@ -290,8 +290,11 @@ pub enum ListedPath {
 /// case-insensitive one and a remote store alike. Each folder is listed once per walker.
 pub struct ListedWalk {
     root: PathBuf,
-    listings: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<Vec<String>>>>,
+    listings: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<Spellings>>>,
 }
+
+/// The names a folder lists, by their fold.
+type Spellings = std::sync::Arc<std::collections::HashMap<String, Vec<String>>>;
 
 impl ListedWalk {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -303,12 +306,19 @@ impl ListedWalk {
 
     /// The UTF-8 names `dir` lists; `None` when it is gone or no folder; `Err` when it
     /// cannot be read.
-    fn names(&self, dir: &Path) -> io::Result<Option<Vec<String>>> {
+    fn names(&self, dir: &Path) -> io::Result<Option<Spellings>> {
         if let Some(cached) = self.listings.borrow().get(dir) {
             return Ok(cached.clone());
         }
         let names = match list_dir(dir) {
-            Ok(entries) => Some(entries.into_iter().map(|(n, _)| n).collect()),
+            Ok(entries) => {
+                let mut names = std::collections::HashMap::<String, Vec<String>>::new();
+                for (name, _) in entries {
+                    let folded = bunko_core::sidecar_names::fold(&name);
+                    names.entry(folded).or_default().push(name);
+                }
+                Some(names.into())
+            }
             Err(e)
                 if dir != self.root
                     && matches!(
@@ -345,9 +355,10 @@ impl ListedWalk {
             };
             let folded = bunko_core::sidecar_names::fold(segment);
             let variants: Vec<String> = names
-                .iter()
+                .get(&folded)
+                .into_iter()
+                .flatten()
                 .filter(|n| !(top && bunko_core::reader_tree::is_per_user_root_name(n)))
-                .filter(|n| *n == segment || bunko_core::sidecar_names::fold(n) == folded)
                 .cloned()
                 .collect();
             let exact = variants.iter().any(|n| n == segment);
@@ -436,10 +447,10 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// [`atomic_write_bytes`], publishing only over `base` when it is set (the
 /// version of the file the caller compared against; spec §3.8). The final step
-/// is a store `publish`, which for a local or unmounted path is the rename.
+/// is a store `publish`, which for a local or unmounted path is the rename. The folder has
+/// to be there: a series deleted meanwhile is not made again.
 pub fn atomic_write_bytes_with(path: &Path, data: &[u8], base: Option<Version>) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

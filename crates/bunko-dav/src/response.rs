@@ -118,6 +118,9 @@ pub type DavResult<T> = Result<T, DavError>;
 pub const DEFAULT_RETRY_AFTER: u64 = 30;
 /// `Retry-After` while the store waits for a new sign-in.
 pub const NEEDS_AUTH_RETRY_AFTER: u64 = 300;
+/// `Retry-After` of a DELETE when the storage names no wait. Mokuro Reader sends a request
+/// again by itself after up to 30 s; whoever deletes something is to see that it failed.
+pub const DELETE_RETRY_AFTER: u64 = 60;
 
 impl From<std::io::Error> for DavError {
     fn from(e: std::io::Error) -> Self {

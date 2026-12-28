@@ -1,6 +1,7 @@
 //! `AuthBackend` on top of `bunko_db::Database` and the storage layout.
 
 use crate::auth::{AuthBackend, AuthUser, OwnerUnknown, paths};
+use crate::library::owners;
 use bunko_core::StorageLayout;
 use bunko_core::reader_tree::{self, Caller};
 use bunko_core::sidecar_names;
@@ -212,8 +213,14 @@ impl AuthBackend for DbAuthBackend {
                 return Err(OwnerUnknown);
             }
         };
-        match crate::library::owners::series_folder_is_live(&self.layout.library(), series) {
-            Ok(live) => Ok(live.then_some(owner)),
+        let library = self.layout.library();
+        match owners::series_folder_is_live(&library, series) {
+            Ok(true) => Ok(Some(owner)),
+            // It is still the owner's while its volumes are only out of sight.
+            Ok(false) => match owners::hides_volumes(&self.db, &library, series) {
+                Some(hides) => Ok(hides.then_some(owner)),
+                None => Err(OwnerUnknown),
+            },
             Err(e) => {
                 warn!("series owner lookup: the library root cannot be listed: {e}");
                 Err(OwnerUnknown)
@@ -696,7 +703,7 @@ mod tests {
         bunko_store::fs::create_dir_all(library.join("Other")).unwrap();
         bunko_store::fs::rename(library.join("Kingdom/W.cbz"), library.join("Other/W.cbz"))
             .unwrap();
-        hooks.rename_volume_upload("Kingdom/W.cbz", "Other/W.cbz");
+        hooks.rename_volume_upload("Kingdom/W.cbz", "Other/W.cbz", false);
         assert_eq!(db.get_volume_owner_exact("kingdom/W.cbz").unwrap(), None);
         assert_eq!(
             db.get_volume_owner_exact("Other/W.cbz").unwrap().as_deref(),
@@ -735,8 +742,8 @@ mod tests {
         db.record_volume_upload("F/v.cbz", "alice").unwrap();
         use bunko_dav::DavHooks;
         let hooks = crate::davhooks::ServerDavHooks::new(db.clone(), library.clone());
-        hooks.rename_volume_upload("F/V.cbz", "G/V.cbz");
-        hooks.rename_volume_upload("F/v.cbz", "G/v.cbz");
+        hooks.rename_volume_upload("F/V.cbz", "G/V.cbz", false);
+        hooks.rename_volume_upload("F/v.cbz", "G/v.cbz", false);
         assert_eq!(
             db.get_volume_owner_exact("G/V.cbz").unwrap().as_deref(),
             Some("bob")
@@ -770,9 +777,9 @@ mod tests {
     }
 
     /// A row left behind by a volume deleted outside Bunko never takes over another
-    /// account's new upload of another spelling of that name: auth judged that upload
-    /// with no owner, and it is the writer's own on every host. Only an overwrite of an
-    /// existing file (the volume respelled outside Bunko) takes a fold-matched row over.
+    /// account's upload that is recorded under another spelling of that name: auth judged
+    /// that upload with no owner, and it is the writer's own on every host. Only an overwrite
+    /// of an existing file (the volume respelled outside Bunko) takes a fold-matched row over.
     #[test]
     fn a_stale_row_never_takes_a_new_upload() {
         let dir = tempfile::tempdir().unwrap();

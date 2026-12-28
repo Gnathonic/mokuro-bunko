@@ -1,0 +1,149 @@
+//! This computer's disk as a store that a test can make fail (also used by the server's
+//! tests).
+#![allow(clippy::disallowed_methods)] // the test plays the disk with std::fs
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bunko_store::{
+    Caps, File, LibraryStore, LocalPath, LocalStore, Meta, MountGuard, OpenOptions, Published,
+    ReadDir, Version, WatchGuard, WatchSink, WriteIntent,
+};
+use parking_lot::Mutex;
+
+pub type Rule = Box<dyn FnMut(&str, &Path) -> io::Result<()> + Send>;
+
+/// This computer's disk. The rule is asked before each `list` (a folder), `remove` (a
+/// file), `rmdir` and `tree` (a folder), and told of each `removed` file and `felled`
+/// tree. `remote` only marks a store elsewhere, so that the mount table is asked at all.
+struct Disk {
+    inner: LocalStore,
+    remote: bool,
+    rule: SharedRule,
+}
+
+impl Disk {
+    fn ask(&self, op: &str, p: &Path) -> io::Result<()> {
+        match self.rule.lock().as_mut() {
+            Some(rule) => rule(op, p),
+            None => Ok(()),
+        }
+    }
+
+    /// As `std::fs::remove_dir_all` (what is not found is skipped), one file at a time,
+    /// the last name first.
+    fn fell(&self, dir: &Path) -> io::Result<()> {
+        let skip = |r: io::Result<()>| match r {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        };
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+        for e in entries {
+            if e.file_type()?.is_dir() {
+                skip(self.fell(&e.path()))?;
+            } else {
+                skip(self.remove_file(&e.path()))?;
+            }
+        }
+        self.ask("rmdir", dir)?;
+        skip(self.inner.remove_dir(dir))
+    }
+}
+
+impl LibraryStore for Disk {
+    fn root(&self) -> &Path {
+        self.inner.root()
+    }
+    fn caps(&self) -> Caps {
+        Caps {
+            remote: self.remote,
+            ..self.inner.caps()
+        }
+    }
+    fn metadata(&self, p: &Path) -> io::Result<Meta> {
+        self.inner.metadata(p)
+    }
+    fn symlink_metadata(&self, p: &Path) -> io::Result<Meta> {
+        self.inner.symlink_metadata(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<ReadDir> {
+        self.ask("list", p)?;
+        self.inner.read_dir(p)
+    }
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.inner.canonicalize(p)
+    }
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        self.inner.read_link(p)
+    }
+    fn open(&self, p: &Path) -> io::Result<File> {
+        self.inner.open(p)
+    }
+    fn local_path(&self, p: &Path, v: Option<&Version>) -> io::Result<LocalPath> {
+        self.inner.local_path(p, v)
+    }
+    fn open_with(&self, p: &Path, o: &OpenOptions) -> io::Result<File> {
+        self.inner.open_with(p, o)
+    }
+    fn publish(&self, a: &Path, b: &Path, w: &WriteIntent) -> io::Result<Published> {
+        self.inner.publish(a, b, w)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> io::Result<()> {
+        self.inner.rename(a, b)
+    }
+    fn copy(&self, a: &Path, b: &Path) -> io::Result<u64> {
+        self.inner.copy(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> io::Result<()> {
+        self.ask("remove", p)?;
+        // The rule may have the name stay listed after a yes (a second one of that name).
+        if self.ask("really", p).is_ok() {
+            self.inner.remove_file(p)?;
+        }
+        self.ask("removed", p)
+    }
+    fn remove_dir(&self, p: &Path) -> io::Result<()> {
+        self.ask("rmdir", p)?;
+        self.inner.remove_dir(p)
+    }
+    fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+        self.ask("tree", p)?;
+        if self.inner.symlink_metadata(p)?.is_symlink() {
+            return self.inner.remove_dir_all(p);
+        }
+        self.fell(p)?;
+        self.ask("felled", p)
+    }
+    fn create_dir(&self, p: &Path) -> io::Result<()> {
+        self.inner.create_dir(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(p)
+    }
+    fn watch(&self, s: WatchSink) -> io::Result<WatchGuard> {
+        self.inner.watch(s)
+    }
+}
+
+/// The rule the disk under `lib` asks while the guards live.
+pub type SharedRule = Arc<Mutex<Option<Rule>>>;
+
+/// Mounts a [`Disk`] over the library folder `lib`, as one elsewhere when `remote`: its
+/// listings are Bunko's index of it then. `elsewhere` is any other folder.
+pub fn mount(lib: &Path, elsewhere: &Path, remote: bool) -> (SharedRule, [MountGuard; 2]) {
+    let rule: SharedRule = Arc::default();
+    let store = |root: &Path, remote, rule| {
+        bunko_store::mount(Arc::new(Disk {
+            inner: LocalStore::new(root),
+            remote,
+            rule,
+        }))
+    };
+    let guards = [
+        store(elsewhere, true, Arc::default()),
+        store(lib, remote, rule.clone()),
+    ];
+    (rule, guards)
+}

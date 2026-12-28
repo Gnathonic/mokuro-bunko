@@ -3,6 +3,7 @@
 pub(crate) mod lock;
 pub(crate) mod put;
 pub(crate) mod read;
+mod remove;
 pub(crate) mod write;
 
 use std::path::{Path, PathBuf};

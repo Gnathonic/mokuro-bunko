@@ -633,7 +633,11 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
 }
 
 /// [`on_disk_name`] over `entries`, `parent`'s [`listing`].
-fn reachable_in(parent: &Path, entries: &[(String, bool)], name: &str) -> Option<String> {
+pub(crate) fn reachable_in(
+    parent: &Path,
+    entries: &[(String, bool)],
+    name: &str,
+) -> Option<String> {
     let target = FoldKey::new(name);
     let mut variants: Vec<(&str, bool)> = Vec::new();
     for (n, dir) in entries {

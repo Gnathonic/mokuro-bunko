@@ -168,6 +168,11 @@ pub trait CloudHooks: Send + Sync {
     fn moved(&self, from: &Path, to: &Path, is_dir: bool);
     /// A delete, after its tombstone expired.
     fn removed(&self, path: &Path, is_dir: bool);
+    /// The same where the ids are paths: a folder or a server that lists `path` no more. Its
+    /// disk can be away, so nobody deleted it.
+    fn unlisted(&self, path: &Path, is_dir: bool) {
+        self.removed(path, is_dir);
+    }
     /// A foreign new version of a `.mokuro`, `.mokuro.gz` or `.<layer>.mokuro`.
     fn sidecar_overwritten(&self, path: &Path);
     /// Apply a foreign `series.json` (`apply_series_update`; `crate::submissions`).
@@ -1382,7 +1387,10 @@ impl<B: Backend> Core<B> {
                 }
                 "removed" => {
                     if let Some(h) = &self.hooks {
-                        h.removed(&self.abs(&rel), *is_dir);
+                        match self.caps.path_ids {
+                            true => h.unlisted(&self.abs(&rel), *is_dir),
+                            false => h.removed(&self.abs(&rel), *is_dir),
+                        }
                     }
                 }
                 "sidecar" => {
@@ -2109,7 +2117,8 @@ impl<B: Backend> Engine<B> {
             self.suspect = true;
             self.root_suspect = true;
             self.publish_state();
-            let d = self.core.cfg.suspect_relist;
+            // A look at the folder alone: it can be back soon.
+            let d = self.core.cfg.suspect_relist.min(self.core.cfg.poll_active);
             self.idle(d).await;
             return Ok(());
         }

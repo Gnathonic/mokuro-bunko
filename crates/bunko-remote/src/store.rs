@@ -285,6 +285,7 @@ pub fn berr_to_io(e: BErr) -> io::Error {
     match e {
         BErr::NotFound => io::Error::new(io::ErrorKind::NotFound, e),
         BErr::StorageFull => io::Error::new(io::ErrorKind::StorageFull, e),
+        BErr::Unsupported => io::Error::new(io::ErrorKind::Unsupported, e),
         BErr::Throttled(d) | BErr::DailyLimit(d) | BErr::TransferQuota(d) => {
             bunko_store::unavailable_for(e.to_string(), d.unwrap_or(Duration::from_secs(30)))
         }
@@ -410,6 +411,7 @@ enum Pending {
     Moved(PathBuf, PathBuf, bool),
     Merged(PathBuf, PathBuf, bool),
     Removed(PathBuf, bool),
+    Unlisted(PathBuf, bool),
     Sidecar(PathBuf),
     Discarded(PathBuf),
 }
@@ -420,6 +422,7 @@ impl Pending {
             Pending::Moved(a, b, d) => h.moved(&a, &b, d),
             Pending::Merged(a, b, d) => h.merged(&a, &b, d),
             Pending::Removed(a, d) => h.removed(&a, d),
+            Pending::Unlisted(a, d) => h.unlisted(&a, d),
             Pending::Sidecar(a) => h.sidecar_overwritten(&a),
             Pending::Discarded(a) => h.ocr_discarded(&a),
         }
@@ -483,6 +486,10 @@ impl CloudHooks for HookSlot {
 
     fn removed(&self, path: &Path, is_dir: bool) {
         self.dispatch(Pending::Removed(path.into(), is_dir));
+    }
+
+    fn unlisted(&self, path: &Path, is_dir: bool) {
+        self.dispatch(Pending::Unlisted(path.into(), is_dir));
     }
 
     fn merged(&self, from: &Path, to: &Path, is_dir: bool) {

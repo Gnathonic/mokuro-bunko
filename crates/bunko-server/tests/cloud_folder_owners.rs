@@ -146,6 +146,30 @@ async fn a_record_follows_its_series_in_the_cloud() {
     .await;
 }
 
+/// A folder renamed in the cloud to the name of a series with volumes that are not listed
+/// joins it: a series without an owner stays without one, in any spelling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_renamed_to_a_series_that_is_away_does_not_bring_its_owner() {
+    let fake = Arc::new(FakeBackend::drive_like());
+    fake.reader_put(&format!("{ROOT}/His/Vol 1.cbz"), b"one");
+    let e = env(fake.clone()).await;
+    let db = &e.services.db;
+    db.record_series_folder_owner("His", "bob").unwrap();
+    db.record_volume_upload("SHARED/Vol 7.cbz", "alice")
+        .unwrap();
+    eventually("the library", || {
+        bunko_store::fs::exists(e.library().join("His/Vol 1.cbz"))
+    })
+    .await;
+    fake.reader_rename(&format!("{ROOT}/His"), &format!("{ROOT}/Shared"));
+    e.poll();
+    eventually("the rename's record", || e.owner("His").is_none()).await;
+    assert!(bunko_store::fs::exists(
+        e.library().join("Shared/Vol 1.cbz")
+    ));
+    assert_eq!(e.owner("Shared"), None);
+}
+
 /// The cloud index's create is a lookup and then a make: two MKCOLs of one folder at
 /// once still create it once, for one owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

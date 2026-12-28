@@ -453,9 +453,14 @@ table above:
 `original`, `gcv`, `updated-ocr`, `tr-*` and hand-made ids keep the table above (shared files).
 
 **0.8: series owners.** The account whose MKCOL creates a top-level library folder owns it
-(`series_folder_owners`, keyed by the series fold; a PUT never makes a folder); folders that existed
-before 0.8 get the one uploader of their tracked volumes, once, at startup. For roles below
-`MODIFY_DELETE` (the uploader), replacing the ownership rows of 4.4 step 4, step 10 and 4.6:
+(`series_folder_owners`, keyed by the series fold); folders that existed before 0.8 get the one uploader
+of their tracked volumes, once, at startup. While volumes of a series are hidden (8.3.5) it keeps what it
+has, an owner or none: whoever makes its folder again, in any spelling, joins it, as a folder moved to
+its name does; at startup hidden volumes count like listed ones. An archive sent or moved to the name of
+a hidden one, in any spelling, gets no record of its own (8.6): it is that volume's uploader's, or nobody's
+when none is recorded. In all of this a volume that is not listed counts also when another listed archive
+has its id; only at startup, one without a recorded uploader does not. For roles below `MODIFY_DELETE` (the
+uploader), replacing the ownership rows of 4.4 step 4, step 10 and 4.6:
 
 * every segment rule reads the path with its empty and `.` segments dropped (as DAV resolves it);
 * nothing new (a PUT of a new file, an MKCOL) goes inside a folder another account owns, nor at a
@@ -989,7 +994,8 @@ On a successful commit `_on_write_committed(existed_before)` (`resources.py:643-
    does not change the SQL: both branches are identical). So a PUT over an **untracked** archive by a role that may
    replace it (`MODIFY_DELETE`) makes the writer its recorded uploader/owner; over a tracked one only the modifier
    fields move. A sidecar path (`.mokuro`, `.webp`, ...) only updates `last_modified_*` of an existing row, never
-   creates one (so sidecar edits cannot capture a volume).
+   creates one (so sidecar edits cannot capture a volume). Rust 0.8: not called for a new archive with the name
+   of a hidden volume (4.3, series owners).
 3. `_forget_ocr_records(db, rel, archive_too=False)`: a PUT of `*.mokuro`/`*.mokuro.gz` deletes that sidecar's
    provenance row (`forget_ocr_sidecar`); a `.cbz` PUT keeps its sidecar rows. (OCR-provenance, OCR-QUEUE.)
 4. Audit event `edit` (existed) or `upload` (new): `target_type` `library` (`target_path`
@@ -1037,6 +1043,21 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
    (`target_type library_folder`). Virtual folders (`/`, `/mokuro-reader`) have no `folder_path`: **no-op, still `204`**.
 4. Success: `204 No Content`, `Content-Length: 0`. A failure on the root -> that status; several errors -> `207`
    multistatus of `<response><href/><status/></response>`.
+5. **Rust 0.8: `204` only when the storage said yes to every file.**
+   * A `.cbz` goes as its text, cover and layers, then the archive, then the corrections (`edit`, `curated`), and
+     the first file that stays ends it with an error; the records go last. The next DELETE takes the rest.
+   * A volume Bunko has a record of (`volume_uploads`, `ocr_sidecars`, `volume_identities`, `series_entry_cache`)
+     and the library does not list is *hidden*, unless another listed archive has its id. A DELETE of it is
+     `503`, `Retry-After: 60`, never `404`. A `PROPFIND` with `Depth: 0` of a missing series folder that has hidden
+     volumes is answered as a folder, for an account that may add files (any other gets the `404`): Mokuro Reader
+     sends the DELETE or the upload only then. A PUT into such a series makes the folder, and so does a MKCOL;
+     neither changes who owns the series.
+     With a volume goes its id under any other name that is not listed and that no other table has: a rename left
+     it there.
+   * A folder with hidden volumes in it is `403` and nothing of it goes: its volumes go one by one. When one breaks
+     off, only what is gone is forgotten, and the series keeps its owner.
+   * A `.mokuro`, `.mokuro.gz` or `.webp` that is not there and whose archive its folder does not list either is
+     `204`: Mokuro Reader deletes the archive first.
 See QUIRK 14.3 for the lock-conflict "wipe" path on virtual folders.
 
 #### 8.3.6 MKCOL (`request_server.py:488-539`, `resources.py:1340-1373`)
@@ -1201,14 +1222,14 @@ All DB calls are best-effort inside the request thread (a DB failure surfaces as
 
 | Operation | `volume_uploads` | OCR provenance / identities | Audit `action` (target_type) |
 |---|---|---|---|
-| PUT `.cbz` new / replace | insert row (uploader = writer) if none; else update `last_modified_by/at` only | none | `upload` / `edit` (`library`) |
+| PUT `.cbz` new / replace | insert row (uploader = writer) if none; else update `last_modified_by/at` only. Rust 0.8: nothing for a new archive with the name of a hidden volume | none | `upload` / `edit` (`library`) |
 | PUT sidecar (`.mokuro/.webp/...`) | updates `last_modified_by/at` of an EXISTING row only | `.mokuro[.gz]` -> forget that sidecar row | `upload`/`edit` (`library`) |
 | PUT progress file | none | none | `upload`/`edit` (`progress`) |
 | DELETE `.cbz` | forget row | forget all sidecar rows + volume uuid | `delete` |
 | DELETE other file | none | sidecar -> forget its row | `delete` |
 | DELETE folder | forget rows under prefix | forget sidecars + uuids under prefix | `delete` (`library_folder`) |
-| MOVE file | rename row | forget old (all sidecars of old volume), forget new sidecar row | `move` |
-| MOVE folder | rename each row | rename sidecar + uuid prefixes | `move` |
+| MOVE file | rename row (Rust 0.8: to the name of a hidden volume, forget it) | forget old (all sidecars of old volume), forget new sidecar row | `move` |
+| MOVE folder | rename each row (Rust 0.8: as for a file) | rename sidecar + uuid prefixes | `move` |
 | COPY file | none (untracked copy) | forget new sidecar row | `copy` |
 | MKCOL | none | none | `mkdir` (`library_folder`) |
 | any 423 | none | none | `lock_conflict` with `{"operation": ...}` |

@@ -405,11 +405,6 @@ impl Database {
         })
     }
 
-    /// Drop cache rows for volumes not in `keep`; how many.
-    pub fn prune_series_entry_cache(&self, keep: &HashSet<String>) -> Result<usize> {
-        self.prune_keyed("series_entry_cache", "volume_key", keep)
-    }
-
     /// Insert or replace one series folder's catalog entry (`scanned_at` = now), keyed by
     /// `folder_name` (0.5.3 `catalog_folders`).
     pub fn upsert_catalog_series(&self, row: &CatalogSeries) -> Result<()> {
@@ -880,13 +875,6 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "{{}} is a miss"
-        );
-        let keep: HashSet<String> = ["S/V1.cbz".to_string()].into();
-        assert_eq!(db.prune_series_entry_cache(&keep).unwrap(), 2);
-        assert!(
-            db.get_cached_volume_entry("S/V1.cbz", 100, 1.5, "k")
-                .unwrap()
-                .is_some()
         );
     }
 

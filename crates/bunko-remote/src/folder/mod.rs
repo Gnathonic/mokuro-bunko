@@ -1603,7 +1603,8 @@ impl Inner {
         Ok(self.with_hash(node))
     }
 
-    fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
+    /// `archives`: those Bunko shows in the folder `pid`; without one of them it stays.
+    fn trash(&self, pid: &str, if_cver: Option<&str>, archives: &[Pid]) -> Result<(), BErr> {
         if pid.is_empty() {
             return Err(BErr::Unsupported);
         }
@@ -1615,7 +1616,13 @@ impl Inner {
             return Err(BErr::PreconditionFailed);
         }
         let abs = self.abs_or_missing(pid)?;
-        let r = trash::trash(&self.root, &abs, m.is_dir(), SystemTime::now(), &token(8));
+        if m.is_dir() && fsops::is_a_disk(&abs, &m) {
+            return Err(BErr::Unsupported);
+        }
+        let archives = archives.iter().map(|a| self.abs_or_missing(a));
+        let archives = archives.collect::<Result<Vec<_>, _>>()?;
+        let what = m.is_dir().then_some(&*archives);
+        let r = trash::trash(&self.root, &abs, what, SystemTime::now(), &token(8));
         self.forget_dirs();
         r?;
         self.memo.drop_tree(pid);
@@ -1637,7 +1644,7 @@ impl Inner {
             tracing::info!(
                 "folder: {pid} changed since it was judged Bunko's: trashed, not deleted"
             );
-            return self.trash(pid, None);
+            return self.trash(pid, None, &[]);
         }
         let abs = self.abs_or_missing(pid)?;
         std::fs::remove_file(&abs).map_err(|e| io_err(&e, Act::Delete, pid))?;
@@ -2377,7 +2384,13 @@ impl Backend for FolderBackend {
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
         let pid = pid.to_string();
         let if_cver = if_cver.map(str::to_string);
-        self.run(WALK_LIMIT, move |i| i.trash(&pid, if_cver.as_deref()))
+        self.run(WALK_LIMIT, move |i| i.trash(&pid, if_cver.as_deref(), &[]))
+            .await
+    }
+
+    async fn trash_folder(&self, pid: &str, archives: &[Pid]) -> Result<(), BErr> {
+        let (pid, archives) = (pid.to_string(), archives.to_vec());
+        self.run(WALK_LIMIT, move |i| i.trash(&pid, None, &archives))
             .await
     }
 

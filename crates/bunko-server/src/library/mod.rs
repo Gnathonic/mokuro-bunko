@@ -12,6 +12,7 @@
 //!   fallback calls after authorisation.
 //! * [`owners`]: the series folder owner records (0.8) kept in step with the folders,
 //!   and given once to the folders that existed before them.
+//! * [`hidden`]: the volumes Bunko has a record of and the library does not list.
 //! * [`router`] (`GET /catalog/api/manifest`, always on) and [`catalog_middleware`]
 //!   (every other `/catalog*` path, only while `catalog.enabled`; otherwise the request
 //!   falls through exactly as in 0.5.2).
@@ -36,6 +37,7 @@
 mod adopt;
 mod catalog;
 mod community;
+pub mod hidden;
 pub mod owners;
 mod runtime;
 mod series_put;

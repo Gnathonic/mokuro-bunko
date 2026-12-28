@@ -738,6 +738,49 @@ fn trashing_a_shadowed_duplicate_announces_nothing() {
     assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
 }
 
+/// Bunko stops right after the storage took a file or a folder: whoever asked for it heard
+/// nothing, and what Bunko knows of it is forgotten once it runs again.
+#[test]
+fn a_delete_that_a_stop_cut_short_is_heard_of_later() {
+    let quick = |cfg: &mut RemoteStoreConfig| {
+        let soon = Duration::from_millis(50);
+        (cfg.poll_active, cfg.poll_idle, cfg.quiet) = (soon, soon, soon);
+    };
+    for mk in [FakeBackend::drive_like, FakeBackend::onedrive_like] {
+        for rel in ["S/V.cbz", "S/own.cbz", "S"] {
+            let files: &[(&str, &[u8])] = &[("S/V.cbz", b"zip"), ("T/W.cbz", b"zip")];
+            let mut t = T::with(mk(), files, quick);
+            t.wait_steady();
+            fs::write(t.abs("S/own.cbz"), b"mine").unwrap();
+            let pid = t.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap().pid;
+            t.s()
+                .set_failpoint(Some(Arc::new(|at: &str| at == "uploaded")));
+            // The feed is behind the outbox, before the stop and after it.
+            let behind = t.fake.hold_page_with(&pid);
+            let r = match rel {
+                "S" => fs::remove_dir_all(t.abs(rel)),
+                _ => fs::remove_file(t.abs(rel)),
+            };
+            assert!(r.is_err(), "{rel}");
+            assert!(
+                t.fake.node_at(&format!("{FOLDER}/{rel}")).is_none(),
+                "{rel}"
+            );
+            t.stop();
+            drop(behind);
+            let behind = t.fake.hold_page_with(&pid);
+            t.start();
+            t.idle();
+            assert!(t.hooks.removed.lock().is_empty(), "{rel}");
+            drop(behind);
+            wait_until("the feed", || !t.hooks.removed.lock().is_empty());
+            assert_eq!(*t.hooks.removed.lock(), [t.abs(rel)], "{rel}");
+            assert!(!fs::exists(t.abs(rel)) && fs::exists(t.abs("T/W.cbz")));
+            assert!(t.s().outbox().is_empty(), "{:?}", t.s().outbox());
+        }
+    }
+}
+
 #[test]
 fn delete_trashes_foreign_files_and_deletes_own_ones() {
     let t = T::new(
@@ -3110,8 +3153,9 @@ fn a_held_back_folder_inside_a_series_holds_up_nothing_else() {
     }
 }
 
-/// A folder whose removal is held back is deleted through Bunko and made again: that one is
-/// another, and what is written into it goes at once.
+/// A folder whose removal is held back is deleted through Bunko, where a folder has an id of
+/// its own, or the removal is confirmed, and it is made again: that one is another, and what
+/// is written into it goes at once.
 #[test]
 fn a_folder_made_again_while_its_removal_is_held_back_is_written_to() {
     let files = a_series_with_a_folder();
@@ -3120,7 +3164,15 @@ fn a_folder_made_again_while_its_removal_is_held_back_is_written_to() {
         let mut t = T::with(mk(), &as_files(&files), suspect_early);
         t.wait_steady();
         hold_back(&mut t, "S", false);
-        fs::remove_dir_all(t.abs("S")).unwrap();
+        let r = fs::remove_dir_all(t.abs("S"));
+        if name == "drive_like" {
+            r.unwrap();
+        } else {
+            let e = r.expect_err(name);
+            assert!(bunko_store::is_unavailable(&e), "{name}: {e}");
+            t.s().feed().confirm_suspect();
+            wait_until("the folder is gone", || !fs::exists(t.abs("S")));
+        }
         fs::create_dir(t.abs("S")).unwrap();
         t.publish("S/v.webp", b"a cover", cover());
         wait_until(name, || t.remote_bytes("S/v.webp").is_some());
@@ -3190,8 +3242,8 @@ fn cover() -> WriteIntent {
 }
 
 /// A new file whose upload broke off is deleted: with nothing of it in the storage the write
-/// is over. One that landed all the same, and that the feed has not brought yet, is still
-/// settled by its write.
+/// is over. One that landed all the same, and that the feed has not brought yet, is there:
+/// the delete is an error, and the next one takes it.
 #[test]
 fn a_waiting_write_of_a_deleted_file_is_over_unless_it_landed() {
     for (name, mk) in path_id_profiles() {
@@ -3204,19 +3256,187 @@ fn a_waiting_write_of_a_deleted_file_is_over_unless_it_landed() {
             if landed {
                 t.fake.reader_put(&format!("{FOLDER}/S/v.webp"), b"a cover");
             }
-            fs::remove_file(t.abs("S/v.webp")).unwrap();
+            let r = fs::remove_file(t.abs("S/v.webp"));
+            assert_eq!(r.is_err(), landed, "{name}: {r:?}");
             assert_eq!(t.s().outbox().len(), usize::from(landed), "{name}");
             let there = t.fake.node_at(&format!("{FOLDER}/S/v.webp"));
             assert_eq!(there.is_some(), landed, "{name}: nothing is removed");
             assert_eq!(fs::exists(t.abs("S/v.webp")), landed, "{name}");
             drop(held);
+            if let Err(e) = r {
+                assert!(bunko_store::is_unavailable(&e), "{name}: {e}");
+                t.settle_feed();
+                fs::remove_file(t.abs("S/v.webp")).unwrap();
+                assert!(t.remote_bytes("S/v.webp").is_none(), "{name}");
+                assert!(!fs::exists(t.abs("S/v.webp")), "{name}");
+            }
         }
     }
 }
 
-/// So it is where the folder of the file is gone from the storage too.
+/// Nobody can say now whether the upload landed: the delete is an error, and both the file
+/// and its write stay. So it is while the storage gives no answer, and while its library
+/// folder is away.
 #[test]
-fn a_waiting_write_of_a_deleted_file_is_over_where_its_folder_is_gone() {
+fn a_waiting_write_of_a_deleted_file_stays_while_the_storage_is_away() {
+    for (name, mk) in path_id_profiles() {
+        for away in [false, true] {
+            let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+            t.wait_steady();
+            broken_off(&t, "S/v.webp", b"a cover", cover());
+            let held = t.fake.hold_page_with(&t.fake.node_at(FOLDER).unwrap().pid);
+            if away {
+                t.fake.reader_delete(FOLDER);
+            } else {
+                t.fake.throttle_for(Duration::from_secs(3));
+            }
+            let e = fs::remove_file(t.abs("S/v.webp")).unwrap_err();
+            assert!(bunko_store::is_unavailable(&e), "{name}, {away}: {e}");
+            assert_eq!(t.s().outbox().len(), 1, "{name}, {away}");
+            assert!(fs::exists(t.abs("S/v.webp")), "{name}, {away}");
+            drop(held);
+        }
+    }
+}
+
+/// Every kind of storage.
+fn all_profiles() -> [Profile; 7] {
+    let [a, b, c, d] = path_id_profiles();
+    [
+        a,
+        b,
+        c,
+        d,
+        ("drive_like", FakeBackend::drive_like),
+        ("onedrive_like", FakeBackend::onedrive_like),
+        ("mega_like", FakeBackend::mega_like),
+    ]
+}
+
+/// A library of a foreign volume `S/v.cbz` and one that Bunko uploaded, `S/own.cbz`.
+fn with_an_own_file(mk: fn() -> FakeBackend) -> T {
+    let t = T::with(mk(), &[("S/v.cbz", b"zip")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    let by_client = WriteIntent::new(
+        Mode::CreateNew,
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    t.publish("S/own.cbz", b"own zip", by_client);
+    t.idle();
+    t.settle_feed();
+    t
+}
+
+/// The library folder is gone from the account, and every id in it with it: that says
+/// nothing about the volume somebody wants deleted.
+#[test]
+fn a_delete_without_the_library_folder_is_an_error() {
+    for (name, mk) in all_profiles() {
+        for rel in ["S/v.cbz", "S/own.cbz", "S"] {
+            let t = with_an_own_file(mk);
+            let root = t.fake.node_at(FOLDER).unwrap().pid;
+            // The feed does not say it meanwhile.
+            let held = t.fake.hold_page_with(&root);
+            t.fake.reader_delete_pid(&root);
+            let r = match rel {
+                "S" => fs::remove_dir_all(t.abs(rel)),
+                _ => fs::remove_file(t.abs(rel)),
+            };
+            let e = r.expect_err(&format!("{name}: {rel}"));
+            assert!(bunko_store::is_unavailable(&e), "{name}: {rel}: {e}");
+            assert!(fs::exists(t.abs(rel)), "{name}: {rel}");
+            drop(held);
+        }
+    }
+}
+
+/// The library folder is in the provider's bin, and everything in it reads as if it were
+/// too. Whoever takes it out again has all of it back: only a file that is in the bin by
+/// itself is deleted.
+#[test]
+fn a_delete_in_a_library_folder_that_is_in_the_bin_is_an_error() {
+    let t = with_an_own_file(FakeBackend::drive_like);
+    let held = t.fake.hold_page_with(&t.fake.node_at(FOLDER).unwrap().pid);
+    t.fake.reader_delete(FOLDER);
+    let e = fs::remove_file(t.abs("S/own.cbz")).unwrap_err();
+    assert!(bunko_store::is_unavailable(&e), "{e}");
+    assert!(fs::exists(t.abs("S/own.cbz")));
+    // Asked for by its id, the provider puts this one into the bin.
+    if fs::remove_file(t.abs("S/v.cbz")).is_ok() {
+        assert_eq!(t.fake.trashed_log().len(), 1);
+    } else {
+        assert!(fs::exists(t.abs("S/v.cbz")));
+    }
+    drop(held);
+}
+
+/// Somebody else deleted it a moment ago, and the library folder is there: a storage with ids
+/// of its own can say so, and that is what was asked for.
+#[test]
+fn what_is_gone_already_is_deleted_while_the_storage_is_there() {
+    let own_ids = all_profiles().into_iter().skip(4);
+    for (name, mk) in own_ids {
+        for rel in ["S/v.cbz", "S/own.cbz", "S"] {
+            let t = with_an_own_file(mk);
+            let node = t.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap();
+            let held = t.fake.hold_page_with(&node.pid);
+            t.fake.reader_delete_pid(&node.pid);
+            match rel {
+                "S" => fs::remove_dir_all(t.abs(rel)),
+                _ => fs::remove_file(t.abs(rel)),
+            }
+            .unwrap_or_else(|e| panic!("{name}: {rel}: {e}"));
+            assert!(!fs::exists(t.abs(rel)), "{name}: {rel}");
+            drop(held);
+        }
+    }
+}
+
+/// No answer: an error, everything stays, and the next try works.
+#[test]
+fn a_delete_the_storage_does_not_answer_is_an_error() {
+    for (name, mk) in all_profiles() {
+        let t = with_an_own_file(mk);
+        for rel in ["S/v.cbz", "S/own.cbz"] {
+            // More often than one request tries.
+            for _ in 0..5 {
+                for op in [FakeOp::Trash, FakeOp::DeletePermanent] {
+                    t.fake.fail_next(op, BErr::Transient("no answer".into()));
+                }
+            }
+            let e = fs::remove_file(t.abs(rel)).unwrap_err();
+            assert!(bunko_store::is_unavailable(&e), "{name}: {rel}: {e}");
+            assert!(fs::exists(t.abs(rel)), "{name}: {rel}");
+            assert!(t.remote_bytes(rel).is_some(), "{name}: {rel}");
+            wait_until("the storage answers", || {
+                fs::remove_file(t.abs(rel)).is_ok()
+            });
+        }
+        assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
+        assert!(t.remote_bytes("S/v.cbz").is_none(), "{name}");
+    }
+}
+
+/// A file that was never sent is only on this computer: it goes whatever the storage does.
+#[test]
+fn an_upload_that_was_never_sent_is_deleted_while_the_storage_is_away() {
+    for (name, mk) in all_profiles() {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        t.gate(false);
+        t.publish("S/v.webp", b"a cover", cover());
+        t.fake.throttle_for(Duration::from_secs(5));
+        fs::remove_file(t.abs("S/v.webp")).unwrap();
+        assert!(!fs::exists(t.abs("S/v.webp")), "{name}");
+        assert_eq!(t.s().outbox().len(), 0, "{name}");
+    }
+}
+
+/// Without the folder of the file the storage can be away: the write stays.
+#[test]
+fn a_waiting_write_of_a_deleted_file_stays_where_its_folder_is_not_found() {
     for (name, mk) in path_id_profiles() {
         let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
         t.wait_steady();
@@ -3224,9 +3444,10 @@ fn a_waiting_write_of_a_deleted_file_is_over_where_its_folder_is_gone() {
         let folder = t.fake.node_at(&format!("{FOLDER}/S")).unwrap().pid;
         let held = t.fake.hold_page_with(&folder);
         t.fake.reader_delete(&format!("{FOLDER}/S"));
-        fs::remove_file(t.abs("S/v.webp")).unwrap();
-        assert_eq!(t.s().outbox().len(), 0, "{name}: {:?}", t.s().outbox());
-        assert!(!fs::exists(t.abs("S/v.webp")), "{name}");
+        let e = fs::remove_file(t.abs("S/v.webp")).unwrap_err();
+        assert!(bunko_store::is_unavailable(&e), "{name}: {e}");
+        assert_eq!(t.s().outbox().len(), 1, "{name}: {:?}", t.s().outbox());
+        assert!(fs::exists(t.abs("S/v.webp")), "{name}");
         drop(held);
     }
 }
@@ -3268,12 +3489,13 @@ fn every_waiting_write_of_a_deleted_file_is_over() {
     }
 }
 
-/// So it is when the folder was deleted in the storage while Bunko's delete of it began, and
-/// the feed has taken it out of the index by then.
+/// The folder was deleted in the storage while Bunko's delete of it began, and the feed has
+/// taken it out of the index by then: Bunko did not delete it. A write that waits in it finds
+/// no folder at its next try, and is over then.
 #[test]
 fn a_waiting_write_is_over_with_a_folder_that_went_by_itself() {
     for (name, mk) in path_id_profiles() {
-        let t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
+        let mut t = T::with(mk(), &[("S/v.cbz", b"zip")], slow_retries);
         t.wait_steady();
         t.fake
             .fail_next(FakeOp::Upload, BErr::Transient("cut off".into()));
@@ -3295,16 +3517,15 @@ fn a_waiting_write_is_over_with_a_folder_that_went_by_itself() {
             }
             false
         })));
-        fs::remove_dir_all(t.abs("S")).unwrap();
+        let e = fs::remove_dir_all(t.abs("S")).unwrap_err();
+        assert!(bunko_store::is_unavailable(&e), "{name}: {e}");
         t.s().set_failpoint(None);
-        assert_eq!(t.s().outbox().len(), 0, "{name}: {:?}", t.s().outbox());
-        assert!(!fs::exists(t.abs("S")), "{name}");
-        assert_eq!(
-            t.s().conflicts().len(),
-            1,
-            "{name}: {:?}",
-            t.s().conflicts()
-        );
+        assert_eq!(t.s().outbox().len(), 1, "{name}: {:?}", t.s().outbox());
+        // A start tries it at once.
+        t.stop();
+        t.start();
+        wait_until("the write is over", || !fs::exists(t.abs("S")));
+        t.idle();
         fs::create_dir(t.abs("S")).unwrap();
         assert_eq!(listed_in(&t, "S"), Vec::<String>::new(), "{name}");
     }

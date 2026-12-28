@@ -154,9 +154,26 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
             ));
         }
     };
-    let res = lookup(inner, &req.path, req)
-        .await?
-        .ok_or_else(|| DavError::new(StatusCode::NOT_FOUND, &req.path))?;
+    let res = match lookup(inner, &req.path, req).await? {
+        Some(res) => res,
+        None => {
+            // So asks Mokuro Reader before it deletes a series, uploads into one or renames
+            // into one. "Not there" would be the end of the delete, told as done, and an
+            // error the end of the upload. A folder it is, then: the DELETE answers with the
+            // error, and a PUT makes the folder. An account that may do neither is not told
+            // that the series ever was.
+            let asked = req.clone();
+            let hidden = depth == Some(0)
+                && has_perm(req.ctx.role, Perm::AddFiles)
+                && blocking(move || super::remove::series_is_hidden(&asked, &asked.path)).await?;
+            if !hidden {
+                return Err(DavError::new(StatusCode::NOT_FOUND, &req.path));
+            }
+            Resource::Virtual {
+                path: req.path.clone(),
+            }
+        }
+    };
     eval_if(inner, req, &res)?;
     let body = read_body(body, XML_BODY_LIMIT).await?;
 
