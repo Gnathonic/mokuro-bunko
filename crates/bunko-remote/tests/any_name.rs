@@ -17,7 +17,7 @@ use bunko_remote::index::Index;
 use bunko_remote::status::LeaseEvent;
 use bunko_remote::webdav::{WebDavBackend, WebDavConfig};
 use bunko_remote::{
-    Backend, CaseMergePolicy, MergeChoice, MergeRecord, RemoteStore, RemoteStoreConfig,
+    Backend, CaseMergePolicy, EngineState, MergeChoice, MergeRecord, RemoteStore, RemoteStoreConfig,
 };
 use bunko_store::{Durability, LibraryStore, Mode, MountGuard, Origin, WriteIntent, fs};
 use parking_lot::Mutex;
@@ -1266,7 +1266,8 @@ fn a_webdav_folder_the_server_moves_or_deletes_in_part_is_not_done() {
     t.idle();
 }
 
-/// A delete that could not reach the storage is an error, and the next try takes the files.
+/// A delete that could not reach the storage is an error. The library may list the files no
+/// more then; once they are back, the next try takes them, with hours to go to the next poll.
 #[test]
 fn a_delete_that_does_not_reach_a_webdav_server_is_an_error() {
     let all = |rel: &str| rel == "Saga";
@@ -1302,11 +1303,21 @@ fn a_delete_that_does_not_reach_a_webdav_server_is_an_error() {
             }
             let e = remove().expect_err(&what);
             assert!(bunko_store::is_unavailable(&e), "{what}: {e}");
-            assert!(fs::exists(t.abs(rel)), "{what}");
+            let gone = [DAV_ROOT, "/", rel].concat().into_bytes();
+            assert!(!dav.state.lock().deletes.contains(&gone), "{what}");
+            // The feed looks at once. It leaves out what it does not find, but nothing when
+            // the library folder itself is not there.
+            if away == "nothing" {
+                wait_until("the look", || {
+                    matches!(t.store.engine_state(), EngineState::Suspect { .. })
+                });
+                assert!(fs::exists(t.abs(rel)), "{what}");
+            } else {
+                wait_until("the look", || !fs::exists(t.abs("Saga/Vol 1.cbz")));
+            }
             dav.state.lock().tree = tree;
             wait_until("the next try", || remove().is_ok());
             let left = dav.state.lock().tree.keys().cloned().collect::<Vec<_>>();
-            let gone = [DAV_ROOT, "/", rel].concat().into_bytes();
             assert!(!left.contains(&gone), "{what}");
             assert!(!fs::exists(t.abs(rel)), "{what}");
         }

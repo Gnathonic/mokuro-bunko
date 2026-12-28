@@ -54,7 +54,7 @@ pub(super) fn missing(inner: &Inner, req: &Req, path: &str) -> DavResult<Resp> {
         Err(why) => return Err(not_now(format!("{rel}: {why}"))),
     };
     let rel = inner.roots.library_rel(&phys).unwrap_or(rel);
-    if hidden_in(req, &rel)? > 0 {
+    if hidden_in(inner, req, &rel)? > 0 {
         return Err(not_now(format!("{rel}: the library does not list it now")));
     }
     if nothing && archive_went(&phys) {
@@ -64,8 +64,13 @@ pub(super) fn missing(inner: &Inner, req: &Req, path: &str) -> DavResult<Resp> {
 }
 
 /// How many volumes at or below `rel` Bunko has a record of and the library does not list.
-fn hidden_in(req: &Req, rel: &str) -> DavResult<usize> {
+/// If there are any, or nobody can say, the storage is looked at again soon: they can be
+/// back for the next try.
+fn hidden_in(inner: &Inner, req: &Req, rel: &str) -> DavResult<usize> {
     let hidden = req.ctx.hooks.hidden_volumes(rel);
+    if hidden.as_ref().is_none_or(|volumes| !volumes.is_empty()) {
+        bunko_store::look_again(&inner.roots.library);
+    }
     hidden
         .map(|volumes| volumes.len())
         .ok_or_else(|| not_now(format!("{rel}: nobody can say what is in it")))
@@ -284,11 +289,10 @@ fn delete_folder(
     // A connected storage takes a folder in one step.
     let whole = mount::is_remote(phys);
     // Before the records are asked: a disk that goes in between hides its volumes then.
-    let volumes = match whole {
-        true => Vec::new(),
-        false => volumes_below(phys)?,
-    };
-    let hidden = rel.as_deref().map_or(Ok(0), |rel| hidden_in(req, rel))?;
+    let volumes = volumes_below(phys)?;
+    let hidden = rel
+        .as_deref()
+        .map_or(Ok(0), |rel| hidden_in(inner, req, rel))?;
     if hidden > 0 {
         let s = if hidden == 1 { "" } else { "s" };
         let why = format!("The storage does not show {hidden} volume{s} of this series.");
@@ -297,7 +301,11 @@ fn delete_folder(
     effects.touch(vpath, Some(phys));
     let mut gone = Vec::new();
     let removed = match whole {
-        true => said_yes(phys, fs::remove_dir_all(phys)),
+        // The storage has to list each of them still, whatever the index shows by then.
+        true => {
+            let archives: Vec<PathBuf> = volumes.into_iter().map(|(p, _)| p).collect();
+            said_yes(phys, fs::remove_dir_with(phys, &archives))
+        }
         false => {
             let mut first = Ok(());
             for volume in volumes {

@@ -271,6 +271,10 @@ pub(crate) struct Op {
     /// Not persisted: the files ([`Core::files_under`]) the folder this op removes for good
     /// showed when that was asked for. Another one that is there by now stops the delete.
     pub shown: Option<Arc<HashMap<String, String>>>,
+    /// Not persisted: the archives ([`Core::archives_in`]) in the folder this op removes when
+    /// that was asked for, where the id is the path. One that the storage does not list by now
+    /// stops the delete.
+    pub archives: Vec<Pid>,
     /// Not persisted: this op removes or moves a folder, else a file. Where the id is the path, the
     /// other kind can have taken its place by the time it runs: that one is left alone.
     pub folder: bool,
@@ -314,6 +318,7 @@ impl Op {
             overwrites: 0,
             offline_tries: 0,
             shown: None,
+            archives: Vec::new(),
             folder: false,
             group: None,
             extra: None,
@@ -777,6 +782,7 @@ impl<B: Backend> Core<B> {
                         overwrites: 0,
                         offline_tries: 0,
                         shown: None,
+                        archives: Vec::new(),
                         folder: false,
                         group,
                         extra,
@@ -2646,8 +2652,10 @@ impl<B: Backend> Core<B> {
         let mut archives = Vec::new();
         if folder && self.caps().path_ids && op.group.is_none() {
             match self.archives_below(&pid).await {
-                Ok(Some(listed)) => archives = listed,
-                Ok(None) => {
+                Ok(Some(listed)) if op.archives.iter().all(|a| listed.contains(a)) => {
+                    archives = listed;
+                }
+                Ok(_) => {
                     let e = self.not_shown(&op.dest);
                     return Ok(Some(self.not_deleted(op, e)));
                 }
@@ -2716,6 +2724,22 @@ impl<B: Backend> Core<B> {
             true => Ok(()),
             false => Err(self.not_shown(&op.dest)),
         }
+    }
+
+    /// The archives that the index shows in the folder `pid` or below it.
+    pub(crate) fn archives_in(&self, pid: &str) -> Vec<Pid> {
+        let idx = self.index.lock();
+        let (mut dirs, mut all) = (vec![pid.to_string()], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for n in idx.nodes_under(&dir) {
+                if n.is_dir {
+                    dirs.push(n.pid);
+                } else if cbz_stem(&nfc(&n.name_raw)).is_some() {
+                    all.push(n.pid);
+                }
+            }
+        }
+        all
     }
 
     /// Ids that are paths: the archives that the index shows in the folder `pid` or below

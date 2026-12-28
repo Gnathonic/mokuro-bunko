@@ -1891,6 +1891,48 @@ async fn a_bridge_request_polls_at_once_and_holds_the_active_interval_for_five_m
     assert_eq!(r.fake.calls(FakeOp::Changes), before);
 }
 
+/// Whoever misses a file has the feed look at once. Many who ask do not keep it looking all
+/// the time, and what came before the last of them asked is still found within seconds.
+#[tokio::test(start_paused = true)]
+async fn a_missed_file_is_looked_for_at_once_but_not_all_the_time() {
+    for mk in [FakeBackend::webdav_plain, FakeBackend::folder_like] {
+        let f = mk();
+        seed(&f, &["A/v1.cbz"]);
+        // No poll comes by itself.
+        let hour = Duration::from_secs(3600);
+        let cfg = FeedConfig {
+            poll_active: hour,
+            poll_idle: hour,
+            ..config()
+        };
+        let mut r = rig_with(Arc::new(f), cfg, None);
+        r.ready().await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let calls = r.fake.calls(FakeOp::Changes);
+        for _ in 0..200 {
+            r.feed.look_again();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let looks = r.fake.calls(FakeOp::Changes) - calls;
+        assert!((4..=5).contains(&looks), "{looks} in 20 s");
+
+        // The one that is due by now, and one more for what comes right after it.
+        for new in ["A/v2.cbz", "A/v3.cbz"] {
+            put(&r.fake, new);
+            let t = Instant::now();
+            r.feed.look_again();
+            assert_eq!(r.next().await, added(new, false));
+            let took = Instant::now() - t;
+            assert!(took < Duration::from_secs(6), "{new}: {took:?}");
+        }
+        // Nobody asks any more.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let calls = r.fake.calls(FakeOp::Changes);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(r.fake.calls(FakeOp::Changes), calls);
+    }
+}
+
 /// OCR work keeps the feed active for as long as it is noted, and five minutes past
 /// the last note.
 #[tokio::test(start_paused = true)]

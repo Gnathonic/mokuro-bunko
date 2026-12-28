@@ -1273,6 +1273,74 @@ async fn a_delete_without_the_library_folder_is_a_503() {
     }
 }
 
+/// A volume or a series that the storage does not show is no longer listed, and its DELETE is
+/// refused. It works again soon after the files are back, with an hour to go to the next poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_comes_back_can_be_deleted_before_the_next_poll() {
+    let (volume, series) = (
+        "/mokuro-reader/Series/Vol%201.cbz",
+        "/mokuro-reader/Series/",
+    );
+    // What is away, what is deleted, and the answer once the library does not list it.
+    let cases = [
+        ("Series/Vol 1.cbz", volume, 503),
+        ("Series/Vol 1.cbz", series, 403),
+        ("Series", series, 503),
+    ];
+    let one = async |(away, path, refused): (&str, &str, u16)| {
+        let what = format!("{away} away: DELETE {path}");
+        let fake = fake_library(FakeBackend::webdav_plain());
+        let server = Server::start(&fake, |c| {
+            no_lease(c);
+            c.poll_active = Duration::from_secs(3600);
+            c.poll_idle = Duration::from_secs(3600);
+        })
+        .await;
+        eventually("Bunko's cover", Duration::from_secs(30), || {
+            cloud(&fake, "Series/Vol 1.webp").is_some()
+        })
+        .await;
+        server.idle().await;
+        let known = Known::note(&server);
+        let files = ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"]
+            .map(|name| (name, cloud(&fake, &format!("Series/{name}")).unwrap()));
+        fake.reader_delete(&format!("{ROOT}/{away}"));
+        let delete = || server.dav("DELETE", path, &[], None);
+        // The feed looks meanwhile, so the library can list it or not: refused either way.
+        let r = delete().await;
+        assert!([503, 403].contains(&r.status), "{what}: {}", r.text());
+        let listed = server.services.core.layout.library().join(away);
+        eventually("the look", Duration::from_secs(30), || {
+            !bunko_store::fs::exists(&listed)
+        })
+        .await;
+        let r = delete().await;
+        assert_eq!(r.status, refused, "{what}: {}", r.text());
+        assert_eq!(known.left(&server), [true; 3], "{what}");
+
+        for (name, bytes) in &files {
+            if cloud(&fake, &format!("Series/{name}")).is_none() {
+                fake.reader_put(&format!("{ROOT}/Series/{name}"), bytes);
+            }
+        }
+        let back = Instant::now();
+        let r = loop {
+            let r = delete().await;
+            if r.status == 204 || back.elapsed() > Duration::from_secs(30) {
+                break r;
+            }
+            assert_eq!(known.left(&server), [true; 3], "{what}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(r.status, 204, "{what}: {}", r.text());
+        assert_eq!(known.left(&server), [false; 3], "{what}");
+        assert!(cloud(&fake, "Series/Vol 1.cbz").is_none(), "{what}");
+        server.stop().await;
+    };
+    let [a, b, c] = cases.map(one);
+    tokio::join!(a, b, c);
+}
+
 /// A connected folder cannot take a series whole that is a disk of its own. Mokuro Reader
 /// then deletes what is in it one by one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

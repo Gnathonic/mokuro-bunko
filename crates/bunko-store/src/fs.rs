@@ -169,6 +169,17 @@ pub fn remove_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
     route(p, |s| s.remove_dir_all(p), || std::fs::remove_dir_all(p))
 }
 
+/// [`remove_dir_all`] of a folder in which the caller found these `archives`
+/// ([`crate::LibraryStore::remove_dir_with`]).
+pub fn remove_dir_with(p: impl AsRef<Path>, archives: &[PathBuf]) -> io::Result<()> {
+    let p = p.as_ref();
+    route(
+        p,
+        |s| s.remove_dir_with(p, archives),
+        || std::fs::remove_dir_all(p),
+    )
+}
+
 /// `std::fs::rename` (spec §3.4): within one store, the store's `rename`; from an
 /// unmounted path into a store, `publish` with the default intent; between two
 /// different stores, `CrossesDevices`.

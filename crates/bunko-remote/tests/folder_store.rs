@@ -902,8 +902,14 @@ fn put_back(from: &Path, to: &Path) {
     std::fs::rename(to, from).unwrap();
 }
 
-/// A delete that could not reach the library folder is an error, and the next try takes the
-/// files.
+/// The look that a refused delete asks for: the library lists `rel` no more, which the test
+/// put away.
+fn wait_unlisted(t: &T, rel: &str) {
+    wait_until("the look", || !fs::exists(t.abs(rel)));
+}
+
+/// A delete that could not reach the library folder is an error, and takes no file. The next
+/// try after they are back does.
 #[test]
 fn a_delete_without_the_library_folder_is_an_error() {
     // Its folder is gone, is empty, or holds a file that others left there.
@@ -917,7 +923,13 @@ fn a_delete_without_the_library_folder_is_an_error() {
             }
             let e = t.remove(rel).expect_err(&format!("{what}: {rel}"));
             assert!(bunko_store::is_unavailable(&e), "{what}: {rel}: {e}");
-            assert!(fs::exists(t.abs(rel)), "{what}: {rel}");
+            assert!(aside.join(rel).exists(), "{what}: {rel}");
+            if what == "stray" {
+                wait_unlisted(&t, rel);
+            } else {
+                // Without its folder the library is away, and stays as it was.
+                assert!(fs::exists(t.abs(rel)), "{what}: {rel}");
+            }
             put_back(&t.lib, &aside);
             assert!(t.disk(rel).exists());
             wait_until("the next try", || t.remove(rel).is_ok());
@@ -936,9 +948,10 @@ fn a_delete_without_the_series_folder_is_an_error() {
         set_aside(&t.disk("S"), &aside, true);
         let e = t.remove(rel).expect_err(rel);
         assert!(bunko_store::is_unavailable(&e), "{rel}: {e}");
-        assert!(fs::exists(t.abs(rel)), "{rel}");
+        assert!(aside.join(&rel["S/".len()..]).exists(), "{rel}");
+        wait_unlisted(&t, rel);
         put_back(&t.disk("S"), &aside);
-        t.remove(rel).unwrap();
+        wait_until("the next try", || t.remove(rel).is_ok());
         assert!(!t.disk(rel).exists(), "{rel}");
     }
 }
@@ -949,12 +962,12 @@ fn a_series_delete_without_its_folder_is_an_error() {
     let one: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("A/a.cbz", b"zip")];
     let more: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")];
     let below: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("S/Extra/w.cbz", b"zip")];
-    for (files, away, rel) in [
-        (one, "S", "S/v.cbz"),
-        (one, "S", "S"),
-        (more, "S", "S"),
-        (below, "S", "S"),
-        (below, "S/Extra", "S"),
+    for (files, away, archive, rel) in [
+        (one, "S", "v.cbz", "S/v.cbz"),
+        (one, "S", "v.cbz", "S"),
+        (more, "S", "v.cbz", "S"),
+        (below, "S", "v.cbz", "S"),
+        (below, "S/Extra", "w.cbz", "S"),
     ] {
         let what = format!("{} files, {away} away: {rel}", files.len());
         let mut t = T::with(files, lease_quick);
@@ -969,8 +982,9 @@ fn a_series_delete_without_its_folder_is_an_error() {
         set_aside(&t.disk(away), &aside, true);
         let e = t.remove(rel).expect_err(&what);
         assert!(bunko_store::is_unavailable(&e), "{what}: {e}");
-        assert!(fs::exists(t.abs("S/v.cbz")), "{what}");
+        assert!(aside.join(archive).exists(), "{what}");
         assert!(t.disk(away).exists(), "{what}");
+        wait_unlisted(&t, &format!("{away}/{archive}"));
         put_back(&t.disk(away), &aside);
         wait_until("the next try", || t.remove(rel).is_ok());
         assert!(!t.disk(rel).exists(), "{what}");
@@ -987,7 +1001,7 @@ fn a_series_delete_without_its_folder_is_an_error() {
 /// the empty folder that is left is not the series.
 #[test]
 fn a_series_whose_files_go_during_its_delete_is_an_error() {
-    for away in ["S", "S/Extra"] {
+    for (away, archive) in [("S", "v.cbz"), ("S/Extra", "w.cbz")] {
         let t = T::unwatched(&[("S/v.cbz", b"zip"), ("S/Extra/w.cbz", b"zip")]);
         let aside = t.tmp.path().join("aside");
         let (from, to, first) = (t.disk(away), aside.clone(), AtomicBool::new(true));
@@ -999,8 +1013,9 @@ fn a_series_whose_files_go_during_its_delete_is_an_error() {
         })));
         let e = t.remove("S").expect_err(away);
         assert!(bunko_store::is_unavailable(&e), "{away}: {e}");
-        assert!(fs::exists(t.abs("S/v.cbz")), "{away}");
-        assert!(t.disk(away).exists() && aside.exists(), "{away}");
+        assert!(aside.join(archive).exists(), "{away}");
+        assert!(t.disk(away).exists(), "{away}");
+        wait_unlisted(&t, &format!("{away}/{archive}"));
         put_back(&t.disk(away), &aside);
         wait_until("the next try", || t.remove("S").is_ok());
         assert!(!t.disk("S").exists() && !fs::exists(t.abs("S")), "{away}");
@@ -1041,11 +1056,7 @@ fn a_file_bunko_cannot_take_is_not_deleted() {
         for (rel, r) in results.into_iter().filter(|_| bound) {
             assert!(r.is_err(), "{mode:o}: {rel}");
             assert!(t.disk(rel).exists(), "{mode:o}: {rel}");
-            // The feed can have looked meanwhile, and lists it again now.
-            wait_until("the next try", || {
-                t.s().feed().poll_now();
-                t.remove(rel).is_ok()
-            });
+            wait_until("the next try", || t.remove(rel).is_ok());
             assert!(!t.disk(rel).exists(), "{mode:o}: {rel}");
         }
     }

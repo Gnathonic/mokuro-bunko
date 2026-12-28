@@ -2304,15 +2304,19 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     }
 
     fn remove_file(&self, p: &Path) -> io::Result<()> {
-        self.remove_impl(p, crate::write::Remove::File)
+        self.remove_impl(p, crate::write::Remove::File, &[])
     }
 
     fn remove_dir(&self, p: &Path) -> io::Result<()> {
-        self.remove_impl(p, crate::write::Remove::EmptyDir)
+        self.remove_impl(p, crate::write::Remove::EmptyDir, &[])
     }
 
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
-        self.remove_impl(p, crate::write::Remove::Tree)
+        self.remove_impl(p, crate::write::Remove::Tree, &[])
+    }
+
+    fn remove_dir_with(&self, p: &Path, archives: &[PathBuf]) -> io::Result<()> {
+        self.remove_impl(p, crate::write::Remove::Tree, archives)
     }
 
     fn create_dir(&self, p: &Path) -> io::Result<()> {
@@ -2456,5 +2460,9 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     /// reader's direct write keeps it at the active interval for five minutes.
     fn note_activity(&self, why: bunko_store::Activity) {
         self.core.feed.note_activity(why);
+    }
+
+    fn look_again(&self) {
+        self.core.feed.look_again();
     }
 }

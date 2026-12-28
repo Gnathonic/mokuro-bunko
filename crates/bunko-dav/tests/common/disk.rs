@@ -15,8 +15,9 @@ use parking_lot::Mutex;
 pub type Rule = Box<dyn FnMut(&str, &Path) -> io::Result<()> + Send>;
 
 /// This computer's disk. The rule is asked before each `list` (a folder), `remove` (a
-/// file), `rmdir` and `tree` (a folder), and told of each `removed` file and `felled`
-/// tree. `remote` only marks a store elsewhere, so that the mount table is asked at all.
+/// file), `rmdir` and `tree` (a folder), and told of each `removed` file, each `felled` tree
+/// and each `look` asked for. An archive that has to be in a folder is `expected` before that
+/// goes. `remote` only marks a store elsewhere, so that the mount table is asked at all.
 struct Disk {
     inner: LocalStore,
     remote: bool,
@@ -116,6 +117,15 @@ impl LibraryStore for Disk {
         self.fell(p)?;
         self.ask("felled", p)
     }
+    fn remove_dir_with(&self, p: &Path, archives: &[PathBuf]) -> io::Result<()> {
+        for archive in archives {
+            self.ask("expected", archive)?;
+            if !archive.exists() {
+                return Err(bunko_store::unavailable("an archive is not there"));
+            }
+        }
+        self.remove_dir_all(p)
+    }
     fn create_dir(&self, p: &Path) -> io::Result<()> {
         self.inner.create_dir(p)
     }
@@ -124,6 +134,9 @@ impl LibraryStore for Disk {
     }
     fn watch(&self, s: WatchSink) -> io::Result<WatchGuard> {
         self.inner.watch(s)
+    }
+    fn look_again(&self) {
+        let _ = self.ask("look", self.root());
     }
 }
 

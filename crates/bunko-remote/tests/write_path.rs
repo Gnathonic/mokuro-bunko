@@ -755,8 +755,9 @@ fn a_delete_that_a_stop_cut_short_is_heard_of_later() {
             let pid = t.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap().pid;
             t.s()
                 .set_failpoint(Some(Arc::new(|at: &str| at == "uploaded")));
-            // The feed is behind the outbox, before the stop and after it.
-            let behind = t.fake.hold_page_with(&pid);
+            // The feed is behind the outbox, before the stop and after it. The first page is
+            // never answered: what is left of the stopped store would still apply it.
+            let before = t.fake.hold_page_with(&pid);
             let r = match rel {
                 "S" => fs::remove_dir_all(t.abs(rel)),
                 _ => fs::remove_file(t.abs(rel)),
@@ -766,13 +767,14 @@ fn a_delete_that_a_stop_cut_short_is_heard_of_later() {
                 t.fake.node_at(&format!("{FOLDER}/{rel}")).is_none(),
                 "{rel}"
             );
+            assert!(before.wait_cut(WAIT), "{rel}: the page before the stop");
             t.stop();
-            drop(behind);
-            let behind = t.fake.hold_page_with(&pid);
+            let after = t.fake.hold_page_with(&pid);
             t.start();
             t.idle();
+            assert!(after.wait_cut(WAIT), "{rel}: the page after it");
             assert!(t.hooks.removed.lock().is_empty(), "{rel}");
-            drop(behind);
+            drop(after);
             wait_until("the feed", || !t.hooks.removed.lock().is_empty());
             assert_eq!(*t.hooks.removed.lock(), [t.abs(rel)], "{rel}");
             assert!(!fs::exists(t.abs(rel)) && fs::exists(t.abs("T/W.cbz")));
@@ -3348,6 +3350,43 @@ fn a_delete_without_the_library_folder_is_an_error() {
             assert!(bunko_store::is_unavailable(&e), "{name}: {rel}: {e}");
             assert!(fs::exists(t.abs(rel)), "{name}: {rel}");
             drop(held);
+        }
+    }
+}
+
+/// A volume of a series goes from the storage, and the feed says so while the DELETE of the
+/// series is on its way: its caller still took it for listed. Nothing is deleted. Where a file
+/// has an id of its own, somebody deleted it, and the rest goes.
+#[test]
+fn a_series_that_loses_a_volume_during_its_delete_stays() {
+    for (name, mk) in all_profiles() {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")]);
+        t.wait_steady();
+        let by_path = t.fake.caps().path_ids;
+        let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+        let held = Mutex::new(Some(t.fake.hold_page_with(&pid)));
+        t.fake.reader_delete_pid(&pid);
+        let (store, gone) = (Arc::downgrade(t.s()), t.abs("S/v.cbz"));
+        t.s().set_failpoint(Some(Arc::new(move |at: &str| {
+            if at == "STAGED" && held.lock().take().is_some() {
+                store.upgrade().unwrap().feed().poll_now();
+                wait_until("the feed", || !fs::exists(&gone));
+            }
+            false
+        })));
+        let r = fs::remove_dir_all(t.abs("S"));
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        t.s().set_failpoint(None);
+        assert_eq!(r.is_err(), by_path, "{name}: {r:?}");
+        assert_eq!(t.remote_bytes("S/w.cbz").is_some(), by_path, "{name}");
+        if let Err(e) = r {
+            assert!(bunko_store::is_unavailable(&e), "{name}: {e}");
+            // The same for a caller that saw it a moment before it went.
+            let e = fs::remove_dir_with(t.abs("S"), &[t.abs("S/v.cbz")]).unwrap_err();
+            assert!(bunko_store::is_unavailable(&e), "{name}: {e}");
+            assert!(t.remote_bytes("S/w.cbz").is_some(), "{name}");
+            fs::remove_dir_with(t.abs("S"), &[t.abs("S/w.cbz")]).unwrap();
+            assert!(t.remote_bytes("S/w.cbz").is_none(), "{name}");
         }
     }
 }

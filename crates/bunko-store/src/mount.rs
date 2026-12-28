@@ -137,6 +137,12 @@ pub fn note_activity(p: &Path, why: Activity) {
     route(p, |s| s.note_activity(why), || ());
 }
 
+/// Have the store that covers `p` (if any) look for changes soon
+/// ([`LibraryStore::look_again`]).
+pub fn look_again(p: &Path) {
+    route(p, |s| s.look_again(), || ());
+}
+
 /// Whether two handles are the same mounted store.
 pub fn same_store(a: &Arc<dyn LibraryStore>, b: &Arc<dyn LibraryStore>) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))

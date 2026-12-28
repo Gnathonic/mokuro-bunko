@@ -807,6 +807,34 @@ async fn a_series_with_a_missing_volume_is_refused_and_untouched() {
     own.remembers("a folder that cannot go whole");
 }
 
+/// A storage elsewhere is looked at again for what a DELETE misses, and for nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_misses_a_volume_has_the_storage_looked_at() {
+    let own = Own::in_a(true);
+    own.env.hooks.know(&["Z/V.cbz", "Z/W.cbz", "Z/X.cbz"]);
+    let looks = Arc::new(AtomicUsize::new(0));
+    let seen = looks.clone();
+    own.when(move |op, _| {
+        seen.fetch_add(usize::from(op == "look"), Ordering::SeqCst);
+        Ok(())
+    });
+    for (path, code, looked) in [
+        ("/mokuro-reader/Z/X.cbz", 503, 1),
+        (Z, 403, 1),
+        (V, 204, 0),
+        ("/mokuro-reader/Z/V.mokuro", 204, 0),
+        (V, 404, 0),
+        (NONE, 404, 0),
+    ] {
+        let r = own.delete(path).await;
+        assert_eq!(r.code(), code, "{path}: {}", r.text());
+        assert_eq!(looks.swap(0, Ordering::SeqCst), looked, "{path}");
+    }
+    own.env.hooks.silent.store(true, Ordering::SeqCst);
+    unavailable(&own.delete(Z).await, "no records");
+    assert_eq!(looks.load(Ordering::SeqCst), 1, "no records");
+}
+
 /// Mokuro Reader deletes the archive first and asks for its files then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reader_deletes_a_refused_series_file_by_file() {
@@ -1149,6 +1177,28 @@ async fn what_leaves_the_index_during_a_delete_is_not_gone() {
             own.remembers(&what);
         }
     }
+}
+
+/// A volume leaves the index of a storage elsewhere after its series was found whole, and
+/// before that is deleted there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_that_goes_right_before_its_series_is_not_gone() {
+    let own = Own::in_a(true);
+    let (v, away) = (own.lib.join("Z/V.cbz"), own.lib.join("away"));
+    own.when(move |op, p| {
+        if op == "expected" && p.ends_with("V.cbz") && v.exists() {
+            std::fs::rename(&v, &away).unwrap();
+        }
+        Ok(())
+    });
+    unavailable(&own.delete(Z).await, "the series");
+    own.remembers("the series");
+    assert_eq!(own.on_disk(), ALL[1..], "the rest stays");
+    refused(&own.delete(Z).await, "1 volume", "the next try");
+    std::fs::rename(own.lib.join("away"), own.lib.join("Z/V.cbz")).unwrap();
+    *own.rule.lock() = None;
+    assert_eq!(own.delete(Z).await.code(), 204);
+    own.forgot_series("it is back");
 }
 
 /// COPY of a folder onto one, and what it copies goes once it was listed: that is no reason

@@ -126,6 +126,9 @@ use crate::names::{CONTROL_FILES, answers_for, is_series_queue_path, mark, nfc};
 const OFFLINE_AFTER: u32 = 3;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The least time between two looks that [`FeedHandle::look_again`] asks for: a look at a
+/// WebDAV server lists the whole library.
+const LOOK_GAP: Duration = Duration::from_secs(5);
 /// The pause for a `Throttled` without `Retry-After`.
 const THROTTLE_DEFAULT: Duration = Duration::from_secs(30);
 /// How long the active poll cadence outlives the last [`Activity`] (§5.3).
@@ -1540,6 +1543,8 @@ impl<B: Backend> Feed<B> {
             failing: self.core.failing.clone(),
             held_back: self.core.held_back.clone(),
             synced: self.core.synced.subscribe(),
+            asked: Mutex::new(i64::MIN),
+            rt: handle.clone(),
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1596,6 +1601,10 @@ pub struct FeedHandle {
     failing: Arc<Mutex<Option<String>>>,
     held_back: Arc<Mutex<HashSet<RelPath>>>,
     synced: watch::Receiver<bool>,
+    /// The [`Clock`] ms of the last look asked for by [`FeedHandle::look_again`]; it can
+    /// be still to come.
+    asked: Mutex<i64>,
+    rt: Handle,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1723,6 +1732,32 @@ impl FeedHandle {
     /// Poll now instead of at the next interval.
     pub fn poll_now(&self) {
         let _ = self.ctl.send(Ctl::Wake);
+    }
+
+    /// Poll soon, for somebody who asked for what the index does not show: at once, or
+    /// [`LOOK_GAP`] after the last poll asked for here. A poll always follows, however many
+    /// ask.
+    pub fn look_again(&self) {
+        let now = self.clock.now_ms();
+        let wait = {
+            let mut asked = self.asked.lock();
+            if *asked > now {
+                return; // that one is still to come
+            }
+            *asked = now.max(asked.saturating_add(ms(LOOK_GAP)));
+            *asked - now
+        };
+        if wait == 0 {
+            return self.poll_now();
+        }
+        // Weak: the engine ends when the last handle goes.
+        let ctl = self.ctl.downgrade();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+            if let Some(ctl) = ctl.upgrade() {
+                let _ = ctl.send(Ctl::Wake);
+            }
+        });
     }
 
     /// Apply the stashed removals (or follow a root change) after D19 tripped.
