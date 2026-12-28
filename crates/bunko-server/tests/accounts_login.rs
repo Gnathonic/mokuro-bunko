@@ -535,6 +535,72 @@ async fn logout_revokes_the_token_at_once() {
     }
 }
 
+/// From here on `event` on `auth_tokens` fails with SQLite's own "database or disk is
+/// full", as on a full disk.
+fn no_room_for(env: &Env, event: &str) {
+    env.db.with_writer_connection(|c| {
+        c.execute_batch(&format!(
+            "CREATE TABLE no_room_filler (x BLOB); \
+             CREATE TRIGGER no_room AFTER {event} ON auth_tokens BEGIN \
+               INSERT INTO no_room_filler VALUES (zeroblob(1000000)); END;"
+        ))
+        .unwrap();
+        let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        c.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))
+            .unwrap();
+    });
+}
+
+/// A sign-in needs room for its token: without it the answer says the disk is full, and
+/// only to someone who knows the password.
+#[tokio::test]
+async fn a_sign_in_on_a_full_disk_says_the_disk_is_full() {
+    let env = token_env();
+    no_room_for(&env, "INSERT");
+    let r = issue(&env, json!({"username": "alice", "password": APW})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (507, json!({"error": "The server's disk is full"}))
+    );
+    let r = issue(&env, json!({"username": "alice", "password": "wrong-1"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (401, json!({"error": "Invalid credentials"}))
+    );
+}
+
+/// A token whose last use cannot be written keeps its owner signed in; every reason to
+/// refuse one still holds.
+#[tokio::test]
+async fn a_full_disk_signs_nobody_out() {
+    let env = token_env();
+    let (alice, bob) = (
+        token(&env, "alice", APW).await,
+        token(&env, "bob", "bob-password-12").await,
+    );
+    let (expired, _) = env
+        .db
+        .create_auth_token("alice", bunko_db::TokenKind::Web, "", Some(-1.0))
+        .unwrap();
+    env.db.disable_user("bob").unwrap();
+    env.db
+        .with_writer_connection(|c| {
+            c.execute(
+                "UPDATE auth_tokens SET last_used_at = last_used_at - 61",
+                [],
+            )
+        })
+        .unwrap();
+    no_room_for(&env, "UPDATE");
+    for _ in 0..2 {
+        let r = me(&env, Some(&bearer(&alice))).await;
+        assert_eq!((r.status, &r.json()["username"]), (200, &json!("alice")));
+    }
+    for refused in [&bob, &expired, &"nope".to_string()] {
+        assert_eq!(me(&env, Some(&bearer(refused))).await.status, 401);
+    }
+}
+
 #[tokio::test]
 async fn expired_tokens_are_pruned_on_issue() {
     let env = token_env();

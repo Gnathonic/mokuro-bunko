@@ -57,9 +57,13 @@ pub async fn blocking<T: Send + 'static>(
     })
 }
 
-/// A database call's failure, logged; the caller answers 500.
+/// A database call's failure, logged, as its answer: 507 when the server's disk is full,
+/// else 500.
 pub fn db_failed(what: &str, e: &bunko_db::DbError) -> Response {
     error!("{what}: {e}");
+    if e.is_disk_full() {
+        return json_error(507, "The server's disk is full");
+    }
     internal_error()
 }
 

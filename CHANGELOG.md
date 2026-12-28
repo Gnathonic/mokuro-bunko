@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A full disk no longer signs anybody out.** Bunko could not write down when a session
+  was last used, and refused it for that. It now stays signed in, so an admin can still
+  delete volumes to make room. A new sign-in needs room on the disk; without it, the
+  answer says that the server's disk is full (507, was 500).
+- **When the server's user has used up its disk quota,** a WebDAV request that fails for
+  it, such as making a folder, is answered like one on a full disk (507, was 500). Uploads
+  already were.
+
 ## [0.8.0-beta.4] - 2026-12-27
 
 OCR no longer uses more and more memory while it works through a long queue, on a

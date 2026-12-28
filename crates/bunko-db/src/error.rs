@@ -58,6 +58,15 @@ impl DbError {
         )
     }
 
+    /// True when SQLite had no room to write (`SQLITE_FULL`, "database or disk is full").
+    pub fn is_disk_full(&self) -> bool {
+        matches!(
+            self,
+            DbError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DiskFull
+        )
+    }
+
     /// True for SQLite's "database is locked" (`SQLITE_BUSY` and its extended codes).
     pub fn is_busy(&self) -> bool {
         matches!(self, DbError::Sqlite(e) if crate::database::is_busy(e))
