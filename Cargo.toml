@@ -78,8 +78,8 @@ ndarray = "0.17"
 ort = { version = "=2.0.0-rc.13", default-features = false }
 tempfile = "3"
 
-# Our own copy of SQLite, as rusqlite uses it (third_party/README.md). Cargo only warns when
-# a newer rusqlite no longer takes this version.
+# Our own copy of SQLite, with a patch (third_party/README.md). Cargo only warns when a newer
+# rusqlite no longer takes this version; bunko-db does not link then (`wal_faults`).
 [patch.crates-io]
 libsqlite3-sys = { path = "third_party/libsqlite3-sys" }
 

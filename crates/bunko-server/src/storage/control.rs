@@ -842,7 +842,7 @@ pub fn storage_problems(
         Some((bunko_remote::room::DiskState::Full, _)) => push(
             "storage-disk-full",
             "fail",
-            "The server's disk is full: the library is served without caching, uploads are refused".into(),
+            "The server's disk is full or cannot be written: the library is served without caching, uploads are refused".into(),
             Some("Free space on the disk that holds Bunko's data folder. Bunko goes on by itself once there is room.".into()),
         ),
         Some((bunko_remote::room::DiskState::Low, floor)) => push(

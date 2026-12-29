@@ -613,6 +613,7 @@ dependencies = [
  "bunko-core",
  "chrono",
  "hex",
+ "libc",
  "parking_lot",
  "rand 0.10.3",
  "rusqlite",

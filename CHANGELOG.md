@@ -6,6 +6,9 @@
 - **SQLite is now 3.51.3.** It repairs a fault in SQLite itself: when two connections
   wrote to one database at exactly the same moment, the file could, very rarely, be
   damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
+- **An index page of a database that cannot be read or stored is an error of that one
+  request** on Linux too, as it already is on Windows. Bunko builds SQLite from its own
+  copy for that, with one patch (`third_party/README.md`).
 
 ## [0.8.0-beta.4] - 2026-12-27
 

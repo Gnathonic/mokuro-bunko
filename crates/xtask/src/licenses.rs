@@ -454,7 +454,7 @@ fn render(
             md,
             "## SQLite\n\nSQLite {sqlite} (https://sqlite.org) is in the public domain. It is compiled \
              into the program from this project's own copy of the libsqlite3-sys crate (MIT, in the \
-             table below), `third_party/` in the source.\n"
+             table below), with a change of ours: `third_party/` in the source.\n"
         );
     }
     if full {

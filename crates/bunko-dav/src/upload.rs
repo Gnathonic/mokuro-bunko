@@ -193,7 +193,11 @@ impl Rejection {
                 ..Rejection::new(
                     507,
                     "disk-full",
-                    "The server's disk is full; the upload was not stored.",
+                    if bunko_store::is_local_disk_full(e) {
+                        "The server's disk is full or cannot be written; the upload was not stored."
+                    } else {
+                        "The server's disk is full; the upload was not stored."
+                    },
                     false,
                 )
             };
@@ -1030,7 +1034,7 @@ pub fn failure_for_status(code: u16) -> (u16, &'static str, String, bool) {
         507 => (
             507,
             "disk-full",
-            "The server's disk is full.".to_string(),
+            "The server's disk is full or cannot be written.".to_string(),
             false,
         ),
         other => (
