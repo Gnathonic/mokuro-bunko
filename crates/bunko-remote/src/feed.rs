@@ -126,8 +126,8 @@ use crate::names::{CONTROL_FILES, answers_for, is_series_queue_path, mark, nfc};
 const OFFLINE_AFTER: u32 = 3;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
-/// The least time between two looks that [`FeedHandle::look_again`] asks for: a look at a
-/// WebDAV server lists the whole library.
+/// The least rest between a look and the next one that [`FeedHandle::look_again`] asks for.
+/// It is at least as long as that look took: one at a WebDAV server lists the whole library.
 const LOOK_GAP: Duration = Duration::from_secs(5);
 /// The pause for a `Throttled` without `Retry-After`.
 const THROTTLE_DEFAULT: Duration = Duration::from_secs(30);
@@ -775,6 +775,8 @@ struct Core<B: Backend> {
     held_back: Arc<Mutex<HashSet<RelPath>>>,
     /// The first sync of this run is over ([`FeedHandle::wait_synced`]).
     synced: watch::Sender<bool>,
+    /// A look was asked for and has not begun ([`FeedHandle::look_again`]).
+    asked: Arc<AtomicBool>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -1467,6 +1469,7 @@ impl<B: Backend> Feed<B> {
                 failing: Arc::default(),
                 held_back: Arc::default(),
                 synced: watch::channel(false).0,
+                asked: Arc::default(),
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1543,8 +1546,7 @@ impl<B: Backend> Feed<B> {
             failing: self.core.failing.clone(),
             held_back: self.core.held_back.clone(),
             synced: self.core.synced.subscribe(),
-            asked: Mutex::new(i64::MIN),
-            rt: handle.clone(),
+            asked: self.core.asked.clone(),
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1567,6 +1569,7 @@ impl<B: Backend> Feed<B> {
             reauth: false,
             stop: false,
             sync_done: 0,
+            began: Instant::now(),
             deferred: Vec::new(),
         };
         FeedHandle {
@@ -1578,6 +1581,8 @@ impl<B: Backend> Feed<B> {
 
 enum Ctl {
     Wake,
+    /// Somebody set [`Core::asked`].
+    Look,
     Confirm,
     Resume,
     Shutdown,
@@ -1601,10 +1606,8 @@ pub struct FeedHandle {
     failing: Arc<Mutex<Option<String>>>,
     held_back: Arc<Mutex<HashSet<RelPath>>>,
     synced: watch::Receiver<bool>,
-    /// The [`Clock`] ms of the last look asked for by [`FeedHandle::look_again`]; it can
-    /// be still to come.
-    asked: Mutex<i64>,
-    rt: Handle,
+    /// See [`Core::asked`].
+    asked: Arc<AtomicBool>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1734,30 +1737,13 @@ impl FeedHandle {
         let _ = self.ctl.send(Ctl::Wake);
     }
 
-    /// Poll soon, for somebody who asked for what the index does not show: at once, or
-    /// [`LOOK_GAP`] after the last poll asked for here. A poll always follows, however many
-    /// ask.
+    /// Poll soon, for somebody who asked for what the index does not show: at once, or when
+    /// the feed has rested for [`LOOK_GAP`] and for as long as its last look took. A look
+    /// always follows, however many ask.
     pub fn look_again(&self) {
-        let now = self.clock.now_ms();
-        let wait = {
-            let mut asked = self.asked.lock();
-            if *asked > now {
-                return; // that one is still to come
-            }
-            *asked = now.max(asked.saturating_add(ms(LOOK_GAP)));
-            *asked - now
-        };
-        if wait == 0 {
-            return self.poll_now();
+        if !self.asked.swap(true, Ordering::AcqRel) {
+            let _ = self.ctl.send(Ctl::Look);
         }
-        // Weak: the engine ends when the last handle goes.
-        let ctl = self.ctl.downgrade();
-        self.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
-            if let Some(ctl) = ctl.upgrade() {
-                let _ = ctl.send(Ctl::Wake);
-            }
-        });
     }
 
     /// Apply the stashed removals (or follow a root change) after D19 tripped.
@@ -1876,9 +1862,29 @@ struct Engine<B: Backend> {
     reauth: bool,
     stop: bool,
     sync_done: u64,
+    /// When the look began that is running, or the last one.
+    began: Instant,
     /// What dropping a vacated root reported, announced after the FULL_SYNC that
     /// re-places its moved children (only what is then still gone).
     deferred: Vec<IndexChange>,
+}
+
+/// The next control message; or, from `due` on, that a look was asked for.
+async fn woken(
+    rx: &mut mpsc::UnboundedReceiver<Ctl>,
+    asked: &AtomicBool,
+    due: Instant,
+) -> Option<Ctl> {
+    loop {
+        let look = asked.load(Ordering::Acquire);
+        tokio::select! {
+            _ = tokio::time::sleep_until(due), if look => return Some(Ctl::Look),
+            c = rx.recv() => match c {
+                Some(Ctl::Look) => {}
+                c => return c,
+            },
+        }
+    }
 }
 
 impl<B: Backend> Engine<B> {
@@ -1888,6 +1894,9 @@ impl<B: Backend> Engine<B> {
         }
         self.publish_state();
         while !self.stop {
+            self.began = Instant::now();
+            // Whoever asks from here on can have missed something newer.
+            self.core.asked.swap(false, Ordering::AcqRel);
             let r = match self.phase {
                 Phase::Locate => self.locate().await,
                 Phase::FullSync => self.full_sync().await,
@@ -1994,18 +2003,24 @@ impl<B: Backend> Engine<B> {
                     self.confirmed = true;
                 }
             }
-            Some(Ctl::Wake) | Some(Ctl::Resume) => {}
+            Some(Ctl::Wake | Ctl::Look | Ctl::Resume) => {}
         }
     }
 
-    /// Sleep `d`, or less if a control message arrives.
+    /// The look is over: when the next one may come that somebody asked for.
+    fn rested(&self) -> Instant {
+        Instant::now() + self.began.elapsed().max(LOOK_GAP)
+    }
+
+    /// Sleep `d`, or less if a control message arrives or a look that was asked for is due.
     async fn idle(&mut self, d: Duration) {
         if self.stop {
             return;
         }
+        let due = self.rested();
         tokio::select! {
             _ = tokio::time::sleep(d) => {}
-            c = self.rx.recv() => self.on_ctl(c),
+            c = woken(&mut self.rx, &self.core.asked, due) => self.on_ctl(c),
         }
     }
 
@@ -2069,7 +2084,7 @@ impl<B: Backend> Engine<B> {
                     match self.rx.recv().await {
                         Some(Ctl::Resume) => break,
                         c @ (None | Some(Ctl::Shutdown) | Some(Ctl::Confirm)) => self.on_ctl(c),
-                        Some(Ctl::Wake) => {}
+                        Some(Ctl::Wake | Ctl::Look) => {}
                     }
                 }
                 self.reauth = false;
@@ -2518,11 +2533,12 @@ impl<B: Backend> Engine<B> {
             let Some(cur) = self.cursor.clone() else {
                 return Ok(());
             };
+            let due = self.rested();
             let r = {
                 let core = &self.core;
                 tokio::select! {
                     r = core.backend.wait_change(&cur, wait) => Ok(r),
-                    c = self.rx.recv() => Err(c),
+                    c = woken(&mut self.rx, &core.asked, due) => Err(c),
                 }
             };
             match r {

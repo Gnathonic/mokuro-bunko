@@ -92,7 +92,20 @@ impl T {
         });
         t.publish("S/own.cbz", b"own zip").unwrap();
         t.idle();
+        t.settle_feed();
         t
+    }
+
+    /// The look that a start ends with is over: one that is running when a test puts a
+    /// folder away can find a part of it gone. The first round can leave one more look to
+    /// come, the second does not.
+    fn settle_feed(&self) {
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(self.disk(name), b"a look").unwrap();
+            self.s().feed().poll_now();
+            wait_until("a look", || fs::exists(self.abs(name)));
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn remove(&self, rel: &str) -> std::io::Result<()> {
@@ -962,13 +975,14 @@ fn a_series_delete_without_its_folder_is_an_error() {
     let one: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("A/a.cbz", b"zip")];
     let more: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")];
     let below: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("S/Extra/w.cbz", b"zip")];
-    for (files, away, archive, rel) in [
+    let cases = [
         (one, "S", "v.cbz", "S/v.cbz"),
         (one, "S", "v.cbz", "S"),
         (more, "S", "v.cbz", "S"),
         (below, "S", "v.cbz", "S"),
         (below, "S/Extra", "w.cbz", "S"),
-    ] {
+    ];
+    let case = |files: &[(&str, &[u8])], away: &str, archive: &str, rel: &str| {
         let what = format!("{} files, {away} away: {rel}", files.len());
         let mut t = T::with(files, lease_quick);
         t.stop();
@@ -978,6 +992,7 @@ fn a_series_delete_without_its_folder_is_an_error() {
             t.s().lease().map(|l| l.event()) == Some(LeaseEvent::Acquired)
         });
         t.idle();
+        t.settle_feed();
         let aside = t.tmp.path().join("aside");
         set_aside(&t.disk(away), &aside, true);
         let e = t.remove(rel).expect_err(&what);
@@ -985,11 +1000,18 @@ fn a_series_delete_without_its_folder_is_an_error() {
         assert!(aside.join(archive).exists(), "{what}");
         assert!(t.disk(away).exists(), "{what}");
         wait_unlisted(&t, &format!("{away}/{archive}"));
+        assert_eq!(fs::exists(t.abs("S/v.cbz")), away != "S", "{what}");
         put_back(&t.disk(away), &aside);
         wait_until("the next try", || t.remove(rel).is_ok());
         assert!(!t.disk(rel).exists(), "{what}");
         assert!(!fs::exists(t.abs(rel)), "{what}");
-    }
+    };
+    // All at once: the feed rests between two looks.
+    std::thread::scope(|s| {
+        for (files, away, archive, rel) in cases {
+            s.spawn(move || case(files, away, archive, rel));
+        }
+    });
     // A series without a volume is a folder, and goes.
     let t = T::unwatched(&[("S/v.cbz", b"zip")]);
     fs::create_dir(t.abs("New")).unwrap();
@@ -1016,6 +1038,7 @@ fn a_series_whose_files_go_during_its_delete_is_an_error() {
         assert!(aside.join(archive).exists(), "{away}");
         assert!(t.disk(away).exists(), "{away}");
         wait_unlisted(&t, &format!("{away}/{archive}"));
+        assert_eq!(fs::exists(t.abs("S/v.cbz")), away != "S", "{away}");
         put_back(&t.disk(away), &aside);
         wait_until("the next try", || t.remove("S").is_ok());
         assert!(!t.disk("S").exists() && !fs::exists(t.abs("S")), "{away}");

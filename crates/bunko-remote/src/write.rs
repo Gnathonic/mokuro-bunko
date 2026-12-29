@@ -818,14 +818,17 @@ impl<B: Backend> RemoteStore<B> {
         fits(&e)?;
         // The feed can take an archive out of the index at any time. After this the op misses
         // it; one that went before, and that the caller still saw, is missed right here.
-        let mut held = Vec::new();
+        let (mut held, mut elsewhere) = (Vec::new(), Vec::new());
         if let (Remove::Tree, true, Some(pid)) = (how, self.core.caps().path_ids, &e.winner_pid) {
             held = self.core.archives_in(pid);
             for archive in archives {
                 let at = self.rel(archive)?;
                 let local = self.core.staging.lock().contains_key(&at);
-                if !local && self.core.index.lock().lookup(&at).is_none() {
-                    return Err(self.core.not_shown(&rel));
+                let shown = self.core.index.lock().lookup(&at);
+                match shown.map(|e| e.winner_pid) {
+                    None if !local => return Err(self.core.not_shown(&rel)),
+                    Some(Some(pid)) if !held.contains(&pid) => elsewhere.push((at, pid)),
+                    _ => {}
                 }
             }
         }
@@ -881,6 +884,13 @@ impl<B: Backend> RemoteStore<B> {
                 None => Ok(()),
             };
         };
+        // Another folder can have the same name in another Unicode form, and stays when this
+        // one goes: what the caller saw there is not deleted. (An upload can have landed
+        // here since.)
+        if !elsewhere.is_empty() {
+            let here = self.core.archives_in(&pid);
+            elsewhere.retain(|(_, archive)| !here.contains(archive));
+        }
         let own = !e.is_dir
             && e.cver
                 .as_ref()
@@ -896,8 +906,18 @@ impl<B: Backend> RemoteStore<B> {
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;
         let core = self.core.clone();
-        self.block_on("remove", async move { core.run_sync(op).await })
-            .map(|_| ())
+        self.block_on("remove", async move { core.run_sync(op).await })?;
+        let mut others = elsewhere.iter().map(|(at, _)| at);
+        if let Some(at) = others.find(|at| self.core.index.lock().lookup(at).is_none()) {
+            return Err(self.core.not_shown(at));
+        }
+        match elsewhere.is_empty() {
+            true => Ok(()),
+            false => Err(conflict(format!(
+                "{}: the storage has another one of this name",
+                p.display()
+            ))),
+        }
     }
 
     /// Cancel the Deferred writes at or under `rel` that have not left: STAGED, HELD,

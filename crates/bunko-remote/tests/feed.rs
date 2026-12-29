@@ -1892,10 +1892,14 @@ async fn a_bridge_request_polls_at_once_and_holds_the_active_interval_for_five_m
 }
 
 /// Whoever misses a file has the feed look at once. Many who ask do not keep it looking all
-/// the time, and what came before the last of them asked is still found within seconds.
+/// the time, and what came before the last of them asked is still found, here within seconds.
 #[tokio::test(start_paused = true)]
 async fn a_missed_file_is_looked_for_at_once_but_not_all_the_time() {
-    for mk in [FakeBackend::webdav_plain, FakeBackend::folder_like] {
+    for mk in [
+        FakeBackend::webdav_plain,
+        FakeBackend::folder_like,
+        FakeBackend::mega_like,
+    ] {
         let f = mk();
         seed(&f, &["A/v1.cbz"]);
         // No poll comes by itself.
@@ -1930,6 +1934,63 @@ async fn a_missed_file_is_looked_for_at_once_but_not_all_the_time() {
         let calls = r.fake.calls(FakeOp::Changes);
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert_eq!(r.fake.calls(FakeOp::Changes), calls);
+    }
+}
+
+/// A look that takes long (a WebDAV server lists every folder): however many ask, the feed
+/// rests as long as it looked, whatever it looked for. The last one who asks is still
+/// answered, and the first after a quiet time at once.
+#[tokio::test(start_paused = true)]
+async fn after_a_long_look_the_feed_rests_as_long() {
+    let took = Duration::from_secs(8);
+    let second = Duration::from_secs(1);
+    let hour = Duration::from_secs(3600);
+    for mk in [FakeBackend::webdav_plain, FakeBackend::folder_like] {
+        let f = mk();
+        seed(&f, &["A/v1.cbz"]);
+        let cfg = FeedConfig {
+            poll_active: hour,
+            poll_idle: hour,
+            ..config()
+        };
+        let mut r = rig_with(Arc::new(f), cfg, None);
+        r.ready().await;
+        r.fake.set_latency(took);
+        tokio::time::sleep(second * 60).await;
+        let looks = || r.fake.calls(FakeOp::Changes);
+
+        let before = looks();
+        for _ in 0..600 {
+            r.feed.look_again();
+            tokio::time::sleep(second).await;
+        }
+        let n = looks() - before;
+        assert!((36..=39).contains(&n), "{n} looks of 8 s in 600 s");
+        put(&r.fake, "A/v2.cbz");
+        let t = Instant::now();
+        r.feed.look_again();
+        assert_eq!(r.next().await, added("A/v2.cbz", false));
+        assert!(t.elapsed() <= took * 3 + second, "{:?}", t.elapsed());
+
+        // After a quiet time.
+        tokio::time::sleep(second * 60).await;
+        put(&r.fake, "A/v3.cbz");
+        let t = Instant::now();
+        r.feed.look_again();
+        assert_eq!(r.next().await, added("A/v3.cbz", false));
+        assert!(t.elapsed() <= took + second, "{:?}", t.elapsed());
+
+        // One that nobody asked for here counts too, and so does one that is running.
+        tokio::time::sleep(second * 60).await;
+        let looks = || r.fake.calls(FakeOp::Changes);
+        let before = looks();
+        r.feed.poll_now();
+        tokio::time::sleep(second).await;
+        r.feed.look_again();
+        tokio::time::sleep(second * 14).await;
+        assert_eq!(looks() - before, 1);
+        tokio::time::sleep(second * 2).await;
+        assert_eq!(looks() - before, 2);
     }
 }
 

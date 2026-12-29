@@ -2774,9 +2774,9 @@ impl<B: Backend> Core<B> {
         Ok(Some(all))
     }
 
-    /// Why `rel` was not deleted; the feed looks at once.
+    /// Why `rel` was not deleted; the feed looks again soon.
     pub(crate) fn not_shown(&self, rel: &RelPath) -> io::Error {
-        self.feed.poll_now();
+        self.feed.look_again();
         unavailable(format!("{rel}: the storage does not show it now"))
     }
 

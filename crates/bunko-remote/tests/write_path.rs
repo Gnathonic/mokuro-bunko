@@ -3389,6 +3389,98 @@ fn a_series_that_loses_a_volume_during_its_delete_stays() {
             assert!(t.remote_bytes("S/w.cbz").is_none(), "{name}");
         }
     }
+    // The same for a caller that saw it a moment before it went.
+    for (name, mk) in all_profiles().into_iter().skip(4) {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")]);
+        t.wait_steady();
+        t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz"));
+        t.settle_feed();
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        fs::remove_dir_with(t.abs("S"), &[t.abs("S/v.cbz"), t.abs("S/w.cbz")]).unwrap();
+        assert!(t.remote_bytes("S/w.cbz").is_none(), "{name}");
+        assert!(!fs::exists(t.abs("S")), "{name}");
+    }
+}
+
+/// Two folders whose names differ only in their Unicode form are one series here, and a
+/// delete takes one of them. That is no yes while its caller saw a volume in the other one,
+/// whether the storage still lists that one or not.
+#[test]
+fn a_series_in_two_folders_is_not_deleted_with_one_of_them() {
+    let dirs = ["Caf\u{e9}", "Cafe\u{301}"];
+    let volumes = ["Caf\u{e9}/v.cbz", "Caf\u{e9}/w.cbz"];
+    for (name, mk) in path_id_profiles().into_iter().take(3) {
+        for at in ["STAGED", "UPLOADING", "TRASHING"] {
+            for away in [Some(0), Some(1), None] {
+                let what = format!("{name}, {at}: {away:?} goes");
+                let files = [format!("{}/v.cbz", dirs[0]), format!("{}/w.cbz", dirs[1])];
+                let t = T::new(mk(), &[(&files[0], b"zip"), (&files[1], b"zip")]);
+                t.wait_steady();
+                assert_eq!(listed_in(&t, dirs[0]), ["v.cbz", "w.cbz"], "{what}");
+                let saw = volumes.map(|rel| t.abs(rel));
+                let (fake, store) = (t.fake.clone(), Arc::downgrade(t.s()));
+                let (gone, first) = (saw.clone(), AtomicBool::new(true));
+                t.s().set_failpoint(Some(Arc::new(move |here: &str| {
+                    if let Some(k) = away
+                        && here == at
+                        && first.swap(false, Ordering::SeqCst)
+                    {
+                        fake.reader_delete(&format!("{FOLDER}/{}", dirs[k]));
+                        if at != "TRASHING" {
+                            store.upgrade().unwrap().feed().poll_now();
+                            wait_until("the feed", || !fs::exists(&gone[k]));
+                        }
+                    }
+                    false
+                })));
+                let r = fs::remove_dir_with(t.abs(dirs[0]), &saw);
+                t.s().set_failpoint(None);
+                let e = r.expect_err(&what);
+                assert!(
+                    bunko_store::is_unavailable(&e) || bunko_store::is_conflict(&e),
+                    "{what}: {e}"
+                );
+                if away.is_none() {
+                    assert!(bunko_store::is_conflict(&e), "{what}: {e}");
+                    assert_eq!(listed_in(&t, dirs[0]).len(), 1, "{what}");
+                    let left = saw.iter().filter(|p| fs::exists(p)).cloned();
+                    let left = left.collect::<Vec<_>>();
+                    fs::remove_dir_with(t.abs(dirs[0]), &left).unwrap();
+                    assert!(!fs::exists(t.abs(dirs[0])), "{what}");
+                } else if at != "TRASHING" {
+                    assert!(bunko_store::is_unavailable(&e), "{what}: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Somebody deletes again and again what is listed and not there: the feed rests between
+/// the looks that the refusals ask for.
+#[test]
+fn refused_deletes_do_not_keep_the_storage_being_listed() {
+    let names: Vec<String> = (0..5).map(|n| format!("S/{n}.cbz")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (&**n, &b"zip"[..])).collect();
+    let t = T::with(FakeBackend::webdav_plain(), &files, suspect_early);
+    t.wait_steady();
+    for rel in &names[1..] {
+        t.fake.reader_delete(&format!("{FOLDER}/{rel}"));
+    }
+    t.s().feed().poll_now();
+    // So many at once are held back, and still listed.
+    wait_until("the removals", || {
+        matches!(t.s().engine_state(), EngineState::Suspect { .. })
+    });
+    let before = t.fake.calls(FakeOp::Changes);
+    let start = Instant::now();
+    for _ in 0..40 {
+        let e = fs::remove_file(t.abs(&names[1])).unwrap_err();
+        assert!(bunko_store::is_unavailable(&e), "{e}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let looks = t.fake.calls(FakeOp::Changes) - before;
+    let most = 2 + start.elapsed().as_secs() / 5;
+    assert!(looks as u64 <= most, "{looks} looks, at most {most}");
 }
 
 /// The library folder is in the provider's bin, and everything in it reads as if it were

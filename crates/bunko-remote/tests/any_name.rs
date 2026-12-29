@@ -231,9 +231,11 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
             st.tree.insert(p, None);
             (201, vec![])
         }
-        "DELETE" if !st.tree.contains_key(&p) => (404, vec![]),
         "DELETE" => {
             st.deletes.push(p.clone());
+            if !st.tree.contains_key(&p) {
+                return (404, vec![]);
+            }
             let stays = stays_behind(st, &p);
             st.tree
                 .retain(|k, _| *k != p && !k.starts_with(&below(&p)) || stays.contains(k));
@@ -1271,57 +1273,71 @@ fn a_webdav_folder_the_server_moves_or_deletes_in_part_is_not_done() {
 #[test]
 fn a_delete_that_does_not_reach_a_webdav_server_is_an_error() {
     let all = |rel: &str| rel == "Saga";
-    for away in ["nothing", "empty", "stray", "series"] {
-        for rel in ["Saga/Vol 1.cbz", "Saga/own.cbz", "Saga"] {
-            let what = format!("{away}: {rel}");
-            let dav = Dav::start();
-            dav.make(&[], b"Saga");
-            dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
-            let tmp = TempDir::new().unwrap();
-            let t = Lib::leased(Arc::new(dav.connect(&tmp)), &tmp);
-            t.put("Saga/own.cbz", b"own").unwrap();
-            let remove = || match all(rel) {
-                true => fs::remove_dir_all(t.abs(rel)),
-                false => fs::remove_file(t.abs(rel)),
-            };
-            let tree = dav.state.lock().tree.clone();
-            {
-                let mut st = dav.state.lock();
-                st.tree.clear();
-                if away == "series" {
-                    st.tree = tree.clone();
-                    st.tree
-                        .retain(|k, _| !k.starts_with(&dav_path(&[b"Saga"], b"")));
-                } else if away != "nothing" {
-                    st.tree.insert(b"dav".to_vec(), None);
-                    st.tree.insert(DAV_ROOT.into(), None);
-                }
-                if away == "stray" {
-                    st.tree
-                        .insert(dav_path(&[], b"notes.txt"), Some(b"mine".to_vec()));
-                }
-            }
-            let e = remove().expect_err(&what);
-            assert!(bunko_store::is_unavailable(&e), "{what}: {e}");
-            let gone = [DAV_ROOT, "/", rel].concat().into_bytes();
-            assert!(!dav.state.lock().deletes.contains(&gone), "{what}");
-            // The feed looks at once. It leaves out what it does not find, but nothing when
-            // the library folder itself is not there.
-            if away == "nothing" {
-                wait_until("the look", || {
-                    matches!(t.store.engine_state(), EngineState::Suspect { .. })
-                });
-                assert!(fs::exists(t.abs(rel)), "{what}");
-            } else {
-                wait_until("the look", || !fs::exists(t.abs("Saga/Vol 1.cbz")));
-            }
-            dav.state.lock().tree = tree;
-            wait_until("the next try", || remove().is_ok());
-            let left = dav.state.lock().tree.keys().cloned().collect::<Vec<_>>();
-            assert!(!left.contains(&gone), "{what}");
-            assert!(!fs::exists(t.abs(rel)), "{what}");
+    let one = |away: &str, rel: &str| {
+        let what = format!("{away}: {rel}");
+        let dav = Dav::start();
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::leased(Arc::new(dav.connect(&tmp)), &tmp);
+        t.put("Saga/own.cbz", b"own").unwrap();
+        // The look that a start ends with is over: one that is running now could find a part
+        // of the tree gone. The first round can leave one more to come, the second does not.
+        for name in ["one.txt", "two.txt"] {
+            dav.put(&[], name.as_bytes(), b"a look");
+            t.store.feed().poll_now();
+            wait_until("a look", || fs::exists(t.abs(name)));
+            std::thread::sleep(Duration::from_millis(100));
         }
-    }
+        let remove = || match all(rel) {
+            true => fs::remove_dir_all(t.abs(rel)),
+            false => fs::remove_file(t.abs(rel)),
+        };
+        let tree = dav.state.lock().tree.clone();
+        {
+            let mut st = dav.state.lock();
+            st.tree.clear();
+            if away == "series" {
+                st.tree = tree.clone();
+                st.tree
+                    .retain(|k, _| !k.starts_with(&dav_path(&[b"Saga"], b"")));
+            } else if away != "nothing" {
+                st.tree.insert(b"dav".to_vec(), None);
+                st.tree.insert(DAV_ROOT.into(), None);
+            }
+            if away == "stray" {
+                st.tree
+                    .insert(dav_path(&[], b"notes.txt"), Some(b"mine".to_vec()));
+            }
+        }
+        let e = remove().expect_err(&what);
+        assert!(bunko_store::is_unavailable(&e), "{what}: {e}");
+        let gone = [DAV_ROOT, "/", rel].concat().into_bytes();
+        assert!(!dav.state.lock().deletes.contains(&gone), "{what}");
+        // The feed looks again soon. It leaves out what it does not find, but nothing when
+        // the library folder itself is not there.
+        if away == "nothing" {
+            wait_until("the look", || {
+                matches!(t.store.engine_state(), EngineState::Suspect { .. })
+            });
+            assert!(fs::exists(t.abs(rel)), "{what}");
+        } else {
+            wait_until("the look", || !fs::exists(t.abs("Saga/Vol 1.cbz")));
+        }
+        dav.state.lock().tree = tree;
+        wait_until("the next try", || remove().is_ok());
+        let left = dav.state.lock().tree.keys().cloned().collect::<Vec<_>>();
+        assert!(!left.contains(&gone), "{what}");
+        assert!(!fs::exists(t.abs(rel)), "{what}");
+    };
+    // All at once: the feed rests between two looks.
+    std::thread::scope(|s| {
+        for away in ["nothing", "empty", "stray", "series"] {
+            for rel in ["Saga/Vol 1.cbz", "Saga/own.cbz", "Saga"] {
+                s.spawn(move || one(away, rel));
+            }
+        }
+    });
 }
 
 /// The same for a delete that waits for an upload of Bunko's own.
