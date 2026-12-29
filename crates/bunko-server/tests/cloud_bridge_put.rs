@@ -896,8 +896,11 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
     server.idle().await;
     server.assert_no_staging_leak().await;
     let store = server.store();
-    let named = |s: &str| s.contains('?');
-    assert!(!store.outbox().iter().any(|o| named(&o.dest)));
+    // Bunko writes its own files into the series that is listed under such a name.
+    let own = ["Listed?/.mokuro-series-queue.json", "Listed?/series.json"];
+    let named = |s: &str| s.contains('?') && !own.contains(&s);
+    let queued = store.outbox();
+    assert!(!queued.iter().any(|o| named(&o.dest)), "{queued:?}");
     assert!(store.conflicts().is_empty(), "{:?}", store.conflicts());
     // A folder that both sides have keeps its name.
     let dest = format!("{}/mokuro-reader/Onto/", server.url);
@@ -1160,6 +1163,12 @@ impl Known {
     }
 }
 
+/// The text [`fake_library`] gave `Series/Vol 1` is in the storage. After a DELETE that left
+/// the archive another can be there: Bunko makes one for a volume without.
+fn has_its_text(fake: &FakeBackend) -> bool {
+    cloud(fake, "Series/Vol 1.mokuro") == Some(mokuro("Vol 1", 2, "first"))
+}
+
 /// The archive goes after its text and cover: a volume whose archive the storage does not
 /// let go is still one, and keeps its records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1172,13 +1181,13 @@ async fn a_volume_whose_archive_stays_keeps_its_records() {
     eventually("Bunko's cover in the cloud", long, || there("Vol 1.webp")).await;
     server.idle().await;
     let known = Known::note(&server);
+    assert!(has_its_text(&fake));
     fake.refuse_writes_in(&[&format!("{ROOT}/Series/Vol 1.cbz")]);
     let delete = || server.dav("DELETE", "/mokuro-reader/Series/Vol%201.cbz", &[], None);
     let r = delete().await;
     assert!(r.status >= 400, "{} {}", r.status, r.text());
     server.idle().await;
-    // The cover can be there again: Bunko makes one for a volume without.
-    assert_eq!([there("Vol 1.cbz"), there("Vol 1.mokuro")], [true, false]);
+    assert_eq!([there("Vol 1.cbz"), has_its_text(&fake)], [true, false]);
     assert_eq!(known.left(&server), [true; 3]);
     fake.refuse_writes_in(&[]);
     let r = delete().await;
@@ -1202,6 +1211,7 @@ async fn a_delete_the_storage_breaks_off_is_finished_by_the_next() {
         .await;
         server.idle().await;
         let known = Known::note(&server);
+        assert!(has_its_text(&fake), "{name}");
         let (weak, once) = (
             Arc::downgrade(&fake),
             std::sync::atomic::AtomicBool::new(false),
@@ -1224,7 +1234,7 @@ async fn a_delete_the_storage_breaks_off_is_finished_by_the_next() {
         assert_eq!(r.status, 503, "{name}: {}", r.text());
         assert!(r.header("retry-after").is_some(), "{name}");
         assert!(cloud(&fake, "Series/Vol 1.cbz").is_some(), "{name}");
-        assert!(cloud(&fake, "Series/Vol 1.mokuro").is_none(), "{name}");
+        assert!(!has_its_text(&fake), "{name}");
         assert_eq!(known.left(&server), [true; 3], "{name}");
         let until = Instant::now() + Duration::from_secs(30);
         let r = loop {
