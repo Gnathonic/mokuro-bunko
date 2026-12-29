@@ -329,6 +329,8 @@ a copy updated from 0.7 gets the window with the next update.
 the exact target and features (normal dependencies only), classify each SPDX expression
 (OR = any alternative, AND = all), and write `THIRD-PARTY-LICENSES.md`: a table, the
 native components, and every licence/notice file the crates ship, deduplicated by text.
+SQLite has a section of its own; it and `libsqlite3-sys` come from our own copy in
+`third_party/` (its README says why and how to check it).
 **A copyleft licence (GPL/LGPL/AGPL/SSPL/EUPL/…) with no permissive alternative fails the
 build**; unknown licence ids and crates without a licence file are warnings (today:
 `asn1-rs-impl` and `yasna` ship no licence file; both MIT/Apache-2.0). CI runs

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Other people's code with a change of ours (third_party/README.md): not workspace members.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.8.0-beta.4"
@@ -75,6 +77,11 @@ semver = "1"
 ndarray = "0.17"
 ort = { version = "=2.0.0-rc.13", default-features = false }
 tempfile = "3"
+
+# Our own copy of SQLite, as rusqlite uses it (third_party/README.md). Cargo only warns when
+# a newer rusqlite no longer takes this version.
+[patch.crates-io]
+libsqlite3-sys = { path = "third_party/libsqlite3-sys" }
 
 [profile.release]
 lto = "thin"
