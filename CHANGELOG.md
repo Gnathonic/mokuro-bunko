@@ -19,9 +19,23 @@
 - **A series keeps its owner, or stays without one, while volumes of it are not there.**
 - **A volume or series that is renamed in the cloud normally keeps its uploader, its owner
   and its corrections.**
+- **OneDrive: a volume that was uploaded through Bunko can be deleted through Bunko.** Its
+  files are deleted for good, not moved to OneDrive's recycle bin.
 - **SQLite is now 3.51.3.** It repairs a fault in SQLite itself: when two connections
   wrote to one database at exactly the same moment, the file could, very rarely, be
   damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
+- **Google Drive: a large upload no longer fails because one part of it did not get
+  through.** Bunko asks how much arrived and sends the rest.
+- **An index page of a database that cannot be read or stored is an error of that one
+  request** on Linux too, as it already is on Windows. Bunko builds SQLite from its own
+  copy for that, with one patch (`third_party/README.md`).
+- **A full disk no longer signs anybody out.** Bunko could not write down when a session
+  was last used, and refused it for that. It now stays signed in, so an admin can still
+  delete volumes to make room. A new sign-in needs room on the disk; without it, the
+  answer says that the server's disk is full or cannot be written (507, was 500).
+- **When the server's user has used up its disk quota,** a WebDAV request that fails for
+  it, such as making a folder, is answered like one on a full disk (507, was 500). Uploads
+  already were.
 
 ## [0.8.0-beta.4] - 2026-12-27
 

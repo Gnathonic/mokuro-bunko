@@ -179,7 +179,9 @@ impl DavError {
             ErrorClass::StorageFull => DavError::of_store(
                 StatusCode::INSUFFICIENT_STORAGE,
                 // An operating system's own error is this disk's.
-                if bunko_store::is_local_disk_full(e) || e.get_ref().is_none() {
+                if bunko_store::is_local_disk_full(e) {
+                    bunko_core::no_room::TEXT
+                } else if e.get_ref().is_none() {
                     "the server's disk is full"
                 } else {
                     "the library storage is full"
@@ -357,7 +359,7 @@ mod tests {
             (
                 bunko_store::local_disk_full(OWN),
                 507,
-                "the server's disk is full",
+                "the server's disk is full or cannot be written",
             ),
             (
                 kind(io::ErrorKind::PermissionDenied),
@@ -449,6 +451,12 @@ mod tests {
             assert_eq!((d.status.as_u16(), d.context.as_str()), (status, text));
             assert_eq!(d.cause, Some(e.to_string()));
         }
+        // A quota that is used up is a full disk to this user.
+        let d = DavError::from_io(&io::Error::from(io::ErrorKind::QuotaExceeded));
+        assert_eq!(
+            (d.status.as_u16(), d.context.as_str()),
+            (507, "the server's disk is full")
+        );
     }
 
     /// A file or folder that was the other kind when the request came is no fault of the

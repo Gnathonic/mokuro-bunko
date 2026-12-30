@@ -7,7 +7,8 @@
 //! successful token login.
 //!
 //! The touch is a separate write after the read (0.5.2 did both under one process lock);
-//! two concurrent resolves may both write the same `last_used_at`, which is harmless.
+//! two concurrent resolves may both write the same `last_used_at`, which is harmless. It is
+//! the only part of a resolve that may fail: a token that cannot be read is an error.
 
 use crate::database::Database;
 use crate::error::{DbError, Result};
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::str::FromStr;
+use std::time::Instant;
 
 /// A token's last use is written at most this often, seconds.
 pub const TOKEN_TOUCH_SECONDS: f64 = 60.0;
@@ -123,7 +125,8 @@ impl Database {
     }
 
     /// The ACTIVE user a live token belongs to, or `None` (unknown, expired, or the account
-    /// is not active). Writes `last_used_at` when the last write is a minute old or more.
+    /// is not active). Writes `last_used_at` when the last write is a minute old or more;
+    /// that write may fail (`touch_auth_token`), a read may not.
     pub fn resolve_auth_token(&self, token: &str) -> Result<Option<User>> {
         Ok(self.resolve_auth_token_detail(token)?.map(|(user, _)| user))
     }
@@ -164,15 +167,37 @@ impl Database {
             return Ok(None);
         };
         if now - last_used_at >= TOKEN_TOUCH_SECONDS {
-            self.write(|conn| {
-                conn.execute(
-                    "UPDATE auth_tokens SET last_used_at = ? WHERE token_hash = ?",
-                    params![now, digest],
-                )?;
-                Ok(())
-            })?;
+            self.touch_auth_token(&digest, now);
         }
         Ok(Some((user, passwordless)))
+    }
+
+    /// Write the last use of a token already found valid. Bookkeeping only: when it cannot
+    /// be written (a full disk) the token is as valid as before. After a failure none is
+    /// written for [`TOKEN_TOUCH_SECONDS`], so that costs one try and one log line a
+    /// minute, not one per request.
+    fn touch_auth_token(&self, digest: &str, now: f64) {
+        let paused = |failed: Option<Instant>| {
+            failed.is_some_and(|at| at.elapsed().as_secs_f64() < TOKEN_TOUCH_SECONDS)
+        };
+        if paused(*self.touch_failed.lock()) {
+            return;
+        }
+        let Err(e) = self.write(|conn| {
+            conn.execute(
+                "UPDATE auth_tokens SET last_used_at = ? WHERE token_hash = ?",
+                params![now, digest],
+            )?;
+            Ok(())
+        }) else {
+            return;
+        };
+        let mut failed = self.touch_failed.lock();
+        // Requests that came together fail together: the first one says so.
+        if !paused(*failed) {
+            *failed = Some(Instant::now());
+            tracing::warn!("a token's last use could not be written: {e}; it stays signed in");
+        }
     }
 
     /// Sign this one token out. `true` if it existed.
@@ -203,6 +228,9 @@ mod tests {
     use crate::UserStatus;
     use crate::testutil::temp_db;
     use bunko_core::Role;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn last_used(db: &Database, token: &str) -> f64 {
         db.with_writer_connection(|c| {
@@ -358,5 +386,142 @@ mod tests {
         .unwrap();
         db.resolve_auth_token(&token).unwrap();
         assert!(last_used(&db, &token) >= created);
+    }
+
+    /// Every token's use was last written over a minute ago.
+    fn age(db: &Database) {
+        db.with_writer_connection(|c| {
+            c.execute(
+                "UPDATE auth_tokens SET last_used_at = last_used_at - 61",
+                [],
+            )
+        })
+        .unwrap();
+    }
+
+    /// The use of a valid token is bookkeeping: without room to write it the token still
+    /// signs in. After a failure no use is written for a minute, so a full disk costs one
+    /// failed write and one log line, not one per request.
+    #[test]
+    fn a_last_use_that_cannot_be_written_signs_nobody_out() {
+        let (_dir, db) = temp_db();
+        for name in ["alice", "bob"] {
+            db.create_user(name, "password123", Role::Uploader, UserStatus::Active, "")
+                .unwrap();
+        }
+        let new = |name: &str, life| {
+            db.create_auth_token(name, TokenKind::Web, "", life)
+                .unwrap()
+                .0
+        };
+        let (token, expired, disabled) = (
+            new("alice", None),
+            new("alice", Some(-1.0)),
+            new("bob", None),
+        );
+        db.disable_user("bob").unwrap();
+        age(&db);
+        let old = last_used(&db, &token);
+        crate::testutil::no_room_for(&db, "UPDATE");
+        let full = db
+            .write(|c| Ok(c.execute("UPDATE auth_tokens SET last_used_at = 0", [])?))
+            .unwrap_err();
+        assert!(full.is_disk_full(), "{full}");
+
+        let user = db.resolve_auth_token(&token).unwrap().unwrap();
+        assert_eq!(
+            (user.username.as_str(), user.role),
+            ("alice", Role::Uploader)
+        );
+        assert_eq!(last_used(&db, &token), old);
+        // Everything else about a token stays a "no".
+        assert!(db.resolve_auth_token("nope").unwrap().is_none());
+        assert!(db.resolve_auth_token(&expired).unwrap().is_none());
+        assert!(db.resolve_auth_token(&disabled).unwrap().is_none());
+
+        // Room again: within the minute nothing is tried, after it the use is written.
+        db.with_writer_connection(|c| c.execute("DROP TRIGGER no_room", []))
+            .unwrap();
+        assert!(db.resolve_auth_token(&token).unwrap().is_some());
+        assert_eq!(last_used(&db, &token), old, "no new try so soon");
+        *db.touch_failed.lock() = None;
+        assert!(db.resolve_auth_token(&token).unwrap().is_some());
+        assert!(last_used(&db, &token) > old);
+    }
+
+    /// Counts the warnings of the threads it is set on.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Many requests at once, all with a last use that is due and cannot be written: one
+    /// log line a minute, also when their writes were under way together.
+    #[test]
+    fn many_last_uses_that_cannot_be_written_are_one_log_line_a_minute() {
+        const THREADS: usize = 16;
+        let (_dir, db) = temp_db();
+        db.create_user("alice", "password123", Role::Admin, UserStatus::Active, "")
+            .unwrap();
+        let tokens: Vec<String> = (0..THREADS)
+            .map(|_| {
+                db.create_auth_token("alice", TokenKind::Web, "", None)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        age(&db);
+        crate::testutil::no_room_for(&db, "UPDATE");
+        let warnings = Warnings::default();
+        for minute in 1..=2 {
+            std::thread::scope(|s| {
+                // The writer is held until every thread waits for it, so that no failure is
+                // known yet when they try.
+                db.with_writer_connection(|_| {
+                    for token in &tokens {
+                        let (db, warnings) = (&db, warnings.clone());
+                        s.spawn(move || {
+                            tracing::subscriber::with_default(warnings, || {
+                                for _ in 0..20 {
+                                    assert!(db.resolve_auth_token(token).unwrap().is_some());
+                                }
+                            });
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+            });
+            assert_eq!(warnings.0.load(Ordering::SeqCst), minute);
+            // The next minute. (`None`, no failure yet, where the clock began later.)
+            *db.touch_failed.lock() = Instant::now().checked_sub(Duration::from_secs(61));
+        }
+    }
+
+    /// A failed read is no sign-in, whatever the disk does.
+    #[test]
+    fn a_token_that_cannot_be_read_is_refused() {
+        let (_dir, db) = temp_db();
+        db.create_user("alice", "password123", Role::Admin, UserStatus::Active, "")
+            .unwrap();
+        let (token, _) = db
+            .create_auth_token("alice", TokenKind::Web, "", None)
+            .unwrap();
+        db.with_writer_connection(|c| c.execute("ALTER TABLE users RENAME TO gone", []))
+            .unwrap();
+        assert!(db.resolve_auth_token(&token).is_err());
     }
 }

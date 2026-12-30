@@ -518,15 +518,16 @@ pub fn classify(e: &io::Error) -> ErrorClass {
     match e.kind() {
         io::ErrorKind::NotFound => ErrorClass::NotFound,
         io::ErrorKind::AlreadyExists => ErrorClass::AlreadyExists,
-        io::ErrorKind::StorageFull => ErrorClass::StorageFull,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => ErrorClass::StorageFull,
         io::ErrorKind::NotConnected => ErrorClass::NeedsAuth,
         _ => ErrorClass::Other,
     }
 }
 
 /// The server's own disk has no room for a library store's write (its free-space
-/// floor, or a local write that failed for lack of room): a client hears "the
-/// server's disk is full", not that the library storage (the cloud account) is.
+/// floor, or a local write that failed for lack of room): a client hears that the
+/// server's disk is full or cannot be written, not that the library storage (the cloud
+/// account) is.
 #[derive(Debug)]
 pub struct LocalDiskFull(pub String);
 
@@ -631,10 +632,10 @@ mod tests {
                 retry_after: Some(std::time::Duration::from_secs(7))
             }
         );
-        assert_eq!(
-            classify(&io::Error::from(io::ErrorKind::StorageFull)),
-            ErrorClass::StorageFull
-        );
+        // A user's quota that is used up is a full disk to that user.
+        for full in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            assert_eq!(classify(&io::Error::from(full)), ErrorClass::StorageFull);
+        }
         assert_eq!(
             classify(&io::Error::from(io::ErrorKind::PermissionDenied)),
             ErrorClass::Other

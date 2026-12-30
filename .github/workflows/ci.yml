@@ -309,7 +309,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
-        run: shellcheck scripts/install.sh scripts/release-links.sh scripts/old-cpu-check.sh deploy/docker/entrypoint.sh
+        run: shellcheck scripts/install.sh scripts/release-links.sh scripts/old-cpu-check.sh deploy/docker/entrypoint.sh third_party/check-sqlite.sh
+      - name: our copy of SQLite is the published crate and our patches (third_party/README.md)
+        run: third_party/check-sqlite.sh
       - name: PowerShell scripts parse
         shell: pwsh
         run: |

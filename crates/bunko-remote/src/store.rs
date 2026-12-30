@@ -886,7 +886,7 @@ impl<B: Backend> Core<B> {
 type Databases = (Arc<StateDb>, Arc<Mutex<Index>>, Arc<CacheDb>);
 
 /// Make the store's folders, then open its databases: `state.sqlite`, then
-/// `index.sqlite` (the index and the cache tables' connection). `SQLITE_FULL` is
+/// `index.sqlite` (the index and the cache tables' connection). No room for them is
 /// `StorageFull`. Tries again for a few seconds when an `-shm` file cannot be used yet:
 /// on Windows a server that is still ending may have them mapped.
 fn open_databases(dir: &Path, fault: Option<&crate::index::IndexFault>) -> io::Result<Databases> {

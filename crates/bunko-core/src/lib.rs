@@ -16,6 +16,7 @@ pub mod gpu_packs;
 pub mod local_names;
 pub mod mem;
 pub mod names;
+pub mod no_room;
 pub mod open_retry;
 pub mod presets;
 pub mod reader_tree;
