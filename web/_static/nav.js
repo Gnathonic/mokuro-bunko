@@ -79,11 +79,12 @@
       return token ? { Authorization: 'Bearer ' + token } : {};
     },
     // Check the password once and keep the token it buys. Throws with the
-    // server's message on failure. It waits for a sign-out under way; one that comes
-    // before the answer wins, and the token is given up.
+    // server's message on failure. What the person did last counts: it waits for a
+    // sign-out under way, and a sign-out after it ends it, with the token it got.
     signIn: async function (username, password) {
-      while (ending) await ending;
       const before = signOuts;
+      while (ending) await ending;
+      if (signOuts !== before) throw new Error('Signed out');
       const response = await fetch('login/api/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

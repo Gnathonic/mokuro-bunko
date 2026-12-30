@@ -22,8 +22,13 @@ async function updateNav() {
     }
 }
 
+let signedOut = false; // the last thing the person did here
+
 async function logout() {
+    signedOut = true;
     await window.mokuroAuth.signOut();
+    // The form was sent since: that sign-in goes on, and opens the next page itself.
+    if (!signedOut) return updateNav();
     window.location.href = './';
 }
 
@@ -51,7 +56,7 @@ function safeNext() {
     try {
         const r = await fetch('login/api/local', { cache: 'no-store' });
         const d = r.ok ? await r.json() : {};
-        if (!d.username) return;
+        if (!d.username || signedOut) return;
         await window.mokuroAuth.signIn(d.username, '');
         window.location.replace(safeNext());
     } catch (_) { /* the form, then */ }
@@ -59,6 +64,7 @@ function safeNext() {
 
 form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    signedOut = false;
     
     const username = document.getElementById('username').value;
     const password = document.getElementById('password').value;

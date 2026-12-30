@@ -17,6 +17,7 @@ const NOT_ENDED = /signed out in this tab/i;
 const FOLDERS = { '': 'home', _home: 'home', _admin: 'admin', register: 'registration' };
 const PAGES = ['', 'login', 'register', 'account', 'catalog', 'queue', '_admin'];
 const REVOKED = { status: 200, json: { revoked: true } };
+const SIGNED_IN = { status: 200, json: { token: 'a-new-token', user: { username: 'bob', role: 'admin' } } };
 const DISK_FULL = { status: 507, json: { error: "the server's disk is full or cannot be written" } };
 
 const responses = {
@@ -26,30 +27,50 @@ const responses = {
 
 const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
 
+/** Named moments of one case. What waits for one that never comes (in a broken page) goes on after `most` ms. */
+function moments() {
+    const known = {};
+    const of = (name) => (known[name] ??= Promise.withResolvers());
+    return {
+        reached: (name) => of(name).resolve(),
+        after: (name, most = 8000) => Promise.race([of(name).promise, sleep(most, null, { ref: false })]),
+    };
+}
+
 /**
- * Signs out on `at`; the server answers with `answer` (null: not at all). What was said, and what was sent.
- * `clicks: 2`: a double press, and the answer takes half a second.
- * `leave`: called before the answer, with a function that opens the catalog.
- * A function as `answer` gets the route, and what to wait for: the sign-in and the second press.
- * `slow`: the answer takes this many ms, and all API calls without a token get a 401.
- * `hold`: the queue's config comes only after the press.
- * `signIn`: a sign-in brings a new token this many ms after the press: one under way
- * before it, or that of a password change (`password`).
- * `again`: a second press 100 ms after the first.
- * `read`: how long the dialog stays open; `next`: how long the next page takes.
+ * Signs out on `at`; the server answers with `answer` (null: not at all; a function: gets the route).
+ * What was said, and what was sent.
+ * The cases wait for one another, not for a time. The moments: 'pressed' (the first press), 'done' (all
+ * of `steps`), 'dialog', 'next page' (asked for), 'account' (the page's own sign-in found one), 'token'
+ * (a sign-in has its answer), 'second' (its token is being revoked), '401' (a call without a token).
+ * `clicks: 2`: a double press.
+ * `steps`: 'out' presses Sign out, 'in' sends the sign-in form, which gets `form` as its answer.
+ * `answerAt`, `tokenAt`, `closeAt`, `nextAt`: when the sign-out and the sign-in get their answer, when the
+ * dialog is closed and when the next page comes.
+ * `signIn`: a sign-in is under way before the press. `password`: that of a password change.
+ * `auto`: the page's own sign-in finds an account only after the press.
+ * `closed`: calls without a token get a 401. `hold`: the queue's config comes only after the press.
+ * `to`: the page this ends on (null: no other one). `leave`: called before the answer, with a function
+ * that opens the catalog.
  */
-async function signOut(at, answer, { inApp = false, clicks = 1, origin = 'http://localhost', leave, slow, hold, signIn, password, again, read = 0, next: nextTakes = 0 } = {}) {
+async function signOut(at, answer, {
+    inApp = false, clicks = 1, origin = 'http://localhost', leave, steps = ['out'], form = SIGNED_IN, to = leave ? '/catalog' : '/',
+    answerAt, tokenAt = 'pressed', closeAt, nextAt, signIn, password, auto, closed, hold,
+} = {}) {
     const context = await browser.newContext();
     const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
+    page.setDefaultTimeout(40_000);
+    const { reached, after } = moments();
     const said = [];
     const sent = [];
-    let pressed = false;
-    const [firstPress, signedIn, pressedAgain] = [1, 2, 3].map(() => Promise.withResolvers());
-    const both = Promise.all([signedIn.promise, again && pressedAgain.promise]);
+    let asked = 0; // for a token
+    let pressed = 0;
+    let waited = 0; // from the press to the first dialog
     page.on('dialog', async (dialog) => {
+        waited ||= Date.now() - pressed;
         said.push([dialog.type(), dialog.message(), new URL(page.url()).pathname]);
-        if (read) await sleep(read);
+        reached('dialog');
+        if (closeAt) await after(closeAt);
         await dialog.accept();
     });
     await page.route('**/*', async (route) => {
@@ -57,29 +78,41 @@ async function signOut(at, answer, { inApp = false, clicks = 1, origin = 'http:/
         const where = new URL(request.url()).pathname;
         if (where === '/login/api/token') {
             if (request.method() === 'POST') {
-                await firstPress.promise;
-                await sleep(signIn);
-                await route.fulfill({ json: { token: 'a-new-token', user: { username: 'alice' } } }).catch(() => {});
-                return signedIn.resolve();
+                asked += 1;
+                await after(tokenAt);
+                if (steps.includes('in')) await sleep(300); // checking a password takes a while
+                await route.fulfill(form).catch(() => {}); // the page can be gone
+                return reached('token');
             }
+            const one = [request.method(), request.headers().authorization];
+            sent.push(one);
+            if (sent.length > 1) reached('second');
+            else if (answerAt) await after(answerAt);
             // null: the page has moved on already.
-            const stored = await page.evaluate(() => sessionStorage.length).catch(() => null);
-            sent.push([request.method(), request.headers().authorization, stored]);
-            if (clicks > 1) await sleep(500);
-            if (slow) await sleep(slow);
-            if (typeof answer === 'function') return answer(route, both);
+            else one.push(await page.evaluate(() => sessionStorage.length).catch(() => null));
+            if (typeof answer === 'function') return answer(route);
             return answer ? route.fulfill(answer) : route.abort();
         }
-        if (hold && where === '/queue/api/config') await firstPress.promise;
-        if (slow && where.includes('/api/') && !where.startsWith('/api/') && !request.headers().authorization) {
-            return route.fulfill({ status: 401, json: { error: 'Authentication required' } });
+        if (hold && where === '/queue/api/config') await after('pressed');
+        if (auto && where === '/login/api/local') {
+            await after('pressed');
+            await route.fulfill({ json: { username: 'alice' } });
+            return reached('account');
         }
-        if (where === '/api/account/password') await sleep(300);
+        if (closed && where.includes('/api/') && !where.startsWith('/api/') && !request.headers().authorization) {
+            await route.fulfill({ status: 401, json: { error: 'Authentication required' } });
+            return pressed && reached('401');
+        }
+        if (where === '/api/account/password') await after('pressed');
         if (where.includes('/api/')) return route.fulfill({ json: responses[where] ?? {} });
         const [folder, ...rest] = where.slice(1).split('/');
         const file = path.join(web, FOLDERS[folder] ?? folder, ...(rest.length ? rest : [folder === 'register' ? 'register.html' : 'index.html']));
         if (!file.endsWith('.html')) return route.fulfill({ path: file });
-        if (pressed && nextTakes) await sleep(nextTakes);
+        if (pressed) {
+            reached('next page');
+            // And a moment for what the old page does with it.
+            if (nextAt) await after(nextAt, 1500).then(() => sleep(200));
+        }
         const html = await readFile(file, 'utf8');
         return route.fulfill({
             contentType: 'text/html',
@@ -98,25 +131,33 @@ async function signOut(at, answer, { inApp = false, clicks = 1, origin = 'http:/
     } else {
         const button = page.getByRole('button', { name: 'Sign out' });
         await button.waitFor();
-        const next = page.waitForEvent('framenavigated');
+        const next = to && page.waitForEvent('framenavigated');
         if (password) {
             for (const id of ['current', 'new', 'confirm']) await page.fill(`#${id}-password`, 'password123');
             await page.click('#password-btn', { noWaitAfter: true });
         }
-        const begin = () => page.evaluate(() => { window.mokuroAuth.signIn('alice', 'password123').catch(() => {}); });
-        if (signIn !== undefined && !password) await begin();
-        const press = () => button.click({ clickCount: clicks, noWaitAfter: true });
-        pressed = true;
-        await press();
-        firstPress.resolve();
-        if (again) await sleep(100).then(press).then(pressedAgain.resolve);
+        if (signIn) await page.evaluate(() => { window.mokuroAuth.signIn('alice', 'password123').catch(() => {}); });
+        for (const step of steps) {
+            if (step === 'out') {
+                pressed ||= Date.now();
+                await button.click({ clickCount: clicks, noWaitAfter: true });
+                reached('pressed');
+            } else {
+                await page.fill('#username', 'bob');
+                await page.fill('#password', 'password123');
+                await page.click('#submit-btn', { noWaitAfter: true });
+            }
+        }
+        reached('done');
         if (leave) await leave(() => Promise.all([next, page.getByRole('link', { name: 'Catalog' }).click()]));
-        await next;
-        assert.equal(new URL(page.url()).pathname, leave ? '/catalog' : '/', 'the next page');
+        if (to) await next;
+        else await page.getByText(form.json.error).waitFor();
+        assert.equal(new URL(page.url()).pathname, to ?? '/' + at.split('?')[0], 'the next page');
     }
     const left = await page.evaluate(() => sessionStorage.getItem('mokuro_token'));
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
     await context.close();
-    return { said, sent, left };
+    return { said, sent, left, asked, waited };
 }
 
 const failed = [];
@@ -159,56 +200,80 @@ for (const [what, answer, words] of [
 }
 for (const [what, answer, words] of [['ended', REVOKED, 0], ['not ended', DISK_FULL, 1]]) {
     await test(`a double press, session ${what}: ${words ? 'said once' : 'not said'}`, async () => {
-        const { said, sent } = await signOut('account', answer, { clicks: 2 });
+        const { said, sent } = await signOut('account', answer, { clicks: 2, answerAt: 'pressed' });
         assert.deepEqual([said.length, sent.length], [words, 1]);
     });
 }
 const NEW = ['Bearer the-token', 'Bearer a-new-token'];
-// Only once the sign-in has its token, and the second press is done.
-const late = (answer) => (route, both) => both.then(() => sleep(100)).then(() => route.fulfill(answer));
-for (const [what, answer, options, words] of [
-    ['before the answer', late(REVOKED), { signIn: 200 }, 0],
-    ['before the answer, not ended', late(DISK_FULL), { signIn: 200 }, 1],
-    ['before the answer, pressed again', late(DISK_FULL), { signIn: 200, again: true }, 1],
-]) {
-    await test(`a sign-in that comes ${what}: given up`, async () => {
-        const { said, sent, left } = await signOut('account', answer, options);
-        assert.deepEqual(sent.map((s) => s[1]), NEW);
-        assert.deepEqual([said.length, left], [words, null]);
+const tokens = (sent) => sent.map((one) => one[1]);
+for (const [what, answer, words] of [['ended', REVOKED, 0], ['not ended', DISK_FULL, 1]]) {
+    await test(`a sign-in under way, sessions ${what}: given up`, async () => {
+        const { said, sent, left } = await signOut('account', answer, { signIn: true, answerAt: 'second' });
+        assert.deepEqual([tokens(sent), said.length, left], [NEW, words, null]);
     });
 }
-await test('a sign-in that comes while the dialog is open: given up', async () => {
+await test('a sign-in under way that has its answer while the dialog is open: given up', async () => {
     let first = true;
     const answer = (route) => route.fulfill(first ? DISK_FULL : REVOKED).finally(() => { first = false; });
-    const { said, left } = await signOut('account', answer, { signIn: 300, read: 800, next: 500 });
+    const { said, left } = await signOut('account', answer, { signIn: true, tokenAt: 'dialog', closeAt: 'token', nextAt: 'token' });
     assert.deepEqual([said.length, left], [1, null]);
 });
-await test('a sign-in that comes while the next page loads: given up', async () => {
+await test('a sign-in under way that has its answer while the next page loads: given up', async () => {
     // Firefox drops its request by then: no second token to end.
-    const { said, left } = await signOut('account', REVOKED, { signIn: 300, next: 1000 });
+    const { said, left } = await signOut('account', REVOKED, { signIn: true, tokenAt: 'next page', nextAt: 'token' });
     assert.deepEqual([said.length, left], [0, null]);
 });
 await test('a password change under way does not sign in again', async () => {
-    const { sent, left } = await signOut('account', REVOKED, { signIn: 0, password: true, next: 1000 });
-    assert.deepEqual([sent.map((s) => s[1]), left], [NEW.slice(0, 1), null]);
+    const { sent, left } = await signOut('account', REVOKED, { password: true, nextAt: 'token' });
+    assert.deepEqual([tokens(sent), left], [NEW.slice(0, 1), null]);
+});
+// What the person did last counts. On the sign-in page, with a sign-out that is answered only
+// after the last step.
+for (const [steps, options, token] of [
+    [['out', 'in'], { to: '/queue' }, 'a-new-token'],
+    [['in', 'out'], { answerAt: 'second' }, null],
+    [['in', 'out'], { tokenAt: 'next page', nextAt: 'token' }, null],
+    [['out', 'in', 'out'], { nextAt: 'token' }, null],
+]) {
+    for (const [what, answer, words] of [['ended', REVOKED, 0], ['not ended', DISK_FULL, 1]]) {
+        await test(`${steps.join(', ')}${options.tokenAt ? ' (late)' : ''}, session ${what}: signed ${token ? 'in' : 'out'}`, async () => {
+            const { said, left, asked } = await signOut('login?next=queue', answer, { answerAt: 'done', ...options, steps });
+            // A token that came late and could not be ended is said for itself.
+            assert.deepEqual([options.tokenAt ? Math.min(said.length, 1) : said.length, left], [words, token]);
+            if (steps.length === 3) assert.equal(asked, 0, 'a token asked for in vain');
+        });
+    }
+}
+await test('out, in with a wrong password: said on the sign-in page', async () => {
+    const form = { status: 401, json: { error: 'Invalid credentials' } };
+    const { left } = await signOut('login?next=queue', REVOKED, { steps: ['out', 'in'], answerAt: 'done', form, to: null });
+    assert.equal(left, null);
+});
+await test('the sign-in page does not sign in by itself after a sign-out', async () => {
+    const { sent, left } = await signOut('login?next=queue', REVOKED, { auto: true, answerAt: 'account', nextAt: 'token' });
+    assert.deepEqual([tokens(sent), left], [NEW.slice(0, 1), null]);
 });
 const waits = []; // these take seconds, and run together
 for (const [at, what, options] of [
-    ['queue', 'a poll', { slow: 2800 }],
-    ['queue', 'the start of the page', { slow: 800, hold: true }],
-    ['_admin#server', 'a poll', { slow: 7000 }],
+    ['queue', 'a poll', {}],
+    ['queue', 'the start of the page', { hold: true }],
+    ['_admin#server', 'a poll', {}],
 ]) {
     waits.push(test(`/${at}: ${what} does not hide a late word`, async () => {
-        const { said } = await signOut(at, DISK_FULL, options);
+        // The answer comes a moment after a call was refused: a broken page is gone by then.
+        const answer = (route) => sleep(500).then(() => route.fulfill(DISK_FULL));
+        const { said } = await signOut(at, answer, { closed: true, answerAt: '401', ...options });
         assert.deepEqual(said.map((s) => s[2]), ['/' + at.split('#')[0]]);
     }));
 }
-for (const [what, options] of [['', {}], [', a sign-in and a second press', { signIn: 200, again: true }]]) {
+for (const [what, at, options] of [
+    ['', 'account', {}],
+    [', out, in, out', 'login', { steps: ['out', 'in', 'out'] }],
+]) {
     waits.push(test(`a server that never answers${what}: said within the limit`, async () => {
-        const started = Date.now();
-        const { said, left } = await signOut('account', () => {}, options);
+        const { said, left, waited } = await signOut(at, () => {}, options);
         assert.deepEqual([said.length, left], [1, null]);
-        assert.ok(Date.now() - started < 13_000, 'took too long');
+        assert.ok(waited > 9_000 && waited < 15_000, `after ${waited} ms`);
     }));
 }
 waits.push(test('on one page: signed out without a session, in, out, in, and in again while signing out', async () => {
@@ -265,7 +330,8 @@ await test('a sign-out goes on when the person leaves the page', async () => {
     assert.deepEqual(said, []);
 });
 await test('the desktop app: nothing is sent or said', async () => {
-    assert.deepEqual(await signOut('', DISK_FULL, { inApp: true }), { said: [], sent: [], left: 'the-token' });
+    const { said, sent, left } = await signOut('', DISK_FULL, { inApp: true });
+    assert.deepEqual([said, sent, left], [[], [], 'the-token']);
 });
 
 await browser.close();
