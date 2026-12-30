@@ -195,10 +195,16 @@ pub fn collect(
         .iter()
         .find(|c| c.name == "ort-sys")
         .map(|c| c.version.as_str());
+    let sqlite_version = components
+        .iter()
+        .any(|c| c.name == "libsqlite3-sys")
+        .then(|| sqlite_version(root))
+        .transpose()?;
     let markdown = render(
         build,
         version,
         &components,
+        sqlite_version.as_deref(),
         ort_version,
         native_dirs,
         window,
@@ -207,6 +213,17 @@ pub fn collect(
         components,
         markdown,
     })
+}
+
+/// The SQLite release in our own copy of libsqlite3-sys (third_party/README.md).
+fn sqlite_version(root: &Path) -> Result<String> {
+    let header = root.join("third_party/libsqlite3-sys/sqlite3/sqlite3.h");
+    std::fs::read_to_string(&header)
+        .with_context(|| format!("reading {}", header.display()))?
+        .lines()
+        .find_map(|l| l.strip_prefix("#define SQLITE_VERSION "))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .with_context(|| format!("no SQLITE_VERSION in {}", header.display()))
 }
 
 /// The third-party crates in the normal-dependency graph of workspace package `pkg`
@@ -251,6 +268,15 @@ fn crates_of(
         .map(|(id, _)| *id)
         .with_context(|| format!("{pkg} is not in the metadata"))?;
 
+    // Not by the missing `source`: our own copies of other people's crates (third_party/)
+    // have none either, and they are listed.
+    let ours: BTreeSet<&str> = meta["workspace_members"]
+        .as_array()
+        .context("metadata: workspace_members")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
     // Normal (non-dev, non-build) dependencies reachable from the binary.
     let mut seen = BTreeSet::new();
     let mut stack = vec![root_id];
@@ -273,10 +299,10 @@ fn crates_of(
 
     let mut components = Vec::new();
     for id in seen {
-        let p = packages[id];
-        if p["source"].is_null() {
+        if ours.contains(id) {
             continue; // our own workspace crates: MPL-2.0, covered by LICENSE
         }
+        let p = packages[id];
         let license = p["license"].as_str().unwrap_or("").to_string();
         let manifest = PathBuf::from(p["manifest_path"].as_str().unwrap_or_default());
         let dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -367,6 +393,7 @@ fn render(
     build: &Build,
     version: &str,
     components: &[Component],
+    sqlite_version: Option<&str>,
     ort_version: Option<&str>,
     native_dirs: &[PathBuf],
     window: bool,
@@ -421,6 +448,14 @@ fn render(
             }
         );
         let _ = writeln!(md);
+    }
+    if let Some(sqlite) = sqlite_version {
+        let _ = writeln!(
+            md,
+            "## SQLite\n\nSQLite {sqlite} (https://sqlite.org) is in the public domain. It is compiled \
+             into the program from this project's own copy of the libsqlite3-sys crate (MIT, in the \
+             table below), with a change of ours: `third_party/` in the source.\n"
+        );
     }
     if full {
         let _ = writeln!(md, "## Native components\n");
@@ -590,6 +625,23 @@ mod tests {
         assert_eq!(classify("LicenseRef-ring"), Class::Unknown);
         assert_eq!(classify("MIT AND LicenseRef-x"), Class::Unknown);
         assert_eq!(classify("GPL-2.0+"), Class::Copyleft);
+    }
+
+    /// SQLite comes from our own copy (third_party/), which cargo gives no source, as it
+    /// gives our own crates none.
+    #[test]
+    fn our_own_copy_of_sqlite_is_listed() {
+        let build = Build::new("x86_64-unknown-linux-gnu", Flavor::Lite, None).unwrap();
+        let report = collect(&util::workspace_root(), &build, "0", &[], false).unwrap();
+        let sqlite = report
+            .components
+            .iter()
+            .find(|c| c.name == "libsqlite3-sys")
+            .expect("libsqlite3-sys is listed");
+        assert_eq!((sqlite.license.as_str(), sqlite.texts.len()), ("MIT", 1));
+        assert!(report.markdown.contains("\n\nSQLite 3."));
+        // Our own crates are not third-party ones.
+        assert!(!report.components.iter().any(|c| c.name == "bunko-db"));
     }
 
     #[test]

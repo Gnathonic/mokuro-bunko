@@ -8,6 +8,9 @@
   damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
 - **Google Drive: a large upload no longer fails because one part of it did not get
   through.** Bunko asks how much arrived and sends the rest.
+- **An index page of a database that cannot be read or stored is an error of that one
+  request** on Linux too, as it already is on Windows. Bunko builds SQLite from its own
+  copy for that, with one patch (`third_party/README.md`).
 
 ## [0.8.0-beta.4] - 2026-12-27
 
