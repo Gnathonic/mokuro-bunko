@@ -2332,6 +2332,40 @@ async fn the_uploader_deletes_a_volume_that_was_removed_by_hand() {
     }
 }
 
+/// A text that can be of another volume, which Bunko knows and the library does not list now,
+/// stays when the volume with the shorter name goes. That one's uploader is done all the same,
+/// also when the DELETE broke off first, and hears so again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_uploader_deletes_a_volume_beside_the_text_of_one_that_is_away() {
+    let (at, text) = ("/mokuro-reader/Shared/V1.cbz", "V1.digital.mokuro");
+    for breaks_off in [false, true] {
+        let env = Env::new();
+        std::fs::create_dir_all(env.lib("Shared")).unwrap();
+        for volume in [at, "/mokuro-reader/Shared/V2.cbz"] {
+            assert_eq!(env.put("alice", volume, cbz(2)).await.status, 201);
+        }
+        let db = &env.services.db;
+        db.record_volume_upload("Shared/V1.digital.cbz", "bob")
+            .unwrap();
+        for name in [text, "V1.curated.mokuro"] {
+            std::fs::write(env.lib("Shared").join(name), b"{}").unwrap();
+        }
+        if breaks_off {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let _refusing = refusing(&env, elsewhere.path(), "V1.curated.mokuro");
+            assert_eq!(env.delete("alice", at).await.status, 403);
+            assert!(!env.lib("Shared/V1.cbz").exists());
+        }
+        for time in ["first", "second"] {
+            let r = env.delete("alice", at).await;
+            assert_eq!(r.status, 204, "{breaks_off}, {time} time: {}", r.text());
+            assert_eq!(names(&env.lib("Shared")), [text, "V2.cbz"], "{breaks_off}");
+        }
+        assert_eq!(env.delete("bob", at).await.status, 403, "{breaks_off}");
+        assert_eq!(known(db, "Shared/V1.digital.cbz").len(), 1, "{breaks_off}");
+    }
+}
+
 /// Mokuro Reader deletes a volume's archive and then its text and cover, which went with it.
 /// Whoever uploaded the volume to a series of somebody else's hears of all three that they are
 /// gone, and gets no right over what others have or put there.

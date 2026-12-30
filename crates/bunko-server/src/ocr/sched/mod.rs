@@ -1114,7 +1114,7 @@ impl Scheduler {
         self.orphans_unproven = report.unproven;
         if report.left > 0 && report.left != self.orphans_left {
             self.log(format!(
-                "Left {} numbered OCR file(s) (<volume>_<n>.mokuro) in place: their name is listed in another spelling, or a case-variant group holds them (run doctor)",
+                "Left {} numbered OCR file(s) (<volume>_<n>.mokuro) in place: their name is listed in another spelling, a volume of that name is not there now, or a case-variant group holds them (run doctor)",
                 report.left
             ));
         }

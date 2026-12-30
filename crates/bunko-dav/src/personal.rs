@@ -749,9 +749,9 @@ impl PersonalOverlays {
     /// The archive `old` (library rel) was renamed to `new` over DAV: the cloud-root
     /// owner's corrections of it, the physical files beside it, move along like the
     /// overlays do. Nobody else is shown them, so the renamer's reader cannot move them,
-    /// and sidecars stay pinned. Not for a rename made in the cloud itself: a
-    /// cloud-direct owner's reader moves its own files there.
-    pub fn rename_physical(&self, old: &str, new: &str) {
+    /// and sidecars stay pinned. One that is `anothers`, by its name, stays. Not for a rename
+    /// made in the cloud itself: a cloud-direct owner's reader moves its own files there.
+    pub fn rename_physical(&self, old: &str, new: &str, anothers: impl Fn(&str) -> bool) {
         if old == new {
             return;
         }
@@ -762,7 +762,9 @@ impl PersonalOverlays {
         };
         let dir = self.library.join(old_folder);
         for (path, id) in self.owned(&dir, old_folder, paths::uri_name(old)) {
-            self.move_one(&path, &self.library.join(new_folder), new_stem, &id);
+            if !anothers(&paths::file_name(&path)) {
+                self.move_one(&path, &self.library.join(new_folder), new_stem, &id);
+            }
         }
     }
 

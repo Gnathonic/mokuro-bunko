@@ -1082,6 +1082,15 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      listed again nothing more goes: `503`. Where the answer is an error, as the volume can be on a disk that is
      away, nothing goes at all. A file that a listed archive has is not left over and stays, whatever its name could
      mean too: `V.id.mokuro` beside `V.cbz` is the layer `id` of that one, once `V.id.cbz` is not there.
+   * With the archive go the texts that an older Bunko wrote for it under a number (`V_1.mokuro`, `V.id_1.mokuro`) and
+     that are provably its (`ocr::orphans`). They are read before anything is locked, and one that has changed since
+     stays. When a connected storage does not give one, the answer is `503` and nothing goes. When the archive is not
+     there, they are left of it like its other files (above).
+   * What can be a file of another volume that is not listed and that Bunko has a record of stays, also when nobody can
+     say: `V.id.mokuro[.gz]` while that is `V.id.cbz`, `V_1.mokuro` while it is `V_1.cbz`, and the corrections of
+     `V.cbz` when `V.edit.cbz` goes. `V.cbz` is deleted all the same (`204`), and nothing is left of it then. The same
+     holds when its archive is not there, when a COPY replaces `V.cbz`, and for the corrections that go along with a
+     MOVE of it. A text named after the volume that was asked for is its own, when Bunko has a record of that one.
    * What is left of a volume is deleted by whoever could delete the volume, and by the account whose DELETE broke
      off. That one is known by its audit entry, `delete` of the archive with `details {"complete": false, "left":
      {<file>: <version>}}`: while each file has that version and no volume of the name has a record. By the same

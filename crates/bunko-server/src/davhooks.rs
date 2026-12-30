@@ -146,6 +146,9 @@ impl DavHooks for ServerDavHooks {
     fn forget_ocr_sidecar(&self, rel: &str) {
         Self::log("forget_ocr_sidecar", self.db.forget_ocr_sidecar(rel));
     }
+    fn numbered_texts(&self, cbz: &Path) -> std::io::Result<Vec<(PathBuf, bunko_store::Meta)>> {
+        crate::ocr::orphans::numbered_texts(&self.library, &self.db, cbz)
+    }
     fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
         crate::library::hidden::are_out_of_sight(&self.db, &self.library, rels)
     }

@@ -136,7 +136,9 @@ All of this applies only with `ocr.upgrade.enabled` (default off), except the `_
   it is taken (on a cloud library, to the provider's trash unless the store's ledger
   proves the version Bunko's, and only while the remote index is steady). Any other
   numbered file stays, is counted (`orphans_unproven` in the admin's OCR status), and
-  is not read again until its stat changes.
+  is not read again until its stat changes. So does one while Bunko has a record of a
+  volume of its name that the library does not list. A DELETE of the volume takes along
+  the ones that would be its.
 - **An older reader's rewrite.** A WebDAV PUT of a main sidecar with no `ocr_engine`
   and no `edited` whose pages (as JCS) equal a sealed main's — the one at that path, or
   the main of the same `volume_uuid` in the folder — gets that main's block back and is

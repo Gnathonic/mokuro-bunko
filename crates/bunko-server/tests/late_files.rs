@@ -1,9 +1,9 @@
 //! Nothing of a volume appears once its DELETE said that it is gone: whatever Bunko itself
 //! writes beside an archive, it writes while it has the archive's write lock, and only when
 //! the archive is still there. No record of the volume comes back either, and a new volume of
-//! the same name gets nothing that was made of the deleted one. A whole server, with the
-//! library on this disk and on every kind of storage; no worker runs but the one a test
-//! starts.
+//! the same name gets nothing that was made of the deleted one. All that is the volume's goes
+//! with it, and nothing that can be another's. A whole server, with the library on this disk
+//! and on every kind of storage; no worker runs but the one a test starts.
 //!
 //! The library's store is wrapped ([`Gate`]): a DELETE comes at the very moment a file is
 //! put in its place.
@@ -11,11 +11,11 @@
 // Fixtures are set up and checked with std::fs on purpose.
 #![allow(clippy::disallowed_methods)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -224,8 +224,12 @@ fn cbz_of(picture: Option<Vec<u8>>) -> Vec<u8> {
 
 /// A text of `V`, as an older Bunko wrote it under a number.
 fn numbered_text() -> Vec<u8> {
-    let text = r#"{"volume":"V","ocr_engine":{"id":"hayai"},"pages":[]}"#;
-    let mut v = bunko_layout::json::Value::parse(text).unwrap();
+    text_by_bunko("V")
+}
+
+fn text_by_bunko(volume: &str) -> Vec<u8> {
+    let text = format!(r#"{{"volume":"{volume}","ocr_engine":{{"id":"hayai"}},"pages":[]}}"#);
+    let mut v = bunko_layout::json::Value::parse(&text).unwrap();
     bunko_layout::seal::seal(&mut v).unwrap().into_bytes()
 }
 
@@ -281,8 +285,15 @@ impl Lib {
             .create_user("boss", "pass1234", Role::Admin, UserStatus::Active, "")
             .unwrap();
         if let Some(storage) = services.storage.clone() {
+            // It is online once it has taken over what it found, too.
+            let store = storage.fake_store().unwrap().clone();
             let steady = blocking(move || storage.wait_steady(WAIT)).await;
             assert!(steady, "{what}: the first sync finishes");
+            let since = std::time::Instant::now();
+            while !store.adopted() || store.health() != Health::Online {
+                assert!(since.elapsed() < WAIT, "{what}: {:?}", store.health());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
         let library = services.core.layout.library();
         // Over the library's own store: of two at one place the later one is asked.
@@ -665,6 +676,13 @@ impl Lib {
             let db = &self.services.db;
             db.record_volume_upload(&volume, "alice").unwrap();
         }
+    }
+
+    /// Nobody can say from now on which volumes there are.
+    fn forgets_what_it_knows(&self) {
+        let db = &self.services.db;
+        db.with_writer_connection(|c| c.execute_batch("DROP TABLE volume_uploads"))
+            .unwrap();
     }
 }
 
@@ -1067,6 +1085,328 @@ async fn no_id_is_left_of_a_volume_deleted_while_its_text_is() {
         assert_eq!(lib.delete("V.mokuro").await, 204, "{}", lib.what);
         let id = lib.services.db.remembered_volume_uuid("S/V.cbz").unwrap();
         assert_eq!(id.as_deref(), Some(ID), "{}", lib.what);
+    }
+}
+
+// ---- what goes along ---------------------------------------------------------------------
+
+impl Lib {
+    /// A library with the files `names`: the archives have a picture, and what has a number is
+    /// a text that Bunko wrote for `V`.
+    async fn with(place: Place, names: &[&str]) -> Lib {
+        let (archive, numbered) = (cbz(true), numbered_text());
+        let bytes = |name: &str| match (name.ends_with(".cbz"), name.contains('_')) {
+            (true, _) => &archive[..],
+            (_, true) => &numbered,
+            _ => b"{}",
+        };
+        let files: Vec<_> = names.iter().map(|name| (*name, bytes(name))).collect();
+        Lib::new(place, &files).await
+    }
+}
+
+/// `V.digital.mokuro` is a layer of `V`, or the text of `V.digital`. It goes with `V`, but not
+/// while Bunko knows that other volume and the library does not list it: its disk can be away.
+/// So are the shared corrections. What rule 2 never gives to `V` stays in any case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_leaves_the_text_of_one_that_is_away() {
+    let of_either = [
+        "V.curated.mokuro",
+        "V.digital.mokuro",
+        "V.digital.mokuro.gz",
+        "V.edit.mokuro",
+    ];
+    let never = ["V.digital.edit.mokuro", "V.digital.webp"];
+    let mut names = vec!["V.cbz", "V.mokuro", "V.webp", "V.hayai.mokuro"];
+    names.extend(of_either.iter().chain(&never));
+    for place in everywhere() {
+        for away in [&["V.curated.cbz", "V.digital.cbz", "v.EDIT.cbz"][..], &[]] {
+            let lib = Lib::with(place, &names).await;
+            lib.knows(away);
+            assert_eq!(lib.delete("V.cbz").await, 204, "{}", lib.what);
+            let mut left = never.to_vec();
+            left.extend(of_either.iter().filter(|_| !away.is_empty()));
+            left.sort();
+            assert_eq!(lib.names().await, left, "{}, away: {away:?}", lib.what);
+            assert_eq!(lib.known().len(), away.len(), "{}", lib.what);
+        }
+    }
+}
+
+/// The same for every request that takes a volume or its files away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_request_takes_the_text_of_a_volume_that_is_away() {
+    // The request, what there is before, the volume that Bunko knows, what is left.
+    let cases = [
+        // Replaced by a copy.
+        [
+            "COPY W.cbz V.cbz",
+            "V.cbz V.digital.mokuro V.hayai.mokuro V_1.mokuro W.cbz",
+            "V.digital.cbz",
+            "V.cbz V.digital.mokuro W.cbz",
+        ],
+        // The corrections beside a volume go along with its new name.
+        [
+            "MOVE V.cbz W.cbz",
+            "V.cbz V.edit.mokuro V.mokuro",
+            "V.edit.cbz",
+            "V.edit.mokuro V.mokuro W.cbz",
+        ],
+        [
+            "MOVE V.cbz W.cbz",
+            "V.cbz V.edit.mokuro V.mokuro",
+            "",
+            "V.mokuro W.cbz W.edit.mokuro",
+        ],
+        // The other way round: the corrections of the volume with the shorter name.
+        [
+            "DELETE V.edit.cbz ",
+            "V.edit.cbz V.edit.mokuro V.edit.webp",
+            "V.cbz",
+            "V.edit.mokuro",
+        ],
+        [
+            "DELETE V.edit.cbz ",
+            "V.edit.cbz V.edit.mokuro V.edit.webp",
+            "",
+            "",
+        ],
+    ];
+    for place in everywhere() {
+        for [request, before, away, left] in cases {
+            let names: Vec<&str> = before.split(' ').collect();
+            let lib = Lib::with(place, &names).await;
+            if !away.is_empty() {
+                lib.knows(&[away]);
+            }
+            let [method, name, to] = request.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("{request}");
+            };
+            let what = format!("{}: {request}, away: {away}", lib.what);
+            let answer = lib.request_to(method, name, to, Vec::new()).await;
+            assert_eq!(answer, 204, "{what}");
+            assert_eq!(lib.names().await.join(" "), left, "{what}");
+        }
+    }
+}
+
+/// When nobody can say what Bunko knows, a text that can be another volume's stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_stays_when_nobody_can_say_whose_it_is() {
+    for place in [OWN_DISK, everywhere()[1]] {
+        let names = ["V.cbz", "V.mokuro", "V.digital.mokuro", "V_1.mokuro"];
+        let lib = Lib::with(place, &names).await;
+        lib.forgets_what_it_knows();
+        let report = blocking(lib.sweep(lib.locks())).await;
+        assert_eq!((report.removed, report.left), (0, 1), "{}", lib.what);
+        assert_eq!(lib.delete("V.cbz").await, 204, "{}", lib.what);
+        let left = ["V.digital.mokuro", "V_1.mokuro"];
+        assert_eq!(lib.names().await, left, "{}", lib.what);
+        // Nor can they say then that a volume which is not there was deleted.
+        assert_eq!(lib.delete("V.cbz").await, 503, "{}", lib.what);
+        assert_eq!(lib.names().await, left, "{}", lib.what);
+    }
+}
+
+/// A text that an older Bunko wrote for `V` under a number goes with it, as it would get the
+/// volume's name. One that is not provably so stays, and so does the text of a volume with that
+/// name: one that is there, or that Bunko knows and the library does not list now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_goes_with_the_text_numbered_after_it() {
+    let (archive, of_v, of_w) = (cbz(true), numbered_text(), text_by_bunko("W"));
+    for place in everywhere() {
+        let files = [
+            ("V.cbz", &archive[..]),
+            ("V.mokuro", b"{}"),
+            ("V.fast_2.mokuro", &of_v),
+            ("V_1.mokuro", &of_v),
+            ("V_2.cbz", &archive),
+            ("V_2.mokuro", &of_v),
+            ("V_3.mokuro", &of_v),
+            ("V_4.mokuro", b"{}"),
+            ("V_5.mokuro", &of_w),
+        ];
+        let lib = Lib::new(place, &files).await;
+        lib.knows(&["V_3.cbz"]);
+        assert_eq!(lib.delete("V.cbz").await, 204, "{}", lib.what);
+        let left = [
+            "V_2.cbz",
+            "V_2.mokuro",
+            "V_3.mokuro",
+            "V_4.mokuro",
+            "V_5.mokuro",
+        ];
+        assert_eq!(lib.names().await, left, "{}", lib.what);
+    }
+}
+
+/// Nor does the sweep give a numbered text to `V` while Bunko knows a volume of its name that
+/// the library does not list now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_numbered_text_stays_while_a_volume_of_its_name_is_away() {
+    for place in everywhere() {
+        let lib = Lib::with(place, &["V.cbz", "V_1.mokuro"]).await;
+        lib.knows(&["V_1.cbz"]);
+        let report = blocking(lib.sweep(lib.locks())).await;
+        assert_eq!((report.moved, report.left), (0, 1), "{}", lib.what);
+        assert_eq!(lib.names().await, ["V.cbz", "V_1.mokuro"], "{}", lib.what);
+        lib.services.db.forget_volume_upload("S/V_1.cbz").unwrap();
+        let report = blocking(lib.sweep(lib.locks())).await;
+        assert_eq!((report.moved, report.left), (1, 0), "{}", lib.what);
+        assert_eq!(lib.names().await, ["V.cbz", "V.mokuro"], "{}", lib.what);
+    }
+}
+
+/// A numbered text is read before anything is locked or goes, also when its archive went before
+/// it. One that a client replaces meanwhile is not the volume's any more, and when the storage
+/// does not give it now, nobody is told that the volume was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_numbered_text_goes_only_as_it_was_read() {
+    let there = ["V.cbz", "V_1.mokuro", "W.cbz"];
+    let each = |place| [(place, &there[..]), (place, &there[1..])];
+    for (place, names) in everywhere().into_iter().flat_map(each) {
+        let lib = Lib::with(place, names).await;
+        let runtime = tokio::runtime::Handle::current();
+        let put = lib.request("PUT", "V_1.mokuro", text());
+        let replaced = move || assert_eq!(runtime.block_on(put), 204);
+        lib.once(&["opened"], "V_1.mokuro", Box::new(replaced));
+        let what = format!("{}: {names:?}", lib.what);
+        assert_eq!(lib.delete("V.cbz").await, 204, "{what}");
+        assert_eq!(lib.names().await, ["V_1.mokuro", "W.cbz"], "{what}");
+
+        // Nor while a client writes it.
+        let lib = Lib::with(place, names).await;
+        let locks = lib.services.dav.write_locks().clone();
+        locks.set_wait(Duration::ZERO);
+        let client = lib.locks().try_lock(&lib.at("V_1.mokuro")).unwrap();
+        assert_eq!(lib.delete("V.cbz").await, 423, "{what}");
+        assert_eq!(lib.names().await, names, "{what}");
+        drop(client);
+
+        let lib = Lib::with(place, names).await;
+        *lib.gate.rule.lock() = Some(Arc::new(|op, p| {
+            match op == "opened" && p.ends_with("V_1.mokuro") {
+                true => Err(bunko_store::unavailable("no answer")),
+                false => Ok(()),
+            }
+        }));
+        assert_eq!(lib.delete("V.cbz").await, 503, "{what}");
+        assert_eq!(lib.names().await, names, "{what}");
+        *lib.gate.rule.lock() = None;
+        assert_eq!(lib.delete("V.cbz").await, 204, "{what}");
+        assert_eq!(lib.names().await, ["W.cbz"], "{what}");
+    }
+}
+
+/// Nor is it read again once a DELETE that had to wait for another write has the locks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_numbered_text_is_read_once_before_the_locks() {
+    let there = ["V.cbz", "V_1.mokuro", "W.cbz"];
+    let each = |place| [(place, &there[..]), (place, &there[1..])];
+    for (place, names) in everywhere().into_iter().flat_map(each) {
+        let lib = Lib::with(place, names).await;
+        let what = format!("{}: {names:?}", lib.what);
+        let client = lib.locks().try_lock(&lib.at("V.cbz")).unwrap();
+        let read = Arc::new(AtomicUsize::new(0));
+        let counts = read.clone();
+        *lib.gate.rule.lock() = Some(Arc::new(move |op, p| {
+            let now = op == "opened" && p.ends_with("V_1.mokuro");
+            counts.fetch_add(usize::from(now), Ordering::SeqCst);
+            Ok(())
+        }));
+        let deleting = tokio::spawn(lib.delete("V.cbz"));
+        let begun = async {
+            while read.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let begun = tokio::time::timeout(WAIT, begun).await;
+        begun.expect("the DELETE reads the text");
+        // It asks for the locks now, and waits.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(client);
+        assert_eq!(deleting.await.unwrap(), 204, "{what}");
+        assert_eq!(read.load(Ordering::SeqCst), 1, "{what}");
+        assert_eq!(lib.names().await, ["W.cbz"], "{what}");
+    }
+}
+
+/// Of a volume whose archive went, one file stayed: its DELETE takes that along, whatever kind it
+/// is. What can be a file of a volume that is there, or that Bunko knows and the library does not
+/// list now, stays, and is no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_left_of_a_volume_goes_and_what_can_be_anothers_stays() {
+    // The volume, what stayed of it, and the volume whose file that can be, too.
+    let kinds = [
+        ("A", ".mokuro", ""),
+        ("B", ".mokuro.gz", ""),
+        ("C", ".webp", ""),
+        ("D", ".nocover", ""),
+        ("E", ".hayai.mokuro", ""),
+        ("F", ".x.mokuro", ".x.cbz"),
+        ("G", ".x.mokuro.gz", ".x.cbz"),
+        ("H", ".curated.mokuro", ".curated.cbz"),
+        ("I", ".edit.mokuro", ".edit.cbz"),
+        ("J", "_1.mokuro", "_1.cbz"),
+        ("K", ".x_1.mokuro", ".x_1.cbz"),
+    ];
+    let archive = cbz(true);
+    let volumes = kinds.map(|(v, ..)| format!("{v}.cbz"));
+    let left = kinds.map(|(v, file, other)| (format!("{v}{file}"), text_by_bunko(v), other));
+    let others = kinds.iter().flat_map(|(v, _, other)| {
+        let names = [".x.cbz", "_1.cbz", *other].into_iter();
+        names
+            .filter(|name| !name.is_empty())
+            .map(move |name| format!("{v}{name}"))
+    });
+    let others: BTreeSet<String> = others.collect();
+    for place in everywhere() {
+        for neighbours in ["listed", "known", "unknown"] {
+            let mut stays = vec![("W.cbz", &archive[..])];
+            if neighbours == "listed" {
+                stays.extend(others.iter().map(|name| (&name[..], &archive[..])));
+            }
+            let mut goes = Vec::new();
+            for (file, text, other) in &left {
+                match other.is_empty() || neighbours == "unknown" {
+                    true => goes.push((&file[..], &text[..])),
+                    false => stays.push((file, text)),
+                }
+            }
+            let lib = Lib::new(place, &[&stays[..], &goes].concat()).await;
+            let what = format!("{}, neighbours: {neighbours}", lib.what);
+            if neighbours != "unknown" {
+                let known = volumes.iter().chain(&others).map(|name| &name[..]);
+                lib.knows(&known.collect::<Vec<_>>());
+            }
+            let known = lib.known();
+            for volume in &volumes {
+                assert_eq!(lib.delete(volume).await, 204, "{what}: {volume}");
+            }
+            let mut stays: Vec<_> = stays.into_iter().map(|(name, _)| name).collect();
+            stays.sort();
+            assert_eq!(lib.names().await, stays, "{what}");
+            // Bunko did not see any of them go.
+            assert_eq!(lib.known(), known, "{what}");
+        }
+    }
+}
+
+/// `V` and `V.x` are both away: a text named after `V.x` goes with that one alone, in whatever
+/// spelling somebody asks for it. While Bunko knows only `V` it can be a layer of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_that_is_left_goes_with_the_volume_of_its_name() {
+    for place in everywhere() {
+        let left = ["V.x.mokuro", "W.cbz"];
+        let lib = Lib::with(place, &left).await;
+        lib.knows(&["V.cbz"]);
+        assert_eq!(lib.delete("V.x.cbz").await, 204, "{}", lib.what);
+        assert_eq!(lib.names().await, left, "{}", lib.what);
+        lib.knows(&["V.x.cbz"]);
+        assert_eq!(lib.delete("V.cbz").await, 204, "{}", lib.what);
+        assert_eq!(lib.names().await, left, "{}", lib.what);
+        assert_eq!(lib.delete("v.X.cbz").await, 204, "{}", lib.what);
+        assert_eq!(lib.names().await, ["W.cbz"], "{}", lib.what);
     }
 }
 
