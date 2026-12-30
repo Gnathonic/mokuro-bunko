@@ -139,6 +139,11 @@ pub struct Unproven(pub Mutex<HashMap<String, Stamp>>);
 
 type Stamp = (u64, i128, Option<Version>);
 
+fn stamp_at(path: &Path) -> Option<Stamp> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), mtime_ns(&m), m.version().cloned()))
+}
+
 enum Swept {
     Moved,
     Removed,
@@ -175,9 +180,7 @@ pub fn sweep_with(
     let mut report = SweepReport::default();
     let mut paced = false;
     for rel in orphans {
-        let stamp = fs::metadata(library.join(rel))
-            .ok()
-            .map(|m| (m.len(), mtime_ns(&m), m.version().cloned()));
+        let stamp = stamp_at(&library.join(rel));
         if stamp.is_some() && seen.0.lock().get(rel) == stamp.as_ref() {
             report.unproven += 1;
             report.remembered += 1;
@@ -249,6 +252,7 @@ fn sweep_one(
     // it moves the archive. The collector wrote the archive's stem into `volume` (a
     // reader writes the title it renames to) and keyed the row by that archive.
     let row = db.and_then(|db| db.get_ocr_sidecar(rel).ok().flatten());
+    let stamp = stamp_at(&path);
     let bytes = sidecar::read_sidecar_bytes(&path).ok();
     let sealed = bytes.as_deref().is_some_and(bunko_layout::seal::is_sealed);
     let names_anchor = bytes
@@ -257,23 +261,33 @@ fn sweep_one(
             serde_json::from_slice::<serde_json::Value>(super::upgrade::strip_bom(b)).ok()
         })
         .is_some_and(|d| d.get("volume").and_then(|v| v.as_str()) == Some(anchor));
-    let anchor_rel = names
+    let Some(archive) = names
         .iter()
+        .copied()
         .find(|n| sidecar_names::cbz_stem(n) == Some(anchor))
-        .and_then(|cbz| rel_of(library, &dir.join(cbz)));
+    else {
+        return Ok(Swept::Gone);
+    };
+    let cbz = dir.join(archive);
     let row_ours = row
         .as_ref()
-        .is_none_or(|r| Some(&r.volume_key) == anchor_rel.as_ref());
+        .is_none_or(|r| Some(&r.volume_key) == rel_of(library, &cbz).as_ref());
     if !names_anchor || !row_ours || (!sealed && row.is_none()) {
         return Ok(Swept::Unproven);
     }
+    // Its exact bytes, read before anything is locked: a storage elsewhere can take long.
+    let bytes = sidecar::read_capped(&path, sidecar::MAX_SIDECAR_BYTES)
+        .map_err(|e| format!("could not read it: {e}"))?;
     let target = dir.join(&canonical);
     let locked = |p: &Path| format!("{} is locked by a WebDAV write", p.display());
+    // The archive's lock too, until all is done: a DELETE of the volume holds only that
+    // one, and takes along what is there when it begins.
+    let _archive_guard = locks.try_lock(&cbz).ok_or_else(|| locked(&cbz))?;
     let _orphan_guard = locks.try_lock(&path).ok_or_else(|| locked(&path))?;
     let _target_guard = locks.try_lock(&target).ok_or_else(|| locked(&target))?;
-    // Decided again under both locks, from a fresh listing: a client's upload that
-    // reached either name, in any spelling, since the first listing is seen (no
-    // WebDAV write lands while the locks are held).
+    // Decided again under the locks, from a fresh listing: a client's upload that
+    // reached either name, in any spelling, since the first listing is seen, and so is
+    // that the volume was deleted (no WebDAV write lands while the locks are held).
     let Some((entries, groups)) = bunko_library::fsutil::listed_groups(dir, false) else {
         return Ok(Swept::Gone);
     };
@@ -283,8 +297,11 @@ fn sweep_one(
         .map(|(n, _)| n.clone())
         .collect();
     let names: Vec<&str> = listed.iter().map(String::as_str).collect();
-    if !names.contains(&name) {
+    if !names.contains(&name) || !names.contains(&archive) {
         return Ok(Swept::Gone);
+    }
+    if stamp_at(&path) != stamp {
+        return Err("it changed while it was read".into());
     }
     if orphan_of(name, &OrphanStems::new(&names)).map(|(c, _)| c) != Some(canonical.clone())
         || groups.is_frozen(name)
@@ -307,9 +324,6 @@ fn sweep_one(
     } else {
         // The orphan's exact bytes, under the name a reader matches, free in the
         // listing taken under the locks.
-        let stamp = super::types::stamp_of(&path);
-        let bytes = sidecar::read_capped(&path, sidecar::MAX_SIDECAR_BYTES)
-            .map_err(|e| format!("could not read it: {e}"))?;
         let intent = WriteIntent::new(Mode::CreateNew, Origin::Upgrade, Durability::Sync);
         let tmp = target.with_file_name(format!(".{canonical}.orphan.tmp"));
         super::upgrade::stage_and_publish(&tmp, &target, &bytes, &intent)
@@ -317,7 +331,7 @@ fn sweep_one(
         // The new row is as young as the new file, which says "as Bunko wrote it" (see
         // [`super::unusable`]). An orphan somebody has changed since gets none.
         let own = bunko_layout::seal::is_sealed(&bytes)
-            || super::unusable::bunkos_own(library, db, &path, stamp);
+            || super::unusable::bunkos_own(library, db, &path, stamp.map(|(len, at, _)| (len, at)));
         if let (Some(db), Some(row), Some(target_rel), true) =
             (db, &row, rel_of(library, &target), own)
         {

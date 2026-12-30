@@ -21,6 +21,8 @@
 - **SQLite is now 3.51.3.** It repairs a fault in SQLite itself: when two connections
   wrote to one database at exactly the same moment, the file could, very rarely, be
   damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
+- **Deleting a volume also takes the text or cover that Bunko is writing for it just then.**
+  A new volume of the same name gets a cover of its own.
 
 ## [0.8.0-beta.4] - 2026-12-27
 

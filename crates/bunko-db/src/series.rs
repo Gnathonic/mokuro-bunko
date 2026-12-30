@@ -343,13 +343,15 @@ impl Database {
             entry,
             (cbz_size, cbz_mtime, sidecar_key),
             true,
+            || true,
         )
     }
 
     /// [`Self::put_cached_volume_entry`]; the `volume_uuid` is kept only when
     /// `remember_identity` (never for a volume in a frozen case-variant group, whose
     /// records stay as they are until it is merged). `stat`: `(cbz_size, cbz_mtime,
-    /// sidecar_key)`.
+    /// sidecar_key)`. Nothing is kept unless the volume `stands`: its archive is there as it
+    /// was read ([`Self::write_while`]).
     pub fn put_cached_volume_entry_with(
         &self,
         volume_key: &str,
@@ -357,11 +359,12 @@ impl Database {
         entry: &Map<String, Value>,
         stat: (i64, f64, &str),
         remember_identity: bool,
+        stands: impl Fn() -> bool,
     ) -> Result<()> {
         let (cbz_size, cbz_mtime, sidecar_key) = stat;
         let identity = identity_from_entry(entry).filter(|_| remember_identity);
         let entry_json = unicode_json_map(entry);
-        self.write(|conn| {
+        self.write_while(stands, |conn| {
             if let Some(uuid) = &identity {
                 upsert_volume_identity(conn, volume_key, uuid)?;
             }

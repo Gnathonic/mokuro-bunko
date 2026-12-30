@@ -87,8 +87,12 @@ impl MetadataStore for SlowStore {
         }
         self.inner.cached_volume_entry(key)
     }
-    fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()> {
-        self.inner.put_cached_volume_entry(write)
+    fn put_cached_volume_entry(
+        &self,
+        write: &CachedEntryWrite<'_>,
+        stands: &dyn Fn() -> bool,
+    ) -> StoreResult<()> {
+        self.inner.put_cached_volume_entry(write, stands)
     }
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()> {
         self.inner.upsert_catalog_series(row)

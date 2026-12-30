@@ -182,8 +182,15 @@ pub trait MetadataStore: Send + Sync {
 
     /// Upsert a `series_entry_cache` row (`computed_at = datetime('now')`),
     /// plus the `volume_identities` upsert when `write.identity` is set, in
-    /// one transaction.
-    fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()>;
+    /// one transaction. Nothing is written unless `stands` holds. A DELETE of the volume
+    /// removes the archive first and its rows after: `stands` is asked before the
+    /// transaction, and again when rows of a volume went in between, so that the DELETE
+    /// either finds these rows or is seen.
+    fn put_cached_volume_entry(
+        &self,
+        write: &CachedEntryWrite<'_>,
+        stands: &dyn Fn() -> bool,
+    ) -> StoreResult<()>;
 
     /// Upsert a `catalog_folders` row by `folder_name` (`scanned_at = datetime('now')`).
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()>;
@@ -203,8 +210,12 @@ impl<T: MetadataStore + ?Sized> MetadataStore for std::sync::Arc<T> {
     fn cached_volume_entry(&self, volume_key: &str) -> StoreResult<Option<CachedEntryRow>> {
         (**self).cached_volume_entry(volume_key)
     }
-    fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()> {
-        (**self).put_cached_volume_entry(write)
+    fn put_cached_volume_entry(
+        &self,
+        write: &CachedEntryWrite<'_>,
+        stands: &dyn Fn() -> bool,
+    ) -> StoreResult<()> {
+        (**self).put_cached_volume_entry(write, stands)
     }
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()> {
         (**self).upsert_catalog_series(row)

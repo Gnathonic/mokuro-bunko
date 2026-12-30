@@ -811,7 +811,8 @@ fn delete(
 /// The one step for both, a delete and a rename. The look may have read the file long
 /// ago, and a share can give wrong bytes once: it is read again, and only what is found
 /// again is acted on, while its volume's archive and OCR still allow it. Under the WebDAV
-/// write lock no upload and no OCR install replaces the file between this and `act`.
+/// write lock no upload and no OCR install replaces the file between this and `act`; under
+/// the archive's no DELETE of the volume comes while the file has another name.
 /// `Ok(None)`: not now; a later look tries again.
 fn take_away<T>(
     at: &At,
@@ -820,6 +821,17 @@ fn take_away<T>(
     cbz: Option<&Path>,
     act: impl FnOnce() -> io::Result<Option<T>>,
 ) -> io::Result<Option<T>> {
+    // The archive first, as everywhere.
+    let _archive_guard = match cbz.map(|cbz| at.locks.try_lock(cbz)) {
+        Some(None) => {
+            info!(
+                "Volume is being written, sidecar left for now: {}",
+                path.display()
+            );
+            return Ok(None);
+        }
+        held => held,
+    };
     let Some(_guard) = at.locks.try_lock(path) else {
         info!("Sidecar is being written, left for now: {}", path.display());
         return Ok(None);

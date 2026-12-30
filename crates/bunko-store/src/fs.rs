@@ -222,18 +222,22 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// nobody has it open any more, and nobody can open it then. `false`: it is not listed, there is
 /// one, or nobody can say. Never in a connected storage, which lists what Bunko knows of it.
 pub fn is_going(p: &Path) -> bool {
-    let not_found = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
     let listed = |dir| read_dir(dir).is_ok_and(|mut l| l.any(|e| e.is_ok_and(|e| e.path() == p)));
     // Opened after it was listed: whatever has come to that name by then is there.
     !is_remote(p)
         && p.parent().is_some_and(listed)
         && match symlink_metadata(p) {
             // Its folder still knows this much. To open a pipe can wait without end.
-            Ok(m) if m.is_file() || m.is_dir() => {
-                open(p).is_err_and(not_found) || is_delete_pending(p)
-            }
-            answer => answer.is_err_and(not_found),
+            Ok(m) if m.is_file() || m.is_dir() => is_removed(p),
+            answer => answer.is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
         }
+}
+
+/// Was the file `p` removed, whatever its folder still knows of it ([`is_going`])? Never in a
+/// connected storage.
+pub fn is_removed(p: &Path) -> bool {
+    let not_found = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    !is_remote(p) && (open(p).is_err_and(not_found) || is_delete_pending(p))
 }
 
 /// Windows says "access denied" of such a file, as of a folder and of a file that Bunko may not

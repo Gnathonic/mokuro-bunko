@@ -220,11 +220,14 @@ impl DavHooks for ServerDavHooks {
 
     fn primary_sidecar_leaving(&self, rel: &str, sidecar: &Path) {
         // 0.5.2 `_remember_primary_uuid`: a re-uploaded volume keeps its id (and reading
-        // progress) even though its sidecar went away first.
+        // progress) even though its sidecar went away first. Not when the volume was deleted
+        // while this was read, which takes the sidecar first.
         if let Some(uuid) = sidecar_volume_uuid(sidecar) {
+            let there =
+                || bunko_store::fs::exists(sidecar) && !bunko_store::fs::is_removed(sidecar);
             Self::log(
                 "remember_volume_uuid",
-                self.db.remember_volume_uuid(rel, &uuid),
+                self.db.remember_volume_uuid_if(rel, &uuid, there),
             );
         }
         self.each(|l| l.primary_sidecar_leaving(rel, sidecar));

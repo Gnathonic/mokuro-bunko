@@ -170,9 +170,16 @@ impl MetadataStore for SqliteStore {
             .optional()?)
     }
 
-    fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()> {
-        self.cache_writes.fetch_add(1, Ordering::SeqCst);
+    fn put_cached_volume_entry(
+        &self,
+        write: &CachedEntryWrite<'_>,
+        stands: &dyn Fn() -> bool,
+    ) -> StoreResult<()> {
         let mut conn = self.conn.lock();
+        if !stands() {
+            return Ok(());
+        }
+        self.cache_writes.fetch_add(1, Ordering::SeqCst);
         let tx = conn.transaction()?;
         if let Some(uuid) = write.identity {
             tx.execute(

@@ -1053,6 +1053,10 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      each correction, and the folder is listed at the end. Nothing more goes then, `503`. What came to the volume
      meanwhile goes at the end too, and the folder is listed once more then: what is still there is `503`. The
      volume's records, and every account's own corrections of it, go once the archive went, whatever stays beside it.
+   * Whatever Bunko writes beside an archive (a cover, its marker, a text that gets its name) it writes under the
+     archive's write lock, and only for the archive it read. So a DELETE is answered `423`, or takes that along; what
+     was made of a deleted volume is not given to a new one of its name. What is recorded of a volume while it is
+     read is kept only if its archive is there after that. One that a network share lists still is not there.
    * A file by itself (a text, an account's own correction) and the folder of a series are looked for after the
      storage's yes. One that is still there is `503`, and the next DELETE goes on: a pool of disks can hold several,
      and one goes for each yes.
