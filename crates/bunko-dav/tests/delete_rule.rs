@@ -1757,6 +1757,12 @@ async fn other_spellings_are_forgotten_once_for_all_of_a_request() {
         calls.retain(|call| call.starts_with("forget_other_spellings"));
         calls
     };
+    let sorted = |call: &str| {
+        let rels = call.trim_start_matches("forget_other_spellings ");
+        let mut rels: Vec<_> = rels.split(", ").map(str::to_string).collect();
+        rels.sort();
+        rels
+    };
     for (missing, breaks, rels) in [
         (true, false, "Z/U.cbz, Z/V.cbz"),
         (true, true, "Z/U.cbz"),
@@ -1783,8 +1789,10 @@ async fn other_spellings_are_forgotten_once_for_all_of_a_request() {
     let own = Own::new();
     assert_eq!(own.delete(V).await.code(), 204);
     assert_eq!(once(&own), ["forget_other_spellings Z/V.cbz"]);
-    // A series that replaces another one: by a MOVE that goes first, by a COPY file by file.
-    for (method, rels) in [("MOVE", "Z"), ("COPY", "Z/V.cbz, Z/W.cbz")] {
+    // A series that replaces another one: by a MOVE that goes first, and then the names that
+    // the volumes had; by a COPY file by file.
+    let (moved, copied) = (vec!["Z", "Y/V.cbz, Y/W.cbz"], vec!["Z/V.cbz, Z/W.cbz"]);
+    for (method, rels) in [("MOVE", moved), ("COPY", copied)] {
         let own = Own::new();
         std::fs::create_dir(own.lib.join("Y")).unwrap();
         for v in ["V", "W"] {
@@ -1794,12 +1802,9 @@ async fn other_spellings_are_forgotten_once_for_all_of_a_request() {
         let from = "/mokuro-reader/Y/";
         let r = own.env.req(Some("admin"), method, from, &to, b"").await;
         assert_eq!(r.code(), 204, "{method}: {}", r.text());
-        let calls = once(&own);
-        assert_eq!(calls.len(), 1, "{method}: {calls:?}");
-        assert!(
-            calls[0].ends_with(&format!(" {rels}")),
-            "{method}: {calls:?}"
-        );
+        let told: Vec<_> = once(&own).iter().map(|call| sorted(call)).collect();
+        let rels: Vec<_> = rels.iter().map(|rels| sorted(rels)).collect();
+        assert_eq!(told, rels, "{method}");
     }
 }
 

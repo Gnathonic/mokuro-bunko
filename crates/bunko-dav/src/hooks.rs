@@ -56,6 +56,17 @@ pub struct PutFollowUp {
     pub recheck_after: u64,
 }
 
+/// What [`DavHooks::forget_other_spellings`] is told of when the archive `old` is `new` now, and
+/// so is what is known of it. After a rename in letter case only, every other spelling of the
+/// old name is one of the new name.
+pub fn left_names(old: &str, new: &str) -> Vec<String> {
+    let mut names = vec![old.to_string()];
+    if crate::fold_name(old) == crate::fold_name(new) {
+        names.push(new.to_string());
+    }
+    names
+}
+
 /// Library-relative paths (`rel`) use `/` separators and no leading slash, exactly the
 /// `volume_uploads.volume_key` form (`Series/Vol 1.cbz`).
 pub trait DavHooks: Send + Sync + 'static {
@@ -91,9 +102,10 @@ pub trait DavHooks: Send + Sync + 'static {
     fn forget_volume_uploads_under_prefix(&self, _prefix: &str) {}
     fn forget_ocr_sidecars_under_prefix(&self, _prefix: &str) {}
     fn forget_volume_uuids_under_prefix(&self, _prefix: &str) {}
-    /// The archives and folders `rels` were deleted and are forgotten by their names: so is
-    /// all that the server knows of their volumes by another spelling, their uploaders too, but
-    /// for a name that the library lists. Told once for all of a request.
+    /// The archives and folders `rels` were deleted, or have another name now ([`left_names`]),
+    /// and are forgotten by their names: so is all that the server knows of their volumes by
+    /// another spelling, their uploaders too, but for a name that the library lists. Told once
+    /// for all that a request deleted, and once for all that it moved.
     fn forget_other_spellings(&self, _rels: &[String]) {}
     /// The volumes at or below `rel` (an archive, its sidecar, or a folder) that the server
     /// has a record of and the library does not list now. `None`: nobody can say.

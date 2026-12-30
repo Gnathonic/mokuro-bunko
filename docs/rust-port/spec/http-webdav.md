@@ -1102,12 +1102,13 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      neither changes who owns the series.
      With a volume goes its id under any other name that is not listed and that no other table has: a rename left
      it there.
-     So does all that is recorded of it, its uploader too, under any other spelling of its name that is not listed:
-     one name is one volume. A name whose file or folder was renamed in the connected storage itself counts as
-     listed until its records have followed (`LibraryStore::moving`), and so does one that is gone from there and
-     can turn out to be renamed. The same holds for everything else that forgets or moves records and corrections
-     by another spelling, after a DELETE, a MOVE or a change in the storage. When Bunko deletes what was renamed
-     before the records have followed, they go too, if the two names differ in their spelling only.
+     So does all that is recorded of it, its uploader too, under any other spelling of its name that is not listed: one
+     name is one volume. Nor does anything stay under a spelling of the old name when a volume or its folder is renamed,
+     through Bunko or in the storage itself. A name whose file or folder was renamed in the connected storage itself
+     counts as listed until its records have followed (`LibraryStore::moving`), and so does one that is gone from there
+     and can turn out to be renamed. The same holds for everything else that forgets or moves records and corrections by
+     another spelling, after a DELETE, a MOVE or a change in the storage. When Bunko deletes what was renamed before the
+     records have followed, they go too, if the two names differ in their spelling only.
    * What is not listed is *gone*, and not on a disk that is away, when the library shows at that moment that its
      place is there. Its series folder lists an archive, in it or below, and the library folder another series that
      Bunko has a record of, if there is one; or its series folder is not listed, and at least half of the other

@@ -23,6 +23,7 @@
   damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
 - **Deleting a volume also takes the text or cover that Bunko is writing for it just then.**
   A new volume of the same name gets a cover of its own.
+- **A renamed volume is known by its new name only.**
 
 ## [0.8.0-beta.4] - 2026-12-27
 

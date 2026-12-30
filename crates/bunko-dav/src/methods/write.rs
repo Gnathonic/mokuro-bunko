@@ -22,6 +22,7 @@ use super::{
     lookup_entry, ownership_holds, personal_audit_target, personal_grant_holds, primary_leaving,
     write_lock_conflict,
 };
+use crate::hooks::left_names;
 use crate::paths::{self, PathClass};
 use crate::propfind::resource_key;
 use crate::resource::{FileKind, Resource, Stat};
@@ -1050,6 +1051,9 @@ fn move_file(
             overlays.rename_volume(old, new);
             overlays.rename_physical(old, new);
         }
+        if volume {
+            effects.deleted.extend(left_names(old, new));
+        }
     }
     forget_ocr_records(req, old_rel.as_deref(), true);
     forget_ocr_records(req, new_rel.as_deref(), false);
@@ -1199,6 +1203,7 @@ fn move_folder(
         (Some(old_prefix), Some(new_prefix)) => {
             for ((old, new), out_of_sight) in volumes.iter().zip(out_of_sight) {
                 req.ctx.hooks.rename_volume_upload(old, new, out_of_sight);
+                effects.deleted.extend(left_names(old, new));
             }
             req.ctx
                 .hooks

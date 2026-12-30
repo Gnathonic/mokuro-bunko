@@ -452,6 +452,76 @@ mod tests {
         assert_eq!(sight(again), some(&[one, again]));
     }
 
+    /// A volume directly in the library folder is known like any other, by its own name.
+    #[test]
+    fn a_volume_beside_the_series_is_hidden_when_it_is_not_listed() {
+        let library = Library::new(&["loose.cbz", "S/V1.cbz"]);
+        let asked = ["loose.cbz", "S/V1.cbz", "never.cbz"].map(String::from);
+        let away = || are_out_of_sight(&library.db, &library.root(), &asked);
+        assert_eq!(away(), [false; 3]);
+        assert_eq!(library.hidden("loose.cbz"), some(&[]));
+        library.remove("loose.cbz");
+        assert_eq!(away(), [true, false, false]);
+        for rel in ["loose.cbz", "loose.mokuro"] {
+            assert_eq!(library.hidden(rel), some(&["loose.cbz"]), "{rel}");
+            let sight = volumes_out_of_sight(&library.db, &library.root(), rel);
+            assert_eq!(sight, some(&["loose.cbz"]), "{rel}");
+        }
+    }
+
+    /// Without the library folder, or without the records, every name can be that of a volume
+    /// which is away.
+    #[test]
+    fn a_name_can_be_any_volumes_when_nobody_can_say() {
+        let asked = ["S/V1.cbz", "S/never.cbz"].map(String::from);
+        let away = |library: &Library| are_out_of_sight(&library.db, &library.root(), &asked);
+        let library = Library::new(&["S/V1.cbz"]);
+        assert_eq!(away(&library), [false; 2]);
+        std::fs::remove_dir_all(library.root()).unwrap();
+        assert_eq!(away(&library), [true; 2], "no library folder");
+
+        let library = Library::new(&["S/V1.cbz"]);
+        let drop = |c: &rusqlite::Connection| c.execute("DROP TABLE volume_uploads", []);
+        library.db.with_writer_connection(drop).unwrap();
+        assert_eq!(away(&library), [true; 2], "no records");
+    }
+
+    /// Of volumes that were deleted, what Bunko still knows is forgotten. Not of one that is
+    /// listed, nor while a folder on the way to it cannot be read.
+    #[test]
+    fn what_cannot_be_looked_for_is_not_left_of_a_deleted_volume() {
+        let library = Library::new(&["S/V1.cbz", "S/v2.cbz", "T/V1.cbz"]);
+        let rels = ["S/V1.cbz", "S/V2.cbz", "T"].map(String::from);
+        let left = || left_of(&library.db, &library.root(), &rels);
+        library.remove("S/V1.cbz");
+        remove_folder(&library, "T");
+        assert_eq!(left(), ["S/V1.cbz", "T/V1.cbz"]);
+
+        let (root, away) = (library.root(), library.dir.path().join("away"));
+        std::fs::rename(&root, &away).unwrap();
+        assert_eq!(left(), [""; 0], "no library folder");
+        std::fs::rename(&away, &root).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let series = root.join("S");
+            let mode = |bits| {
+                std::fs::set_permissions(&series, std::fs::Permissions::from_mode(bits)).unwrap()
+            };
+            mode(0o000);
+            let read = std::fs::read_dir(&series).is_ok();
+            let kept = left();
+            mode(0o755);
+            if read {
+                eprintln!("skipped: this user (root) reads every folder");
+            } else {
+                assert_eq!(kept, ["T/V1.cbz"], "a series that cannot be read");
+            }
+        }
+        assert_eq!(left(), ["S/V1.cbz", "T/V1.cbz"]);
+    }
+
     /// The library with some of it removed: is `rel` gone?
     fn gone(library: &Library, rel: &str) -> bool {
         is_gone(&library.db, &library.root(), rel)

@@ -737,7 +737,8 @@ pub(crate) struct Effects {
     pub listings: Vec<String>,
     /// Physical library paths that changed.
     pub changed: Vec<PathBuf>,
-    /// Library archives and folders that were deleted, and are forgotten by these names.
+    /// Library archives and folders that were deleted or moved away, and are forgotten by
+    /// these names.
     pub deleted: Vec<String>,
     /// The files whose removal the storage said yes to. It can still list them
     /// ([`bunko_store::fs::is_going`]).

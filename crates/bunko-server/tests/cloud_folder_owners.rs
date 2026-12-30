@@ -205,6 +205,42 @@ async fn volumes_deleted_in_the_cloud_go_with_every_spelling() {
     assert_eq!(db.volume_uploads_by("bob").unwrap(), ["mine/vol 3.cbz"]);
 }
 
+/// A volume or a series that is renamed in the cloud goes on under the new name alone: its
+/// uploader goes along, and nothing stays under another spelling of the old name. A volume that
+/// is only away keeps its records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_renamed_in_the_cloud_leaves_nothing_under_another_spelling() {
+    for (from, to, volume) in [
+        ("mine/vol 1.cbz", "mine/vol 2.cbz", "mine/vol 2.cbz"),
+        ("mine/vol 1.cbz", "mine/VOL 1.cbz", "mine/VOL 1.cbz"),
+        ("mine", "new", "new/vol 1.cbz"),
+        ("mine", "MINE", "MINE/vol 1.cbz"),
+    ] {
+        let fake = Arc::new(FakeBackend::drive_like());
+        fake.reader_put(&format!("{ROOT}/mine/vol 1.cbz"), b"one");
+        let e = env(fake.clone()).await;
+        let db = &e.services.db;
+        for (volume, user) in [
+            ("Mine/Vol 1.cbz", "alice"),
+            ("mine/vol 1.cbz", "bob"),
+            ("Mine/Vol 9.cbz", "alice"),
+        ] {
+            db.record_volume_upload(volume, user).unwrap();
+        }
+        eventually("the library", || {
+            bunko_store::fs::exists(e.library().join("mine/vol 1.cbz"))
+        })
+        .await;
+        fake.reader_rename(&format!("{ROOT}/{from}"), &format!("{ROOT}/{to}"));
+        e.poll();
+        eventually("the rename's record", || {
+            db.volume_uploads_by("bob").unwrap() == [volume]
+                && db.volume_uploads_by("alice").unwrap() == ["Mine/Vol 9.cbz"]
+        })
+        .await;
+    }
+}
+
 /// The cloud index's create is a lookup and then a make: two MKCOLs of one folder at
 /// once still create it once, for one owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -416,6 +452,23 @@ impl Held {
         self.look(to, true);
     }
 
+    /// Bunko is stopped and starts again, and still has to tell of the `changes`: `None` is a
+    /// delete.
+    fn restart(&mut self, changes: &[(&str, Option<&str>)], is_dir: bool) {
+        self.store = None;
+        for (from, to) in changes {
+            let kind = to.map_or("removed", |_| "moved");
+            let row = rusqlite::params![kind, from, to.unwrap_or_default(), is_dir];
+            let queue = "INSERT INTO feed_hook(kind, a, b, is_dir) VALUES (?1, ?2, ?3, ?4)";
+            assert_eq!(self.index().execute(queue, row).unwrap(), 1);
+        }
+        self.start();
+        changes
+            .iter()
+            .filter_map(|(_, to)| *to)
+            .for_each(|to| self.look(to, true));
+    }
+
     /// The server is there: it hears of everything that waited, and `before` it hears of a
     /// move.
     fn install(&self, before: impl Fn() + Send + Sync + 'static) {
@@ -491,8 +544,7 @@ const SHORT: Duration = Duration::from_millis(100);
 /// Two volumes, or series, whose names differ in letter case only: one is deleted in the cloud
 /// and the other renamed, or both are renamed. What Bunko knows follows each, whichever came
 /// first and whenever Bunko hears of it.
-#[test]
-fn a_volume_renamed_in_the_cloud_keeps_what_is_known_of_it_whatever_its_twin_does() {
+fn each_keeps_what_is_known_of_it(restart: bool) {
     let mut wrong = Vec::new();
     for ([hers, his, her_new, his_new], below) in [
         (["S/V 1.cbz", "S/v 1.cbz", "S/Hers.cbz", "S/His.cbz"], ""),
@@ -506,15 +558,19 @@ fn a_volume_renamed_in_the_cloud_keeps_what_is_known_of_it_whatever_its_twin_doe
             ("alice", [(his, Some(his_new)), (hers, None)]),
             ("alice", [(hers, Some(her_new)), (his, Some(his_new))]),
             ("alice", [(his, Some(his_new)), (hers, Some(her_new))]),
+            ("alice", [(hers, Some(her_new)), (his, Some(hers))]),
             ("", [(hers, Some(her_new)), (his, Some(his_new))]),
             ("", [(his, Some(his_new)), (hers, Some(her_new))]),
         ] {
-            let h = Held::new(&[(&volume(hers), she), (&volume(his), "bob")], SHORT);
+            let mut h = Held::new(&[(&volume(hers), she), (&volume(his), "bob")], SHORT);
             for (from, to) in changes {
                 match to {
                     Some(to) => h.rename(from, to),
                     None => h.delete(from),
                 }
+            }
+            if restart {
+                h.restart(&changes, !below.is_empty());
             }
             h.install(|| ());
             for (from, to) in changes {
@@ -527,6 +583,17 @@ fn a_volume_renamed_in_the_cloud_keeps_what_is_known_of_it_whatever_its_twin_doe
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_volume_renamed_in_the_cloud_keeps_what_is_known_of_it_whatever_its_twin_does() {
+    each_keeps_what_is_known_of_it(false);
+}
+
+/// The same when Bunko was stopped before it had told everybody, and hears of it at its start.
+#[test]
+fn a_volume_renamed_in_the_cloud_keeps_what_is_known_of_it_over_a_restart() {
+    each_keeps_what_is_known_of_it(true);
 }
 
 /// A series is renamed in the cloud, and one of its volumes is recorded in another spelling: that
@@ -558,23 +625,6 @@ fn a_series_renamed_in_the_cloud_keeps_its_owner_when_its_twin_was_deleted() {
             assert_eq!(owner("Two"), None);
         }
     }
-}
-
-/// The same when Bunko was stopped before it had told everybody, and hears of it at its start.
-#[test]
-fn a_volume_renamed_in_the_cloud_keeps_what_is_known_of_it_over_a_restart() {
-    let mut h = Held::new(&[("S/V 1.cbz", "alice"), ("S/v 1.cbz", "bob")], SHORT);
-    h.delete("S/V 1.cbz");
-    h.rename("S/v 1.cbz", "S/His.cbz");
-    h.store = None;
-    let queue = "INSERT INTO feed_hook(kind, a, b) VALUES
-        ('removed', 'S/V 1.cbz', ''), ('moved', 'S/v 1.cbz', 'S/His.cbz')";
-    assert_eq!(h.index().execute(queue, []).unwrap(), 2);
-    h.start();
-    h.look("S/His.cbz", true);
-    h.install(|| ());
-    assert_eq!(h.wrong("bob", "S/v 1.cbz", Some("S/His.cbz")), [""; 0]);
-    assert_eq!(h.wrong("alice", "S/V 1.cbz", None), [""; 0]);
 }
 
 /// A volume is deleted through Bunko while its twin was renamed and Bunko has not heard of it

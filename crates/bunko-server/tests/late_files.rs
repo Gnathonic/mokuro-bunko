@@ -330,12 +330,24 @@ impl Lib {
         name: &str,
         body: Vec<u8>,
     ) -> impl Future<Output = u16> + Send + 'static + use<> {
+        self.request_to(method, name, "", body)
+    }
+
+    /// [`Self::request`], with `to` as the destination.
+    fn request_to(
+        &self,
+        method: &str,
+        name: &str,
+        to: &str,
+        body: Vec<u8>,
+    ) -> impl Future<Output = u16> + Send + 'static + use<> {
         use base64::Engine as _;
         let login = base64::engine::general_purpose::STANDARD.encode("boss:pass1234");
         let request = Request::builder()
             .method(method)
             .uri(format!("/mokuro-reader/S/{name}"))
             .header("host", "localhost:8080")
+            .header("destination", format!("/mokuro-reader/S/{to}"))
             .header("authorization", format!("Basic {login}"))
             .header("content-length", body.len())
             .body(Body::from(body))
@@ -644,6 +656,15 @@ impl Lib {
     fn known(&self) -> Vec<String> {
         let known = self.services.db.known_volumes("S").unwrap();
         known.into_iter().map(|(volume, _)| volume).collect()
+    }
+
+    /// Bunko knows these volumes, which are not there now.
+    fn knows(&self, volumes: &[&str]) {
+        for volume in volumes {
+            let volume = format!("S/{volume}");
+            let db = &self.services.db;
+            db.record_volume_upload(&volume, "alice").unwrap();
+        }
     }
 }
 
@@ -1046,5 +1067,23 @@ async fn no_id_is_left_of_a_volume_deleted_while_its_text_is() {
         assert_eq!(lib.delete("V.mokuro").await, 204, "{}", lib.what);
         let id = lib.services.db.remembered_volume_uuid("S/V.cbz").unwrap();
         assert_eq!(id.as_deref(), Some(ID), "{}", lib.what);
+    }
+}
+
+/// A renamed volume is known by its new name only, whatever spelling of the old one there is a
+/// record of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renamed_volume_is_not_known_by_its_old_name() {
+    for place in everywhere() {
+        for to in ["W.cbz", "v.cbz"] {
+            let lib = Lib::new(place, &[("V.cbz", &cbz(true))]).await;
+            lib.knows(&["V.cbz", "V.CBZ"]);
+            let db = &lib.services.db;
+            db.record_volume_upload("s/V.cbz", "bob").unwrap();
+            let answer = lib.request_to("MOVE", "V.cbz", to, Vec::new()).await;
+            assert_eq!(answer, 204, "{}, {to}", lib.what);
+            assert_eq!(lib.known(), [format!("S/{to}")], "{}", lib.what);
+            assert_eq!(db.known_volumes("s").unwrap(), [], "{}, {to}", lib.what);
+        }
     }
 }
