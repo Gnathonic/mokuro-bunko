@@ -493,7 +493,7 @@ pub fn classify(e: &io::Error) -> ErrorClass {
     match e.kind() {
         io::ErrorKind::NotFound => ErrorClass::NotFound,
         io::ErrorKind::AlreadyExists => ErrorClass::AlreadyExists,
-        io::ErrorKind::StorageFull => ErrorClass::StorageFull,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => ErrorClass::StorageFull,
         io::ErrorKind::NotConnected => ErrorClass::NeedsAuth,
         _ => ErrorClass::Other,
     }
@@ -607,10 +607,10 @@ mod tests {
                 retry_after: Some(std::time::Duration::from_secs(7))
             }
         );
-        assert_eq!(
-            classify(&io::Error::from(io::ErrorKind::StorageFull)),
-            ErrorClass::StorageFull
-        );
+        // A user's quota that is used up is a full disk to that user.
+        for full in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            assert_eq!(classify(&io::Error::from(full)), ErrorClass::StorageFull);
+        }
         assert_eq!(
             classify(&io::Error::from(io::ErrorKind::PermissionDenied)),
             ErrorClass::Other

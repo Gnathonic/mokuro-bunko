@@ -448,6 +448,12 @@ mod tests {
             assert_eq!((d.status.as_u16(), d.context.as_str()), (status, text));
             assert_eq!(d.cause, Some(e.to_string()));
         }
+        // A quota that is used up is a full disk to this user.
+        let d = DavError::from_io(&io::Error::from(io::ErrorKind::QuotaExceeded));
+        assert_eq!(
+            (d.status.as_u16(), d.context.as_str()),
+            (507, "the server's disk is full")
+        );
     }
 
     /// A file or folder that was the other kind when the request came is no fault of the

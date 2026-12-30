@@ -102,6 +102,8 @@ pub struct Database {
     pub(crate) bcrypt_cost: u32,
     pub(crate) users_version: AtomicU64,
     pub(crate) last_audit_prune: Mutex<Option<Instant>>,
+    /// When a token's last use could not be written (`tokens.rs` `touch_auth_token`).
+    pub(crate) touch_failed: Mutex<Option<Instant>>,
     /// See `users.rs` `dummy_hash`: made on the first failed lookup.
     pub(crate) dummy_hash: std::sync::OnceLock<String>,
 }
@@ -210,6 +212,7 @@ impl Database {
             bcrypt_cost: options.bcrypt_cost.clamp(4, 31),
             users_version: AtomicU64::new(0),
             last_audit_prune: Mutex::new(None),
+            touch_failed: Mutex::new(None),
             dummy_hash: std::sync::OnceLock::new(),
         };
         {

@@ -13,6 +13,13 @@
 - **An index page of a database that cannot be read or stored is an error of that one
   request** on Linux too, as it already is on Windows. Bunko builds SQLite from its own
   copy for that, with one patch (`third_party/README.md`).
+- **A full disk no longer signs anybody out.** Bunko could not write down when a session
+  was last used, and refused it for that. It now stays signed in, so an admin can still
+  delete volumes to make room. A new sign-in needs room on the disk; without it, the
+  answer says that the server's disk is full or cannot be written (507, was 500).
+- **When the server's user has used up its disk quota,** a WebDAV request that fails for
+  it, such as making a folder, is answered like one on a full disk (507, was 500). Uploads
+  already were.
 
 ## [0.8.0-beta.4] - 2026-12-27
 
