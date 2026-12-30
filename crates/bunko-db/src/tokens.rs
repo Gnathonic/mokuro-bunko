@@ -177,13 +177,21 @@ impl Database {
     /// written for [`TOKEN_TOUCH_SECONDS`], so that costs one try and one log line a
     /// minute, not one per request.
     fn touch_auth_token(&self, digest: &str, now: f64) {
-        let paused = |failed: Option<Instant>| {
+        let paused = || {
+            let failed = *self.touch_failed.lock();
             failed.is_some_and(|at| at.elapsed().as_secs_f64() < TOKEN_TOUCH_SECONDS)
         };
-        if paused(*self.touch_failed.lock()) {
+        if paused() {
             return;
         }
-        let Err(e) = self.write(|conn| {
+        #[cfg(test)]
+        tests::before_the_writer();
+        let writer = self.writer.lock();
+        // Asked again: another request may have failed while this one waited.
+        if paused() {
+            return;
+        }
+        let Err(e) = self.write_on(&writer, |conn| {
             conn.execute(
                 "UPDATE auth_tokens SET last_used_at = ? WHERE token_hash = ?",
                 params![now, digest],
@@ -192,11 +200,13 @@ impl Database {
         }) else {
             return;
         };
-        let mut failed = self.touch_failed.lock();
-        // Requests that came together fail together: the first one says so.
-        if !paused(*failed) {
-            *failed = Some(Instant::now());
-            tracing::warn!("a token's last use could not be written: {e}; it stays signed in");
+        *self.touch_failed.lock() = Some(Instant::now());
+        drop(writer);
+        let line = format!("a token's last use could not be written: {e}; it stays signed in");
+        if e.is_corrupt() {
+            tracing::error!("{line}");
+        } else {
+            tracing::warn!("{line}");
         }
     }
 
@@ -228,9 +238,13 @@ mod tests {
     use crate::UserStatus;
     use crate::testutil::temp_db;
     use bunko_core::Role;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use parking_lot::Mutex;
+    use rusqlite::ffi;
+    use rusqlite::functions::FunctionFlags;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::time::Duration;
+    use tracing::{Dispatch, Level};
 
     fn last_used(db: &Database, token: &str) -> f64 {
         db.with_writer_connection(|c| {
@@ -449,30 +463,84 @@ mod tests {
         assert!(last_used(&db, &token) > old);
     }
 
-    /// Counts the warnings of the threads it is set on.
-    #[derive(Clone, Default)]
-    struct Warnings(Arc<AtomicUsize>);
+    thread_local! {
+        /// Whom this thread waits for before it next asks for the writer.
+        static TOGETHER: std::cell::RefCell<Option<Arc<Barrier>>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
-    impl tracing::Subscriber for Warnings {
+    /// `touch_auth_token` found no pause and is about to ask for the writer.
+    pub(super) fn before_the_writer() {
+        if let Some(others) = TOGETHER.take() {
+            others.wait();
+        }
+    }
+
+    /// Every write of a last use from here on: how many were tried, and the SQLite error
+    /// they fail with (0: none).
+    #[derive(Default)]
+    struct Touches {
+        tried: AtomicUsize,
+        error: AtomicI32,
+    }
+
+    fn watch_touches(db: &Database) -> Arc<Touches> {
+        let touches = Arc::new(Touches::default());
+        let seen = touches.clone();
+        db.with_writer_connection(|c| {
+            c.create_scalar_function("touched", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+                seen.tried.fetch_add(1, Ordering::SeqCst);
+                match seen.error.load(Ordering::SeqCst) {
+                    0 => Ok(0),
+                    code => Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)),
+                }
+            })?;
+            c.execute_batch(
+                "CREATE TRIGGER touches BEFORE UPDATE ON auth_tokens \
+                 BEGIN SELECT touched(); END;",
+            )
+        })
+        .unwrap();
+        touches
+    }
+
+    /// The minute without tries is over. (`None`, no failure yet, where the clock began
+    /// later.)
+    fn next_minute(db: &Database) {
+        *db.touch_failed.lock() = Instant::now().checked_sub(Duration::from_secs(61));
+    }
+
+    /// Hands the level of each warning and error of the threads it is set on to its
+    /// function.
+    struct Lines<F>(F);
+
+    impl<F: Fn(Level) + Send + Sync + 'static> tracing::Subscriber for Lines<F> {
         fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
-            *meta.level() <= tracing::Level::WARN
+            *meta.level() <= Level::WARN
         }
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(1)
         }
         fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
         fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, _: &tracing::Event<'_>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0(*event.metadata().level());
         }
         fn enter(&self, _: &tracing::span::Id) {}
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// Many requests at once, all with a last use that is due and cannot be written: one
-    /// log line a minute, also when their writes were under way together.
+    /// `line` hears the log of the threads it is set on. The second log is for nobody and is
+    /// kept as long: beside a single one, `tracing` switches a log line off for everyone
+    /// when a thread without a log comes to it first.
+    fn log_to(line: impl Fn(Level) + Send + Sync + 'static) -> (Dispatch, Dispatch) {
+        (Dispatch::new(Lines(line)), Dispatch::new(Lines(|_| {})))
+    }
+
+    /// Many requests at once, all with a last use that is due: when it cannot be written
+    /// one of them tries, once a minute, and says so; when it can, each writes its own.
     #[test]
-    fn many_last_uses_that_cannot_be_written_are_one_log_line_a_minute() {
+    fn many_last_uses_that_cannot_be_written_are_one_try_a_minute() {
         const THREADS: usize = 16;
         let (_dir, db) = temp_db();
         db.create_user("alice", "password123", Role::Admin, UserStatus::Active, "")
@@ -485,30 +553,111 @@ mod tests {
             })
             .collect();
         age(&db);
-        crate::testutil::no_room_for(&db, "UPDATE");
-        let warnings = Warnings::default();
-        for minute in 1..=2 {
+        let old = tokens.iter().map(|t| last_used(&db, t)).fold(0.0, f64::max);
+        let touches = watch_touches(&db);
+        let lines = Arc::new(AtomicUsize::new(0));
+        let (log, _other) = {
+            let lines = lines.clone();
+            log_to(move |_| {
+                lines.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let burst = || {
+            // None asks for the writer before all have found no pause.
+            let together = Arc::new(Barrier::new(THREADS));
             std::thread::scope(|s| {
-                // The writer is held until every thread waits for it, so that no failure is
-                // known yet when they try.
-                db.with_writer_connection(|_| {
-                    for token in &tokens {
-                        let (db, warnings) = (&db, warnings.clone());
-                        s.spawn(move || {
-                            tracing::subscriber::with_default(warnings, || {
-                                for _ in 0..20 {
-                                    assert!(db.resolve_auth_token(token).unwrap().is_some());
-                                }
-                            });
+                for token in &tokens {
+                    let (db, log, together) = (&db, &log, together.clone());
+                    s.spawn(move || {
+                        TOGETHER.set(Some(together));
+                        tracing::dispatcher::with_default(log, || {
+                            for _ in 0..20 {
+                                assert!(db.resolve_auth_token(token).unwrap().is_some());
+                            }
                         });
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                });
+                    });
+                }
             });
-            assert_eq!(warnings.0.load(Ordering::SeqCst), minute);
-            // The next minute. (`None`, no failure yet, where the clock began later.)
-            *db.touch_failed.lock() = Instant::now().checked_sub(Duration::from_secs(61));
+            (
+                touches.tried.swap(0, Ordering::SeqCst),
+                lines.swap(0, Ordering::SeqCst),
+            )
+        };
+        touches.error.store(ffi::SQLITE_FULL, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(burst(), (1, 1), "(tries, log lines)");
+            next_minute(&db);
         }
+        touches.error.store(0, Ordering::SeqCst);
+        assert_eq!(burst(), (THREADS, 0), "(tries, log lines)");
+        for token in &tokens {
+            assert!(last_used(&db, token) > old);
+        }
+    }
+
+    /// Within the minute after a failed try no request asks for the writer: it would wait
+    /// for a long write, only to find that it must not try.
+    #[test]
+    fn a_last_use_after_a_failed_try_does_not_ask_for_the_writer() {
+        let (_dir, db) = temp_db();
+        db.create_user("alice", "password123", Role::Admin, UserStatus::Active, "")
+            .unwrap();
+        let (token, _) = db
+            .create_auth_token("alice", TokenKind::Web, "", None)
+            .unwrap();
+        age(&db);
+        let asks = || {
+            TOGETHER.set(Some(Arc::new(Barrier::new(1))));
+            assert!(db.resolve_auth_token(&token).unwrap().is_some());
+            TOGETHER.take().is_none()
+        };
+        *db.touch_failed.lock() = Some(Instant::now());
+        assert!(!asks());
+        next_minute(&db);
+        assert!(asks());
+    }
+
+    /// A damaged database is an error in the log, also right after a minute that began
+    /// with another failure, and once a minute as well. The token signs in all the same.
+    /// Nothing waits for the log: no lock is held meanwhile.
+    #[test]
+    fn a_last_use_that_meets_a_damaged_database_is_logged_as_an_error() {
+        let (_dir, db) = temp_db();
+        let db = Arc::new(db);
+        db.create_user("alice", "password123", Role::Admin, UserStatus::Active, "")
+            .unwrap();
+        let (token, _) = db
+            .create_auth_token("alice", TokenKind::Web, "", None)
+            .unwrap();
+        age(&db);
+        let touches = watch_touches(&db);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (log, _other) = {
+            let (db, lines) = (db.clone(), lines.clone());
+            log_to(move |level| {
+                let free = db.touch_failed.try_lock().is_some() && db.writer.try_lock().is_some();
+                lines.lock().push((level, free));
+            })
+        };
+        tracing::dispatcher::with_default(&log, || {
+            for error in [ffi::SQLITE_FULL, ffi::SQLITE_CORRUPT, ffi::SQLITE_NOTADB] {
+                touches.error.store(error, Ordering::SeqCst);
+                for _ in 0..20 {
+                    assert!(db.resolve_auth_token(&token).unwrap().is_some());
+                }
+                next_minute(&db);
+            }
+        });
+        assert_eq!(
+            *lines.lock(),
+            [
+                (Level::WARN, true),
+                (Level::ERROR, true),
+                (Level::ERROR, true)
+            ],
+            "(level, no lock held)"
+        );
+        assert_eq!(touches.tried.load(Ordering::SeqCst), 3);
     }
 
     /// A failed read is no sign-in, whatever the disk does.

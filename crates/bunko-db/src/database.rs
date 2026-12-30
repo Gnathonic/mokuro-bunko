@@ -92,7 +92,7 @@ struct Reader {
 /// A `mokuro.db` handle. See the module docs for the connection model.
 pub struct Database {
     path: PathBuf,
-    writer: Mutex<Connection>,
+    pub(crate) writer: Mutex<Connection>,
     readers: Mutex<Vec<Reader>>,
     reader_available: Condvar,
     reader_count: usize,
@@ -329,9 +329,17 @@ impl Database {
     /// Run `f` in one write transaction (`BEGIN IMMEDIATE` ... `COMMIT`); any error rolls
     /// everything back (0.5.2 `_connection()` around a block that writes).
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.writer.lock();
+        self.write_on(&self.writer.lock(), f)
+    }
+
+    /// [`write`](Self::write) for a caller that holds the writer (`conn`) already.
+    pub(crate) fn write_on<T>(
+        &self,
+        conn: &Connection,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         self.retry(|| conn.execute_batch("BEGIN IMMEDIATE").map_err(DbError::from))?;
-        let outcome = f(&conn).and_then(|value| {
+        let outcome = f(conn).and_then(|value| {
             self.retry(|| conn.execute_batch("COMMIT").map_err(DbError::from))
                 .map(|()| value)
         });

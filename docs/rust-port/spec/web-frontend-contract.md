@@ -143,7 +143,7 @@ admin, account, login, register).
 | Call | Method + URL | Request | Response fields read | Errors |
 |---|---|---|---|---|
 | signIn(username,password) | `POST /login/api/token` `Content-Type: application/json` | `{username, password, kind:"web", label:"web page"}` | `token` (string, stored), `user` (`{username,role}` stored as JSON). Requires `response.ok && token` | any non-ok/no token -> throws `Error(data.error \|\| 'Authentication failed')`; body parse failure tolerated |
-| signOut() | `DELETE /login/api/token` header `Authorization: Bearer <t>` | none | ignored | swallowed; token cleared locally first |
+| signOut() | `DELETE /login/api/token` header `Authorization: Bearer <t>`, `keepalive` (goes on when the page is left) | none | the status only | token cleared locally first; no answer, or any but 2xx, 400 or 401 (no such session), -> an `alert` says that the session may still be active on the server. The caller waits for it before it loads the next page; a second call waits for the first one's answer. A page left earlier (a link, a poll that gets 401) says nothing |
 | nav config | `GET /api/nav/config` (no auth) | - | `home_enabled`, `catalog_enabled`, `queue_show_in_nav`, `queue_public_access`, `registration_enabled` (all bool) | on any failure falls back to `{home_enabled:true, catalog_enabled:true, queue_show_in_nav:false, queue_public_access:true, registration_enabled:true}` |
 
 Nav rendering rules (client): Home link if `home_enabled !== false`; Catalog if

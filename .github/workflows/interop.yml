@@ -56,6 +56,9 @@ jobs:
       - name: pages left open (polling)
         timeout-minutes: 5
         run: node interop/e2e/polls.mjs
+      - name: signing out
+        timeout-minutes: 5
+        run: node interop/e2e/sign-out.mjs
       - name: catalog-perf
         run: cargo xtask interop catalog-perf --bin target/release/mokuro-bunko --browser
       - name: results

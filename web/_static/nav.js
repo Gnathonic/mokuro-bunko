@@ -19,6 +19,7 @@
 
   const TOKEN_KEY = 'mokuro_token';
   const USER_KEY = 'mokuro_user';
+  const NOT_ENDED = "You're signed out in this tab. Your session may still be active on the server.";
 
   // A page shown in the desktop app (the server marks it): the app's private control
   // channel signs its owner in (a cookie this page cannot read), with no account and
@@ -28,6 +29,23 @@
 
   function getSessionAuth() {
     return IN_APP ? 'in-app' : sessionStorage.getItem(TOKEN_KEY);
+  }
+
+  let ending = null; // the sign-out under way
+
+  async function endSession() {
+    if (IN_APP) return;
+    const headers = mokuroAuth.headers();
+    mokuroAuth.clear();
+    if (!headers.Authorization) return;
+    let ended = false;
+    try {
+      // keepalive: it goes on when the person leaves the page, and is no failure then.
+      const response = await fetch('login/api/token', { method: 'DELETE', headers: headers, keepalive: true });
+      // 400 and 401: there was no session to end.
+      ended = response.ok || response.status === 400 || response.status === 401;
+    } catch (_) { /* no answer */ }
+    if (!ended) window.alert(NOT_ENDED);
   }
 
   const mokuroAuth = {
@@ -62,16 +80,13 @@
       sessionStorage.removeItem(USER_KEY);
       sessionStorage.removeItem('mokuro_auth');
     },
-    // Revoke the token on the server, then forget it.
-    signOut: async function () {
-      if (IN_APP) return;
-      const headers = mokuroAuth.headers();
-      mokuroAuth.clear();
-      if (headers.Authorization) {
-        try {
-          await fetch('login/api/token', { method: 'DELETE', headers: headers });
-        } catch (_) { /* signed out here either way */ }
-      }
+    // Forget the token here, then revoke it on the server. A dialog says when that
+    // failed: the pages load another one next, and wait for it. A second press waits
+    // for the same answer. Who has left the page by then, also through a poll that
+    // sends a signed-out tab to the sign-in, is not told.
+    signOut: function () {
+      ending = ending || endSession().finally(function () { ending = null; });
+      return ending;
     },
   };
   window.mokuroAuth = mokuroAuth;
