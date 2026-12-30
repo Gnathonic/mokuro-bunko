@@ -16,7 +16,7 @@
 //! and then only when the store is about to write: there is no background pass.
 //!
 //! **A full disk.** A write that fails for lack of room anyway (another program
-//! filled the disk, `SQLITE_FULL`) goes through [`Room::attempt`]: the store evicts as
+//! filled the disk, SQLite found no room) goes through [`Room::attempt`]: the store evicts as
 //! above and tries once more. Still no room: the write fails as `StorageFull` (a read
 //! is still served, without caching), and the store reads as [`DiskState::Full`]
 //! until a write succeeds or the floor is free again; no restart is needed.
@@ -322,7 +322,10 @@ impl Room {
     /// a write succeeds or the floor is free. The error is `StorageFull`.
     pub(crate) fn full(&self, what: &str, e: io::Error) -> io::Error {
         if !self.full.swap(true, Ordering::Relaxed) {
-            tracing::error!("{what}: the disk is full ({e}); the store serves without caching");
+            tracing::error!(
+                "{what}: {} ({e}); the store serves without caching",
+                bunko_core::no_room::TEXT
+            );
         }
         // The server's own disk, not the library storage: an OS error says so by
         // itself; anything else is marked.

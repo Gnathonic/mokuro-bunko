@@ -1485,7 +1485,7 @@ impl<B: Backend> Feed<B> {
         self
     }
 
-    /// Called when an index write fails for lack of room (`SQLITE_FULL`), before the
+    /// Called when an index write fails for lack of room (`sqlite_full`), before the
     /// engine backs off and tries again: the store evicts its caches there.
     pub fn on_disk_full(mut self, f: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.core.on_full = Some(f);
@@ -2001,7 +2001,10 @@ impl<B: Backend> Engine<B> {
     async fn on_error(&mut self, f: Fail) {
         match f {
             Fail::Db(e) if crate::disk::sqlite_full(&e) => {
-                tracing::warn!("feed: the disk is full, the index cannot grow: {e}");
+                tracing::warn!(
+                    "feed: {}, the index stays as it is: {e}",
+                    bunko_core::no_room::TEXT
+                );
                 if let Some(f) = &self.core.on_full {
                     f();
                 }

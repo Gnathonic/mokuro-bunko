@@ -500,8 +500,9 @@ pub fn classify(e: &io::Error) -> ErrorClass {
 }
 
 /// The server's own disk has no room for a library store's write (its free-space
-/// floor, or a local write that failed for lack of room): a client hears "the
-/// server's disk is full", not that the library storage (the cloud account) is.
+/// floor, or a local write that failed for lack of room): a client hears that the
+/// server's disk is full or cannot be written, not that the library storage (the cloud
+/// account) is.
 #[derive(Debug)]
 pub struct LocalDiskFull(pub String);
 

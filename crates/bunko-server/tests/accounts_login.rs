@@ -560,7 +560,7 @@ async fn a_sign_in_on_a_full_disk_says_the_disk_is_full() {
     let r = issue(&env, json!({"username": "alice", "password": APW})).await;
     assert_eq!(
         (r.status, r.json()),
-        (507, json!({"error": "The server's disk is full"}))
+        (507, json!({"error": bunko_core::no_room::TEXT}))
     );
     let r = issue(&env, json!({"username": "alice", "password": "wrong-1"})).await;
     assert_eq!(

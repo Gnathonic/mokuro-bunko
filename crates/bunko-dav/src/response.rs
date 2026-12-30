@@ -176,7 +176,9 @@ impl DavError {
             ErrorClass::StorageFull => DavError::of_store(
                 StatusCode::INSUFFICIENT_STORAGE,
                 // An operating system's own error is this disk's.
-                if bunko_store::is_local_disk_full(e) || e.get_ref().is_none() {
+                if bunko_store::is_local_disk_full(e) {
+                    bunko_core::no_room::TEXT
+                } else if e.get_ref().is_none() {
                     "the server's disk is full"
                 } else {
                     "the library storage is full"
@@ -354,7 +356,7 @@ mod tests {
             (
                 bunko_store::local_disk_full(OWN),
                 507,
-                "the server's disk is full",
+                "the server's disk is full or cannot be written",
             ),
             (
                 kind(io::ErrorKind::PermissionDenied),

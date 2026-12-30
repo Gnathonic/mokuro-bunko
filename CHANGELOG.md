@@ -3,10 +3,16 @@
 ## [Unreleased]
 
 ### Fixed
+- **SQLite is now 3.51.3.** It repairs a fault in SQLite itself: when two connections
+  wrote to one database at exactly the same moment, the file could, very rarely, be
+  damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
+- **An index page of a database that cannot be read or stored is an error of that one
+  request** on Linux too, as it already is on Windows. Bunko builds SQLite from its own
+  copy for that, with one patch (`third_party/README.md`).
 - **A full disk no longer signs anybody out.** Bunko could not write down when a session
   was last used, and refused it for that. It now stays signed in, so an admin can still
   delete volumes to make room. A new sign-in needs room on the disk; without it, the
-  answer says that the server's disk is full (507, was 500).
+  answer says that the server's disk is full or cannot be written (507, was 500).
 - **When the server's user has used up its disk quota,** a WebDAV request that fails for
   it, such as making a folder, is answered like one on a full disk (507, was 500). Uploads
   already were.

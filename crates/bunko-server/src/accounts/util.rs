@@ -62,7 +62,7 @@ pub async fn blocking<T: Send + 'static>(
 pub fn db_failed(what: &str, e: &bunko_db::DbError) -> Response {
     error!("{what}: {e}");
     if e.is_disk_full() {
-        return json_error(507, "The server's disk is full");
+        return json_error(507, bunko_core::no_room::TEXT);
     }
     internal_error()
 }

@@ -25,6 +25,10 @@ updates:
       - dependency-name: ort
       - dependency-name: tch
       - dependency-name: torch-sys
+      # SQLite is our own copy of one libsqlite3-sys (third_party/README.md), and each
+      # rusqlite takes one libsqlite3-sys. Both move by hand, together.
+      - dependency-name: rusqlite
+      - dependency-name: libsqlite3-sys
       # bunko-tray's own zbus (the `doctor` check) follows the zbus major that
       # ksni uses, so the tray links one copy. Move it when ksni moves.
       - dependency-name: zbus
