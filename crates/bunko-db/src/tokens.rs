@@ -473,9 +473,9 @@ mod tests {
     pub(super) fn before_the_writer() {
         if let Some(missing) = TOGETHER.take() {
             missing.fetch_sub(1, Ordering::SeqCst);
-            // Not for ever: one that failed on the way does not come.
             let since = Instant::now();
-            while missing.load(Ordering::SeqCst) > 0 && since.elapsed().as_secs() < 30 {
+            while missing.load(Ordering::SeqCst) > 0 {
+                assert!(since.elapsed().as_secs() < 30, "one failed on the way");
                 std::thread::yield_now();
             }
         }

@@ -56,6 +56,11 @@
     return !reducedMotion.matches;
   }
 
+  // A page sent to the sign-in now would hide what the sign-out has to say.
+  function signingOut() {
+    return !!window.mokuroAuth && window.mokuroAuth.signingOut();
+  }
+
   function getSessionAuth() {
     try {
       return window.mokuroAuth ? window.mokuroAuth.token() : null;
@@ -1439,7 +1444,7 @@
     fetch("queue/api/status", { headers: headers, cache: "no-store" })
       .then(function (r) {
         if (r.status === 401) {
-          if (window.mokuroAuth && window.mokuroAuth.signingOut()) return null;
+          if (signingOut()) return null;
           window.location.href = "login?next=queue";
           return null;
         }
@@ -1489,7 +1494,7 @@
         return updateNav();
       })
       .then(function () {
-        if (!queueConfig.public_access && !getSessionAuth()) {
+        if (!queueConfig.public_access && !getSessionAuth() && !signingOut()) {
           window.location.href = "login?next=queue";
           return;
         }

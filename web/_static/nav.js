@@ -32,8 +32,9 @@
   }
 
   const LONGEST_SIGN_OUT = 10000; // for all of it, however often it is pressed
-  const revoking = []; // one promise for each token forgotten here: did its session end?
+  const revoking = []; // one promise for each token given up: did its session end?
   let ending = null; // the sign-out under way
+  let signOuts = 0;
 
   async function revoke(token) {
     try {
@@ -43,19 +44,12 @@
         keepalive: true, // it goes on when the person leaves the page, and is no failure then
         redirect: 'error',
       });
-      // Bunko's own answer, also for a session that was gone already. A page put in
+      // Bunko's own answer, also for a session that was gone already. What is put in
       // front of the server ends none.
-      const type = response.headers.get('Content-Type') || '';
-      return response.status === 200 && type.startsWith('application/json');
+      return response.ok && typeof (await response.json()).revoked === 'boolean';
     } catch (_) {
       return false;
     }
-  }
-
-  function forgetAndRevoke() {
-    const token = getSessionAuth();
-    mokuroAuth.clear();
-    if (token) revoking.push(revoke(token));
   }
 
   async function endSessions() {
@@ -63,10 +57,16 @@
     let ended = true;
     while (revoking.length) {
       if (!await Promise.race([revoking.shift(), tooLate])) ended = false;
-      forgetAndRevoke(); // a sign-in that was under way can have stored another token
     }
     if (!ended) window.alert(NOT_ENDED);
     ending = null;
+  }
+
+  // With nothing to wait for it does not begin: `ending` is set before it can end.
+  function end(token) {
+    if (token) revoking.push(revoke(token));
+    if (!ending && revoking.length) ending = endSessions();
+    return ending;
   }
 
   const mokuroAuth = {
@@ -79,8 +79,11 @@
       return token ? { Authorization: 'Bearer ' + token } : {};
     },
     // Check the password once and keep the token it buys. Throws with the
-    // server's message on failure.
+    // server's message on failure. It waits for a sign-out under way; one that comes
+    // before the answer wins, and the token is given up.
     signIn: async function (username, password) {
+      while (ending) await ending;
+      const before = signOuts;
       const response = await fetch('login/api/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -90,6 +93,10 @@
       try { data = await response.json(); } catch (_) { data = {}; }
       if (!response.ok || !data.token) {
         throw new Error(data.error || 'Authentication failed');
+      }
+      if (signOuts !== before) {
+        await end(data.token);
+        throw new Error('Signed out');
       }
       sessionStorage.setItem(TOKEN_KEY, data.token);
       sessionStorage.setItem(USER_KEY, JSON.stringify(data.user));
@@ -106,9 +113,10 @@
     // has left the page by then is not told.
     signOut: async function () {
       if (IN_APP) return;
-      forgetAndRevoke();
-      ending = ending || endSessions();
-      await ending;
+      const token = getSessionAuth();
+      mokuroAuth.clear();
+      signOuts += 1;
+      await end(token);
     },
     // Is a sign-out waiting for its answer? A poll must not load another page meanwhile.
     signingOut: function () {

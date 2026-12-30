@@ -158,6 +158,9 @@ async function handlePasswordChange(e, session) {
             throw new Error(data.error || 'Failed to change password');
         }
 
+        // Somebody who signed out meanwhile is not signed in again.
+        if (!window.mokuroAuth.token()) return;
+
         // A new password signs out every token, this tab's included: trade
         // the new password for a fresh one so the page stays signed in.
         await window.mokuroAuth.signIn(session.user.username, newPassword);
