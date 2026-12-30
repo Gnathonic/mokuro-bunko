@@ -6,6 +6,8 @@
 - **SQLite is now 3.51.3.** It repairs a fault in SQLite itself: when two connections
   wrote to one database at exactly the same moment, the file could, very rarely, be
   damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
+- **Google Drive: a large upload no longer fails because one part of it did not get
+  through.** Bunko asks how much arrived and sends the rest.
 
 ## [0.8.0-beta.4] - 2026-12-27
 
