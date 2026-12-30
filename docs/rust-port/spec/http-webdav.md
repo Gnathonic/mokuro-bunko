@@ -288,6 +288,14 @@ that Unicode string. A path that is not valid UTF-8: Python raises inside WsgiDA
 500 for DAV paths and the auth layer silently uses the latin-1 string (QUIRK, no folder can match it).
 Rust should answer `400`/`404`; no client depends on the 500.
 
+**0.8: a path below `/mokuro-reader` has one form** (`bunko_dav::one_form`, called in `path_guard`). It is
+decoded, and its empty and `.` segments go: `//mokuro-reader/S/./V.cbz` is `/mokuro-reader/S/V.cbz`, and one closing
+`/` (or `/.`) stays a closing `/`. The path of the request and that of its `Destination` get it before anything
+decides by them, so the reader routes, the owner rules, the locks and WebDAV have the same string, and an answer names
+that one. A path that has the form is handed on byte for byte as it was sent. The paths in an `If:` header are compared
+in that form too. A path that does not fit in a request line in it is `400`, as is one with a `..` segment, a NUL
+byte or invalid UTF-8 (on Windows also a `\`). All other paths are left alone.
+
 ### 3.2 Client IP and trusted proxies (`security.py:31-80`)
 
 * `set_trusted_proxies(list_of_cidrs)` is called once in `create_app` (`server.py:188`) from
@@ -1327,7 +1335,9 @@ Rust: a `Mutex<Vec<Vec<String>>>` (or tree) with the same prefix/casefold confli
 **0.8: DELETE, MKCOL, COPY and MOVE wait** (`methods/write.rs` `answer`, `PathWriteLocks::wait`). Bunko's own writers
 (cover maker, OCR install, metadata compiler) hold a volume's names for a moment, and Mokuro Reader does not repeat
 these requests. All locks of a request are taken at once, before its first change (`hold`): `[src, dst]` for a MOVE and
-for a correction's COPY, `[dst]` for any other COPY. When one is held:
+for a correction's COPY, `[dst]` for any other COPY. A DELETE of an archive that is not there takes that of the archive
+and of each file that is left of it (8.3.5). The owner rules are asked again under them, for just these files: when
+there is another one by then, the answer is `503`, `Retry-After: 60`, and the next DELETE takes it. When one is held:
 * the request asks again every 50 ms, for 5 s in all. It holds no lock and no thread meanwhile, and a client that hangs
   up ends the wait;
 * once it has the locks, the whole request is answered again under them, from the refusals before the method on: source,

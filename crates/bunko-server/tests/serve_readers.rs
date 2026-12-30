@@ -162,6 +162,28 @@ async fn reader_routes_are_gone_without_readers() {
             "{user}"
         );
     }
+    // However the path is written.
+    for file in [
+        ".mokuro-queue.json",
+        "Series/.mokuro-series-queue.json",
+        "volume-data.json",
+        "Series/Vol%201.cbz",
+    ] {
+        for reader in [
+            "//mokuro-reader/",
+            "/./mokuro-reader/",
+            "/%2Fmokuro-reader//",
+            "http://localhost:8080//mokuro-reader/./",
+        ] {
+            let path = format!("{reader}{file}");
+            for (user, status) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some("reader"), StatusCode::FORBIDDEN),
+            ] {
+                assert_eq!(env.status(user, "GET", &path).await, status, "{path}");
+            }
+        }
+    }
     // The rest of WebDAV is not mounted.
     assert_eq!(
         env.status(Some("reader"), "PROPFIND", "/").await,

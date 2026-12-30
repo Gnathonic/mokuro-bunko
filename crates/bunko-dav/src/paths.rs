@@ -12,6 +12,7 @@
 //! | `/mokuro-reader/<rel>` | `library/<rel>` (resolved, must stay inside) |
 //! | anything else (incl. `/inbox`) | nothing |
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -110,6 +111,22 @@ pub fn normalize(path: &str) -> String {
     out.push('/');
     out.push_str(trimmed);
     out
+}
+
+/// `path`, decoded and below the reader root, in the one form that all of Bunko decides by and
+/// acts on: no empty and no `.` segment in it, the closing `/` of a folder kept. `None`: it has
+/// that form, or it is no path below the reader root.
+pub(crate) fn one_form(path: &str) -> Option<String> {
+    let Cow::Owned(mut form) = crate::canonical_path(path) else {
+        return None;
+    };
+    if path.ends_with('/') || path.ends_with("/.") {
+        form.push('/');
+    }
+    match classify(&form) {
+        Target::ReaderRoot | Target::Progress(_) | Target::Library(_) => Some(form),
+        Target::Root | Target::Inbox | Target::Other => None,
+    }
 }
 
 /// What a (normalised) virtual path is.

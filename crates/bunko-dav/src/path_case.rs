@@ -969,36 +969,51 @@ impl PathCase {
             } else {
                 None
             };
-            self.rewrite_destination(parts, keep);
+            rewrite_destination(parts, |path| {
+                let canonical = self.canonical_path(path, keep);
+                (canonical != path).then_some(canonical)
+            });
         }
     }
+}
 
-    /// Canonicalize the path of the `Destination` header.
-    fn rewrite_destination(&self, parts: &mut Parts, keep: Option<&str>) {
-        let Some(header) = parts
-            .headers
-            .get("destination")
-            .and_then(|v| v.to_str().ok())
-        else {
-            return;
+/// Give the path of the request, and that of its `Destination`, the one form that everything
+/// behind this decides by and acts on: below the reader root without empty and `.` segments
+/// (`//mokuro-reader/S/./V.cbz` is `/mokuro-reader/S/V.cbz`). The server does it before
+/// anything else reads the request. `false`: a request line has no room for it, refuse it.
+pub fn one_form(parts: &mut Parts) -> bool {
+    let path = paths::decode_request_path(parts.uri.path());
+    if let Some(form) = path.and_then(|path| paths::one_form(&path)) {
+        let Some(uri) = with_path(&parts.uri, &paths::quote_path(&form)) else {
+            return false;
         };
-        let dest = paths::Destination::split(header);
-        let Some(path) = dest.decoded_path() else {
-            return;
-        };
-        let canonical = self.canonical_path(&path, keep);
-        if canonical == path {
-            return;
-        }
-        let rewritten = format!(
-            "{}{}{}",
-            dest.prefix,
-            paths::quote_path(&canonical),
-            dest.suffix
-        );
-        if let Ok(value) = http::HeaderValue::from_str(&rewritten) {
-            parts.headers.insert("destination", value);
-        }
+        parts.uri = uri;
+    }
+    rewrite_destination(parts, paths::one_form);
+    true
+}
+
+/// The path of the `Destination` header as `respell` has it (`None`: as it is).
+fn rewrite_destination(parts: &mut Parts, respell: impl FnOnce(&str) -> Option<String>) {
+    let Some(header) = parts
+        .headers
+        .get("destination")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return;
+    };
+    let dest = paths::Destination::split(header);
+    let Some(respelled) = dest.decoded_path().and_then(|path| respell(&path)) else {
+        return;
+    };
+    let rewritten = format!(
+        "{}{}{}",
+        dest.prefix,
+        paths::quote_path(&respelled),
+        dest.suffix
+    );
+    if let Ok(value) = http::HeaderValue::from_str(&rewritten) {
+        parts.headers.insert("destination", value);
     }
 }
 

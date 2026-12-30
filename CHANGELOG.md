@@ -11,6 +11,7 @@
   included. When only a part of it could be deleted, delete it again: that takes the rest.
 - **A link in the library goes itself when you delete or replace it**, also when the file in
   the library that it leads to is not there any more. What it leads to stays.
+- **A library address with doubled slashes in it leads to the same file as without them.**
 - **An uploader can delete their volume in somebody else's series** without an error for the
   text and cover that went with it.
 - **Two uploads that start a series at the same moment both go through** when they are one

@@ -135,15 +135,16 @@ fn nothing_at(inner: &Inner, req: &Req, rel: &str) -> DavResult<bool> {
 }
 
 /// The archive `rel`, which is not there, by its folder as that is listed, and what that one
-/// lists of it but for what `went`: one look for both. An error when the archive is listed.
-/// Blocking.
+/// lists of it but for what `went`: one look for both, below the library folder. An error when
+/// the archive is listed. Blocking.
 fn left_now(
     inner: &Inner,
     rel: &str,
     went: &HashSet<PathBuf>,
 ) -> DavResult<(PathBuf, Vec<PathBuf>)> {
     let library = &inner.roots.library;
-    let archive = library.join(crate::path_case::resolve_existing(library, rel, true));
+    let listed = crate::path_case::resolve_existing(library, rel, true);
+    let archive = library.join(listed.trim_start_matches('/'));
     match sidecars::left_of(&archive, went)? {
         Some(left) => Ok((archive, left)),
         None => Err(not_now(format!("{rel}: it was not found a moment ago"))),
@@ -151,8 +152,9 @@ fn left_now(
 }
 
 /// Remove what is left of the archive `path`, as its DELETE would: under the same locks, and
-/// only for who may delete the volume. Under them it is looked at again, and what is found
-/// then, no more, is what the caller must be allowed to remove.
+/// those of the files that go, and only for who may delete the volume. Under them it is looked
+/// at again, and what is found then, no more, is what the caller must be allowed to remove. One
+/// that came since is for the next try.
 fn finish(inner: &Inner, req: &Req, path: &str, found: Gone) -> DavResult<()> {
     let key = paths::normalize(path);
     check_dav_locks(inner, req, &key, true)?;
@@ -160,9 +162,17 @@ fn finish(inner: &Inner, req: &Req, path: &str, found: Gone) -> DavResult<()> {
         check_dav_locks(inner, req, &paths::normalize(&parent), false)?;
     }
     let target = file_audit_target(inner, path, &found.archive);
-    let goes = leaving_files(&found.archive, found.left);
-    let _guard = hold(inner, req, &[&found.archive], goes, target, "delete", None)?;
+    let held: Vec<&Path> = [&found.archive]
+        .into_iter()
+        .chain(&found.left)
+        .map(PathBuf::as_path)
+        .collect();
+    let goes = leaving_files(&found.archive, found.left.clone());
+    let _guard = hold(inner, req, &held, goes, target, "delete", None)?;
     let Gone { rel, left, .. } = gone(inner, req, path)?;
+    if left.iter().any(|p| !held.contains(&p.as_path())) {
+        return Err(more_came(&rel));
+    }
     ownership_holds(req)?;
     let mut effects = Effects::default();
     let removed = remove_left(inner, req, &rel, &left, &mut effects);
@@ -213,8 +223,12 @@ fn remove_left(
     }
     match left_now(inner, rel, &effects.went)?.1.is_empty() {
         true => Ok(()),
-        false => Err(not_now(format!("{rel}: more of it came just now"))),
+        false => Err(more_came(rel)),
     }
+}
+
+fn more_came(rel: &str) -> DavError {
+    not_now(format!("{rel}: more of it came just now"))
 }
 
 /// A connected storage is asked itself whether it has one of `paths`, as what the library
