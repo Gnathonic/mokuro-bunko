@@ -152,10 +152,10 @@ pub trait DavHooks: Send + Sync + 'static {
     /// `ocr_engine` block back on a main an older reader regenerated without it). Called
     /// under `dest`'s write lock; blocking; it must leave a readable file at `staged`.
     fn ocr_sidecar_staged(&self, _dest: &Path, _staged: &Path) {}
-    /// A volume's primary sidecar (`<stem>.mokuro[.gz]` with `<stem>.cbz` beside it) is
+    /// A volume's primary sidecar (`<stem>.mokuro[.gz]` with its archive `cbz` beside it) is
     /// about to be deleted or moved away (0.5.2 `_remember_primary_uuid`). Called BEFORE
     /// the file goes, so the server can read the volume id out of it.
-    fn primary_sidecar_leaving(&self, _rel: &str, _sidecar: &Path) {}
+    fn primary_sidecar_leaving(&self, _rel: &str, _sidecar: &Path, _cbz: &Path) {}
 
     /// The texts beside the library archive `cbz` that Bunko wrote for that volume under a
     /// number (`V_1.mokuro`): they go with it. Each with what it was before it was read. Asked

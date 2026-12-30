@@ -164,7 +164,7 @@ impl DavHooks for Recorder {
     fn series_folder_moved(&self, old: &str, new: &str, _joins: bool) {
         self.push(format!("series_folder_moved {old} {new}"));
     }
-    fn primary_sidecar_leaving(&self, rel: &str, _sidecar: &Path) {
+    fn primary_sidecar_leaving(&self, rel: &str, _sidecar: &Path, _cbz: &Path) {
         self.push(format!("primary_sidecar_leaving {rel}"));
     }
     fn archives_removed(&self, paths: &[PathBuf]) {

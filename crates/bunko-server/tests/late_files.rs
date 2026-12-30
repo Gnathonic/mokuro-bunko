@@ -604,6 +604,13 @@ impl Lib {
         })
     }
 
+    /// A client renames `volume`.
+    fn renamed(&self, volume: &str, to: &str) -> Box<dyn FnOnce() + Send> {
+        let runtime = tokio::runtime::Handle::current();
+        let moved = self.request_to("MOVE", volume, to, Vec::new());
+        Box::new(move || assert_eq!(runtime.block_on(moved), 204))
+    }
+
     /// The write locks; `V` is deleted before the first one is given, and `again` uploaded.
     fn deleted_before(&self, again: Option<Vec<u8>>) -> PathLocks {
         Arc::new(Before {
@@ -1069,7 +1076,7 @@ async fn nothing_comes_to_a_deleted_volume_that_is_listed_still() {
 }
 
 /// A client's DELETE of the text remembers the volume's id, for the next text. Not when the
-/// volume is deleted while the text is read for it.
+/// volume is deleted or renamed while the text is read for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_id_is_left_of_a_volume_deleted_while_its_text_is() {
     for place in everywhere() {
@@ -1079,6 +1086,12 @@ async fn no_id_is_left_of_a_volume_deleted_while_its_text_is() {
         lib.delete("V.mokuro").await;
         assert_eq!(lib.known(), [""; 0], "{}", lib.what);
         assert_eq!(lib.names().await, [""; 0], "{}", lib.what);
+
+        let lib = Lib::new(place, &files).await;
+        lib.once(&["opened"], "V.mokuro", lib.renamed("V.cbz", "W.cbz"));
+        assert_eq!(lib.delete("V.mokuro").await, 204, "{}", lib.what);
+        assert_eq!(lib.known(), [""; 0], "{}", lib.what);
+        assert_eq!(lib.names().await, ["W.cbz"], "{}", lib.what);
 
         // It is remembered while the volume stays.
         let lib = Lib::new(place, &files).await;

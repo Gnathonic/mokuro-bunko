@@ -714,12 +714,13 @@ pub(crate) fn primary_leaving(inner: &Inner, req: &Req, phys: &Path) {
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let folder = bunko_core::sidecar_names::Folder::new(&names);
-    if names
+    if let Some(archive) = names
         .iter()
         .filter(|n| bunko_core::sidecar_names::cbz_stem(n).is_some())
-        .any(|archive| folder.primary_of(archive) == Some(name.as_str()))
+        .find(|archive| folder.primary_of(archive) == Some(name.as_str()))
     {
-        req.ctx.hooks.primary_sidecar_leaving(&rel, phys);
+        let cbz = dir.join(archive);
+        req.ctx.hooks.primary_sidecar_leaving(&rel, phys, &cbz);
     }
 }
 

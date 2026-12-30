@@ -221,19 +221,22 @@ impl DavHooks for ServerDavHooks {
         crate::library::owners::folder_moved(&self.db, &self.library, old, new, joins);
     }
 
-    fn primary_sidecar_leaving(&self, rel: &str, sidecar: &Path) {
+    fn primary_sidecar_leaving(&self, rel: &str, sidecar: &Path, cbz: &Path) {
         // 0.5.2 `_remember_primary_uuid`: a re-uploaded volume keeps its id (and reading
         // progress) even though its sidecar went away first. Not when the volume was deleted
-        // while this was read, which takes the sidecar first.
+        // while this was read, which takes the sidecar first, or renamed, which leaves it.
         if let Some(uuid) = sidecar_volume_uuid(sidecar) {
-            let there =
-                || bunko_store::fs::exists(sidecar) && !bunko_store::fs::is_removed(sidecar);
+            let there = || {
+                bunko_store::fs::exists(cbz)
+                    && bunko_store::fs::exists(sidecar)
+                    && !bunko_store::fs::is_removed(sidecar)
+            };
             Self::log(
                 "remember_volume_uuid",
                 self.db.remember_volume_uuid_if(rel, &uuid, there),
             );
         }
-        self.each(|l| l.primary_sidecar_leaving(rel, sidecar));
+        self.each(|l| l.primary_sidecar_leaving(rel, sidecar, cbz));
     }
 
     fn archives_removed(&self, paths: &[PathBuf]) {
