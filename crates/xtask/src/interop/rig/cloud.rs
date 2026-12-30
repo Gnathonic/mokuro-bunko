@@ -1,9 +1,9 @@
 //! The `cloud` suite: Bunko and one cloud (cloudsim, rclone or a library folder on this
 //! disk), no reader, every party its own process. One library, one server holding its
 //! lease, then in order: cold start, adoption, the outbox under faults, OCR results
-//! leaving through the outbox, a reader writing and renaming in a folder library, the
-//! lease handed to a second server, a provider that is full, and a folder library
-//! taken away and brought back.
+//! leaving through the outbox, a reader writing and renaming in a folder library, an
+//! uploaded volume deleted, the lease handed to a second server, a provider that is
+//! full, and a folder library taken away and brought back.
 
 use super::super::genlib;
 use super::super::http;
@@ -317,13 +317,14 @@ type Step = fn(&mut Rig) -> Result<Option<String>>;
 /// `(name, step)`: a step answers `Ok(None)` (passed), `Ok(Some(why))` (skipped) or
 /// `Err` (failed). Order matters: the handover replaces server A with B, the quota
 /// hold stops uploads for minutes, and `unplug` takes the whole library away.
-const SCENARIOS: [(&str, Step); 9] = [
+const SCENARIOS: [(&str, Step); 10] = [
     ("cold-start", cold_start),
     ("adoption", adoption),
     ("outbox-faults", outbox_faults),
     ("ocr-results", ocr_results),
     ("reader-writes", reader_writes),
     ("reader-rename", reader_rename),
+    ("volume-delete", volume_delete),
     ("lease-handover", lease_handover),
     ("quota-pause", quota_pause),
     ("unplug", unplug),
@@ -702,6 +703,66 @@ fn ocr_results(rig: &mut Rig) -> Result<Option<String>> {
             "the OCR result has {pages} pages and ocr_engine {}",
             v["ocr_engine"]
         );
+    }
+    Ok(None)
+}
+
+/// A volume uploaded through Bunko, with its text, a correction and a cover, is deleted
+/// through Bunko: all of it leaves the cloud. A delete that is refused takes nothing: the
+/// report then says which files stayed.
+fn volume_delete(rig: &mut Rig) -> Result<Option<String>> {
+    let a = rig.server()?;
+    let archive = format!("{SERIES}/Vol 9.cbz");
+    let files = [
+        (archive.clone(), genlib::cbz_bytes("rig Vol 9")?),
+        (
+            format!("{SERIES}/Vol 9.mokuro"),
+            genlib::mokuro_doc(SERIES, "Vol 9", 9),
+        ),
+        (
+            format!("{SERIES}/Vol 9.curated.mokuro"),
+            genlib::mokuro_doc(SERIES, "Vol 9", 10),
+        ),
+        (format!("{SERIES}/Vol 9.webp"), b"RIFF\0\0\0\0WEBP".to_vec()),
+    ];
+    for (rel, body) in &files {
+        let (status, text) = Rig::put(a, rel, body)?;
+        if !(200..300).contains(&status) {
+            bail!("PUT {rel} answered {status}: {text}");
+        }
+    }
+    for (rel, body) in &files {
+        rig.wait_cloud(rel, body, Duration::from_secs(120))?;
+    }
+    let r = http::request(
+        a.addr,
+        "DELETE",
+        &dav_path(&archive),
+        &[("Authorization", &a.auth)],
+        &[],
+    )?;
+    if r.status != 204 {
+        let mut stayed = Vec::new();
+        for (rel, body) in &files {
+            let cloud = rig.cloud_sha(rel)?.as_deref() == Some(sha256_hex(body).as_str());
+            let here = served(a, rel)?.as_deref() == Some(body.as_slice());
+            stayed.push(format!("{rel}: in the cloud {cloud}, served {here}"));
+        }
+        bail!(
+            "DELETE {archive} answered {}; {}",
+            r.status,
+            stayed.join("; ")
+        );
+    }
+    for (rel, _) in &files {
+        wait_for(
+            Duration::from_secs(120),
+            &format!("{rel} never left the cloud"),
+            || Ok(rig.cloud_sha(rel)?.is_none().then_some(())),
+        )?;
+        if served(a, rel)?.is_some() {
+            bail!("{rel} is still served after its volume was deleted");
+        }
     }
     Ok(None)
 }

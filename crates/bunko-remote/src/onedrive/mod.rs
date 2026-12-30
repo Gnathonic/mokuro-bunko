@@ -118,7 +118,7 @@ struct Inner {
     units: AtomicU64,
     /// Consecutive throttles, for the exponential suggestion when there is no Retry-After.
     streak: AtomicU32,
-    /// `permanentDelete` was refused as unsupported (OneDrive Personal): use DELETE.
+    /// `permanentDelete` was refused as unsupported: use DELETE.
     no_permanent_delete: AtomicBool,
     tree: Mutex<Tree>,
 }
@@ -201,6 +201,15 @@ impl Call {
     fn raw(mut self, b: Bytes) -> Self {
         self.body = Payload::Raw(b, "application/octet-stream");
         self
+    }
+    /// A POST, PUT or PATCH without a single byte of body.
+    fn sends_nothing(&self) -> bool {
+        let empty = match &self.body {
+            Payload::Empty => true,
+            Payload::Json(_) => false,
+            Payload::Raw(b, _) => b.is_empty(),
+        };
+        empty && self.method != Method::GET && self.method != Method::DELETE
     }
     fn pre_authenticated(mut self) -> Self {
         self.auth = false;
@@ -441,12 +450,15 @@ impl Inner {
                 rb = rb.header(k, v);
             }
             rb = match &c.body {
-                Payload::Empty if c.method == Method::GET || c.method == Method::DELETE => rb,
-                // Graph wants a Content-Length on bodiless POSTs and PUTs.
-                Payload::Empty => rb.body(Bytes::new()),
+                Payload::Empty => rb,
                 Payload::Json(v) => rb.json(v),
                 Payload::Raw(b, ct) => rb.header(header::CONTENT_TYPE, *ct).body(b.clone()),
             };
+            if c.sends_nothing() {
+                // The HTTP client leaves the length out for an empty body, and OneDrive
+                // answers 411 (Length Required) to a POST without one.
+                rb = rb.header(header::CONTENT_LENGTH, "0");
+            }
             self.units.fetch_add(c.units, Ordering::Relaxed);
             crate::governor::charge(c.units);
             let resp = rb
@@ -1463,8 +1475,8 @@ impl Backend for OneDriveBackend {
         Ok(())
     }
 
-    /// `permanentDelete` where the account has it (work or school); otherwise a DELETE,
-    /// which leaves the item in the recycle bin.
+    /// `permanentDelete`, which a personal account has too; where it is refused as
+    /// unsupported, a DELETE, which leaves the item in the recycle bin.
     async fn delete_permanent(&self, pid: &str) -> Result<(), BErr> {
         if !self.0.no_permanent_delete.load(Ordering::Relaxed) {
             let c = Call::new(
@@ -1474,6 +1486,10 @@ impl Backend for OneDriveBackend {
             );
             let resp = self.0.send_raw(&c).await?;
             let status = resp.status();
+            tracing::debug!(
+                status = status.as_u16(),
+                "onedrive: permanentDelete answered"
+            );
             if status.is_success() {
                 self.0.tree.lock().dirs.remove(pid);
                 return Ok(());
@@ -1481,7 +1497,7 @@ impl Backend for OneDriveBackend {
             let (e, ra) = Inner::api_error(resp).await;
             match status.as_u16() {
                 400 | 405 | 501 => {
-                    tracing::info!(codes = ?e.codes, "onedrive: permanentDelete unsupported; deleting to the recycle bin");
+                    tracing::info!(status = e.status, codes = ?e.codes, "onedrive: permanentDelete unsupported; deleting to the recycle bin");
                     self.0.no_permanent_delete.store(true, Ordering::Relaxed);
                 }
                 // Unknown endpoint or unknown item: the DELETE below tells which.

@@ -585,6 +585,13 @@ fn class(method: &str, graph: bool, segs: &[String]) -> &'static str {
     }
 }
 
+/// A POST or PUT that says nothing about its body: neither a length nor chunks.
+fn no_length(method: &Method, headers: &HeaderMap) -> bool {
+    (method == Method::POST || method == Method::PUT)
+        && !headers.contains_key(header::CONTENT_LENGTH)
+        && !headers.contains_key(header::TRANSFER_ENCODING)
+}
+
 pub async fn handle(
     State(sim): State<SimState>,
     method: Method,
@@ -657,6 +664,12 @@ fn answer(
         if !graph && auth.is_some() {
             st.preauth_saw_auth = true;
             return err(401, "tokenNotExpected");
+        }
+        if no_length(method, headers) {
+            // The web server's own page, not Graph's JSON. Assumed for a PUT.
+            let page = "<!DOCTYPE HTML><HTML><BODY><h2>Length Required</h2></BODY></HTML>";
+            let html = [(header::CONTENT_TYPE, "text/html; charset=us-ascii")];
+            return (StatusCode::LENGTH_REQUIRED, html, page).into_response();
         }
         if let Some(f) = st.take_fault(method.as_str(), &path) {
             let mut r = err(f.status, &f.code);
@@ -927,6 +940,7 @@ fn route_graph(
         }
         ("POST", ["me", "drive", "items", id, "permanentDelete"]) => {
             if !st.permanent_delete {
+                // The answer is assumed: a real personal account answers 204.
                 return Ok(err(400, "invalidRequest"));
             }
             let id = id.to_string();
