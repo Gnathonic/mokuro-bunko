@@ -104,6 +104,8 @@ pub struct Database {
     pub(crate) last_audit_prune: Mutex<Option<Instant>>,
     /// How many times something was forgotten of a volume ([`Database::write_while`]).
     forgotten: AtomicU64,
+    /// When a token's last use could not be written (`tokens.rs` `touch_auth_token`).
+    pub(crate) touch_failed: Mutex<Option<Instant>>,
     /// See `users.rs` `dummy_hash`: made on the first failed lookup.
     pub(crate) dummy_hash: std::sync::OnceLock<String>,
 }
@@ -146,7 +148,21 @@ pub(crate) fn retry_open<T>(path: &Path, open: impl FnMut() -> Result<T>) -> Res
     retry_open_by(path, Instant::now, pause, sqlite_code, open)
 }
 
+/// How many times this process could not read or store a page of a mapped `-shm` file and
+/// SQLite answered `SQLITE_IOERR_IN_PAGE` for it (always 0 off Linux).
+///
+/// The function is in our own copy of SQLite only (third_party/README.md). Cargo no more
+/// than warns when a newer rusqlite takes another one. [`open_connection`] calls this, so
+/// that such a build does not link.
+pub fn wal_faults() -> u32 {
+    unsafe extern "C" {
+        safe fn bunko_wal_faults() -> std::ffi::c_uint;
+    }
+    bunko_wal_faults()
+}
+
 fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<Connection> {
+    wal_faults();
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -199,6 +215,7 @@ impl Database {
             users_version: AtomicU64::new(0),
             last_audit_prune: Mutex::new(None),
             forgotten: AtomicU64::new(0),
+            touch_failed: Mutex::new(None),
             dummy_hash: std::sync::OnceLock::new(),
         };
         {

@@ -84,4 +84,20 @@ pub(crate) mod testutil {
         .expect("open");
         (dir, db)
     }
+
+    /// From here on `event` on `auth_tokens` needs room the database cannot get: SQLite's
+    /// own `SQLITE_FULL`, as on a full disk. `DROP TRIGGER no_room` makes room.
+    pub fn no_room_for(db: &Database, event: &str) {
+        db.with_writer_connection(|c| {
+            c.execute_batch(&format!(
+                "CREATE TABLE no_room_filler (x BLOB); \
+                 CREATE TRIGGER no_room AFTER {event} ON auth_tokens BEGIN \
+                   INSERT INTO no_room_filler VALUES (zeroblob(1000000)); END;"
+            ))
+            .unwrap();
+            let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            c.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))
+                .unwrap();
+        });
+    }
 }

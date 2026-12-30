@@ -5,3 +5,5 @@
 # cmd.exe scripts get CRLF line endings everywhere, including archives built off Windows.
 *.bat text eol=crlf
 *.cmd text eol=crlf
+# Other people's code (third_party/README.md): not counted as ours on GitHub.
+third_party/libsqlite3-sys/** linguist-vendored

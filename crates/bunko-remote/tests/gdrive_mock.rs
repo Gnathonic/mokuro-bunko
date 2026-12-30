@@ -655,6 +655,71 @@ async fn large_uploads_are_resumable_and_survive_an_interrupted_chunk() {
     assert!(e.mock.count("PUT", "/upload/", None) > 22);
 }
 
+/// The requests as they go over the wire: the question where an upload stands has no body,
+/// and says so.
+#[tokio::test]
+async fn the_question_where_an_upload_stands_carries_a_length() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let session = format!("{base}/upload/drive/v3/files?upload_id=1");
+    let (tx, mut heads) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_lowercase();
+            let len = head
+                .split_once("\r\ncontent-length: ")
+                .and_then(|(_, r)| r.split_once("\r\n"))
+                .map_or(0, |(n, _)| n.parse().unwrap());
+            s.read_exact(&mut vec![0; len]).await.unwrap();
+            let (status, extra, body) = if head.contains("generateids") {
+                ("200 OK", String::new(), r#"{"ids":["g1"]}"#)
+            } else if head.starts_with("post ") {
+                ("200 OK", format!("location: {session}\r\n"), "")
+            } else if head.contains("bytes */") {
+                ("404 Not Found", String::new(), "")
+            } else {
+                ("503 Service Unavailable", String::new(), "")
+            };
+            tx.send(head).unwrap();
+            let r = format!(
+                "HTTP/1.1 {status}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(r.as_bytes()).await.unwrap();
+        }
+    });
+    let state = tempfile::tempdir().unwrap();
+    let mut cfg = GDriveConfig::new(state.path());
+    cfg.api_base = base;
+    let be = GDriveBackend::new(Arc::new(StaticToken::new("tok")), cfg).unwrap();
+    let s = src(&pattern((5 << 20) + 1, 5));
+    let mut o = op();
+    let to = UploadTarget::New {
+        parent: "p",
+        name: "big.cbz",
+    };
+    let asked = async {
+        loop {
+            let head = heads.recv().await.unwrap();
+            if head.contains("bytes */") {
+                return head;
+            }
+        }
+    };
+    // The upload never ends well here: only what it asks counts.
+    let head = tokio::select! {
+        head = asked => head,
+        r = be.upload(to, s.source(), &mut o) => panic!("ended without asking: {r:?}"),
+    };
+    assert!(head.starts_with("put "), "{head}");
+    assert!(head.contains("\r\ncontent-length: 0\r\n"), "{head}");
+}
+
 #[tokio::test]
 async fn a_failed_upload_resumes_its_session_on_the_next_call() {
     let e = env_with(|c| c.chunk_size = 256 << 10).await;

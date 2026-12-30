@@ -2859,3 +2859,18 @@ async fn a_folder_copy_that_cannot_read_a_side_is_an_error() {
         }
     }
 }
+
+/// What is left of a volume is looked for below the library, however its path begins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_stays_in_the_library() {
+    let own = Own::new();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = std::fs::canonicalize(outside.path()).unwrap();
+    std::fs::write(outside.join("V.mokuro"), b"{}").unwrap();
+    let path = outside.join("V.cbz").to_string_lossy().replace('\\', "/");
+    for path in [path.clone(), format!("/{path}"), format!("//{path}")] {
+        let r = own.delete(&enc(&format!("/mokuro-reader/{path}"))).await;
+        assert_eq!(names(&outside), ["V.mokuro"], "{path}: {}", r.code());
+    }
+    assert_eq!(own.on_disk(), ALL);
+}

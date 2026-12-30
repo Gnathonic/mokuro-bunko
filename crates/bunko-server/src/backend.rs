@@ -6,6 +6,7 @@ use bunko_core::StorageLayout;
 use bunko_core::reader_tree::{self, Caller};
 use bunko_core::sidecar_names::{self, Suffix};
 use bunko_db::Database;
+use bunko_library::fsutil::{ListedPath, ListedWalk};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::warn;
@@ -337,25 +338,29 @@ pub(crate) fn volume_owner_in(
 fn listed_as_spelled(library: &std::path::Path, rel: &str) -> bool {
     let rel = rel.trim_matches('/');
     matches!(
-        bunko_library::fsutil::ListedWalk::new(library).walk(rel),
-        Ok(bunko_library::fsutil::ListedPath::Reaches(listed)) if listed == rel
+        ListedWalk::new(library).walk(rel),
+        Ok(ListedPath::Reaches(listed)) if listed == rel
     )
 }
 
 /// See [`AuthBackend::library_listing`]: the files of the library folder that holds
-/// the path, as rule 2 lists them (no folders); empty when that folder is not there
-/// (a PUT into it answers 409 later), `None` when it cannot be read.
+/// the path, as rule 2 lists them (no folders). That folder is found by its name as WebDAV
+/// finds it, in the spelling that is listed by now; empty when it is not there (a PUT into it
+/// answers 409 later), `None` when it cannot be read.
 fn library_listing(layout: &StorageLayout, virtual_path: &str) -> Option<Vec<String>> {
     let Some(rel) = paths::library_rel(virtual_path) else {
         return Some(Vec::new());
     };
     let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-    // A folder not listed as spelled is not there, on every host (a case-insensitive
-    // disk would open another spelling of it).
-    if !dir.is_empty() && !listed_as_spelled(&layout.library(), dir) {
-        return Some(Vec::new());
-    }
-    let entries = match bunko_store::fs::read_dir(layout.library().join(dir)) {
+    let library = layout.library();
+    let entries = match ListedWalk::new(&library).walk(dir) {
+        Ok(ListedPath::Reaches(listed)) => bunko_store::fs::read_dir(library.join(listed)),
+        Ok(ListedPath::Missing) => return Some(Vec::new()),
+        // Another spelling hides it: no request is let into this one.
+        Ok(ListedPath::Shadowed) => return None,
+        Err(e) => Err(e),
+    };
+    let entries = match entries {
         Ok(entries) => entries,
         Err(e)
             if matches!(
@@ -467,6 +472,9 @@ mod tests {
         ]);
         assert_eq!(list("/mokuro-reader/S/V.curated.mokuro"), s);
         assert_eq!(list("/mokuro-reader//S/./X.cbz"), s);
+        // The folder that WebDAV finds by that name, however it is spelled.
+        assert_eq!(list("/mokuro-reader/s/X.cbz"), s);
+        assert_eq!(list("/mokuro-reader/S\u{200b}/X.cbz"), s);
         assert!(
             list("/mokuro-reader/loose.mokuro")
                 .unwrap()

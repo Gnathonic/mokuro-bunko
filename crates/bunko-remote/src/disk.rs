@@ -84,16 +84,14 @@ impl fmt::Debug for DiskProbe {
     }
 }
 
-/// Whether SQLite stopped for lack of room (`SQLITE_FULL`).
+/// Whether SQLite stopped for lack of room ([`bunko_core::no_room`]).
 pub fn sqlite_full(e: &rusqlite::Error) -> bool {
-    matches!(
-        e,
-        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull
-    )
+    e.sqlite_error()
+        .is_some_and(|f| bunko_core::no_room::is_no_room(f.extended_code))
 }
 
 /// Whether `e` says the disk has no room: the OS's "no space" or "quota exceeded",
-/// or SQLite's `SQLITE_FULL` carried inside.
+/// or a SQLite error that does ([`sqlite_full`]) carried inside.
 pub fn no_space(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -112,8 +110,8 @@ pub(crate) fn sqlite_code(e: &io::Error) -> Option<i32> {
     }
 }
 
-/// A SQLite error as an `io::Error`: `SQLITE_FULL` is `StorageFull` (507 to a
-/// client, not 500), everything else `Other`.
+/// A SQLite error as an `io::Error`: no room ([`sqlite_full`]) is `StorageFull` (507 to
+/// a client, not 500), everything else `Other`.
 pub(crate) fn sql_io(e: rusqlite::Error) -> io::Error {
     if sqlite_full(&e) {
         io::Error::new(io::ErrorKind::StorageFull, e)
@@ -145,6 +143,26 @@ mod tests {
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
             None
         ))));
+    }
+
+    /// Two of SQLite's I/O codes count too, but not on Windows, where an open meets them for
+    /// other reasons. Trying an open again still sees the code.
+    #[test]
+    fn the_io_codes_that_read_as_no_space() {
+        use rusqlite::ffi::{SQLITE_IOERR_IN_PAGE, SQLITE_IOERR_SHMSIZE, SQLITE_IOERR_WRITE};
+        for (code, full) in [
+            (SQLITE_IOERR_SHMSIZE, cfg!(unix)),
+            (SQLITE_IOERR_IN_PAGE, cfg!(unix)),
+            (SQLITE_IOERR_WRITE, false),
+        ] {
+            let io = sql_io(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ));
+            assert_eq!(no_space(&io), full, "{code}");
+            assert_eq!(io.kind() == io::ErrorKind::StorageFull, full, "{code}");
+            assert_eq!(sqlite_code(&io), Some(code));
+        }
     }
 
     #[test]

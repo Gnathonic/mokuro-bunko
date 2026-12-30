@@ -808,6 +808,13 @@ fn class(method: &str, path: &str, q: &HashMap<String, String>) -> &'static str 
     }
 }
 
+/// A POST or PUT that says nothing about its body: neither a length nor chunks.
+fn no_length(method: &Method, headers: &HeaderMap) -> bool {
+    (method == Method::POST || method == Method::PUT)
+        && !headers.contains_key(header::CONTENT_LENGTH)
+        && !headers.contains_key(header::TRANSFER_ENCODING)
+}
+
 pub async fn handle(
     State(sim): State<SimState>,
     method: Method,
@@ -866,6 +873,11 @@ fn answer(
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string),
         });
+        if no_length(method, headers) {
+            // Seen on a real account when an upload session is asked where it stands (a page of
+            // HTML there); assumed for the rest.
+            return (account, err(411, "lengthRequired"));
+        }
         if let Some(f) = st.take_fault(method.as_str(), &path) {
             let mut r = err(f.status, &f.reason);
             if let Some(s) = f.retry_after {

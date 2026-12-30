@@ -257,6 +257,11 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     }
     let ctx = DavContext::user("admin", Role::Admin, Arc::new(NoHooks));
     let put = parts.method.as_str() == "PUT";
+    // nginx: a PUT has to say how much it carries, an empty one too.
+    let says = |h| parts.headers.contains_key(h);
+    if put && !says("content-length") && !says("transfer-encoding") {
+        return Response::builder().status(411).body(Body::empty()).unwrap();
+    }
     let mut resp = app.dav.handle(Request::from_parts(parts, body), ctx).await;
     if put && app.flags.drop_put_etag.load(Ordering::SeqCst) {
         resp.headers_mut().remove("etag");

@@ -209,6 +209,15 @@ impl Call {
         self.body = Payload::Raw(b, content_type.into());
         self
     }
+    /// A POST, PUT or PATCH without a single byte of body.
+    fn sends_nothing(&self) -> bool {
+        let empty = match &self.body {
+            Payload::Empty => true,
+            Payload::Json(_) => false,
+            Payload::Raw(b, _) => b.is_empty(),
+        };
+        empty && self.method != Method::GET && self.method != Method::DELETE
+    }
 }
 
 /// A path segment, percent-encoded (Drive ids are URL-safe, `root` too).
@@ -395,6 +404,11 @@ impl Inner {
                 Payload::Json(v) => rb.json(v),
                 Payload::Raw(b, ct) => rb.header(header::CONTENT_TYPE, ct).body(b.clone()),
             };
+            if c.sends_nothing() {
+                // The HTTP client leaves the length out for an empty body, and Drive answers
+                // 411 (Length Required) when an upload session is asked where it stands.
+                rb = rb.header(header::CONTENT_LENGTH, "0");
+            }
             self.units.fetch_add(c.units, Ordering::Relaxed);
             crate::governor::charge(c.units);
             let resp = rb.send().await.map_err(|e| transient("request", e))?;

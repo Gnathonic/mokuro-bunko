@@ -1675,6 +1675,329 @@ async fn a_text_without_its_archive_is_not_replaced() {
     assert_eq!(names(&env.lib("S")), ["V.edit.mokuro"]);
 }
 
+/// Alice's DELETE of "Vol 1.cbz", which is not there, in series after series, with `bring` at
+/// each of its looks and removals in turn, until it makes no more of them. `bring` gets the
+/// series folder and tells whether it did something. Then `check` gets that, the folder and the
+/// answer.
+async fn at_each_step(
+    env: &Env,
+    rule: &disk::SharedRule,
+    mut before: impl AsyncFnMut(&str),
+    bring: impl Fn(&std::path::Path) -> bool + Clone + Send + 'static,
+    check: impl Fn(Option<bool>, &std::path::Path, Resp, &str),
+) {
+    let library = std::fs::canonicalize(env.storage.join("library")).unwrap();
+    for nth in 0.. {
+        assert!(nth < 200, "step {nth}: it goes on without end");
+        let series = format!("Shelf n{nth}");
+        before(&series).await;
+        let done = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let (told, folder, bring, mut seen) =
+            (done.clone(), library.join(&series), bring.clone(), 0);
+        *rule.lock() = Some(Box::new(move |op, _| {
+            if ["list", "stat", "remove"].contains(&op) {
+                if seen == nth {
+                    *told.lock() = Some(bring(&folder));
+                }
+                seen += 1;
+            }
+            Ok(())
+        }));
+        let r = env
+            .delete("alice", &format!("/mokuro-reader/{series}/Vol 1.cbz"))
+            .await;
+        *rule.lock() = None;
+        let brought = *done.lock();
+        check(
+            brought,
+            &library.join(&series),
+            r,
+            &format!("at step {nth}"),
+        );
+        if brought.is_none() {
+            break;
+        }
+    }
+}
+
+/// A series gets another letter case while a DELETE goes on in it: what others have there under
+/// that name stays, as it does before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anothers_text_stays_when_its_series_is_renamed_during_a_delete() {
+    let env = Env::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let library = std::fs::canonicalize(env.storage.join("library")).unwrap();
+    let (rule, _mounts) = disk::mount(&library, elsewhere.path(), false);
+    let locks = env.services.dav.write_locks().clone();
+    let renamed = |folder: &std::path::Path| {
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        folder.with_file_name(name.to_uppercase())
+    };
+    // The library is seen to be there by its other volumes.
+    for series in ["Known", "Shared"] {
+        std::fs::create_dir_all(env.lib(series)).unwrap();
+        let other = format!("/mokuro-reader/{series}/Vol 1.cbz");
+        assert_eq!(env.put("bob", &other, cbz(1)).await.status, 201);
+    }
+    at_each_step(
+        &env,
+        &rule,
+        async |series| {
+            std::fs::create_dir_all(env.lib(series)).unwrap();
+            let v = format!("/mokuro-reader/{series}/Vol 1.cbz");
+            assert_eq!(env.put("alice", &v, cbz(1)).await.status, 201);
+            assert_eq!(env.delete("alice", &v).await.status, 204);
+            let other = format!("/mokuro-reader/{series}/Vol 2.cbz");
+            assert_eq!(env.put("alice", &other, cbz(1)).await.status, 201);
+            std::fs::write(env.lib(series).join("Vol 1.mokuro"), b"bob").unwrap();
+        },
+        move |folder| {
+            let to = renamed(folder);
+            let held = locks.try_lock_all(&[folder, &to]);
+            if held.is_some() {
+                std::fs::rename(folder, &to).unwrap();
+            }
+            held.is_some()
+        },
+        |brought, folder, r, what| {
+            let folder = match brought {
+                Some(true) => renamed(folder),
+                _ => folder.to_path_buf(),
+            };
+            let text = std::fs::read(folder.join("Vol 1.mokuro"));
+            assert_eq!(
+                text.ok().as_deref(),
+                Some(&b"bob"[..]),
+                "{what}: {}",
+                r.status
+            );
+            assert!(!(200..300).contains(&r.status), "{what}: {}", r.status);
+        },
+    )
+    .await;
+}
+
+const CORRECTION: &str = "Vol 1.curated.mokuro";
+
+/// The disk does not remove that correction: a delete of its volume breaks off.
+fn keeps_the_correction(op: &str, p: &std::path::Path) -> std::io::Result<()> {
+    match op == "remove" && p.ends_with(CORRECTION) {
+        true => Err(std::io::ErrorKind::PermissionDenied.into()),
+        false => Ok(()),
+    }
+}
+
+/// Whoever finishes a delete that broke off removes what that one left, and nothing that
+/// another request puts in its place meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_that_comes_while_a_delete_is_finished_stays() {
+    let env = Env::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let library = std::fs::canonicalize(env.storage.join("library")).unwrap();
+    let (rule, _mounts) = disk::mount(&library, elsewhere.path(), false);
+    let locks = env.services.dav.write_locks().clone();
+    let held_off = std::sync::atomic::AtomicUsize::new(0);
+    at_each_step(
+        &env,
+        &rule,
+        async |series| {
+            std::fs::create_dir_all(env.lib(series)).unwrap();
+            let v = format!("/mokuro-reader/{series}/Vol 1.cbz");
+            assert_eq!(env.put("alice", &v, cbz(1)).await.status, 201);
+            std::fs::write(env.lib(series).join(CORRECTION), b"{}").unwrap();
+            *rule.lock() = Some(Box::new(keeps_the_correction));
+            assert_eq!(env.delete("alice", &v).await.status, 403);
+        },
+        move |folder| {
+            // As a MOVE onto it does.
+            let file = folder.join(CORRECTION);
+            let held = locks.try_lock(&file);
+            let brings = held.is_some() && file.exists();
+            if brings {
+                std::fs::write(folder.join("new"), b"editor").unwrap();
+                std::fs::rename(folder.join("new"), &file).unwrap();
+            }
+            brings
+        },
+        |brought, folder, r, what| {
+            let left = std::fs::read(folder.join(CORRECTION)).ok();
+            let what = format!("{what}: {}", r.status);
+            if brought == Some(true) {
+                assert_eq!(left.as_deref(), Some(&b"editor"[..]), "{what}");
+            } else {
+                assert_eq!((r.status, left), (204, None), "{what}");
+                held_off.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        },
+    )
+    .await;
+    assert!(held_off.into_inner() > 1);
+}
+
+/// The shapes of `/mokuro-reader/<folder>/<name>` that lead to the same file, that path first.
+fn shapes(folder: &str, name: &str) -> [String; 11] {
+    let (reader, rest) = ("mokuro-reader", format!("{folder}/{name}"));
+    [
+        format!("/{reader}/{rest}"),
+        format!("//{reader}/{rest}"),
+        format!("/./{reader}/{rest}"),
+        format!("/%2F{reader}/{rest}"),
+        format!("http://localhost:8080//{reader}/{rest}"),
+        format!("/{reader}//{rest}"),
+        format!("/{reader}/%2F{rest}"),
+        format!("/{reader}/./{rest}"),
+        format!("/{reader}/{folder}//{name}"),
+        format!("/{reader}/{folder}/%2E/{name}"),
+        format!("//{reader}/.//{folder}/.//{name}/."),
+    ]
+}
+
+/// What is left of a volume is for who can delete the volume, and goes, however the path is
+/// written and spelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_left_of_a_volume_is_the_same_in_every_shape_of_its_path() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("Shared")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let library = std::fs::canonicalize(env.storage.join("library")).unwrap();
+    let (rule, _mounts) = disk::mount(&library, elsewhere.path(), false);
+    // Alice had one of that name before Bob.
+    let v = "/mokuro-reader/Shared/Vol 1.cbz";
+    assert_eq!(env.put("alice", v, cbz(1)).await.status, 201);
+    assert_eq!(env.delete("alice", v).await.status, 204);
+    for folder in ["Shared", "SHARED", "Share\u{200b}d"] {
+        for path in shapes(folder, "Vol 1.cbz") {
+            assert_eq!(env.put("bob", v, cbz(1)).await.status, 201, "{path}");
+            std::fs::write(env.lib("Shared").join(CORRECTION), b"{}").unwrap();
+            *rule.lock() = Some(Box::new(keeps_the_correction));
+            assert_eq!(env.delete("bob", v).await.status, 403, "{path}");
+            *rule.lock() = None;
+            for (user, status, left) in [("alice", 403, &[CORRECTION][..]), ("bob", 204, &[])] {
+                let r = env.delete(user, &path).await;
+                assert_eq!(r.status, status, "{user}, {path}: {}", r.text());
+                assert_eq!(names(&env.lib("Shared")), left, "{user}, {path}");
+            }
+        }
+    }
+}
+
+/// The library itself is never deleted, locked or changed, and nothing outside it is, whatever
+/// the path of the request looks like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_stays_in_the_library_in_every_shape_of_its_path() {
+    let env = Env::new();
+    let v = "/mokuro-reader/Shared/Vol 1.cbz";
+    std::fs::create_dir_all(env.lib("Shared")).unwrap();
+    assert_eq!(env.put("alice", v, cbz(1)).await.status, 201);
+    for path in [
+        "/mokuro-reader",
+        "/mokuro-reader/.",
+        "/mokuro-reader/./",
+        "/mokuro-reader/%2E",
+        "/mokuro-reader//",
+        "//mokuro-reader/.",
+        "/./mokuro-reader/./.",
+    ] {
+        for (method, body) in [("DELETE", ""), ("LOCK", LOCK), ("PROPPATCH", PROPS)] {
+            let r = env.send("editor", method, path, &[], body.into()).await;
+            assert_eq!(r.status, 403, "{method} {path}: {}", r.text());
+        }
+        for method in ["MOVE", "COPY"] {
+            let onto = [("destination", path)];
+            let r = env.send("editor", method, "/mokuro-reader/Shared", &onto, vec![]);
+            let r = r.await;
+            assert_eq!(r.status, 403, "{method} onto {path}: {}", r.text());
+        }
+        assert_eq!(names(&env.lib("Shared")), ["Vol 1.cbz"], "{path}");
+    }
+
+    // The correction of another account, and a file of no library.
+    let edit = "/mokuro-reader/Shared/Vol 1.edit.mokuro";
+    let r = env.put("reader", edit, br#"{"pages": []}"#.to_vec()).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("Vol 1.mokuro"), b"{}").unwrap();
+    for folder in [
+        env.storage.join("users/reader/edits/Shared"),
+        outside.path().to_path_buf(),
+    ] {
+        let folder = std::fs::canonicalize(folder).unwrap();
+        let there = names(&folder);
+        assert_eq!(there.len(), 1);
+        let path = folder.to_string_lossy().replace('\\', "/");
+        for path in shapes(path.trim_start_matches('/'), "Vol 1.cbz") {
+            for user in ["editor", "alice"] {
+                let r = env.delete(user, &path).await;
+                assert_eq!(names(&folder), there, "{user}, {path}: {}", r.status);
+            }
+        }
+    }
+}
+
+const LOCK: &str = r#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+const PROPS: &str = r#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><p xmlns="urn:x">1</p></D:prop></D:set></D:propertyupdate>"#;
+
+/// A correction of one's own, and who makes a series, in every shape of the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_is_the_same_in_every_shape_of_its_path() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("Shared")).unwrap();
+    let v = "/mokuro-reader/Shared/Vol 1.cbz";
+    assert_eq!(env.put("alice", v, cbz(1)).await.status, 201);
+    let edit = "Vol 1.edit.mokuro";
+    let own = env.storage.join("users/reader/edits/Shared").join(edit);
+    for path in shapes("Shared", edit).iter().chain(&shapes("SHARED", edit)) {
+        let r = env.put("reader", path, br#"{"pages": []}"#.to_vec()).await;
+        assert_eq!(r.status, 201, "{path}: {}", r.text());
+        assert!(own.exists(), "{path}");
+        let r = env.delete("reader", path).await;
+        assert_eq!(r.status, 204, "{path}: {}", r.text());
+        assert!(!own.exists(), "{path}");
+    }
+    for (nth, path) in [
+        "/mokuro-reader/New0",
+        "/mokuro-reader/./New1",
+        "/mokuro-reader//New2",
+        "/mokuro-reader/%2E/New3/",
+        "//mokuro-reader/./New4/.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(env.mkcol("bob", path).await.status, 201, "{path}");
+        assert_eq!(env.owner(&format!("New{nth}")).as_deref(), Some("bob"));
+    }
+}
+
+/// The lock of a file, or of its folder, holds in every shape of the path, that of a
+/// `Destination` too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_holds_in_every_shape_of_a_path() {
+    for locked in ["/mokuro-reader/Shared/Vol 1.cbz", "/mokuro-reader/Shared"] {
+        let env = Env::new();
+        std::fs::create_dir_all(env.lib("Shared")).unwrap();
+        let from = "/mokuro-reader/Shared/Vol 2.cbz";
+        for path in ["/mokuro-reader/Shared/Vol 1.cbz", from] {
+            assert_eq!(env.put("alice", path, cbz(1)).await.status, 201);
+        }
+        let r = env.send("editor", "LOCK", locked, &[], LOCK.into()).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        for path in shapes("Shared", "Vol 1.cbz") {
+            let to = enc(&path);
+            let to = [("destination", to.as_str())];
+            for r in [
+                env.put("editor", &path, cbz(2)).await,
+                env.delete("alice", &path).await,
+                env.send("editor", "MOVE", from, &to, vec![]).await,
+                env.send("editor", "COPY", from, &to, vec![]).await,
+            ] {
+                assert_eq!(r.status, 423, "{locked}, {path}: {}", r.text());
+            }
+        }
+        assert_eq!(std::fs::read(env.lib("Shared/Vol 1.cbz")).unwrap(), cbz(1));
+    }
+}
+
 /// Once its DELETE was let through, a volume that somebody else deletes meanwhile is gone for
 /// its uploader, too: that is no question of who may delete it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

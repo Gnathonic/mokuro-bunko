@@ -896,7 +896,7 @@ async fn trash_and_permanent_delete() {
     assert_eq!(e.be.stat(&l.v1m).await, Ok(None));
     assert_eq!(e.mock.count("POST", "permanentDelete"), 1);
 
-    // OneDrive Personal: permanentDelete is refused; fall back to DELETE, and remember.
+    // An account that refuses permanentDelete: fall back to DELETE, and remember.
     e.mock.lock().permanent_delete = false;
     let deletes = e.mock.count("DELETE", "/me/drive/items/");
     e.be.delete_permanent(&l.x).await.unwrap();
@@ -904,6 +904,63 @@ async fn trash_and_permanent_delete() {
     assert_eq!(e.mock.count("POST", "permanentDelete"), 2);
     assert_eq!(e.mock.count("DELETE", "/me/drive/items/"), deletes + 2);
     assert_eq!(e.be.stat(&l.catalog).await, Ok(None));
+}
+
+/// The requests as they go over the wire: a POST or PUT without a body still says so.
+#[tokio::test]
+async fn a_request_without_a_body_carries_a_length() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let (tx, mut heads) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            tx.send(String::from_utf8(head).unwrap().to_lowercase())
+                .unwrap();
+            let r = b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            s.write_all(r).await.unwrap();
+        }
+    });
+    let cfg = OneDriveConfig {
+        api_base: base,
+        ..OneDriveConfig::default()
+    };
+    let be = OneDriveBackend::new(Arc::new(StaticToken::new("tok")), cfg).unwrap();
+
+    be.delete_permanent("ID!1").await.unwrap();
+    let head = heads.recv().await.unwrap();
+    assert!(head.starts_with("post ") && head.contains("/permanentdelete "));
+    assert_eq!(head.matches("content-length: 0\r\n").count(), 1, "{head}");
+
+    // An empty file. The answer without an item fails the upload; the request counts.
+    let _ = new_file(&be, "ID!2", "empty.txt", b"").await;
+    let head = heads.recv().await.unwrap();
+    assert!(
+        head.starts_with("put ") && head.contains("/content"),
+        "{head}"
+    );
+    assert_eq!(head.matches("content-length: 0\r\n").count(), 1, "{head}");
+}
+
+/// 411 is a request of ours that was wrong, not an account without a permanent delete:
+/// it stays an error and is not answered with the recycle bin.
+#[tokio::test]
+async fn a_411_is_not_an_account_without_permanent_delete() {
+    let e = env().await;
+    let l = library(&e.mock);
+    let deletes = e.mock.count("DELETE", "/me/drive/items/");
+    e.mock
+        .fault(Some("POST"), "/permanentDelete", 411, "lengthRequired");
+    let r = e.be.delete_permanent(&l.v1m).await;
+    assert!(matches!(r, Err(BErr::Fatal(_))), "{r:?}");
+    assert!(e.be.stat(&l.v1m).await.unwrap().is_some());
+    e.be.delete_permanent(&l.v1m).await.unwrap();
+    assert_eq!(e.mock.count("POST", "permanentDelete"), 2, "asked again");
+    assert_eq!(e.mock.count("DELETE", "/me/drive/items/"), deletes);
 }
 
 #[tokio::test]
