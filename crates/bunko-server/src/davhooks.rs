@@ -146,8 +146,8 @@ impl DavHooks for ServerDavHooks {
     fn forget_ocr_sidecar(&self, rel: &str) {
         Self::log("forget_ocr_sidecar", self.db.forget_ocr_sidecar(rel));
     }
-    fn is_volume_out_of_sight(&self, rel: &str) -> bool {
-        crate::library::owners::is_volume_out_of_sight(&self.db, &self.library, rel)
+    fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
+        crate::library::hidden::are_out_of_sight(&self.db, &self.library, rels)
     }
     fn rename_volume_upload(&self, old: &str, new: &str, out_of_sight: bool) {
         // A MOVE onto a listed volume deletes that one first. A row that the new name has
@@ -177,8 +177,21 @@ impl DavHooks for ServerDavHooks {
             self.db.forget_volume_uuids_under_prefix(p),
         );
     }
+    fn forget_other_spellings(&self, rels: &[String]) {
+        for key in crate::library::hidden::left_of(&self.db, &self.library, rels) {
+            Self::log("forget_volume_upload", self.db.forget_volume_upload(&key));
+            Self::log("forget_volume_uuid", self.db.forget_volume_uuid(&key));
+            self.forget_ocr_sidecars_of_volume(&key);
+        }
+    }
     fn hidden_volumes(&self, rel: &str) -> Option<Vec<String>> {
         crate::library::hidden::hidden_volumes(&self.db, &self.library, rel)
+    }
+    fn is_gone(&self, rel: &str) -> bool {
+        crate::library::hidden::is_gone(&self.db, &self.library, rel)
+    }
+    fn left_by_a_delete(&self, rel: &str, left: &[PathBuf]) -> bool {
+        crate::library::hidden::left_by_a_delete(&self.db, &self.library, rel, left, None)
     }
     fn rename_ocr_sidecars_under_prefix(&self, old: &str, new: &str) {
         Self::log(

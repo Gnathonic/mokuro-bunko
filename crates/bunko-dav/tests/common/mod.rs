@@ -33,6 +33,11 @@ pub struct Recorder {
     pub known: Mutex<Vec<String>>,
     pub library: Mutex<PathBuf>,
     pub silent: std::sync::atomic::AtomicBool,
+    /// Is the place there of what the library does not list? Unset: only when nothing that is
+    /// known is missing.
+    pub there: Mutex<Option<bool>>,
+    /// How long the record of a new series folder's owner takes.
+    pub slow_owner: Mutex<std::time::Duration>,
 }
 
 fn file_name(p: &Path) -> String {
@@ -114,11 +119,33 @@ impl DavHooks for Recorder {
         hidden.retain(|v| !bunko_store::fs::exists(library.join(v)));
         Some(hidden)
     }
+    fn is_gone(&self, rel: &str) -> bool {
+        let there = *self.there.lock();
+        match there {
+            Some(there) => there && bunko_store::fs::read_dir(&*self.library.lock()).is_ok(),
+            None => self.hidden_volumes(rel).is_some_and(|v| v.is_empty()),
+        }
+    }
+    fn left_by_a_delete(&self, rel: &str, left: &[PathBuf]) -> bool {
+        let now = bunko_dav::left_versions(left);
+        let target = format!("/mokuro-reader/{rel}");
+        let is_its = |e: &AuditEvent| {
+            let left = e.details.as_ref().and_then(|details| details.get("left"));
+            let its = |(name, version)| left.is_some_and(|left| left.get(name) == Some(version));
+            e.action == "delete" && e.target_path == target && now.iter().all(its)
+        };
+        now.len() == left.len()
+            && !self.known.lock().iter().any(|v| v == rel)
+            && self.audits.lock().iter().any(is_its)
+    }
     fn forget_ocr_sidecars_under_prefix(&self, p: &str) {
         self.push(format!("forget_ocr_sidecars_under_prefix {p}"));
     }
     fn forget_volume_uuids_under_prefix(&self, p: &str) {
         self.push(format!("forget_volume_uuids_under_prefix {p}"));
+    }
+    fn forget_other_spellings(&self, rels: &[String]) {
+        self.push(format!("forget_other_spellings {}", rels.join(", ")));
     }
     fn rename_ocr_sidecars_under_prefix(&self, o: &str, n: &str) {
         self.push(format!("rename_ocr_sidecars_under_prefix {o} {n}"));
@@ -128,6 +155,8 @@ impl DavHooks for Recorder {
     }
     fn series_folder_created(&self, rel: &str, actor: &str) {
         self.push(format!("series_folder_created {rel} {actor}"));
+        let slow = *self.slow_owner.lock();
+        std::thread::sleep(slow);
     }
     fn series_folder_removed(&self, rel: &str) {
         self.push(format!("series_folder_removed {rel}"));

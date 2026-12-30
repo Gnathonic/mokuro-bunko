@@ -1117,3 +1117,55 @@ fn what_is_gone_from_the_folder_already_is_an_error_once() {
         wait_until("the feed", || !fs::exists(t.abs(rel)));
     }
 }
+
+/// Whether the folder has a file at this moment is read from the folder, not from what is
+/// listed of it: in any letter case and Unicode form, also one that is never listed.
+#[test]
+fn whether_the_folder_has_a_file_is_read_from_the_folder() {
+    let t = T::unwatched(&[("S/v.cbz", b"zip")]);
+    let has = |rels: &[&str]| {
+        let paths: Vec<PathBuf> = rels.iter().map(|rel| t.abs(rel)).collect();
+        fs::has_any(&paths)
+    };
+    assert!(has(&["S"]).unwrap() && has(&["s/V.CBZ"]).unwrap());
+    assert!(!has(&["S/w.cbz", "S/v.cbz/x", "W", "W/w.cbz", "S/\u{304c}.cbz"]).unwrap());
+    // As macOS writes it: the letter and its mark apart.
+    std::fs::write(t.disk("S/\u{304b}\u{3099}.cbz"), b"zip").unwrap();
+    // As Chromium writes: the file is empty, and its bytes come beside it.
+    std::fs::write(t.disk("S/w.cbz"), b"").unwrap();
+    std::fs::write(t.disk("S/w.cbz.crswap"), b"half").unwrap();
+    std::fs::create_dir(t.disk("W")).unwrap();
+    for rel in [
+        "S/\u{304c}.cbz",
+        "S/\u{304c}.CBZ",
+        "S/w.cbz",
+        "S/W.cbz",
+        "w",
+    ] {
+        assert!(has(&[rel]).unwrap(), "{rel}");
+        assert!(has(&["S/none.cbz", rel]).unwrap(), "{rel}");
+    }
+    assert!(!has(&["S/none.cbz", "W/v.cbz"]).unwrap());
+    #[cfg(unix)]
+    {
+        // Links that lead out of the library, or nowhere.
+        let out = t.tmp.path().join("elsewhere");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("l.cbz"), b"zip").unwrap();
+        for (to, link) in [
+            (out.join("l.cbz"), "S/l.cbz"),
+            (out.join("none"), "S/m.cbz"),
+            (out.clone(), "L"),
+        ] {
+            assert!(!has(&[link]).unwrap(), "{link}");
+            std::os::unix::fs::symlink(to, t.disk(link)).unwrap();
+            assert!(has(&[link]).unwrap(), "{link}");
+        }
+        assert!(has(&["L/l.cbz"]).unwrap());
+    }
+    let aside = t.tmp.path().join("aside");
+    set_aside(&t.lib, &aside, false);
+    assert!(has(&["S/v.cbz"]).is_err(), "nobody can say");
+    put_back(&t.lib, &aside);
+    assert!(has(&["S/v.cbz"]).unwrap());
+}

@@ -37,11 +37,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bunko_core::reader_tree;
-use bunko_core::sidecar_names::{ARCHIVE_EXTENSIONS, fold, strip_suffix_folded};
+use bunko_core::sidecar_names::{ARCHIVE_EXTENSIONS, strip_suffix_folded};
 use bunko_db::{Database, fold_series_title_key};
 use tokio_util::sync::CancellationToken;
 
-use super::hidden::{hidden_volumes, volumes_out_of_sight};
+use super::hidden::{as_spelled, hidden_among, out_of_sight_among};
 
 /// What one startup adoption did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -141,11 +141,14 @@ pub fn series_folder_is_live(library: &Path, folder: &str) -> std::io::Result<bo
     Ok(live_series_keys(library)?.contains(&key))
 }
 
-/// A folder of the series `key` other than the names in `except` is listed (`Err`:
-/// the root cannot be listed).
+/// A folder of the series `key` other than the names in `except` is listed, or was renamed in
+/// the storage, not to the first of them, and the record is to follow it yet (`Err`: the root
+/// cannot be listed).
 fn variant_listed(library: &Path, key: &str, except: &[&str]) -> std::io::Result<bool> {
-    Ok(series_folders(library)?
+    let listed = series_folders(library)?;
+    Ok(listed
         .iter()
+        .chain(&bunko_store::moving_in(library, except[0]))
         .any(|n| !except.contains(&n.as_str()) && fold_series_title_key(n) == key))
 }
 
@@ -184,32 +187,18 @@ pub fn folder_created(db: &Database, library: &Path, rel: &str, actor: &str) {
 }
 
 /// Does Bunko have a record of volumes in `folder`'s series that the library does not list
-/// now ([`volumes_out_of_sight`])? A series is one in every spelling. `None`: nobody can say.
-/// Blocking.
+/// now ([`super::hidden::volumes_out_of_sight`])? A series is one in every spelling. `None`:
+/// nobody can say. Blocking.
 pub fn hides_volumes(db: &Database, library: &Path, folder: &str) -> Option<bool> {
     let key = fold_series_title_key(folder);
     for name in known_series(db)? {
         if fold_series_title_key(&name) == key
-            && !volumes_out_of_sight(db, library, &name)?.is_empty()
+            && !out_of_sight_among(db, library, as_spelled(db, &name)?)?.is_empty()
         {
             return Some(true);
         }
     }
     Some(false)
-}
-
-/// Asked before a file is put at `rel`, an archive's name: is it, in any spelling, that of a
-/// volume out of sight? The file is its first uploader's then, or nobody's: no record is made
-/// for the sender. Yes, too, when nobody can say. Blocking.
-pub fn is_volume_out_of_sight(db: &Database, library: &Path, rel: &str) -> bool {
-    let series = |rel: &str| fold(rel.split('/').next().unwrap_or_default());
-    let is_it = |at: &str| {
-        volumes_out_of_sight(db, library, at)
-            .is_none_or(|volumes| volumes.iter().any(|key| fold(key) == fold(rel)))
-    };
-    is_it(rel)
-        || known_series(db)
-            .is_none_or(|all| all.iter().any(|s| series(s) == series(rel) && is_it(s)))
 }
 
 /// Every spelling of a series that Bunko knows volumes in. `None`: nobody can say.
@@ -366,6 +355,11 @@ fn contents_of(library: &Path, folder: &str) -> Contents {
     out
 }
 
+/// Does the library folder `folder` list an archive, in it or below? Blocking.
+pub(super) fn holds_an_archive(library: &Path, folder: &str) -> bool {
+    !contents_of(library, folder).archives.is_empty()
+}
+
 /// Give each series folder that existed before the owner records the one uploader of
 /// its tracked volumes, when no archive in it is untracked (any archive type counts:
 /// only `.cbz` uploads are tracked, so a folder holding another is left shared). A volume
@@ -457,8 +451,9 @@ pub fn adopt_series_folder_owners(db: &Database, library: &Path) -> Option<Folde
         {
             // A former name that only an id is left of (its volume is listed elsewhere) does
             // not count.
-            let hidden = hidden_volumes(db, library, name)?;
-            for volume in volumes_out_of_sight(db, library, name)? {
+            let its = as_spelled(db, name)?;
+            let hidden = hidden_among(db, library, its.clone())?;
+            for volume in out_of_sight_among(db, library, its)? {
                 match uploader_of.get(volume.as_str()) {
                     Some(user) => {
                         uploaders.entry(user.to_ascii_lowercase()).or_insert(*user);

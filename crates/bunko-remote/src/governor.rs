@@ -1392,6 +1392,10 @@ impl<B: Backend> Backend for Governed<B> {
         Ok(node.map(|n| self.shown(n)))
     }
 
+    async fn occupied(&self, pid: &str) -> Result<bool, BErr> {
+        self.gov.run(CallKind::Get, self.inner.occupied(pid)).await
+    }
+
     async fn read(
         &self,
         pid: &str,

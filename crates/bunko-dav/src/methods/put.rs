@@ -306,7 +306,14 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     super::personal_grant_holds(req, kind)?;
     let personal = kind == Some(FileKind::Personal);
 
-    let Some(_guard) = inner.write_locks.try_lock(&dest) else {
+    let guard = match inner.write_locks.try_lock(&dest) {
+        None => {
+            let (inner2, dest2) = (inner.clone(), dest.clone());
+            super::blocking(move || super::write::lock_in_new_series(&inner2, &dest2)).await?
+        }
+        guard => guard,
+    };
+    let Some(_guard) = guard else {
         return Err(write_lock_conflict(
             req,
             audit_target_of(inner, kind, &req.path, &dest),

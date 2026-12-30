@@ -387,10 +387,15 @@ impl ListedWalk {
     }
 
     /// Does the stored path `stored` lead to no listed entry at all (neither one a
-    /// request reaches nor a shadowed one): a row left behind? Unreadable folders decide
-    /// nothing (false).
+    /// request reaches nor a shadowed one): a row left behind? Not one of what was moved in the
+    /// storage and has its records there until they follow. Unreadable folders decide nothing
+    /// (false).
     pub fn leads_nowhere(&self, stored: &str) -> bool {
-        matches!(self.walk(stored), Ok(ListedPath::Missing))
+        matches!(self.walk(stored), Ok(ListedPath::Missing)) && {
+            let moving = bunko_store::moving(&self.root);
+            let stored = self.root.join(stored);
+            !stored.ancestors().any(|p| moving.contains_key(p))
+        }
     }
 }
 

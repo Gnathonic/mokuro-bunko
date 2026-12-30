@@ -373,6 +373,14 @@ pub trait Backend: Send + Sync + 'static {
     /// provider's own feed names it as it is.
     fn removed(&self, _pid: &str) {}
     fn stat(&self, pid: &str) -> impl Future<Output = Result<Option<RNode>, BErr>> + Send;
+    /// Where the ids are paths: is anything at `pid`, also what no listing gives (a link, a file
+    /// that is still being written)? By default only what [`Backend::stat`] finds.
+    fn occupied(&self, pid: &str) -> impl Future<Output = Result<bool, BErr>> + Send {
+        async move {
+            let there = self.stat(pid).await?;
+            Ok(there.is_some_and(|n| crate::names::answers_for(&n.pid, pid)))
+        }
+    }
     fn read(
         &self,
         pid: &str,

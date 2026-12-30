@@ -212,6 +212,37 @@ impl ServerCloudHooks {
             self.dav.forget_ocr_sidecar(rel);
         }
     }
+
+    /// What is deleted at `path` (library rel `rel`) goes with all that is recorded of it by
+    /// that name.
+    fn one_removed(&self, path: &Path, rel: &str, is_dir: bool) {
+        tracing::info!("[STORAGE] Deleted in the cloud: {}", path.display());
+        if is_dir {
+            // bunko-dav `delete_resource` (folder).
+            crate::library::owners::folder_removed(&self.db, &self.root, rel);
+            self.dav.forget_volume_uploads_under_prefix(rel);
+            self.dav.forget_ocr_sidecars_under_prefix(rel);
+            self.dav.forget_volume_uuids_under_prefix(rel);
+            self.overlays_of_removed(path, rel, true);
+            self.dav.archives_removed(&[path.to_path_buf()]);
+        } else if is_cbz(path) {
+            // A case merge trashes a byte-identical loser archive: its volume lives on
+            // under the other spelling, and so do the corrections of it.
+            self.overlays_of_removed(path, rel, false);
+            // bunko-dav `delete_file` (archive).
+            self.dav.forget_volume_upload(rel);
+            self.dav.forget_volume_uuid(rel);
+            self.dav.forget_ocr_sidecars_of_volume(rel);
+            self.forget_nocover(path);
+            self.dav.archives_removed(&[path.to_path_buf()]);
+        } else if is_sidecar(path) {
+            // The file is gone from the index by now, so its volume id cannot be read
+            // back (`primary_sidecar_leaving` needs the bytes); the reader's replacement
+            // carries the same `volume_uuid`.
+            self.dav.forget_ocr_sidecar(rel);
+        }
+        self.dav.library_changed(&[path.to_path_buf()]);
+    }
 }
 
 impl CloudHooks for ServerCloudHooks {
@@ -363,35 +394,19 @@ impl CloudHooks for ServerCloudHooks {
     }
 
     fn removed(&self, path: &Path, is_dir: bool) {
-        tracing::info!("[STORAGE] Deleted in the cloud: {}", path.display());
-        let Some(rel) = self.rel(path) else {
-            return;
-        };
-        if is_dir {
-            // bunko-dav `delete_resource` (folder).
-            crate::library::owners::folder_removed(&self.db, &self.root, &rel);
-            self.dav.forget_volume_uploads_under_prefix(&rel);
-            self.dav.forget_ocr_sidecars_under_prefix(&rel);
-            self.dav.forget_volume_uuids_under_prefix(&rel);
-            self.overlays_of_removed(path, &rel, true);
-            self.dav.archives_removed(&[path.to_path_buf()]);
-        } else if is_cbz(path) {
-            // A case merge trashes a byte-identical loser archive: its volume lives on
-            // under the other spelling, and so do the corrections of it.
-            self.overlays_of_removed(path, &rel, false);
-            // bunko-dav `delete_file` (archive).
-            self.dav.forget_volume_upload(&rel);
-            self.dav.forget_volume_uuid(&rel);
-            self.dav.forget_ocr_sidecars_of_volume(&rel);
-            self.forget_nocover(path);
-            self.dav.archives_removed(&[path.to_path_buf()]);
-        } else if is_sidecar(path) {
-            // The file is gone from the index by now, so its volume id cannot be read
-            // back (`primary_sidecar_leaving` needs the bytes); the reader's replacement
-            // carries the same `volume_uuid`.
-            self.dav.forget_ocr_sidecar(&rel);
+        self.all_removed(&[(path.to_path_buf(), is_dir)]);
+    }
+
+    fn all_removed(&self, gone: &[(PathBuf, bool)]) {
+        let volumes = gone.iter().filter_map(|(path, is_dir)| {
+            let rel = self.rel(path)?;
+            self.one_removed(path, &rel, *is_dir);
+            (*is_dir || is_cbz(path)).then_some(rel)
+        });
+        let volumes: Vec<String> = volumes.collect();
+        if !volumes.is_empty() {
+            self.dav.forget_other_spellings(&volumes);
         }
-        self.dav.library_changed(&[path.to_path_buf()]);
     }
 
     /// The records stay: they are forgotten when somebody deletes it through Bunko.

@@ -10,7 +10,7 @@
 use crate::database::Database;
 use crate::error::Result;
 use crate::pyfmt::{self, truthy};
-use crate::uploads::{layer_sidecar_volume_path, normalize_volume_key, slash_prefix_upper};
+use crate::uploads::{normalize_volume_key, sidecar_volumes, slash_prefix_upper};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
@@ -78,18 +78,43 @@ fn forget_entries(conn: &Connection, head: &str, upper: &str) -> rusqlite::Resul
         .execute([head, upper])
 }
 
+/// [`Database::known_series`]: the first key of all tables, then each time the first one after
+/// that key's folder. `0` is the character after `/`. An empty blob, which sorts after every
+/// text, stands for "no more".
+fn known_series_sql() -> String {
+    let first = |from: &str| {
+        let tables = [
+            "volume_uploads",
+            "volume_identities",
+            "ocr_sidecars",
+            "series_entry_cache",
+        ];
+        let first = tables
+            .map(|table| format!("ifnull((SELECT min(volume_key) FROM {table} {from}), x'')"));
+        format!("min({})", first.join(", "))
+    };
+    let next = first(
+        "WHERE volume_key >= CASE instr(at, '/') WHEN 0 THEN at || char(0) \
+         ELSE substr(at, 1, instr(at, '/') - 1) || '0' END",
+    );
+    format!(
+        "WITH RECURSIVE keys(at) AS (SELECT {} \
+         UNION ALL SELECT {next} FROM keys WHERE at != x'') \
+         SELECT substr(at, 1, instr(at, '/') - 1) FROM keys WHERE instr(at, '/') > 1",
+        first("")
+    )
+}
+
 impl Database {
     /// The volumes at or below `rel` (an archive, its sidecar, or a folder) that any table
-    /// knows, each with its id.
+    /// knows, each with its id. A sidecar can belong to two ([`sidecar_volumes`]).
     pub fn known_volumes(&self, rel: &str) -> Result<Vec<(String, Option<String>)>> {
         const AT_OR_BELOW: &str =
-            "WHERE volume_key IN (?1, ?2) OR (volume_key >= ?3 AND volume_key < ?4)";
+            "WHERE volume_key IN (?1, ?2, ?3) OR (volume_key >= ?4 AND volume_key < ?5)";
         let Some((head, _)) = head(rel) else {
             return Ok(Vec::new());
         };
-        let at = layer_sidecar_volume_path(rel.trim_matches('/'))
-            .or_else(|| normalize_volume_key(rel))
-            .unwrap_or_default();
+        let [layer_of, at] = sidecar_volumes(rel).map(Option::unwrap_or_default);
         let upper = slash_prefix_upper(&head);
         self.read(|conn| {
             Ok(conn
@@ -102,7 +127,7 @@ impl Database {
                      LEFT JOIN volume_identities AS i ON i.volume_key = k.volume_key \
                      ORDER BY k.volume_key"
                 ))?
-                .query_map([&at, &compiled_key(&at), &head, &upper], |r| {
+                .query_map([&layer_of, &at, &compiled_key(&at), &head, &upper], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?)
@@ -110,20 +135,15 @@ impl Database {
     }
 
     /// The top-level folder of every volume that [`Self::known_volumes`] knows, each spelling
-    /// once.
+    /// once, by code point. One index lookup per folder and table, however many volumes it has.
     pub fn known_series(&self) -> Result<Vec<String>> {
-        const SERIES: &str = "SELECT substr(volume_key, 1, instr(volume_key, '/') - 1)";
-        const INSIDE: &str = "WHERE instr(volume_key, '/') > 1";
         self.read(|conn| {
-            Ok(conn
-                .prepare_cached(&format!(
-                    "{SERIES} FROM volume_uploads {INSIDE} \
-                     UNION {SERIES} FROM volume_identities {INSIDE} \
-                     UNION {SERIES} FROM ocr_sidecars {INSIDE} \
-                     UNION {SERIES} FROM series_entry_cache {INSIDE}"
-                ))?
+            let mut names = conn
+                .prepare_cached(&known_series_sql())?
                 .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            names.sort();
+            Ok(names)
         })
     }
 
@@ -473,6 +493,90 @@ mod tests {
             ]
         );
         assert_eq!(db.volumes_with_uuid("u9").unwrap(), [""; 0]);
+    }
+
+    /// `V.digital.mokuro` is a layer of `V.cbz` or the text of `V.digital.cbz`: it is known by
+    /// either. An archive or a cover is of one volume only.
+    #[test]
+    fn a_sidecar_with_a_dotted_name_is_known_by_both_volumes() {
+        let (_dir, db) = temp_db();
+        let known = |rel: &str| keys(db.known_volumes(rel).unwrap());
+        let (short, long) = ("S/V.cbz", "S/V.digital.cbz");
+        db.record_volume_upload(long, "alice").unwrap();
+        assert_eq!(known("S/V.digital.mokuro"), [long]);
+        entry(&db, short, None);
+        for name in ["mokuro", "mokuro.gz", "MOKURO"] {
+            assert_eq!(known(&format!("S/V.digital.{name}")), [short, long]);
+        }
+        for name in ["cbz", "webp"] {
+            assert_eq!(known(&format!("S/V.digital.{name}")), [long]);
+        }
+        for name in ["cbz", "mokuro", "hayai.mokuro"] {
+            assert_eq!(known(&format!("S/V.{name}")), [short]);
+        }
+    }
+
+    /// Every folder once, whichever tables know it and whatever sorts around it: files beside
+    /// the series, names that begin alike, and keys that are no volume in a series.
+    #[test]
+    fn known_series_are_each_folder_once() {
+        let (_dir, db) = temp_db();
+        assert_eq!(db.known_series().unwrap(), [""; 0]);
+        let mut all = Vec::new();
+        for (n, series) in [
+            "S",
+            "S 2",
+            "S.cbz",
+            "S0",
+            "S!",
+            "s",
+            "\u{304c}",
+            "\u{10ffff}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            all.push(series.to_string());
+            for v in ["1", "sub/2", "\u{10ffff}"] {
+                let key = format!("{series}/{v}.cbz");
+                match n % 4 {
+                    0 => db.record_volume_upload(&key, "alice").unwrap(),
+                    1 => db.remember_volume_uuid(&key, "u").unwrap(),
+                    2 => ocr_row(&db, &format!("{series}/{v}.mokuro"), &key),
+                    _ => entry(&db, &key, None),
+                }
+                entry(&db, &key, None);
+            }
+        }
+        for loose in [
+            "S.cbz",
+            "S.cbz2.cbz",
+            "a.cbz",
+            "\u{10ffff}.cbz",
+            "",
+            "/x.cbz",
+        ] {
+            entry(&db, loose, None);
+        }
+        all.sort();
+        assert_eq!(db.known_series().unwrap(), all);
+
+        // Never a pass over a table.
+        let plan: Vec<String> = db
+            .read(|conn| {
+                Ok(conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {}", known_series_sql()))?
+                    .query_map([], |r| r.get(3))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let tables = ["volume_", "ocr_sidecars", "series_entry_cache"];
+        let reads = |line: &&String| tables.iter().any(|table| line.contains(table));
+        assert_eq!(plan.iter().filter(reads).count(), 8, "{plan:#?}");
+        assert!(
+            !plan.iter().filter(reads).any(|l| l.contains("SCAN")),
+            "{plan:#?}"
+        );
     }
 
     /// Nothing is left of a volume that goes or moves, also when it never had an id.

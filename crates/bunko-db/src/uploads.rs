@@ -54,6 +54,17 @@ pub fn layer_sidecar_volume_path(path: &str) -> Option<String> {
     Some(format!("{stem}.cbz"))
 }
 
+/// The archives that the file `path` can belong to: as an OCR layer
+/// ([`layer_sidecar_volume_path`]), and as the archive itself, its text or its cover
+/// ([`normalize_volume_key`]). `S/Vol 1.digital.mokuro` is a layer of `S/Vol 1.cbz` or the text
+/// of `S/Vol 1.digital.cbz`: only a listing could tell.
+pub fn sidecar_volumes(path: &str) -> [Option<String>; 2] {
+    [
+        layer_sidecar_volume_path(path.trim_matches('/')),
+        normalize_volume_key(path),
+    ]
+}
+
 /// The series-identity key: [`bunko_core::names::series_key`], the one filename fold
 /// (fold v2), trimmed, each whitespace run one space. A function of the fold, so never
 /// finer than it: `Straße/` and `STRASSE/`, `Dr Stone/` and `dr  stone/` are one series,

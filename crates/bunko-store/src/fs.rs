@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub use crate::file::{DirEntry, File, OpenOptions, ReadDir};
 use crate::meta::Meta;
-use crate::mount::{has_remote, route, same_store, store_for};
+use crate::mount::{has_remote, is_remote, route, same_store, store_for};
 use crate::store::{FoldedChild, Published, WriteIntent, crosses_devices};
 
 pub fn metadata(p: impl AsRef<Path>) -> io::Result<Meta> {
@@ -218,6 +218,67 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Was the file or folder `p` removed, and is it only listed still? A network share lists it until
+/// nobody has it open any more, and nobody can open it then. `false`: it is not listed, there is
+/// one, or nobody can say. Never in a connected storage, which lists what Bunko knows of it.
+pub fn is_going(p: &Path) -> bool {
+    let not_found = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    let listed = |dir| read_dir(dir).is_ok_and(|mut l| l.any(|e| e.is_ok_and(|e| e.path() == p)));
+    // Opened after it was listed: whatever has come to that name by then is there.
+    !is_remote(p)
+        && p.parent().is_some_and(listed)
+        && match symlink_metadata(p) {
+            // Its folder still knows this much. To open a pipe can wait without end.
+            Ok(m) if m.is_file() || m.is_dir() => {
+                open(p).is_err_and(not_found) || is_delete_pending(p)
+            }
+            answer => answer.is_err_and(not_found),
+        }
+}
+
+/// Windows says "access denied" of such a file, as of a folder and of a file that Bunko may not
+/// open. The status behind that error tells them apart.
+#[cfg(windows)]
+fn is_delete_pending(p: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        safe fn RtlGetLastNtStatus() -> i32;
+    }
+    const STATUS_DELETE_PENDING: i32 = 0xC000_0056_u32 as i32;
+    let opened = std::fs::OpenOptions::new().access_mode(0).open(p);
+    opened.is_err() && RtlGetLastNtStatus() == STATUS_DELETE_PENDING
+}
+
+#[cfg(not(windows))]
+fn is_delete_pending(_: &Path) -> bool {
+    false
+}
+
+/// Is the folder `dir` a disk of its own, mounted there? `None`: this system does not tell.
+pub fn is_mounted(dir: &Path) -> Option<bool> {
+    let (its, around) = (symlink_metadata(dir).ok()?, dir.parent()?);
+    if !its.is_dir() || its.dev()? != metadata(around).ok()?.dev()? {
+        return Some(its.is_dir());
+    }
+    Some(mount_id(dir)? != mount_id(around)?)
+}
+
+/// A folder of the same disk can be mounted, too: the device does not show that.
+#[cfg(target_os = "linux")]
+fn mount_id(dir: &Path) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(dir).ok()?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd())).ok()?;
+    let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
+    id.map(str::to_string)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_id(_: &Path) -> Option<String> {
+    None
+}
+
 /// The prefix of the temporary name a case-only rename passes through.
 pub const CASE_RENAME_PREFIX: &str = ".bunko-case-";
 
@@ -348,6 +409,16 @@ pub fn still_there(p: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// [`LibraryStore::has_any`] of the store holding `paths`, all of one library (unmounted: no).
+///
+/// [`LibraryStore::has_any`]: crate::LibraryStore::has_any
+pub fn has_any(paths: &[PathBuf]) -> io::Result<bool> {
+    match paths.first().and_then(|p| store_for(p)) {
+        Some(s) => s.has_any(paths),
+        None => Ok(false),
+    }
+}
+
 /// [`LibraryStore::room_for`] of the store holding `p` (unmounted: `Ok`).
 ///
 /// [`LibraryStore::room_for`]: crate::LibraryStore::room_for
@@ -374,5 +445,90 @@ pub fn publish(
     match store_for(dest) {
         Some(s) => s.publish(staged, dest, w),
         None => std::fs::rename(staged, dest).map(|_| Published::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_file_that_nobody_can_open_and_its_folder_lists_is_going() {
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("V.cbz");
+        assert!(!is_going(&v), "it was never there");
+        std::fs::write(&v, b"x").unwrap();
+        assert!(!is_going(&v), "it can be opened");
+        #[cfg(unix)]
+        {
+            let link = d.path().join("W.cbz");
+            std::os::unix::fs::symlink(d.path().join("nothing"), &link).unwrap();
+            assert!(!is_going(&link), "a link to nothing is a file of its own");
+        }
+        assert!(!is_going(d.path()), "a folder");
+    }
+
+    /// To open a pipe that nobody writes to would wait without end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_there_and_never_opened() {
+        let d = tempfile::tempdir().unwrap();
+        let pipe = d.path().join("V.mokuro");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send(is_going(&pipe)));
+        let answer = answered.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(answer, Ok(false));
+    }
+
+    /// As a network share answers while somebody reads a file that was removed.
+    #[cfg(windows)]
+    #[test]
+    fn what_goes_when_nobody_has_it_open_is_going() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const DELETE: u32 = 0x0001_0000;
+        let d = tempfile::tempdir().unwrap();
+        let (v, z) = (d.path().join("V.cbz"), d.path().join("Z"));
+        std::fs::write(&v, b"x").unwrap();
+        std::fs::create_dir(&z).unwrap();
+        for p in [&v, &z] {
+            let open = |access, flags| {
+                let mut options = std::fs::OpenOptions::new();
+                let options = options.access_mode(access);
+                let flags = flags | FILE_FLAG_BACKUP_SEMANTICS;
+                options.custom_flags(flags).open(p).unwrap()
+            };
+            let reader = open(1, 0);
+            assert!(!is_going(p), "{p:?}");
+            drop(open(DELETE, FILE_FLAG_DELETE_ON_CLOSE));
+            assert!(is_going(p), "{p:?}");
+            drop(reader);
+            assert!(!is_going(p) && !p.exists(), "{p:?}");
+        }
+        // One that is there and that nobody else may open.
+        std::fs::write(&v, b"x").unwrap();
+        let _alone = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&v)
+            .unwrap();
+        assert!(File::open(&v).is_err() && !is_going(&v));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_with_a_disk_of_its_own_is_mounted() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("a")).unwrap();
+        let link = d.path().join("proc");
+        std::os::unix::fs::symlink("/proc", &link).unwrap();
+        assert_eq!(is_mounted(Path::new("/proc")), Some(true));
+        assert_eq!(is_mounted(Path::new("/proc/self/task")), Some(false));
+        assert_eq!(is_mounted(&d.path().join("a")), Some(false));
+        assert_eq!(is_mounted(&link), Some(false), "a link to one");
+        assert_eq!(is_mounted(&d.path().join("b")), None, "nothing");
     }
 }

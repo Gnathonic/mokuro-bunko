@@ -630,6 +630,158 @@ async fn a_delete_without_the_library_folder_is_a_503() {
     }
 }
 
+/// What somebody removed from the library folder counts as deleted once Bunko has looked
+/// there again, and until then its delete is an error. Nothing of it is forgotten. While the
+/// folder is away, nobody can say what was removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_removed_from_the_folder_counts_as_deleted() {
+    let (dir, base, folder) = dirs();
+    for n in 1..=4 {
+        std::fs::create_dir_all(folder.join("Other")).unwrap();
+        std::fs::write(folder.join(format!("Other/Vol {n}.cbz")), cbz(1)).unwrap();
+    }
+    let known = ["Series/Vol 1.cbz", "Series/Vol 2.cbz", "Other/Vol 1.cbz"];
+    let mut c = config(base.clone(), &folder);
+    c.server.serve_readers = true;
+    let server = Server::start_with(c, leased, |s| {
+        let active = bunko_db::UserStatus::Active;
+        s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
+            .unwrap();
+        for volume in known {
+            s.db.record_volume_upload(volume, "admin").unwrap();
+        }
+    })
+    .await;
+    eventually("every cover", Duration::from_secs(60), || {
+        let covers = |series: &str| {
+            let names = names(&folder.join(series));
+            names.iter().filter(|n| n.ends_with(".webp")).count()
+        };
+        covers("Series") == 2 && covers("Other") == 4
+    })
+    .await;
+    idle(&server.store()).await;
+    let edits = base.join("users/other/edits/Series");
+    std::fs::create_dir_all(&edits).unwrap();
+    for n in 1..=2 {
+        std::fs::write(edits.join(format!("Vol {n}.edit.mokuro")), b"{}").unwrap();
+    }
+    let db = &server.services.db;
+    let remembers = |what: &str| {
+        assert_eq!(db.volume_uploads_by("admin").unwrap().len(), 3, "{what}");
+        assert_eq!(names(&edits).len(), 2, "{what}");
+    };
+    // Bunko can still write into the series what it had begun: that is removed as well.
+    let deleted = async |path: &str, remove: &dyn Fn()| {
+        let until = Instant::now() + Duration::from_secs(120);
+        let mut yeses = 0;
+        while yeses < 2 {
+            remove();
+            let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+            remembers(path);
+            if status == 204 {
+                yeses += 1;
+                continue;
+            }
+            assert!(status >= 400 && status != 404, "{path}: {status} {page}");
+            assert!(Instant::now() < until, "{path}: {status} {page}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    let (volume, series) = (
+        "/mokuro-reader/Series/Vol%201.cbz",
+        "/mokuro-reader/Series/",
+    );
+    deleted(volume, &|| {
+        for suffix in ["cbz", "mokuro", "webp"] {
+            let _ = std::fs::remove_file(folder.join(format!("Series/Vol 1.{suffix}")));
+        }
+    })
+    .await;
+    assert!(folder.join("Series/Vol 2.cbz").exists());
+    deleted(series, &|| {
+        let _ = std::fs::remove_dir_all(folder.join("Series"));
+    })
+    .await;
+
+    // Windows does not rename a folder that is being watched.
+    if cfg!(not(windows)) {
+        std::fs::rename(&folder, dir.path().join("Away")).unwrap();
+        eventually("the folder to be missed", Duration::from_secs(60), || {
+            use bunko_remote::EngineState::{Offline, Suspect};
+            server.store().feed().poll_now();
+            matches!(server.store().feed().state(), Offline | Suspect { .. })
+        })
+        .await;
+        // The rest is listed still, as Bunko saw it last.
+        for path in [volume, series] {
+            let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+            assert_eq!(status, 503, "{path}: {page}");
+            remembers(path);
+        }
+    }
+    server.stop().await;
+}
+
+/// A volume that was put back into the library folder and that Bunko does not list yet: it is
+/// deleted only when it is not there afterwards, whenever the client asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_put_back_into_the_folder_is_not_deleted_yet() {
+    let (dir, base, folder) = dirs();
+    std::fs::create_dir_all(folder.join("Other")).unwrap();
+    std::fs::write(folder.join("Other/Vol 1.cbz"), cbz(1)).unwrap();
+    let mut c = config(base.clone(), &folder);
+    c.server.serve_readers = true;
+    let server = Server::start_with(c, leased, |s| {
+        let active = bunko_db::UserStatus::Active;
+        s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
+            .unwrap();
+        for volume in ["Series/Vol 1.cbz", "Other/Vol 1.cbz"] {
+            s.db.record_volume_upload(volume, "admin").unwrap();
+        }
+    })
+    .await;
+    idle(&server.store()).await;
+    let volume = "/mokuro-reader/Series/Vol%201.cbz";
+    let on_disk = folder.join("Series/Vol 1.cbz");
+    let aside = dir.path().join("aside.cbz");
+    let mut refused = 0;
+    for round in 0..3 {
+        eventually("the volume", Duration::from_secs(60), || {
+            use bunko_store::LibraryStore;
+            bunko_store::fs::exists(server.store().root().join("Series/Vol 1.cbz"))
+        })
+        .await;
+        std::fs::rename(&on_disk, &aside).unwrap();
+        // Until the delete counts, so that the library lists it no more.
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (status, _, page) = server.ask_as("admin", "DELETE", volume, b"").await;
+            if status == 204 {
+                break;
+            }
+            assert!(Instant::now() < until, "round {round}: {status} {page}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        std::fs::rename(&aside, &on_disk).unwrap();
+        let (status, _, page) = server.ask_as("admin", "DELETE", volume, b"").await;
+        assert_eq!(
+            on_disk.exists(),
+            status != 204,
+            "round {round}: {status} {page}"
+        );
+        if status == 204 {
+            std::fs::write(&on_disk, cbz(1)).unwrap();
+        } else {
+            assert_eq!(status, 503, "round {round}: {page}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "it was listed at once each time");
+    server.stop().await;
+}
+
 /// A volume that the library folder does not show stays its uploader's when another account
 /// sends a file under its name in another letter case: that account deletes and replaces neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

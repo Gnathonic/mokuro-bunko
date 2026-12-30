@@ -2237,6 +2237,19 @@ impl Backend for FolderBackend {
         .await
     }
 
+    /// By the names in its folder, in any spelling.
+    async fn occupied(&self, pid: &str) -> Result<bool, BErr> {
+        let pid = pid.to_string();
+        self.run(OP_LIMIT, move |i| {
+            let (dir, name) = split_pid(&pid);
+            let names = i.dir_names(&i.exact_dir(dir)?, true);
+            let names = names.map_err(|e| io_err(&e, Act::Read, dir))?;
+            let is_it = |n: &OsString| shown_name(n).is_some_and(|n| fold(&n) == fold(name));
+            Ok(names.iter().any(is_it))
+        })
+        .await
+    }
+
     async fn read(
         &self,
         pid: &str,

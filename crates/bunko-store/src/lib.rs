@@ -20,7 +20,9 @@ pub use file::{DirEntry, File, OpenOptions, ReadDir, RemoteEntry, RemoteFile};
 pub use latency::{interactive, is_interactive};
 pub use local::LocalStore;
 pub use meta::{FileType, Meta, RemoteMeta, Version};
-pub use mount::{MountGuard, look_again, mount, note_activity, same_store, store_for};
+pub use mount::{
+    MountGuard, look_again, mount, moving, moving_in, note_activity, same_store, store_for,
+};
 pub use store::{
     Activity, Blocked, Capacity, Caps, Classifier, Durability, ErrorClass, FoldedChild, Health,
     LEASE_CLAIMING, LibraryStore, LocalDiskFull, LocalPath, Mode, OpId, Origin, Published,

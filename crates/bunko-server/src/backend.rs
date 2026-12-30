@@ -1,10 +1,10 @@
 //! `AuthBackend` on top of `bunko_db::Database` and the storage layout.
 
 use crate::auth::{AuthBackend, AuthUser, OwnerUnknown, paths};
-use crate::library::owners;
+use crate::library::{hidden, owners};
 use bunko_core::StorageLayout;
 use bunko_core::reader_tree::{self, Caller};
-use bunko_core::sidecar_names;
+use bunko_core::sidecar_names::{self, Suffix};
 use bunko_db::Database;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -237,6 +237,32 @@ impl AuthBackend for DbAuthBackend {
             warn!("volume owner lookup failed: {e}");
             OwnerUnknown
         })
+    }
+
+    /// By the audit log: nothing else is left of such a volume.
+    fn deleted_by(&self, virtual_path: &str, user: &str, left: &[String]) -> bool {
+        let library = self.layout.library();
+        if !left.is_empty() {
+            let left: Vec<PathBuf> = left.iter().map(|rel| library.join(rel)).collect();
+            return paths::library_rel(virtual_path).is_some_and(|rel| {
+                hidden::left_by_a_delete(&self.db, &library, &rel, &left, Some(user))
+            });
+        }
+        let volume = |path: &str| {
+            let suffixes = [Suffix::Cbz, Suffix::MokuroGz, Suffix::Mokuro, Suffix::Webp];
+            let stem = |s: Suffix| sidecar_names::strip_suffix_folded(path, s.as_str());
+            suffixes.into_iter().find_map(stem).map(sidecar_names::fold)
+        };
+        // Somebody else's volume of that name can be away: whatever its spelling and its id.
+        let known = |rel: String| hidden::volumes_out_of_sight(&self.db, &library, &rel);
+        let asked = volume(virtual_path);
+        let events = self.db.list_audit_events(200, Some(user));
+        asked.is_some()
+            && paths::library_rel(virtual_path).and_then(known) == Some(Vec::new())
+            && events
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.action == "delete" && e.target_path.as_deref().and_then(volume) == asked)
     }
 
     /// A listed folder, reached as spelled ([`listed_as_spelled`]), never a path opened
@@ -833,6 +859,7 @@ mod tests {
         bunko_store::fs::remove_file(library.join("Kingdom/V.cbz")).unwrap();
         hooks.forget_volume_upload("Kingdom/V.cbz");
         hooks.forget_volume_uploads_under_prefix("Kingdom");
+        hooks.forget_other_spellings(&["Kingdom/V.cbz".into(), "Kingdom".into()]);
         assert_eq!(
             db.get_volume_owner_exact("kingdom/V.cbz")
                 .unwrap()

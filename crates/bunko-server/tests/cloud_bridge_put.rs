@@ -1015,9 +1015,11 @@ async fn a_new_name_bunko_would_show_another_way_is_400() {
         let r = server.put(&below, &cbz(1, 3), &[]).await;
         let status = if no_path { 400 } else { 409 };
         assert_eq!(r.status, status, "PUT below {name:?}: {}", r.text());
-        for method in ["GET", "DELETE"] {
+        // The library is there, and shows no such volume: it is gone.
+        let gone = if other_drive { 404 } else { 204 };
+        for (method, status) in [("GET", 404), ("DELETE", gone)] {
             let r = server.dav(method, &file, &[], None).await;
-            let status = if no_path { 400 } else { 404 };
+            let status = if no_path { 400 } else { status };
             assert_eq!(r.status, status, "{method} {name:?}: {}", r.text());
         }
     }
@@ -1250,6 +1252,131 @@ async fn a_delete_the_storage_breaks_off_is_finished_by_the_next() {
             assert!(cloud(&fake, &format!("Series/{file}")).is_none(), "{name}");
         }
         assert_eq!(delete().await.status, 404, "{name}: a third time");
+        server.stop().await;
+    }
+}
+
+/// The storage lets the archive go and not the correction beside it: an error each time, until
+/// a DELETE of the volume or the series, or a COPY that replaces the volume, takes the rest.
+/// The records of the volume go with its archive, and nothing of it is listed after a yes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_the_storage_keeps_is_an_error_until_it_goes() {
+    let (volume, series) = (
+        "/mokuro-reader/Series/Vol%201.cbz",
+        "/mokuro-reader/Series/",
+    );
+    let other = "/mokuro-reader/Series/Vol%200.cbz";
+    let correction = "Series/Vol 1.curated.mokuro";
+    for (name, mk) in every_kind() {
+        for (beside, next) in [
+            (true, "DELETE"),
+            (false, "DELETE"),
+            (false, "DELETE of the series"),
+            (true, "COPY"),
+        ] {
+            let what = format!("{name}, another volume: {beside}, {next}");
+            let fake = fake_library(mk());
+            fake.reader_put(&format!("{ROOT}/{correction}"), &mokuro("Vol 1", 2, "mine"));
+            if beside {
+                fake.reader_put(&format!("{ROOT}/Series/Vol 0.cbz"), &cbz(2, 5));
+            }
+            let server = Server::start(&fake, no_lease).await;
+            eventually("Bunko's cover", Duration::from_secs(30), || {
+                cloud(&fake, "Series/Vol 1.webp").is_some()
+                    && (!beside || cloud(&fake, "Series/Vol 0.webp").is_some())
+            })
+            .await;
+            server.idle().await;
+            let known = Known::note(&server);
+            let delete = |path: &'static str| server.dav("DELETE", path, &[], None);
+            let look = || server.dav("PROPFIND", series, &[("depth", "1")], None);
+
+            fake.refuse_writes_in(&[&format!("{ROOT}/{correction}")]);
+            for _ in 0..2 {
+                let r = delete(volume).await;
+                assert!(r.status >= 400, "{what}: {} {}", r.status, r.text());
+                assert!(cloud(&fake, "Series/Vol 1.cbz").is_none(), "{what}");
+                assert!(cloud(&fake, correction).is_some(), "{what}");
+                assert_eq!(known.left(&server), [false; 3], "{what}");
+            }
+            assert!(look().await.text().contains("Vol%201.curated"), "{what}");
+            // What Mokuro Reader asks for after the archive.
+            for path in [
+                "/mokuro-reader/Series/Vol%201.mokuro",
+                "/mokuro-reader/Series/Vol%201.webp",
+            ] {
+                let r = delete(path).await;
+                assert_eq!(r.status, 204, "{what}, {path}: {}", r.text());
+            }
+
+            fake.refuse_writes_in(&[]);
+            let (r, code) = match next {
+                "DELETE" => (delete(volume).await, 204),
+                "COPY" => {
+                    let to = format!("{}{volume}", server.url);
+                    let to = [("destination", to.as_str())];
+                    (server.dav("COPY", other, &to, None).await, 201)
+                }
+                _ => (delete(series).await, 204),
+            };
+            assert_eq!(r.status, code, "{what}: {}", r.text());
+            assert!(cloud(&fake, correction).is_none(), "{what}");
+            if beside {
+                assert!(!look().await.text().contains("Vol%201.curated"), "{what}");
+                for path in [volume, series] {
+                    let r = delete(path).await;
+                    assert_eq!(r.status, 204, "{what}, {path}: {}", r.text());
+                }
+                assert!(cloud(&fake, "Series/Vol 0.cbz").is_none(), "{what}");
+            }
+            server.stop().await;
+        }
+    }
+}
+
+/// Somebody removed the archive in the storage itself, and the correction is there: the DELETE
+/// of the volume takes it, and Bunko keeps what it knew before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_left_of_a_volume_in_a_storage_goes_when_it_is_deleted() {
+    let volume = "/mokuro-reader/Series/Vol%201.cbz";
+    let correction = "Series/Vol 1.curated.mokuro";
+    for (at, (name, mk)) in every_kind().into_iter().enumerate() {
+        let fake = fake_library(mk());
+        fake.reader_put(&format!("{ROOT}/{correction}"), &mokuro("Vol 1", 2, "mine"));
+        fake.reader_put(&format!("{ROOT}/Series/Vol 0.cbz"), &cbz(2, 5));
+        let server = Server::start(&fake, quick_feed).await;
+        eventually("Bunko's cover", Duration::from_secs(30), || {
+            cloud(&fake, "Series/Vol 1.webp").is_some()
+        })
+        .await;
+        server.idle().await;
+        let known = Known::note(&server);
+        fake.reader_delete(&format!("{ROOT}/Series/Vol 1.cbz"));
+        // Where a file has an id of its own, its delete is known.
+        let left = [at >= 3; 3];
+        let root = server.services.core.layout.library();
+        eventually("the feed", Duration::from_secs(30), || {
+            !bunko_store::fs::exists(root.join("Series/Vol 1.cbz")) && known.left(&server) == left
+        })
+        .await;
+        assert!(cloud(&fake, correction).is_some(), "{name}");
+        for _ in 0..2 {
+            // Bunko can be taking its cover away at this moment: that is an error once.
+            let until = Instant::now() + Duration::from_secs(30);
+            let r = loop {
+                let r = server.dav("DELETE", volume, &[], None).await;
+                if r.status != 503 || Instant::now() > until {
+                    break r;
+                }
+                assert_eq!(known.left(&server), left, "{name}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            assert_eq!(r.status, 204, "{name}: {}", r.text());
+            assert!(cloud(&fake, correction).is_none(), "{name}");
+            assert!(cloud(&fake, "Series/Vol 1.webp").is_none(), "{name}");
+            assert_eq!(known.left(&server), left, "{name}");
+        }
+        assert!(cloud(&fake, "Series/Vol 0.cbz").is_some(), "{name}");
         server.stop().await;
     }
 }

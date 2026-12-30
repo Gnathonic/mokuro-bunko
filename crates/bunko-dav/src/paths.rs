@@ -279,14 +279,23 @@ pub fn file_name(path: &Path) -> String {
 /// `Path.resolve()` (realpath, non-strict), and require the result to stay inside `base`
 /// (0.5.2 `safe_resolve_under`, spec §3.3). `base` must already be canonical.
 pub fn resolve_under(base: &Path, rel: &str) -> Option<PathBuf> {
-    let mut pending: VecDeque<OsString> = split_rel(rel).into_iter().map(OsString::from).collect();
+    resolve(base, rel, true)
+}
+
+/// [`resolve_under`], but `rel` itself as its folder lists it: a link, not what it leads to.
+pub fn entry_under(base: &Path, rel: &str) -> Option<PathBuf> {
+    resolve(base, rel, false)
+}
+
+fn resolve(base: &Path, rel: &str, follow_last: bool) -> Option<PathBuf> {
+    let names = split_rel(rel)
+        .into_iter()
+        .filter(|n| !["", "."].contains(n));
+    let mut pending: VecDeque<OsString> = names.map(OsString::from).collect();
     let mut cur = base.to_path_buf();
     let mut links = 0u32;
     let mut probing = true;
     while let Some(comp) = pending.pop_front() {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
         if comp == ".." {
             // After a missing component the rest is only joined lexically, so a `..`
             // there could step back out through a symlink the OS would follow
@@ -302,7 +311,7 @@ pub fn resolve_under(base: &Path, rel: &str) -> Option<PathBuf> {
             continue;
         }
         match bunko_store::fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if meta.is_symlink() && (follow_last || !pending.is_empty()) => {
                 links += 1;
                 if links > 40 {
                     return None;
@@ -515,6 +524,16 @@ mod tests {
                 resolve_under(&lib, "inside/v.cbz"),
                 Some(lib.join("S/v.cbz"))
             );
+            for (rel, entry) in [
+                ("inside", "inside"),
+                ("inside/./", "inside"),
+                ("inside/v.cbz", "S/v.cbz"),
+                ("S/../inside/.", "inside"),
+                ("inside/..", ""),
+            ] {
+                assert_eq!(entry_under(&lib, rel), Some(lib.join(entry)), "{rel}");
+            }
+            assert_eq!(entry_under(&lib, "out/escape"), None);
         }
     }
 }

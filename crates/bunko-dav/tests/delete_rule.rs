@@ -1,5 +1,6 @@
 //! A delete that could not reach the storage answers with an error: at every step of a
-//! DELETE, a COPY or a series' removal.
+//! DELETE, a COPY or a series' removal. One of something that somebody removed outside Bunko
+//! counts when the library shows that its place is there.
 #![allow(clippy::disallowed_methods)] // the test plays the disk with std::fs
 mod common;
 #[path = "common/disk.rs"]
@@ -66,6 +67,16 @@ fn names(dir: &Path) -> Vec<String> {
     };
     v.sort();
     v
+}
+
+/// `path` as a URL has it.
+fn enc(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b.is_ascii() {
+            true => (b as char).to_string(),
+            false => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn error(kind: io::ErrorKind) -> io::Result<()> {
@@ -224,6 +235,13 @@ impl Own {
         assert_eq!(self.deletes(), vec![], "{what}");
     }
 
+    /// [`Self::remembers`], when files that are left of V can have gone.
+    #[track_caller]
+    fn remembers_all_but_deletes(&self, what: &str) {
+        assert_eq!(self.forgot(), Vec::<String>::new(), "{what}");
+        assert!(self.correction("V").exists(), "{what}");
+    }
+
     /// Of all, V alone is forgotten, and once.
     #[track_caller]
     fn forgot_v(&self, what: &str) {
@@ -231,11 +249,12 @@ impl Own {
             "forget_volume_upload Z/V.cbz",
             "forget_volume_uuid Z/V.cbz",
             "forget_ocr_sidecars_of_volume Z/V.cbz",
+            "forget_other_spellings Z/V.cbz",
         ] {
             let times = self.forgot().iter().filter(|c| *c == hook).count();
             assert_eq!(times, 1, "{what}: {hook}");
         }
-        assert_eq!(self.forgot().len(), 3, "{what}: {:?}", self.forgot());
+        assert_eq!(self.forgot().len(), 4, "{what}: {:?}", self.forgot());
         assert!(!self.correction("V").exists(), "{what}");
         assert!(self.correction("W").exists(), "{what}");
     }
@@ -331,7 +350,7 @@ async fn a_delete_that_broke_off_is_finished_by_the_next_try() {
             assert_eq!(own.delete(V).await.code(), 204, "{what}");
             assert_eq!(own.on_disk(), W_ONLY, "{what}");
             own.forgot_v(&what);
-            assert_eq!(own.delete(V).await.code(), 404, "{what}, a third time");
+            assert_eq!(own.delete(V).await.code(), 204, "{what}, a third time");
             own.forgot_v(&what);
         }
     }
@@ -408,6 +427,1019 @@ async fn a_volume_goes_as_text_and_cover_then_archive_then_corrections() {
     assert_eq!(own.on_disk(), W_ONLY);
 }
 
+/// The corrections of V, which go after its archive.
+const CORRECTIONS: [&str; 2] = ["V.curated.mokuro", "V.edit.mokuro"];
+
+impl Own {
+    /// [`Own::new`], with corrections beside the archive of V. `there`: does the library show
+    /// that the place of something is there?
+    fn corrected(there: bool) -> Own {
+        let own = Own::new();
+        *own.env.hooks.there.lock() = Some(there);
+        for name in CORRECTIONS {
+            std::fs::write(own.lib.join("Z").join(name), br#"{"pages": []}"#).unwrap();
+        }
+        own
+    }
+
+    /// What the DELETE that broke off left, by its audit event.
+    #[track_caller]
+    fn left(&self) -> Vec<String> {
+        let details = self.deletes()[0].details.clone().unwrap();
+        assert_eq!(details["complete"], false);
+        details["left"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn listed(&self, name: &str) -> bool {
+        self.lib.join("Z").join(name).exists()
+    }
+
+    async fn copy(&self, from: &str, to: &str, overwrite: &str) -> Resp {
+        let to = format!("http://localhost:8080{to}");
+        let headers = [("destination", to.as_str()), ("overwrite", overwrite)];
+        self.env
+            .req(Some("admin"), "COPY", from, &headers, b"")
+            .await
+    }
+}
+
+/// A correction that stays when the archive is gone is an error each time, until a DELETE of
+/// the volume takes it: also when nothing else shows that the volume's place is there. The
+/// volume is forgotten with its archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_that_stays_is_an_error_and_the_next_try_takes_it() {
+    let left = [&CORRECTIONS[..], &W_ONLY].concat();
+    for there in [true, false] {
+        let what = format!("its place is there: {there}");
+        let own = Own::corrected(there);
+        own.fails_at("remove", CORRECTIONS[0], io::ErrorKind::PermissionDenied);
+        for _ in 0..3 {
+            let r = own.delete(V).await;
+            assert_eq!(r.code(), 403, "{what}: {}", r.text());
+            assert_eq!(own.on_disk(), left, "{what}");
+            own.forgot_v(&what);
+        }
+        assert!(own.env.hooks.has("archives_removed V.cbz"), "{what}");
+        let deletes = own.deletes();
+        assert_eq!(deletes.len(), 1, "{what}: {deletes:?}");
+        assert_eq!(deletes[0].target_path, V, "{what}");
+        let details = deletes[0].details.as_ref().unwrap();
+        assert_eq!(details["complete"], false, "{what}");
+        own.back();
+        let r = own.delete(V).await;
+        assert_eq!(r.code(), 204, "{what}: {}", r.text());
+        assert_eq!(own.on_disk(), W_ONLY, "{what}");
+        own.forgot_v(&what);
+        let gone: Vec<_> = own.deletes()[1..]
+            .iter()
+            .map(|a| a.target_path.clone())
+            .collect();
+        assert_eq!(gone, CORRECTIONS.map(|c| format!("{Z}{c}")), "{what}");
+        // As Mokuro Reader goes on, and once more.
+        for path in ["V.mokuro", "V.webp", "V.curated.mokuro"] {
+            let r = own.delete(&format!("{Z}{path}")).await;
+            assert_eq!(r.code(), 204, "{what}, {path}: {}", r.text());
+        }
+        let again = if there { 204 } else { 404 };
+        assert_eq!(own.delete(V).await.code(), again, "{what}, again");
+    }
+}
+
+/// Mokuro Reader asks for the text and the cover after an archive whose delete was an error:
+/// they are gone, and the correction is taken with the archive's name alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_and_cover_are_gone_after_a_delete_that_left_a_correction() {
+    let own = Own::corrected(true);
+    own.fails_at("remove", CORRECTIONS[0], io::ErrorKind::PermissionDenied);
+    assert_eq!(own.delete(V).await.code(), 403);
+    for path in ["V.mokuro", "V.webp"] {
+        let r = own.delete(&format!("{Z}{path}")).await;
+        assert_eq!(r.code(), 204, "{path}: {}", r.text());
+    }
+    assert!(own.listed(CORRECTIONS[0]));
+    own.back();
+    assert_eq!(own.delete(V).await.code(), 204);
+    assert_eq!(own.on_disk(), W_ONLY);
+}
+
+/// Somebody removed the archive outside Bunko: its DELETE takes the text and the cover, then
+/// the corrections, by whatever spelling it asks. One that stays is an error, and whoever
+/// uploaded the volume is remembered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_somebody_left_of_a_volume_goes_when_it_is_deleted() {
+    for path in [
+        V,
+        "/mokuro-reader/z/v.CBZ",
+        "/mokuro-reader/Z/V\u{200b}.cbz",
+    ] {
+        for remote in [false, true] {
+            let what = format!("{path}, elsewhere: {remote}");
+            let own = Own::in_a(remote);
+            *own.env.hooks.there.lock() = Some(true);
+            for name in CORRECTIONS {
+                std::fs::write(own.lib.join("Z").join(name), b"{}").unwrap();
+            }
+            own.take_out(&["V.cbz"]);
+            own.fails_at("remove", "V.webp", io::ErrorKind::PermissionDenied);
+            assert_eq!(own.delete(&enc(path)).await.code(), 403, "{what}");
+            assert!(CORRECTIONS.iter().all(|c| own.listed(c)), "{what}");
+            let order = Arc::new(parking_lot::Mutex::new(vec![]));
+            let seen = order.clone();
+            own.when(move |o, p| {
+                if o == "remove" {
+                    seen.lock().push(p.file_name().unwrap().to_owned());
+                }
+                Ok(())
+            });
+            let r = own.delete(&enc(path)).await;
+            assert_eq!(r.code(), 204, "{what}: {}", r.text());
+            assert_eq!(own.on_disk(), W_ONLY, "{what}");
+            let order = order.lock().clone();
+            assert_eq!(order[order.len() - 2..], CORRECTIONS, "{what}: {order:?}");
+            assert_eq!(own.forgot(), Vec::<String>::new(), "{what}");
+            assert!(own.correction("V").exists(), "{what}");
+            assert!(own.deletes().iter().all(|a| a.target_path != V), "{what}");
+        }
+    }
+}
+
+/// Where the answer is an error, because the volume can be on a disk that is away, all that
+/// is there of it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_of_a_volume_that_can_be_away_is_removed() {
+    let left = [&CORRECTIONS[..], &ALL[1..]].concat();
+    for (known, code) in [(true, 503), (false, 404)] {
+        let what = format!("known: {known}");
+        let own = Own::corrected(false);
+        own.take_out(&["V.cbz"]);
+        if !known {
+            own.env.hooks.know(&["Z/W.cbz"]);
+        }
+        assert_eq!(own.delete(V).await.code(), code, "{what}");
+        let mut left = left.clone();
+        left.sort();
+        assert_eq!(own.on_disk(), left, "{what}");
+        own.remembers(&what);
+    }
+}
+
+/// The archive comes back while the rest of it is removed, whenever that is: from then on
+/// nothing of it goes, and the answer is an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_that_comes_back_keeps_what_is_left_of_it() {
+    let mut errors = 0;
+    for nth in 0.. {
+        assert!(nth < 80, "the series is looked at without end");
+        let own = Own::corrected(true);
+        own.take_out(&["V.cbz"]);
+        let back = Arc::new(AtomicBool::new(false));
+        let late = Arc::new(parking_lot::Mutex::new(vec![]));
+        let (came, went, z, mut steps) = (back.clone(), late.clone(), own.lib.join("Z"), 0);
+        own.when(move |op, p| {
+            if came.load(Ordering::SeqCst) {
+                if op == "remove" {
+                    went.lock().push(p.to_path_buf());
+                }
+            } else if op == "list" && p == z || op == "removed" {
+                if steps == nth {
+                    std::fs::write(z.join("V.cbz"), cbz_bytes(1)).unwrap();
+                    came.store(true, Ordering::SeqCst);
+                }
+                steps += 1;
+            }
+            Ok(())
+        });
+        let r = own.delete(V).await;
+        if !back.load(Ordering::SeqCst) {
+            assert_eq!(r.code(), 204, "{}", r.text());
+            break;
+        }
+        let (what, late) = (format!("back at step {nth}"), late.lock().clone());
+        if r.code() == 204 {
+            // It was there before anybody missed it.
+            assert_eq!(own.on_disk(), W_ONLY, "{what}");
+        } else {
+            unavailable(&r, &what);
+            assert!(own.listed("V.cbz"), "{what}");
+            assert!(late.is_empty(), "{what}: {late:?}");
+            own.remembers_all_but_deletes(&what);
+            errors += 1;
+        }
+    }
+    assert!(errors > 2, "it came back unseen: {errors}");
+}
+
+/// Somebody puts the archive back while its DELETE goes on, the same bytes with the same time,
+/// also when the storage still lists the old one: as long as Bunko looks for it, the answer is
+/// an error, and no correction goes from then on. The next DELETE takes all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_that_comes_back_during_its_own_delete_is_an_error() {
+    for (path, is_read) in [(V, false), (V, true), (Z, false), (Z, true)] {
+        let mut errors = 0;
+        for nth in 0.. {
+            let what = format!("{path}, read: {is_read}, back at step {nth}");
+            let own = Own::corrected(true);
+            let there = Arc::new(parking_lot::Mutex::new(vec![]));
+            let (seen, z, mut steps) = (there.clone(), own.lib.join("Z"), 0);
+            let sent = std::fs::metadata(z.join("V.cbz")).unwrap();
+            own.when(move |op, p| {
+                let looks = op == "removed" || op == "list" && p == z;
+                if looks && z.exists() && !z.join("V.cbz").exists() {
+                    if steps == nth {
+                        std::fs::write(z.join("V.cbz"), cbz_bytes(1)).unwrap();
+                        let again = std::fs::File::options().write(true).open(z.join("V.cbz"));
+                        again
+                            .unwrap()
+                            .set_modified(sent.modified().unwrap())
+                            .unwrap();
+                        *seen.lock() = names(&z);
+                    }
+                    steps += 1;
+                }
+                match op == "read" && is_read {
+                    true => error(io::ErrorKind::ResourceBusy),
+                    false => Ok(()),
+                }
+            });
+            let r = own.delete(path).await;
+            if there.lock().is_empty() || r.code() == 204 {
+                // After the last look, or it went with its series.
+                break;
+            }
+            unavailable(&r, &what);
+            let mut stay = there.lock().clone();
+            stay.retain(|name| CORRECTIONS.contains(&name.as_str()));
+            assert!(stay.iter().all(|name| own.listed(name)), "{what}: {stay:?}");
+            if path == V {
+                assert_eq!(own.on_disk(), *there.lock(), "{what}");
+                own.forgot_v(&what);
+                assert_eq!(own.left(), stay, "{what}");
+            }
+            own.back();
+            assert_eq!(own.delete(path).await.code(), 204, "{what}, again");
+            let left = if path == V { &W_ONLY[..] } else { &[] };
+            assert_eq!(own.on_disk(), left, "{what}");
+            errors += 1;
+        }
+        let least = if path == V { 4 } else { 2 };
+        assert!(errors >= least, "{path}: it came back unseen: {errors}");
+    }
+}
+
+/// Every file of V, in the order that they go.
+const OF_V: [&str; 5] = [
+    "V.mokuro",
+    "V.webp",
+    "V.cbz",
+    "V.curated.mokuro",
+    "V.edit.mokuro",
+];
+
+impl Own {
+    /// Somebody reads each of `files`: a network share lists it until they are done.
+    fn read(&self, files: &[&'static str]) {
+        let files = files.to_vec();
+        self.when(
+            move |op, p| match op == "read" && files.iter().any(|name| p.ends_with(name)) {
+                true => error(io::ErrorKind::ResourceBusy),
+                false => Ok(()),
+            },
+        );
+    }
+}
+
+/// What a DELETE is to be told of: each file of V alone, and all of them.
+fn each_and_all() -> Vec<Vec<&'static str>> {
+    let each = OF_V.iter().map(|name| vec![*name]);
+    each.chain([OF_V.to_vec()]).collect()
+}
+
+/// A file that the storage said yes to and lists until nobody reads it any more is gone: the
+/// volume goes with this DELETE. The next one cannot tell, and is an error until then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_that_somebody_reads_is_gone() {
+    for files in each_and_all() {
+        let what = format!("{files:?}");
+        let own = Own::corrected(true);
+        own.read(&files);
+        let r = own.delete(V).await;
+        assert_eq!(r.code(), 204, "{what}: {}", r.text());
+        assert_eq!(own.on_disk(), W_ONLY, "{what}");
+        own.forgot_v(&what);
+        assert_eq!(own.deletes().len(), 1, "{what}: {:?}", own.deletes());
+        assert_eq!(own.deletes()[0].details, None, "{what}");
+        let again = files.iter().filter(|name| **name != "V.edit.mokuro");
+        for name in again.chain([&"V.cbz"]) {
+            unavailable(&own.delete(&format!("{Z}{name}")).await, &what);
+        }
+        own.back();
+        assert_eq!(own.delete(V).await.code(), 204, "{what}, again");
+        own.forgot_v(&what);
+    }
+}
+
+/// What a delete or somebody else left of a volume goes as well while it is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_left_of_a_volume_goes_while_somebody_reads_it() {
+    for by_a_delete in [true, false] {
+        for files in each_and_all() {
+            let what = format!("{files:?}, left by a delete: {by_a_delete}");
+            let own = Own::corrected(!by_a_delete);
+            if by_a_delete {
+                own.fails_at("remove", CORRECTIONS[0], io::ErrorKind::PermissionDenied);
+                assert_eq!(own.delete(V).await.code(), 403, "{what}");
+            } else {
+                own.take_out(&["V.cbz"]);
+            }
+            own.read(&files);
+            let r = own.delete(V).await;
+            assert_eq!(r.code(), 204, "{what}: {}", r.text());
+            assert_eq!(own.on_disk(), W_ONLY, "{what}");
+        }
+    }
+}
+
+/// The folder of a series cannot go while it lists such a file: every volume is gone and
+/// forgotten, and the answer is an error until nobody reads it any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_with_a_file_that_somebody_reads_goes_with_the_next_try() {
+    for files in each_and_all() {
+        let what = format!("{files:?}");
+        let own = Own::corrected(true);
+        own.read(&files);
+        for _ in 0..2 {
+            unavailable(&own.delete(Z).await, &what);
+            assert_eq!(own.on_disk(), Vec::<String>::new(), "{what}");
+            for volume in ["V", "W"] {
+                let forgot = format!("forget_volume_upload Z/{volume}.cbz");
+                assert!(own.env.hooks.has(&forgot), "{what}: {forgot}");
+                assert!(!own.correction(volume).exists(), "{what}: {volume}");
+            }
+            assert!(!own.env.hooks.has("series_folder_removed Z"), "{what}");
+        }
+        own.back();
+        assert_eq!(own.delete(Z).await.code(), 204, "{what}");
+        assert!(!own.lib.join("Z").exists(), "{what}");
+        own.forgot_series(&what);
+    }
+}
+
+/// A COPY takes the place of a volume while somebody reads what is beside its archive. The
+/// name of the archive itself is free when nobody reads that any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_replaces_a_volume_that_somebody_reads() {
+    let copied = ["V.cbz", "W.cbz", "W.mokuro", "W.webp"];
+    for files in each_and_all() {
+        let what = format!("{files:?}");
+        let own = Own::corrected(true);
+        own.read(&files);
+        let r = own.copy(W, V, "T").await;
+        if files.contains(&"V.cbz") {
+            assert_eq!(r.code(), 403, "{what}: {}", r.text());
+            assert_eq!(own.on_disk(), W_ONLY, "{what}");
+            own.back();
+            assert_eq!(own.copy(W, V, "T").await.code(), 201, "{what}");
+        } else {
+            assert_eq!(r.code(), 204, "{what}: {}", r.text());
+        }
+        assert_eq!(own.on_disk(), copied, "{what}");
+    }
+}
+
+/// The same for a series: a COPY takes its other volumes away, a MOVE its folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_replaces_one_that_somebody_reads() {
+    const Y: &str = "/mokuro-reader/Y/";
+    let onto = [("destination", "http://localhost:8080/mokuro-reader/Z/")];
+    let onto = [onto[0], ("overwrite", "T")];
+    for files in each_and_all() {
+        // A folder can list its files in any order.
+        for backwards in [false, true] {
+            let what = format!("{files:?}, backwards: {backwards}");
+            let own = Own::corrected(true);
+            let (y, z) = (own.lib.join("Y"), own.lib.join("Z"));
+            let mut of_v = OF_V;
+            if backwards {
+                of_v.reverse();
+            }
+            for name in of_v {
+                std::fs::remove_file(z.join(name)).unwrap();
+                std::fs::write(z.join(name), cbz_bytes(1)).unwrap();
+            }
+            std::fs::create_dir(&y).unwrap();
+            std::fs::write(y.join("W.cbz"), cbz_bytes(2)).unwrap();
+            own.env.hooks.know(&["Z/V.cbz", "Z/W.cbz", "Y/W.cbz"]);
+            own.read(&files);
+            let r = own.env.req(Some("admin"), "COPY", Y, &onto, b"").await;
+            assert_eq!(r.code(), 204, "{what}: {}", r.text());
+            assert_eq!(own.on_disk(), ["W.cbz"], "{what}");
+            let r = own.env.req(Some("admin"), "MOVE", Y, &onto, b"").await;
+            assert_eq!(r.code(), 503, "{what}: {}", r.text());
+            assert_eq!(names(&y), ["W.cbz"], "{what}");
+            own.back();
+            let r = own.env.req(Some("admin"), "MOVE", Y, &onto, b"").await;
+            assert_eq!(r.code(), 204, "{what}: {}", r.text());
+            assert_eq!((names(&z), y.exists()), (vec!["W.cbz".into()], false));
+        }
+    }
+}
+
+/// A series is looked through as often for many volumes as for a few.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_delete_lists_its_folder_a_few_times() {
+    let mut looks = vec![];
+    for volumes in [1, 40] {
+        let own = Own::corrected(true);
+        for nth in 0..volumes {
+            for suffix in ["cbz", "curated.mokuro", "edit.mokuro"] {
+                std::fs::write(own.lib.join(format!("Z/X{nth}.{suffix}")), b"{}").unwrap();
+            }
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        own.when(move |op, _| {
+            counted.fetch_add((op == "list") as usize, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(own.delete(Z).await.code(), 204);
+        looks.push(count.load(Ordering::SeqCst));
+    }
+    assert_eq!(looks[0], looks[1]);
+}
+
+/// Somebody removes the archive while its DELETE goes on, whenever that is: what is left of it
+/// goes with this DELETE or with the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_that_goes_during_its_delete_leaves_nothing() {
+    for nth in 0.. {
+        let what = format!("gone at step {nth}");
+        let own = Own::corrected(true);
+        let gone = Arc::new(AtomicBool::new(false));
+        let (went, z, mut steps) = (gone.clone(), own.lib.join("Z"), 0);
+        own.when(move |op, p| {
+            if op == "removed" || op == "list" && p == z {
+                if steps == nth && std::fs::remove_file(z.join("V.cbz")).is_ok() {
+                    went.store(true, Ordering::SeqCst);
+                }
+                steps += 1;
+            }
+            Ok(())
+        });
+        let r = own.delete(V).await;
+        if r.code() != 204 {
+            unavailable(&r, &what);
+            assert_eq!(own.delete(V).await.code(), 204, "{what}, again");
+        }
+        assert_eq!(own.on_disk(), W_ONLY, "{what}");
+        if !gone.load(Ordering::SeqCst) {
+            assert!(nth > 2, "{what}: Bunko took it before");
+            break;
+        }
+    }
+}
+
+/// What is left of a volume is behind the DAV lock of its archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_left_of_a_locked_volume_stays() {
+    let own = Own::corrected(true);
+    let info = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let r = own.env.req(Some("admin"), "LOCK", V, &[], info).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let token = r.header("lock-token").unwrap().to_string();
+    own.take_out(&["V.cbz"]);
+    assert_eq!(own.delete(V).await.code(), 423);
+    assert_eq!(own.on_disk().len(), ALL.len() - 1 + CORRECTIONS.len());
+    let held = format!("({token})");
+    let held = [("if", held.as_str())];
+    let r = own.env.req(Some("admin"), "DELETE", V, &held, b"").await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    assert_eq!(own.on_disk(), W_ONLY);
+}
+
+/// What comes to a volume while it is deleted goes with it. When it stays, the next DELETE
+/// takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_comes_to_a_volume_that_is_going_goes_too() {
+    for stays in [false, true] {
+        let what = format!("a new text, stays: {stays}");
+        let own = Own::corrected(false);
+        let text = own.lib.join("Z/V.mokuro");
+        let mut came = false;
+        own.when(move |o, p| {
+            if o == "removed" && p.ends_with("V.cbz") {
+                std::fs::write(&text, b"{}").unwrap();
+                came = true;
+            }
+            match stays && came && o == "remove" && p == text {
+                true => error(io::ErrorKind::PermissionDenied),
+                false => Ok(()),
+            }
+        });
+        let code = if stays { 403 } else { 204 };
+        assert_eq!(own.delete(V).await.code(), code, "{what}");
+        own.forgot_v(&what);
+        if stays {
+            assert_eq!(own.left(), ["V.mokuro"], "{what}");
+            own.back();
+            assert_eq!(own.delete(V).await.code(), 204, "{what}, again");
+        }
+        assert_eq!(own.on_disk(), W_ONLY, "{what}");
+    }
+}
+
+/// A file that a listed archive has too is not what is left of another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_belongs_to_a_listed_archive_stays() {
+    for (missing, beside, file) in [
+        ("V.hayai.cbz", "V.cbz", "V.hayai.mokuro"),
+        ("V.curated.cbz", "V.cbz", "V.curated.mokuro"),
+        ("X.cbz", "X.zip", "X.mokuro"),
+        ("X.cbz", "x.cbr", "X.webp"),
+    ] {
+        let own = Own::new();
+        *own.env.hooks.there.lock() = Some(true);
+        for name in [beside, file] {
+            std::fs::write(own.lib.join("Z").join(name), b"{}").unwrap();
+        }
+        let r = own.delete(&format!("{Z}{missing}")).await;
+        assert_eq!(r.code(), 204, "{missing}: {}", r.text());
+        assert!(own.listed(file), "{missing} took {file}");
+    }
+    // Nor is a folder a file of a volume.
+    let own = Own::corrected(true);
+    std::fs::create_dir(own.lib.join("Z/X.mokuro")).unwrap();
+    let r = own.delete(&format!("{Z}X.cbz")).await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    assert!(own.listed("X.mokuro"));
+}
+
+/// A volume of a series whose DELETE left its correction: the next DELETE takes that, one of
+/// the series as well as one of the volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_that_left_a_correction_is_finished_by_the_next_try() {
+    for next in [Z, V] {
+        let own = Own::corrected(false);
+        own.fails_at("remove", CORRECTIONS[0], io::ErrorKind::PermissionDenied);
+        assert_eq!(own.delete(Z).await.code(), 403, "{next}");
+        assert_eq!(own.on_disk(), CORRECTIONS, "{next}");
+        for volume in ["V", "W"] {
+            let forgot = format!("forget_volume_uuid Z/{volume}.cbz");
+            assert!(own.env.hooks.has(&forgot), "{next}: {forgot}");
+            assert!(!own.correction(volume).exists(), "{next}: {volume}");
+        }
+        assert!(!own.env.hooks.has("series_folder_removed Z"), "{next}");
+        assert_eq!(own.delete(next).await.code(), 403, "{next}, still refused");
+        own.back();
+        let r = own.delete(next).await;
+        assert_eq!(r.code(), 204, "{next}: {}", r.text());
+        assert_eq!(own.on_disk(), Vec::<String>::new(), "{next}");
+    }
+}
+
+/// A COPY replaces a volume with all that is its. When a correction stayed, the next COPY to
+/// that name takes it first; one that may replace nothing, and one to a name where only
+/// somebody else left something, takes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_left_a_correction_is_finished_by_the_next_try() {
+    let own = Own::corrected(true);
+    own.fails_at("remove", CORRECTIONS[0], io::ErrorKind::PermissionDenied);
+    for _ in 0..2 {
+        assert_eq!(own.copy(W, V, "T").await.code(), 403);
+        assert!(!own.listed("V.cbz"));
+        assert!(own.listed(CORRECTIONS[0]));
+    }
+    own.back();
+    let r = own.copy(W, V, "T").await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    assert_eq!(own.on_disk(), ["V.cbz", "W.cbz", "W.mokuro", "W.webp"]);
+
+    for (refused, overwrite) in [(true, "F"), (false, "T")] {
+        let own = Own::corrected(true);
+        if refused {
+            own.fails_at("remove", CORRECTIONS[0], io::ErrorKind::PermissionDenied);
+            assert_eq!(own.delete(V).await.code(), 403);
+            own.back();
+        } else {
+            own.take_out(&["V.cbz"]);
+        }
+        let r = own.copy(W, V, overwrite).await;
+        assert_eq!(r.code(), 201, "{overwrite}: {}", r.text());
+        assert!(own.listed(CORRECTIONS[0]), "{overwrite}");
+    }
+}
+
+/// A pool of disks can hold several copies of a file or a folder, and remove one of them for
+/// each yes. It is not gone as long as one is there: that is an error, and the next try goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_stays_after_a_yes_is_not_gone() {
+    let of_v = OF_V.map(|name| format!("{Z}{name}"));
+    let of_the_volume = of_v.iter().map(|path| (V, path.as_str(), "DELETE"));
+    let alone = of_v
+        .iter()
+        .map(|path| (path.as_str(), path.as_str(), "DELETE"));
+    let replaced = of_v.iter().map(|path| (V, path.as_str(), "COPY"));
+    let all = of_the_volume.chain(alone).chain(replaced);
+    for (asked, stays, method) in all.chain([(Z, Z, "DELETE")]) {
+        for copies in [2, 5] {
+            let what = format!("{method} {asked}, {copies} copies of {stays}");
+            let own = Own::corrected(true);
+            let stays = own.lib.join(&stays["/mokuro-reader/".len()..]);
+            let (at, mut left) = (stays.clone(), copies);
+            own.when(move |op, p| {
+                left -= (op == "really" && p == at) as usize;
+                match op == "really" && p == at && left > 0 {
+                    true => error(io::ErrorKind::Other),
+                    false => Ok(()),
+                }
+            });
+            // The corrections in the library folder are this account's.
+            let mut ctx = own.env.ctx(Some("admin"));
+            ctx.owns_cloud_root = true;
+            for nth in 0.. {
+                assert!(nth < copies, "{what}: it never ends");
+                let r = match method {
+                    "COPY" => own.copy(W, V, "T").await,
+                    _ => {
+                        let delete = request(method, asked, &[], b"");
+                        own.env.send_ctx(ctx.clone(), delete).await
+                    }
+                };
+                if r.status.is_success() {
+                    break;
+                }
+                assert_eq!(r.code(), 503, "{what}: {}", r.text());
+            }
+            match method {
+                "COPY" => assert_eq!(own.on_disk(), BARE_V, "{what}"),
+                _ => assert!(!stays.exists(), "{what}"),
+            }
+        }
+    }
+}
+
+/// A link in the library goes itself, as the volume, the text or the series of its name. What
+/// it leads to is another one's and stays.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_goes_and_what_it_leads_to_stays() {
+    use std::os::unix::fs::symlink;
+    for to in ["W.cbz", "../series/vol1.cbz"] {
+        for copy in [false, true] {
+            let what = format!("to {to}, copied onto: {copy}");
+            let own = Own::corrected(true);
+            own.take_out(&["V.cbz"]);
+            let link = own.lib.join("Z/V.cbz");
+            symlink(to, &link).unwrap();
+            let r = match copy {
+                true => own.copy("/mokuro-reader/manga1.cbz", V, "T").await,
+                false => own.delete(V).await,
+            };
+            assert_eq!(r.code(), 204, "{what}: {}", r.text());
+            let left = if copy { &BARE_V[..] } else { &W_ONLY };
+            assert_eq!(own.on_disk(), left, "{what}");
+            assert!(!link.is_symlink(), "{what}");
+            assert!(own.lib.join("Z").join(to).exists(), "{what}");
+            own.forgot_v(&what);
+        }
+    }
+    let own = Own::new();
+    own.take_out(&["V.mokuro"]);
+    symlink("W.mokuro", own.lib.join("Z/V.mokuro")).unwrap();
+    let r = own.delete("/mokuro-reader/Z/V.mokuro").await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    let left = ["V.cbz", "V.webp", "W.cbz", "W.mokuro", "W.webp"];
+    assert_eq!(own.on_disk(), left);
+
+    let own = Own::new();
+    let link = own.lib.join("L");
+    symlink("Z", &link).unwrap();
+    let r = own.delete("/mokuro-reader/L/").await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    assert!(!link.is_symlink());
+    assert_eq!(own.on_disk(), ALL);
+    symlink("Z", &link).unwrap();
+    let onto = [("destination", "http://localhost:8080/mokuro-reader/L/")];
+    let from = "/mokuro-reader/series/";
+    let r = own.env.req(Some("admin"), "MOVE", from, &onto, b"").await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    assert!(!link.is_symlink() && link.join("vol1.cbz").exists());
+    assert_eq!(own.on_disk(), ALL);
+
+    // A folder is copied into the one that the link leads to, when nobody writes there.
+    let own = Own::new();
+    let link = own.lib.join("L");
+    symlink("Z", &link).unwrap();
+    let locks = own.env.dav.write_locks();
+    locks.set_wait(std::time::Duration::ZERO);
+    let writing = locks.try_lock(&own.lib.join("Z/V.cbz"));
+    let r = own.copy(from, "/mokuro-reader/L/", "T").await;
+    assert_eq!((r.code(), writing.is_some()), (423, true), "{}", r.text());
+    assert_eq!(own.on_disk(), ALL);
+    drop(writing);
+    let r = own.copy(from, "/mokuro-reader/L/", "T").await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    assert!(link.is_symlink() && own.listed("vol1.cbz") && !own.listed("V.cbz"));
+}
+
+/// So does a link that leads to nothing in the library.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_to_nothing_goes_too() {
+    use std::os::unix::fs::symlink;
+    for to in ["gone/V.cbz", "W.cbz/V.cbz"] {
+        for copy in [false, true] {
+            let what = format!("to {to}, copied onto: {copy}");
+            let own = Own::corrected(true);
+            own.take_out(&["V.cbz"]);
+            let link = own.lib.join("Z/V.cbz");
+            symlink(to, &link).unwrap();
+            let r = match copy {
+                true => {
+                    assert_eq!(own.copy(W, V, "F").await.code(), 412, "{what}");
+                    own.copy(W, V, "T").await
+                }
+                false => own.delete(V).await,
+            };
+            assert_eq!(r.code(), 204, "{what}: {}", r.text());
+            let left = if copy { &BARE_V[..] } else { &W_ONLY };
+            assert_eq!(own.on_disk(), left, "{what}");
+            assert!(!link.is_symlink(), "{what}");
+            own.forgot_v(&what);
+        }
+        for name in ["Z/V.mokuro", "Z/V.webp", "Z/V.curated.mokuro", "L"] {
+            let own = Own::new();
+            let link = own.lib.join(name);
+            let _ = std::fs::remove_file(&link);
+            symlink(to, &link).unwrap();
+            let r = own.delete(&format!("/mokuro-reader/{name}")).await;
+            assert_eq!(r.code(), 204, "{name} to {to}: {}", r.text());
+            assert!(!link.is_symlink(), "{name} to {to}");
+            assert!(own.listed("V.cbz"), "{name} to {to}");
+        }
+    }
+}
+
+/// Windows has links of their own to folders.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_to_a_folder_that_is_not_there_goes_too() {
+    for name in ["L", "Z/V.cbz", "Z/V.mokuro"] {
+        let own = Own::new();
+        let link = own.lib.join(name);
+        let _ = std::fs::remove_file(&link);
+        if std::os::windows::fs::symlink_dir("gone", &link).is_err() {
+            eprintln!("skipped: this account may not make links");
+            return;
+        }
+        let r = own.delete(&format!("/mokuro-reader/{name}")).await;
+        assert_eq!(r.code(), 204, "{name}: {}", r.text());
+        assert!(!link.is_symlink(), "{name}");
+    }
+}
+
+/// "Deleted" is never said of a link that is there, whatever it leads to: one that came just
+/// now, or a correction in the library folder.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_that_is_there_is_not_gone() {
+    use std::os::unix::fs::symlink;
+    for asked in [V, "/mokuro-reader/Z/V.mokuro"] {
+        for nth in 0.. {
+            assert!(nth < 40, "{asked}: it is looked for without end");
+            let own = Own::corrected(true);
+            own.take_out(&["V.cbz", "V.mokuro"]);
+            let link = own.lib.join(&asked["/mokuro-reader/".len()..]);
+            let (at, mut seen) = (link.clone(), 0);
+            let came = Arc::new(AtomicBool::new(false));
+            let comes = came.clone();
+            own.when(move |op, p| {
+                if op == "stat" && p == at {
+                    if seen == nth {
+                        symlink("gone", &at).unwrap();
+                        comes.store(true, Ordering::SeqCst);
+                    }
+                    seen += 1;
+                }
+                Ok(())
+            });
+            let r = own.delete(asked).await;
+            if !came.load(Ordering::SeqCst) {
+                assert!(nth > 1, "{asked}: it was never looked for");
+                break;
+            }
+            let went = !link.is_symlink();
+            assert_eq!(
+                r.status.is_success(),
+                went,
+                "{asked}, look {nth}: {}",
+                r.text()
+            );
+            own.back();
+            assert_eq!(own.delete(asked).await.code(), 204, "{asked}, look {nth}");
+            assert!(!link.is_symlink(), "{asked}, look {nth}");
+        }
+    }
+    let own = Own::corrected(true);
+    own.take_out(&["V.cbz", CORRECTIONS[1]]);
+    let link = own.lib.join("Z").join(CORRECTIONS[1]);
+    symlink("gone", &link).unwrap();
+    let mut ctx = own.env.ctx(Some("admin"));
+    ctx.owns_cloud_root = true;
+    let delete = request("DELETE", &format!("{Z}{}", CORRECTIONS[1]), &[], b"");
+    unavailable(&own.env.send_ctx(ctx, delete).await, "a correction");
+    assert!(link.is_symlink());
+    assert_eq!(own.delete(V).await.code(), 204);
+    assert!(!link.is_symlink());
+}
+
+/// A link that leads out of the library is refused in the same way whether something is there
+/// or not: what it leads to can be on a disk that is away.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_out_of_the_library_is_refused_there_or_not() {
+    use std::os::unix::fs::symlink;
+    let text = "/mokuro-reader/Z/V.mokuro";
+    let onto = "/mokuro-reader/L/";
+    for through_another in [false, true] {
+        for (method, asked) in [
+            ("DELETE", V),
+            ("DELETE", text),
+            ("DELETE", onto),
+            ("COPY", V),
+            ("MOVE", V),
+            ("MOVE", onto),
+        ] {
+            let codes = [true, false].map(async |there| {
+                let what = format!("{method} {asked}, through another: {through_another}");
+                let own = Own::new();
+                let out = own.env.base.join("elsewhere");
+                let link = own
+                    .lib
+                    .join(asked["/mokuro-reader/".len()..].trim_end_matches('/'));
+                let _ = std::fs::remove_file(&link);
+                match through_another {
+                    true => {
+                        symlink(&out, own.lib.join("other")).unwrap();
+                        symlink(own.lib.join("other/it"), &link).unwrap();
+                    }
+                    false => symlink(out.join("it"), &link).unwrap(),
+                }
+                if there {
+                    std::fs::create_dir(&out).unwrap();
+                    match asked == onto {
+                        true => std::fs::create_dir(out.join("it")).unwrap(),
+                        false => std::fs::write(out.join("it"), cbz_bytes(1)).unwrap(),
+                    }
+                }
+                let before = own.on_disk();
+                let from = if asked == onto {
+                    "/mokuro-reader/series/"
+                } else {
+                    W
+                };
+                let to = format!("http://localhost:8080{asked}");
+                let to = [("destination", to.as_str())];
+                let r = match method {
+                    "DELETE" => own.delete(asked).await,
+                    _ => own.env.req(Some("admin"), method, from, &to, b"").await,
+                };
+                assert!(link.is_symlink(), "{what}");
+                assert_eq!(own.on_disk(), before, "{what}");
+                assert_eq!(out.join("it").exists(), there, "{what}");
+                own.remembers(&what);
+                (what, r.code())
+            });
+            let [there, away] = codes;
+            let ((what, there), (_, away)) = (there.await, away.await);
+            let refused = if method == "DELETE" { 404 } else { 403 };
+            assert_eq!((there, away), (refused, refused), "{what}");
+        }
+    }
+}
+
+/// A link that no request finds stays: a library's marker file, one that leads to it, and the
+/// cloud folder owner's own file, by whichever way.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_that_no_request_finds_stays() {
+    use std::os::unix::fs::symlink;
+    let marker = ".mokuro-bunko.json";
+    for (link, to, asked) in [
+        (marker, "gone", marker),
+        ("Z/X.cbz", "../.mokuro-bunko.json", "Z/X.cbz"),
+        ("goals.json", "Z/V.mokuro", "L/goals.json"),
+    ] {
+        let own = Own::new();
+        if link != marker {
+            std::fs::write(own.lib.join(marker), b"{}").unwrap();
+        }
+        symlink(".", own.lib.join("L")).unwrap();
+        let link = own.lib.join(link);
+        symlink(to, &link).unwrap();
+        let asked = format!("/mokuro-reader/{asked}");
+        let r = own.delete(&asked).await;
+        assert!(!r.status.is_success(), "{asked}: {}", r.code());
+        assert!(link.is_symlink(), "{asked}");
+        assert_eq!(
+            own.on_disk().len(),
+            ALL.len() + usize::from(link.ends_with("Z/X.cbz"))
+        );
+        own.remembers(&asked);
+    }
+}
+
+/// An account that may change only its own corrections leaves the library's file of that name
+/// alone, whatever comes or goes meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_for_an_own_correction_leaves_the_library_alone() {
+    let asked = "/mokuro-reader/Z/V.edit.mokuro";
+    let from = "/mokuro-reader/Z/V.edit-2.mokuro";
+    let to = format!("http://localhost:8080{asked}");
+    for method in ["DELETE", "COPY", "MOVE"] {
+        for comes in [true, false] {
+            for nth in 0.. {
+                let what = format!("{method}, the archive comes: {comes}, at look {nth}");
+                assert!(nth < 300, "{what}: it looks without end");
+                let own = Own::new();
+                let text = own.lib.join("Z/V.edit.mokuro");
+                std::fs::write(&text, b"the library's").unwrap();
+                let archive = own.lib.join("Z/V.edit.cbz");
+                if !comes {
+                    std::fs::write(&archive, cbz_bytes(1)).unwrap();
+                }
+                let correction = own.correction("V");
+                let other = correction.with_file_name("V.edit-2.mokuro");
+                std::fs::write(&other, b"the other").unwrap();
+                let changed = Arc::new(AtomicBool::new(false));
+                let (changes, series, mut seen) = (changed.clone(), own.lib.join("Z"), 0);
+                own.when(move |op, p| {
+                    if ["list", "stat"].contains(&op) && p.starts_with(&series) {
+                        if seen == nth {
+                            match comes {
+                                true => std::fs::write(&archive, cbz_bytes(1)).unwrap(),
+                                false => std::fs::remove_file(&archive).unwrap(),
+                            }
+                            changes.store(true, Ordering::SeqCst);
+                        }
+                        seen += 1;
+                    }
+                    Ok(())
+                });
+                let mut ctx = own.env.ctx(Some("other"));
+                ctx.role = bunko_core::Role::Registered;
+                ctx.personal_only = true;
+                let req = match method {
+                    "DELETE" => request(method, asked, &[], b""),
+                    _ => request(method, from, &[("destination", &to)], b""),
+                };
+                let r = own.env.send_ctx(ctx, req).await;
+                let there = std::fs::read(&text).ok();
+                assert_eq!(
+                    there.as_deref(),
+                    Some(&b"the library's"[..]),
+                    "{what}: {}",
+                    r.code()
+                );
+                if r.status.is_success() {
+                    let left = std::fs::read(&correction).ok();
+                    let copied = (method != "DELETE").then_some(&b"the other"[..]);
+                    assert_eq!(left.as_deref(), copied, "{what}");
+                }
+                if !changed.load(Ordering::SeqCst) {
+                    assert!(nth > 3, "{what}: it was never looked for");
+                    assert_eq!(r.status.is_success(), comes, "{what}: {}", r.text());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A correction goes when Bunko knows that its archive is gone. When nobody can say, it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_stays_when_nobody_can_say_that_its_archive_is_gone() {
+    for path in [V, Z] {
+        let own = Own::corrected(true);
+        let mut went = false;
+        own.when(move |op, p| {
+            went |= op == "removed" && p.ends_with("V.cbz");
+            match went && op == "stat" && p.ends_with("V.cbz") {
+                true => error(io::ErrorKind::PermissionDenied),
+                false => Ok(()),
+            }
+        });
+        unavailable(&own.delete(path).await, path);
+        assert!(CORRECTIONS.iter().all(|c| own.listed(c)), "{path}");
+        own.back();
+        assert_eq!(own.delete(path).await.code(), 204, "{path}, again");
+    }
+}
+
 /// Whichever listing of the folder fails: the answer says what happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_that_cannot_be_listed_is_never_a_delete() {
@@ -434,8 +1466,10 @@ async fn a_folder_that_cannot_be_listed_is_never_a_delete() {
             if code != 204 {
                 failed += 1;
                 assert!(matches!(code, 500 | 503), "{what}: {code}");
-                if path == V {
-                    own.remembers(&what);
+                match path == V && !own.listed("V.cbz") {
+                    true => own.forgot_v(&what),
+                    false if path == V => own.remembers(&what),
+                    false => {}
                 }
                 assert!(!own.env.hooks.has("series_folder_removed Z"), "{what}");
                 own.back();
@@ -571,8 +1605,12 @@ async fn a_text_or_a_correction_alone_is_gone_only_when_it_is() {
     assert_eq!(own.on_disk(), ALL);
     own.back();
     assert_eq!(own.delete(text).await.code(), 204);
-    // Its archive is there: there is no such file.
-    assert_eq!(own.delete(text).await.code(), 404);
+    // It is gone, and the storage is there.
+    assert_eq!(own.delete(text).await.code(), 204);
+    assert_eq!(
+        own.on_disk(),
+        ["V.cbz", "V.webp", "W.cbz", "W.mokuro", "W.webp"]
+    );
 
     // The cloud folder's owner has its corrections in the library folder.
     std::fs::write(own.lib.join("Z/V.edit.mokuro"), br#"{"pages": []}"#).unwrap();
@@ -588,24 +1626,30 @@ async fn a_text_or_a_correction_alone_is_gone_only_when_it_is() {
     assert_eq!(own.env.send_ctx(ctx, delete()).await.code(), 204);
     assert!(!own.lib.join("Z/V.edit.mokuro").exists());
 
-    // An archive that Bunko never heard of: nothing beside its name is left of anything.
-    for (name, code) in [
-        ("X.mokuro", 204),
-        ("X.mokuro.gz", 204),
-        ("X.webp", 204),
-        ("X.hayai.mokuro", 204),
-        ("X.edit.mokuro", 204),
-        ("X.cbz", 404),
-        ("X.jpg", 404),
-        ("V.hayai.mokuro", 404),
+    // What is named as a file of a volume, whether Bunko ever heard of that or not, is gone
+    // when the library shows that its place is there. When nobody can say, only what belongs
+    // to an archive that its folder does not list is.
+    for (path, there, cannot_say) in [
+        ("Z/X.mokuro", 204, 204),
+        ("Z/X.mokuro.gz", 204, 204),
+        ("Z/X.webp", 204, 204),
+        ("Z/X.hayai.mokuro", 204, 204),
+        ("Z/X.edit.mokuro", 204, 204),
+        ("Z/X.cbz", 204, 404),
+        ("Z/V.hayai.mokuro", 204, 404),
+        ("None/X.mokuro", 204, 404),
+        ("Z/X.jpg", 404, 404),
+        ("None", 404, 404),
     ] {
-        let r = own.delete(&format!("{Z}{name}")).await;
-        assert_eq!(r.code(), code, "{name}");
+        for (says, code) in [(true, there), (false, cannot_say)] {
+            *own.env.hooks.there.lock() = Some(says);
+            let r = own.delete(&format!("/mokuro-reader/{path}")).await;
+            assert_eq!(r.code(), code, "{path}, {says}: {}", r.text());
+        }
     }
-    assert_eq!(own.delete(&format!("{NONE}X.mokuro")).await.code(), 404);
 }
 
-/// "Not found" is no yes: the disk can have gone, and nobody can tell that from here.
+/// "Not found" in the middle of a delete is no yes: the disk can have gone just then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_somebody_else_removed_is_an_error() {
     for (name, next) in [("V.cbz", 503), ("V.mokuro", 204)] {
@@ -632,18 +1676,385 @@ async fn what_somebody_else_removed_is_an_error() {
     own.remembers("folder");
 }
 
-/// A volume that Bunko never had a record of: nobody can miss it.
+/// A volume that Bunko never had a record of is gone as well as any other, with what is left of
+/// it, and nothing is forgotten. A folder that nobody knows was never there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_volume_that_was_not_there_is_404_and_forgets_nothing() {
+async fn a_volume_that_nobody_knew_is_gone_and_nothing_is_forgotten() {
     let own = Own::new();
-    for path in ["/mokuro-reader/Z/never.cbz", NONE] {
-        assert_eq!(own.delete(path).await.code(), 404, "{path}");
+    let never = "/mokuro-reader/Z/never.cbz";
+    for (path, code) in [(never, 204), (NONE, 404)] {
+        assert_eq!(own.delete(path).await.code(), code, "{path}");
     }
     own.take_out(&["V.cbz"]);
     own.env.hooks.know(&["Z/W.cbz"]);
-    assert_eq!(own.delete(V).await.code(), 404);
     own.remembers("never there");
-    assert!(own.lib.join("Z/V.mokuro").exists());
+    assert_eq!(own.delete(V).await.code(), 204);
+    own.remembers_all_but_deletes("no record");
+    assert_eq!(own.on_disk(), W_ONLY);
+}
+
+/// Somebody removed a volume outside Bunko, and the rest of the library is there: its delete
+/// counts, as often as it is asked for, and nothing of it is forgotten. What is left of it goes
+/// with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_that_somebody_removed_counts_as_deleted() {
+    for remote in [false, true] {
+        let what = format!("elsewhere: {remote}");
+        let own = Own::in_a(remote);
+        *own.env.hooks.there.lock() = Some(true);
+        own.take_out(&["V.cbz", "V.mokuro"]);
+        let text = "/mokuro-reader/Z/V.mokuro";
+        assert_eq!(own.delete(text).await.code(), 204, "{what}");
+        own.remembers(&what);
+        assert_eq!(own.on_disk(), ["V.webp", "W.cbz", "W.mokuro", "W.webp"]);
+        for _ in 0..2 {
+            for path in [V, text] {
+                let r = own.delete(path).await;
+                assert_eq!((r.code(), r.text()), (204, String::new()), "{what}, {path}");
+            }
+        }
+        own.remembers_all_but_deletes(&what);
+        assert_eq!(own.on_disk(), W_ONLY, "{what}");
+    }
+}
+
+/// The same for a series with such a volume, in one request: what is there goes and is
+/// forgotten, and the other volume keeps its records, as the series its owner. So does a
+/// series that somebody removed whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_with_volumes_that_somebody_removed_goes_in_one_request() {
+    for remote in [false, true] {
+        let what = format!("elsewhere: {remote}");
+        let own = Own::in_a(remote);
+        *own.env.hooks.there.lock() = Some(true);
+        own.take_out(&["W.cbz"]);
+        let r = own.delete(Z).await;
+        assert_eq!(r.code(), 204, "{what}: {}", r.text());
+        assert!(!own.lib.join("Z").exists(), "{what}");
+        own.forgot_v(&what);
+        assert_eq!(own.deletes().len(), 1, "{what}");
+        assert_eq!(own.deletes()[0].target_path, "/mokuro-reader/Z", "{what}");
+        // Again, now that all of it is gone.
+        assert_eq!(own.find(Z).await.code(), 207, "{what}");
+        assert_eq!(own.delete(Z).await.code(), 204, "{what}, again");
+        own.forgot_v(&what);
+        assert_eq!(own.deletes().len(), 1, "{what}, again");
+
+        let own = Own::in_a(remote);
+        *own.env.hooks.there.lock() = Some(true);
+        std::fs::remove_dir_all(own.lib.join("Z")).unwrap();
+        assert_eq!(own.delete(Z).await.code(), 204, "{what}, whole");
+        own.remembers(&what);
+    }
+}
+
+/// What is known of the volumes by another spelling is asked for once, however many go, and
+/// only for those that went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_spellings_are_forgotten_once_for_all_of_a_request() {
+    let once = |own: &Own| {
+        let mut calls = own.forgot();
+        calls.retain(|call| call.starts_with("forget_other_spellings"));
+        calls
+    };
+    for (missing, breaks, rels) in [
+        (true, false, "Z/U.cbz, Z/V.cbz"),
+        (true, true, "Z/U.cbz"),
+        (false, false, "Z"),
+        (false, true, "Z/U.cbz, Z/W.cbz"),
+    ] {
+        let what = format!("one missing: {missing}, breaks off: {breaks}");
+        let own = Own::new();
+        *own.env.hooks.there.lock() = Some(true);
+        std::fs::write(own.lib.join("Z/U.cbz"), cbz_bytes(1)).unwrap();
+        if missing {
+            own.take_out(&["W.cbz"]);
+        }
+        if breaks {
+            own.fails_at("remove", "V.cbz", io::ErrorKind::PermissionDenied);
+        }
+        assert_eq!(own.delete(Z).await.code() == 204, !breaks, "{what}");
+        assert_eq!(
+            once(&own),
+            [format!("forget_other_spellings {rels}")],
+            "{what}"
+        );
+    }
+    let own = Own::new();
+    assert_eq!(own.delete(V).await.code(), 204);
+    assert_eq!(once(&own), ["forget_other_spellings Z/V.cbz"]);
+    // A series that replaces another one: by a MOVE that goes first, by a COPY file by file.
+    for (method, rels) in [("MOVE", "Z"), ("COPY", "Z/V.cbz, Z/W.cbz")] {
+        let own = Own::new();
+        std::fs::create_dir(own.lib.join("Y")).unwrap();
+        for v in ["V", "W"] {
+            std::fs::write(own.lib.join(format!("Y/{v}.cbz")), cbz_bytes(1)).unwrap();
+        }
+        let to = [("destination", Z)];
+        let from = "/mokuro-reader/Y/";
+        let r = own.env.req(Some("admin"), method, from, &to, b"").await;
+        assert_eq!(r.code(), 204, "{method}: {}", r.text());
+        let calls = once(&own);
+        assert_eq!(calls.len(), 1, "{method}: {calls:?}");
+        assert!(
+            calls[0].ends_with(&format!(" {rels}")),
+            "{method}: {calls:?}"
+        );
+    }
+}
+
+/// Some of a series was removed outside Bunko, and the storage goes while the rest is
+/// deleted: an error, and only what went is forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_that_somebody_took_from_and_that_loses_the_storage_is_an_error() {
+    for (op, name, v_went) in [
+        ("remove", "V.mokuro", false),
+        ("remove", "V.cbz", false),
+        // The folder cannot be looked at any more.
+        ("removed", "V.cbz", true),
+        ("tree", "Z", true),
+    ] {
+        for folder in LEFT {
+            let what = format!("{op} {name}, empty folder left: {folder}");
+            let own = Own::new();
+            *own.env.hooks.there.lock() = Some(true);
+            own.take_out(&["W.cbz"]);
+            own.goes_at(op, name, folder);
+            unavailable(&own.delete(Z).await, &what);
+            match v_went {
+                true => {
+                    own.forgot_v(&what);
+                    assert_eq!(own.deletes().len(), 1, "{what}");
+                }
+                false => own.remembers(&what),
+            }
+        }
+    }
+}
+
+/// The disk comes back while a delete finds out whether the volume is gone, or goes: whenever
+/// that is, "deleted" is said only when the volume is, and all that is left of one without its
+/// archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_that_comes_or_goes_during_a_delete_makes_no_yes() {
+    for (archive, comes) in [(true, true), (false, true), (false, false)] {
+        let mut errors = 0;
+        for nth in 0.. {
+            assert!(nth < 60, "the library is listed without end");
+            let own = Own::corrected(true);
+            if !archive {
+                own.take_out(&["V.cbz"]);
+            }
+            let all = own.on_disk();
+            if comes {
+                own.goes(true);
+            }
+            let (lib, away, hooks) = (own.lib.clone(), own.away.clone(), own.env.hooks.clone());
+            let mut listings = 0;
+            own.when(move |op, p| {
+                if op == "list" && (p == lib || p == lib.join("Z")) {
+                    if listings == nth && comes {
+                        come_back(&lib, &away);
+                    } else if listings == nth {
+                        go(&lib, &away, true);
+                        *hooks.there.lock() = Some(false);
+                    }
+                    listings += 1;
+                }
+                Ok(())
+            });
+            let code = own.delete(V).await.code();
+            let what = format!("archive: {archive}, comes: {comes}, listing {nth}: {code}");
+            if own.away.exists() == comes {
+                break;
+            }
+            if code == 204 {
+                assert_eq!(own.on_disk(), W_ONLY, "{what}");
+            } else {
+                assert_eq!(code, 503, "{what}");
+                assert!(!comes || own.on_disk() == all, "{what}");
+                own.remembers_all_but_deletes(&what);
+                errors += 1;
+            }
+        }
+        assert!(errors > 0 || !archive && comes, "it was never missed");
+    }
+}
+
+/// What comes back, in its own spelling or in another letter case, its folder too, is there
+/// all the same. Nobody hears that it is not there, either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_comes_back_in_another_letter_case_during_a_delete_is_not_gone() {
+    for (path, respelled) in [V, "/mokuro-reader/Z/V.mokuro", Z]
+        .into_iter()
+        .flat_map(|path| [(path, false), (path, true)])
+    {
+        let mut errors = 0;
+        for nth in 0.. {
+            assert!(nth < 40, "{path}: the library is listed without end");
+            let own = Own::new();
+            own.goes(true);
+            *own.env.hooks.there.lock() = Some(true);
+            if respelled {
+                for name in &ALL[..3] {
+                    let other = own
+                        .away
+                        .join("Z")
+                        .join(name.to_uppercase().replace('V', "v"));
+                    std::fs::rename(own.away.join("Z").join(name), other).unwrap();
+                }
+                std::fs::rename(own.away.join("Z"), own.away.join("z")).unwrap();
+            }
+            let (lib, away) = (own.lib.clone(), own.away.clone());
+            let mut listings = 0;
+            own.when(move |op, p| {
+                if op == "list" && p == lib {
+                    if listings == nth {
+                        come_back(&lib, &away);
+                    }
+                    listings += 1;
+                }
+                Ok(())
+            });
+            let what = format!("{path}, respelled: {respelled}, back at listing {nth}");
+            let r = own.delete(path).await;
+            if own.away.exists() {
+                assert_eq!(r.code(), 204, "{what}: it never came back");
+                break;
+            }
+            // It was back in time to be deleted.
+            let went = !respelled && r.code() == 204;
+            if went {
+                let rel = path.strip_prefix("/mokuro-reader/").unwrap();
+                assert!(!own.lib.join(rel).exists(), "{what}");
+                continue;
+            }
+            unavailable(&r, &what);
+            let series = own.lib.join(if respelled { "z" } else { "Z" });
+            assert_eq!(names(&series).len(), ALL.len(), "{what}");
+            own.remembers(&what);
+            errors += 1;
+        }
+        assert!(errors > 1, "{path}: it came back unseen: {errors}");
+    }
+}
+
+/// The same for a series that a volume was missing from: what comes back is not removed
+/// unseen, whenever it does. Nor is anything else when it is back before the first file goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_that_comes_back_during_its_series_delete_is_not_lost() {
+    let mut errors = 0;
+    for nth in 0.. {
+        assert!(nth < 40, "the series is touched without end");
+        let own = Own::new();
+        *own.env.hooks.there.lock() = Some(true);
+        let (z, aside) = own.series_disk();
+        std::fs::create_dir(&aside).unwrap();
+        let of_v = &ALL[..3];
+        for name in of_v {
+            std::fs::rename(z.join(name), aside.join(name)).unwrap();
+        }
+        let back = Arc::new(AtomicBool::new(false));
+        let went = Arc::new(AtomicBool::new(false));
+        let (came, removing, mut steps) = (back.clone(), went.clone(), 0);
+        let lib = own.lib.clone();
+        own.when(move |op, p| {
+            if op == "remove" && !came.load(Ordering::SeqCst) {
+                removing.store(true, Ordering::SeqCst);
+            }
+            let looks = op == "list" && (p == z || p == lib);
+            if z.exists() && (looks || op == "remove" && p.starts_with(&z)) {
+                if steps == nth {
+                    for name in &ALL[..3] {
+                        std::fs::rename(aside.join(name), z.join(name)).unwrap();
+                    }
+                    came.store(true, Ordering::SeqCst);
+                }
+                steps += 1;
+            }
+            Ok(())
+        });
+        let r = own.delete(Z).await;
+        if !back.load(Ordering::SeqCst) {
+            assert_eq!(r.code(), 204, "{}", r.text());
+            break;
+        }
+        let what = format!("back at step {nth}: {}", r.code());
+        let forgot = own.forgot().join(", ");
+        let v_went = forgot.contains("Z/V.cbz") || forgot.contains("under_prefix");
+        if r.code() == 204 {
+            // It was there before anybody missed it, so it went with its records.
+            assert!(!own.lib.join("Z").exists() && v_went, "{what}: {forgot}");
+        } else {
+            assert_eq!(r.code(), 503, "{what}: {}", r.text());
+            let left = own.on_disk();
+            assert!(of_v.iter().all(|f| left.iter().any(|l| l == f)), "{what}");
+            assert!(!v_went && own.correction("V").exists(), "{what}: {forgot}");
+            if !went.load(Ordering::SeqCst) {
+                assert_eq!(left, ALL, "{what}");
+                own.remembers(&what);
+            }
+            errors += 1;
+        }
+    }
+    assert!(errors > 1, "it came back unseen: {errors}");
+}
+
+/// What the library lists of a connected storage is of Bunko's last look: before "deleted" is
+/// said of something that is not listed, the storage itself is asked for that very file,
+/// folder or missing volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connected_storage_is_asked_itself_before_a_yes() {
+    use io::ErrorKind::{AlreadyExists, TimedOut};
+    let text = "/mokuro-reader/Z/V.mokuro";
+    // What is deleted, what is not listed of the series, and what the storage is asked for.
+    for (path, missing, known, asked) in [
+        (V, &ALL[..3], true, "Z/V.cbz"),
+        (V, &ALL[..3], false, "Z/V.cbz"),
+        (text, &ALL[..3], true, "Z/V.mokuro"),
+        (text, &ALL[..2], false, "Z/V.mokuro"),
+        (Z, &ALL[..], true, "Z"),
+        (Z, &ALL[..3], true, "Z/V.cbz"),
+    ] {
+        let what = format!("{path} without {missing:?}, known: {known}");
+        let own = Own::in_a(true);
+        *own.env.hooks.there.lock() = Some(true);
+        if !known {
+            own.env.hooks.know(&["Z/W.cbz"]);
+        }
+        own.take_out(missing);
+        if missing == ALL {
+            std::fs::remove_dir(own.lib.join("Z")).unwrap();
+        }
+        let left = own.on_disk();
+        for answer in [AlreadyExists, TimedOut] {
+            let what = format!("{what}, {answer:?}");
+            own.fails_at("has", asked, answer);
+            unavailable(&own.delete(path).await, &what);
+            assert_eq!(own.on_disk(), left, "{what}");
+            own.remembers(&what);
+        }
+        // It has something else.
+        own.fails_at("has", "Z/U.cbz", AlreadyExists);
+        let r = own.delete(path).await;
+        assert_eq!(r.code(), 204, "{what}: {}", r.text());
+    }
+}
+
+/// Mokuro Reader deletes a series that is not taken whole file by file, each archive first.
+/// What belongs to the last one is gone with it, although a folder without an archive says
+/// nothing about where its volumes are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_files_of_the_last_volume_are_gone_with_it() {
+    let own = Own::new();
+    *own.env.hooks.there.lock() = Some(false);
+    for volume in ["V", "W"] {
+        for file in ["cbz", "mokuro", "webp"] {
+            let r = own.delete(&format!("{Z}{volume}.{file}")).await;
+            assert_eq!(r.code(), 204, "{volume}.{file}: {}", r.text());
+        }
+    }
+    assert_eq!(own.on_disk(), Vec::<String>::new());
 }
 
 /// A connected storage can hold a second one of a name.
@@ -671,11 +2082,17 @@ async fn a_name_that_stays_listed_is_not_gone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_deletes_of_one_volume_forget_it_once() {
     let own = Own::new();
+    *own.env.hooks.there.lock() = Some(true);
     let (a, b) = tokio::join!(own.delete(V), own.delete(V));
-    let mut codes = [a.code(), b.code()];
-    codes.sort();
-    assert_eq!(codes, [204, 404]);
+    assert_eq!([a.code(), b.code()], [204, 204]);
     own.forgot_v("two deletes");
+    // And of what is left of one.
+    let own = Own::corrected(true);
+    own.take_out(&["V.cbz"]);
+    let (a, b) = tokio::join!(own.delete(V), own.delete(V));
+    assert_eq!([a.code(), b.code()], [204, 204]);
+    assert_eq!(own.on_disk(), W_ONLY);
+    assert_eq!(own.deletes().len(), 4, "{:?}", own.deletes());
 }
 
 /// A series on a disk of its own.
@@ -766,8 +2183,8 @@ async fn a_series_whose_disk_is_not_there_is_an_error() {
     own.remembers("no folder");
 }
 
-/// A volume that somebody took out by hand is not told from one that is away: the series
-/// is refused, and the rest goes one by one.
+/// Nobody can say whether a volume that is missing was removed or is away: the series is
+/// refused, and the rest goes one by one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_that_was_emptied_by_hand_goes_one_by_one() {
     let own = Own::new();
@@ -823,7 +2240,7 @@ async fn a_delete_that_misses_a_volume_has_the_storage_looked_at() {
         (Z, 403, 1),
         (V, 204, 0),
         ("/mokuro-reader/Z/V.mokuro", 204, 0),
-        (V, 404, 0),
+        (V, 204, 0),
         (NONE, 404, 0),
     ] {
         let r = own.delete(path).await;
@@ -915,22 +2332,85 @@ async fn a_missing_series_folder_is_looked_at_and_made_like_any_other() {
 }
 
 /// A disk that is mounted in the library: all that is on it goes, and the empty folder it
-/// is mounted on stays.
+/// is mounted on stays, whatever the system says about that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_mount_folder_counts_as_deleted() {
+    use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
+    // Only the error shows it where the system does not tell of a disk.
+    let kinds: &[_] = match cfg!(unix) {
+        true => &[ResourceBusy, PermissionDenied, ReadOnlyFilesystem],
+        false => &[ResourceBusy],
+    };
+    for kind in kinds {
+        let what = format!("{kind:?}");
+        let mounted = |own: &Own, busy: (&'static str, &'static str)| {
+            let kind = *kind;
+            own.when(move |op, p| match op {
+                "device" if p.ends_with("Z") => error(io::ErrorKind::CrossesDevices),
+                _ if op == busy.0 && p.ends_with(busy.1) => error(kind),
+                _ => Ok(()),
+            });
+        };
+        let own = Own::new();
+        mounted(&own, ("rmdir", "Z"));
+        let r = own.delete(Z).await;
+        assert_eq!(r.code(), 204, "{what}: {}", r.text());
+        assert!(own.lib.join("Z").exists(), "{what}");
+        assert_eq!(own.on_disk(), Vec::<String>::new(), "{what}");
+        own.forgot_series(&what);
+        assert_eq!(own.delete(Z).await.code(), 204, "{what}, again");
+        // With a file left in it, it does not.
+        let own = Own::new();
+        std::fs::write(own.lib.join("Z/notes.txt"), b"x").unwrap();
+        mounted(&own, ("remove", "notes.txt"));
+        assert!(own.delete(Z).await.code() >= 400, "{what}");
+        assert_eq!(own.on_disk(), ["notes.txt"], "{what}");
+        assert!(!own.env.hooks.has("series_folder_removed Z"), "{what}");
+    }
+}
+
+/// A mounted folder that cannot be listed when its files went is an error.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_folder_that_cannot_be_listed_is_an_error() {
     let own = Own::new();
-    own.fails_at("rmdir", "Z", io::ErrorKind::ResourceBusy);
-    assert_eq!(own.delete(Z).await.code(), 204);
-    assert!(own.lib.join("Z").exists());
-    assert_eq!(own.on_disk(), Vec::<String>::new());
-    own.forgot_series("mounted");
-    // With a file left in it, it does not.
-    let own = Own::new();
-    std::fs::write(own.lib.join("Z/notes.txt"), b"x").unwrap();
-    own.fails_at("remove", "notes.txt", io::ErrorKind::PermissionDenied);
+    let mut asked = false;
+    own.when(move |op, p| match op {
+        "device" if p.ends_with("Z") => error(io::ErrorKind::CrossesDevices),
+        "rmdir" if p.ends_with("Z") => {
+            asked = true;
+            error(io::ErrorKind::PermissionDenied)
+        }
+        "list" if asked && p.ends_with("Z") => error(io::ErrorKind::Other),
+        _ => Ok(()),
+    });
     assert_eq!(own.delete(Z).await.code(), 403);
-    assert_eq!(own.on_disk(), ["notes.txt"]);
     assert!(!own.env.hooks.has("series_folder_removed Z"));
+}
+
+/// An empty folder that may not be removed is still there: the series keeps its records until
+/// the folder goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_folder_that_stays_is_an_error() {
+    for (kind, code) in [
+        (io::ErrorKind::PermissionDenied, 403),
+        (io::ErrorKind::ReadOnlyFilesystem, 500),
+        // Elsewhere that is what shows a disk.
+        #[cfg(target_os = "linux")]
+        (io::ErrorKind::ResourceBusy, 503),
+    ] {
+        let own = Own::new();
+        own.fails_at("rmdir", "Z", kind);
+        for _ in 0..2 {
+            assert_eq!(own.delete(Z).await.code(), code, "{kind:?}");
+            assert!(own.lib.join("Z").exists(), "{kind:?}");
+            assert!(!own.env.hooks.has("series_folder_removed Z"), "{kind:?}");
+        }
+        own.back();
+        assert_eq!(own.delete(Z).await.code(), 204, "{kind:?}");
+        assert!(!own.lib.join("Z").exists(), "{kind:?}");
+        own.forgot_series("the next try");
+    }
 }
 
 /// A folder of the system that nobody may read is on every disk of some file systems: the
@@ -991,7 +2471,7 @@ async fn a_series_delete_goes_on_after_a_file_that_stays() {
         assert!(!own.correction("W").exists(), "{name}");
         let forgot = own.forgot();
         assert!(forgot.iter().all(|c| c.ends_with("Z/W.cbz")), "{forgot:?}");
-        assert_eq!(forgot.len(), 3, "{forgot:?}");
+        assert_eq!(forgot.len(), 4, "{forgot:?}");
         // The volume alone can be finished, and the series.
         assert_eq!(own.delete(V).await.code(), 403, "{name}");
         own.back();
@@ -1043,8 +2523,24 @@ async fn an_upload_makes_the_folder_of_a_series_nobody_can_tell_about() {
     assert_eq!(own.send("PUT", new, &body).await, 201);
 }
 
-/// Bunko cannot tell a library that was emptied by hand from a disk that is away. Uploads
-/// into it work all the same.
+/// An upload that comes while another one makes that folder waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_waits_for_the_folder_that_another_one_makes() {
+    let own = Own::new();
+    own.goes(true);
+    *own.env.hooks.slow_owner.lock() = std::time::Duration::from_millis(500);
+    let body = cbz_bytes(2);
+    let second = async {
+        while !own.env.hooks.has("series_folder_created Z admin") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        own.send("PUT", W, &body).await
+    };
+    assert_eq!(tokio::join!(own.send("PUT", V, &body), second), (201, 201));
+}
+
+/// Bunko cannot tell a library that was emptied from a disk that is away. Uploads into it
+/// work all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_series_removed_by_hand_takes_uploads() {
     let own = Own::new();
@@ -1145,7 +2641,8 @@ async fn a_delete_is_finished_on_a_disk_that_was_mounted_again() {
         assert_eq!(own.delete(V).await.code(), 204, "{name}");
         assert_eq!(names(&own.lib.join("Z")), W_ONLY, "{name}");
         own.forgot_v(name);
-        assert_eq!(own.delete(V).await.code(), 404, "{name}, a third time");
+        assert_eq!(own.delete(V).await.code(), 204, "{name}, a third time");
+        own.forgot_v(name);
     }
 }
 
@@ -1270,6 +2767,44 @@ async fn a_folder_copy_whose_source_goes_is_an_error() {
             assert!(left.len() >= 3, "{what}");
         }
     }
+}
+
+/// COPY of a folder onto one whose disk goes, whenever that is: it says that it was copied only
+/// when nothing that the source does not have is left on that disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_copy_whose_destination_goes_is_an_error() {
+    let mut errors = 0;
+    for nth in 0.. {
+        assert!(nth < 80, "the destination is looked at without end");
+        let own = Own::new();
+        let (z, away) = own.series_disk();
+        let (at, mut steps) = ((z.clone(), away.clone()), 0);
+        own.when(move |o, p| {
+            if o == "list" && p == at.0 || o == "removed" {
+                if steps == nth {
+                    go(&at.0, &at.1, true);
+                }
+                steps += 1;
+            }
+            Ok(())
+        });
+        let r = own.copy("/mokuro-reader/series/", Z, "T").await;
+        if !away.exists() {
+            assert_eq!(r.code(), 204, "{}", r.text());
+            assert_eq!(names(&z), ["vol1.cbz"]);
+            break;
+        }
+        let left = names(&away);
+        let what = format!("gone at step {nth}: {} {left:?}", r.code());
+        match r.status.is_success() {
+            true => assert!(
+                !left.iter().any(|name| ALL.contains(&name.as_str())),
+                "{what}"
+            ),
+            false => errors += 1,
+        }
+    }
+    assert!(errors > 2, "it was never missed: {errors}");
 }
 
 /// COPY of a folder onto one: what cannot be read is no reason to delete, nor to say

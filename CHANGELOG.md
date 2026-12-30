@@ -5,7 +5,19 @@
 ### Fixed
 - **A delete that could not reach the storage answers with an error.** Try it again when the
   storage is there.
+- **A volume or series that somebody removed by hand can be deleted without an error**, as
+  long as the rest of the library is there.
+- **A volume counts as deleted when nothing of it is left**, its OCR, cover and corrections
+  included. When only a part of it could be deleted, delete it again: that takes the rest.
+- **A link in the library goes itself when you delete or replace it**, also when the file in
+  the library that it leads to is not there any more. What it leads to stays.
+- **An uploader can delete their volume in somebody else's series** without an error for the
+  text and cover that went with it.
+- **Two uploads that start a series at the same moment both go through** when they are one
+  account's, or the series has no owner.
 - **A series keeps its owner, or stays without one, while volumes of it are not there.**
+- **A volume or series that is renamed in the cloud keeps its uploader, its owner and its
+  corrections.**
 
 ## [0.8.0-beta.4] - 2026-12-27
 

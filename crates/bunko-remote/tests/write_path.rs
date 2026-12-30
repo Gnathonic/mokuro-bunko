@@ -2855,6 +2855,68 @@ fn path_id_profiles() -> [Profile; 4] {
     ]
 }
 
+/// Whether the storage has a file at this moment is asked of the storage, whatever its ids
+/// are, and what the library lists says nothing about it. It costs a listing of each folder on
+/// the way, once. Only where a listing says that it left something out, and the ids are paths,
+/// is each path asked for too.
+#[test]
+fn whether_the_storage_has_a_file_is_asked_of_the_storage() {
+    let by_id: [Profile; 3] = [
+        ("drive_like", FakeBackend::drive_like),
+        ("onedrive_like", FakeBackend::onedrive_like),
+        ("mega_like", FakeBackend::mega_like),
+    ];
+    for (name, mk) in path_id_profiles().into_iter().chain(by_id) {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")]);
+        t.wait_steady();
+        let has = |rels: &[&str]| {
+            let paths: Vec<PathBuf> = rels.iter().map(|rel| t.abs(rel)).collect();
+            fs::has_any(&paths)
+        };
+        t.fake.reader_delete(&format!("{FOLDER}/S/v.cbz"));
+        assert!(
+            !has(&["S/v.cbz", "S/x.cbz", "T", "T/v.cbz"]).unwrap(),
+            "{name}"
+        );
+        t.fake.reader_put(&format!("{FOLDER}/S/v.cbz"), b"again");
+        t.fake
+            .reader_put(&format!("{FOLDER}/T/\u{304b}\u{3099}.cbz"), b"zip");
+        for rel in ["S/v.cbz", "s/V.cbz", "T", "T/\u{304c}.cbz"] {
+            assert!(has(&[rel]).unwrap(), "{name}: {rel}");
+        }
+        t.settle_feed();
+        let calls = || (t.fake.calls(FakeOp::Contents), t.fake.calls(FakeOp::Stat));
+        let cost = |rels: &[&str], what: &str| {
+            let before = calls();
+            assert!(!has(rels).unwrap(), "{name}, {what}");
+            (calls().0 - before.0, calls().1 - before.1)
+        };
+        let missing = ["S/x.cbz", "S/y.cbz", "S/z.cbz"];
+        assert_eq!(cost(&missing, "all is listed"), (2, 0), "{name}");
+        t.fake
+            .reader_put_sealed(&format!("{FOLDER}/S/odd.cbz"), b"zip");
+        let each = if t.fake.caps().path_ids { 3 } else { 0 };
+        assert_eq!(cost(&missing, "one is left out"), (2, each), "{name}");
+        if each > 0 {
+            assert!(has(&["S/odd.cbz"]).unwrap(), "{name}");
+        }
+        t.fake
+            .fail_next(FakeOp::Contents, BErr::Fatal("no answer".into()));
+        assert!(has(&["S/x.cbz"]).is_err(), "{name}");
+    }
+}
+
+/// As long as Bunko has not found the library folder, nobody can say what is in it.
+#[test]
+fn whether_a_storage_without_its_library_folder_has_a_file_is_not_known() {
+    let fake = FakeBackend::webdav_plain();
+    fake.throttle_for(Duration::from_secs(3600));
+    let t = T::new(fake, &[("S/v.cbz", b"zip")]);
+    for rel in ["S/v.cbz", "S/none.cbz", "None"] {
+        assert!(fs::has_any(&[t.abs(rel)]).is_err(), "{rel}");
+    }
+}
+
 /// Every name the store lists in the folder `rel`, sorted.
 fn listed_in(t: &T, rel: &str) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(t.abs(rel))

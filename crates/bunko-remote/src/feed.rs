@@ -140,6 +140,9 @@ const SIG_CAP: usize = 20_000;
 /// Direct listings a restart may spend proving a vanished root was merged away.
 const VACATED_MAX_LISTINGS: usize = 200;
 
+/// How many deletes the server is told of together at most: other events wait meanwhile.
+const REMOVED_AT_ONCE: usize = 500;
+
 const HOOK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS feed_hook(id INTEGER PRIMARY KEY, \
     kind TEXT NOT NULL, a TEXT NOT NULL, b TEXT NOT NULL DEFAULT '', c TEXT NOT NULL DEFAULT '', \
     is_dir INTEGER NOT NULL DEFAULT 0);";
@@ -171,6 +174,12 @@ pub trait CloudHooks: Send + Sync {
     fn moved(&self, from: &Path, to: &Path, is_dir: bool);
     /// A delete, after its tombstone expired.
     fn removed(&self, path: &Path, is_dir: bool);
+    /// Several of them, in this order: [`CloudHooks::removed`] for each.
+    fn all_removed(&self, gone: &[(PathBuf, bool)]) {
+        for (path, is_dir) in gone {
+            self.removed(path, *is_dir);
+        }
+    }
     /// The same where the ids are paths: a folder or a server that lists `path` no more. Its
     /// disk can be away, so nobody deleted it.
     fn unlisted(&self, path: &Path, is_dir: bool) {
@@ -777,6 +786,8 @@ struct Core<B: Backend> {
     synced: watch::Sender<bool>,
     /// A look was asked for and has not begun ([`FeedHandle::look_again`]).
     asked: Arc<AtomicBool>,
+    /// The queued move that the hooks are told of now, or were last ([`FeedHandle::moving`]).
+    told: Arc<AtomicI64>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -1380,22 +1391,38 @@ impl<B: Backend> Core<B> {
         let Some(last) = rows.last().map(|r| r.0) else {
             return;
         };
-        for (_, kind, a, b, cv, is_dir) in &rows {
+        // The server is told of deletes together that follow one another.
+        let removed = |row: &Row| row.1 == "removed" && !self.caps.path_ids;
+        let mut rows = rows.as_slice();
+        while let Some((row, rest)) = rows.split_first() {
+            let run = rows.iter().take(REMOVED_AT_ONCE).take_while(|r| removed(r));
+            let run = run.count();
+            if run > 0 {
+                let gone = rows[..run].iter().filter_map(|(_, _, a, _, _, is_dir)| {
+                    Some((self.abs(&RelPath::parse(a)?), *is_dir))
+                });
+                let gone: Vec<(PathBuf, bool)> = gone.collect();
+                if let Some(h) = &self.hooks {
+                    h.all_removed(&gone);
+                }
+                rows = &rows[run..];
+                continue;
+            }
+            rows = rest;
+            let (id, kind, a, b, cv, is_dir) = row;
             let Some(rel) = RelPath::parse(a) else {
                 continue;
             };
             match kind.as_str() {
                 "moved" => {
                     if let (Some(h), Some(to)) = (&self.hooks, RelPath::parse(b)) {
+                        self.told.store(*id, Ordering::Relaxed);
                         h.moved(&self.abs(&rel), &self.abs(&to), *is_dir);
                     }
                 }
                 "removed" => {
                     if let Some(h) = &self.hooks {
-                        match self.caps.path_ids {
-                            true => h.unlisted(&self.abs(&rel), *is_dir),
-                            false => h.removed(&self.abs(&rel), *is_dir),
-                        }
+                        h.unlisted(&self.abs(&rel), *is_dir);
                     }
                 }
                 "sidecar" => {
@@ -1432,6 +1459,7 @@ impl<B: Backend> Core<B> {
         {
             tracing::warn!("feed hook queue: {e}");
         }
+        self.told.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1470,6 +1498,7 @@ impl<B: Backend> Feed<B> {
                 held_back: Arc::default(),
                 synced: watch::channel(false).0,
                 asked: Arc::default(),
+                told: Arc::default(),
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1547,6 +1576,8 @@ impl<B: Backend> Feed<B> {
             held_back: self.core.held_back.clone(),
             synced: self.core.synced.subscribe(),
             asked: self.core.asked.clone(),
+            told: self.core.told.clone(),
+            path_ids: self.core.caps.path_ids,
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1608,6 +1639,9 @@ pub struct FeedHandle {
     synced: watch::Receiver<bool>,
     /// See [`Core::asked`].
     asked: Arc<AtomicBool>,
+    /// See [`Core::told`].
+    told: Arc<AtomicI64>,
+    path_ids: bool,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1633,6 +1667,24 @@ impl FeedHandle {
                 RelPath::from_segments(rel.segments()[..k].iter().cloned())
                     .is_some_and(|dir| held.contains(&dir))
             })
+    }
+
+    /// What was moved in the storage, while the hooks are still to be told, by its former name.
+    /// Also what is gone but can turn out to be moved: its name is still that one. `running`:
+    /// with the move that they are told of at this moment.
+    pub(crate) fn moving(&self, running: bool) -> rusqlite::Result<HashMap<PathBuf, PathBuf>> {
+        let idx = self.index.lock();
+        let first = self.told.load(Ordering::Relaxed) + i64::from(!running);
+        // Where an id is a path, what is gone never comes back as a move.
+        let sql = "SELECT a, b FROM feed_hook WHERE kind = 'moved' AND id >= ?1 \
+                   UNION ALL SELECT path, path FROM tombstone WHERE applied = ?2 AND NOT ?3";
+        let mut names = idx.conn().prepare_cached(sql)?;
+        names
+            .query_map(params![first, TOMB_LIVE, self.path_ids], |r| {
+                let path = |at: usize| r.get(at).map(|rel: String| self.root.join(rel));
+                Ok((path(0)?, path(1)?))
+            })?
+            .collect()
     }
 
     /// Bunko itself deleted the folder `dir`, and the index has it no more: one made there

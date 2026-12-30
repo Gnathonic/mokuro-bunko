@@ -410,7 +410,7 @@ impl Drop for SinkReg {
 enum Pending {
     Moved(PathBuf, PathBuf, bool),
     Merged(PathBuf, PathBuf, bool),
-    Removed(PathBuf, bool),
+    Removed(Vec<(PathBuf, bool)>),
     Unlisted(PathBuf, bool),
     Sidecar(PathBuf),
     Discarded(PathBuf),
@@ -421,7 +421,7 @@ impl Pending {
         match self {
             Pending::Moved(a, b, d) => h.moved(&a, &b, d),
             Pending::Merged(a, b, d) => h.merged(&a, &b, d),
-            Pending::Removed(a, d) => h.removed(&a, d),
+            Pending::Removed(gone) => h.all_removed(&gone),
             Pending::Unlisted(a, d) => h.unlisted(&a, d),
             Pending::Sidecar(a) => h.sidecar_overwritten(&a),
             Pending::Discarded(a) => h.ocr_discarded(&a),
@@ -441,6 +441,9 @@ struct SlotState {
 struct HookSlot {
     events: Arc<Events>,
     state: Mutex<SlotState>,
+    /// The pending moves ([`LibraryStore::moving`]). Not in `state`, which is locked while
+    /// the pending ones run.
+    moving: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
     /// Set once the server installed its hooks (submissions wait for it).
     installed: Arc<AtomicBool>,
     installed_notify: Arc<tokio::sync::Notify>,
@@ -454,7 +457,12 @@ impl HookSlot {
                 drop(g);
                 self.events.call(move || p.run(h.as_ref()));
             }
-            None => g.pending.push(p),
+            None => {
+                if let Pending::Moved(from, to, _) = &p {
+                    self.moving.lock().push((from.clone(), to.clone()));
+                }
+                g.pending.push(p);
+            }
         }
     }
 
@@ -466,8 +474,12 @@ impl HookSlot {
         let pending = std::mem::take(&mut g.pending);
         if !pending.is_empty() {
             // Under the lock, so a concurrent notification cannot overtake these.
+            let moving = self.moving.clone();
             self.events.call(move || {
                 for p in pending {
+                    if let Pending::Moved(..) = &p {
+                        moving.lock().remove(0);
+                    }
                     p.run(h.as_ref());
                 }
             });
@@ -485,7 +497,11 @@ impl CloudHooks for HookSlot {
     }
 
     fn removed(&self, path: &Path, is_dir: bool) {
-        self.dispatch(Pending::Removed(path.into(), is_dir));
+        self.all_removed(&[(path.into(), is_dir)]);
+    }
+
+    fn all_removed(&self, gone: &[(PathBuf, bool)]) {
+        self.dispatch(Pending::Removed(gone.to_vec()));
     }
 
     fn unlisted(&self, path: &Path, is_dir: bool) {
@@ -1055,6 +1071,7 @@ impl<B: Backend> RemoteStore<B> {
         let hooks = Arc::new(HookSlot {
             events: events.clone(),
             state: Mutex::new(SlotState::default()),
+            moving: Arc::default(),
             installed: hooks_set.clone(),
             installed_notify: hooks_notify.clone(),
         });
@@ -2379,6 +2396,17 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         })
     }
 
+    /// A name that no entry is shown under is no entry's.
+    fn has_any(&self, paths: &[PathBuf]) -> io::Result<bool> {
+        let rels: Vec<RelPath> = paths.iter().filter_map(|p| self.rel(p).ok()).collect();
+        let core = self.core.clone();
+        let has = self.block_on("has_any", async move { core.has_any(&rels).await });
+        if !matches!(has, Ok(false)) {
+            self.core.feed.look_again();
+        }
+        has.map_err(berr_to_io)
+    }
+
     /// Room for `len` bytes above the free-space floor, after evicting the spool and
     /// the blobs: a PUT that states its length is refused (507) before its body. A
     /// length the disk could not hold above its floor even empty is refused before
@@ -2464,5 +2492,22 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
 
     fn look_again(&self) {
         self.core.feed.look_again();
+    }
+
+    fn moving(&self) -> HashMap<PathBuf, PathBuf> {
+        // Who is told of the changes, one after the other: the move that is told now is over.
+        let told = std::thread::current().id() == self.events.thread;
+        let mut moves = self.core.feed.moving(!told).unwrap_or_else(|e| {
+            tracing::warn!("the moves in the storage that wait: {e}");
+            // Nobody can say: it can be anything here.
+            HashMap::from([(self.root().into(), self.root().into())])
+        });
+        // After the feed's queue: from there they come here.
+        moves.extend(self.hooks.moving.lock().iter().cloned());
+        if told {
+            // And those behind it have not happened yet.
+            moves.iter_mut().for_each(|(was, now)| now.clone_from(was));
+        }
+        moves
     }
 }

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -17,7 +17,8 @@ use bunko_remote::index::Index;
 use bunko_remote::status::LeaseEvent;
 use bunko_remote::webdav::{WebDavBackend, WebDavConfig};
 use bunko_remote::{
-    Backend, CaseMergePolicy, EngineState, MergeChoice, MergeRecord, RemoteStore, RemoteStoreConfig,
+    Backend, CaseMergePolicy, ChangeItem, EngineState, MergeChoice, MergeRecord, RemoteStore,
+    RemoteStoreConfig,
 };
 use bunko_store::{Durability, LibraryStore, Mode, MountGuard, Origin, WriteIntent, fs};
 use parking_lot::Mutex;
@@ -533,6 +534,23 @@ impl<B: Backend + 'static> Lib<B> {
         self
     }
 
+    /// The feed stops with what it has just seen, until the guard goes: what changes in
+    /// the storage meanwhile is not in the index. (Its first look goes on while the store
+    /// is steady already.)
+    fn hold_feed(&self) -> HeldFeed<'_, B> {
+        let (seen, looked) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (seen, wait) = (Mutex::new(seen), Mutex::new(wait));
+        let hook = move |_: &[ChangeItem]| {
+            let _ = seen.lock().send(());
+            let _ = wait.lock().recv_timeout(WAIT);
+        };
+        self.store.feed().set_page_hook(Some(Arc::new(hook)));
+        self.store.feed().poll_now();
+        looked.recv_timeout(WAIT).expect("the feed looks");
+        HeldFeed(self, go)
+    }
+
     fn abs(&self, rel: &str) -> PathBuf {
         let mut p = self.root.clone();
         p.extend(rel.split('/').filter(|s| !s.is_empty()));
@@ -563,6 +581,15 @@ impl<B: Backend + 'static> Lib<B> {
             "{:?}",
             self.store.outbox()
         );
+    }
+}
+
+/// See [`Lib::hold_feed`]. Its end ends the wait, for every later look too.
+struct HeldFeed<'a, B: Backend + 'static>(&'a Lib<B>, #[allow(dead_code)] mpsc::Sender<()>);
+
+impl<B: Backend + 'static> Drop for HeldFeed<'_, B> {
+    fn drop(&mut self) {
+        self.0.store.feed().set_page_hook(None);
     }
 }
 
@@ -774,6 +801,7 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
         dav.put(&[b"Saga"], b"extras", b"a file");
         let tmp = TempDir::new().unwrap();
         let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        let held = t.hold_feed();
         dav.make(&[b"Saga"], b"extras");
         dav.put(&[b"Saga", b"extras"], b"Vol 9.cbz", b"nine");
         dav.state.lock().deletes.clear(); // the probe's
@@ -782,6 +810,7 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
             false => fs::remove_file(t.abs("Saga/extras")),
         }
         .unwrap_err();
+        drop(held);
         match series {
             true => assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}"),
             false => assert!(bunko_store::is_conflict(&e), "{e}"),
@@ -814,9 +843,11 @@ fn a_webdav_file_in_the_place_of_a_folder_is_never_deleted() {
         dav.make(&[b"Saga"], b"extras");
         let tmp = TempDir::new().unwrap();
         let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        let held = t.hold_feed();
         dav.put(&[b"Saga"], b"extras", b"a file");
         dav.state.lock().deletes.clear(); // the probe's
         let e = fs::remove_dir_all(t.abs(dir)).unwrap_err();
+        drop(held);
         assert_eq!(
             e.kind(),
             std::io::ErrorKind::DirectoryNotEmpty,
@@ -838,9 +869,13 @@ fn a_file_in_the_place_of_a_folder_in_a_library_folder_is_never_deleted() {
         disk.make(&[], b"Saga");
         disk.make(&[b"Saga"], b"extras");
         let t = disk.open(&tmp).steady();
+        // Bunko still shows the folder: once it shows the file, a delete takes that.
+        let held = t.hold_feed();
         std::fs::remove_dir(disk.at(&[b"Saga"], b"extras")).unwrap();
         disk.put(&[b"Saga"], b"extras", b"a file");
+        assert!(fs::is_dir(t.abs("Saga/extras")), "{dir}");
         let e = fs::remove_dir_all(t.abs(dir)).unwrap_err();
+        drop(held);
         assert_eq!(
             e.kind(),
             std::io::ErrorKind::DirectoryNotEmpty,
@@ -926,10 +961,12 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_renamed() {
         let tmp = TempDir::new().unwrap();
         let backend = Arc::new(dav.connect(&tmp));
         let t = Lib::open(backend.clone(), &tmp).steady();
+        let held = t.hold_feed();
         dav.make(&[b"Saga"], b"extras");
         dav.put(&[b"Saga", b"extras"], b"Vol 9.cbz", b"nine");
         let (from, to) = (t.abs("Saga/extras"), t.abs("Saga/more"));
         let e = fs::rename(&from, &to).unwrap_err();
+        drop(held);
         assert!(bunko_store::is_conflict(&e), "{e}");
         if slash {
             // The driver by itself: what a look before it cannot rule out.
@@ -1030,8 +1067,10 @@ fn a_webdav_folder_that_only_its_parent_shows_is_never_deleted() {
         assert_eq!(dav.list(&[series, b"a+b"]).len(), 1);
     }
     // One that is gone from its parent too was not deleted by this; the feed drops it.
+    let held = t.hold_feed();
     dav.state.lock().tree.remove(&dav_path(&[], b"Gone"));
     let e = fs::remove_dir_all(t.abs("Gone")).unwrap_err();
+    drop(held);
     assert!(bunko_store::is_unavailable(&e), "{e}");
     wait_until("the feed", || !fs::exists(t.abs("Gone")));
 }
@@ -1122,10 +1161,12 @@ fn a_rename_onto_an_unlisted_folder_is_refused_as_a_taken_name() {
         dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
         let tmp = TempDir::new().unwrap();
         let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        let held = t.hold_feed();
         dav.make(&[b"Saga"], b"Vol 2.cbz");
         dav.put(&[b"Saga", b"Vol 2.cbz"], b"Vol 9.cbz", b"nine");
         let (from, to) = (t.abs("Saga/Vol 1.cbz"), t.abs("Saga/Vol 2.cbz"));
         let e = fs::rename(&from, &to).unwrap_err();
+        drop(held);
         assert!(bunko_store::is_conflict(&e), "{redirects}: {e}");
         assert_eq!(fs::read(&from).unwrap(), b"one", "{redirects}");
         assert_eq!(dav.list(&[b"Saga"]).len(), 2, "{redirects}");

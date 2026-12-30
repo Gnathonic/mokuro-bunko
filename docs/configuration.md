@@ -459,7 +459,17 @@ folders may be chosen depends on who chooses:
   wrote does not go there but is deleted at once: an OCR file, a cover, and also a
   volume uploaded through Bunko. A file that is replaced is overwritten.
   A series folder that is a disk of its own is not deleted whole: delete its volumes one by
-  one.
+  one. That works for volumes that Bunko itself wrote there. Others cannot go to the hidden
+  folder, which is on another disk: delete those by hand.
+- **Removed by hand.** In any library, deleting a volume or a series that somebody already
+  removed outside Bunko counts when another volume of the series is still there, and another
+  series if the library has more. For a whole series, at least half of the other series have
+  to be there. Otherwise it could be on a disk that is away, and the delete is an error. So
+  if you remove all volumes of a series, remove its empty folder too. Do the same when a
+  delete broke off, left a series folder without volumes, and trying again does not help. In
+  a connected folder or a library elsewhere it can take a moment after the removal until the
+  delete counts. Text, cover, OCR layers and corrections that are still there of such a
+  volume are deleted with it.
 - **A missing folder** (an unplugged disk, a share that is down) makes the library
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a

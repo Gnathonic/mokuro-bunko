@@ -474,7 +474,11 @@ uploader), replacing the ownership rows of 4.4 step 4, step 10 and 4.6:
   layer of the one above it (`V.curated.cbz`, `V.edit.cbz`, `V.curated-2.cbz` beside `V.cbz`)
   passes control up to it. A new one is otherwise 403
   `Permission denied: this file belongs to a volume this account did not upload`; an existing
-  one keeps 4.4's replace refusal. What nothing governs is the folder owner's to replace or delete;
+  one keeps 4.4's replace refusal. What nothing governs is the folder owner's to replace or delete,
+  except that a DELETE of a volume that is not listed, or of its text or cover, is also its recorded
+  uploader's. Where neither the name nor a volume of it is listed or recorded any more, a DELETE of the
+  volume, its text or its cover is also the account's that deleted it (its last 200 audit entries say so),
+  and one of a series folder that is not listed is its owner's;
   a new volume in an unowned folder is anyone's to add;
 * nobody below `MODIFY_DELETE` creates such a hiding archive beside a listed volume, its
   controller included: 403 `Permission denied: this name is kept for a layer of the volume beside
@@ -1045,19 +1049,79 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
    multistatus of `<response><href/><status/></response>`.
 5. **Rust 0.8: `204` only when the storage said yes to every file.**
    * A `.cbz` goes as its text, cover and layers, then the archive, then the corrections (`edit`, `curated`), and
-     the first file that stays ends it with an error; the records go last. The next DELETE takes the rest.
+     the first file that stays ends it with an error. So does an archive that is there again: it is asked for before
+     each correction, and the folder is listed at the end. Nothing more goes then, `503`. What came to the volume
+     meanwhile goes at the end too, and the folder is listed once more then: what is still there is `503`. The
+     volume's records, and every account's own corrections of it, go once the archive went, whatever stays beside it.
+   * A file by itself (a text, an account's own correction) and the folder of a series are looked for after the
+     storage's yes. One that is still there is `503`, and the next DELETE goes on: a pool of disks can hold several,
+     and one goes for each yes.
+   * A symbolic link in the library goes itself, as the volume, the file or the series of its name: by a DELETE, by a
+     MOVE onto it and by a COPY of a file onto it. What it leads to stays. (A folder is copied into the one that the
+     link leads to.) So does a link to nothing, when the place that it names is in the library. One that leads out of
+     the library is refused when it is asked for by its own name, whether something is there or not, as that can be on
+     a disk that is away: DELETE `404`, MOVE or COPY onto it `403`. The library does not list a link to nothing: its
+     volume is hidden (below). As long as a link is there, whatever it leads to, a DELETE of it is not `204`.
+   * A network share lists a file or a folder whose removal it said yes to until nobody has it open any more. That one
+     is gone too, for the rest of the request (`Effects::went`), as long as it is only listed (`fs::is_going`): nothing
+     can be opened there, by "not found" or, on Windows, by the system's own "delete pending". Only a plain file or a
+     folder is opened for that: anything else is there. One that can be opened, or where nobody can say, is there. Such
+     a file's folder cannot go yet: a DELETE of the series, or a MOVE onto it, is `503` then, with its volumes gone and
+     forgotten, and the next one takes the folder. A later DELETE of such a file is `503` until nobody reads it, and so
+     is one that finds it left of a volume. Where the storage does not give the name of an archive to a new file until
+     then, a COPY onto it is an error.
+   * A `.cbz` that is not there is `204` only when its folder lists nothing more of it: the files that a DELETE of
+     the archive would take, by any spelling of its name. Where the answer would be `204`, what is listed goes
+     first, also when somebody removed the archive by hand (the records stay then): under the DAV and write locks
+     of an ordinary DELETE, looked at again under them, the corrections last, each file with the storage's yes and
+     an audit entry of its own. Whatever stays is an error, and the next DELETE takes the rest. Once the archive is
+     listed again nothing more goes: `503`. Where the answer is an error, as the volume can be on a disk that is
+     away, nothing goes at all. A file that a listed archive has is not left over and stays, whatever its name could
+     mean too: `V.id.mokuro` beside `V.cbz` is the layer `id` of that one, once `V.id.cbz` is not there.
+   * What is left of a volume is deleted by whoever could delete the volume, and by the account whose DELETE broke
+     off. That one is known by its audit entry, `delete` of the archive with `details {"complete": false, "left":
+     {<file>: <version>}}`: while each file has that version and no volume of the name has a record. By the same
+     entry such a volume counts as gone, whatever else the library shows. When the archive is there again, the entry
+     has the corrections that were beside it when it went and did not go, with the versions they had then.
+   * A DELETE of a series goes volume by volume on the server's own disk: when one breaks off, the others go, and
+     the next DELETE, of the series or of that volume, takes the rest. The folder goes last. When it stays, that is
+     an error too, but for the empty folder that a disk is mounted on: that counts as gone, whatever the system
+     answered to its removal. It is known by its device, which is not that of the folder around it, or on Linux by
+     its mount id (`fs::is_mounted`); where the system tells neither, by the answer "in use".
    * A volume Bunko has a record of (`volume_uploads`, `ocr_sidecars`, `volume_identities`, `series_entry_cache`)
-     and the library does not list is *hidden*, unless another listed archive has its id. A DELETE of it is
-     `503`, `Retry-After: 60`, never `404`. A `PROPFIND` with `Depth: 0` of a missing series folder that has hidden
+     and the library does not list is *hidden*, unless another listed archive has its id. The name asked for and the
+     recorded one are compared by the filename fold. A DELETE of it is
+     `503`, `Retry-After: 60`, never `404`, unless it is *gone* (below). `V.id.mokuro[.gz]` belongs to `V.cbz` as a
+     layer and to `V.id.cbz` as its text here: it is hidden with either. A `PROPFIND` with `Depth: 0` of a missing series folder that has hidden
      volumes is answered as a folder, for an account that may add files (any other gets the `404`): Mokuro Reader
      sends the DELETE or the upload only then. A PUT into such a series makes the folder, and so does a MKCOL;
      neither changes who owns the series.
      With a volume goes its id under any other name that is not listed and that no other table has: a rename left
      it there.
-   * A folder with hidden volumes in it is `403` and nothing of it goes: its volumes go one by one. When one breaks
-     off, only what is gone is forgotten, and the series keeps its owner.
-   * A `.mokuro`, `.mokuro.gz` or `.webp` that is not there and whose archive its folder does not list either is
-     `204`: Mokuro Reader deletes the archive first.
+     So does all that is recorded of it, its uploader too, under any other spelling of its name that is not listed:
+     one name is one volume. A name whose file or folder was renamed in the connected storage itself counts as
+     listed until its records have followed (`LibraryStore::moving`), and so does one that is gone from there and
+     can turn out to be renamed. The same holds for everything else that forgets or moves records and corrections
+     by another spelling, after a DELETE, a MOVE or a change in the storage. When Bunko deletes what was renamed
+     before the records have followed, they go too, if the two names differ in their spelling only.
+   * What is not listed is *gone*, and not on a disk that is away, when the library shows at that moment that its
+     place is there. Its series folder lists an archive, in it or below, and the library folder another series that
+     Bunko has a record of, if there is one; or its series folder is not listed, and at least half of the other
+     series with records are, and at least one. A series folder without an archive, a folder that cannot be read
+     and a remote store that is not `Online` prove nothing. A DELETE of a hidden volume or series that is gone, and
+     of any missing `.cbz`, `.mokuro`, `.mokuro.gz` or `.webp` that is, is `204`, as often as it is sent. Nothing
+     is forgotten and there is no audit entry: Bunko did not see it go.
+   * What is there by another spelling of its name when the DELETE looks again is not gone: `503`.
+   * Before each such `204`, and that of the last point, a connected storage (`LibraryStore::has_any`) is asked itself whether it has that file,
+     that folder or one of the hidden volumes of the folder, in any letter case and Unicode form, whatever its
+     index lists. If it has, or does not say, the answer is `503`. In every library a folder with hidden volumes is
+     looked at again once they are found to be gone, and again before the rest of it goes: if other volumes are in it
+     by then, that is `503`.
+   * A folder with hidden volumes in it that are not gone is `403` and nothing of it goes: its volumes go one by
+     one. When they are gone the rest goes, and only that is forgotten. In both cases, and when a DELETE breaks
+     off, the series keeps its owner.
+   * A `.mokuro`, `.mokuro.gz` or `.webp` that is not there, that belongs to no hidden volume and whose archive its
+     folder does not list either is `204` in any case: Mokuro Reader can delete the archive first.
 See QUIRK 14.3 for the lock-conflict "wipe" path on virtual folders.
 
 #### 8.3.6 MKCOL (`request_server.py:488-539`, `resources.py:1340-1373`)
@@ -1120,7 +1184,9 @@ Bunko-specific handlers (authoritative semantics):
   `shutil.copy2` (preserves mtime/permission bits); `archive_written = dst` if `.cbz`; DB `_forget_ocr_records(new, archive_too=False)`;
   audit `copy`. **No `record_volume_upload` for the copy (the copy is untracked/unowned; QUIRK)**. Sidecars not
   copied. `201` (new) / `204` (overwrite; WsgiDAV `delete()`s the existing destination file first, which also
-  runs the file `delete` side effects, i.e. its sidecars go if it is a `.cbz`).
+  runs the file `delete` side effects, i.e. its sidecars go if it is a `.cbz`). **0.8:** where a DELETE of the
+  `.cbz` at the destination broke off, what that left goes first (8.3.5, by its audit entry; not with
+  `Overwrite: F`), or the COPY is an error. Nothing else goes for a COPY or MOVE to a name where nothing is.
 * **Folder MOVE**: if the destination exists (`Overwrite: T`) WsgiDAV first `delete()`s it (rmtree + DB forgets,
   as DELETE). Then `move_recursive`: requires `folder_path` set and destination in the library
   (`support_recursive_move`); locks `[src, dst]` (`423` on conflict); records `.cbz` volume paths under the folder;
@@ -1136,7 +1202,9 @@ Bunko-specific handlers (authoritative semantics):
   folds like it, a source member is copied onto the destination member spelled in any case (which keeps its
   spelling), and the delete hooks get the paths really listed. A source or destination folder holding a
   case-variant group anywhere below it answers 409 (the freeze), and a member whose name the
-  destination lists only in another spelling answers 409 rather than making a second one. Folder `copy_move_single` creates the
+  destination lists only in another spelling answers 409 rather than making a second one. A destination with
+  hidden volumes (8.3.5) that are not gone is `403` and nothing of it goes; when a member that was listed is
+  not there any more, or a volume is out of sight once the others went, that is `503`. Folder `copy_move_single` creates the
   destination directory only if it is a library path (`dest_type == "library"`).
 * The auth gate only requires `MODIFY_DELETE` (or progress write for per-user *source*) and checks the
   Destination only for compiled metadata paths (4.3 step 6).
@@ -1269,8 +1337,9 @@ for a correction's COPY, `[dst]` for any other COPY. When one is held:
 * after 5 s: `423` and one audit `lock_conflict`, as without the wait.
 
 In a DELETE of one file, the text, cover or other layer of a listed volume (not a correction or the curated layer) is not
-compared, whoever wrote it last. A PUT does not wait: its
-`423` verdict has `retry: true`. A COPY or MOVE of a folder onto one above it is refused (403) before any lock.
+compared, whoever wrote it last. A PUT whose lock is held answers `423` at once, with `retry: true`. Only while another
+request is making a series folder, its own or any other, does it wait for the end of that and ask once more
+(`lock_in_new_series`). A COPY or MOVE of a folder onto one above it is refused (403) before any lock.
 
 ### 8.8 Writers (`resources.py:1476-1852`): atomic, verified, digest-checked
 
@@ -1670,7 +1739,7 @@ Numbered for cross-reference. **[VERIFIED]** = reproduced against the real app/W
 | 14.17 | Two independent auth limiters (WebDAV vs login/queue pages); limiter map grows per distinct key; failures from non-existent users count the same as existing ones. | Q7. |
 | 14.18 | No SIGTERM handler. | **FIX** (1.2). |
 | 14.19 | Non-UTF-8 request path => 500 from the DAV layer. | 400/404. |
-| 14.20 | A symlink leaving the library is listed but 404 on access; a symlink inside to another in-library path works. | replicate resolve-and-contain. |
+| 14.20 | A symlink leaving the library is listed but 404 on access; a symlink inside to another in-library path works. | replicate resolve-and-contain. What goes is the link (8.3.5). |
 | 14.21 | COPY'd `.cbz` is untracked (no owner row); COPY over an existing `.cbz` deletes the destination first, which also deletes its sidecars and ownership. MOVE over an existing destination `os.replace`s without that cleanup. | replicate, or document. |
 | 14.22 | `handle_move` for a library file requires `MODIFY_DELETE`, so `uploader` may rename nothing, even its own uploads. | replicate. |
 | 14.23 | Anonymous GET of `/mokuro-reader/` (with trailing slash) bypasses the "browse disabled" 401 (only the exact strings `/` and `/mokuro-reader` are gated), then 403 "Directory browsing is not enabled". | harmless. |

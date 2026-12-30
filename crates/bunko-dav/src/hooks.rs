@@ -73,23 +73,44 @@ pub trait DavHooks: Send + Sync + 'static {
     fn forget_ocr_sidecars_of_volume(&self, _rel: &str) {}
     /// A `.mokuro`/`.mokuro.gz` was written, deleted or moved over WebDAV.
     fn forget_ocr_sidecar(&self, _rel: &str) {}
-    /// An archive is about to be put at `rel`: is that, in any spelling, the name of a volume
+    /// Archives are about to be put at `rels`: is each, in any spelling, the name of a volume
     /// that the server has a record of and the library does not list now? No upload is
-    /// recorded for the new file then: that volume's uploader, or none, stays.
-    fn is_volume_out_of_sight(&self, _rel: &str) -> bool {
-        false
+    /// recorded for the new file then: that volume's uploader, or none, stays. One answer for
+    /// each, asked once for all of a request.
+    fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
+        vec![false; rels.len()]
+    }
+    /// [`Self::are_volumes_out_of_sight`] for one.
+    fn is_volume_out_of_sight(&self, rel: &str) -> bool {
+        self.are_volumes_out_of_sight(&[rel.to_string()]) != [false]
     }
     /// A library file was moved: ownership follows it (upsert), unless `out_of_sight`:
-    /// what [`Self::is_volume_out_of_sight`] said of the new name before.
+    /// what [`Self::are_volumes_out_of_sight`] said of the new name before.
     fn rename_volume_upload(&self, _old_rel: &str, _new_rel: &str, _out_of_sight: bool) {}
     /// A library folder was deleted (or overwritten by a folder MOVE).
     fn forget_volume_uploads_under_prefix(&self, _prefix: &str) {}
     fn forget_ocr_sidecars_under_prefix(&self, _prefix: &str) {}
     fn forget_volume_uuids_under_prefix(&self, _prefix: &str) {}
+    /// The archives and folders `rels` were deleted and are forgotten by their names: so is
+    /// all that the server knows of their volumes by another spelling, their uploaders too, but
+    /// for a name that the library lists. Told once for all of a request.
+    fn forget_other_spellings(&self, _rels: &[String]) {}
     /// The volumes at or below `rel` (an archive, its sidecar, or a folder) that the server
     /// has a record of and the library does not list now. `None`: nobody can say.
     fn hidden_volumes(&self, _rel: &str) -> Option<Vec<String>> {
         Some(Vec::new())
+    }
+    /// `rel` names something that the library does not list. Does the library show that its
+    /// place is there, so that it is gone, and not on a disk that is away? `false`: nobody can
+    /// say.
+    fn is_gone(&self, _rel: &str) -> bool {
+        false
+    }
+    /// Are the files `left` what a delete of the archive `rel` left there, each unchanged
+    /// since? The audit event of such a delete has them ([`crate::left_versions`]), and nothing
+    /// that is known of `rel` now. `false`: nobody can say.
+    fn left_by_a_delete(&self, _rel: &str, _left: &[PathBuf]) -> bool {
+        false
     }
     /// A library folder was moved inside the library (its sidecars moved with it).
     fn rename_ocr_sidecars_under_prefix(&self, _old_prefix: &str, _new_prefix: &str) {}

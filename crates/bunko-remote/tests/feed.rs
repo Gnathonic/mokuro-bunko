@@ -33,6 +33,8 @@ enum H {
 struct Rec {
     tx: mpsc::UnboundedSender<(Instant, H)>,
     no_facts: Mutex<HashSet<PathBuf>>,
+    /// How many deletes came together, each time.
+    together: Mutex<Vec<usize>>,
 }
 
 impl CloudHooks for Rec {
@@ -46,6 +48,12 @@ impl CloudHooks for Rec {
         let _ = self
             .tx
             .send((Instant::now(), H::Removed(path.to_path_buf(), is_dir)));
+    }
+    fn all_removed(&self, gone: &[(PathBuf, bool)]) {
+        self.together.lock().push(gone.len());
+        for (path, is_dir) in gone {
+            self.removed(path, *is_dir);
+        }
     }
     fn sidecar_overwritten(&self, path: &Path) {
         let _ = self
@@ -142,6 +150,7 @@ fn rig_with(fake: Arc<FakeBackend>, cfg: FeedConfig, dir: Option<tempfile::TempD
     let rec = Arc::new(Rec {
         tx: htx,
         no_facts: Mutex::new(HashSet::new()),
+        together: Mutex::default(),
     });
     let echoes = Arc::new(Echoes::default());
     let json = Arc::new(Mutex::new(Vec::new()));
@@ -806,6 +815,7 @@ async fn a_quarter_vanishing_goes_suspect_until_confirmed() {
     for g in &gone {
         assert!(hooks.contains(&H::Removed(abs(g), false)));
     }
+    assert_eq!(*r.rec.together.lock(), [11], "told of all at once");
 }
 
 #[tokio::test(start_paused = true)]

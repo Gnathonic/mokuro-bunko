@@ -12,11 +12,15 @@ use http::StatusCode;
 use serde_json::json;
 use tokio::time::Instant;
 
-use super::remove::{delete_file, delete_resource, missing, series_is_hidden};
+use super::remove::{
+    delete_file, delete_resource, finish_for_copy, gone_before, hidden_in, missing, not_now,
+    series_is_hidden,
+};
 use super::{
     Effects, Req, audit, blocking, check_dav_locks, eval_if, file_audit_target,
-    folder_audit_target, forget_ocr_records, is_cbz, is_virtual_root, lookup, ownership_holds,
-    personal_audit_target, personal_grant_holds, primary_leaving, write_lock_conflict,
+    folder_audit_target, folder_changed, forget_ocr_records, is_cbz, is_virtual_root, lookup,
+    lookup_entry, ownership_holds, personal_audit_target, personal_grant_holds, primary_leaving,
+    write_lock_conflict,
 };
 use crate::paths::{self, PathClass};
 use crate::propfind::resource_key;
@@ -88,23 +92,19 @@ pub(crate) async fn answer(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     }
 }
 
-/// The write locks of `paths` for the whole of a request that removes or replaces `goes`:
-/// taken before its first change, and never waited for here. An error ends this try, and
-/// [`answer`] waits. A request that waited removes only what was there when it came: with
-/// a file uploaded or replaced since, all of it stays (423). Blocking.
-fn hold(
+/// The write locks of `paths` for the whole of a request that removes or replaces what `goes`
+/// ([`leaving`]): taken before its first change, and never waited for here. An error ends
+/// this try, and [`answer`] waits. A request that waited removes only what was there when it
+/// came: with a file uploaded or replaced since, all of it stays (423). Blocking.
+pub(super) fn hold(
     inner: &Inner,
     req: &Req,
     paths: &[&Path],
-    goes: Option<&Resource>,
+    goes: HashSet<(PathBuf, String)>,
     target: (&'static str, String),
     operation: &'static str,
     destination: Option<&str>,
 ) -> DavResult<WriteLockGuard> {
-    // Before the locks: what the writer that holds them brings is not the request's.
-    let goes = goes
-        .map(|res| leaving(res, operation == "delete"))
-        .unwrap_or_default();
     let keys = LockKeys::of(paths);
     let mut turn = req.turn.lock();
     let waited_for = turn.guard.take().filter(|g| g.is_of(&keys));
@@ -125,7 +125,8 @@ fn hold(
 /// The files that go with `res`, each with its version, but none that Bunko writes itself
 /// ([`bunko_writes`]): text and covers go with their volume, and a `deleted` one goes also
 /// when Bunko has just made it again (Mokuro Reader deletes them before the volume). A
-/// folder that cannot be listed is one of them. Blocking.
+/// folder that cannot be listed is one of them. Asked before the locks: what the writer that
+/// holds them brings is not the request's. Blocking.
 fn leaving(res: &Resource, deleted: bool) -> HashSet<(PathBuf, String)> {
     let mut out = HashSet::new();
     let mut folders = Vec::new();
@@ -156,6 +157,14 @@ fn leaving(res: &Resource, deleted: bool) -> HashSet<(PathBuf, String)> {
         let volumes = sidecar_names::volume_stems(names.iter().map(String::as_str));
         add_files(files, &volumes, &mut out);
     }
+    out
+}
+
+/// [`leaving`] for `files`, which are left of the archive `phys`.
+pub(super) fn leaving_files(phys: &Path, files: Vec<PathBuf>) -> HashSet<(PathBuf, String)> {
+    let volume = sidecar_names::volume_stems([paths::file_name(phys).as_str()]);
+    let mut out = HashSet::new();
+    add_files(files, &volume, &mut out);
     out
 }
 
@@ -223,7 +232,7 @@ async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             "The library root cannot be deleted.",
         ));
     }
-    let Some(res) = lookup(inner, &req.path, req).await? else {
+    let Some(res) = lookup_entry(inner, &req.path, req).await? else {
         let (inner, req) = (inner.clone(), req.clone());
         return blocking(move || missing(&inner, &req, &req.path)).await?;
     };
@@ -251,15 +260,18 @@ async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     }
     let (inner2, req2) = (inner.clone(), req.clone());
     blocking(move || {
-        ownership_holds(&req2)?;
         let Some(phys) = res.phys() else {
             return Err(DavError::status(StatusCode::FORBIDDEN));
         };
         let target = audit_target(&inner2, &res);
-        let _guard = hold(&inner2, &req2, &[phys], Some(&res), target, "delete", None)?;
-        if !fs::exists(phys) {
+        let goes = leaving(&res, true);
+        let guard = hold(&inner2, &req2, &[phys], goes, target, "delete", None)?;
+        if fs::symlink_metadata(phys).is_err() {
+            drop(guard);
             return missing(&inner2, &req2, &req2.path);
         }
+        // Under the locks: nobody can put anything else there any more.
+        ownership_holds(&req2)?;
         let mut effects = Effects::default();
         let deleted = delete_resource(&inner2, &req2, &res, &mut effects);
         if deleted.is_ok() {
@@ -365,7 +377,7 @@ fn make_folder(inner: &Inner, req: &Req, parent: &Resource, name: &str) -> DavRe
         // MKCOL of the same folder is not an error. The name is held (the folded
         // write lock a PUT of it takes too) from the check to the create.
         let target = folder_audit_target(inner, parent.path(), parent.phys());
-        let _guard = hold(inner, req, &[&dir], None, target, "mkdir", None)?;
+        let _guard = hold(inner, req, &[&dir], HashSet::new(), target, "mkdir", None)?;
         if other_spelling_listed(&dir, false) {
             return Err(mapped_url());
         }
@@ -405,13 +417,22 @@ fn make_folder(inner: &Inner, req: &Req, parent: &Resource, name: &str) -> DavRe
 /// concurrent requests both create it, and the later one take it.
 static SERIES_FOLDER_CREATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+/// The write lock of `dest` for a PUT that did not get it: whoever makes a series folder holds
+/// all that is in it until its owner is recorded. While one is being made, whichever it is, that
+/// is waited for; then the lock is asked for once more, and no other write is waited for.
+/// Blocking.
+pub(super) fn lock_in_new_series(inner: &Inner, dest: &Path) -> Option<WriteLockGuard> {
+    let _none_is_made = SERIES_FOLDER_CREATE.lock();
+    inner.write_locks.try_lock(dest)
+}
+
 /// MKCOL of a top-level library folder. The request that creates it tells the hooks who
 /// did; one that finds it there already (a concurrent MKCOL) is not an error and owns
 /// nothing. Blocking.
 fn create_series_folder(inner: &Inner, req: &Req, dir: &Path) -> DavResult<()> {
     let _one = SERIES_FOLDER_CREATE.lock();
     let target = folder_audit_target(inner, &format!("/{}", crate::paths::READER_ROOT), None);
-    let _guard = hold(inner, req, &[dir], None, target, "mkdir", None)?;
+    let _guard = hold(inner, req, &[dir], HashSet::new(), target, "mkdir", None)?;
     if other_spelling_listed(dir, true) {
         return Err(mapped_url());
     }
@@ -679,7 +700,11 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
     let renames_source = is_move
         && src_norm != dest_norm
         && crate::fold_name(&src_norm) == crate::fold_name(&dest_norm);
-    let mut dest = lookup(inner, &dest_path, req).await?;
+    let mut dest = match is_move || !src.is_collection() {
+        true => lookup_entry(inner, &dest_path, req).await?,
+        // A folder is copied into the one that a link leads to.
+        false => lookup(inner, &dest_path, req).await?,
+    };
     if renames_source
         && let (Some(s), Some(d)) = (src.phys(), dest.as_ref().and_then(Resource::phys))
     {
@@ -771,6 +796,10 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                 "Corrections can only move between correction files.",
             ));
         }
+        // What is there goes as what the name is now, a correction or the library's file.
+        if dest.as_ref().is_some_and(|d| d.kind() != Some(dest_kind)) {
+            return Err(folder_changed());
+        }
         // Stored under the one spelling a PUT takes: a plain `.mokuro` (critique C18).
         if dest_kind == FileKind::Personal {
             if sidecar_names::strip_suffix_folded(&dest_name, ".gz").is_some() {
@@ -834,7 +863,7 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
             &inner2,
             &req2,
             &ends,
-            dest.as_ref(),
+            dest.as_ref().map(|d| leaving(d, false)).unwrap_or_default(),
             target,
             if is_move { "move" } else { "copy" },
             Some(&dest_norm),
@@ -883,6 +912,8 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                         fs::takes_name(&dest_phys)?;
                         fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, effects)?;
+                    } else if overwrite {
+                        finish_for_copy(&inner2, &req2, &dest_phys, effects)?;
                     }
                     copy_file(&inner2, &req2, phys, &dest_norm, &dest_phys, effects)?;
                     if dest_exists {
@@ -901,6 +932,7 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
                         }
                         fs::still_there(phys)?;
                         delete_resource(&inner2, &req2, d, effects)?;
+                        effects.forget_deleted(&req2);
                     }
                     move_folder(&inner2, &req2, path, phys, &dest_norm, &dest_phys, effects)?;
                 } else {
@@ -1135,11 +1167,10 @@ fn move_folder(
     let new_prefix = inner.roots.library_rel(dest);
     let new = new_prefix.as_deref();
     let joins = new.is_some_and(|new| req.ctx.hooks.series_folder_moving(new));
-    // Each volume's old and new name, and is the new one that of a volume out of sight?
+    // Each volume's old and new name, and below: is the new one that of a volume out of sight?
     // Only a series that `joins`, or a folder in one, can have such names.
     let mut volumes = Vec::new();
     if let (Some(old_prefix), Some(new_prefix)) = (old_prefix.as_deref(), new) {
-        let ask = joins || new_prefix.contains('/');
         for old in cbz_under(src) {
             let Some(old_rel) = inner.roots.library_rel(&old) else {
                 continue;
@@ -1150,10 +1181,15 @@ fn move_folder(
             } else {
                 format!("{new_prefix}/{suffix}")
             };
-            let out_of_sight = ask && req.ctx.hooks.is_volume_out_of_sight(&new_rel);
-            volumes.push((old_rel, new_rel, out_of_sight));
+            volumes.push((old_rel, new_rel));
         }
     }
+    // Asked while the records are still under the old names.
+    let news: Vec<String> = volumes.iter().map(|(_, new)| new.clone()).collect();
+    let out_of_sight = match joins || new.is_some_and(|new| new.contains('/')) {
+        true => req.ctx.hooks.are_volumes_out_of_sight(&news),
+        false => vec![false; news.len()],
+    };
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1161,8 +1197,8 @@ fn move_folder(
     effects.note_removed(inner, src);
     match (old_prefix.as_deref(), new_prefix.as_deref()) {
         (Some(old_prefix), Some(new_prefix)) => {
-            for (old, new, out_of_sight) in &volumes {
-                req.ctx.hooks.rename_volume_upload(old, new, *out_of_sight);
+            for ((old, new), out_of_sight) in volumes.iter().zip(out_of_sight) {
+                req.ctx.hooks.rename_volume_upload(old, new, out_of_sight);
             }
             req.ctx
                 .hooks
@@ -1237,7 +1273,16 @@ fn copy_folder(
     if infinity {
         takes_names_below(inner, src_phys, dest_phys)?;
         if let Some(existing) = dest {
+            // All of it has to be in sight, before and after.
+            let rel = inner.roots.library_rel(dest_phys);
+            let gone = gone_before(inner, req, rel.as_deref())?;
             prune_unmatched(inner, req, existing, src_phys, dest_phys, effects)?;
+            let hidden = rel.map_or(Ok(Vec::new()), |rel| hidden_in(inner, req, &rel))?;
+            if let Some(volume) = hidden.iter().find(|volume| !gone.contains(volume)) {
+                return Err(not_now(format!(
+                    "{volume}: the library does not list it now"
+                )));
+            }
         }
     }
     fs::create_dir_all(dest_phys)?;
@@ -1371,6 +1416,14 @@ fn prune_unmatched(
 ) -> DavResult<()> {
     let base_v = existing.path().trim_end_matches('/').to_string();
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf(), base_v)];
+    // What goes with an archive.
+    let mut taken = HashSet::new();
+    let mut prune = |dp: PathBuf, vp: String| {
+        if is_cbz(&dp) {
+            taken.extend(sidecars::siblings(&dp));
+        }
+        prune_one(inner, req, dp, vp, &taken, effects)
+    };
     while let Some((s, d, v)) = stack.pop() {
         let source = listed_pairs(&listed(&s)?);
         let entries = listed(&d)?;
@@ -1392,7 +1445,7 @@ fn prune_unmatched(
                 .filter(|listed| !paths::is_staging_name(listed))
                 .map(|listed| s.join(listed))
             else {
-                prune_one(inner, req, e.path(), format!("{v}/{name}"), effects)?;
+                prune(e.path(), format!("{v}/{name}"))?;
                 continue;
             };
             let (dp, vp) = (e.path(), format!("{v}/{name}"));
@@ -1403,7 +1456,7 @@ fn prune_unmatched(
                         stack.push((sp, dp, vp));
                     }
                 }
-                _ => prune_one(inner, req, dp, vp, effects)?,
+                _ => prune(dp, vp)?,
             }
         }
     }
@@ -1428,12 +1481,21 @@ fn prune_one(
     req: &Req,
     dp: PathBuf,
     vp: String,
+    taken: &HashSet<PathBuf>,
     effects: &mut Effects,
 ) -> DavResult<()> {
     let meta = match fs::metadata(&dp) {
         Ok(meta) => meta,
-        // Gone since, or a link to nothing.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // It went with its archive, or is a link to nothing.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && (taken.contains(&dp) || fs::symlink_metadata(&dp).is_ok()) =>
+        {
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_now(format!("{vp}: it was listed a moment ago")));
+        }
         Err(e) => return Err(e.into()),
     };
     let d_is_dir = meta.is_dir();

@@ -81,12 +81,14 @@ use bunko_store::{
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
-use crate::backend::{BErr, Backend, HashKind, OpCtx, Pid, RNode, UploadSource, UploadTarget};
+use crate::backend::{
+    BErr, Backend, HashKind, OpCtx, Pid, RNode, Unlisted, UploadSource, UploadTarget,
+};
 use crate::cache::{SMALL_MAX, now_ms};
 use crate::feed::EngineState;
 use crate::governor::{self, ApiClass};
 use crate::index::{IndexChange, ROOT_EID, RelPath};
-use crate::names::{answers_for, nfc};
+use crate::names::{answers_for, fold, nfc};
 use crate::state::{ConflictRow, LedgerRow};
 use crate::store::{Core, Ver, berr_to_io};
 use crate::write::deferred_under;
@@ -1571,6 +1573,60 @@ impl<B: Backend> Core<B> {
         };
         self.feed.poll_now();
         Err(gone)
+    }
+
+    /// Whether the storage has one of `rels` now, whatever the index shows: every folder on the
+    /// way there is listed afresh, once, and names are compared by their [`fold`]. Where the ids
+    /// are paths, and a listing says that it left something out, the path itself is asked for
+    /// too ([`Backend::occupied`]).
+    pub(crate) async fn has_any(&self, rels: &[RelPath]) -> Result<bool, BErr> {
+        let roots = self.index.lock().roots();
+        if roots.is_empty() {
+            return Err(BErr::NotFound);
+        }
+        // By folder: its entries (the folded name, whether it is a folder, its id), and
+        // whether that is all there is.
+        type Entries = Vec<(String, bool, Pid)>;
+        let mut listed: HashMap<Pid, (Entries, bool)> = HashMap::new();
+        for rel in rels {
+            let mut dirs = roots.clone();
+            let mut found = false;
+            for seg in rel.segments() {
+                let name = fold(seg);
+                found = false;
+                let mut below = Vec::new();
+                for dir in &dirs {
+                    if !listed.contains_key(dir) {
+                        let mut entries = Entries::new();
+                        let mut take = |n: RNode| {
+                            let name = fold(&String::from_utf8_lossy(&n.name_raw));
+                            entries.push((name, n.is_dir, n.pid));
+                        };
+                        let left_out = self.backend.contents(dir, &mut take).await?;
+                        let all = left_out == Unlisted::default();
+                        listed.insert(dir.clone(), (entries, all));
+                    }
+                    let (entries, all) = &listed[dir];
+                    let mut here = entries.iter().filter(|(n, ..)| *n == name).peekable();
+                    if here.peek().is_none() && !all && self.caps().path_ids {
+                        let above = if dir.is_empty() { "" } else { "/" };
+                        if self.backend.occupied(&format!("{dir}{above}{seg}")).await? {
+                            return Ok(true);
+                        }
+                    }
+                    found |= here.peek().is_some();
+                    below.extend(
+                        here.filter(|(_, is_dir, _)| *is_dir)
+                            .map(|(.., pid)| pid.clone()),
+                    );
+                }
+                dirs = below;
+            }
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether something would go with the folder `pid` that nobody was shown: the storage
