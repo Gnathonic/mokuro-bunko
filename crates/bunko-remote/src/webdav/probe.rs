@@ -38,6 +38,11 @@ pub struct Probe {
     pub nested_propagation: bool,
     /// The hash `oc:checksums` reported for the probe file.
     pub hash_kind: Option<HashKind>,
+    /// A MOVE puts a file in place, and never over another one with `Overwrite: F`.
+    pub moves: bool,
+    /// Only with the bare path as its `Destination`: a server behind a proxy may not know the
+    /// address Bunko has.
+    pub path_destination: bool,
 }
 
 /// How the `ETag` a PUT answers with relates to the `getetag` a listing then reports
@@ -329,8 +334,55 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
             && e1 != e2;
     }
 
+    if let Some(by_path) = moves(b).await? {
+        p.moves = true;
+        p.path_destination = by_path;
+    }
+
     // It takes a plain file still: a refusal above was no passing trouble.
     unwritten(&put_answer(b, &file, b"bunko-probe", &[]).await?)
+}
+
+/// Does a MOVE put a file under a new name, refuse one that is taken (`Overwrite: F`), and
+/// replace that file when it is told to? `Some(true)`: with the bare path as `Destination`.
+async fn moves(b: &WebDavBackend) -> Result<Option<bool>, BErr> {
+    // As the files that go this way later are called.
+    let from = format!("{DIR}/{}", super::temp_name(DIR, "probe"));
+    let to = format!("{DIR}/.bunko-probe-{}", super::unique_token());
+    let staged = async |body: &'static [u8]| {
+        let resp = put_answer(b, &from, body, &[]).await?;
+        unwritten(&resp).map(|()| resp.status().is_success())
+    };
+    let ask = async |by_path: bool, overwrite: &str| {
+        let headers = [
+            ("destination", b.destination(&to, false, by_path)?),
+            ("overwrite", overwrite.to_string()),
+        ];
+        b.send("MOVE", &b.url(&from, false)?, &headers, None).await
+    };
+    let size = async || Ok::<_, BErr>(raw_entry(b, &to, false).await?.and_then(|e| e.size));
+    if !staged(b"one").await? {
+        return Ok(None);
+    }
+    // Each form twice: a refusal can be a passing one.
+    for by_path in [false, true, false, true] {
+        if !ask(by_path, "F").await?.status().is_success() {
+            continue;
+        }
+        if size().await? != Some(3) || !staged(b"three").await? {
+            break;
+        }
+        let taken = ask(by_path, "F").await?;
+        unwritten(&taken)?;
+        if taken.status().as_u16() != 412 {
+            break;
+        }
+        let over = ask(by_path, "T").await?;
+        unwritten(&over)?;
+        let done = over.status().is_success() && size().await? == Some(5);
+        return Ok(done.then_some(by_path));
+    }
+    Ok(None)
 }
 
 /// What some servers do not keep in a name, or not take at all: what a name holds

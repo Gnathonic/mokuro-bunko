@@ -30,9 +30,11 @@
 //! of taking the change for a reader's. An upload
 //! with an uncertain outcome is reconciled at the next PREFLIGHT: a node at the
 //! destination is the op's own commit only with a content proof (the provider's
-//! sha256 or md5 equal to the staged bytes', or a pinned re-download of a small
-//! file); a larger file without a usable hash is never adopted, so it is never
-//! deleted permanently or replaced as own.
+//! sha256 or md5 equal to the staged bytes', a pinned re-download of a small file, or
+//! every byte of a larger one compared with the staged bytes); matching sizes alone prove
+//! nothing, so a foreign file is never deleted permanently or replaced as own. A shorter
+//! node that holds nothing but the start of the staged bytes is what a storage left of the
+//! op's own upload: it is replaced.
 //!
 //! **Integrity.** The staged bytes are re-hashed before every upload (a change
 //! since STAGED fails the op); a write response whose size or hash differs from
@@ -76,8 +78,10 @@ use bunko_store::{
     Durability, Mode, Origin, Published, Version, WatchEvent, conflict, unavailable,
     unavailable_for,
 };
+use futures_util::StreamExt;
 use rusqlite::params;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 use crate::backend::{BErr, Backend, HashKind, OpCtx, Pid, RNode, UploadSource, UploadTarget};
 use crate::cache::{SMALL_MAX, now_ms};
@@ -1468,9 +1472,9 @@ impl<B: Backend> Core<B> {
     /// Whether the node `n` found at the destination is the op's own upload
     /// (§5.7 own-version capture, D16): the provider's sha256 or md5 equal to the
     /// staged bytes', or — with no such hash — a pinned re-download of a file up to
-    /// [`SMALL_MAX`] whose sha256 matches. A larger file without a usable hash is
-    /// never adopted: matching sizes prove nothing, and adopting a foreign file as
-    /// own would let a later permanent delete or replace destroy it.
+    /// [`SMALL_MAX`] whose sha256 matches. Of a larger file matching sizes prove nothing
+    /// ([`Self::holds_start`] compares the bytes), and adopting a foreign file as own would
+    /// let a later permanent delete or replace destroy it.
     pub(crate) async fn content_proof(&self, n: &RNode, op: &Op) -> Proof {
         match self.hash_proof(n, op, None) {
             Proof::Unknown if n.size <= SMALL_MAX => {
@@ -1491,6 +1495,35 @@ impl<B: Backend> Core<B> {
             }
             p => p,
         }
+    }
+
+    /// Does `n` hold the start of the op's staged bytes and nothing else, or all of them?
+    async fn holds_start(&self, n: &RNode, op: &Op) -> Result<bool, BErr> {
+        let staged = self.staged_path(op).filter(|_| n.size <= op.size);
+        let Some(staged) = staged else {
+            return Ok(false);
+        };
+        let Ok(mut staged) = tokio::fs::File::open(staged).await else {
+            return Ok(false);
+        };
+        let pin = n.pin.as_deref().filter(|_| self.caps().pinned_read);
+        let mut body = self.backend.read(&n.pid, pin, None).await?;
+        let (mut size, mut ours) = (0, Vec::new());
+        while let Some(piece) = body.next().await {
+            let piece = piece.map_err(|e| BErr::Transient(format!("read body: {e}")))?;
+            ours.resize(piece.len(), 0);
+            if staged.read_exact(&mut ours).await.is_err() || ours != piece {
+                return Ok(false);
+            }
+            size += piece.len() as u64;
+        }
+        drop(body);
+        // Still the version that `n` is.
+        let now = self.backend.stat(&n.pid).await?;
+        if size != n.size || now.is_none_or(|now| now.cver != n.cver) {
+            return Err(BErr::Transient("the file changed while it was read".into()));
+        }
+        Ok(true)
     }
 
     /// D16, structurally: the one place an op removes a provider node. `pid` is
@@ -1820,6 +1853,25 @@ impl<B: Backend> Core<B> {
                 }
             }
         }
+        let mut broken_off = false;
+        if uncertain
+            && !op.reconcile_only
+            && let Some(n) = &current
+        {
+            match Box::pin(self.holds_start(n, op)).await {
+                Ok(true) if n.size == op.size => {
+                    return self.commit_put(op, n.clone(), &parent).map(Some);
+                }
+                Ok(own) => broken_off = own,
+                Err(e) => match classify(&e) {
+                    Class::Permanent => {}
+                    Class::Retry(after) => {
+                        return Ok(Some(self.retry(op, e.to_string(), after)));
+                    }
+                    _ => return Ok(Some(self.retry(op, e.to_string(), None))),
+                },
+            }
+        }
         if op.reconcile_only {
             self.finish(op, OpState::Discarded);
             return Ok(Some(Step::Gave(io::Error::other(
@@ -1827,6 +1879,7 @@ impl<B: Backend> Core<B> {
             ))));
         }
         let target = match (&current, &op.mode) {
+            (Some(n), _) if broken_off => Some(n.clone()),
             (None, Mode::CreateNew | Mode::Replace { base: None }) => None,
             (None, Mode::Replace { base: Some(_) }) => {
                 if matches!(op.origin, Origin::Compiler | Origin::Status) {
@@ -1937,6 +1990,10 @@ impl<B: Backend> Core<B> {
                     return Ok(Some(self.retry(op, e.to_string(), None)));
                 }
                 Ok(None)
+            }
+            // The rest of the broken-off upload may have come only now: look again.
+            Err(e @ BErr::PreconditionFailed) if broken_off => {
+                Ok(Some(self.retry(op, e.to_string(), None)))
             }
             // The folder is there and shows no file of that name: made again, the result
             // would be refused again.

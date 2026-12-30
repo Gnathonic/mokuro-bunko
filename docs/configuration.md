@@ -261,7 +261,7 @@ larger `spool_gb` on a server that OCRs big archives on a disk with room to spar
 `outbox_max_gb`: a file that sets only `outbox_max_gb: 1` does not load there.
 Before downgrading, set an explicit hold that fits, such as `outbox_hold_mb: 256`.
 
-**Changing the library source.** Open **Settings → Setup wizard**. On the **Library** step, choose **Change provider**. This signs out of the current provider immediately, even if you close setup. Bunko keeps unfinished uploads on this computer so it can resume them when you reconnect the same library. Your books stay in place. Select a new source or choose the same provider to sign in with a different account, then select **Save and switch library** after reviewing the new location.
+**Changing the library source.** Open **Settings → Setup wizard**. On the **Library** step, choose **Change provider**. This signs out of the current provider immediately, even if you close setup. Bunko keeps its own files that were not sent yet, such as OCR results and covers, on this computer and sends them once you reconnect the same library. A volume that somebody was uploading at that moment has to be uploaded again from the beginning. Your books stay in place. Select a new source or choose the same provider to sign in with a different account, then select **Save and switch library** after reviewing the new location.
 
 **Converting a personal library for hosting.** Only an administrator can change the library mode. When hosting starts through the setup wizard, Bunko moves existing tracking and settings files from the library folder to `users/<admin>/` for the administrator making the change. On a desktop with no account yet, setup creates that admin account. Other users have separate folders.
 
@@ -304,6 +304,17 @@ account cannot write to the library at all, new OCR work waits (the queue says
   log says which folder it is.
 
 Give the account write access, or move the folder out of the library.
+
+#### Files on a WebDAV server
+
+Bunko uploads a file to a WebDAV server under a temporary name (`.bunko-….tmp`) in the
+same folder and has the server rename it once it is whole. A file that is replaced stays
+until then, so the server needs room for both, and a server with a trash bin may keep the
+old one there. Temporary files that an interruption left are removed after a day.
+
+A server that cannot rename files still works if it takes uploads with a condition
+(`If-None-Match`, `If-Match`). It gets each file under its own name, where others can see it
+before it is whole. The log says so when Bunko connects.
 
 #### Names Bunko shows another way
 

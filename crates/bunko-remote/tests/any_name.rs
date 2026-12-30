@@ -891,6 +891,7 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_renamed() {
         let t = Lib::open(backend.clone(), &tmp).steady();
         dav.make(&[b"Saga"], b"extras");
         dav.put(&[b"Saga", b"extras"], b"Vol 9.cbz", b"nine");
+        dav.state.lock().moves.clear(); // the probe's
         let (from, to) = (t.abs("Saga/extras"), t.abs("Saga/more"));
         let e = fs::rename(&from, &to).unwrap_err();
         assert!(bunko_store::is_conflict(&e), "{e}");
