@@ -975,8 +975,8 @@ Plan: `plans/2026-11-15-i5-live-runs.md`.
   direct children of `mokuro-reader/` (names, ids, sizes, dates, hashes: metadata, no
   content). The run deletes its sandbox and whatever of it went to the trash, then
   diffs against the snapshot; a non-empty diff fails the run. Pre-existing JSON files are
-  never edited. OneDrive's recycle bin cannot be listed for a personal account: the
-  run's own deletes stay there until it empties itself (30 days).
+  never edited. OneDrive's recycle bin cannot be listed for a personal account: what a
+  run moves there stays until it empties itself (30 days).
 - **Content**: the `shared` and `direct` checks above, plus `bridge` for Bunko, on a small
   fixture library. Checks that need simulator faults or simulator-only seeding are
   skipped on live runs.

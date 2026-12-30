@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Fixed
+- **OneDrive: a volume that was uploaded through Bunko can be deleted through Bunko.** Its
+  files are deleted for good, not moved to OneDrive's recycle bin.
 - **SQLite is now 3.51.3.** It repairs a fault in SQLite itself: when two connections
   wrote to one database at exactly the same moment, the file could, very rarely, be
   damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
