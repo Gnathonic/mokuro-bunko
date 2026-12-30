@@ -1439,6 +1439,7 @@
     fetch("queue/api/status", { headers: headers, cache: "no-store" })
       .then(function (r) {
         if (r.status === 401) {
+          if (window.mokuroAuth && window.mokuroAuth.signingOut()) return null;
           window.location.href = "login?next=queue";
           return null;
         }

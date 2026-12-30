@@ -604,7 +604,7 @@ function initForms() {
 // "that row cannot be benchmarked" (400) are different answers to the same
 // button, and only the caller knows which of them it can act on.
 function apiError(response, data) {
-    if (response.status === 401) {
+    if (response.status === 401 && !window.mokuroAuth.signingOut()) {
         // The tab's token expired or was revoked (a password change signs
         // every session out): sign in again rather than show errors.
         window.mokuroAuth.clear();

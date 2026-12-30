@@ -36,7 +36,7 @@ use crate::error::{DbError, Result};
 use crate::schema;
 use bunko_core::config::DatabaseConfig;
 use bunko_core::open_retry::retry_open_by;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -335,7 +335,7 @@ impl Database {
     /// [`write`](Self::write) for a caller that holds the writer (`conn`) already.
     pub(crate) fn write_on<T>(
         &self,
-        conn: &Connection,
+        conn: &MutexGuard<'_, Connection>,
         f: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         self.retry(|| conn.execute_batch("BEGIN IMMEDIATE").map_err(DbError::from))?;

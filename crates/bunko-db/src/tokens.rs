@@ -241,8 +241,8 @@ mod tests {
     use parking_lot::Mutex;
     use rusqlite::ffi;
     use rusqlite::functions::FunctionFlags;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
     use std::time::Duration;
     use tracing::{Dispatch, Level};
 
@@ -464,15 +464,20 @@ mod tests {
     }
 
     thread_local! {
-        /// Whom this thread waits for before it next asks for the writer.
-        static TOGETHER: std::cell::RefCell<Option<Arc<Barrier>>> =
+        /// How many threads still have to come before this one next asks for the writer.
+        static TOGETHER: std::cell::RefCell<Option<Arc<AtomicUsize>>> =
             const { std::cell::RefCell::new(None) };
     }
 
     /// `touch_auth_token` found no pause and is about to ask for the writer.
     pub(super) fn before_the_writer() {
-        if let Some(others) = TOGETHER.take() {
-            others.wait();
+        if let Some(missing) = TOGETHER.take() {
+            missing.fetch_sub(1, Ordering::SeqCst);
+            // Not for ever: one that failed on the way does not come.
+            let since = Instant::now();
+            while missing.load(Ordering::SeqCst) > 0 && since.elapsed().as_secs() < 30 {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -564,7 +569,7 @@ mod tests {
         };
         let burst = || {
             // None asks for the writer before all have found no pause.
-            let together = Arc::new(Barrier::new(THREADS));
+            let together = Arc::new(AtomicUsize::new(THREADS));
             std::thread::scope(|s| {
                 for token in &tokens {
                     let (db, log, together) = (&db, &log, together.clone());
@@ -607,7 +612,7 @@ mod tests {
             .unwrap();
         age(&db);
         let asks = || {
-            TOGETHER.set(Some(Arc::new(Barrier::new(1))));
+            TOGETHER.set(Some(Arc::new(AtomicUsize::new(1))));
             assert!(db.resolve_auth_token(&token).unwrap().is_some());
             TOGETHER.take().is_none()
         };

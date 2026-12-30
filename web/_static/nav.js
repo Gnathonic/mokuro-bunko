@@ -31,21 +31,42 @@
     return IN_APP ? 'in-app' : sessionStorage.getItem(TOKEN_KEY);
   }
 
+  const LONGEST_SIGN_OUT = 10000; // for all of it, however often it is pressed
+  const revoking = []; // one promise for each token forgotten here: did its session end?
   let ending = null; // the sign-out under way
 
-  async function endSession() {
-    if (IN_APP) return;
-    const headers = mokuroAuth.headers();
-    mokuroAuth.clear();
-    if (!headers.Authorization) return;
-    let ended = false;
+  async function revoke(token) {
     try {
-      // keepalive: it goes on when the person leaves the page, and is no failure then.
-      const response = await fetch('login/api/token', { method: 'DELETE', headers: headers, keepalive: true });
-      // 400 and 401: there was no session to end.
-      ended = response.ok || response.status === 400 || response.status === 401;
-    } catch (_) { /* no answer */ }
+      const response = await fetch('login/api/token', {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer ' + token },
+        keepalive: true, // it goes on when the person leaves the page, and is no failure then
+        redirect: 'error',
+      });
+      // Bunko's own answer, also for a session that was gone already. A page put in
+      // front of the server ends none.
+      const type = response.headers.get('Content-Type') || '';
+      return response.status === 200 && type.startsWith('application/json');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function forgetAndRevoke() {
+    const token = getSessionAuth();
+    mokuroAuth.clear();
+    if (token) revoking.push(revoke(token));
+  }
+
+  async function endSessions() {
+    const tooLate = new Promise(function (resolve) { setTimeout(resolve, LONGEST_SIGN_OUT, false); });
+    let ended = true;
+    while (revoking.length) {
+      if (!await Promise.race([revoking.shift(), tooLate])) ended = false;
+      forgetAndRevoke(); // a sign-in that was under way can have stored another token
+    }
     if (!ended) window.alert(NOT_ENDED);
+    ending = null;
   }
 
   const mokuroAuth = {
@@ -81,12 +102,17 @@
       sessionStorage.removeItem('mokuro_auth');
     },
     // Forget the token here, then revoke it on the server. A dialog says when that
-    // failed: the pages load another one next, and wait for it. A second press waits
-    // for the same answer. Who has left the page by then, also through a poll that
-    // sends a signed-out tab to the sign-in, is not told.
-    signOut: function () {
-      ending = ending || endSession().finally(function () { ending = null; });
-      return ending;
+    // failed or took too long: the pages load another one next, and wait for it. Who
+    // has left the page by then is not told.
+    signOut: async function () {
+      if (IN_APP) return;
+      forgetAndRevoke();
+      ending = ending || endSessions();
+      await ending;
+    },
+    // Is a sign-out waiting for its answer? A poll must not load another page meanwhile.
+    signingOut: function () {
+      return !!ending;
     },
   };
   window.mokuroAuth = mokuroAuth;
