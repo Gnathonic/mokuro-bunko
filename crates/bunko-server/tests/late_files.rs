@@ -613,9 +613,14 @@ impl Lib {
 
     /// The write locks; `V` is deleted before the first one is given, and `again` uploaded.
     fn deleted_before(&self, again: Option<Vec<u8>>) -> PathLocks {
+        self.before(self.deleted("V.cbz", again))
+    }
+
+    /// The write locks; `meanwhile` comes before the first one is given.
+    fn before(&self, meanwhile: Box<dyn FnOnce() + Send>) -> PathLocks {
         Arc::new(Before {
             locks: self.locks(),
-            meanwhile: Mutex::new(Some(self.deleted("V.cbz", again))),
+            meanwhile: Mutex::new(Some(meanwhile)),
         })
     }
 
@@ -716,6 +721,29 @@ async fn a_numbered_text_gets_no_name_of_a_volume_that_is_deleted() {
         let report = blocking(lib.sweep(lib.deleted_before(None))).await;
         assert_eq!((report.moved, report.failed), (0, 0), "{}", lib.what);
         assert!(!lib.names().await.contains(&"V.mokuro".into()));
+
+        // Renamed right before: the text is of no volume that is there.
+        let lib = Lib::new(place, &files).await;
+        let report = blocking(lib.sweep(lib.before(lib.renamed("V.cbz", "W.cbz")))).await;
+        assert_eq!(report, SweepReport::default(), "{}", lib.what);
+        assert_eq!(lib.names().await, ["V_1.mokuro", "W.cbz"], "{}", lib.what);
+    }
+}
+
+/// A text that a client sends under the numbered name while the sweep reads the one before it
+/// stays as it was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_sent_while_the_sweep_reads_the_one_before_it_stays() {
+    for place in everywhere() {
+        let lib = Lib::with(place, &["V.cbz", "V_1.mokuro"]).await;
+        let (runtime, sent) = (tokio::runtime::Handle::current(), text_by_bunko("another"));
+        let put = lib.request("PUT", "V_1.mokuro", sent.clone());
+        let replaced = move || assert_eq!(runtime.block_on(put), 204);
+        let report = blocking(lib.sweep(lib.before(Box::new(replaced)))).await;
+        assert_eq!((report.moved, report.failed), (0, 1), "{}", lib.what);
+        assert_eq!(lib.names().await, ["V.cbz", "V_1.mokuro"], "{}", lib.what);
+        let stays = lib.read("V_1.mokuro").await;
+        assert_eq!(stays, Some(sent), "{}", lib.what);
     }
 }
 
@@ -1223,7 +1251,8 @@ async fn a_text_stays_when_nobody_can_say_whose_it_is() {
 
 /// A text that an older Bunko wrote for `V` under a number goes with it, as it would get the
 /// volume's name. One that is not provably so stays, and so does the text of a volume with that
-/// name: one that is there, or that Bunko knows and the library does not list now.
+/// name: one that is there, or that Bunko knows and the library does not list now. What is
+/// numbered after another volume is that one's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_volume_goes_with_the_text_numbered_after_it() {
     let (archive, of_v, of_w) = (cbz(true), numbered_text(), text_by_bunko("W"));
@@ -1238,6 +1267,8 @@ async fn a_volume_goes_with_the_text_numbered_after_it() {
             ("V_3.mokuro", &of_v),
             ("V_4.mokuro", b"{}"),
             ("V_5.mokuro", &of_w),
+            ("W.cbz", &archive),
+            ("W_1.mokuro", &of_w),
         ];
         let lib = Lib::new(place, &files).await;
         lib.knows(&["V_3.cbz"]);
@@ -1248,8 +1279,26 @@ async fn a_volume_goes_with_the_text_numbered_after_it() {
             "V_3.mokuro",
             "V_4.mokuro",
             "V_5.mokuro",
+            "W.cbz",
+            "W_1.mokuro",
         ];
         assert_eq!(lib.names().await, left, "{}", lib.what);
+    }
+}
+
+/// Nor does one of two that differ in letter case only go: what becomes of them is for an admin
+/// to say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numbered_texts_that_differ_in_letter_case_only_stay() {
+    for place in [OWN_DISK, everywhere()[1]] {
+        let names = ["V.cbz", "V_1.mokuro", "v_1.mokuro"];
+        let lib = Lib::with(place, &names).await;
+        if lib.names().await != names {
+            eprintln!("skipped: this disk has one file for both names");
+            continue;
+        }
+        assert_eq!(lib.delete("V.cbz").await, 204, "{}", lib.what);
+        assert_eq!(lib.names().await, names[1..], "{}", lib.what);
     }
 }
 

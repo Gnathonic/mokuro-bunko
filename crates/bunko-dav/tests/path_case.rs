@@ -581,8 +581,11 @@ async fn a_case_fix_onto_an_existing_other_spelling_is_refused() {
         "{:?}",
         env.hooks.calls()
     );
+    // Where both are one folder that one was respelled, and its old name goes with nothing else.
+    let respelled = |c: &str| !two && c.starts_with("forget_other_spellings ");
+    let forgets = |c: &String| c.starts_with("forget_") && !respelled(c);
     assert!(
-        !env.hooks.calls().iter().any(|c| c.starts_with("forget_")),
+        !env.hooks.calls().iter().any(forgets),
         "{:?}",
         env.hooks.calls()
     );
