@@ -410,9 +410,11 @@ impl CloudHooks for ServerCloudHooks {
     }
 
     /// Gone while the rest of the library shows that its place is there: that is a delete.
-    /// Otherwise its disk can be away, and the records stay.
+    /// Otherwise its disk can be away, and the records stay. It can be there again by now:
+    /// this can come from before a restart.
     fn unlisted(&self, path: &Path, is_dir: bool) {
-        if self.rel(path).is_some_and(|rel| self.dav.is_gone(&rel)) {
+        let there = bunko_store::fs::exists(path);
+        if !there && self.rel(path).is_some_and(|rel| self.dav.is_gone(&rel)) {
             return self.removed(path, is_dir);
         }
         tracing::info!("[STORAGE] Not listed any more: {}", path.display());

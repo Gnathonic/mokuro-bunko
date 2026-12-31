@@ -778,6 +778,24 @@ async fn what_was_removed_by_hand_is_forgotten_while_the_rest_is_there() {
     }
 }
 
+/// What is there again before its removal is heard of (Bunko stopped in between) keeps all
+/// that is known of it.
+#[test]
+fn what_is_back_before_its_removal_is_heard_of_keeps_what_is_known_of_it() {
+    for (name, mk) in BY_PATH {
+        let h = Held::on(mk(), &[("S/V 1.cbz", "alice")], SHORT);
+        h.fake.reader_delete(&format!("{ROOT}/S"));
+        h.look("S", false);
+        h.fake
+            .reader_put(&format!("{ROOT}/S/V 1.cbz"), b"S/V 1.cbz");
+        h.look("S/V 1.cbz", true);
+        h.install(|| ());
+        let owner = h.services.db.get_volume_owner_exact("S/V 1.cbz").unwrap();
+        assert!(owner.is_some(), "{name}: the uploader");
+        assert!(h.corrected("alice", "S/V 1.cbz"), "{name}: the correction");
+    }
+}
+
 /// A series or a volume that is renamed by hand keeps all that is known of it.
 #[test]
 fn what_is_renamed_by_hand_keeps_what_is_known_of_it() {
