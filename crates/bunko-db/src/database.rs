@@ -172,6 +172,20 @@ fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<
     Ok(conn)
 }
 
+/// The schema step, and once more if it found no room: `fold` puts what the last run left
+/// in the `-wal` file into the database, and its room back to the disk. Only then: a fold
+/// that stops for want of room keeps what it took, and with it the room an open needs that
+/// has little or nothing to write.
+fn or_make_room(step: impl Fn() -> Result<()>, fold: impl FnOnce() -> Result<()>) -> Result<()> {
+    match step() {
+        Err(e) if e.is_disk_full() => {
+            fold()?;
+            step()
+        }
+        done => done,
+    }
+}
+
 impl Database {
     /// Open (creating if needed) the database at `path` with default options.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
@@ -226,7 +240,7 @@ impl Database {
             })?;
             writer.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
         }
-        db.write(schema::init)?;
+        or_make_room(|| db.write(schema::init), || db.fold_wal(busy))?;
         let mut readers = Vec::with_capacity(options.read_connections);
         for _ in 0..options.read_connections {
             let conn = open_connection(&db.path, busy, per_conn_kib)?;
@@ -299,6 +313,16 @@ impl Database {
             .writer
             .lock()
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))?)
+    }
+
+    /// Put what the `-wal` file holds into the database, as far as nobody reads it. It never
+    /// waits: it would hold the write lock meanwhile, and a running server's writes with it.
+    fn fold_wal(&self, busy_timeout_ms: u32) -> Result<()> {
+        let writer = self.writer.lock();
+        writer.busy_timeout(Duration::ZERO)?;
+        let _ = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        writer.busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))?;
+        Ok(())
     }
 
     /// Run `op` up to `lock_retries` times while it fails with "database is locked",
@@ -715,6 +739,114 @@ pub(crate) mod tests {
         assert_eq!(db.get_user("alice").unwrap().unwrap().notes, "");
         other.execute_batch("COMMIT").unwrap();
         assert_eq!(db.get_user("alice").unwrap().unwrap().notes, "x");
+    }
+
+    /// Room is made only for a schema step that found none, and it gets one more try.
+    #[test]
+    fn room_is_made_only_when_there_was_none() {
+        let full = || {
+            DbError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                None,
+            ))
+        };
+        for (answers, folds, steps, ends_well) in [
+            (vec![None], 0, 1, true),
+            (vec![Some(full()), None], 1, 2, true),
+            (vec![Some(full()), Some(full())], 1, 2, false),
+            (vec![Some(DbError::invalid("other"))], 0, 1, false),
+        ] {
+            let left = std::cell::RefCell::new(answers.into_iter());
+            let (step, fold) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let done = or_make_room(
+                || {
+                    step.set(step.get() + 1);
+                    left.borrow_mut().next().unwrap().map_or(Ok(()), Err)
+                },
+                || {
+                    fold.set(fold.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                (fold.get(), step.get(), done.is_ok()),
+                (folds, steps, ends_well)
+            );
+        }
+    }
+
+    /// Opening a database this build has opened before writes nothing: on a full disk
+    /// there is no room for it, and the server would not start. Nor does it take the
+    /// `-wal` file from a server that runs beside it.
+    #[test]
+    fn opening_an_up_to_date_database_needs_no_room() {
+        let (dir, db) = crate::testutil::temp_db();
+        let path = dir.path().join("mokuro.db");
+        let wal = || std::fs::metadata(dir.path().join("mokuro.db-wal")).map(|m| m.len());
+        let before = wal().unwrap();
+        assert!(before > 0);
+        let again = Database::open_with(&path, &quick()).unwrap();
+        assert_eq!(wal().unwrap(), before);
+        // An older marker is still brought up to date.
+        again
+            .write(|c| Ok(c.execute("UPDATE schema_version SET version = 6", [])?))
+            .unwrap();
+        drop(again);
+        let _again = Database::open_with(&path, &quick()).unwrap();
+        let version: i64 = db
+            .with_writer_connection(|c| {
+                c.query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(version, schema::SCHEMA_VERSION);
+    }
+
+    /// A command-line tool opens the database while the server reads from it: neither the
+    /// tool nor the server's writes wait for the read to end.
+    #[test]
+    fn opening_beside_a_running_read_holds_nobody_up() {
+        const SOON: Duration = Duration::from_secs(2);
+        let (dir, db) = crate::testutil::temp_db();
+        let path = dir.path().join("mokuro.db");
+        let write = |db: &Database| {
+            db.log_audit_event(&crate::NewAuditEvent::new("probe"))
+                .unwrap();
+        };
+        let reading = Connection::open(&path).unwrap();
+        reading.execute_batch("BEGIN").unwrap();
+        let _: i64 = reading
+            .query_row("SELECT count(*) FROM users", [], |r| r.get(0))
+            .unwrap();
+        // More in the `-wal` file than the read has seen.
+        write(&db);
+        let slowest = std::thread::scope(|s| {
+            let open = s.spawn(|| {
+                let started = Instant::now();
+                let second = Database::open_with(&path, &quick()).unwrap();
+                second.fold_wal(5000).unwrap();
+                (started.elapsed(), second)
+            });
+            let mut slowest = Duration::ZERO;
+            loop {
+                let last = open.is_finished();
+                let started = Instant::now();
+                write(&db);
+                slowest = slowest.max(started.elapsed());
+                if last {
+                    break;
+                }
+                // Without a pause the writes leave the second open no turn at all.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (took, second) = open.join().unwrap();
+            assert!(took < SOON, "the second open and its fold took {took:?}");
+            // Only the fold goes without the timeout.
+            assert_eq!(second.live_busy_timeout_ms().unwrap(), 5000);
+            write(&second);
+            slowest
+        });
+        assert!(slowest < SOON, "a write took {slowest:?}");
+        reading.execute_batch("COMMIT").unwrap();
     }
 
     #[test]

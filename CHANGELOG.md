@@ -22,6 +22,11 @@
   already were.
 - **Bunko now warns you if signing out fails on the server.** You're signed out in this tab.
   If the disk is full, the session stays valid on the server until it expires.
+- **When the server's disk is full, Bunko shows a page explaining how to make room.**
+  You can still read and delete volumes in Mokuro Reader. Bunko refuses uploads and
+  new sign-ins and waits to start new OCR jobs. Normal service resumes automatically
+  when there's enough space. Bunko can also start on a full disk if it can open the
+  database. If there's too little space to start, Bunko tells you why.
 
 ## [0.8.0-beta.4] - 2026-12-27
 

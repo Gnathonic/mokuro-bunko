@@ -199,6 +199,24 @@ Consequences the Rust port must preserve:
    `_community_fetcher` are attached to the outermost object for `shutdown_app` / warm-up
    (`server.py:418-419,445-448,465`).
 
+**A full disk (0.8, `full_disk.rs`).** Bunko looks at the disk that holds `storage.base_path` at the
+start, before it serves anything, and then every 10 s. The disk is full when less than 16 MiB are free
+(5 % of the disk, if that is less) or a 4 KB test write finds no room (a quota); on a disk that reports
+no size, or one under 64 MiB, only the test write counts. It is no longer full once twice that is free
+and the test write works. While it is full, a layer just inside CORS, on the network port and on the
+desktop app's pages alike, answers first:
+
+| Request | Answer |
+|---|---|
+| `GET` whose `Accept` contains `text/html`, outside `/mokuro-reader/` | `503`, a page that says so and loads itself again |
+| any other `GET`, `HEAD`, `OPTIONS`, `PROPFIND`, and `DELETE` under `/mokuro-reader/` | as always |
+| `/api/health` | `200` as always, with `"status": "degraded"` and `"disk_full": true` |
+| everything else | `507` `{"error": "The server's disk is full. ..."}`; a `PUT` with a verdict (section 9): `disk-full` with the same sentence as its `detail` |
+
+Background work goes on, but no new OCR work is handed out (the queue says `storage-disk-low`). Each
+change is one line in the log (ERROR, then INFO). A start that finds no room to open the database, or,
+without a network port, for the control channel, ends with exit code 1 and a line that names the folder.
+
 ### 2.2 WsgiDAV configuration (`server.py:105-151`) and its inherited behaviour
 
 ```
@@ -1419,7 +1437,7 @@ Resolution of `(status, reason, detail, retry)`:
    `archive-damaged`, `archive-refused`, `not-an-archive` -> `422`; `disk-full` -> `507`; `server-error` -> `500`).
 2. else by the inner status `code`: `401` -> `forbidden`, retry false, `Sign in to upload.`; `403` -> `forbidden`,
    retry false, `This account may not upload this file.`; `429` -> `forbidden`, retry false,
-   `Too many failed sign-ins; wait and try again.`; `507` -> `disk-full`, `The server's disk is full.`, retry false;
+   `Too many failed sign-ins; wait and try again.`; `507` -> `disk-full`, `The server's disk is full.`, retry false (0.8: the full disk layer's own sentence, section 2.1);
    anything else (`405 409 412 415 423 501 ...`) -> `server-error`, retry = `code >= 500 or code in (408, 423)`,
    detail `The server could not store the upload (<code>).`.
 3. Status line `"<code> " + http.HTTPStatus(code).phrase` (`422 Unprocessable Content` on Python >= 3.13,

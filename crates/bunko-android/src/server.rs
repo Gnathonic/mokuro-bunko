@@ -56,7 +56,11 @@ pub fn start(opts: StartOptions) -> Result<String, String> {
 fn start_locked(opts: &StartOptions) -> Result<Running, String> {
     let config = config::prepare(opts)?;
     logs::init(&config.storage.base_path);
-    app::validate_startup(&config).map_err(|m| format!("Startup validation failed: {m}"))?;
+    let no_room =
+        app::validate_startup(&config).map_err(|m| format!("Startup validation failed: {m}"))?;
+    if let Some(w) = no_room {
+        warn!("{w}");
+    }
     // Fail early (and readably) when the port is taken: serve_router would only log it.
     std::net::TcpListener::bind((opts.host(), opts.port))
         .map_err(|e| format!("Port {} is not available: {e}", opts.port))?;
