@@ -47,13 +47,13 @@
 //! then takes it for a volume it does not have). So a cover this process made lately
 //! ([`MADE_KEPT`]) goes with its archive: a file MOVE of the archive (DAV, or a move in
 //! the cloud) takes it along to the new name, or removes it when the new name has a
-//! cover already, and a deleted archive takes it too. A WebDAV request does this
-//! before it answers; a change seen in the cloud, just after, on one thread that runs
-//! these in order (never on the store's events thread). A cover a client wrote, or
-//! replaced since, stays where it is (sidecars are pinned on a MOVE). While a MOVE is
-//! on its way (from just before its rename until that follow-up ran) the cover worker
-//! leaves the archive's new name alone, and looks at it again after: a cover it made
-//! there would meet the one moving along.
+//! cover already, and a deleted archive takes it too, as does one that a WebDAV MOVE
+//! replaces. A WebDAV request does this before it answers; a change seen in the cloud,
+//! just after, on one thread that runs these in order (never on the store's events
+//! thread). A cover a client wrote, or replaced since, stays where it is (sidecars are
+//! pinned on a MOVE). While a MOVE is on its way (from just before its rename until that
+//! follow-up ran) the cover worker leaves the archive's new name alone, and looks at it
+//! again after: a cover it made there would meet the one moving along.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -81,9 +81,10 @@ pub const MAX_DECODE_BYTES: u64 = 192 * 1024 * 1024;
 pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest cover side accepted.
 pub const MAX_SIDE: u32 = 20_000;
-/// How soon a cloud library looks again at an archive that a case merge was moving or
-/// another write had.
+/// How soon a cloud library looks again at an archive that a case merge was moving.
 const MERGE_RETRY: Duration = Duration::from_secs(5);
+/// How soon at one that another write had: that is over in a moment, mostly.
+const WRITE_RETRY: Duration = Duration::from_secs(1);
 
 /// How long a cover this process made follows its archive. A reader renaming a volume
 /// moves what it listed before it began, the cover before the archive, so a cover made
@@ -143,6 +144,8 @@ struct MovingName {
     moves: usize,
     /// The cover worker came for it meanwhile, or the move's hook gave its cover up.
     passed: bool,
+    /// An archive was there before.
+    replaces: bool,
     since: Instant,
 }
 
@@ -206,10 +209,10 @@ impl MadeCovers {
     }
 
     /// The WebDAV write lock on the archive `cbz`, asked for before that of the file to
-    /// write beside it: a DELETE of the volume holds only the archive's, and takes along
-    /// what is there when it begins. Held for the write itself only, after another look at
-    /// the archive, and never waited for: whoever has it can be waiting for the cover
-    /// lock. When another write has it, the archive gets its turn later.
+    /// write beside it: a DELETE of the volume always holds the archive's, but not always
+    /// that file's. Held for the write itself only, after another look at the archive, and
+    /// never waited for: whoever has it can be waiting for the cover lock. When another
+    /// write has it, the archive gets its turn later.
     fn lock_archive(&self, cbz: &Path) -> Result<Option<Box<dyn Send>>, NameHeld> {
         self.write_lock(cbz)
             .inspect_err(|_| self.3.lock().push(cbz.to_path_buf()))
@@ -292,15 +295,18 @@ impl MadeCovers {
     /// store's events thread calls it).
     pub fn moving(self: &Arc<Self>, to: &Path) -> MoveGuard {
         let key = Self::key(to);
+        let replaces = fs::is_file(to);
         let now = Instant::now();
         let mut names = self.1.names.lock();
         names.retain(|_, n| now.duration_since(n.since) < MOVING_KEPT);
         let n = names.entry(key.clone()).or_insert(MovingName {
             moves: 0,
             passed: false,
+            replaces: false,
             since: now,
         });
         n.moves += 1;
+        n.replaces |= replaces;
         n.since = now;
         drop(names);
         MoveGuard {
@@ -367,6 +373,16 @@ impl MadeCovers {
         }
         let mut made = self.0.lock();
         let Some((cover, size)) = Self::take_left(&mut made, from) else {
+            // No cover was made for it yet. One that Bunko made at `to` is of the archive it
+            // replaced. (After a move seen in the cloud it can be this archive's already.)
+            if moved.is_none()
+                && self.replaces(to)
+                && let Some(replaced) = cover_path(to)
+                && let Ok(_guard) = self.write_lock(&replaced)
+            {
+                Self::remove_own(&mut made, &replaced);
+                self.look_again(to);
+            }
             return;
         };
         let archive = moved.map_or(Ok(None), |_| self.write_lock(to));
@@ -429,6 +445,17 @@ impl MadeCovers {
                 cover.display()
             );
         }
+        self.look_again(to);
+    }
+
+    /// The move to `to` replaces another archive.
+    fn replaces(&self, to: &Path) -> bool {
+        let key = Self::key(to);
+        self.1.names.lock().get(&key).is_some_and(|n| n.replaces)
+    }
+
+    /// The cover worker looks at `to` once the move there is over.
+    fn look_again(&self, to: &Path) {
         let key = Self::key(to);
         if let Some(n) = self.1.names.lock().get_mut(&key) {
             n.passed = true;
@@ -1495,10 +1522,12 @@ impl Thumbnails {
                 // Looked at again once the merge or the write is likely done; no change
                 // event announces that.
                 if !deferred.is_empty() {
+                    let merging = deferred.iter().any(|p| crate::ocr::owed::merge_busy(p));
+                    let rest = if merging { MERGE_RETRY } else { WRITE_RETRY };
                     queue.0.lock().paths.extend(deferred);
                     tokio::select! {
                         _ = stop.cancelled() => return,
-                        _ = tokio::time::sleep(MERGE_RETRY) => {}
+                        _ = tokio::time::sleep(rest) => {}
                     }
                 }
             }
@@ -2019,6 +2048,47 @@ mod tests {
         assert_eq!(pass(both), (1, vec![]));
         let all = ["V.cbz", "V.webp", "W.cbz", "W.nocover"];
         assert_eq!(names_in(tmp.path()), all);
+    }
+
+    /// The cover worker of a cloud library is back soon at an archive that another write had,
+    /// and no other archive waits long for it meanwhile. In paused time, which stands still
+    /// while a pass runs: only the worker's rests count.
+    #[test]
+    fn the_cloud_worker_is_back_soon_after_another_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("V.cbz");
+        cbz(&archive, &[("p.png", &png(50, 70))]);
+        let c = cloud(&[("Series/V.cbz", &std::fs::read(&archive).unwrap())]);
+        let vol = c.root.join("Series/V.cbz");
+        let locks = bunko_dav::PathWriteLocks::new();
+        let thumbs = Arc::new(Thumbnails::default());
+        thumbs.set_locks(Arc::new(crate::ocr::types::DavLocks(locks.clone())));
+        let write = locks.try_lock(&vol).unwrap();
+        let has_cover = async || {
+            let vol = vol.clone();
+            let look = bunko_core::mem::spawn_blocking(move || cover_path(&vol).is_some());
+            look.await.unwrap()
+        };
+        let paused = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        paused.block_on(async {
+            let stop = CancellationToken::new();
+            let worker = thumbs.spawn_remote(c.root.clone(), stop.clone());
+            // Its first pass is over then.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(!has_cover().await);
+            drop(write);
+            let free = tokio::time::Instant::now();
+            while !has_cover().await {
+                assert!(free.elapsed() < Duration::from_secs(2), "still no cover");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            stop.cancel();
+            worker.await.unwrap();
+        });
     }
 
     /// A `.nocover` marker older than its archive still stands: the archive is not

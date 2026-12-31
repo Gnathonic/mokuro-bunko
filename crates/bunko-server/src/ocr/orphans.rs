@@ -353,8 +353,8 @@ fn sweep_one(
         .map_err(|e| format!("could not read it: {e}"))?;
     let target = dir.join(&canonical);
     let locked = |p: &Path| format!("{} is locked by a WebDAV write", p.display());
-    // The archive's lock too, until all is done: a DELETE of the volume holds only that
-    // one, and takes along what is there when it begins.
+    // The archive's lock too, until all is done: a DELETE of the volume always holds that
+    // one, but not always the target's.
     let _archive_guard = locks.try_lock(&cbz).ok_or_else(|| locked(&cbz))?;
     let _orphan_guard = locks.try_lock(&path).ok_or_else(|| locked(&path))?;
     let _target_guard = locks.try_lock(&target).ok_or_else(|| locked(&target))?;

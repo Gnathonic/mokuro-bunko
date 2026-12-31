@@ -972,6 +972,54 @@ async fn a_cover_does_not_follow_to_a_new_volume_of_that_name() {
     }
 }
 
+/// A volume that is moved over another one before its own cover is made does not keep the cover
+/// that Bunko made of that one. A cover from a client stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_moved_over_another_gets_its_own_cover() {
+    for place in everywhere() {
+        let lib = Lib::new(place, &[("V.cbz", &cbz(true))]).await;
+        let thumbs = lib.services.thumbs.clone();
+        assert_eq!(blocking(lib.covers(&thumbs)).await, 1, "{}", lib.what);
+        let replace = async |color| {
+            let volume = cbz_of(Some(png(color)));
+            assert_eq!(lib.request("PUT", "W.cbz", volume).await, 201);
+            let moved = lib.request_to("MOVE", "W.cbz", "V.cbz", Vec::new());
+            assert_eq!(moved.await, 204, "{}", lib.what);
+        };
+        replace(OTHER).await;
+        assert_eq!(blocking(lib.covers(&thumbs)).await, 1, "{}", lib.what);
+        assert_eq!(lib.names().await, ["V.cbz", "V.webp"], "{}", lib.what);
+        let made = lib.read("V.webp").await;
+        assert!(made == Some(cover(OTHER)), "{}: whose cover?", lib.what);
+
+        let theirs = b"the client's".to_vec();
+        let put = lib.request("PUT", "V.webp", theirs.clone());
+        assert_eq!(put.await, 204, "{}", lib.what);
+        replace(ONE).await;
+        assert_eq!(blocking(lib.covers(&thumbs)).await, 0, "{}", lib.what);
+        assert_eq!(lib.read("V.webp").await, Some(theirs), "{}", lib.what);
+    }
+}
+
+/// A volume that is renamed and gets its old name back keeps its cover, which the client moves
+/// first each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_that_gets_its_name_back_keeps_its_cover() {
+    for place in everywhere() {
+        let lib = Lib::new(place, &[("V.cbz", &cbz(true))]).await;
+        let covers = lib.covers(&lib.services.thumbs);
+        assert_eq!(blocking(covers).await, 1, "{}", lib.what);
+        for (from, to) in [("V", "W"), ("W", "V")] {
+            for file in ["webp", "cbz"] {
+                let (from, to) = (format!("{from}.{file}"), format!("{to}.{file}"));
+                let moved = lib.request_to("MOVE", &from, &to, Vec::new());
+                assert_eq!(moved.await, 204, "{}", lib.what);
+            }
+        }
+        assert_eq!(lib.names().await, ["V.cbz", "V.webp"], "{}", lib.what);
+    }
+}
+
 /// A damaged text of Bunko's own, on a disk that does not let it go: it gets its name back.
 /// Only a library on this disk has its texts removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
