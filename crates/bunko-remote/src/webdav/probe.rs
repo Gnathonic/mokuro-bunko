@@ -19,7 +19,7 @@ pub struct Probe {
     pub writable: bool,
     /// `X-Mokuro-Put` on OPTIONS: a Bunko server.
     pub bunko: bool,
-    /// PROPFIND `Depth: infinity` answered 207.
+    /// PROPFIND `Depth: infinity` lists what is in a folder of the folder asked about, too.
     pub depth_infinity: bool,
     /// `Range: bytes=0-0` answered 206.
     pub range: bool,
@@ -43,7 +43,18 @@ pub struct Probe {
     /// Only with the bare path as its `Destination`: a server behind a proxy may not know the
     /// address Bunko has.
     pub path_destination: bool,
+    /// The signs ([`SIGNS`], [`CONTROL`]) that a MOVE to a name with them does not keep: in
+    /// the name of a folder, and in the last one.
+    pub lost: [Vec<&'static str>; 2],
 }
+
+/// The signs in a name that a server may read in another way in a `Destination` than in the
+/// address of a request, each with a piece of a name to try it with.
+const SIGNS: [(&str, &str); 5] = [("?", "?"), (";", ";"), ("#", "#"), ("%", "%41"), ("+", "+")];
+
+/// How each ASCII control character starts as Bunko shows it. Asked about with a tab, and apart:
+/// many servers take none at all.
+pub(super) const CONTROL: &str = "␛0";
 
 /// How the `ETag` a PUT answers with relates to the `getetag` a listing then reports
 /// for the file, as the probe saw it.
@@ -223,14 +234,6 @@ async fn raw_entry(b: &WebDavBackend, pid: &str, dir: bool) -> Result<Option<xml
 }
 
 async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
-    // Depth: infinity, on the (tiny) probe folder.
-    let mut n = 0usize;
-    p.depth_infinity = b
-        .propfind(DIR, true, "infinity", xml::PROPFIND_NODE, &mut |_| n += 1)
-        .await
-        .is_ok()
-        && n >= 1;
-
     let file = format!("{DIR}/.bunko-probe-Aa");
     let first = put_answer(b, &file, b"bunko-probe", &[]).await?;
     if !first.status().is_success() {
@@ -320,7 +323,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
 
     // Nested and in-place change propagation to the folder's ETag.
     let nested = format!("{DIR}/n");
-    if make_dir(b, &nested).await?.status().as_u16() == 201 {
+    if matches!(make_dir(b, &nested).await?.status().as_u16(), 201 | 405) {
         let f = format!("{nested}/f");
         let e0 = etag(b, DIR, true).await?;
         let created = put(b, &f, b"one", &[]).await?;
@@ -332,11 +335,22 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
             && e0.is_some()
             && e0 != e1
             && e1 != e2;
+        // Some servers answer Depth: infinity like Depth 1.
+        let mut deep = false;
+        let listed = b
+            .propfind(DIR, true, "infinity", xml::PROPFIND_NODE, &mut |e| {
+                deep |= b.pid_from_href(&e.href).as_ref() == Some(&f);
+            })
+            .await;
+        p.depth_infinity = listed.is_ok() && deep;
     }
 
     if let Some(by_path) = moves(b).await? {
         p.moves = true;
         p.path_destination = by_path;
+    }
+    if p.moves || !(p.if_match && p.if_none_match) {
+        p.lost = lost(b, p.path_destination).await;
     }
 
     // It takes a plain file still: a refusal above was no passing trouble.
@@ -383,6 +397,54 @@ async fn moves(b: &WebDavBackend) -> Result<Option<bool>, BErr> {
         return Ok(done.then_some(by_path));
     }
     Ok(None)
+}
+
+/// [`Probe::lost`]. Mostly one MOVE to a name with all of [`SIGNS`] is enough.
+async fn lost(b: &WebDavBackend, by_path: bool) -> [Vec<&'static str>; 2] {
+    let mut lost = [Vec::new(), Vec::new()];
+    let all = SIGNS.map(|(_, piece)| piece).concat();
+    if !lands(b, by_path, &all, &all).await {
+        for (sign, piece) in SIGNS {
+            for (i, (dir, name)) in [(piece, ""), ("", piece)].into_iter().enumerate() {
+                if !lands(b, by_path, dir, name).await {
+                    lost[i].push(sign);
+                }
+            }
+        }
+    }
+    if !lands(b, by_path, "␛009", "␛009").await {
+        lost.iter_mut().for_each(|l| l.push(CONTROL));
+    }
+    lost
+}
+
+/// Does a MOVE put a file exactly where it is told to, with `dir` in the name of the folder and
+/// `name` in its own? A request that fails is a no: the file goes another way then.
+async fn lands(b: &WebDavBackend, by_path: bool, dir: &str, name: &str) -> bool {
+    let from = format!("{DIR}/{}", super::temp_name(DIR, "probe"));
+    // Never the name of a file from an interrupted probe.
+    let name = format!("f{name}{}", super::unique_token());
+    let to = match dir {
+        "" => format!("{DIR}/{name}"),
+        dir => format!("{DIR}/d{dir}x/{name}"),
+    };
+    let r = async {
+        if !dir.is_empty() {
+            mkcol(b, &format!("{DIR}/d{dir}x")).await?;
+        }
+        put(b, &from, b"here", &[]).await?;
+        let headers = [
+            ("destination", b.destination(&to, false, by_path)?),
+            ("overwrite", "F".to_string()),
+        ];
+        let from = b.url(&from, false)?;
+        if !(b.send("MOVE", &from, &headers, None).await?.status()).is_success() {
+            return Ok(false);
+        }
+        let (there, _) = b.stat_node(&to, false).await?;
+        Ok::<_, BErr>(there.is_some_and(|n| n.pid == to && !n.is_dir && n.size == 4))
+    };
+    r.await.unwrap_or(false)
 }
 
 /// What some servers do not keep in a name, or not take at all: what a name holds

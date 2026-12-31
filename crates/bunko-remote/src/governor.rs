@@ -1431,6 +1431,12 @@ impl<B: Backend> Backend for Governed<B> {
             .map(|(n, _)| self.shown(n))
     }
 
+    /// Not a governed call: most providers have nothing to do, and WebDAV sends one request
+    /// for an upload that a start of Bunko finds interrupted.
+    async fn drop_upload(&self, to: UploadTarget<'_>, op: &OpCtx) {
+        self.inner.drop_upload(to, op).await;
+    }
+
     async fn overwrite(
         &self,
         pid: &str,

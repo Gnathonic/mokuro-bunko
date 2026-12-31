@@ -65,13 +65,17 @@ struct Flags {
     /// Give entity tags as Apache does: `"x"`, and `W/"x"` while this is `Some(true)` (there
     /// for a file written within the last second).
     weak: Mutex<Option<bool>>,
-    /// A PUT writes into the file itself, as WsgiDAV does ([`put_in_place`]).
+    /// A PUT writes into the file itself ([`put_in_place`]).
     in_place: Mutex<Option<GoOn>>,
     /// Refuse a `Destination` with a host in it (a server that does not know the address its
     /// proxy has).
     own_paths_only: AtomicBool,
     /// Take every `Overwrite` header for `T`.
     ignore_overwrite: AtomicBool,
+    /// Read a `Destination` as [`decoded_first`] does.
+    decodes_first: AtomicBool,
+    /// Answer `Depth: infinity` like `Depth: 1` (SabreDAV as it comes).
+    shallow: AtomicBool,
     /// How far the server's clock is ahead.
     ahead: Mutex<Duration>,
 }
@@ -253,6 +257,14 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     if app.flags.ignore_range.load(Ordering::SeqCst) {
         parts.headers.remove("range");
     }
+    if app.flags.shallow.load(SeqCst) && depth_header.eq_ignore_ascii_case("infinity") {
+        parts.headers.insert("depth", "1".parse().unwrap());
+    }
+    if app.flags.decodes_first.load(SeqCst)
+        && let Some(to) = parts.headers.get_mut("destination")
+    {
+        *to = decoded_first(to.to_str().unwrap()).parse().unwrap();
+    }
     // nginx deletes whatever a condition says.
     if short_address.is_some() && parts.method == "DELETE" {
         parts.headers.remove("if-match");
@@ -308,6 +320,21 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
         resp = cut_short(resp, &c).await;
     }
     resp
+}
+
+/// The `Destination` of a server that decodes it before it takes it apart: the path ends at a
+/// `?`, and the last name in it at a `;`.
+fn decoded_first(to: &str) -> String {
+    let at = to.find("/mokuro-reader").unwrap();
+    let path = percent_encoding::percent_decode_str(&to[at..])
+        .decode_utf8()
+        .unwrap();
+    let path = path.split('?').next().unwrap();
+    let name = path.rfind('/').unwrap();
+    let end = path[name..].find(';').map_or(path.len(), |i| name + i);
+    let path =
+        percent_encoding::utf8_percent_encode(&path[..end], percent_encoding::NON_ALPHANUMERIC);
+    format!("{}{}", &to[..at], path.to_string().replace("%2F", "/"))
 }
 
 /// A PUT that everyone can watch: it checks the conditions, empties the file and writes each
@@ -1318,20 +1345,19 @@ async fn upload_without_cas_goes_through_a_temporary_name() {
         Some(BErr::PreconditionFailed)
     );
     assert_eq!(read_all(&b, &n.pid).await, b"first");
-    // A replace is last-writer-wins: the stale base is not checked.
-    let n2 = upload(
-        &b,
-        UploadTarget::Replace {
-            pid: &n.pid,
-            if_cver: Some("stale"),
-        },
-        tmp.path(),
-        b"second!",
-    )
-    .await
-    .unwrap();
-    assert_ne!(n2.cver, n.cver);
-    assert_eq!(read_all(&b, &n.pid).await, b"second!");
+    // A replace looks at the version that is there, where it was told one.
+    let over = |if_cver| UploadTarget::Replace {
+        pid: &n.pid,
+        if_cver,
+    };
+    let stale = upload(&b, over(Some("stale")), tmp.path(), b"second!").await;
+    assert_eq!(stale.err(), Some(BErr::PreconditionFailed));
+    assert_eq!(read_all(&b, &n.pid).await, b"first");
+    for (base, data) in [(Some(&*n.cver), "second!"), (None, "third")] {
+        let n2 = upload(&b, over(base), tmp.path(), data.as_bytes()).await;
+        assert_ne!(n2.unwrap().cver, n.cver);
+        assert_eq!(read_all(&b, &n.pid).await, data.as_bytes());
+    }
     // No staging file is left behind, and none is ever listed.
     assert!(dotfiles(&s.lib.join("series")).is_empty());
     std::fs::write(s.lib.join("series/.vol9.cbz.bunko-x.tmp"), b"half").unwrap();
@@ -1601,6 +1627,20 @@ async fn changes_diff_out_of_band_writes_depth_infinity() {
 async fn changes_diff_out_of_band_writes_depth_1() {
     let s = Server::start().await;
     s.flags.refuse_infinity.store(true, Ordering::SeqCst);
+    check_changes(&s).await;
+}
+
+/// A server can take `Depth: infinity` and list no deeper than with Depth 1. It is asked
+/// folder by folder.
+#[tokio::test]
+async fn a_server_that_lists_one_level_only_is_asked_by_folder() {
+    let s = Server::start().await;
+    s.flags.shallow.store(true, SeqCst);
+    let p = s.connect().await.probe();
+    assert!(!p.depth_infinity, "{p:?}");
+    check_listing(&s).await;
+    let s = Server::start().await;
+    s.flags.shallow.store(true, SeqCst);
     check_changes(&s).await;
 }
 
@@ -4176,16 +4216,19 @@ async fn what_came_meanwhile_is_not_written_over() {
         s.out_of_band(|lib| std::fs::remove_dir(lib.join("series/new.cbz")).unwrap());
         clean();
     }
-    // Where the server gives versions Bunko can ask for, another one and a deleted file too.
-    meanwhile(|d| std::fs::write(d.join("vol1.cbz"), b"theirs, and newer").unwrap());
-    let r = send(&cas, "series/vol1.cbz", tmp.path(), &big(1, 90_000)).await;
-    assert_eq!(r.err(), Some(BErr::PreconditionFailed));
-    assert_eq!(there("series/vol1.cbz").unwrap(), b"theirs, and newer");
-    meanwhile(|d| std::fs::remove_file(d.join("vol1.cbz")).unwrap());
-    let r = send(&cas, "series/vol1.cbz", tmp.path(), &big(1, 90_000)).await;
-    assert_eq!(r.err(), Some(BErr::PreconditionFailed));
-    assert_eq!(there("series/vol1.cbz"), None);
-    clean();
+    // Another version of a file, and a deleted one.
+    for (b, name) in [(&cas, "cas"), (&plain, "no cas")] {
+        meanwhile(|d| std::fs::write(d.join("vol1.cbz"), b"theirs, and newer").unwrap());
+        let r = send(b, "series/vol1.cbz", tmp.path(), &big(1, 90_000)).await;
+        assert_eq!(r.err(), Some(BErr::PreconditionFailed), "{name}");
+        assert_eq!(there("series/vol1.cbz").unwrap(), b"theirs, and newer");
+        meanwhile(|d| std::fs::remove_file(d.join("vol1.cbz")).unwrap());
+        let r = send(b, "series/vol1.cbz", tmp.path(), &big(1, 90_000)).await;
+        assert_eq!(r.err(), Some(BErr::PreconditionFailed), "{name}");
+        assert_eq!(there("series/vol1.cbz"), None, "{name}");
+        clean();
+        s.out_of_band(|lib| std::fs::write(lib.join("series/vol1.cbz"), b"again").unwrap());
+    }
     // The folder went with all that was in it.
     meanwhile(|d| std::fs::remove_dir_all(d).unwrap());
     let r = send(&cas, "series/new.cbz", tmp.path(), &big(1, 90_000)).await;
@@ -4387,6 +4430,17 @@ async fn the_probe_asks_what_a_move_does() {
         b"new"
     );
     s.flags.own_paths_only.store(false, SeqCst);
+    // A name with signs in it that an address has too is a name like any other.
+    let odd = match cfg!(windows) {
+        true => "renamed/1; 100%41 a+b.cbz",
+        false => "renamed/Who? 1; 100%41 a+b.cbz",
+    };
+    let b = s.connect().await;
+    take_log(&s);
+    let to = new_in("renamed", odd.strip_prefix("renamed/").unwrap());
+    upload(&b, to, tmp.path(), b"new").await.unwrap();
+    assert_eq!(sent(&take_log(&s), "MOVE"), 1);
+    assert_eq!(std::fs::read(s.lib.join(odd)).unwrap(), b"new");
 
     // It does not move, does not keep `Overwrite: F`, or says it is done and is not.
     for status in [204, 403, 405, 501, 502, 503] {
@@ -4500,11 +4554,17 @@ async fn left_temporary_files_go_after_a_day() {
     ];
     let folder = "series/.bunko-0123456789abcdef-19.tmp";
     // Listed at once, folder by folder, and only where something changed.
-    for (infinity, propagate) in [(true, false), (false, false), (false, true)] {
+    for (depth, propagate) in [
+        ("infinity", false),
+        ("1", false),
+        ("1", true),
+        ("shallow", false),
+    ] {
         let s = Server::start().await;
-        s.flags.refuse_infinity.store(!infinity, SeqCst);
+        s.flags.refuse_infinity.store(depth == "1", SeqCst);
+        s.flags.shallow.store(depth == "shallow", SeqCst);
         s.flags.propagate.store(propagate, SeqCst);
-        let what = format!("infinity {infinity}, propagate {propagate}");
+        let what = format!("depth {depth}, propagate {propagate}");
         s.out_of_band(|lib| {
             for f in ours.iter().chain(&others) {
                 std::fs::write(lib.join(f), b"half").unwrap();
@@ -4576,6 +4636,152 @@ async fn a_temporary_file_in_use_stays() {
     assert_eq!(
         std::fs::read(s.lib.join("series/new.cbz")).unwrap(),
         b"whole"
+    );
+}
+
+/// What a broken upload could not remove goes with the next look for changes. One of another
+/// Bunko stays until it is old, and so does one whose upload goes on.
+#[tokio::test]
+async fn what_a_broken_upload_left_goes_with_the_next_look() {
+    let s = Server::start().await;
+    let theirs = ".bunko-0123456789abcdef-17.tmp";
+    s.out_of_band(|lib| std::fs::write(lib.join("series").join(theirs), b"half").unwrap());
+    let b = s.connect().await;
+    let cursor = b.start_cursor().await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    answer(&s, |m, _| (m == "DELETE").then_some(503));
+    for rel in ["series/vol1.cbz", "series/new.cbz"] {
+        write_in_place(&s, |_, size| size < 80_000);
+        send(&b, rel, tmp.path(), &big(1, 90_000))
+            .await
+            .unwrap_err();
+    }
+    let left = || dotfiles(&s.lib.join("series"));
+    assert_eq!(left().len(), 3, "{:?}", left());
+    let (_, cursor) = page(b.changes(&cursor).await.unwrap());
+    assert_eq!(left().len(), 3, "{:?}", left());
+    *s.flags.answer.lock() = None;
+    page(b.changes(&cursor).await.unwrap());
+    assert_eq!(left(), [theirs]);
+}
+
+/// Everything below `dir`: the bytes of each file, `None` for a folder.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            out.append(&mut tree(&path));
+            out.insert(path, None);
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            out.insert(path, Some(bytes));
+        }
+    }
+    out
+}
+
+/// A server can read the name in a `Destination` in another way than the one in an address.
+/// A file it would not move to its name goes there in one PUT with a condition, or not at all;
+/// every other file goes the usual way, and nothing else changes.
+#[tokio::test]
+async fn a_name_a_move_does_not_keep_is_written_under_a_condition() {
+    let s = Server::start().await;
+    write_in_place(&s, |_, _| true);
+    s.flags.decodes_first.store(true, SeqCst);
+    // No file on Windows has a `?` in its name.
+    let mark = if cfg!(windows) { "" } else { "?" };
+    let odd = format!("Nani{mark}");
+    s.out_of_band(|lib| {
+        for (dir, file) in [
+            ("Nani", "v01.cbz"),
+            ("Nani", "series.json"),
+            (&odd, "v01.cbz"),
+            ("Steins", "v01.cbz"),
+            ("Steins;Gate", "Steins"),
+            ("Steins;Gate", "Steins;Gate 01.cbz"),
+        ] {
+            std::fs::create_dir_all(lib.join(dir)).unwrap();
+            std::fs::write(lib.join(dir).join(file), format!("{dir} {file}")).unwrap();
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mut want = tree(&s.lib);
+    let files = [
+        (&*odd, "v01.cbz", !cfg!(windows)),
+        (&odd, "v02.cbz", !cfg!(windows)),
+        ("Steins;Gate", "Steins;Gate 01.cbz", true),
+        ("Steins;Gate", "Steins;Gate 02.cbz", true),
+        ("Steins;Gate", "extra.cbz", false),
+        ("Steins", "v01.cbz", false),
+    ];
+    let (cas, plain) = (s.connect().await, without_cas(&s).await);
+    for (b, name) in [(&cas, "cas"), (&plain, "no cas")] {
+        for (dir, file, direct) in files {
+            let what = format!("{name}, {dir}/{file}");
+            let pid = format!("{dir}/{file}");
+            let old = b.stat(&pid).await.unwrap();
+            let to = match &old {
+                Some(n) => UploadTarget::Replace {
+                    pid: &pid,
+                    if_cver: Some(&n.cver),
+                },
+                None => new_in(dir, file),
+            };
+            take_log(&s);
+            let r = upload(b, to, tmp.path(), what.as_bytes()).await;
+            let moves = sent(&take_log(&s), "MOVE");
+            if direct && name == "no cas" {
+                assert_eq!(r.err(), Some(BErr::InvalidName), "{what}");
+            } else {
+                assert_eq!(r.expect(&what).pid, pid);
+                want.insert(s.lib.join(&pid), Some(what.clone().into_bytes()));
+            }
+            assert_eq!(tree(&s.lib), want, "{what}");
+            assert_eq!(moves, usize::from(!direct), "{what}");
+        }
+        // The condition holds there as well.
+        for to in [
+            new_in("Steins;Gate", "Steins;Gate 01.cbz"),
+            UploadTarget::Replace {
+                pid: "Steins;Gate/Steins;Gate 01.cbz",
+                if_cver: Some("another version"),
+            },
+        ] {
+            assert!(upload(b, to, tmp.path(), b"x").await.is_err());
+        }
+        // No file or folder is moved or copied to such a name.
+        let refused = Some(BErr::InvalidName);
+        let r = b.update("series/vol1.cbz", None, Some("a;b.cbz"), None);
+        assert_eq!(r.await.err(), refused, "{name}");
+        let r = b.update_folder("series", None, Some("a;b"));
+        assert_eq!(r.await.err(), refused, "{name}");
+        let r = b.copy("series/vol1.cbz", "series", "a;b.cbz");
+        assert_eq!(r.await.err(), refused, "{name}");
+        assert_eq!(tree(&s.lib), want, "{name}");
+    }
+}
+
+/// A tag that only loses its weak mark while the new bytes are on their way is the same
+/// version still.
+#[tokio::test]
+async fn a_file_whose_tag_loses_its_weak_mark_is_replaced() {
+    let s = Server::start().await;
+    *s.flags.weak.lock() = Some(true);
+    let b = s.connect().await;
+    assert!(!b.caps().cas_overwrite);
+    let flags = s.flags.clone();
+    write_in_place(&s, move |_, _| {
+        *flags.weak.lock() = Some(false);
+        true
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    send(&b, "series/vol1.cbz", tmp.path(), b"new")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(s.lib.join("series/vol1.cbz")).unwrap(),
+        b"new"
     );
 }
 
@@ -4767,5 +4973,60 @@ fn the_old_volume_is_served_until_the_new_one_is_whole() {
     r.store().feed().poll_now();
     r.wait("the echo", || r.store().outbox().is_empty());
     assert!(r.store().conflicts().is_empty());
+    assert_eq!(dotfiles(&r.s.lib.join("series")), Vec::<String>::new());
+}
+
+/// Bunko stopped in the middle of a person's upload: its next start removes what is there of
+/// it under the temporary name.
+#[test]
+fn the_next_start_removes_the_part_of_an_interrupted_upload() {
+    use bunko_store::{Durability, Mode, Origin};
+    let mut r = StoreRig::start(7_970);
+    for (i, (rel, mode)) in [
+        ("series/new.cbz", Mode::CreateNew),
+        ("series/vol1.cbz", Mode::Replace { base: None }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        r.store()
+            .set_failpoint(Some(Arc::new(|at: &str| at == "UPLOADING")));
+        let before = std::fs::read(r.s.lib.join(rel)).ok();
+        let dav = Origin::Dav { user: None };
+        r.write_bytes(rel, b"whole", mode, dav, Durability::Sync)
+            .unwrap_err();
+        let op = r.store().outbox().pop().unwrap();
+        let file = hex::encode(&Sha256::digest(rel)[..8]);
+        let tmp = r.s.lib.join(format!("series/.bunko-{file}-{}.tmp", op.id));
+        r.s.out_of_band(|_| std::fs::write(&tmp, b"who").unwrap());
+        r.restart(7_971 + i as u64);
+        r.wait("the look at the upload", || r.store().outbox().is_empty());
+        assert!(!tmp.exists(), "{rel}");
+        assert_eq!(std::fs::read(r.s.lib.join(rel)).ok(), before, "{rel}");
+    }
+}
+
+/// On a server without conditional requests too, a person's upload does not go over a file
+/// that somebody else put there meanwhile.
+#[test]
+fn a_volume_that_changed_meanwhile_is_not_replaced() {
+    use bunko_store::{Durability, Mode, Origin};
+    let mut r = StoreRig::start(7_980);
+    r.open = None;
+    let plain = r.rt.block_on(without_cas(&r.s));
+    r.open_on(7_981, plain);
+    assert!(r.store().wait_steady(Duration::from_secs(30)));
+    let file = r.s.lib.join("series/vol1.cbz");
+    let at = file.clone();
+    write_in_place(&r.s, move |rel, _| {
+        if !rel.contains("probe") {
+            std::fs::write(&at, b"theirs, and newer").unwrap();
+        }
+        true
+    });
+    let (mode, dav) = (Mode::Replace { base: None }, Origin::Dav { user: None });
+    let r2 = r.write_bytes("series/vol1.cbz", b"mine", mode, dav, Durability::Sync);
+    r2.unwrap_err();
+    assert_eq!(std::fs::read(&file).unwrap(), b"theirs, and newer");
     assert_eq!(dotfiles(&r.s.lib.join("series")), Vec::<String>::new());
 }

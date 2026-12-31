@@ -12,8 +12,10 @@
   through.** Bunko asks how much arrived and sends the rest.
 - **WebDAV library: a file gets its name once it is there whole.** Bunko uploads under a
   temporary name and has the server rename the file; a file that is replaced stays until
-  then. Temporary files that an interruption left go away after a day. A server that
-  cannot rename files gets each one under its own name, and the log says so.
+  then. What an interruption left under a temporary name goes away at the next start, or
+  after a day. A server that cannot rename files, or not to every name, gets the file under
+  its own name, and the log says so.
+- **WebDAV library: servers built on SabreDAV are listed folder by folder.**
 - **An index page of a database that cannot be read or stored is an error of that one
   request** on Linux too, as it already is on Windows. Bunko builds SQLite from its own
   copy for that, with one patch (`third_party/README.md`).

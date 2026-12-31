@@ -1873,6 +1873,18 @@ impl<B: Backend> Core<B> {
             }
         }
         if op.reconcile_only {
+            let to = match &op.target_pid {
+                None => UploadTarget::New {
+                    parent: &parent,
+                    name: &name,
+                },
+                Some(pid) => UploadTarget::Replace { pid, if_cver: None },
+            };
+            let ctx = OpCtx {
+                op_id: op.op_id(),
+                resume: None,
+            };
+            self.backend.drop_upload(to, &ctx).await;
             self.finish(op, OpState::Discarded);
             return Ok(Some(Step::Gave(io::Error::other(
                 "the interrupted write did not land",

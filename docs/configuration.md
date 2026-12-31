@@ -310,11 +310,14 @@ Give the account write access, or move the folder out of the library.
 Bunko uploads a file to a WebDAV server under a temporary name (`.bunko-….tmp`) in the
 same folder and has the server rename it once it is whole. A file that is replaced stays
 until then, so the server needs room for both, and a server with a trash bin may keep the
-old one there. Temporary files that an interruption left are removed after a day.
+old one there. What an interrupted upload left under a temporary name is removed when Bunko
+starts again, or after a day.
 
 A server that cannot rename files still works if it takes uploads with a condition
 (`If-None-Match`, `If-Match`). It gets each file under its own name, where others can see it
-before it is whole. The log says so when Bunko connects.
+before it is whole. The log says so when Bunko connects. On some servers that is so only for
+files with a certain sign, such as `?` or `;`, in the name or in the name of their series. Bunko
+does not rename a file or a series to such a name there.
 
 #### Names Bunko shows another way
 
