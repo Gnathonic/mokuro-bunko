@@ -42,10 +42,11 @@ function moments() {
  * What was said, and what was sent.
  * The cases wait for one another, not for a time. The moments: 'pressed' (the first press), 'done' (all
  * of `steps`), 'dialog', 'next page' (asked for), 'account' (the page's own sign-in found one), 'token'
- * (a sign-in has its answer), 'gone' (no Sign out any more), 'second' (its token is being revoked), '401' (a call without a token).
+ * (a sign-in has its answer), 'gone' (no Sign out any more), 'second' (its token is being revoked), '401' (a call without a token), 'typed' (the step).
  * `clicks: 2`: a double press.
  * `steps`: 'out' presses Sign out, 'in' sends the sign-in form, which gets `form` as its answer,
- * 'gone' waits until the page offers no Sign out any more.
+ * 'gone' waits until the page offers no Sign out any more. In parts: 'empty' finds nothing in the form,
+ * 'type' fills it once the first sign-in has got its token, 'send' finds that still there and sends it.
  * `answerAt`, `tokenAt`, `closeAt`, `nextAt`: when the sign-out and the sign-in get their answer, when the
  * dialog is closed and when the next page comes.
  * `signIn`: a sign-in is under way before the press. `password`: that of a password change.
@@ -140,6 +141,7 @@ async function signOut(at, answer, {
             await page.click('#password-btn', { noWaitAfter: true });
         }
         if (signIn) await page.evaluate(() => { window.mokuroAuth.signIn('alice', 'password123').catch(() => {}); });
+        const fields = () => Promise.all(['#username', '#password'].map((id) => page.inputValue(id)));
         for (const step of steps) {
             if (step === 'out') {
                 pressed ||= Date.now();
@@ -147,10 +149,19 @@ async function signOut(at, answer, {
                 reached('pressed');
             } else if (step === 'gone') {
                 await button.waitFor({ state: 'detached' });
+            } else if (step === 'empty') {
+                assert.deepEqual(await fields(), ['', '']);
             } else {
-                await page.fill('#username', 'bob');
-                await page.fill('#password', 'password123');
-                await page.click('#submit-btn', { noWaitAfter: true });
+                if (step === 'type') await after('second'); // after the sign-in under way
+                if (step !== 'send') {
+                    await page.fill('#username', 'bob');
+                    await page.fill('#password', 'password123');
+                }
+                if (step === 'type') reached('typed');
+                else {
+                    assert.deepEqual(await fields(), ['bob', 'password123']);
+                    await page.click('#submit-btn', { noWaitAfter: true });
+                }
             }
         }
         reached('done');
@@ -247,6 +258,8 @@ for (const [steps, options, token] of [
     [['in', 'out'], { tokenAt: 'gone' }, null],
     [['out', 'in', 'out'], {}, null],
     [['out', 'gone', 'in'], { answerAt: 'pressed', to: '/queue' }, 'a-new-token'],
+    // The form is emptied at once, and keeps what is typed after that.
+    [['in', 'out', 'empty', 'type', 'gone', 'send'], { answerAt: 'typed', to: '/queue' }, 'a-new-token'],
 ]) {
     for (const [what, answer, words] of [['ended', REVOKED, 0], ['not ended', DISK_FULL, 1]]) {
         await test(`${steps.join(', ')}${options.tokenAt ? ' (late)' : ''}, session ${what}: signed ${token ? 'in' : 'out'}`, async () => {

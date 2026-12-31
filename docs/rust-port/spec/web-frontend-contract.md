@@ -185,8 +185,8 @@ Also exists (not used by JS): `GET /api/health` -> `{status:"ok"|"degraded", upt
 db_status, library_status, total_users, total_volumes, ocr:{backend, worker_alive, pending, failed}|null}` (0.7 adds `ocr.queued_jobs`).
 
 ### 5.2 Login - `GET /login`
-Assets: shared.css, `/login/styles.css`, nav.js, `/login/login.js`. Defines global `logout()`: it signs
-out and stays here, with the header drawn anew, so that nothing cuts off a sign-in sent since.
+Assets: shared.css, `/login/styles.css`, nav.js, `/login/login.js`. Defines global `logout()`: it empties
+the form, signs out and stays here, with the header drawn anew, so that nothing cuts off a sign-in sent since.
 
 | Call | Body | Reads | Handling |
 |---|---|---|---|

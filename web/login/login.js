@@ -26,6 +26,7 @@ let signedOut = false; // then the page does not sign in by itself
 
 // Stays here, unlike on the other pages: leaving would cut off a sign-in sent since.
 async function logout() {
+    form.reset(); // or the next person here only has to press Sign In
     signedOut = true;
     await window.mokuroAuth.signOut();
     headerNav.querySelector('button')?.remove(); // also when the server is away
