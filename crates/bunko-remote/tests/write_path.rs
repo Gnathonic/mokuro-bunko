@@ -464,7 +464,8 @@ fn an_interrupted_sync_write_is_reconciled_never_duplicated() {
         let want = usize::from(point == "uploaded");
         assert_eq!(copies.len(), want, "{point}");
         assert_eq!(fs::exists(t.abs("S/v.cbz")), want == 1, "{point}");
-        assert!(t.s().outbox().is_empty(), "{point}: {:?}", t.s().outbox());
+        // The one that arrived is committed, then dropped.
+        wait_until("the outbox to be empty", || t.s().outbox().is_empty());
     }
 }
 
@@ -4269,4 +4270,169 @@ fn the_export_uses_names_windows_takes() {
     for file in [&first[0], &second[0]] {
         assert_eq!(std::fs::read(file).unwrap(), b"result");
     }
+}
+
+// ---- An operation cut off by a stop, and what waits behind it ---------------------
+
+/// Every kind of storage: those whose ids are paths, and those with ids of their own.
+fn all_profiles() -> Vec<Profile> {
+    let mut all = path_id_profiles().to_vec();
+    all.extend([
+        ("drive_like", FakeBackend::drive_like as fn() -> FakeBackend),
+        ("onedrive_like", FakeBackend::onedrive_like),
+        ("mega_like", FakeBackend::mega_like),
+    ]);
+    all
+}
+
+/// Runs `test` on each of `profiles` at once, then fails naming every one it failed on.
+fn each_profile(
+    profiles: &[Profile],
+    test: impl Fn(&'static str, fn() -> FakeBackend) + Send + Sync,
+) {
+    let test = &test;
+    let failed: Vec<&str> = std::thread::scope(|s| {
+        let runs: Vec<_> = profiles
+            .iter()
+            .map(|&(name, mk)| (name, s.spawn(move || test(name, mk))))
+            .collect();
+        let ended = runs.into_iter().map(|(name, run)| (name, run.join()));
+        ended.filter(|(_, r)| r.is_err()).map(|(n, _)| n).collect()
+    });
+    assert!(failed.is_empty(), "failed on {failed:?}");
+}
+
+/// `op` is cut off at `point`, and the store is gone. Its feed ends as the op is sent: a
+/// program that stops brings nothing more into the index.
+fn cut_off(t: &mut T, point: &'static str, op: impl FnOnce(&T) -> std::io::Result<()>) {
+    let sent = Arc::new(AtomicBool::new(false));
+    let feed_ends = sent.clone();
+    t.s().feed().set_page_hook(Some(Arc::new(move |_| {
+        assert!(!feed_ends.load(Ordering::SeqCst), "the feed ends here");
+    })));
+    t.s().set_failpoint(Some(Arc::new(move |at: &str| {
+        sent.fetch_or(at == "UPLOADING", Ordering::SeqCst);
+        at == point
+    })));
+    assert!(op(t).is_err(), "cut off at {point}");
+    t.stop();
+    wait_until("the store to be gone", || Arc::strong_count(&t.fake) == 1);
+}
+
+/// A cover written now reaches the storage: nothing stands in its way.
+fn a_later_write_is_sent(t: &T, what: &str) {
+    t.publish("T/later.webp", b"later", cover());
+    let t0 = Instant::now();
+    while t.remote_bytes("T/later.webp").is_none() {
+        let waits = || t.s().outbox();
+        assert!(t0.elapsed() < WAIT, "{what}: not sent: {:?}", waits());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.idle();
+}
+
+/// An operation that was cut off holds up no later write, whether its folder is gone since or
+/// not. A move that the storage had carried out shows under the new name.
+#[test]
+fn an_operation_cut_off_holds_up_nothing() {
+    each_profile(&all_profiles(), |name, mk| {
+        for op in ["put", "mkdir", "remove", "remove folder", "move"] {
+            for (point, gone) in [
+                ("UPLOADING", true),
+                ("uploaded", true),
+                ("UPLOADING", false),
+                ("uploaded", false),
+            ] {
+                let what = format!("{name}, {op}, {point}, folder gone {gone}");
+                let mut t = T::new(
+                    mk(),
+                    &[
+                        ("S/v.cbz", b"zip"),
+                        ("S/sub/w.cbz", b"deeper"),
+                        ("T/a.cbz", b"other"),
+                    ],
+                );
+                t.wait_steady();
+                cut_off(&mut t, point, |t| match op {
+                    "put" => fs::rename(t.local("new", b"new"), t.abs("S/new.cbz")),
+                    "mkdir" => fs::create_dir(t.abs("S/new")),
+                    "remove" => fs::remove_file(t.abs("S/v.cbz")),
+                    "remove folder" => fs::remove_dir_all(t.abs("S/sub")),
+                    _ => fs::rename(t.abs("S/v.cbz"), t.abs("S/x.cbz")),
+                });
+                if gone {
+                    t.fake.reader_delete(&format!("{FOLDER}/S"));
+                }
+                t.start();
+                t.wait_steady();
+                t.idle();
+                a_later_write_is_sent(&t, &what);
+                t.sync_feed();
+                if gone {
+                    assert!(!fs::exists(t.abs("S")), "{what}");
+                    let made_again = t.fake.node_at(&format!("{FOLDER}/S")).is_some();
+                    assert!(!made_again, "{what}");
+                } else if op == "move" {
+                    let (is, was) = match point {
+                        "uploaded" => ("S/x.cbz", "S/v.cbz"),
+                        _ => ("S/v.cbz", "S/x.cbz"),
+                    };
+                    assert_eq!(fs::read(t.abs(is)).unwrap(), b"zip", "{what}");
+                    assert!(!fs::exists(t.abs(was)), "{what}");
+                }
+            }
+        }
+    });
+}
+
+/// The rows an earlier version left, in every state: the ended ones stay as they are, the
+/// ones that were cut off end, and writes are sent past them all.
+#[test]
+fn rows_of_an_earlier_version_hold_up_nothing() {
+    each_profile(&all_profiles(), |name, mk| {
+        for state in ["CONFLICT", "FAILED", "UPLOADING"] {
+            let what = format!("{name}, {state}");
+            let mut t = T::new(mk(), &[("S/v.cbz", b"zip"), ("T/a.cbz", b"other")]);
+            t.wait_steady();
+            t.stop();
+            wait_until("the store to be gone", || Arc::strong_count(&t.fake) == 1);
+            let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+            // The columns as 0.8.0-beta.4 fills them, for things that are not there.
+            let rows = [
+                ("put", "Gone/v.cbz", None, None),
+                ("mkdir", "Gone/new", None, None),
+                ("move", "Gone/w.cbz", Some("Gone/v.cbz"), Some("gone-1")),
+                ("move", "T/w.cbz", Some("T/v.cbz"), Some("gone-2")),
+                ("trash", "Gone/x.cbz", None, Some("gone-3")),
+                ("delete", "Gone/y.json", None, Some("gone-4")),
+            ];
+            for (i, (kind, dest, src, target)) in rows.iter().enumerate() {
+                let next_at = if i % 2 == 0 { 0 } else { i64::MAX };
+                db.execute(
+                    "INSERT INTO outbox(op_id, seq, kind, dest, src, mode, origin, durability, \
+                     target_pid, parent_pid, name, size, state, attempts, next_at, last_error, \
+                     created_at) VALUES(?1, ?1, ?2, ?3, ?4, 'replace', 'admin', 'sync', ?5, \
+                     'gone', 'v', 0, ?6, 1, ?7, 'the source is gone', 1)",
+                    rusqlite::params![i as i64 + 1, kind, dest, src, target, state, next_at],
+                )
+                .unwrap();
+            }
+            drop(db);
+            t.start();
+            t.wait_steady();
+            t.idle();
+            a_later_write_is_sent(&t, &what);
+            let ended = t
+                .s()
+                .outbox()
+                .into_iter()
+                .filter(|o| o.dest != "T/later.webp");
+            let ended: Vec<&str> = ended.map(|o| o.state).collect();
+            match state {
+                // What was to be deleted is gone: those two are done.
+                "UPLOADING" => assert_eq!(ended, ["CONFLICT"; 4], "{what}"),
+                _ => assert_eq!(ended, [state; 6], "{what}: as they were"),
+            }
+        }
+    });
 }
