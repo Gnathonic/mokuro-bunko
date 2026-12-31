@@ -22,14 +22,14 @@ async function updateNav() {
     }
 }
 
-let signedOut = false; // the last thing the person did here
+let signedOut = false; // then the page does not sign in by itself
 
+// Stays here, unlike on the other pages: leaving would cut off a sign-in sent since.
 async function logout() {
     signedOut = true;
     await window.mokuroAuth.signOut();
-    // The form was sent since: that sign-in goes on, and opens the next page itself.
-    if (!signedOut) return updateNav();
-    window.location.href = './';
+    headerNav.querySelector('button')?.remove(); // also when the server is away
+    updateNav();
 }
 
 updateNav();
@@ -64,7 +64,6 @@ function safeNext() {
 
 form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    signedOut = false;
     
     const username = document.getElementById('username').value;
     const password = document.getElementById('password').value;

@@ -143,7 +143,7 @@ admin, account, login, register).
 | Call | Method + URL | Request | Response fields read | Errors |
 |---|---|---|---|---|
 | signIn(username,password) | `POST /login/api/token` `Content-Type: application/json` | `{username, password, kind:"web", label:"web page"}` | `token` (string, stored), `user` (`{username,role}` stored as JSON). Requires `response.ok && token` | any non-ok/no token -> throws `Error(data.error \|\| 'Authentication failed')`; body parse failure tolerated |
-| signOut() | `DELETE /login/api/token` header `Authorization: Bearer <t>`, `keepalive` (goes on when the page is left) | none | `revoked` | token cleared locally first; no answer within 10 s of the first call, a redirect, or any answer but a 2xx with a boolean `revoked` (false: the session was gone already) -> an `alert` says that the session may still be active on the server. The caller waits for it before it loads the next page. Each call forgets and revokes the token stored at that moment, and what the person did last counts: a `signIn()` waits for a sign-out under way, and a sign-out after it ends it (it throws, and revokes the token it got); the word comes once, after all of them. `signingOut()` is true until then, and the polls of the queue and the admin page do not go to the sign-in on a 401. A page left earlier (a link) says nothing |
+| signOut() | `DELETE /login/api/token` header `Authorization: Bearer <t>`, `keepalive` (goes on when the page is left) | none | `revoked` | token cleared locally first; no answer within 10 s of the first call, a redirect, or any answer but a 2xx with a boolean `revoked` (false: the session was gone already) -> an `alert` says that the session may still be active on the server. The caller waits for it before it loads the next page (the sign-in page stays). Each call forgets and revokes the token stored at that moment, and what the person did last counts: a `signIn()` waits for a sign-out under way, and a sign-out after it ends it (it throws, and revokes the token it got); the word comes once, after all of them. `signingOut()` is true until then, and the polls of the queue and the admin page do not go to the sign-in on a 401. A page left earlier (a link) says nothing |
 | nav config | `GET /api/nav/config` (no auth) | - | `home_enabled`, `catalog_enabled`, `queue_show_in_nav`, `queue_public_access`, `registration_enabled` (all bool) | on any failure falls back to `{home_enabled:true, catalog_enabled:true, queue_show_in_nav:false, queue_public_access:true, registration_enabled:true}` |
 
 Nav rendering rules (client): Home link if `home_enabled !== false`; Catalog if
@@ -185,7 +185,8 @@ Also exists (not used by JS): `GET /api/health` -> `{status:"ok"|"degraded", upt
 db_status, library_status, total_users, total_volumes, ocr:{backend, worker_alive, pending, failed}|null}` (0.7 adds `ocr.queued_jobs`).
 
 ### 5.2 Login - `GET /login`
-Assets: shared.css, `/login/styles.css`, nav.js, `/login/login.js`. (Defines global `logout()`.)
+Assets: shared.css, `/login/styles.css`, nav.js, `/login/login.js`. Defines global `logout()`: it signs
+out and stays here, with the header drawn anew, so that nothing cuts off a sign-in sent since.
 
 | Call | Body | Reads | Handling |
 |---|---|---|---|
