@@ -4495,6 +4495,30 @@ fn a_name_that_could_not_be_asked_about_is_not_refused_for_good() {
     fs::writable(&p).unwrap();
 }
 
+/// Whether a file can go is asked for as patiently as it is removed, and nothing goes by it.
+#[test]
+fn whether_a_file_can_go_is_asked_a_few_times() {
+    let t = T::new(FakeBackend::webdav_cas(), &[("S/V.cbz", b"one")]);
+    t.wait_steady();
+    let p = t.abs("S/V.cbz");
+    let busy = BErr::Transient("in use".into());
+    for (times, asked) in [(0, 1), (2, 3), (3, 3)] {
+        for _ in 0..times {
+            t.fake.fail_next(FakeOp::Removable, busy.clone());
+        }
+        let before = t.fake.calls(FakeOp::Removable);
+        let answer = fs::removable(&p);
+        let why = answer.as_ref().err().map(|e| berr(e).unwrap());
+        assert_eq!(why, (times == 3).then_some(&busy), "{times}");
+        assert_eq!(t.fake.calls(FakeOp::Removable) - before, asked, "{times}");
+    }
+    // One that is not there is no question for the storage.
+    fs::removable(t.abs("S/None.cbz")).unwrap();
+    assert_eq!(t.fake.calls(FakeOp::Removable), 7);
+    assert_eq!(t.fake.trashed_log(), [""; 0]);
+    assert_eq!(fs::read(&p).unwrap(), b"one");
+}
+
 /// A write whose caller waits ends with that caller: it gets the provider's own error,
 /// and nothing of the write stays behind. (A Deferred write has no caller left to tell: one
 /// that Bunko does not make again keeps its bytes and leaves a conflict entry.)

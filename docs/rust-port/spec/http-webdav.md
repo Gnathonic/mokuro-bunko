@@ -1056,6 +1056,11 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
 4. Success: `204 No Content`, `Content-Length: 0`. A failure on the root -> that status; several errors -> `207`
    multistatus of `<response><href/><status/></response>`.
 5. **Rust 0.8: `204` only when the storage said yes to every file.**
+   * Before the first file goes, each one of the volume is asked about (`fs::removable`), and on the server's own disk
+     those of every volume of a series and its folder (no other files in it): when one cannot go, as another program on Windows has it open without
+     sharing its deletion, the answer is the error that its removal would give, and everything stays. In a library
+     folder a file in use is asked about three times, as its removal is tried. A cloud is not asked. What changes
+     after that ends as below.
    * A `.cbz` goes as its text, cover and layers, then the archive, then the corrections (`edit`, `curated`), and
      the first file that stays ends it with an error. So does an archive that is there again: it is asked for before
      each correction, and the folder is listed at the end. Nothing more goes then, `503`. What came to the volume

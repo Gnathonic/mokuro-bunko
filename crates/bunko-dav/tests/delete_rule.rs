@@ -468,6 +468,67 @@ impl Own {
     }
 }
 
+/// When it is known before that one file cannot go, nothing of its volume does, nor of its
+/// series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_goes_while_one_file_cannot() {
+    let of_v = ["V.mokuro", "V.webp", "V.cbz", "V.edit.mokuro"].map(|name| (V, name));
+    let of_z = ["V.cbz", "W.webp", "Z"].map(|name| (Z, name));
+    for (path, name) in of_v.into_iter().chain(of_z) {
+        let what = format!("{name}, DELETE {path}");
+        let own = Own::corrected(true);
+        let all = own.on_disk();
+        own.fails_at("removable", name, io::ErrorKind::PermissionDenied);
+        for _ in 0..2 {
+            assert_eq!(own.delete(path).await.code(), 403, "{what}");
+            own.remembers(&what);
+            assert_eq!(own.on_disk(), all, "{what}");
+        }
+        own.back();
+        assert_eq!(own.delete(path).await.code(), 204, "{what}");
+        assert_eq!(own.on_disk(), if path == V { &W_ONLY[..] } else { &[] });
+    }
+    // Nor does a COPY onto the volume take anything.
+    let own = Own::new();
+    own.fails_at("removable", "V.cbz", io::ErrorKind::PermissionDenied);
+    assert_eq!(own.copy(W, V, "T").await.code(), 403);
+    own.remembers("copy");
+    assert_eq!(own.on_disk(), ALL);
+}
+
+/// On Windows another program can have a file or a folder open so that nobody may remove it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_another_program_keeps_open_keeps_its_volume_and_its_series() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let open = |p: &Path, share| {
+        let mut options = std::fs::OpenOptions::new();
+        let options = options.read(true).share_mode(share);
+        let file = options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p);
+        file.unwrap()
+    };
+    let files = ["Z/V.mokuro", "Z/V.webp", "Z/V.cbz", "Z/V.edit.mokuro"];
+    let of_v = files.map(|name| (V, name));
+    let of_z = ["Z/V.cbz", "Z/W.webp", "Z"].map(|name| (Z, name));
+    for (path, name) in of_v.into_iter().chain(of_z) {
+        let what = format!("{name}, DELETE {path}");
+        let own = Own::corrected(true);
+        let (all, file) = (own.on_disk(), own.lib.join(name));
+        // Read and written by others, but not deleted.
+        let held = open(&file, 3);
+        assert_eq!(own.delete(path).await.code(), 500, "{what}");
+        assert_eq!(own.on_disk(), all, "{what}");
+        own.remembers(&what);
+        drop(held);
+        // As Bunko has it open while somebody reads it.
+        let read = (name != "Z").then(|| open(&file, 7));
+        assert_eq!(own.delete(path).await.code(), 204, "{what}");
+        drop(read);
+        assert_eq!(own.on_disk(), if path == V { &W_ONLY[..] } else { &[] });
+    }
+}
+
 /// A correction that stays when the archive is gone is an error each time, until a DELETE of
 /// the volume takes it: also when nothing else shows that the volume's place is there. The
 /// volume is forgotten with its archive.

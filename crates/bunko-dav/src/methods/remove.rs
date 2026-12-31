@@ -3,9 +3,10 @@
 //! Bunko says "deleted" only when the storage said yes to every file, and nothing of the volume
 //! is listed any more. What it said yes to and a network share lists until nobody has it open
 //! is gone too ([`fs::is_going`]). A link goes itself, never what it leads to. A volume goes as
-//! its text, cover and OCR layers, then the archive, then the corrections beside it. What Bunko
-//! knows of it (its uploader, its id, its OCR records, everybody's corrections) is forgotten
-//! with the archive. When it breaks off, the next try takes the rest, by what its folder lists
+//! its text, cover and OCR layers, then the archive, then the corrections beside it, but nothing
+//! goes while one of them cannot, or one of another volume of a series that goes
+//! ([`fs::removable`]). What Bunko knows of it (its uploader, its id, its OCR records,
+//! everybody's corrections) is forgotten with the archive. When it breaks off, the next try takes the rest, by what its folder lists
 //! ([`sidecars::left_of`]).
 //!
 //! What somebody removed outside Bunko counts as deleted too, while the library shows that
@@ -334,7 +335,9 @@ pub(super) fn delete_file(
             let dir = phys.parent().unwrap_or(phys);
             let mut gone = Vec::new();
             let mut removed = Ok(());
-            for found in volumes_in(dir, files_in(dir)?, vec![paths::file_name(phys)]) {
+            let found = volumes_in(dir, files_in(dir)?, vec![paths::file_name(phys)]);
+            all_removable(&found, None, effects)?;
+            for found in found {
                 removed = remove_volume(inner, req, &found, effects, &mut gone);
             }
             let removed = removed.and_then(|()| {
@@ -506,6 +509,17 @@ fn last_look(archive: &Path, effects: &mut Effects) -> io::Result<()> {
     }
 }
 
+/// Before anything goes: an error when one file of these `volumes` cannot, or their `folder`, as
+/// another program on Windows has it open. What went in this request is only listed still.
+fn all_removable(volumes: &[Volume], folder: Option<&Path>, effects: &Effects) -> io::Result<()> {
+    let files = volumes
+        .iter()
+        .flat_map(|(archive, its)| its.iter().chain([archive]));
+    let files = files.filter(|p| !effects.went.contains(*p));
+    let mut paths = files.map(PathBuf::as_path).chain(folder);
+    paths.try_for_each(|p| fs::removable(p).map_err(away(p)))
+}
+
 /// Remove an archive and what is its, until one of them stays: what OCR can make again
 /// first, and last the corrections, as long as the archive is not there again. That one is
 /// `gone` when the storage said yes to it.
@@ -597,6 +611,7 @@ fn delete_folder(
             answer
         }
         false => {
+            all_removable(&volumes, Some(phys), effects)?;
             let mut first = Ok(());
             for volume in volumes {
                 first = first.and(remove_volume(inner, req, &volume, effects, &mut gone));
