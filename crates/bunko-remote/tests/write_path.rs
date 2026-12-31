@@ -4275,7 +4275,7 @@ fn the_export_uses_names_windows_takes() {
 // ---- An operation cut off by a stop, and what waits behind it ---------------------
 
 /// Every kind of storage: those whose ids are paths, and those with ids of their own.
-fn all_profiles() -> Vec<Profile> {
+fn every_profile() -> Vec<Profile> {
     let mut all = path_id_profiles().to_vec();
     all.extend([
         ("drive_like", FakeBackend::drive_like as fn() -> FakeBackend),
@@ -4335,7 +4335,7 @@ fn a_later_write_is_sent(t: &T, what: &str) {
 /// not. A move that the storage had carried out shows under the new name.
 #[test]
 fn an_operation_cut_off_holds_up_nothing() {
-    each_profile(&all_profiles(), |name, mk| {
+    each_profile(&every_profile(), |name, mk| {
         for op in ["put", "mkdir", "remove", "remove folder", "move"] {
             for (point, gone) in [
                 ("UPLOADING", true),
@@ -4389,7 +4389,7 @@ fn an_operation_cut_off_holds_up_nothing() {
 /// ones that were cut off end, and writes are sent past them all.
 #[test]
 fn rows_of_an_earlier_version_hold_up_nothing() {
-    each_profile(&all_profiles(), |name, mk| {
+    each_profile(&every_profile(), |name, mk| {
         for state in ["CONFLICT", "FAILED", "UPLOADING"] {
             let what = format!("{name}, {state}");
             let mut t = T::new(mk(), &[("S/v.cbz", b"zip"), ("T/a.cbz", b"other")]);
