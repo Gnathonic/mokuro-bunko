@@ -409,8 +409,12 @@ impl CloudHooks for ServerCloudHooks {
         }
     }
 
-    /// The records stay: they are forgotten when somebody deletes it through Bunko.
+    /// Gone while the rest of the library shows that its place is there: that is a delete.
+    /// Otherwise its disk can be away, and the records stay.
     fn unlisted(&self, path: &Path, is_dir: bool) {
+        if self.rel(path).is_some_and(|rel| self.dav.is_gone(&rel)) {
+            return self.removed(path, is_dir);
+        }
         tracing::info!("[STORAGE] Not listed any more: {}", path.display());
         if is_cbz(path) {
             self.forget_nocover(path);

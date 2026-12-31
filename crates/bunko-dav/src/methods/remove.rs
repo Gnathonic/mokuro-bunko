@@ -10,10 +10,11 @@
 //!
 //! What somebody removed outside Bunko counts as deleted too, while the library shows that
 //! its place is there ([`crate::hooks::DavHooks::is_gone`]). What is left of it goes, but
-//! Bunko did not see it go, so nothing that is recorded of it is forgotten. A connected
-//! storage is asked itself first, as the library lists what Bunko saw there last. A volume
-//! that Bunko has a record of, and that can as well be on a disk that is away, was not
-//! deleted: whoever deletes it gets an error, never "it is not there", and nothing of it goes.
+//! nothing that is recorded of it is forgotten here: that is for the feed of a connected
+//! storage. Such a storage is asked itself first, as the library lists what Bunko saw there
+//! last. A volume that Bunko has a record of, and that can as well be on a disk that is away,
+//! was not deleted: whoever deletes it gets an error, never "it is not there", and nothing of
+//! it goes.
 
 use std::collections::HashSet;
 use std::io;

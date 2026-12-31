@@ -78,6 +78,12 @@ fn leased(c: &mut bunko_remote::RemoteStoreConfig) {
     c.retry_base = Duration::from_millis(50);
 }
 
+/// As [`leased`], and what is removed by hand is not forgotten while the test runs.
+fn not_soon(c: &mut bunko_remote::RemoteStoreConfig) {
+    leased(c);
+    c.quiet = Duration::from_secs(3600);
+}
+
 struct FakeLocal(bunko_processor::FakePipeline);
 
 impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
@@ -631,7 +637,7 @@ async fn a_delete_without_the_library_folder_is_a_503() {
 }
 
 /// What somebody removed from the library folder counts as deleted once Bunko has looked
-/// there again, and until then its delete is an error. Nothing of it is forgotten. While the
+/// there again, and until then its delete is an error. The delete forgets nothing. While the
 /// folder is away, nobody can say what was removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_removed_from_the_folder_counts_as_deleted() {
@@ -643,7 +649,7 @@ async fn what_was_removed_from_the_folder_counts_as_deleted() {
     let known = ["Series/Vol 1.cbz", "Series/Vol 2.cbz", "Other/Vol 1.cbz"];
     let mut c = config(base.clone(), &folder);
     c.server.serve_readers = true;
-    let server = Server::start_with(c, leased, |s| {
+    let server = Server::start_with(c, not_soon, |s| {
         let active = bunko_db::UserStatus::Active;
         s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
             .unwrap();
@@ -795,8 +801,10 @@ async fn a_volume_the_folder_does_not_show_stays_its_uploaders() {
             s.db.create_user(name, "pass1234", role, active, "")
                 .unwrap();
         }
-        s.db.record_volume_upload("Series/Vol 1.cbz", "alice")
-            .unwrap();
+        // Another series is not there either: both can be on one disk.
+        for volume in ["Series/Vol 1.cbz", "Away/Vol 1.cbz"] {
+            s.db.record_volume_upload(volume, "alice").unwrap();
+        }
     })
     .await;
     eventually("both covers", Duration::from_secs(60), || {
@@ -829,7 +837,8 @@ async fn a_volume_the_folder_does_not_show_stays_its_uploaders() {
         let (got, _, page) = server.ask_as("bob", method, &path(name), body).await;
         assert_eq!(got, status, "{method} {name}: {page}");
     }
-    assert_eq!(db.volume_uploads_by("alice").unwrap(), ["Series/Vol 1.cbz"]);
+    let hers_left = db.volume_uploads_by("alice").unwrap();
+    assert_eq!(hers_left, ["Away/Vol 1.cbz", "Series/Vol 1.cbz"]);
     assert_eq!(db.volume_uploads_by("bob").unwrap(), [""; 0]);
     idle(&server.store()).await;
 
