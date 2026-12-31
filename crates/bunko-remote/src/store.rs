@@ -1347,11 +1347,11 @@ impl<B: Backend> RemoteStore<B> {
         self.block_on("wait_outbox_idle", async move {
             let end = tokio::time::Instant::now() + timeout;
             loop {
-                let busy = core.ops.lock().values().any(|o| {
-                    o.state.live()
-                        || o.reconcile_only
-                        || o.state == crate::outbox::OpState::SupersedeOld
-                });
+                let busy = core
+                    .ops
+                    .lock()
+                    .values()
+                    .any(|o| o.state.live() || o.state == crate::outbox::OpState::SupersedeOld);
                 if !busy {
                     return true;
                 }

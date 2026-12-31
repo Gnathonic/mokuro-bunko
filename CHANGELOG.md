@@ -38,6 +38,10 @@
   already were.
 - **Bunko now warns you if signing out fails on the server.** You're signed out in this tab.
   If the disk is full, the session stays valid on the server until it expires.
+- **An interrupted upload, move, or deletion no longer holds up files Bunko creates** for a
+  library in the cloud, on a WebDAV server, or in a folder you chose. Previously, Bunko
+  sometimes needed a second restart to save files such as OCR text and covers. Your own
+  uploads were unaffected.
 
 ## [0.8.0-beta.4] - 2026-12-27
 

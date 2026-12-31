@@ -1881,7 +1881,12 @@ impl<B: Backend> Core<B> {
             for n in &existing {
                 if self.content_proof(n, op).await == Proof::Proven {
                     let n = n.clone();
-                    return self.commit_put(op, n, &parent).map(Some);
+                    let step = self.commit_put(op, n, &parent)?;
+                    if op.reconcile_only {
+                        // As at a start: the echo is not needed.
+                        self.drop_op(op, false);
+                    }
+                    return Ok(Some(step));
                 }
             }
         }
@@ -3062,7 +3067,8 @@ impl<B: Backend> Core<B> {
                 if o.group.is_some() || unshown.contains(&o.id) {
                     continue;
                 }
-                if o.reconcile_only {
+                // An ended one keeps the mark: it must not come up again.
+                if o.reconcile_only && o.state.live() {
                     pick = pick.or(Some(o.id));
                     continue;
                 }
