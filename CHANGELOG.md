@@ -20,6 +20,8 @@
 - **When the server's user has used up its disk quota,** a WebDAV request that fails for
   it, such as making a folder, is answered like one on a full disk (507, was 500). Uploads
   already were.
+- **Bunko now warns you if signing out fails on the server.** You're signed out in this tab.
+  If the disk is full, the session stays valid on the server until it expires.
 
 ## [0.8.0-beta.4] - 2026-12-27
 
