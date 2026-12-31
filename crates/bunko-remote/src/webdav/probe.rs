@@ -1,13 +1,18 @@
-//! The capability probe run at connect (spec §6 "WebDAV gotchas"), and the name probe
-//! ([`names`]) run when a new name first needs it.
+//! The capability probe run at connect (spec §6 "WebDAV gotchas"), and two that run when a
+//! name first needs them: which names the server keeps ([`names`]), and which ones a MOVE can
+//! give a file ([`lands`]).
 //!
-//! Everything they write lives in a folder of their own inside the library folder
-//! ([`DIR`], [`NAMES_DIR`]) and is removed at the end. A missing library folder leaves
-//! the write probes for later: `create_root` runs the probe again once it exists.
+//! Everything they write lives in folders of their own inside the library folder ([`DIR`],
+//! [`NAMES_DIR`], [`MOVES_DIR`]) and is removed at the end. A missing library folder leaves the
+//! write probes for later: `create_root` runs the probe again once it exists.
 
 use percent_encoding::{percent_decode_str, percent_encode};
+use reqwest::{RequestBuilder, Response};
 
-use super::{LONGEST_NAME, SEGMENT, WebDavBackend, status_err, xml};
+use super::{
+    LONGEST_NAME, PROBING, SEGMENT, WebDavBackend, join_pid, net_err, split_pid, status_err,
+    temp_name, unique_token, xml,
+};
 use crate::backend::{BErr, HashKind};
 
 /// What a WebDAV server can do.
@@ -43,18 +48,13 @@ pub struct Probe {
     /// Only with the bare path as its `Destination`: a server behind a proxy may not know the
     /// address Bunko has.
     pub path_destination: bool,
-    /// The signs ([`SIGNS`], [`CONTROL`]) that a MOVE to a name with them does not keep: in
-    /// the name of a folder, and in the last one.
-    pub lost: [Vec<&'static str>; 2],
 }
 
 /// The signs in a name that a server may read in another way in a `Destination` than in the
-/// address of a request, each with a piece of a name to try it with.
-const SIGNS: [(&str, &str); 5] = [("?", "?"), (";", ";"), ("#", "#"), ("%", "%41"), ("+", "+")];
-
-/// How each ASCII control character starts as Bunko shows it. Asked about with a tab, and apart:
-/// many servers take none at all.
-pub(super) const CONTROL: &str = "␛0";
+/// address of a request: two groups, each with the piece of a name it is tried with. `␛0` is
+/// how the ASCII control characters start as Bunko shows them; the tab stands for them.
+pub(super) const SIGNS: [(&[&str], &str); 2] =
+    [(&["#", "%", "+"], "#%41+"), (&["?", ";", "␛0"], "?;␛009")];
 
 /// How the `ETag` a PUT answers with relates to the `getetag` a listing then reports
 /// for the file, as the probe saw it.
@@ -115,6 +115,47 @@ const DIR: &str = ".bunko-probe-d";
 /// not delete it, and the next connect probe must not find its own folder taken.
 const NAMES_DIR: &str = ".bunko-probe-names";
 
+/// The folder of [`lands`]. A server may not delete a file in it either.
+const MOVES_DIR: &str = ".bunko-probe-moves";
+
+/// Send a request of the probe. A failure that can pass is no answer: the request goes again, up
+/// to three times, after a pause (of a second at first, with the usual 30 for a request). Then
+/// it is the probe's failure, and the probe runs again later. Only what the server says each
+/// time of an error of its own is an answer; about a MOVE, [`rename`] asks. A 401 is one at
+/// once: servers lock an account after a few refused passwords.
+pub(super) async fn send(
+    b: &WebDavBackend,
+    m: &str,
+    req: RequestBuilder,
+) -> Result<Response, BErr> {
+    let req = req.timeout(b.probe_timeout);
+    let mut pause = b.probe_timeout / 30;
+    let mut left = 3;
+    loop {
+        let e = match req.try_clone().expect("a body of bytes").send().await {
+            Ok(resp) => {
+                let s = resp.status().as_u16();
+                let own = matches!(s, 500 | 501 | 507) || s == 502 && m == "MOVE";
+                if s == 401 || !passing(s) || own && (left == 0 || m == "MOVE") {
+                    return Ok(resp);
+                }
+                status_err(&resp)
+            }
+            Err(e) => net_err(e),
+        };
+        let wait = match e {
+            BErr::Throttled(Some(asked)) => asked,
+            _ => pause,
+        };
+        if left == 0 || wait > b.probe_timeout {
+            return Err(e);
+        }
+        tokio::time::sleep(wait).await;
+        pause *= 2;
+        left -= 1;
+    }
+}
+
 pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
     let mut p = Probe::default();
     let opts = b.send("OPTIONS", &b.url("", true)?, &[], None).await?;
@@ -123,38 +164,31 @@ pub(super) async fn run(b: &WebDavBackend) -> Result<Probe, BErr> {
         // Before anything is written there.
         return Err(BErr::Fatal(super::BUNKO_BACKEND_REFUSED.into()));
     }
-    if opts.status().as_u16() == 401 {
-        // Not a second time: servers lock an account after a few refused passwords.
+    // 401: not a second time, servers lock an account after a few refused passwords.
+    if matches!(opts.status().as_u16(), 401 | 408 | 423 | 429 | 502..=504) {
         return Err(status_err(&opts));
     }
     match b.stat_node("", true).await? {
         (Some(n), _) if n.is_dir => p.folder_exists = true,
         _ => return Ok(p),
     }
-    let made = make_dir(b, DIR).await?;
-    match made.status().as_u16() {
+    let asked = PROBING.scope(true, async {
+        let made = make_dir(b, DIR).await?;
         // 405: a leftover the server does not delete, or not now. Its files are written again.
-        200..=299 | 405 => {}
-        _ => return unwritten(&made).map(|()| p),
-    }
-    let r = write_probes(b, &mut p).await;
-    b.delete_quietly(DIR, true).await;
-    r?;
+        // Another refusal is the answer (a read-only folder, a full storage).
+        if !matches!(made.status().as_u16(), 200..=299 | 405) {
+            return Ok(());
+        }
+        let r = write_probes(b, &mut p).await;
+        b.delete_quietly(DIR, true).await;
+        r
+    });
+    asked.await?;
     Ok(p)
 }
 
-/// What a refused write says about the server: nothing when it is the answer of one that is
-/// busy, or starts, or that a proxy cannot reach. Then the probe has not run, and runs again
-/// with the next call. Anything else is the answer (a read-only folder, a full storage).
-fn unwritten(resp: &reqwest::Response) -> Result<(), BErr> {
-    match resp.status().as_u16() {
-        408 | 423 | 429 | 502 | 503 | 504 => Err(status_err(resp)),
-        _ => Ok(()),
-    }
-}
-
 /// The probe folder `dir`, made new: the answer of its MKCOL.
-async fn make_dir(b: &WebDavBackend, dir: &str) -> Result<reqwest::Response, BErr> {
+async fn make_dir(b: &WebDavBackend, dir: &str) -> Result<Response, BErr> {
     let resp = mkcol(b, dir).await?;
     if resp.status().as_u16() != 405 {
         return Ok(resp);
@@ -164,7 +198,7 @@ async fn make_dir(b: &WebDavBackend, dir: &str) -> Result<reqwest::Response, BEr
     mkcol(b, dir).await
 }
 
-async fn mkcol(b: &WebDavBackend, pid: &str) -> Result<reqwest::Response, BErr> {
+async fn mkcol(b: &WebDavBackend, pid: &str) -> Result<Response, BErr> {
     b.send("MKCOL", &b.url(pid, true)?, &[], None).await
 }
 
@@ -199,7 +233,7 @@ async fn put_answer(
     pid: &str,
     body: &'static [u8],
     headers: &[(&str, String)],
-) -> Result<reqwest::Response, BErr> {
+) -> Result<Response, BErr> {
     let mut h: Vec<(&str, String)> = vec![("content-length", body.len().to_string())];
     h.extend(headers.iter().cloned());
     let resp = b
@@ -237,7 +271,7 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
     let file = format!("{DIR}/.bunko-probe-Aa");
     let first = put_answer(b, &file, b"bunko-probe", &[]).await?;
     if !first.status().is_success() {
-        return unwritten(&first);
+        return Ok(());
     }
     p.writable = true;
     let Some(entry) = raw_entry(b, &file, false).await? else {
@@ -271,21 +305,20 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         &[("if-match", "\"bunko-probe-wrong-tag\"".into())],
     )
     .await?;
-    if wrong == 412
-        && p.strong_etags
-        && let Some(cur) = etag(b, &file, false).await?
-    {
-        let (right, put_tag) = put_tagged(
-            b,
-            &file,
-            b"bunko-probe-3",
-            &[("if-match", super::quote_tag(&cur))],
-        )
-        .await?;
-        p.if_match = (200..300).contains(&right);
-        if p.if_match {
-            let listed = etag(b, &file, false).await?;
-            p.put_etag = PutEtag::judge(put_tag.as_deref(), listed.as_deref());
+    if wrong == 412 && p.strong_etags {
+        // Twice: where an answer got lost, the PUT has gone again with the tag it replaced.
+        for _ in 0..2 {
+            let Some(cur) = etag(b, &file, false).await? else {
+                break;
+            };
+            let right = [("if-match", super::quote_tag(&cur))];
+            let (right, put_tag) = put_tagged(b, &file, b"bunko-probe-3", &right).await?;
+            p.if_match = (200..300).contains(&right);
+            if p.if_match {
+                let listed = etag(b, &file, false).await?;
+                p.put_etag = PutEtag::judge(put_tag.as_deref(), listed.as_deref());
+                break;
+            }
         }
     }
 
@@ -345,106 +378,109 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         p.depth_infinity = listed.is_ok() && deep;
     }
 
-    if let Some(by_path) = moves(b).await? {
+    if let Some(by_path) = moves(b, &file).await? {
         p.moves = true;
         p.path_destination = by_path;
     }
-    if p.moves || !(p.if_match && p.if_none_match) {
-        p.lost = lost(b, p.path_destination).await;
-    }
-
-    // It takes a plain file still: a refusal above was no passing trouble.
-    unwritten(&put_answer(b, &file, b"bunko-probe", &[]).await?)
+    Ok(())
 }
 
-/// Does a MOVE put a file under a new name, refuse one that is taken (`Overwrite: F`), and
-/// replace that file when it is told to? `Some(true)`: with the bare path as `Destination`.
-async fn moves(b: &WebDavBackend) -> Result<Option<bool>, BErr> {
+/// Does a MOVE put a new file over `file`, but not with `Overwrite: F`, and in a free place?
+/// `Some(true)`: with the bare path as `Destination`.
+///
+/// What is there in the end tells, not each answer: one can get lost, and the MOVE goes again
+/// and finds nothing to move.
+async fn moves(b: &WebDavBackend, file: &str) -> Result<Option<bool>, BErr> {
     // As the files that go this way later are called.
-    let from = format!("{DIR}/{}", super::temp_name(DIR, "probe"));
-    let to = format!("{DIR}/.bunko-probe-{}", super::unique_token());
-    let staged = async |body: &'static [u8]| {
-        let resp = put_answer(b, &from, body, &[]).await?;
-        unwritten(&resp).map(|()| resp.status().is_success())
-    };
-    let ask = async |by_path: bool, overwrite: &str| {
-        let headers = [
-            ("destination", b.destination(&to, false, by_path)?),
-            ("overwrite", overwrite.to_string()),
-        ];
-        b.send("MOVE", &b.url(&from, false)?, &headers, None).await
-    };
-    let size = async || Ok::<_, BErr>(raw_entry(b, &to, false).await?.and_then(|e| e.size));
-    if !staged(b"one").await? {
-        return Ok(None);
+    let new = format!("{DIR}/{}", temp_name(DIR, "probe"));
+    let free = format!("{DIR}/.bunko-probe-{}", unique_token());
+    match put(b, &new, b"one", &[]).await? {
+        200..=299 => {}
+        s if passing(s) => return Err(no_probe(s)),
+        _ => return Ok(None),
     }
-    // Each form twice: a refusal can be a passing one.
-    for by_path in [false, true, false, true] {
-        if !ask(by_path, "F").await?.status().is_success() {
-            continue;
+    for by_path in [false, true] {
+        if rename(b, &new, file, by_path, "F").await? == 412 {
+            rename(b, &new, file, by_path, "T").await?;
+            rename(b, file, &free, by_path, "F").await?;
+            let there = raw_entry(b, &free, false).await?;
+            return Ok((there.and_then(|e| e.size) == Some(3)).then_some(by_path));
         }
-        if size().await? != Some(3) || !staged(b"three").await? {
-            break;
-        }
-        let taken = ask(by_path, "F").await?;
-        unwritten(&taken)?;
-        if taken.status().as_u16() != 412 {
-            break;
-        }
-        let over = ask(by_path, "T").await?;
-        unwritten(&over)?;
-        let done = over.status().is_success() && size().await? == Some(5);
-        return Ok(done.then_some(by_path));
     }
     Ok(None)
 }
 
-/// [`Probe::lost`]. Mostly one MOVE to a name with all of [`SIGNS`] is enough.
-async fn lost(b: &WebDavBackend, by_path: bool) -> [Vec<&'static str>; 2] {
-    let mut lost = [Vec::new(), Vec::new()];
-    let all = SIGNS.map(|(_, piece)| piece).concat();
-    if !lands(b, by_path, &all, &all).await {
-        for (sign, piece) in SIGNS {
-            for (i, (dir, name)) in [(piece, ""), ("", piece)].into_iter().enumerate() {
-                if !lands(b, by_path, dir, name).await {
-                    lost[i].push(sign);
-                }
-            }
-        }
+/// MOVE `from` to `to`: the status.
+///
+/// A server error, or a 401, can pass, or be what the server always says (WsgiDAV: 502 to the
+/// address that only its proxy has). It counts when the server takes a plain file right after
+/// it, and says it again.
+async fn rename(
+    b: &WebDavBackend,
+    from: &str,
+    to: &str,
+    by_path: bool,
+    overwrite: &str,
+) -> Result<u16, BErr> {
+    let headers = [
+        ("destination", b.destination(to, false, by_path)?),
+        ("overwrite", overwrite.to_string()),
+    ];
+    let url = b.url(from, false)?;
+    let ask = async || {
+        let resp = b.send("MOVE", &url, &headers, None).await?;
+        Ok::<_, BErr>(resp.status().as_u16())
+    };
+    let status = ask().await?;
+    if !passing(status) {
+        return Ok(status);
     }
-    if !lands(b, by_path, "␛009", "␛009").await {
-        lost.iter_mut().for_each(|l| l.push(CONTROL));
-    }
-    lost
+    put_new(b, &join_pid(split_pid(from).0, "plain")).await?;
+    tokio::time::sleep(b.probe_timeout / 30).await;
+    ask().await
 }
 
-/// Does a MOVE put a file exactly where it is told to, with `dir` in the name of the folder and
-/// `name` in its own? A request that fails is a no: the file goes another way then.
-async fn lands(b: &WebDavBackend, by_path: bool, dir: &str, name: &str) -> bool {
-    let from = format!("{DIR}/{}", super::temp_name(DIR, "probe"));
+/// PUT a small file to `pid`, a name the server takes.
+async fn put_new(b: &WebDavBackend, pid: &str) -> Result<(), BErr> {
+    match put(b, pid, b"bunko-probe", &[]).await? {
+        200..=299 => Ok(()),
+        s => Err(no_probe(s)),
+    }
+}
+
+/// Does a MOVE put a file exactly where it is told to, with these `signs` in the name of the
+/// folder and in its own? As with [`names`], an error is no answer: the next name asks again.
+pub(super) async fn lands(b: &WebDavBackend, signs: &str) -> Result<bool, BErr> {
+    let made = make_dir(b, MOVES_DIR).await?;
+    if !matches!(made.status().as_u16(), 200..=299 | 405) {
+        return Err(status_err(&made));
+    }
+    let folder = format!("{MOVES_DIR}/d{signs}x");
     // Never the name of a file from an interrupted probe.
-    let name = format!("f{name}{}", super::unique_token());
-    let to = match dir {
-        "" => format!("{DIR}/{name}"),
-        dir => format!("{DIR}/d{dir}x/{name}"),
-    };
-    let r = async {
-        if !dir.is_empty() {
-            mkcol(b, &format!("{DIR}/d{dir}x")).await?;
+    let to = format!("{folder}/f{signs}{}", unique_token());
+    let there = async {
+        // Where it is refused, no MOVE gets a file into it.
+        mkcol(b, &folder).await?;
+        let from = format!("{MOVES_DIR}/{}", temp_name(MOVES_DIR, "probe"));
+        put_new(b, &from).await?;
+        let by_path = b.probe.read().path_destination;
+        rename(b, &from, &to, by_path, "F").await?;
+        match b.stat_node(&to, false).await {
+            // Not a name it takes in an address.
+            Err(BErr::Fatal(_)) => Ok(None),
+            r => r.map(|(n, _)| n),
         }
-        put(b, &from, b"here", &[]).await?;
-        let headers = [
-            ("destination", b.destination(&to, false, by_path)?),
-            ("overwrite", "F".to_string()),
-        ];
-        let from = b.url(&from, false)?;
-        if !(b.send("MOVE", &from, &headers, None).await?.status()).is_success() {
-            return Ok(false);
-        }
-        let (there, _) = b.stat_node(&to, false).await?;
-        Ok::<_, BErr>(there.is_some_and(|n| n.pid == to && !n.is_dir && n.size == 4))
     };
-    r.await.unwrap_or(false)
+    let there = there.await;
+    b.delete_quietly(MOVES_DIR, true).await;
+    let there = there?.is_some_and(|n| n.pid == to && n.size > 0);
+    if !there {
+        tracing::warn!(
+            "webdav: the server does not move a file to a name with one of the signs in \
+             {signs:?}; others can see it there while Bunko is still uploading it"
+        );
+    }
+    Ok(there)
 }
 
 /// What some servers do not keep in a name, or not take at all: what a name holds

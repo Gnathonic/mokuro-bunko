@@ -78,6 +78,8 @@ struct Flags {
     shallow: AtomicBool,
     /// How far the server's clock is ahead.
     ahead: Mutex<Duration>,
+    /// The connection breaks before the answer to the request with this number, from 1.
+    lose_answer_to: AtomicUsize,
 }
 
 /// Asked after each piece of a PUT that writes into the file itself, with its path in the
@@ -302,6 +304,10 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
         }
     }
     let mut resp = app.dav.handle(Request::from_parts(parts, body), ctx).await;
+    let lose = &app.flags.lose_answer_to;
+    if lose.load(SeqCst) > 0 && lose.fetch_sub(1, SeqCst) == 1 {
+        std::panic::resume_unwind(Box::new("dropped"));
+    }
     let ahead = *app.flags.ahead.lock();
     if !ahead.is_zero() {
         let now = httpdate::fmt_http_date(std::time::SystemTime::now() + ahead);
@@ -563,6 +569,14 @@ impl Server {
             state_dir: self.state.path().to_path_buf(),
             disable_cas: false,
             probe_timeout: None,
+        }
+    }
+
+    /// [`Self::cfg`] for a server that fails: the pauses of the probe are short.
+    fn hasty(&self) -> WebDavConfig {
+        WebDavConfig {
+            probe_timeout: Some(Duration::from_secs(3)),
+            ..self.cfg()
         }
     }
 
@@ -2755,7 +2769,8 @@ impl StoreRig {
 
     fn restart(&mut self, mount_id: u64) {
         self.open = None;
-        let be = self.rt.block_on(self.s.connect());
+        let be = WebDavBackend::connect(self.s.hasty());
+        let be = self.rt.block_on(be).unwrap();
         self.open_on(mount_id, be);
         assert!(self.store().wait_steady(std::time::Duration::from_secs(30)));
     }
@@ -3232,7 +3247,7 @@ async fn a_server_too_busy_to_write_is_asked_again() {
     for method in ["MKCOL", "PUT"] {
         for status in [423, 429, 502, 503, 504] {
             answer(&s, move |m, _| (m == method).then_some(status));
-            let b = WebDavBackend::new(s.cfg()).unwrap();
+            let b = WebDavBackend::new(s.hasty()).unwrap();
             let e = b.locate_roots("mokuro-reader").await.unwrap_err();
             assert!(
                 matches!(e, BErr::Transient(_) | BErr::Throttled(_)),
@@ -3244,7 +3259,7 @@ async fn a_server_too_busy_to_write_is_asked_again() {
         }
         for status in [403, 405, 500, 507] {
             answer(&s, move |m, _| (m == method).then_some(status));
-            let b = WebDavBackend::new(s.cfg()).unwrap();
+            let b = WebDavBackend::new(s.hasty()).unwrap();
             assert_eq!(b.locate_roots("mokuro-reader").await.unwrap().len(), 1);
             assert!(!b.probe().writable, "{method} {status}");
         }
@@ -3266,7 +3281,7 @@ async fn a_server_that_gets_busy_during_the_probe_is_asked_again() {
         let sent = std::sync::atomic::AtomicUsize::new(0);
         let busy = move |m: &str| m == "PUT" && sent.fetch_add(1, SeqCst) >= before;
         answer(&s, move |m, _| busy(m).then_some(503));
-        let b = WebDavBackend::new(s.cfg()).unwrap();
+        let b = WebDavBackend::new(s.hasty()).unwrap();
         let e = b.locate_roots("mokuro-reader").await.unwrap_err();
         assert!(matches!(e, BErr::Transient(_)), "{before}: {e:?}");
         answer(&s, |_, _| None);
@@ -3287,10 +3302,10 @@ async fn a_leftover_probe_folder_is_no_answer() {
     answer(&s, |m, _| (m == "DELETE").then_some(502));
     assert_eq!(s.connect().await.probe(), can);
     let left = |name: &str| leftover.join(name).exists();
-    assert!(left(".bunko-probe-Aa") && left(".bunko-probe-new") && left("n/f"));
+    assert!(left(".bunko-probe-new") && left("n/f"));
 
     answer(&s, |m, _| matches!(m, "DELETE" | "PUT").then_some(502));
-    let b = WebDavBackend::new(s.cfg()).unwrap();
+    let b = WebDavBackend::new(s.hasty()).unwrap();
     let e = b.locate_roots("mokuro-reader").await.unwrap_err();
     assert!(matches!(e, BErr::Transient(_)), "{e:?}");
     let folder = |m: &str, p: &str| m == "DELETE" && p.ends_with("/.bunko-probe-d/");
@@ -4421,7 +4436,7 @@ async fn the_probe_asks_what_a_move_does() {
     send(&b, "series/é #1.cbz", tmp.path(), b"new")
         .await
         .unwrap();
-    assert_eq!(sent(&take_log(&s), "MOVE"), 1);
+    assert_eq!(sent(&take_log(&s), "MOVE /mokuro-reader/series/"), 1);
     b.update_folder("series", None, Some("renamed"))
         .await
         .unwrap();
@@ -4439,26 +4454,238 @@ async fn the_probe_asks_what_a_move_does() {
     take_log(&s);
     let to = new_in("renamed", odd.strip_prefix("renamed/").unwrap());
     upload(&b, to, tmp.path(), b"new").await.unwrap();
-    assert_eq!(sent(&take_log(&s), "MOVE"), 1);
+    assert_eq!(sent(&take_log(&s), "MOVE /mokuro-reader/renamed/"), 1);
     assert_eq!(std::fs::read(s.lib.join(odd)).unwrap(), b"new");
 
     // It does not move, does not keep `Overwrite: F`, or says it is done and is not.
-    for status in [204, 403, 405, 501, 502, 503] {
+    for status in [204, 401, 403, 405, 500, 501, 502] {
         answer(&s, move |m, _| (m == "MOVE").then_some(status));
-        let p = s.connect().await.probe();
+        let p = WebDavBackend::connect(s.hasty()).await.unwrap().probe();
         assert!(!p.moves && p.writable && p.if_match, "{status}: {p:?}");
+    }
+    // It is too busy, or breaks off: that is no answer, however long.
+    for status in [DROPPED, 408, 423, 429, 503, 504] {
+        answer(&s, move |m, _| (m == "MOVE").then_some(status));
+        let r = WebDavBackend::connect(s.hasty()).await;
+        let e = r.err().unwrap_or_else(|| panic!("{status}: connected"));
+        assert!(e.passes(), "{status}: {e:?}");
     }
     *s.flags.answer.lock() = None;
     s.flags.ignore_overwrite.store(true, SeqCst);
     assert!(!s.connect().await.probe().moves);
     s.flags.ignore_overwrite.store(false, SeqCst);
-    // Refused once, in a way that passes.
-    on_move(&s, |n, _| (n == 0).then_some(503));
-    let p = s.connect().await.probe();
-    assert!(p.moves, "{p:?}");
-    *s.flags.answer.lock() = None;
     assert_eq!(s.connect().await.probe(), can);
     assert!(dotfiles(&s.lib).is_empty(), "{:?}", dotfiles(&s.lib));
+}
+
+/// From the MOVE with the number `from` on, the next `count` requests of any kind fail.
+fn fail_from(s: &Server, from: usize, count: usize, status: u16) {
+    let (moves, left) = (AtomicUsize::new(0), AtomicUsize::new(count));
+    answer(s, move |m, _| {
+        let new = usize::from(m == "MOVE");
+        let at = moves.fetch_add(new, SeqCst) + new;
+        let fails = at >= from && left.load(SeqCst) > 0;
+        left.fetch_sub(fails.into(), SeqCst);
+        fails.then_some(status)
+    });
+}
+
+/// `ask` until no passing failure is in its way.
+async fn at_last<T>(what: &str, mut ask: impl AsyncFnMut() -> Result<T, BErr>) -> T {
+    for _ in 0..30 {
+        match ask().await {
+            Ok(v) => return v,
+            Err(e) => assert!(e.passes(), "{what}: {e:?}"),
+        }
+    }
+    panic!("{what}: still failing");
+}
+
+/// New names, one with each group of signs a MOVE may not keep.
+const SIGNED: [&str; 2] = ["Vol #1 a+b 50%.cbz", "Steins;Gate 1.cbz"];
+
+/// Each of [`SIGNED`] is uploaded and gets its name with a MOVE.
+async fn signed_names_are_moved(s: &Server, b: &WebDavBackend, tmp: &Path, what: &str) {
+    for name in SIGNED {
+        take_log(s);
+        upload(b, new_in("series", name), tmp, what.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("{what}, {name}: {e:?}"));
+        let log = take_log(s);
+        let staged = sent(&log, "PUT /mokuro-reader/series/.bunko-");
+        assert_eq!(staged, 1, "{what}, {name}: {log:?}");
+        let file = s.lib.join("series").join(name);
+        assert_eq!(std::fs::read(&file).unwrap(), what.as_bytes());
+        s.out_of_band(|_| std::fs::remove_file(&file).unwrap());
+    }
+}
+
+/// A failure that passes says nothing about what a MOVE does on the server: neither while Bunko
+/// connects, nor when a name with signs in it comes later. The library is there once the server
+/// is well again, and every name is taken as before.
+#[tokio::test]
+async fn a_failure_that_passes_is_no_answer_about_a_move() {
+    let s = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let can = s.connect().await.probe();
+    assert!(can.moves && !can.path_destination, "{can:?}");
+    for status in [DROPPED, 408, 423, 500, 502, 503, 504] {
+        for (from, count) in [(1, 1), (1, 6), (2, 1), (3, 5), (4, 1), (4, 8), (4, 20)] {
+            let what = format!("{status}, {count} from MOVE {from} on");
+            fail_from(&s, from, count, status);
+            let b = WebDavBackend::new(s.hasty()).unwrap();
+            at_last(&what, async || b.ready().await).await;
+            assert_eq!(b.probe(), can, "{what}");
+            for name in SIGNED {
+                let to = new_in("series", name);
+                at_last(&what, async || upload(&b, to, tmp.path(), b"x").await).await;
+                s.out_of_band(|lib| std::fs::remove_file(lib.join("series").join(name)).unwrap());
+            }
+            *s.flags.answer.lock() = None;
+            signed_names_are_moved(&s, &b, tmp.path(), &what).await;
+        }
+    }
+    assert_eq!(dotfiles(&s.lib), Vec::<String>::new());
+}
+
+/// One request of the connect fails, whichever it is: the server is taken for what it is.
+#[tokio::test]
+async fn one_failure_does_not_change_what_the_probe_finds() {
+    let s = Server::start().await;
+    let can = s.connect().await.probe();
+    take_log(&s);
+    s.connect().await;
+    // OPTIONS and the first PROPFIND tell whether the server is there at all.
+    for at in 2..take_log(&s).len() {
+        for status in [DROPPED, 500, 502, 503] {
+            let sent = AtomicUsize::new(0);
+            answer(&s, move |_, _| {
+                (sent.fetch_add(1, SeqCst) == at).then_some(status)
+            });
+            let b = WebDavBackend::connect(s.hasty()).await;
+            let b = b.unwrap_or_else(|e| panic!("{status} at {at}: {e:?}"));
+            assert_eq!(b.probe(), can, "{status} at {at}");
+        }
+    }
+}
+
+/// A request can be done and its answer get lost. It goes again and finds its own work: a file
+/// that is there already, or another version, or nothing to move. That is no answer either.
+#[tokio::test]
+async fn a_request_of_the_probe_that_loses_its_answer_counts() {
+    let s = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let can = s.connect().await.probe();
+    take_log(&s);
+    s.connect().await;
+    for lost in 3..=take_log(&s).len() {
+        s.flags.lose_answer_to.store(lost, SeqCst);
+        let b = WebDavBackend::connect(s.hasty()).await.unwrap();
+        assert_eq!(s.flags.lose_answer_to.load(SeqCst), 0, "{lost}");
+        assert_eq!(b.probe(), can, "{lost}");
+    }
+    for lost in 1..=6 {
+        let b = WebDavBackend::connect(s.hasty()).await.unwrap();
+        for name in SIGNED {
+            s.flags.lose_answer_to.store(lost, SeqCst);
+            let r = upload(&b, new_in("series", name), tmp.path(), b"x").await;
+            r.unwrap_or_else(|e| panic!("{lost}, {name}: {e:?}"));
+            assert_eq!(s.flags.lose_answer_to.load(SeqCst), 0, "{lost}");
+            s.out_of_band(|lib| std::fs::remove_file(lib.join("series").join(name)).unwrap());
+        }
+        signed_names_are_moved(&s, &b, tmp.path(), &format!("answer {lost}")).await;
+    }
+}
+
+/// Where Bunko may not write in the library folder itself, it cannot ask about the signs. A file
+/// with one goes under its own name then, what the server says about it is told, and nothing
+/// is remembered. A question that failed leaves nothing behind.
+#[tokio::test]
+async fn a_question_about_signs_that_cannot_be_asked_is_no_answer() {
+    let s = Server::start().await;
+    write_in_place(&s, |_, _| true);
+    let tmp = tempfile::tempdir().unwrap();
+    let writes = |m: &str| matches!(m, "MKCOL" | "PUT" | "MOVE" | "DELETE");
+    answer(&s, move |m, p| {
+        (writes(m) && p.contains("/.bunko-probe")).then_some(403)
+    });
+    let b = s.connect().await;
+    assert!(!b.probe().writable);
+    for name in SIGNED {
+        let r = upload(&b, new_in("series", name), tmp.path(), b"x").await;
+        r.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let file = s.lib.join("series").join(name);
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        s.out_of_band(|_| std::fs::remove_file(&file).unwrap());
+    }
+    answer(&s, move |m, _| writes(m).then_some(403));
+    let r = upload(&b, new_in("series", SIGNED[0]), tmp.path(), b"x").await;
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("403") && e.contains(SIGNED[0]), "{e}");
+    answer(&s, |_, _| None);
+    signed_names_are_moved(&s, &b, tmp.path(), "allowed later").await;
+
+    let b = WebDavBackend::connect(s.hasty()).await.unwrap();
+    answer(&s, |m, _| (m == "MOVE").then_some(503));
+    let r = upload(&b, new_in("series", SIGNED[0]), tmp.path(), b"x").await;
+    assert!(r.unwrap_err().passes());
+    assert_eq!(dotfiles(&s.lib), Vec::<String>::new());
+}
+
+/// The questions are few, on every kind of server, and one about signs is asked once, when a
+/// name with them comes.
+#[tokio::test]
+async fn the_probe_sends_few_requests() {
+    let s = Server::start().await;
+    write_in_place(&s, |_, _| true);
+    let tmp = tempfile::tempdir().unwrap();
+    for decodes in [false, true] {
+        s.flags.decodes_first.store(decodes, SeqCst);
+        take_log(&s);
+        let b = s.connect().await;
+        let log = take_log(&s);
+        assert!(log.len() <= 27, "{}: {log:?}", log.len());
+        for (i, name) in ["#1.cbz", "50%.cbz", ";1.cbz", ";2 +.cbz", "3.cbz"]
+            .into_iter()
+            .enumerate()
+        {
+            upload(&b, new_in("series", name), tmp.path(), b"x")
+                .await
+                .unwrap();
+            let log = take_log(&s);
+            let asked = log.iter().filter(|l| l.contains("/.bunko-probe-")).count();
+            let want = if i % 2 == 0 && i < 4 { 6 } else { 0 };
+            assert_eq!(asked, want, "decodes first {decodes}, {name}: {log:?}");
+        }
+        s.out_of_band(|lib| {
+            for e in std::fs::read_dir(lib.join("series")).unwrap().flatten() {
+                if !e.file_name().to_string_lossy().starts_with("vol") {
+                    std::fs::remove_file(e.path()).unwrap();
+                }
+            }
+        });
+    }
+}
+
+/// A server, or the proxy in front of it, that takes only so many requests at once: Bunko
+/// waits and goes on where it was.
+#[tokio::test]
+async fn a_server_with_a_request_limit_is_connected() {
+    let s = Server::start().await;
+    s.flags.decodes_first.store(true, SeqCst);
+    let can = s.connect().await.probe();
+    let bucket = Mutex::new((std::time::Instant::now(), 15.0));
+    answer(&s, move |_, _| {
+        let mut bucket = bucket.lock();
+        let (at, left) = *bucket;
+        let now = std::time::Instant::now();
+        let left = f64::min(left + 10.0 * (now - at).as_secs_f64(), 15.0);
+        let full = left < 1.0;
+        *bucket = (now, if full { left } else { left - 1.0 });
+        full.then_some(503)
+    });
+    let b = WebDavBackend::connect(s.hasty()).await.unwrap();
+    assert_eq!(b.probe(), can);
 }
 
 /// A server that cannot MOVE takes the file under its own name, on the same conditions.
@@ -4682,10 +4909,10 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 /// A server can read the name in a `Destination` in another way than the one in an address.
-/// A file it would not move to its name goes there in one PUT with a condition, or not at all;
-/// every other file goes the usual way, and nothing else changes.
+/// A file it would not move to its name goes there in one PUT, with a condition or after a
+/// look at what is there; every other file goes the usual way, and nothing else changes.
 #[tokio::test]
-async fn a_name_a_move_does_not_keep_is_written_under_a_condition() {
+async fn a_name_a_move_does_not_keep_is_written_in_one_put() {
     let s = Server::start().await;
     write_in_place(&s, |_, _| true);
     s.flags.decodes_first.store(true, SeqCst);
@@ -4712,8 +4939,9 @@ async fn a_name_a_move_does_not_keep_is_written_under_a_condition() {
         (&odd, "v02.cbz", !cfg!(windows)),
         ("Steins;Gate", "Steins;Gate 01.cbz", true),
         ("Steins;Gate", "Steins;Gate 02.cbz", true),
-        ("Steins;Gate", "extra.cbz", false),
+        ("Steins;Gate", "extra.cbz", true),
         ("Steins", "v01.cbz", false),
+        ("Steins", "#1 a+b 100%41.cbz", false),
     ];
     let (cas, plain) = (s.connect().await, without_cas(&s).await);
     for (b, name) in [(&cas, "cas"), (&plain, "no cas")] {
@@ -4730,13 +4958,10 @@ async fn a_name_a_move_does_not_keep_is_written_under_a_condition() {
             };
             take_log(&s);
             let r = upload(b, to, tmp.path(), what.as_bytes()).await;
-            let moves = sent(&take_log(&s), "MOVE");
-            if direct && name == "no cas" {
-                assert_eq!(r.err(), Some(BErr::InvalidName), "{what}");
-            } else {
-                assert_eq!(r.expect(&what).pid, pid);
-                want.insert(s.lib.join(&pid), Some(what.clone().into_bytes()));
-            }
+            let staged = format!("MOVE {ROOT}{}/.bunko-", dir.replace(';', "%3B"));
+            let moves = sent(&take_log(&s), &staged.replace('?', "%3F"));
+            assert_eq!(r.expect(&what).pid, pid);
+            want.insert(s.lib.join(&pid), Some(what.clone().into_bytes()));
             assert_eq!(tree(&s.lib), want, "{what}");
             assert_eq!(moves, usize::from(!direct), "{what}");
         }
@@ -4748,7 +4973,8 @@ async fn a_name_a_move_does_not_keep_is_written_under_a_condition() {
                 if_cver: Some("another version"),
             },
         ] {
-            assert!(upload(b, to, tmp.path(), b"x").await.is_err());
+            let r = upload(b, to, tmp.path(), b"x").await;
+            assert_eq!(r.err(), Some(BErr::PreconditionFailed), "{name}");
         }
         // No file or folder is moved or copied to such a name.
         let refused = Some(BErr::InvalidName);
@@ -5004,6 +5230,74 @@ fn the_next_start_removes_the_part_of_an_interrupted_upload() {
         assert!(!tmp.exists(), "{rel}");
         assert_eq!(std::fs::read(r.s.lib.join(rel)).ok(), before, "{rel}");
     }
+}
+
+/// A server can remove the old file and then take its time to copy the new one into place: a
+/// start of Bunko in the middle of that leaves alone what it copies from.
+#[test]
+fn a_start_leaves_what_the_server_still_copies_from() {
+    use bunko_store::{Durability, Mode, Origin};
+    for (i, (rel, mode, there)) in [
+        ("series/vol1.cbz", Mode::Replace { base: None }, None),
+        ("series/vol1.cbz", Mode::Replace { base: None }, Some("who")),
+        ("series/new.cbz", Mode::CreateNew, Some("who")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = StoreRig::start(7_973 + 2 * i as u64);
+        r.store()
+            .set_failpoint(Some(Arc::new(|at: &str| at == "UPLOADING")));
+        let dav = Origin::Dav { user: None };
+        r.write_bytes(rel, b"whole", mode, dav, Durability::Sync)
+            .unwrap_err();
+        let op = r.store().outbox().pop().unwrap();
+        let hash = hex::encode(&Sha256::digest(rel)[..8]);
+        let tmp = r.s.lib.join(format!("series/.bunko-{hash}-{}.tmp", op.id));
+        r.s.out_of_band(|lib| {
+            std::fs::write(&tmp, b"whole").unwrap();
+            match there {
+                Some(part) => std::fs::write(lib.join(rel), part).unwrap(),
+                None => std::fs::remove_file(lib.join(rel)).unwrap(),
+            }
+        });
+        r.restart(7_974 + 2 * i as u64);
+        r.wait("the look at the upload", || r.store().outbox().is_empty());
+        let left = std::fs::read(&tmp).ok();
+        assert_eq!(left.as_deref(), Some(&b"whole"[..]), "{rel}, {there:?}");
+    }
+}
+
+/// On a server that has neither a MOVE to the name of a result nor conditions, the result
+/// arrives all the same.
+#[test]
+fn a_result_is_stored_whatever_its_name_is() {
+    use bunko_store::{Durability, Mode, Origin};
+    let mut r = StoreRig::start(7_990);
+    r.open = None;
+    r.s.flags.decodes_first.store(true, SeqCst);
+    let plain = r.rt.block_on(without_cas(&r.s));
+    r.open_on(7_991, plain);
+    assert!(r.store().wait_steady(Duration::from_secs(30)));
+    let rel = "series/Steins;Gate 1.mokuro";
+    for (i, broken) in [false, true].into_iter().enumerate() {
+        let once = AtomicBool::new(broken);
+        write_in_place(&r.s, move |rel, _| {
+            rel.contains("probe") || !once.swap(false, SeqCst)
+        });
+        let data = big(i as u8, 90_000);
+        let ocr = Origin::Ocr {
+            claim: "v1".to_string(),
+        };
+        let mode = Mode::Replace { base: None };
+        r.write_bytes(rel, &data, mode, ocr, Durability::Deferred)
+            .unwrap();
+        assert!(r.store().wait_outbox_idle(Duration::from_secs(30)));
+        let there = std::fs::read(r.s.lib.join(rel)).ok();
+        assert!(there == Some(data), "{:?}", r.store().outbox());
+        assert!(r.store().conflicts().is_empty());
+    }
+    assert!(!r.s.lib.join("series/Steins").exists());
 }
 
 /// On a server without conditional requests too, a person's upload does not go over a file

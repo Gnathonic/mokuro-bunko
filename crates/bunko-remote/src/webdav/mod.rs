@@ -70,9 +70,10 @@
 //! in place ([`WebDavBackend::put_in_place`]). Right before it, a replace with `if_cver` looks
 //! whether that is still the version there. One PUT under the file's own name, with
 //! `If-None-Match: *` or `If-Match` where the probe saw them honoured, is left for a server
-//! whose MOVE is of no use, for a name its MOVE does not keep ([`WebDavBackend::reaches`]), for
-//! the lease marker (the condition decides who has the lease) and for the Status fast path
-//! ([`Backend::overwrite`], queue file v2 §6.6).
+//! whose MOVE is of no use, for the lease marker (the condition decides who has the lease),
+//! for the Status fast path ([`Backend::overwrite`], queue file v2 §6.6) and for a name its
+//! MOVE does not keep ([`WebDavBackend::reaches`]; without conditions Bunko looks at what is
+//! there first).
 //!
 //! Every write ends with a PROPFIND Depth 0 of the target (a PUT response may lack an
 //! ETag), except on the Status fast path: a PUT with `If-Match` whose answer's `ETag` the
@@ -161,6 +162,8 @@ const MOVE_ATTEMPTS: u32 = 3;
 /// How long the last pause is while a server is still copying a staged file into place. They
 /// start at [`LIST_RETRY_PAUSE`] and double, and start again whenever the copy has grown.
 const COPY_PAUSE_MAX: Duration = Duration::from_secs(16);
+/// A file written longer ago than this is none that the server is still copying into place.
+const COPY_AGE: Duration = Duration::from_secs(600);
 
 /// How often leftovers of uploads are looked at, and how old one is that nobody uses any
 /// more, another Bunko neither ([`WebDavBackend::sweep_leftovers`]).
@@ -286,6 +289,9 @@ pub struct WebDavBackend {
     left: Mutex<BTreeSet<Pid>>,
     /// Those among them that nobody will ask for: of any age, the sweep removes them.
     dropped: Mutex<HashSet<Pid>>,
+    /// Does a MOVE get a file to a name with the signs of each group ([`probe::SIGNS`])?
+    /// Asked once a path needs the answer, and locked meanwhile.
+    lands: tokio::sync::Mutex<[Option<bool>; 2]>,
     /// Shared by every upload that has a temporary name now.
     staging: tokio::sync::RwLock<()>,
     /// When the leftovers were looked at last.
@@ -295,9 +301,9 @@ pub struct WebDavBackend {
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
 
 tokio::task_local! {
-    /// Set while [`WebDavBackend::ready`] runs the probe: its requests are the ones every
-    /// other request waits for.
-    static PROBING: ();
+    /// Set while a probe runs: its requests do not wait for [`WebDavBackend::ready`]. `true`:
+    /// one that the server has not answered goes again ([`probe::send`]).
+    static PROBING: bool;
 }
 
 fn unique_token() -> String {
@@ -665,6 +671,7 @@ impl WebDavBackend {
             names: tokio::sync::Mutex::new(None),
             left: Mutex::default(),
             dropped: Mutex::default(),
+            lands: Default::default(),
             staging: tokio::sync::RwLock::default(),
             swept: Mutex::default(),
         })
@@ -673,7 +680,7 @@ impl WebDavBackend {
     /// Run the capability probe, unless the server has answered it before.
     pub fn ready(&self) -> Pin<Box<dyn Future<Output = Result<(), BErr>> + Send + '_>> {
         Box::pin(async move {
-            let ask = PROBING.scope((), async {
+            let ask = PROBING.scope(false, async {
                 let p = probe::run(self).await?;
                 self.set_probe(p);
                 Ok(())
@@ -682,11 +689,20 @@ impl WebDavBackend {
         })
     }
 
+    /// [`Self::ready`], for a call that has to wait for it.
+    async fn probed(&self) -> Result<(), BErr> {
+        self.ready().await.map_err(|e| match e {
+            // The same password would be sent again with every call: stop them all.
+            BErr::AuthExpired => BErr::AuthRevoked,
+            e => e,
+        })
+    }
+
     /// The library folder is there. Where the probe had nowhere to write, before somebody made
     /// it, it runs again.
     async fn probe_new_folder(&self) -> Result<(), BErr> {
         if !self.probe.read().folder_exists {
-            let p = PROBING.scope((), probe::run(self)).await?;
+            let p = PROBING.scope(false, probe::run(self)).await?;
             self.set_probe(p);
         }
         Ok(())
@@ -703,12 +719,6 @@ impl WebDavBackend {
             tracing::warn!(
                 "webdav: the server does not move files into place; others can see a file \
                  there while Bunko is still uploading it"
-            );
-        } else if p.lost.iter().flatten().any(|s| *s != probe::CONTROL) {
-            tracing::warn!(
-                folder = ?p.lost[0], file = ?p.lost[1],
-                "webdav: the server does not move a file to a name with these signs; others \
-                 can see such a file there while Bunko is still uploading it"
             );
         }
         *self.caps.write() = caps_from(&p, self.disable_cas);
@@ -777,12 +787,29 @@ impl WebDavBackend {
         }
     }
 
-    /// Does a `Destination` lead to `pid`, as far as the probe saw ([`Probe::lost`])?
-    fn reaches(&self, pid: &str) -> bool {
-        let (dir, name) = split_pid(pid);
-        let probe = self.probe.read();
-        let [in_dir, in_name] = &probe.lost;
-        !in_dir.iter().any(|s| dir.contains(s)) && !in_name.iter().any(|s| name.contains(s))
+    /// Can a MOVE get a file to `pid`, with the signs in it? The server is asked about each
+    /// group of them once ([`probe::lands`]).
+    async fn reaches(&self, pid: &str) -> Result<bool, BErr> {
+        for (i, (signs, piece)) in probe::SIGNS.iter().enumerate() {
+            if !signs.iter().any(|s| pid.contains(s)) {
+                continue;
+            }
+            let mut lands = self.lands.lock().await;
+            if lands[i].is_none() {
+                self.probed().await?;
+                // Boxed, as in `upload`: too large for the stack of a caller.
+                let ask = Box::pin(PROBING.scope(true, probe::lands(self, piece)));
+                lands[i] = match ask.await {
+                    // Bunko may not write where it asks. That says nothing about the signs.
+                    Err(BErr::AuthRevoked) => return Ok(false),
+                    r => Some(r?),
+                };
+            }
+            if lands[i] == Some(false) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The pid an href names, or `None` when it is outside the folder (or not a path).
@@ -880,13 +907,9 @@ impl WebDavBackend {
         headers: &[(&str, String)],
         body: Option<reqwest::Body>,
     ) -> Result<Response, BErr> {
-        let probing = PROBING.try_with(|_| ()).is_ok();
-        if self.ready.get().is_none() && !probing {
-            self.ready().await.map_err(|e| match e {
-                // The same password would be sent again with every call: stop them all.
-                BErr::AuthExpired => BErr::AuthRevoked,
-                e => e,
-            })?;
+        let probing = PROBING.try_with(|again| *again).ok();
+        if self.ready.get().is_none() && probing.is_none() {
+            self.probed().await?;
         }
         let mut req = self
             .client
@@ -898,11 +921,16 @@ impl WebDavBackend {
         if let Some(b) = body {
             req = req.body(b);
         }
-        if probing {
+        tracing::trace!(m, url, "webdav request");
+        if let Some(again) = probing {
+            // A DELETE asks nothing.
+            if again && m != "DELETE" {
+                // Boxed: it is on the stack of every call of the driver otherwise.
+                return Box::pin(probe::send(self, m, req)).await;
+            }
             // Every call waits for the probe, and it sends only small things.
             req = req.timeout(self.probe_timeout);
         }
-        tracing::trace!(m, url, "webdav request");
         req.send().await.map_err(net_err)
     }
 
@@ -1270,7 +1298,7 @@ impl WebDavBackend {
         folder: bool,
         if_match: Option<&str>,
     ) -> Result<(), BErr> {
-        if !self.reaches(to) {
+        if !self.reaches(to).await? {
             return Err(BErr::InvalidName);
         }
         let by_path = self.probe.read().path_destination;
@@ -1418,6 +1446,18 @@ impl WebDavBackend {
         Ok(())
     }
 
+    /// What is at `pid`, if a write may go over it: the version `base` of a file, or nothing.
+    async fn still(&self, pid: &str, base: Option<&str>) -> Result<Option<RNode>, BErr> {
+        let old = self.stat(pid).await?;
+        // A tag that was weak can have lost its mark by now ("Weak tags").
+        let tag = |v: &str| v.trim_start_matches("W/").to_string();
+        let same = old.as_ref().map(|n| tag(&n.cver)) == base.map(tag);
+        match same && !old.as_ref().is_some_and(|n| n.is_dir) {
+            true => Ok(old),
+            false => Err(BErr::PreconditionFailed),
+        }
+    }
+
     /// The bytes to a temporary name ([`temp_name`]) beside it, then MOVE into place: over
     /// the file that is there (`replace`), if it is still the version `if_cver`, or the one
     /// it is now; or to a name nothing has.
@@ -1491,15 +1531,9 @@ impl WebDavBackend {
             return Err(Not(BErr::Transient(e.into())));
         }
         let old = match replace {
-            true => self.stat(pid).await.map_err(Not)?,
+            true => self.still(pid, base).await.map_err(Not)?,
             false => None,
         };
-        // A tag that was weak can have lost its mark by now ("Weak tags").
-        let tag = |v: &str| v.trim_start_matches("W/").to_string();
-        let other = old.as_ref().map(|n| tag(&n.cver)) != base.map(tag);
-        if other || old.as_ref().is_some_and(|n| n.is_dir) {
-            return Err(Not(BErr::PreconditionFailed));
-        }
         let mut moves = 1;
         loop {
             let ask = self.move_or_copy("MOVE", tmp, pid, replace, false, None);
@@ -2111,21 +2145,23 @@ impl Backend for WebDavBackend {
             UploadTarget::Replace { pid, if_cver } => (pid.to_string(), if_cver),
         };
         let new = matches!(to, UploadTarget::New { .. });
-        let reaches = self.reaches(&pid);
-        // The lease is won by a condition on the PUT: a MOVE has none.
-        let marker = split_pid(&pid).1 == MARKER_NAME;
-        let direct = !self.probe.read().moves || !reaches || marker;
         let cond = match new {
             true => caps.cas_create.then(|| ("if-none-match", "*".into())),
             false => cver
                 .filter(|_| caps.cas_overwrite)
                 .map(|t| ("if-match", quote_tag(t))),
         };
-        let r = match cond {
-            Some(cond) if direct => self.put_file(&pid, src, &[cond]).await.map(drop),
-            _ if !reaches => Err(BErr::InvalidName),
+        // The lease is won by a condition on the PUT: a MOVE has none.
+        let marker = split_pid(&pid).1 == MARKER_NAME;
+        let direct = cond.is_some() && (marker || !self.probe.read().moves);
+        let r = if !direct && self.reaches(&pid).await? {
             // Boxed: with all it may have to wait for, too large for a caller's stack.
-            _ => Box::pin(self.put_via_temp(&pid, src, op, !new, cver)).await,
+            Box::pin(self.put_via_temp(&pid, src, op, !new, cver)).await
+        } else {
+            if cond.is_none() && (new || cver.is_some()) {
+                self.still(&pid, cver).await?;
+            }
+            self.put_file(&pid, src, cond.as_slice()).await.map(drop)
         };
         match r {
             // A folder in the way is a name conflict, a file a lost race.
@@ -2139,12 +2175,26 @@ impl Backend for WebDavBackend {
     }
 
     async fn drop_upload(&self, to: UploadTarget<'_>, op: &OpCtx) {
-        let pid = match to {
-            UploadTarget::New { parent, name } => join_pid(parent, name),
-            UploadTarget::Replace { pid, .. } => pid.to_string(),
+        let (pid, replace) = match to {
+            UploadTarget::New { parent, name } => (join_pid(parent, name), false),
+            UploadTarget::Replace { pid, .. } => (pid.to_string(), true),
         };
-        let tmp = temp_name(&pid, &op.op_id);
-        self.unstage(join_pid(split_pid(&pid).0, &tmp)).await;
+        let tmp = join_pid(split_pid(&pid).0, &temp_name(&pid, &op.op_id));
+        // A server that copies the staged file into place may still be at it: the old one is
+        // gone then, or what has the name was written just now and is shorter.
+        let copying = match self.stat_node(&pid, false).await {
+            Ok((None, _)) => replace,
+            Ok((Some(n), now)) => {
+                now.0 - n.base_mtime_ms < COPY_AGE.as_millis() as i64
+                    && matches!(self.stat(&tmp).await, Ok(Some(t)) if n.size < t.size)
+            }
+            Err(_) => true,
+        };
+        if copying {
+            self.left.lock().insert(tmp);
+        } else {
+            self.unstage(tmp).await;
+        }
     }
 
     async fn overwrite(
@@ -2325,27 +2375,35 @@ mod tests {
             names: tokio::sync::Mutex::new(None),
             left: Mutex::default(),
             dropped: Mutex::default(),
+            lands: Default::default(),
             staging: tokio::sync::RwLock::default(),
             swept: Mutex::default(),
         }
     }
 
-    #[test]
-    fn a_name_a_move_does_not_keep_is_told_by_its_signs() {
-        let b = backend("https://h", "mokuro-reader");
-        assert!(b.reaches("a?b;c/d?e;f␛009.cbz"));
-        b.probe.write().lost = [vec!["?", probe::CONTROL], vec!["?", ";", probe::CONTROL]];
+    #[tokio::test]
+    async fn a_name_a_move_does_not_keep_is_told_by_its_signs() {
+        let mut b = backend("https://h", "mokuro-reader");
+        b.lands = [Some(true), Some(false)].into();
         for (pid, there) in [
-            ("a/b.cbz", true),
-            ("a;b/c.cbz", true),
+            ("a#1/b+c 100%.cbz", true),
             ("a␛/b␛：.cbz", true),
-            ("a;b", false),
+            ("a;b/c.cbz", false),
             ("a/b;c.cbz", false),
-            ("a?/b.cbz", false),
+            ("a#1?/b.cbz", false),
             ("a/b␛009.cbz", false),
             ("a␛013/b/c.cbz", false),
         ] {
-            assert_eq!(b.reaches(pid), there, "{pid}");
+            assert_eq!(b.reaches(pid).await, Ok(there), "{pid}");
+        }
+        b.lands = [Some(false), Some(true)].into();
+        for (pid, there) in [
+            ("a;b?.cbz", true),
+            ("a#/b", false),
+            ("%/b", false),
+            ("a/+", false),
+        ] {
+            assert_eq!(b.reaches(pid).await, Ok(there), "{pid}");
         }
     }
 
