@@ -1,7 +1,8 @@
 //! Per-path write locks (0.5.2 batch 5 `_PathWriteLocks`, spec §8.7).
 //!
 //! Asking for a lock never blocks: a PUT that finds its path (or an ancestor or
-//! descendant of it) held fails at once with 423. A DELETE, MKCOL, COPY or MOVE asks
+//! descendant of it) held fails at once with 423. Only while another request is making a series
+//! folder it waits for that, and asks once more. A DELETE, MKCOL, COPY or MOVE asks
 //! again for a while first ([`PathWriteLocks::wait`]): Bunko's own writers hold a
 //! volume's names for a moment only. Keys are the folded components of the
 //! resolved path (the one filename fold, `bunko_core::names::fold_name`), so `Series/Vol.CBZ`

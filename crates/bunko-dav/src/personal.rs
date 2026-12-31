@@ -206,7 +206,7 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
         // Only scan the library folder when an overlay entry has a different spelling
         // than `segment` (exact matches are always ours).
         let listed_here: Vec<String> = if alike.iter().any(|(n, _)| n != segment) {
-            library_dir
+            let mut here: Vec<String> = library_dir
                 .as_deref()
                 .and_then(|d| fs::read_dir(d).ok())
                 .map(|entries| {
@@ -216,7 +216,14 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
                         .filter_map(|e| e.file_name().into_string().ok())
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // One that was moved in the storage is not ours, until its corrections follow.
+            here.extend(
+                library_dir
+                    .iter()
+                    .flat_map(|d| bunko_store::moving_in(d, segment)),
+            );
+            here
         } else {
             Vec::new()
         };
@@ -497,6 +504,8 @@ impl PersonalOverlays {
                     .any(|e| sidecar_names::strip_suffix_folded(n, e).is_some())
             })
             .collect();
+        // One that was moved in the storage has its corrections here until they follow.
+        names.extend(bunko_store::moving_in(&folder, cbz_name));
         // The archive itself may already have gone (a delete) or moved (a rename).
         if !names.iter().any(|n| n == cbz_name) {
             names.push(cbz_name.to_string());

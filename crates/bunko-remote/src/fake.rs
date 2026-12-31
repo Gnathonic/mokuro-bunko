@@ -663,7 +663,7 @@ impl FakeBackend {
 
     /// The next change page that holds an item for `pid` is cut as usual (the log as
     /// it is then), then waits to be answered until the [`PageHold`] is released or
-    /// dropped. Pages without such an item pass.
+    /// dropped. Pages without such an item pass. One let go before that holds no page.
     pub fn hold_page_with(&self, pid: &str) -> PageHold {
         let inner = std::sync::Arc::new(HoldInner {
             pid: pid.to_string(),
@@ -1785,6 +1785,7 @@ impl Backend for FakeBackend {
         };
         let hold = {
             let mut holds = self.page_holds.lock();
+            holds.retain(|h| !h.released.load(std::sync::atomic::Ordering::SeqCst));
             let at = holds.iter().position(|h| {
                 items.iter().any(|i| match i {
                     ChangeItem::Upsert(n) => n.pid == h.pid,

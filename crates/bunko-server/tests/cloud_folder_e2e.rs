@@ -558,6 +558,293 @@ async fn a_library_folder_that_is_away_is_said_in_full_to_an_admin_only() {
     server.stop().await;
 }
 
+/// A DELETE that could not reach the library folder is answered 503, for a volume and for a
+/// series, and the next one works. Not on Windows, which does not rename a folder that is
+/// being watched.
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_without_the_library_folder_is_a_503() {
+    for empty_left in [false, true] {
+        for path in [
+            "/mokuro-reader/Series/Vol%201.cbz",
+            "/mokuro-reader/Series/",
+        ] {
+            let what = format!("{path}, empty folder left: {empty_left}");
+            let (dir, base, folder) = dirs();
+            let mut c = config(base.clone(), &folder);
+            c.server.serve_readers = true;
+            let server = Server::start_with(c, leased, |s| {
+                let active = bunko_db::UserStatus::Active;
+                s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
+                    .unwrap();
+            })
+            .await;
+            eventually("both covers", Duration::from_secs(60), || {
+                names(&folder.join("Series")).contains("Vol 1.webp")
+                    && names(&folder.join("Series")).contains("Vol 2.webp")
+            })
+            .await;
+            idle(&server.store()).await;
+            let db = &server.services.db;
+            db.record_volume_upload("Series/Vol 1.cbz", "admin")
+                .unwrap();
+            let edits = base.join("users/other/edits/Series");
+            std::fs::create_dir_all(&edits).unwrap();
+            let edit = edits.join("Vol 1.edit.mokuro");
+            std::fs::write(&edit, br#"{"pages": []}"#).unwrap();
+
+            let away = dir.path().join("Away");
+            std::fs::rename(&folder, &away).unwrap();
+            if empty_left {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+            assert_eq!(status, 503, "{what}: {page}");
+            assert!(
+                page.contains("the library storage is unavailable"),
+                "{what}: {page}"
+            );
+            assert_eq!(db.volume_uploads_by("admin").unwrap().len(), 1, "{what}");
+            assert!(edit.exists(), "{what}");
+            assert!(away.join("Series/Vol 1.cbz").exists(), "{what}");
+
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::rename(&away, &folder).unwrap();
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+                if status == 204 {
+                    break;
+                }
+                assert!(
+                    matches!(status, 404 | 503) && Instant::now() < until,
+                    "{what}: {status} {page}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(!folder.join("Series/Vol 1.cbz").exists(), "{what}");
+            assert!(db.volume_uploads_by("admin").unwrap().is_empty(), "{what}");
+            assert!(!edit.exists(), "{what}");
+            server.stop().await;
+        }
+    }
+}
+
+/// What somebody removed from the library folder counts as deleted once Bunko has looked
+/// there again, and until then its delete is an error. Nothing of it is forgotten. While the
+/// folder is away, nobody can say what was removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_removed_from_the_folder_counts_as_deleted() {
+    let (dir, base, folder) = dirs();
+    for n in 1..=4 {
+        std::fs::create_dir_all(folder.join("Other")).unwrap();
+        std::fs::write(folder.join(format!("Other/Vol {n}.cbz")), cbz(1)).unwrap();
+    }
+    let known = ["Series/Vol 1.cbz", "Series/Vol 2.cbz", "Other/Vol 1.cbz"];
+    let mut c = config(base.clone(), &folder);
+    c.server.serve_readers = true;
+    let server = Server::start_with(c, leased, |s| {
+        let active = bunko_db::UserStatus::Active;
+        s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
+            .unwrap();
+        for volume in known {
+            s.db.record_volume_upload(volume, "admin").unwrap();
+        }
+    })
+    .await;
+    eventually("every cover", Duration::from_secs(60), || {
+        let covers = |series: &str| {
+            let names = names(&folder.join(series));
+            names.iter().filter(|n| n.ends_with(".webp")).count()
+        };
+        covers("Series") == 2 && covers("Other") == 4
+    })
+    .await;
+    idle(&server.store()).await;
+    let edits = base.join("users/other/edits/Series");
+    std::fs::create_dir_all(&edits).unwrap();
+    for n in 1..=2 {
+        std::fs::write(edits.join(format!("Vol {n}.edit.mokuro")), b"{}").unwrap();
+    }
+    let db = &server.services.db;
+    let remembers = |what: &str| {
+        assert_eq!(db.volume_uploads_by("admin").unwrap().len(), 3, "{what}");
+        assert_eq!(names(&edits).len(), 2, "{what}");
+    };
+    // Bunko can still write into the series what it had begun: that is removed as well.
+    let deleted = async |path: &str, remove: &dyn Fn()| {
+        let until = Instant::now() + Duration::from_secs(120);
+        let mut yeses = 0;
+        while yeses < 2 {
+            remove();
+            let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+            remembers(path);
+            if status == 204 {
+                yeses += 1;
+                continue;
+            }
+            assert!(status >= 400 && status != 404, "{path}: {status} {page}");
+            assert!(Instant::now() < until, "{path}: {status} {page}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    let (volume, series) = (
+        "/mokuro-reader/Series/Vol%201.cbz",
+        "/mokuro-reader/Series/",
+    );
+    deleted(volume, &|| {
+        for suffix in ["cbz", "mokuro", "webp"] {
+            let _ = std::fs::remove_file(folder.join(format!("Series/Vol 1.{suffix}")));
+        }
+    })
+    .await;
+    assert!(folder.join("Series/Vol 2.cbz").exists());
+    deleted(series, &|| {
+        let _ = std::fs::remove_dir_all(folder.join("Series"));
+    })
+    .await;
+
+    // Windows does not rename a folder that is being watched.
+    if cfg!(not(windows)) {
+        std::fs::rename(&folder, dir.path().join("Away")).unwrap();
+        eventually("the folder to be missed", Duration::from_secs(60), || {
+            use bunko_remote::EngineState::{Offline, Suspect};
+            server.store().feed().poll_now();
+            matches!(server.store().feed().state(), Offline | Suspect { .. })
+        })
+        .await;
+        // The rest is listed still, as Bunko saw it last.
+        for path in [volume, series] {
+            let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+            assert_eq!(status, 503, "{path}: {page}");
+            remembers(path);
+        }
+    }
+    server.stop().await;
+}
+
+/// A volume that was put back into the library folder and that Bunko does not list yet: it is
+/// deleted only when it is not there afterwards, whenever the client asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_put_back_into_the_folder_is_not_deleted_yet() {
+    let (dir, base, folder) = dirs();
+    std::fs::create_dir_all(folder.join("Other")).unwrap();
+    std::fs::write(folder.join("Other/Vol 1.cbz"), cbz(1)).unwrap();
+    let mut c = config(base.clone(), &folder);
+    c.server.serve_readers = true;
+    let server = Server::start_with(c, leased, |s| {
+        let active = bunko_db::UserStatus::Active;
+        s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
+            .unwrap();
+        for volume in ["Series/Vol 1.cbz", "Other/Vol 1.cbz"] {
+            s.db.record_volume_upload(volume, "admin").unwrap();
+        }
+    })
+    .await;
+    idle(&server.store()).await;
+    let volume = "/mokuro-reader/Series/Vol%201.cbz";
+    let on_disk = folder.join("Series/Vol 1.cbz");
+    let aside = dir.path().join("aside.cbz");
+    let mut refused = 0;
+    for round in 0..3 {
+        eventually("the volume", Duration::from_secs(60), || {
+            use bunko_store::LibraryStore;
+            bunko_store::fs::exists(server.store().root().join("Series/Vol 1.cbz"))
+        })
+        .await;
+        std::fs::rename(&on_disk, &aside).unwrap();
+        // Until the delete counts, so that the library lists it no more.
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (status, _, page) = server.ask_as("admin", "DELETE", volume, b"").await;
+            if status == 204 {
+                break;
+            }
+            assert!(Instant::now() < until, "round {round}: {status} {page}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        std::fs::rename(&aside, &on_disk).unwrap();
+        let (status, _, page) = server.ask_as("admin", "DELETE", volume, b"").await;
+        assert_eq!(
+            on_disk.exists(),
+            status != 204,
+            "round {round}: {status} {page}"
+        );
+        if status == 204 {
+            std::fs::write(&on_disk, cbz(1)).unwrap();
+        } else {
+            assert_eq!(status, 503, "round {round}: {page}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "it was listed at once each time");
+    server.stop().await;
+}
+
+/// A volume that the library folder does not show stays its uploader's when another account
+/// sends a file under its name in another letter case: that account deletes and replaces neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_the_folder_does_not_show_stays_its_uploaders() {
+    let (dir, base, folder) = dirs();
+    let mut c = config(base.clone(), &folder);
+    c.server.serve_readers = true;
+    let server = Server::start_with(c, leased, |s| {
+        for name in ["alice", "bob"] {
+            let (role, active) = (bunko_core::Role::Uploader, bunko_db::UserStatus::Active);
+            s.db.create_user(name, "pass1234", role, active, "")
+                .unwrap();
+        }
+        s.db.record_volume_upload("Series/Vol 1.cbz", "alice")
+            .unwrap();
+    })
+    .await;
+    eventually("both covers", Duration::from_secs(60), || {
+        names(&folder.join("Series")).contains("Vol 1.webp")
+            && names(&folder.join("Series")).contains("Vol 2.webp")
+    })
+    .await;
+    idle(&server.store()).await;
+    let db = &server.services.db;
+    let (hers, his): (&'static [u8], &'static [u8]) = (cbz(2).leak(), cbz(4).leak());
+    let listed = server.services.core.layout.library().join("Series");
+    let shows = |name: &str| {
+        server.store().feed().poll_now();
+        bunko_store::fs::metadata(listed.join(name)).map_or(0, |m| m.len())
+    };
+    let (at, away) = (folder.join("Series/Vol 1.cbz"), dir.path().join("Away.cbz"));
+    std::fs::rename(&at, &away).unwrap();
+    eventually("the volume to go", Duration::from_secs(60), || {
+        shows("Vol 1.cbz") == 0
+    })
+    .await;
+
+    let path = |name: &str| format!("/mokuro-reader/Series/{name}%201.cbz");
+    for (method, name, status) in [
+        ("PUT", "VOL", 201),
+        ("DELETE", "VOL", 403),
+        ("PUT", "Vol", 403),
+    ] {
+        let body = if method == "PUT" { his } else { b"" };
+        let (got, _, page) = server.ask_as("bob", method, &path(name), body).await;
+        assert_eq!(got, status, "{method} {name}: {page}");
+    }
+    assert_eq!(db.volume_uploads_by("alice").unwrap(), ["Series/Vol 1.cbz"]);
+    assert_eq!(db.volume_uploads_by("bob").unwrap(), [""; 0]);
+    idle(&server.store()).await;
+
+    std::fs::remove_file(folder.join("Series/VOL 1.cbz")).unwrap();
+    std::fs::rename(&away, &at).unwrap();
+    eventually("the volume again", Duration::from_secs(60), || {
+        shows("Vol 1.cbz") == hers.len() as u64
+    })
+    .await;
+    let (status, _, page) = server.ask_as("bob", "DELETE", &path("Vol"), b"").await;
+    assert_eq!(status, 403, "{page}");
+    assert_eq!(std::fs::read(&at).unwrap(), hers);
+    server.stop().await;
+}
+
 /// The lines a `tracing` subscriber writes.
 #[cfg(not(windows))]
 #[derive(Clone, Default)]

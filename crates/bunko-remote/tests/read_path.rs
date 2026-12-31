@@ -1051,8 +1051,11 @@ fn cloud_hooks_installed_late_get_earlier_notifications_on_the_events_thread() {
         .reader_rename(&format!("{FOLDER}/S"), &format!("{FOLDER}/S2"));
     t.store.feed().poll_now();
     wait_until(|| fs::exists(t.abs("S2/a.mokuro")));
+    // What Bunko knows of it is under the old name until then.
+    assert_eq!(bunko_store::moving_in(&t.root, ""), ["S"]);
     let (tx, rx) = mpsc::channel();
     t.store.set_hooks(Arc::new(Hooks(tx)));
+    wait_until(|| bunko_store::moving_in(&t.root, "").is_empty());
     let got = rx.recv_timeout(WAIT).unwrap();
     assert_eq!(
         got,

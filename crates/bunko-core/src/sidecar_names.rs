@@ -481,6 +481,21 @@ impl<'a> Folder<'a> {
             .collect()
     }
 
+    /// What is left here of the archive `cbz_name`, which is not listed any more: as
+    /// [`Folder::volume_files`], but for what a listed archive has. Nothing while an archive
+    /// of that stem is listed, of any of the [`ARCHIVE_EXTENSIONS`].
+    pub fn left_files(&self, cbz_name: &str) -> Vec<&'a str> {
+        let listed = |stem| self.spellings().contains_key(&*folded(stem));
+        if cbz_stem(cbz_name).is_none_or(listed) {
+            return Vec::new();
+        }
+        let files = self.volume_files(cbz_name).into_iter();
+        files
+            .map(|(name, _)| name)
+            .filter(|name| self.sweep_archive(name).is_none())
+            .collect()
+    }
+
     /// No `.mokuro` here can be `cbz_name`'s, in any spelling: checked without walking
     /// the listing.
     fn no_sidecars_for(&self, cbz_name: &str) -> bool {
@@ -859,6 +874,38 @@ mod tests {
             };
             assert_eq!(layer_class(id), want, "{id:?}");
         }
+    }
+
+    #[test]
+    fn what_is_left_of_an_archive_that_is_not_listed() {
+        let left = |names: &[&str], cbz| Folder::new(names).left_files(cbz).join(" ");
+        let of_v = [
+            "V.mokuro",
+            "V.webp",
+            "v.curated.mokuro",
+            "V.hayai.mokuro.gz",
+        ];
+        let all = [&of_v[..], &["V.jpg", "V 2.mokuro", "W.cbz", "W.mokuro"]].concat();
+        for cbz in ["V.cbz", "v.CBZ"] {
+            assert_eq!(left(&all, cbz), of_v.join(" "), "{cbz}");
+        }
+        // It is listed, or another archive of that name is.
+        for listed in ["V.cbz", "v.cbz", "V.zip"] {
+            assert_eq!(
+                left(&[&all[..], &[listed]].concat(), "V.cbz"),
+                "",
+                "{listed}"
+            );
+        }
+        assert_eq!(left(&all, "V"), "");
+        // Beside V.cbz, whose layers they are by now.
+        let names = [
+            "V.cbz",
+            "V.v01.mokuro",
+            "V.v01.webp",
+            "V.v01.curated.mokuro",
+        ];
+        assert_eq!(left(&names, "V.v01.cbz"), "V.v01.webp V.v01.curated.mokuro");
     }
 
     #[test]

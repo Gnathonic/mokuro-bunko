@@ -127,6 +127,12 @@ pub(crate) fn device_of(m: &Metadata) -> Option<u64> {
     }
 }
 
+/// Is the folder `dir` (metadata `m`) a disk of its own, mounted there? No rename moves it.
+pub(crate) fn is_a_disk(dir: &Path, m: &Metadata) -> bool {
+    let around = dir.parent().and_then(|p| std::fs::metadata(p).ok());
+    around.is_some_and(|around| device_of(&around) != device_of(m))
+}
+
 /// Open a file for reading without following a symbolic link at its last segment
 /// (`O_NOFOLLOW` on Unix).
 pub(crate) fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
@@ -366,6 +372,14 @@ mod tests {
         assert_eq!(std::fs::read(&b).unwrap(), b"b");
         assert!(same_file(&c, &c).unwrap());
         assert!(!same_file(&b, &c).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mounted_folder_is_a_disk() {
+        let is = |p: &str| is_a_disk(Path::new(p), &std::fs::metadata(p).unwrap());
+        assert!(is("/proc"));
+        assert!(!is("/proc/self/task"));
     }
 
     #[test]

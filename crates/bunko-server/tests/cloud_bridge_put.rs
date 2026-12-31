@@ -269,7 +269,19 @@ impl Server {
         headers: &[(&str, &str)],
         body: Option<Vec<u8>>,
     ) -> Resp {
-        let auth = base64::engine::general_purpose::STANDARD.encode("boss:pass1234");
+        self.dav_as("boss", method, path, headers, body).await
+    }
+
+    async fn dav_as(
+        &self,
+        user: &str,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Resp {
+        let login = format!("{user}:pass1234");
+        let auth = base64::engine::general_purpose::STANDARD.encode(login);
         let mut b = self
             .http
             .request(
@@ -884,8 +896,11 @@ async fn a_new_name_the_provider_refuses_is_400_before_its_body() {
     server.idle().await;
     server.assert_no_staging_leak().await;
     let store = server.store();
-    let named = |s: &str| s.contains('?');
-    assert!(!store.outbox().iter().any(|o| named(&o.dest)));
+    // Bunko writes its own files into the series that is listed under such a name.
+    let own = ["Listed?/.mokuro-series-queue.json", "Listed?/series.json"];
+    let named = |s: &str| s.contains('?') && !own.contains(&s);
+    let queued = store.outbox();
+    assert!(!queued.iter().any(|o| named(&o.dest)), "{queued:?}");
     assert!(store.conflicts().is_empty(), "{:?}", store.conflicts());
     // A folder that both sides have keeps its name.
     let dest = format!("{}/mokuro-reader/Onto/", server.url);
@@ -1000,9 +1015,11 @@ async fn a_new_name_bunko_would_show_another_way_is_400() {
         let r = server.put(&below, &cbz(1, 3), &[]).await;
         let status = if no_path { 400 } else { 409 };
         assert_eq!(r.status, status, "PUT below {name:?}: {}", r.text());
-        for method in ["GET", "DELETE"] {
+        // The library is there, and shows no such volume: it is gone.
+        let gone = if other_drive { 404 } else { 204 };
+        for (method, status) in [("GET", 404), ("DELETE", gone)] {
             let r = server.dav(method, &file, &[], None).await;
-            let status = if no_path { 400 } else { 404 };
+            let status = if no_path { 400 } else { status };
             assert_eq!(r.status, status, "{method} {name:?}: {}", r.text());
         }
     }
@@ -1104,10 +1121,60 @@ async fn a_series_is_deleted_while_bunko_writes_beside_its_new_volume() {
     server.stop().await;
 }
 
-/// The archive goes first: a volume whose archive the storage does not let go keeps its text
-/// and its cover too.
+type Kind = (&'static str, fn() -> FakeBackend);
+
+/// Every kind of storage a library can be on: three with ids of their own, then those whose
+/// ids are paths.
+fn every_kind() -> [Kind; 7] {
+    [
+        ("drive_like", FakeBackend::drive_like),
+        ("onedrive_like", FakeBackend::onedrive_like),
+        ("mega_like", FakeBackend::mega_like),
+        ("webdav_cas", FakeBackend::webdav_cas),
+        ("webdav_plain", FakeBackend::webdav_plain),
+        ("folder_like", FakeBackend::folder_like),
+        ("folder_like_ci", FakeBackend::folder_like_ci),
+    ]
+}
+
+/// What Bunko remembers of `Series/Vol 1`: its uploader, its id and somebody's correction.
+struct Known(PathBuf);
+
+impl Known {
+    fn note(server: &Server) -> Known {
+        let db = &server.services.db;
+        db.record_volume_upload("Series/Vol 1.cbz", "boss").unwrap();
+        db.remember_volume_uuid("Series/Vol 1.cbz", "Vol 1-uuid")
+            .unwrap();
+        let edits = server._dir.path().join("storage/users/other/edits/Series");
+        std::fs::create_dir_all(&edits).unwrap();
+        let edit = edits.join("Vol 1.edit.mokuro");
+        std::fs::write(&edit, br#"{"pages": []}"#).unwrap();
+        Known(edit)
+    }
+
+    fn left(&self, server: &Server) -> [bool; 3] {
+        let db = &server.services.db;
+        [
+            !db.volume_uploads_by("boss").unwrap().is_empty(),
+            db.remembered_volume_uuid("Series/Vol 1.cbz")
+                .unwrap()
+                .is_some(),
+            self.0.exists(),
+        ]
+    }
+}
+
+/// The text [`fake_library`] gave `Series/Vol 1` is in the storage. After a DELETE that left
+/// the archive another can be there: Bunko makes one for a volume without.
+fn has_its_text(fake: &FakeBackend) -> bool {
+    cloud(fake, "Series/Vol 1.mokuro") == Some(mokuro("Vol 1", 2, "first"))
+}
+
+/// The archive goes after its text and cover: a volume whose archive the storage does not
+/// let go is still one, and keeps its records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_volume_whose_archive_stays_keeps_its_sidecars() {
+async fn a_volume_whose_archive_stays_keeps_its_records() {
     let fake = fake_library(FakeBackend::webdav_plain());
     let server = Server::start(&fake, no_lease).await;
     let volume = ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"];
@@ -1115,18 +1182,563 @@ async fn a_volume_whose_archive_stays_keeps_its_sidecars() {
     let long = Duration::from_secs(30);
     eventually("Bunko's cover in the cloud", long, || there("Vol 1.webp")).await;
     server.idle().await;
+    let known = Known::note(&server);
+    assert!(has_its_text(&fake));
     fake.refuse_writes_in(&[&format!("{ROOT}/Series/Vol 1.cbz")]);
     let delete = || server.dav("DELETE", "/mokuro-reader/Series/Vol%201.cbz", &[], None);
     let r = delete().await;
     assert!(r.status >= 400, "{} {}", r.status, r.text());
     server.idle().await;
-    assert_eq!(volume.map(there), [true; 3]);
+    assert_eq!([there("Vol 1.cbz"), has_its_text(&fake)], [true, false]);
+    assert_eq!(known.left(&server), [true; 3]);
     fake.refuse_writes_in(&[]);
     let r = delete().await;
     assert_eq!(r.status, 204, "{}", r.text());
+    assert_eq!(known.left(&server), [false; 3]);
     server.idle().await;
     eventually("all of it gone", long, || volume.map(there) == [false; 3]).await;
     server.stop().await;
+}
+
+/// The storage goes away in the middle of a volume: an error, and everything about the
+/// volume is remembered. The next DELETE finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_the_storage_breaks_off_is_finished_by_the_next() {
+    for (name, mk) in every_kind() {
+        let fake = fake_library(mk());
+        let server = Server::start(&fake, no_lease).await;
+        eventually("Bunko's cover", Duration::from_secs(30), || {
+            cloud(&fake, "Series/Vol 1.webp").is_some()
+        })
+        .await;
+        server.idle().await;
+        let known = Known::note(&server);
+        assert!(has_its_text(&fake), "{name}");
+        let (weak, once) = (
+            Arc::downgrade(&fake),
+            std::sync::atomic::AtomicBool::new(false),
+        );
+        fake.set_after_hook(Some(Arc::new(move |op| {
+            use bunko_remote::fake::FakeOp;
+            if matches!(op, FakeOp::Trash | FakeOp::DeletePermanent)
+                && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+                && let Some(fake) = weak.upgrade()
+            {
+                for _ in 0..3 {
+                    for op in [FakeOp::Trash, FakeOp::DeletePermanent] {
+                        fake.fail_next(op, bunko_remote::BErr::Transient("no answer".into()));
+                    }
+                }
+            }
+        })));
+        let delete = || server.dav("DELETE", "/mokuro-reader/Series/Vol%201.cbz", &[], None);
+        let r = delete().await;
+        assert_eq!(r.status, 503, "{name}: {}", r.text());
+        assert!(r.header("retry-after").is_some(), "{name}");
+        assert!(cloud(&fake, "Series/Vol 1.cbz").is_some(), "{name}");
+        assert!(!has_its_text(&fake), "{name}");
+        assert_eq!(known.left(&server), [true; 3], "{name}");
+        let until = Instant::now() + Duration::from_secs(30);
+        let r = loop {
+            let r = delete().await;
+            if r.status != 503 || Instant::now() > until {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(r.status, 204, "{name}: {}", r.text());
+        assert_eq!(known.left(&server), [false; 3], "{name}");
+        for file in ["Vol 1.cbz", "Vol 1.mokuro"] {
+            assert!(cloud(&fake, &format!("Series/{file}")).is_none(), "{name}");
+        }
+        assert_eq!(delete().await.status, 404, "{name}: a third time");
+        server.stop().await;
+    }
+}
+
+/// The storage lets the archive go and not the correction beside it: an error each time, until
+/// a DELETE of the volume or the series, or a COPY that replaces the volume, takes the rest.
+/// The records of the volume go with its archive, and nothing of it is listed after a yes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_the_storage_keeps_is_an_error_until_it_goes() {
+    let (volume, series) = (
+        "/mokuro-reader/Series/Vol%201.cbz",
+        "/mokuro-reader/Series/",
+    );
+    let other = "/mokuro-reader/Series/Vol%200.cbz";
+    let correction = "Series/Vol 1.curated.mokuro";
+    for (name, mk) in every_kind() {
+        for (beside, next) in [
+            (true, "DELETE"),
+            (false, "DELETE"),
+            (false, "DELETE of the series"),
+            (true, "COPY"),
+        ] {
+            let what = format!("{name}, another volume: {beside}, {next}");
+            let fake = fake_library(mk());
+            fake.reader_put(&format!("{ROOT}/{correction}"), &mokuro("Vol 1", 2, "mine"));
+            if beside {
+                fake.reader_put(&format!("{ROOT}/Series/Vol 0.cbz"), &cbz(2, 5));
+            }
+            let server = Server::start(&fake, no_lease).await;
+            eventually("Bunko's cover", Duration::from_secs(30), || {
+                cloud(&fake, "Series/Vol 1.webp").is_some()
+                    && (!beside || cloud(&fake, "Series/Vol 0.webp").is_some())
+            })
+            .await;
+            server.idle().await;
+            let known = Known::note(&server);
+            let delete = |path: &'static str| server.dav("DELETE", path, &[], None);
+            let look = || server.dav("PROPFIND", series, &[("depth", "1")], None);
+
+            fake.refuse_writes_in(&[&format!("{ROOT}/{correction}")]);
+            for _ in 0..2 {
+                let r = delete(volume).await;
+                assert!(r.status >= 400, "{what}: {} {}", r.status, r.text());
+                assert!(cloud(&fake, "Series/Vol 1.cbz").is_none(), "{what}");
+                assert!(cloud(&fake, correction).is_some(), "{what}");
+                assert_eq!(known.left(&server), [false; 3], "{what}");
+            }
+            assert!(look().await.text().contains("Vol%201.curated"), "{what}");
+            // What Mokuro Reader asks for after the archive.
+            for path in [
+                "/mokuro-reader/Series/Vol%201.mokuro",
+                "/mokuro-reader/Series/Vol%201.webp",
+            ] {
+                let r = delete(path).await;
+                assert_eq!(r.status, 204, "{what}, {path}: {}", r.text());
+            }
+
+            fake.refuse_writes_in(&[]);
+            let (r, code) = match next {
+                "DELETE" => (delete(volume).await, 204),
+                "COPY" => {
+                    let to = format!("{}{volume}", server.url);
+                    let to = [("destination", to.as_str())];
+                    (server.dav("COPY", other, &to, None).await, 201)
+                }
+                _ => (delete(series).await, 204),
+            };
+            assert_eq!(r.status, code, "{what}: {}", r.text());
+            assert!(cloud(&fake, correction).is_none(), "{what}");
+            if beside {
+                assert!(!look().await.text().contains("Vol%201.curated"), "{what}");
+                for path in [volume, series] {
+                    let r = delete(path).await;
+                    assert_eq!(r.status, 204, "{what}, {path}: {}", r.text());
+                }
+                assert!(cloud(&fake, "Series/Vol 0.cbz").is_none(), "{what}");
+            }
+            server.stop().await;
+        }
+    }
+}
+
+/// Somebody removed the archive in the storage itself, and the correction is there: the DELETE
+/// of the volume takes it, and Bunko keeps what it knew before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_left_of_a_volume_in_a_storage_goes_when_it_is_deleted() {
+    let volume = "/mokuro-reader/Series/Vol%201.cbz";
+    let correction = "Series/Vol 1.curated.mokuro";
+    for (at, (name, mk)) in every_kind().into_iter().enumerate() {
+        let fake = fake_library(mk());
+        fake.reader_put(&format!("{ROOT}/{correction}"), &mokuro("Vol 1", 2, "mine"));
+        fake.reader_put(&format!("{ROOT}/Series/Vol 0.cbz"), &cbz(2, 5));
+        let server = Server::start(&fake, quick_feed).await;
+        eventually("Bunko's cover", Duration::from_secs(30), || {
+            cloud(&fake, "Series/Vol 1.webp").is_some()
+        })
+        .await;
+        server.idle().await;
+        let known = Known::note(&server);
+        fake.reader_delete(&format!("{ROOT}/Series/Vol 1.cbz"));
+        // Where a file has an id of its own, its delete is known.
+        let left = [at >= 3; 3];
+        let root = server.services.core.layout.library();
+        eventually("the feed", Duration::from_secs(30), || {
+            !bunko_store::fs::exists(root.join("Series/Vol 1.cbz")) && known.left(&server) == left
+        })
+        .await;
+        assert!(cloud(&fake, correction).is_some(), "{name}");
+        for _ in 0..2 {
+            // Bunko can be taking its cover away at this moment: that is an error once.
+            let until = Instant::now() + Duration::from_secs(30);
+            let r = loop {
+                let r = server.dav("DELETE", volume, &[], None).await;
+                if r.status != 503 || Instant::now() > until {
+                    break r;
+                }
+                assert_eq!(known.left(&server), left, "{name}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            assert_eq!(r.status, 204, "{name}: {}", r.text());
+            assert!(cloud(&fake, correction).is_none(), "{name}");
+            assert!(cloud(&fake, "Series/Vol 1.webp").is_none(), "{name}");
+            assert_eq!(known.left(&server), left, "{name}");
+        }
+        assert!(cloud(&fake, "Series/Vol 0.cbz").is_some(), "{name}");
+        server.stop().await;
+    }
+}
+
+/// The storage finds nothing because the library folder is away: nothing is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_without_the_library_folder_is_a_503() {
+    for (name, mk) in every_kind() {
+        for path in [
+            "/mokuro-reader/Series/Vol%201.cbz",
+            "/mokuro-reader/Series/",
+        ] {
+            let fake = fake_library(mk());
+            let server = Server::start(&fake, no_lease).await;
+            eventually("Bunko's cover", Duration::from_secs(30), || {
+                cloud(&fake, "Series/Vol 1.webp").is_some()
+            })
+            .await;
+            server.idle().await;
+            let known = Known::note(&server);
+            let root = fake.node_at(ROOT).unwrap().pid;
+            let held = fake.hold_page_with(&root);
+            fake.reader_delete_pid(&root);
+            let r = server.dav("DELETE", path, &[], None).await;
+            assert_eq!(r.status, 503, "{name}: {path}: {}", r.text());
+            assert_eq!(r.header("retry-after"), Some("60"), "{name}: {path}");
+            assert_eq!(known.left(&server), [true; 3], "{name}: {path}");
+            drop(held);
+            server.stop().await;
+        }
+    }
+}
+
+/// A volume or a series that the storage does not show is no longer listed, and its DELETE is
+/// refused. It works again soon after the files are back, with an hour to go to the next poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_comes_back_can_be_deleted_before_the_next_poll() {
+    let (volume, series) = (
+        "/mokuro-reader/Series/Vol%201.cbz",
+        "/mokuro-reader/Series/",
+    );
+    // What is away, what is deleted, and the answer once the library does not list it.
+    let cases = [
+        ("Series/Vol 1.cbz", volume, 503),
+        ("Series/Vol 1.cbz", series, 403),
+        ("Series", series, 503),
+    ];
+    let one = async |(away, path, refused): (&str, &str, u16)| {
+        let what = format!("{away} away: DELETE {path}");
+        let fake = fake_library(FakeBackend::webdav_plain());
+        let server = Server::start(&fake, |c| {
+            no_lease(c);
+            c.poll_active = Duration::from_secs(3600);
+            c.poll_idle = Duration::from_secs(3600);
+        })
+        .await;
+        eventually("Bunko's cover", Duration::from_secs(30), || {
+            cloud(&fake, "Series/Vol 1.webp").is_some()
+        })
+        .await;
+        server.idle().await;
+        let known = Known::note(&server);
+        let files = ["Vol 1.cbz", "Vol 1.mokuro", "Vol 1.webp"]
+            .map(|name| (name, cloud(&fake, &format!("Series/{name}")).unwrap()));
+        fake.reader_delete(&format!("{ROOT}/{away}"));
+        let delete = || server.dav("DELETE", path, &[], None);
+        // The feed looks meanwhile, so the library can list it or not: refused either way.
+        let r = delete().await;
+        assert!([503, 403].contains(&r.status), "{what}: {}", r.text());
+        let listed = server.services.core.layout.library().join(away);
+        eventually("the look", Duration::from_secs(30), || {
+            !bunko_store::fs::exists(&listed)
+        })
+        .await;
+        let r = delete().await;
+        assert_eq!(r.status, refused, "{what}: {}", r.text());
+        assert_eq!(known.left(&server), [true; 3], "{what}");
+
+        for (name, bytes) in &files {
+            if cloud(&fake, &format!("Series/{name}")).is_none() {
+                fake.reader_put(&format!("{ROOT}/Series/{name}"), bytes);
+            }
+        }
+        let back = Instant::now();
+        let r = loop {
+            let r = delete().await;
+            if r.status == 204 || back.elapsed() > Duration::from_secs(30) {
+                break r;
+            }
+            assert_eq!(known.left(&server), [true; 3], "{what}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(r.status, 204, "{what}: {}", r.text());
+        assert_eq!(known.left(&server), [false; 3], "{what}");
+        assert!(cloud(&fake, "Series/Vol 1.cbz").is_none(), "{what}");
+        server.stop().await;
+    };
+    let [a, b, c] = cases.map(one);
+    tokio::join!(a, b, c);
+}
+
+/// A connected folder cannot take a series whole that is a disk of its own. Mokuro Reader
+/// then deletes what is in it one by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_series_folder_that_is_a_disk_is_refused_not_failed() {
+    use bunko_remote::{BErr, fake::FakeOp};
+    let fake = fake_library(FakeBackend::folder_like());
+    let server = Server::start(&fake, no_lease).await;
+    eventually("Bunko's cover", Duration::from_secs(30), || {
+        cloud(&fake, "Series/Vol 1.webp").is_some()
+    })
+    .await;
+    server.idle().await;
+    let known = Known::note(&server);
+    fake.fail_next(FakeOp::Trash, BErr::Unsupported);
+    let r = server
+        .dav("DELETE", "/mokuro-reader/Series/", &[], None)
+        .await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert!(r.text().contains("one by one"), "{}", r.text());
+    assert!(cloud(&fake, "Series/Vol 1.cbz").is_some());
+    assert_eq!(known.left(&server), [true; 3]);
+    let path = "/mokuro-reader/Series/Vol%201.cbz";
+    let r = server.dav("DELETE", path, &[], None).await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert_eq!(known.left(&server), [false; 3]);
+    server.stop().await;
+}
+
+/// What the feed brings shows at once, and no clean-up waits long.
+fn quick_feed(c: &mut bunko_remote::RemoteStoreConfig) {
+    no_lease(c);
+    c.quiet = Duration::from_millis(200);
+    c.poll_active = Duration::from_millis(100);
+    c.poll_idle = Duration::from_millis(100);
+}
+
+/// A server that has seen `Series/Vol 1`, or all of `Series`, go from the storage by itself.
+async fn went_by_itself(mk: fn() -> FakeBackend, rel: &str) -> (Server, Known) {
+    let fake = fake_library(mk());
+    let server = Server::start(&fake, quick_feed).await;
+    eventually("Bunko's cover", Duration::from_secs(30), || {
+        cloud(&fake, "Series/Vol 1.webp").is_some()
+    })
+    .await;
+    server.idle().await;
+    let known = Known::note(&server);
+    fake.reader_delete(&format!("{ROOT}/{rel}"));
+    let root = server.services.core.layout.library();
+    eventually("the feed", Duration::from_secs(30), || {
+        !bunko_store::fs::exists(root.join(rel))
+    })
+    .await;
+    (server, known)
+}
+
+/// A folder or a server that lists a volume no more: its disk can be away. Whoever deletes it
+/// gets an error, and everything about it stays for when it is there again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_leaves_a_path_storage_keeps_its_records() {
+    for (name, mk) in every_kind().into_iter().skip(3) {
+        for rel in ["Series/Vol 1.cbz", "Series"] {
+            let (server, known) = went_by_itself(mk, rel).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(known.left(&server), [true; 3], "{name}: {rel}");
+            let path = "/mokuro-reader/Series/Vol%201.cbz";
+            let r = server.dav("DELETE", path, &[], None).await;
+            assert_eq!(r.status, 503, "{name}: {rel}: {}", r.text());
+            assert_eq!(known.left(&server), [true; 3], "{name}: {rel}");
+            server.stop().await;
+        }
+    }
+}
+
+/// Whoever sends another file in place of a volume that such a storage does not list now does
+/// not become its uploader, nor the owner of its series when the upload makes the folder: only
+/// the first uploader or an admin deletes it, before the first file is back and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_sent_in_place_of_an_unlisted_volume_stays_its_uploaders() {
+    let series = "/mokuro-reader/Series";
+    let volume = |n: u8| format!("{series}/Vol%20{n}.cbz");
+    // What is away: one volume; the series; what is in it, with an empty folder left.
+    for (away, by) in [
+        ("Vol 2.cbz", "alice"),
+        ("Vol 2.cbz", "boss"),
+        ("", "alice"),
+        ("*", "alice"),
+    ] {
+        let what = format!("{away:?}, {by}");
+        let fake = fake_library(FakeBackend::folder_like());
+        let server = Server::start(&fake, quick_feed).await;
+        let db = &server.services.db;
+        for user in ["alice", "bob"] {
+            db.create_user(user, "pass1234", Role::Uploader, UserStatus::Active, "")
+                .unwrap();
+        }
+        eventually(
+            "who owns the series is settled",
+            Duration::from_secs(30),
+            || !db.series_folder_adoption_pending().unwrap(),
+        )
+        .await;
+        let ask = async |user: &str, method: &str, path: &str, body: Option<Vec<u8>>| {
+            let r = server.dav_as(user, method, path, &[], body).await;
+            (r.status, r.text())
+        };
+        let (first, second) = (cbz(2, 7), cbz(3, 8));
+        for n in [2, 3] {
+            let r = ask("alice", "PUT", &volume(n), Some(first.clone())).await;
+            assert_eq!(r.0, 201, "{what}: {}", r.1);
+        }
+        server.idle().await;
+        let root = server.services.core.layout.library().join("Series");
+        let there = |name: &str| bunko_store::fs::exists(root.join(name));
+        match away {
+            "*" => {
+                for e in bunko_store::fs::read_dir(&root).unwrap() {
+                    let name = e.unwrap().file_name().into_string().unwrap();
+                    if cloud(&fake, &format!("Series/{name}")).is_some() {
+                        fake.reader_delete(&format!("{ROOT}/Series/{name}"));
+                    }
+                }
+            }
+            "" => fake.reader_delete(&format!("{ROOT}/Series")),
+            file => fake.reader_delete(&format!("{ROOT}/Series/{file}")),
+        }
+        eventually("the feed", Duration::from_secs(30), || {
+            !there("Vol 2.cbz") && there("Vol 3.cbz") == (away == "Vol 2.cbz")
+        })
+        .await;
+        assert_eq!(bunko_store::fs::exists(&root), !away.is_empty(), "{what}");
+
+        let r = ask("bob", "PUT", &volume(2), Some(second)).await;
+        assert_eq!(r.0, 201, "{what}: {}", r.1);
+        let uploads = |user: &str| db.volume_uploads_by(user).unwrap();
+        let refused = async |when: &str| {
+            assert_eq!(db.series_folder_owner("Series").unwrap(), None, "{what}");
+            assert_eq!(
+                uploads("alice"),
+                ["Series/Vol 2.cbz", "Series/Vol 3.cbz"],
+                "{what}, {when}"
+            );
+            assert!(uploads("bob").is_empty(), "{what}, {when}");
+            for path in [&volume(2), &volume(3), series] {
+                let r = ask("bob", "DELETE", path, None).await;
+                assert_eq!(r.0, 403, "{what}, {when}, {path}: {}", r.1);
+            }
+        };
+        refused("meanwhile").await;
+
+        server.idle().await;
+        for n in [2, 3] {
+            fake.reader_put(&format!("{ROOT}/Series/Vol {n}.cbz"), &first);
+        }
+        eventually("the first files", Duration::from_secs(30), || {
+            ["Vol 2.cbz", "Vol 3.cbz"].into_iter().all(|name| {
+                bunko_store::fs::metadata(root.join(name))
+                    .is_ok_and(|m| m.len() == first.len() as u64)
+            })
+        })
+        .await;
+        refused("back").await;
+        let r = ask(by, "DELETE", &volume(2), None).await;
+        assert_eq!(r.0, 204, "{what}: {}", r.1);
+        assert_eq!(uploads("alice"), ["Series/Vol 3.cbz"], "{what}");
+        server.stop().await;
+    }
+}
+
+/// On such a storage too a new series is its maker's, and stays so when it went from the
+/// storage by itself and is uploaded again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_series_uploaded_again_is_still_its_makers() {
+    let fake = fake_library(FakeBackend::folder_like());
+    let server = Server::start(&fake, quick_feed).await;
+    let db = &server.services.db;
+    for user in ["alice", "bob"] {
+        db.create_user(user, "pass1234", Role::Uploader, UserStatus::Active, "")
+            .unwrap();
+    }
+    eventually(
+        "who owns the series is settled",
+        Duration::from_secs(30),
+        || !db.series_folder_adoption_pending().unwrap(),
+    )
+    .await;
+    let (series, v) = ("/mokuro-reader/Mine", "/mokuro-reader/Mine/Vol%201.cbz");
+    let owner = || db.series_folder_owner("Mine").unwrap();
+    let r = server.dav_as("alice", "MKCOL", series, &[], None).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let put = async |user: &str| {
+        let r = server.dav_as(user, "PUT", v, &[], Some(cbz(2, 7))).await;
+        r.status
+    };
+    assert_eq!(put("alice").await, 201);
+    assert_eq!(owner().as_deref(), Some("alice"));
+    server.idle().await;
+    fake.reader_delete(&format!("{ROOT}/Mine"));
+    let root = server.services.core.layout.library().join("Mine");
+    eventually("the feed", Duration::from_secs(30), || {
+        !bunko_store::fs::exists(&root)
+    })
+    .await;
+    assert_eq!(put("bob").await, 403);
+    assert_eq!(put("alice").await, 201);
+    assert_eq!(owner().as_deref(), Some("alice"));
+    server.stop().await;
+}
+
+/// Where a file has an id of its own, the storage says that somebody deleted it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_deleted_in_a_cloud_is_forgotten() {
+    for (name, mk) in every_kind().into_iter().take(3) {
+        for rel in ["Series/Vol 1.cbz", "Series"] {
+            let (server, known) = went_by_itself(mk, rel).await;
+            eventually("it is forgotten", Duration::from_secs(30), || {
+                known.left(&server) == [false; 3]
+            })
+            .await;
+            let path = "/mokuro-reader/Series/Vol%201.cbz";
+            let r = server.dav("DELETE", path, &[], None).await;
+            assert_eq!(r.status, 404, "{name}: {rel}: {}", r.text());
+            server.stop().await;
+        }
+    }
+}
+
+/// A second file of the same name is still the volume: only the DELETE that takes the last
+/// one says that it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_that_is_there_twice_is_gone_when_both_are() {
+    for (name, fake) in [
+        ("drive_like", FakeBackend::drive_like()),
+        ("mega_like", FakeBackend::mega_like()),
+    ] {
+        let fake = fake_library(fake);
+        let series = fake.node_at(&format!("{ROOT}/Series")).unwrap().pid;
+        fake.reader_put_in(&series, "Vol 1.cbz", &cbz(2, 9));
+        let server = Server::start(&fake, |c| {
+            no_lease(c);
+            // Bunko does not clear the second one away by itself meanwhile.
+            c.quiet = Duration::from_secs(3600);
+        })
+        .await;
+        eventually("Bunko's cover", Duration::from_secs(30), || {
+            cloud(&fake, "Series/Vol 1.webp").is_some()
+        })
+        .await;
+        server.idle().await;
+        assert_eq!(copies(&fake, "Series", "Vol 1.cbz").await, 2, "{name}");
+        let known = Known::note(&server);
+        let delete = || server.dav("DELETE", "/mokuro-reader/Series/Vol%201.cbz", &[], None);
+        let r = delete().await;
+        assert_eq!(r.status, 412, "{name}: {}", r.text());
+        assert_eq!(copies(&fake, "Series", "Vol 1.cbz").await, 1, "{name}");
+        assert_eq!(known.left(&server), [true; 3], "{name}");
+        let r = delete().await;
+        assert_eq!(r.status, 204, "{name}: {}", r.text());
+        assert_eq!(copies(&fake, "Series", "Vol 1.cbz").await, 0, "{name}");
+        assert_eq!(known.left(&server), [false; 3], "{name}");
+        server.stop().await;
+    }
 }
 
 /// A reader renames a volume over the bridge, the archive alone, after Bunko made its

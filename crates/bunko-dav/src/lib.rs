@@ -48,10 +48,11 @@ pub use analytics::{
 pub use bunko_core::reader_tree::Caller;
 pub use cache::{CacheConfig, PropfindCache};
 pub use hooks::{AuditEvent, DavHooks, HookGuard, NoHooks, PutFollowUp};
-pub use path_case::{LibraryPathCanonicalizer, PathCase, fold_name};
+pub use path_case::{LibraryPathCanonicalizer, PathCase, fold_name, one_form};
 pub use paths::{destination_path, is_clean_path};
 pub use personal::{EDITS_DIR, MAX_LAYER_BYTES, PersonalOverlays};
 pub use resource::strong_file_etag;
+pub use sidecars::left_versions;
 pub use upload::{DamageMemory, DigestAlgo, parse_content_digest};
 pub use write_locks::{AccountWriteGuard, AccountWriteLocks, PathWriteLocks, WriteLockGuard};
 
@@ -122,9 +123,9 @@ pub struct DavContext {
     /// lands in between makes the path that archive's shared primary.
     pub personal_only: bool,
     /// Auth admitted this write by a series owner rule (0.8), decided from a folder
-    /// listing and the database: asked again just before the write lands (a PUT's
-    /// publish, a DELETE's removal), so an archive that arrived meanwhile and governs
-    /// the path now refuses it.
+    /// listing and the database: asked again under its write locks, just before the write
+    /// lands (a PUT's publish, a DELETE's removal), so an archive that arrived meanwhile
+    /// and governs the path now refuses it.
     pub ownership_recheck: Option<OwnershipRecheck>,
     /// `MOKURO_NGINX_ACCEL=1`: answer library GET/HEAD with `X-Accel-Redirect` (§8.10).
     pub nginx_accel: bool,

@@ -1,5 +1,6 @@
 //! The [`LibraryStore`] trait and the values it trades in (spec §3.3).
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -207,6 +208,13 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn remove_file(&self, p: &Path) -> io::Result<()>;
     fn remove_dir(&self, p: &Path) -> io::Result<()>;
     fn remove_dir_all(&self, p: &Path) -> io::Result<()>;
+    /// [`Self::remove_dir_all`] of a folder in which the caller found these `archives`. A
+    /// remote store whose files have no ids of their own removes nothing, and says that it is
+    /// unavailable, when the storage does not list one of them any more: that one can be away
+    /// instead of deleted. Default: they are not looked at.
+    fn remove_dir_with(&self, p: &Path, _archives: &[PathBuf]) -> io::Result<()> {
+        self.remove_dir_all(p)
+    }
     fn create_dir(&self, p: &Path) -> io::Result<()>;
     fn create_dir_all(&self, p: &Path) -> io::Result<()>;
 
@@ -258,6 +266,12 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn still_there(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
+    /// Does the storage have one of `paths` at this moment, a file or a folder, in any spelling
+    /// of its name and whatever is listed? Asked before a client hears that they are gone.
+    /// `Err`: it does not say. Default: no (a local store lists what is there).
+    fn has_any(&self, _paths: &[PathBuf]) -> io::Result<bool> {
+        Ok(false)
+    }
     /// Is there room to take in a `len`-byte write at `p` now (a remote store's
     /// free-space floor)? `Err` is the error its publish would fail with (507), so a
     /// client that states its length hears it before it sends the body. Default: yes.
@@ -286,6 +300,17 @@ pub trait LibraryStore: Send + Sync + 'static {
     /// last such note (0.8 design §5.3). Called on request paths, so it must stay
     /// cheap (no locks). Default: ignored (a local store has a filesystem watcher).
     fn note_activity(&self, _why: Activity) {}
+    /// Somebody asks for something that is not listed, and it can be there by now: a remote
+    /// store looks for changes soon instead of at its next poll. Default: nothing (a local
+    /// store lists what is there).
+    fn look_again(&self) {}
+    /// What was moved in the storage itself, while Bunko's records of it have not followed yet:
+    /// by its former name, under which they still are and are not left over, the one it has now.
+    /// Who is told of such changes sees them in their order: what is told later still has its
+    /// former name then. Default: none.
+    fn moving(&self) -> HashMap<PathBuf, PathBuf> {
+        HashMap::new()
+    }
 }
 
 /// What makes a library active for the poll cadence (0.8 design §5.3).

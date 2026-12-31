@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -14,9 +14,11 @@ use bunko_remote::fake::{FakeBackend, FakeOp};
 #[cfg(target_os = "linux")]
 use bunko_remote::folder::{FolderBackend, FolderConfig};
 use bunko_remote::index::Index;
+use bunko_remote::status::LeaseEvent;
 use bunko_remote::webdav::{WebDavBackend, WebDavConfig};
 use bunko_remote::{
-    Backend, CaseMergePolicy, MergeChoice, MergeRecord, RemoteStore, RemoteStoreConfig,
+    Backend, CaseMergePolicy, ChangeItem, EngineState, MergeChoice, MergeRecord, RemoteStore,
+    RemoteStoreConfig,
 };
 use bunko_store::{Durability, LibraryStore, Mode, MountGuard, Origin, WriteIntent, fs};
 use parking_lot::Mutex;
@@ -123,6 +125,12 @@ struct DavState {
     redirects: bool,
     /// A path that goes on after a file is no address: 405 to a PROPFIND (SFTPGo).
     ends_at_files: bool,
+    /// The server's own disk goes with the next DELETE it answers.
+    goes_after_delete: bool,
+    /// The answer to a PUT in this folder waits as long as this names it.
+    slow_in: Option<Vec<u8>>,
+    /// One waits.
+    waits: bool,
     /// The paths of every DELETE.
     deletes: Vec<Vec<u8>>,
     /// The paths of every MOVE the server did.
@@ -224,12 +232,17 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
             st.tree.insert(p, None);
             (201, vec![])
         }
-        "DELETE" if !st.tree.contains_key(&p) => (404, vec![]),
         "DELETE" => {
             st.deletes.push(p.clone());
+            if !st.tree.contains_key(&p) {
+                return (404, vec![]);
+            }
             let stays = stays_behind(st, &p);
             st.tree
                 .retain(|k, _| *k != p && !k.starts_with(&below(&p)) || stays.contains(k));
+            if st.goes_after_delete {
+                st.tree.clear();
+            }
             (if stays.is_empty() { 204 } else { 207 }, vec![])
         }
         "MOVE" if !st.tree.contains_key(&p) => (404, vec![]),
@@ -306,6 +319,14 @@ fn dav_answer(st: &mut DavState, req: &axum::http::request::Parts, body: &[u8]) 
     }
 }
 
+/// Does the server make the PUT of `path` wait?
+fn waits_in(st: &mut DavState, path: &str) -> bool {
+    let slow = st.slow_in.as_ref();
+    let waits = slow.is_some_and(|dir| decode(path).starts_with(dir));
+    st.waits |= waits;
+    waits
+}
+
 impl Dav {
     fn start() -> Dav {
         let state = Arc::new(Mutex::new(DavState {
@@ -323,6 +344,9 @@ impl Dav {
             async move {
                 let (parts, body) = req.into_parts();
                 let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                while parts.method == "PUT" && waits_in(&mut st.lock(), parts.uri.path()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 let (status, out) = dav_answer(&mut st.lock(), &parts, &body);
                 Response::builder()
                     .status(status)
@@ -466,18 +490,32 @@ struct Lib<B: Backend + 'static> {
 
 impl<B: Backend + 'static> Lib<B> {
     fn open(backend: Arc<B>, tmp: &TempDir) -> Lib<B> {
+        let t = Self::opened(backend, tmp, false);
+        t.store.set_lease_gate(Arc::new(|| true));
+        t
+    }
+
+    /// As in a server: the library is this Bunko's once its marker is in it.
+    fn leased(backend: Arc<B>, tmp: &TempDir) -> Lib<B> {
+        let t = Self::opened(backend, tmp, true).steady();
+        wait_until("the lease", || {
+            t.store.lease().map(|l| l.event()) == Some(LeaseEvent::Acquired)
+        });
+        t
+    }
+
+    fn opened(backend: Arc<B>, tmp: &TempDir, lease: bool) -> Lib<B> {
         let root = tmp.path().join("cloud/s/library");
         let mut cfg = RemoteStoreConfig::new(&root, tmp.path().join("cloud/s"), FOLDER);
         cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
-        cfg.lease = false;
+        cfg.lease = lease;
         cfg.retry_base = Duration::from_millis(20);
         cfg.mount_id = 11;
         cfg.quiet = Duration::from_millis(200);
         cfg.merge_interval = Duration::from_millis(50);
         let store = RemoteStore::open_shared(cfg, backend).unwrap();
-        store.set_lease_gate(Arc::new(|| true));
         Lib {
             _mount: bunko_store::mount(store.clone() as Arc<dyn LibraryStore>),
             store,
@@ -494,6 +532,23 @@ impl<B: Backend + 'static> Lib<B> {
         );
         wait_until("adoption", || self.store.adopted());
         self
+    }
+
+    /// The feed stops with what it has just seen, until the guard goes: what changes in
+    /// the storage meanwhile is not in the index. (Its first look goes on while the store
+    /// is steady already.)
+    fn hold_feed(&self) -> HeldFeed<'_, B> {
+        let (seen, looked) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (seen, wait) = (Mutex::new(seen), Mutex::new(wait));
+        let hook = move |_: &[ChangeItem]| {
+            let _ = seen.lock().send(());
+            let _ = wait.lock().recv_timeout(WAIT);
+        };
+        self.store.feed().set_page_hook(Some(Arc::new(hook)));
+        self.store.feed().poll_now();
+        looked.recv_timeout(WAIT).expect("the feed looks");
+        HeldFeed(self, go)
     }
 
     fn abs(&self, rel: &str) -> PathBuf {
@@ -526,6 +581,15 @@ impl<B: Backend + 'static> Lib<B> {
             "{:?}",
             self.store.outbox()
         );
+    }
+}
+
+/// See [`Lib::hold_feed`]. Its end ends the wait, for every later look too.
+struct HeldFeed<'a, B: Backend + 'static>(&'a Lib<B>, #[allow(dead_code)] mpsc::Sender<()>);
+
+impl<B: Backend + 'static> Drop for HeldFeed<'_, B> {
+    fn drop(&mut self) {
+        self.0.store.feed().set_page_hook(None);
     }
 }
 
@@ -737,6 +801,7 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
         dav.put(&[b"Saga"], b"extras", b"a file");
         let tmp = TempDir::new().unwrap();
         let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        let held = t.hold_feed();
         dav.make(&[b"Saga"], b"extras");
         dav.put(&[b"Saga", b"extras"], b"Vol 9.cbz", b"nine");
         dav.state.lock().deletes.clear(); // the probe's
@@ -745,6 +810,7 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_deleted() {
             false => fs::remove_file(t.abs("Saga/extras")),
         }
         .unwrap_err();
+        drop(held);
         match series {
             true => assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{e}"),
             false => assert!(bunko_store::is_conflict(&e), "{e}"),
@@ -777,9 +843,11 @@ fn a_webdav_file_in_the_place_of_a_folder_is_never_deleted() {
         dav.make(&[b"Saga"], b"extras");
         let tmp = TempDir::new().unwrap();
         let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        let held = t.hold_feed();
         dav.put(&[b"Saga"], b"extras", b"a file");
         dav.state.lock().deletes.clear(); // the probe's
         let e = fs::remove_dir_all(t.abs(dir)).unwrap_err();
+        drop(held);
         assert_eq!(
             e.kind(),
             std::io::ErrorKind::DirectoryNotEmpty,
@@ -801,9 +869,13 @@ fn a_file_in_the_place_of_a_folder_in_a_library_folder_is_never_deleted() {
         disk.make(&[], b"Saga");
         disk.make(&[b"Saga"], b"extras");
         let t = disk.open(&tmp).steady();
+        // Bunko still shows the folder: once it shows the file, a delete takes that.
+        let held = t.hold_feed();
         std::fs::remove_dir(disk.at(&[b"Saga"], b"extras")).unwrap();
         disk.put(&[b"Saga"], b"extras", b"a file");
+        assert!(fs::is_dir(t.abs("Saga/extras")), "{dir}");
         let e = fs::remove_dir_all(t.abs(dir)).unwrap_err();
+        drop(held);
         assert_eq!(
             e.kind(),
             std::io::ErrorKind::DirectoryNotEmpty,
@@ -889,10 +961,12 @@ fn a_webdav_folder_in_the_place_of_a_file_is_never_renamed() {
         let tmp = TempDir::new().unwrap();
         let backend = Arc::new(dav.connect(&tmp));
         let t = Lib::open(backend.clone(), &tmp).steady();
+        let held = t.hold_feed();
         dav.make(&[b"Saga"], b"extras");
         dav.put(&[b"Saga", b"extras"], b"Vol 9.cbz", b"nine");
         let (from, to) = (t.abs("Saga/extras"), t.abs("Saga/more"));
         let e = fs::rename(&from, &to).unwrap_err();
+        drop(held);
         assert!(bunko_store::is_conflict(&e), "{e}");
         if slash {
             // The driver by itself: what a look before it cannot rule out.
@@ -992,10 +1066,13 @@ fn a_webdav_folder_that_only_its_parent_shows_is_never_deleted() {
     for series in [&b"Saga"[..], b"Bare"] {
         assert_eq!(dav.list(&[series, b"a+b"]).len(), 1);
     }
-    // One that is gone from its parent too is no reason to refuse.
+    // One that is gone from its parent too was not deleted by this; the feed drops it.
+    let held = t.hold_feed();
     dav.state.lock().tree.remove(&dav_path(&[], b"Gone"));
-    fs::remove_dir_all(t.abs("Gone")).unwrap();
-    assert!(!fs::exists(t.abs("Gone")));
+    let e = fs::remove_dir_all(t.abs("Gone")).unwrap_err();
+    drop(held);
+    assert!(bunko_store::is_unavailable(&e), "{e}");
+    wait_until("the feed", || !fs::exists(t.abs("Gone")));
 }
 
 /// A name that is nearly as long as a disk allows is written and replaced like any other:
@@ -1084,10 +1161,12 @@ fn a_rename_onto_an_unlisted_folder_is_refused_as_a_taken_name() {
         dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
         let tmp = TempDir::new().unwrap();
         let t = Lib::open(Arc::new(dav.connect(&tmp)), &tmp).steady();
+        let held = t.hold_feed();
         dav.make(&[b"Saga"], b"Vol 2.cbz");
         dav.put(&[b"Saga", b"Vol 2.cbz"], b"Vol 9.cbz", b"nine");
         let (from, to) = (t.abs("Saga/Vol 1.cbz"), t.abs("Saga/Vol 2.cbz"));
         let e = fs::rename(&from, &to).unwrap_err();
+        drop(held);
         assert!(bunko_store::is_conflict(&e), "{redirects}: {e}");
         assert_eq!(fs::read(&from).unwrap(), b"one", "{redirects}");
         assert_eq!(dav.list(&[b"Saga"]).len(), 2, "{redirects}");
@@ -1228,6 +1307,175 @@ fn a_webdav_folder_the_server_moves_or_deletes_in_part_is_not_done() {
     });
     assert_eq!(fs::read(t.abs("Other/Vol 2.cbz")).unwrap(), b"two");
     t.idle();
+}
+
+/// A delete that could not reach the storage is an error. The library may list the files no
+/// more then; once they are back, the next try takes them, with hours to go to the next poll.
+#[test]
+fn a_delete_that_does_not_reach_a_webdav_server_is_an_error() {
+    let all = |rel: &str| rel == "Saga";
+    let one = |away: &str, rel: &str| {
+        let what = format!("{away}: {rel}");
+        let dav = Dav::start();
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::leased(Arc::new(dav.connect(&tmp)), &tmp);
+        t.put("Saga/own.cbz", b"own").unwrap();
+        // The look that a start ends with is over: one that is running now could find a part
+        // of the tree gone. The first round can leave one more to come, the second does not.
+        for name in ["one.txt", "two.txt"] {
+            dav.put(&[], name.as_bytes(), b"a look");
+            t.store.feed().poll_now();
+            wait_until("a look", || fs::exists(t.abs(name)));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let remove = || match all(rel) {
+            true => fs::remove_dir_all(t.abs(rel)),
+            false => fs::remove_file(t.abs(rel)),
+        };
+        let tree = dav.state.lock().tree.clone();
+        {
+            let mut st = dav.state.lock();
+            st.tree.clear();
+            if away == "series" {
+                st.tree = tree.clone();
+                st.tree
+                    .retain(|k, _| !k.starts_with(&dav_path(&[b"Saga"], b"")));
+            } else if away != "nothing" {
+                st.tree.insert(b"dav".to_vec(), None);
+                st.tree.insert(DAV_ROOT.into(), None);
+            }
+            if away == "stray" {
+                st.tree
+                    .insert(dav_path(&[], b"notes.txt"), Some(b"mine".to_vec()));
+            }
+        }
+        let e = remove().expect_err(&what);
+        assert!(bunko_store::is_unavailable(&e), "{what}: {e}");
+        let gone = [DAV_ROOT, "/", rel].concat().into_bytes();
+        assert!(!dav.state.lock().deletes.contains(&gone), "{what}");
+        // The feed looks again soon. It leaves out what it does not find, but nothing when
+        // the library folder itself is not there.
+        if away == "nothing" {
+            wait_until("the look", || {
+                matches!(t.store.engine_state(), EngineState::Suspect { .. })
+            });
+            assert!(fs::exists(t.abs(rel)), "{what}");
+        } else {
+            wait_until("the look", || !fs::exists(t.abs("Saga/Vol 1.cbz")));
+        }
+        dav.state.lock().tree = tree;
+        wait_until("the next try", || remove().is_ok());
+        let left = dav.state.lock().tree.keys().cloned().collect::<Vec<_>>();
+        assert!(!left.contains(&gone), "{what}");
+        assert!(!fs::exists(t.abs(rel)), "{what}");
+    };
+    // All at once: the feed rests between two looks.
+    std::thread::scope(|s| {
+        for away in ["nothing", "empty", "stray", "series"] {
+            for rel in ["Saga/Vol 1.cbz", "Saga/own.cbz", "Saga"] {
+                s.spawn(move || one(away, rel));
+            }
+        }
+    });
+}
+
+/// The same for a delete that waits for an upload of Bunko's own.
+#[test]
+fn a_waiting_delete_that_does_not_reach_a_webdav_server_is_an_error() {
+    for rel in ["Saga", "Saga/Vol 1.cbz"] {
+        let dav = Dav::start();
+        for series in [b"Saga", b"More"] {
+            dav.make(&[], series);
+            dav.put(&[series], b"Vol 1.cbz", b"one");
+        }
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::leased(Arc::new(dav.connect(&tmp)), &tmp);
+        t.idle();
+        dav.state.lock().slow_in = Some(dav_path(&[], b"Saga"));
+        let (state, store, abs) = (dav.state.clone(), Arc::downgrade(&t.store), t.abs(rel));
+        t.store.set_failpoint(Some(Arc::new(move |at: &str| {
+            // The delete has found the upload on its way, and waits for it from here on.
+            if at == "settle" && state.lock().slow_in.is_some() {
+                {
+                    let mut st = state.lock();
+                    st.tree.clear();
+                    st.tree.insert(b"dav".to_vec(), None);
+                    st.tree.insert(DAV_ROOT.into(), None);
+                }
+                wait_until("the feed to drop it", || {
+                    store.upgrade().unwrap().feed().poll_now();
+                    std::thread::sleep(Duration::from_millis(100));
+                    !fs::exists(&abs)
+                });
+                state.lock().slow_in = None;
+            }
+            false
+        })));
+        // For the series its cover, for the volume a new version of it.
+        let (to, mode) = match rel {
+            "Saga" => ("Saga/Vol 1.webp", Mode::CreateNew),
+            _ => (rel, Mode::Replace { base: None }),
+        };
+        let src = tmp.path().join("bytes");
+        std::fs::write(&src, b"by Bunko").unwrap();
+        let own = WriteIntent::new(mode, Origin::Compiler, Durability::Deferred);
+        fs::publish(&src, t.abs(to), &own).unwrap();
+        wait_until("the upload", || dav.state.lock().waits);
+        let r = match rel {
+            "Saga" => fs::remove_dir_all(t.abs(rel)),
+            _ => fs::remove_file(t.abs(rel)),
+        };
+        assert!(dav.state.lock().slow_in.is_none(), "{rel}: it did not wait");
+        t.store.set_failpoint(None);
+        let e = r.expect_err(rel);
+        assert!(bunko_store::is_unavailable(&e), "{rel}: {e}");
+        let gone = [DAV_ROOT, "/", rel].concat().into_bytes();
+        assert!(!dav.state.lock().deletes.contains(&gone), "{rel}");
+    }
+}
+
+/// The server took a part, and does not say what became of the rest.
+#[test]
+fn a_webdav_folder_delete_that_breaks_off_is_not_done() {
+    let dav = Dav::start();
+    dav.make(&[], b"Saga");
+    dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+    dav.put(&[b"Saga"], b"Vol 2.cbz", b"two");
+    let tmp = TempDir::new().unwrap();
+    let t = Lib::leased(Arc::new(dav.connect(&tmp)), &tmp);
+    {
+        let mut st = dav.state.lock();
+        st.stuck.insert(dav_path(&[b"Saga"], b"Vol 2.cbz"));
+        st.goes_after_delete = true;
+    }
+    let e = fs::remove_dir_all(t.abs("Saga")).unwrap_err();
+    assert!(bunko_store::is_unavailable(&e), "{e}");
+    assert!(fs::exists(t.abs("Saga/Vol 2.cbz")));
+}
+
+/// Another program deleted it a moment ago. A server whose disk is away answers the same, so
+/// that is an error, and the library shows it no more after the next look.
+#[test]
+fn what_is_gone_from_a_webdav_server_already_is_an_error_once() {
+    for rel in ["Saga/Vol 1.cbz", "Saga/own.cbz", "Saga"] {
+        let dav = Dav::start();
+        dav.make(&[], b"Saga");
+        dav.put(&[b"Saga"], b"Vol 1.cbz", b"one");
+        let tmp = TempDir::new().unwrap();
+        let t = Lib::leased(Arc::new(dav.connect(&tmp)), &tmp);
+        t.put("Saga/own.cbz", b"own").unwrap();
+        let gone = [DAV_ROOT, "/", rel].concat().into_bytes();
+        dav.state.lock().tree.retain(|k, _| !k.starts_with(&gone));
+        let e = match rel {
+            "Saga" => fs::remove_dir_all(t.abs(rel)),
+            _ => fs::remove_file(t.abs(rel)),
+        }
+        .expect_err(rel);
+        assert!(bunko_store::is_unavailable(&e), "{rel}: {e}");
+        wait_until("the feed", || !fs::exists(t.abs(rel)));
+    }
 }
 
 /// The same when a folder is set aside after a merge: it stays, and one entry says why.

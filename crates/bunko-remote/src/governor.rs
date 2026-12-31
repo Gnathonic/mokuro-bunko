@@ -1392,6 +1392,10 @@ impl<B: Backend> Backend for Governed<B> {
         Ok(node.map(|n| self.shown(n)))
     }
 
+    async fn occupied(&self, pid: &str) -> Result<bool, BErr> {
+        self.gov.run(CallKind::Get, self.inner.occupied(pid)).await
+    }
+
     async fn read(
         &self,
         pid: &str,
@@ -1511,9 +1515,9 @@ impl<B: Backend> Backend for Governed<B> {
             .await
     }
 
-    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+    async fn trash_folder(&self, pid: &str, archives: &[Pid]) -> Result<(), BErr> {
         self.gov
-            .run(CallKind::Delete, self.inner.trash_folder(pid))
+            .run(CallKind::Delete, self.inner.trash_folder(pid, archives))
             .await
     }
 

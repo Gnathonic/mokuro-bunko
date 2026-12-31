@@ -42,7 +42,8 @@
 //! Permanent deletes go through one helper, `discard_node`, which re-stats the
 //! node and trashes anything that is not a proven own version (D16). Where the id is the
 //! path, a move or delete looks at it once more: something of the other kind, or the
-//! answer about another entry, is left alone.
+//! answer about another entry, is left alone. A person hears that something was deleted when
+//! the storage removed it; one that shows nothing there can be away.
 //!
 //! Retries back off exponentially with jitter (`Retry-After` honoured); attempts
 //! count only while the provider answers, the pause grows either way. While the storage is
@@ -72,6 +73,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use bunko_core::sidecar_names::cbz_stem;
 use bunko_store::{
     Durability, Mode, Origin, Published, Version, WatchEvent, conflict, unavailable,
     unavailable_for,
@@ -79,12 +81,14 @@ use bunko_store::{
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
-use crate::backend::{BErr, Backend, HashKind, OpCtx, Pid, RNode, UploadSource, UploadTarget};
+use crate::backend::{
+    BErr, Backend, HashKind, OpCtx, Pid, RNode, Unlisted, UploadSource, UploadTarget,
+};
 use crate::cache::{SMALL_MAX, now_ms};
 use crate::feed::EngineState;
 use crate::governor::{self, ApiClass};
 use crate::index::{IndexChange, ROOT_EID, RelPath};
-use crate::names::{answers_for, nfc};
+use crate::names::{answers_for, fold, nfc};
 use crate::state::{ConflictRow, LedgerRow};
 use crate::store::{Core, Ver, berr_to_io};
 use crate::write::deferred_under;
@@ -269,6 +273,10 @@ pub(crate) struct Op {
     /// Not persisted: the files ([`Core::files_under`]) the folder this op removes for good
     /// showed when that was asked for. Another one that is there by now stops the delete.
     pub shown: Option<Arc<HashMap<String, String>>>,
+    /// Not persisted: the archives ([`Core::archives_in`]) in the folder this op removes when
+    /// that was asked for, where the id is the path. One that the storage does not list by now
+    /// stops the delete.
+    pub archives: Vec<Pid>,
     /// Not persisted: this op removes or moves a folder, else a file. Where the id is the path, the
     /// other kind can have taken its place by the time it runs: that one is left alone.
     pub folder: bool,
@@ -312,6 +320,7 @@ impl Op {
             overwrites: 0,
             offline_tries: 0,
             shown: None,
+            archives: Vec::new(),
             folder: false,
             group: None,
             extra: None,
@@ -775,6 +784,7 @@ impl<B: Backend> Core<B> {
                         overwrites: 0,
                         offline_tries: 0,
                         shown: None,
+                        archives: Vec::new(),
                         folder: false,
                         group,
                         extra,
@@ -1499,11 +1509,12 @@ impl<B: Backend> Core<B> {
     /// content proof ([`StateDb::is_own_proven`](crate::state::StateDb::is_own_proven));
     /// anything else (a foreign file, a folder, a version a reader replaced since
     /// it was judged) goes to the provider trash, guarded by `if_cver` where the
-    /// provider has CAS. `folder`: it was asked for as one. `Ok(true)`: deleted permanently.
+    /// provider has CAS. `folder`: it was asked for as one, with the archives that must be in
+    /// it ([`Self::archives_below`]). `Ok(false)`: it was in the bin already.
     pub(crate) async fn discard_node(
         &self,
         pid: &str,
-        folder: bool,
+        folder: Option<&[Pid]>,
         permanent: bool,
         if_cver: Option<&str>,
     ) -> Result<bool, BErr> {
@@ -1526,15 +1537,15 @@ impl<B: Backend> Core<B> {
                         .backend
                         .trash(pid, cas.as_deref().or(if_cver))
                         .await
-                        .map(|_| false);
+                        .map(|_| true);
                 }
             }
         }
         match folder {
-            true => self.backend.trash_folder(pid).await,
-            false => self.backend.trash(pid, if_cver).await,
+            Some(archives) => self.backend.trash_folder(pid, archives).await,
+            None => self.backend.trash(pid, if_cver).await,
         }
-        .map(|_| false)
+        .map(|_| true)
     }
 
     /// `rel` (`pid`, a folder or not) is in the storage as the index shows it, so a move of
@@ -1562,6 +1573,60 @@ impl<B: Backend> Core<B> {
         };
         self.feed.poll_now();
         Err(gone)
+    }
+
+    /// Whether the storage has one of `rels` now, whatever the index shows: every folder on the
+    /// way there is listed afresh, once, and names are compared by their [`fold`]. Where the ids
+    /// are paths, and a listing says that it left something out, the path itself is asked for
+    /// too ([`Backend::occupied`]).
+    pub(crate) async fn has_any(&self, rels: &[RelPath]) -> Result<bool, BErr> {
+        let roots = self.index.lock().roots();
+        if roots.is_empty() {
+            return Err(BErr::NotFound);
+        }
+        // By folder: its entries (the folded name, whether it is a folder, its id), and
+        // whether that is all there is.
+        type Entries = Vec<(String, bool, Pid)>;
+        let mut listed: HashMap<Pid, (Entries, bool)> = HashMap::new();
+        for rel in rels {
+            let mut dirs = roots.clone();
+            let mut found = false;
+            for seg in rel.segments() {
+                let name = fold(seg);
+                found = false;
+                let mut below = Vec::new();
+                for dir in &dirs {
+                    if !listed.contains_key(dir) {
+                        let mut entries = Entries::new();
+                        let mut take = |n: RNode| {
+                            let name = fold(&String::from_utf8_lossy(&n.name_raw));
+                            entries.push((name, n.is_dir, n.pid));
+                        };
+                        let left_out = self.backend.contents(dir, &mut take).await?;
+                        let all = left_out == Unlisted::default();
+                        listed.insert(dir.clone(), (entries, all));
+                    }
+                    let (entries, all) = &listed[dir];
+                    let mut here = entries.iter().filter(|(n, ..)| *n == name).peekable();
+                    if here.peek().is_none() && !all && self.caps().path_ids {
+                        let above = if dir.is_empty() { "" } else { "/" };
+                        if self.backend.occupied(&format!("{dir}{above}{seg}")).await? {
+                            return Ok(true);
+                        }
+                    }
+                    found |= here.peek().is_some();
+                    below.extend(
+                        here.filter(|(_, is_dir, _)| *is_dir)
+                            .map(|(.., pid)| pid.clone()),
+                    );
+                }
+                dirs = below;
+            }
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether something would go with the folder `pid` that nobody was shown: the storage
@@ -2256,7 +2321,7 @@ impl<B: Backend> Core<B> {
         // An upgrade swap always trashes (D4); otherwise only a proven own version
         // is deleted permanently (D16, decided by `discard_node`).
         match self
-            .discard_node(&old.pid, false, op.origin != Origin::Upgrade, None)
+            .discard_node(&old.pid, None, op.origin != Origin::Upgrade, None)
             .await
         {
             Ok(_) => {
@@ -2568,13 +2633,19 @@ impl<B: Backend> Core<B> {
         };
         let node = self.index.lock().node(&pid);
         if op.state == OpState::Uploading {
+            // After a stop nobody waits any more who would forget what Bunko knows of it.
+            // Where a file has an id of its own, the feed finds it gone, and does that.
+            let by_feed = op.reconcile_only && !self.caps().path_ids && op.group.is_none();
             match self.backend.stat(&pid).await {
-                Ok(None) => return self.trashed(op, &pid, node, None).await.map(Some),
-                Ok(Some(n)) if n.trashed => {
-                    return self.trashed(op, &pid, node, None).await.map(Some);
+                Ok(n) if !by_feed && n.as_ref().is_none_or(|n| n.trashed) => {
+                    return match self.nothing_was_there(op).await {
+                        Ok(()) => self.trashed(op, &pid, node, None).await.map(Some),
+                        Err(e) => Ok(Some(self.not_deleted(op, e))),
+                    };
                 }
                 _ if op.reconcile_only => {
                     self.finish(op, OpState::Discarded);
+                    self.feed.poll_now();
                     return Ok(Some(Step::Done(Published::default())));
                 }
                 _ => {}
@@ -2596,6 +2667,11 @@ impl<B: Backend> Core<B> {
                 Err(e) => return Ok(self.on_error(op, e, None).await),
             },
         };
+        if kind.is_none()
+            && let Err(e) = self.nothing_was_there(op).await
+        {
+            return Ok(Some(self.not_deleted(op, e)));
+        }
         if self.caps().path_ids && kind.is_some_and(|folder| folder != op.folder) {
             return Ok(Some(self.leave_other(op, &op.dest.clone(), !op.folder)));
         }
@@ -2628,9 +2704,38 @@ impl<B: Backend> Core<B> {
             drop(window);
             return Ok(Some(self.leave_other(op, &op.dest.clone(), !op.folder)));
         }
+        // Last of all: nothing else stands between this look and the removal.
+        let mut archives = Vec::new();
+        if folder && self.caps().path_ids && op.group.is_none() {
+            match self.archives_below(&pid).await {
+                Ok(Some(listed)) if op.archives.iter().all(|a| listed.contains(a)) => {
+                    archives = listed;
+                }
+                Ok(_) => {
+                    let e = self.not_shown(&op.dest);
+                    return Ok(Some(self.not_deleted(op, e)));
+                }
+                Err(e) => {
+                    drop(window);
+                    return Ok(self.on_error(op, e, None).await);
+                }
+            }
+        }
+        self.fail_at("TRASHING")?;
+        let permanent = op.kind == OpKind::Delete;
         let r = self
-            .discard_node(&pid, folder, op.kind == OpKind::Delete, if_cver.as_deref())
+            .discard_node(
+                &pid,
+                folder.then_some(&*archives),
+                permanent,
+                if_cver.as_deref(),
+            )
             .await;
+        if matches!(r, Ok(false) | Err(BErr::NotFound))
+            && let Err(e) = self.nothing_was_there(op).await
+        {
+            return Ok(Some(self.not_deleted(op, e)));
+        }
         match r {
             Ok(_) | Err(BErr::NotFound) => {
                 self.fail_at("uploaded")?;
@@ -2644,6 +2749,96 @@ impl<B: Backend> Core<B> {
                 Ok(self.on_error(op, e, None).await)
             }
         }
+    }
+
+    /// Nothing was at `op`'s place to remove, or it is in the bin already. That is what Bunko
+    /// wants of its own clean-up, and no yes to a person: an empty folder where a disk was
+    /// shows nothing either. Where a file has an id of its own, the storage can say that it is
+    /// gone, as long as the library folder is there and not in the bin itself.
+    async fn nothing_was_there(&self, op: &Op) -> io::Result<()> {
+        if op.group.is_some()
+            || op.origin == Origin::Status
+            || op.reconcile_only
+            || op.durability != Durability::Sync
+        {
+            return Ok(());
+        }
+        let roots = match self.caps().path_ids {
+            true => Vec::new(),
+            false => self.index.lock().roots(),
+        };
+        let mut there = !roots.is_empty();
+        for root in &roots {
+            there &= match self.backend.stat(root).await {
+                Ok(n) => n.is_some_and(|n| !n.trashed),
+                Err(BErr::NotFound) => false,
+                Err(e @ BErr::Transient(_)) => return Err(unavailable(e.to_string())),
+                Err(e) => return Err(berr_to_io(e)),
+            };
+        }
+        match there {
+            true => Ok(()),
+            false => Err(self.not_shown(&op.dest)),
+        }
+    }
+
+    /// The archives that the index shows in the folder `pid` or below it.
+    pub(crate) fn archives_in(&self, pid: &str) -> Vec<Pid> {
+        let idx = self.index.lock();
+        let (mut dirs, mut all) = (vec![pid.to_string()], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for n in idx.nodes_under(&dir) {
+                if n.is_dir {
+                    dirs.push(n.pid);
+                } else if cbz_stem(&nfc(&n.name_raw)).is_some() {
+                    all.push(n.pid);
+                }
+            }
+        }
+        all
+    }
+
+    /// Ids that are paths: the archives that the index shows in the folder `pid` or below
+    /// it. `None`: the storage does not list one of them, so it can be another folder.
+    async fn archives_below(&self, pid: &str) -> Result<Option<Vec<Pid>>, BErr> {
+        let mut dirs = vec![pid.to_string()];
+        let mut all = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            let mut archives = HashSet::new();
+            for n in self.index.lock().nodes_under(&dir) {
+                if n.is_dir {
+                    dirs.push(n.pid);
+                } else if cbz_stem(&nfc(&n.name_raw)).is_some() {
+                    archives.insert(nfc(n.pid.as_bytes()));
+                    all.push(n.pid);
+                }
+            }
+            if archives.is_empty() {
+                continue;
+            }
+            let mut listed = |n: RNode| {
+                if !n.is_dir {
+                    archives.remove(&nfc(n.pid.as_bytes()));
+                }
+            };
+            match self.backend.contents(&dir, &mut listed).await {
+                Ok(_) if archives.is_empty() => {}
+                Ok(_) | Err(BErr::NotFound) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(all))
+    }
+
+    /// Why `rel` was not deleted; the feed looks again soon.
+    pub(crate) fn not_shown(&self, rel: &RelPath) -> io::Error {
+        self.feed.look_again();
+        unavailable(format!("{rel}: the storage does not show it now"))
+    }
+
+    fn not_deleted(&self, op: &mut Op, e: io::Error) -> Step {
+        self.finish(op, OpState::Discarded);
+        Step::Gave(e)
     }
 
     /// The delete or move `op` found something else (`folder`: a folder) at `rel` than it
@@ -2776,10 +2971,10 @@ impl<B: Backend> Core<B> {
         let Some(parent) = self.parent_pid_of(rel) else {
             return;
         };
-        match self.backend.find_named(&parent, last_name(rel)).await {
-            Ok((found, _)) if found.is_empty() => {}
-            Err(BErr::NotFound) => {}
-            _ => return,
+        // Without its folder nobody can say: the storage can be away.
+        let found = self.backend.find_named(&parent, last_name(rel)).await;
+        if !found.is_ok_and(|(found, _)| found.is_empty()) {
+            return;
         }
         for o in over {
             let op = self.ops.lock().remove(&o.id);

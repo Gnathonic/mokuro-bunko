@@ -425,6 +425,10 @@ impl Looks {
                 .as_ref()
                 .map(|f| (f.stamp, trouble(&f.check).is_some()));
             let file = again_unless(last, at, &path, |f| !unreadable(f));
+            // Its volume is not listed now, and keeps its entry.
+            if file.check == SidecarCheck::Gone {
+                continue;
+            }
             // The pass could not use it, but it can be used now.
             if file.check == SidecarCheck::Valid
                 && known.is_none_or(|(stamp, troubled)| !troubled && stamp != file.stamp)

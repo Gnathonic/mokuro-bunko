@@ -520,7 +520,8 @@ impl Server {
     }
 
     /// A cloud library on the in-memory `FakeBackend`, filled from the seed, after its
-    /// first sync, with the library services running.
+    /// first sync, with the library services running. No metadata pass comes: a listing
+    /// shows the seed's files and no `series.json`, however long the export takes.
     pub async fn cloud(seed: &Seed, tune: bunko_server::storage::testing::Tune) -> Server {
         Self::cloud_with(seed, tune, None).await
     }
@@ -550,7 +551,17 @@ impl Server {
         bunko_server::storage::testing::register_tuned(&base, fake.clone(), Some(tune));
         let mut config = base_config(&base);
         config.storage.library.backend = LibraryBackend::GDrive;
-        let opts = test_options();
+        let never = Duration::from_secs(24 * 3600);
+        let opts = ServeOptions {
+            library_policy: Some(bunko_library::DebouncePolicy {
+                debounce: never,
+                max_debounce: never,
+                startup_delay: never,
+                periodic_rescan: never,
+                ..Default::default()
+            }),
+            ..test_options()
+        };
         let services = Services::new(config, None, &opts).unwrap();
         add_users(&services, seed);
         let storage = services.storage.clone().expect("a cloud library");
