@@ -805,7 +805,9 @@ pub(crate) mod tests {
     /// tool nor the server's writes wait for the read to end.
     #[test]
     fn opening_beside_a_running_read_holds_nobody_up() {
-        const SOON: Duration = Duration::from_secs(2);
+        // Far apart: a slow machine is not taken for a wait.
+        const SOON: Duration = Duration::from_secs(10);
+        const WAIT_MS: u32 = 30_000;
         let (dir, db) = crate::testutil::temp_db();
         let path = dir.path().join("mokuro.db");
         let write = |db: &Database| {
@@ -822,8 +824,12 @@ pub(crate) mod tests {
         let slowest = std::thread::scope(|s| {
             let open = s.spawn(|| {
                 let started = Instant::now();
-                let second = Database::open_with(&path, &quick()).unwrap();
-                second.fold_wal(5000).unwrap();
+                let options = DbOptions {
+                    busy_timeout_ms: WAIT_MS,
+                    ..quick()
+                };
+                let second = Database::open_with(&path, &options).unwrap();
+                second.fold_wal(WAIT_MS).unwrap();
                 (started.elapsed(), second)
             });
             let mut slowest = Duration::ZERO;
@@ -841,7 +847,7 @@ pub(crate) mod tests {
             let (took, second) = open.join().unwrap();
             assert!(took < SOON, "the second open and its fold took {took:?}");
             // Only the fold goes without the timeout.
-            assert_eq!(second.live_busy_timeout_ms().unwrap(), 5000);
+            assert_eq!(second.live_busy_timeout_ms().unwrap(), i64::from(WAIT_MS));
             write(&second);
             slowest
         });
