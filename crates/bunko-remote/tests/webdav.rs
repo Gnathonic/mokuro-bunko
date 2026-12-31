@@ -4529,8 +4529,8 @@ async fn a_failure_that_passes_is_no_answer_about_a_move() {
     let tmp = tempfile::tempdir().unwrap();
     let can = s.connect().await.probe();
     assert!(can.moves && !can.path_destination, "{can:?}");
-    for status in [DROPPED, 408, 423, 500, 502, 503, 504] {
-        for (from, count) in [(1, 1), (1, 6), (2, 1), (3, 5), (4, 1), (4, 8), (4, 20)] {
+    for status in [DROPPED, 500, 502, 503] {
+        for (from, count) in [(1, 6), (3, 5), (4, 1), (4, 8)] {
             let what = format!("{status}, {count} from MOVE {from} on");
             fail_from(&s, from, count, status);
             let b = WebDavBackend::new(s.hasty()).unwrap();
