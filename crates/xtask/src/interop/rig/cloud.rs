@@ -17,6 +17,7 @@ use super::{Paths, Provider};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,8 @@ struct Rig<'a> {
     /// The server holding the lease.
     a: Option<Server>,
     vol1: Vec<u8>,
+    /// What the running step wants in the report, whatever its outcome.
+    notes: RefCell<Vec<String>>,
 }
 
 impl Rig<'_> {
@@ -406,7 +409,7 @@ fn run_on(
             ms: t.elapsed().as_millis() as u64,
             detail,
             capability: None,
-            notes: Vec::new(),
+            notes: rig.notes.take(),
         });
     }
 }
@@ -498,6 +501,7 @@ fn setup<'a>(
         cloud,
         a: None,
         vol1,
+        notes: RefCell::default(),
     };
     let mut a = rig.start_server("server-a")?;
     a.wait_storage("held", Duration::from_secs(120))
@@ -708,8 +712,8 @@ fn ocr_results(rig: &mut Rig) -> Result<Option<String>> {
 }
 
 /// A volume uploaded through Bunko, with its text, a correction and a cover, is deleted
-/// through Bunko: all of it leaves the cloud. A delete that is refused takes nothing: the
-/// report then says which files stayed.
+/// through Bunko: all of it leaves the cloud. When it is refused, the report says which
+/// files stayed.
 fn volume_delete(rig: &mut Rig) -> Result<Option<String>> {
     let a = rig.server()?;
     let archive = format!("{SERIES}/Vol 9.cbz");
@@ -734,13 +738,30 @@ fn volume_delete(rig: &mut Rig) -> Result<Option<String>> {
     for (rel, body) in &files {
         rig.wait_cloud(rel, body, Duration::from_secs(120))?;
     }
-    let r = http::request(
-        a.addr,
-        "DELETE",
-        &dav_path(&archive),
-        &[("Authorization", &a.auth)],
-        &[],
-    )?;
+    let delete = || {
+        http::request(
+            a.addr,
+            "DELETE",
+            &dav_path(&archive),
+            &[("Authorization", &a.auth)],
+            &[],
+        )
+    };
+    let mut r = delete()?;
+    let mut again = 0;
+    // MEGA takes a command a second here: the lease can lapse half-way, as its heartbeat
+    // waits behind the removals. The answer says so, and the next try takes the rest.
+    while rig.p == Provider::Mega && r.status == 503 && again < 3 {
+        if !(r.headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case("retry-after")) {
+            bail!("DELETE {archive} answered 503 without Retry-After");
+        }
+        again += 1;
+        let why = String::from_utf8_lossy(&r.body).trim().to_string();
+        let note = format!("DELETE sent again after a 503: {why}");
+        rig.notes.borrow_mut().push(note);
+        std::thread::sleep(Duration::from_secs(5));
+        r = delete()?;
+    }
     if r.status != 204 {
         let mut stayed = Vec::new();
         for (rel, body) in &files {
