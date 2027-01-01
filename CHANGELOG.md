@@ -2,46 +2,61 @@
 
 ## [Unreleased]
 
+## [0.8.0-beta.5] - 2027-01-01
+
+Bunko can finish deleting a volume on a second try. Large uploads to Google
+Drive can resume after a break in the connection. When the server's disk
+fills up, you stay signed in and an admin can still delete volumes to make room.
+You can update straight to beta.5 from beta.1, beta.2 or beta.3. An update from
+beta.4 keeps the installed OCR pack and downloads no new one. Beta.4 can still
+open the database.
+
 ### Fixed
-- **A delete that could not reach the storage answers with an error.** Try it again when the
-  storage is there.
-- **A volume or series that somebody removed by hand can be deleted without an error**, as
-  long as the rest of the library is there.
-- **A volume counts as deleted when nothing of it is left**, its OCR, cover and corrections
-  included. When only a part of it could be deleted, delete it again: that takes the rest.
-- **A link in the library goes itself when you delete or replace it**, also when the file in
-  the library that it leads to is not there any more. What it leads to stays.
-- **A library address with doubled slashes in it leads to the same file as without them.**
-- **An uploader can delete their volume in somebody else's series** without an error for the
-  text and cover that went with it.
-- **Two uploads that start a series at the same moment both go through** when they are one
-  account's, or the series has no owner.
-- **A series keeps its owner, or stays without one, while the library is away.**
-- **A volume or series that is renamed in the cloud normally keeps its uploader, its owner
-  and its corrections.**
-- **OneDrive: a volume that was uploaded through Bunko can be deleted through Bunko.** Its
-  files are deleted for good, not moved to OneDrive's recycle bin.
-- **SQLite is now 3.51.3.** It repairs a fault in SQLite itself: when two connections
-  wrote to one database at exactly the same moment, the file could, very rarely, be
-  damaged (sqlite.org calls it the WAL-reset bug). Nothing to do after the update.
-- **Google Drive: a large upload no longer fails because one part of it did not get
-  through.** Bunko asks how much arrived and sends the rest.
-- **An index page of a database that cannot be read or stored is an error of that one
-  request** on Linux too, as it already is on Windows. Bunko builds SQLite from its own
-  copy for that, with one patch (`third_party/README.md`).
-- **A full disk no longer signs anybody out.** Bunko could not write down when a session
-  was last used, and refused it for that. It now stays signed in, so an admin can still
-  delete volumes to make room. A new sign-in needs room on the disk; without it, the
-  answer says that the server's disk is full or cannot be written (507, was 500).
-- **When the server's user has used up its disk quota,** a WebDAV request that fails for
-  it, such as making a folder, is answered like one on a full disk (507, was 500). Uploads
-  already were.
-- **Bunko now warns you if signing out fails on the server.** You're signed out in this tab.
-  If the disk is full, the session stays valid on the server until it expires.
-- **An interrupted upload, move, or deletion no longer holds up files Bunko creates** for a
-  library in the cloud, on a WebDAV server, or in a folder you chose. Previously, Bunko
-  sometimes needed a second restart to save files such as OCR text and covers. Your own
-  uploads were unaffected.
+- **Bunko checks the library before it says a volume is deleted.** It looks for
+  the book, its OCR text, its cover and the correction files beside it. A second
+  delete can remove what the first one left.
+- **A delete returns an error when Bunko cannot reach the storage.** It can be
+  tried again once the storage is back.
+- **On Windows, if another program locks one of a volume's files against
+  deletion,** Bunko reports an error and leaves the whole volume in place.
+- **An uploader can delete their own volume in somebody else's series** without
+  a permission error for its text and cover.
+- **A large upload to Google Drive can resume after a connection breaks.**
+  Bunko asks how much arrived and sends the rest.
+- **You can delete a volume you uploaded to OneDrive through Bunko.** Bunko
+  requests permanent deletion for files it wrote. If OneDrive does not support
+  permanent deletion, the files go to the recycle bin.
+- **A full disk no longer signs you out.** Your session stays valid even if
+  Bunko cannot record its last use. If there is no room for a new sign-in,
+  Bunko says the server's disk is full or cannot be written (507, was 500).
+- **Bunko tells you when the server does not confirm a sign-out.** You are
+  signed out in this tab. If the disk is full, the session can stay valid on
+  the server until it expires.
+- **Two uploads can start a series at the same time** when both are from the
+  same account or the series has no owner.
+- **When a connected folder or WebDAV library is offline or looks empty,**
+  Bunko keeps everyone's corrections and remembers who owns each series and
+  who uploaded each volume.
+- **When Bunko recognises a rename on Google Drive, OneDrive or MEGA,** a
+  volume keeps its uploader and corrections, and a series keeps its owner.
+- **Bunko resumes saving OCR text and covers at the first restart** after an
+  interrupted upload, move or delete in the cloud, on a WebDAV server or in a
+  folder you chose. A second restart was sometimes needed for files Bunko
+  makes itself. Your own uploads were unaffected.
+- **Deleting a link in the library leaves its target alone.** The same goes
+  for replacing a link to a file. Both work when the file is gone. Bunko
+  refuses to delete links that lead outside the library.
+- **Extra slashes and single dots between slashes in a library address** no
+  longer change which file it leads to.
+- **WebDAV answers 507 instead of 500** when a request such as making a folder
+  fails because the account running Bunko has used up its disk quota. Uploads
+  already answered 507.
+- **SQLite 3.51.3 fixes the WAL-reset bug.** In rare cases two connections
+  writing to the same database at the same instant could damage the file.
+  Nothing to do after the update.
+- **On Linux, Bunko can keep running when SQLite cannot read or write a page
+  of its WAL index.** As on Windows, the error can be confined to one request.
+  Bunko builds SQLite from its own copy with one patch (`third_party/README.md`).
 
 ## [0.8.0-beta.4] - 2026-12-27
 
