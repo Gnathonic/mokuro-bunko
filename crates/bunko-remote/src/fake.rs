@@ -140,6 +140,7 @@ pub enum FakeOp {
     Read,
     Upload,
     AcceptsName,
+    Removable,
     Mkdir,
     Update,
     Copy,
@@ -1984,6 +1985,14 @@ impl Backend for FakeBackend {
             return Err(e);
         }
         st.check_new_name(name)
+    }
+
+    async fn removable(&self, _pid: &str) -> Result<(), BErr> {
+        // No request, as with a name.
+        let mut st = self.state.lock();
+        *st.calls.entry(FakeOp::Removable).or_default() += 1;
+        let fail = st.fail.get_mut(&FakeOp::Removable);
+        fail.and_then(VecDeque::pop_front).map_or(Ok(()), Err)
     }
 
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {

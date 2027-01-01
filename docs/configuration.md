@@ -461,15 +461,9 @@ folders may be chosen depends on who chooses:
   A series folder that is a disk of its own is not deleted whole: delete its volumes one by
   one. That works for volumes that Bunko itself wrote there. Others cannot go to the hidden
   folder, which is on another disk: delete those by hand.
-- **Removed by hand.** In any library, deleting a volume or a series that somebody already
-  removed outside Bunko counts when another volume of the series is still there, and another
-  series if the library has more. For a whole series, at least half of the other series have
-  to be there. Otherwise it could be on a disk that is away, and the delete is an error. So
-  if you remove all volumes of a series, remove its empty folder too. Do the same when a
-  delete broke off, left a series folder without volumes, and trying again does not help. In
-  a connected folder or a library elsewhere it can take a moment after the removal until the
-  delete counts. Text, cover, OCR layers and corrections that are still there of such a
-  volume are deleted with it.
+- **Removed by hand.** A volume or series that somebody removed outside Bunko is forgotten a
+  few minutes later in a connected folder or on a WebDAV server, unless much of the library is
+  missing with it. If you remove all volumes of a series, remove its empty folder too.
 - **A missing folder** (an unplugged disk, a share that is down) makes the library
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a
@@ -635,9 +629,8 @@ it is refused. Basic auth still works for any WebDAV client.
 Series have owners. The account that creates a series folder owns it for good
 (folders that existed before 0.8 belong to their only uploader, when every
 volume in them has a recorded uploader; any other folder has no owner and stays
-shared). While Bunko has records of volumes that are not in the library, because their
-disk is away or they were removed by hand, the series keeps its owner or stays without
-one, whoever makes its folder again. A file sent under the name of such a volume, in any
+shared). While Bunko keeps records of volumes that the library does not show now, the
+series keeps its owner or stays without one, whoever makes its folder again. A file sent under the name of such a volume, in any
 letter case, is still the first uploader's. When none is recorded, it has no uploader
 either, and only the series owner, an editor or an admin replaces or deletes it. For
 `uploader`:

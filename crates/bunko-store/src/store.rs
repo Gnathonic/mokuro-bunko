@@ -266,6 +266,12 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn still_there(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
+    /// Could the file or folder `p` be removed now? Asked before the first of several goes, and
+    /// changes nothing ([`crate::fs::removable`]). `Err` is the error the removal would give.
+    /// Default: yes.
+    fn removable(&self, _p: &Path) -> io::Result<()> {
+        Ok(())
+    }
     /// Does the storage have one of `paths` at this moment, a file or a folder, in any spelling
     /// of its name and whatever is listed? Asked before a client hears that they are gone.
     /// `Err`: it does not say. Default: no (a local store lists what is there).

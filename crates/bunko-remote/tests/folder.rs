@@ -2193,7 +2193,12 @@ async fn windows_names_and_sharing_violations() {
         .unwrap();
     let r = b.update("S/x.cbz", None, Some("y.cbz"), None).await;
     assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
+    // So does its removal, and that is known before.
+    for r in [b.removable("S/x.cbz").await, b.trash("S/x.cbz", None).await] {
+        assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
+    }
     drop(held);
+    b.removable("S/x.cbz").await.unwrap();
     b.update("S/x.cbz", None, Some("y.cbz"), None)
         .await
         .unwrap();

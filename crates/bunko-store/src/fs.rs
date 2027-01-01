@@ -180,6 +180,85 @@ pub fn remove_dir_with(p: impl AsRef<Path>, archives: &[PathBuf]) -> io::Result<
     )
 }
 
+/// Could the file or folder `p` be removed now? Asked before the first of several goes, and
+/// changes nothing. On Windows another program can have it open so that nobody may, or Bunko
+/// may not: the error is the one that the removal would give. That one can fail after a yes too,
+/// and it says itself what else there is to say, as that nothing is there.
+pub fn removable(p: impl AsRef<Path>) -> io::Result<()> {
+    let p = p.as_ref();
+    route(p, |s| s.removable(p), || local_removable(p))
+}
+
+/// [`removable`] on this computer. An open file keeps nobody from removing it here, or it is on a
+/// network share and nothing tells; and a folder that lets no file go says so at the first one.
+#[cfg(not(windows))]
+pub fn local_removable(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// [`removable`] on this computer. The file is opened as `DeleteFile` opens it, with the right to
+/// delete it and no other: what `CreateFile` always asks for besides, a file can refuse that can
+/// be deleted. A link is opened itself.
+#[cfg(windows)]
+pub fn local_removable(p: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, NtOpenFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING,
+        STATUS_SHARING_VIOLATION, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+        return Ok(());
+    };
+    let mut options = std::fs::OpenOptions::new();
+    let options = options.access_mode(0);
+    let Ok(dir) = options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir) else {
+        return Ok(());
+    };
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let bytes = size_of_val(&name[..]) as u16;
+    let in_dir = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_mut_ptr(),
+    };
+    let file = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: dir.as_raw_handle(),
+        ObjectName: &in_dir,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let (mut opened, mut io) = (std::ptr::null_mut(), IO_STATUS_BLOCK::default());
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let how = FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
+    // SAFETY: all that the pointers lead to, the name too, outlives the call.
+    let status = unsafe { NtOpenFile(&mut opened, DELETE, &file, &mut io, share, how) };
+    match status {
+        STATUS_ACCESS_DENIED | STATUS_DELETE_PENDING | STATUS_SHARING_VIOLATION => {
+            // SAFETY: it only looks the number up.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            Err(io::Error::from_raw_os_error(code as i32))
+        }
+        0.. => {
+            // SAFETY: it was opened right here, and nobody else has it.
+            drop(unsafe { OwnedHandle::from_raw_handle(opened) });
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `std::fs::rename` (spec §3.4): within one store, the store's `rename`; from an
 /// unmounted path into a store, `publish` with the default intent; between two
 /// different stores, `CrossesDevices`.
@@ -516,6 +595,76 @@ mod tests {
             .open(&v)
             .unwrap();
         assert!(File::open(&v).is_err() && !is_going(&v));
+    }
+
+    /// Asked before, it is the answer that the removal gives, and nothing went by it.
+    #[cfg(windows)]
+    #[test]
+    fn whether_a_file_can_go_is_known_before() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let d = tempfile::tempdir().unwrap();
+        let (z, v) = (d.path().join("Z"), d.path().join("Z/V.cbz"));
+        let icacls = |p: &Path, args: &[&str]| {
+            let done = std::process::Command::new("icacls")
+                .arg(p)
+                .args(args)
+                .output();
+            assert!(done.unwrap().status.success(), "{args:?}");
+        };
+        // Everybody is denied what is in the brackets.
+        let deny = |p, what: &str| icacls(p, &["/deny", &format!("*S-1-1-0:({what})")]);
+        let held = |p, share| {
+            let mut options = std::fs::OpenOptions::new();
+            let options = options.read(true).share_mode(share);
+            let file = options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p);
+            Some(file.unwrap())
+        };
+        type Case<'a> = (&'a str, &'a dyn Fn() -> Option<std::fs::File>);
+        let cases: [Case; 9] = [
+            ("nobody has it", &|| None),
+            ("read, and nobody else may", &|| held(&v, 0)),
+            ("read, and nobody may delete it", &|| held(&v, 3)),
+            ("read, as Bunko does", &|| held(&v, 7)),
+            ("the folder, and nobody may delete that", &|| held(&z, 3)),
+            ("read-only", &|| {
+                let mut may = std::fs::metadata(&v).unwrap().permissions();
+                may.set_readonly(true);
+                std::fs::set_permissions(&v, may).unwrap();
+                None
+            }),
+            // To read and to write take the right to wait for it, which it need not have.
+            ("not to be read or written", &|| {
+                deny(&v, "R,W");
+                None
+            }),
+            ("not to be deleted", &|| {
+                deny(&v, "DE");
+                deny(&z, "DC");
+                None
+            }),
+            ("not there", &|| {
+                std::fs::remove_file(&v).map(|()| None).unwrap()
+            }),
+        ];
+        let code = |r: io::Result<()>| r.err().and_then(|e| e.raw_os_error());
+        for (what, make) in cases {
+            std::fs::create_dir(&z).unwrap();
+            std::fs::write(&v, b"x").unwrap();
+            let _held = make();
+            let (there, before) = (v.exists(), code(removable(&v)));
+            let folder = code(removable(&z));
+            assert_eq!(v.exists(), there, "{what}");
+            let removed = code(remove_file(&v));
+            match there {
+                true => assert_eq!(before, removed, "{what}"),
+                false => assert_eq!((before, removed), (None, Some(2)), "{what}"),
+            }
+            assert_eq!(folder.is_some(), what.starts_with("the folder"), "{what}");
+            drop(_held);
+            icacls(&z, &["/reset", "/t", "/q"]);
+            std::fs::remove_dir_all(&z).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -16,8 +16,8 @@ use parking_lot::Mutex;
 pub type Rule = Box<dyn FnMut(&str, &Path) -> io::Result<()> + Send>;
 
 /// This computer's disk. The rule is asked before each `stat`, `list` (a folder), `remove` (a
-/// file), `rmdir` and `tree` (a folder), and told of each `removed` file, each `felled` tree
-/// and each `look` asked for. What it does not `really` remove stays after a yes. An archive
+/// file), `rmdir` and `tree` (a folder), and whether something is `removable`, and told of each
+/// `removed` file, each `felled` tree and each `look` asked for. What it does not `really` remove stays after a yes. An archive
 /// that has to be in a folder is `expected` before that goes. Asked whether it `has` a path
 /// that the library may not list, it has nothing, unless the rule says `AlreadyExists`.
 /// `remote` only marks a store elsewhere, so that the mount table is asked at all.
@@ -219,6 +219,10 @@ impl LibraryStore for Disk {
     }
     fn watch(&self, s: WatchSink) -> io::Result<WatchGuard> {
         self.inner.watch(s)
+    }
+    fn removable(&self, p: &Path) -> io::Result<()> {
+        self.ask("removable", p)?;
+        self.inner.removable(p)
     }
     fn has_any(&self, paths: &[PathBuf]) -> io::Result<bool> {
         for p in paths {

@@ -2396,6 +2396,15 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         })
     }
 
+    /// Only what the storage has is asked for: the removal itself says what else there is.
+    fn removable(&self, p: &Path) -> io::Result<()> {
+        let Some(pid) = self.lookup(p).ok().and_then(|e| e.winner_pid) else {
+            return Ok(());
+        };
+        self.block_on("removable", self.core.removable(&pid))
+            .map_err(berr_to_io)
+    }
+
     /// A name that no entry is shown under is no entry's.
     fn has_any(&self, paths: &[PathBuf]) -> io::Result<bool> {
         let rels: Vec<RelPath> = paths.iter().filter_map(|p| self.rel(p).ok()).collect();

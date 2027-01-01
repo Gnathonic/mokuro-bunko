@@ -2394,6 +2394,17 @@ impl Backend for FolderBackend {
             .await
     }
 
+    async fn removable(&self, pid: &str) -> Result<(), BErr> {
+        let pid = pid.to_string();
+        self.run(OP_LIMIT, move |i| {
+            let Some(abs) = i.abs(&pid) else {
+                return Ok(());
+            };
+            bunko_store::fs::local_removable(&abs).map_err(|e| io_err(&e, Act::Delete, &pid))
+        })
+        .await
+    }
+
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
         let pid = pid.to_string();
         let if_cver = if_cver.map(str::to_string);

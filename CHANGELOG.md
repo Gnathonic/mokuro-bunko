@@ -16,7 +16,7 @@
   text and cover that went with it.
 - **Two uploads that start a series at the same moment both go through** when they are one
   account's, or the series has no owner.
-- **A series keeps its owner, or stays without one, while volumes of it are not there.**
+- **A series keeps its owner, or stays without one, while the library is away.**
 - **A volume or series that is renamed in the cloud normally keeps its uploader, its owner
   and its corrections.**
 - **OneDrive: a volume that was uploaded through Bunko can be deleted through Bunko.** Its

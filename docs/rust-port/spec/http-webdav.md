@@ -1056,6 +1056,11 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
 4. Success: `204 No Content`, `Content-Length: 0`. A failure on the root -> that status; several errors -> `207`
    multistatus of `<response><href/><status/></response>`.
 5. **Rust 0.8: `204` only when the storage said yes to every file.**
+   * Before the first file goes, each one of the volume is asked about (`fs::removable`), and on the server's own disk
+     those of every volume of a series and its folder (no other files in it): when one cannot go, as another program on Windows has it open without
+     sharing its deletion, the answer is the error that its removal would give, and everything stays. In a library
+     folder a file in use is asked about three times, as its removal is tried. A cloud is not asked. What changes
+     after that ends as below.
    * A `.cbz` goes as its text, cover and layers, then the archive, then the corrections (`edit`, `curated`), and
      the first file that stays ends it with an error. So does an archive that is there again: it is asked for before
      each correction, and the folder is listed at the end. Nothing more goes then, `503`. What came to the volume
@@ -1080,7 +1085,7 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      then, a COPY onto it is an error.
    * A `.cbz` that is not there is `204` only when its folder lists nothing more of it: the files that a DELETE of
      the archive would take, by any spelling of its name. Where the answer would be `204`, what is listed goes
-     first, also when somebody removed the archive by hand (the records stay then): under the DAV and write locks
+     first, also when somebody removed the archive by hand (this leaves the records alone): under the DAV and write locks
      of an ordinary DELETE, looked at again under them, the corrections last, each file with the storage's yes and
      an audit entry of its own. Whatever stays is an error, and the next DELETE takes the rest. Once the archive is
      listed again nothing more goes: `503`. Where the answer is an error, as the volume can be on a disk that is
@@ -1117,8 +1122,10 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      Bunko has a record of, if there is one; or its series folder is not listed, and at least half of the other
      series with records are, and at least one. A series folder without an archive, a folder that cannot be read
      and a remote store that is not `Online` prove nothing. A DELETE of a hidden volume or series that is gone, and
-     of any missing `.cbz`, `.mokuro`, `.mokuro.gz` or `.webp` that is, is `204`, as often as it is sent. Nothing
-     is forgotten and there is no audit entry: Bunko did not see it go.
+     of any missing `.cbz`, `.mokuro`, `.mokuro.gz` or `.webp` that is, is `204`, as often as it is sent. The DELETE
+     forgets nothing and has no audit entry: Bunko did not see it go. A volume or series that a connected folder or
+     WebDAV server lists no more, and that is gone by the same rule once the grace is over, is forgotten as after a
+     delete (0.8-remote-storage.md 5.4): Bunko never knew it from then on. Nothing watches the server's own disk.
    * What is there by another spelling of its name when the DELETE looks again is not gone: `503`.
    * Before each such `204`, and that of the last point, a connected storage (`LibraryStore::has_any`) is asked itself whether it has that file,
      that folder or one of the hidden volumes of the folder, in any letter case and Unicode form, whatever its

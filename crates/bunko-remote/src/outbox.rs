@@ -1575,6 +1575,21 @@ impl<B: Backend> Core<B> {
         Err(gone)
     }
 
+    /// [`Backend::removable`], as patient as the removal of the file `pid` itself: another
+    /// program often lets go of it soon.
+    pub(crate) async fn removable(&self, pid: &str) -> Result<(), BErr> {
+        let mut attempt = 0;
+        loop {
+            match self.backend.removable(pid).await {
+                Err(BErr::Transient(_)) if attempt + 1 < SYNC_ATTEMPTS => {
+                    tokio::time::sleep(self.retry_base * 2u32.pow(attempt)).await;
+                    attempt += 1;
+                }
+                answer => return answer,
+            }
+        }
+    }
+
     /// Whether the storage has one of `rels` now, whatever the index shows: every folder on the
     /// way there is listed afresh, once, and names are compared by their [`fold`]. Where the ids
     /// are paths, and a listing says that it left something out, the path itself is asked for
