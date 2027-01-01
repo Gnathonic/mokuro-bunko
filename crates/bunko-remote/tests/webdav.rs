@@ -4501,7 +4501,7 @@ async fn at_last<T>(what: &str, mut ask: impl AsyncFnMut() -> Result<T, BErr>) -
     panic!("{what}: still failing");
 }
 
-/// New names, one with each group of signs a MOVE may not keep.
+/// New names with signs that a MOVE may not keep.
 const SIGNED: [&str; 2] = ["Vol #1 a+b 50%.cbz", "Steins;Gate 1.cbz"];
 
 /// Each of [`SIGNED`] is uploaded and gets its name with a MOVE.
@@ -4645,7 +4645,7 @@ async fn the_probe_sends_few_requests() {
         let b = s.connect().await;
         let log = take_log(&s);
         assert!(log.len() <= 27, "{}: {log:?}", log.len());
-        for (i, name) in ["#1.cbz", "50%.cbz", ";1.cbz", ";2 +.cbz", "3.cbz"]
+        for (i, name) in ["#1.cbz", "#2.cbz", ";1.cbz", ";2.cbz", "3.cbz"]
             .into_iter()
             .enumerate()
         {
@@ -4939,7 +4939,7 @@ async fn a_name_a_move_does_not_keep_is_written_in_one_put() {
         (&odd, "v02.cbz", !cfg!(windows)),
         ("Steins;Gate", "Steins;Gate 01.cbz", true),
         ("Steins;Gate", "Steins;Gate 02.cbz", true),
-        ("Steins;Gate", "extra.cbz", true),
+        ("Steins;Gate", "extra.cbz", false),
         ("Steins", "v01.cbz", false),
         ("Steins", "#1 a+b 100%41.cbz", false),
     ];
@@ -4976,7 +4976,18 @@ async fn a_name_a_move_does_not_keep_is_written_in_one_put() {
             let r = upload(b, to, tmp.path(), b"x").await;
             assert_eq!(r.err(), Some(BErr::PreconditionFailed), "{name}");
         }
-        // No file or folder is moved or copied to such a name.
+        // A name in such a folder can be one the server does keep.
+        for (pid, parent, new) in [
+            ("Steins;Gate/extra.cbz", "Steins;Gate", "more.cbz"),
+            ("Steins;Gate/more.cbz", "series", "extra.cbz"),
+            ("series/extra.cbz", "Steins;Gate", "extra.cbz"),
+        ] {
+            let bytes = want.remove(&s.lib.join(pid)).unwrap();
+            let r = b.update(pid, Some(parent), Some(new), None).await;
+            want.insert(s.lib.join(r.expect(pid).pid), bytes);
+            assert_eq!(tree(&s.lib), want, "{name}, {pid}");
+        }
+        // No file or folder is moved or copied to a name that it does not keep.
         let refused = Some(BErr::InvalidName);
         let r = b.update("series/vol1.cbz", None, Some("a;b.cbz"), None);
         assert_eq!(r.await.err(), refused, "{name}");
@@ -4986,6 +4997,94 @@ async fn a_name_a_move_does_not_keep_is_written_in_one_put() {
         assert_eq!(r.await.err(), refused, "{name}");
         assert_eq!(tree(&s.lib), want, "{name}");
     }
+}
+
+/// What a server does with one sign says nothing about another: one that takes no control
+/// character moves a volume and a series to a name with a `?` or a `;` like to any other.
+#[tokio::test]
+async fn a_refused_sign_does_not_stand_for_another() {
+    let s = Server::start().await;
+    write_in_place(&s, |_, _| true);
+    answer(&s, |m, p| {
+        (matches!(m, "MKCOL" | "PUT") && p.contains("%09")).then_some(400)
+    });
+    let b = s.connect().await;
+    let tmp = tempfile::tempdir().unwrap();
+    signed_names_are_moved(&s, &b, tmp.path(), "no tab").await;
+    // No file on Windows has a `?` in its name.
+    let signs = if cfg!(windows) { ";" } else { ";?" };
+    for (sign, coded) in signs.chars().zip(["%3B", "%3F"]) {
+        let (dir, file) = (format!("Is{sign}it"), format!("v{sign}1.cbz"));
+        let pid = format!("{dir}/{file}");
+        b.update_folder("series", None, Some(&dir)).await.unwrap();
+        b.update(&format!("{dir}/vol1.cbz"), None, Some(&file), None)
+            .await
+            .unwrap();
+        take_log(&s);
+        send(&b, &pid, tmp.path(), pid.as_bytes()).await.unwrap();
+        let log = take_log(&s);
+        let staged = format!("MOVE {ROOT}Is{coded}it/.bunko-");
+        assert_eq!(sent(&log, &staged), 1, "{log:?}");
+        assert_eq!(std::fs::read(s.lib.join(&pid)).unwrap(), pid.as_bytes());
+        b.update(&pid, None, Some("vol1.cbz"), None).await.unwrap();
+        b.update_folder(&dir, None, Some("series")).await.unwrap();
+    }
+}
+
+/// A server that reads a sign in another way does so in the path of the library folder too, and
+/// a MOVE would lead out of the library. With one there Bunko tries none: a file gets its name
+/// in one PUT with a condition, and what is beside the library stays as it is. A server that
+/// keeps the sign renames as anywhere else.
+#[tokio::test]
+async fn nothing_leaves_a_library_folder_with_a_sign_in_its_path() {
+    let s = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = match cfg!(windows) {
+        true => "Manga;/mokuro-reader",
+        false => "Manga?/mokuro-reader",
+    };
+    let cfg = || WebDavConfig {
+        folder: format!("mokuro-reader/{folder}"),
+        ..s.cfg()
+    };
+    write_in_place(&s, |_, _| true);
+    s.flags.decodes_first.store(true, SeqCst);
+    for neighbour in [true, false] {
+        s.out_of_band(|lib| {
+            std::fs::create_dir_all(lib.join(folder).join("series")).unwrap();
+            if neighbour {
+                std::fs::write(lib.join("Manga"), b"theirs").unwrap();
+            }
+        });
+        let mut want = tree(&s.lib);
+        take_log(&s);
+        let b = WebDavBackend::connect(cfg()).await.unwrap();
+        assert!(!b.probe().moves && b.caps().cas_create && b.caps().cas_overwrite);
+        assert_eq!(tree(&s.lib), want);
+        for name in ["v01.cbz", "a;b.cbz"] {
+            let pid = format!("series/{name}");
+            for bytes in [&b"new"[..], b"replaced"] {
+                send(&b, &pid, tmp.path(), bytes).await.unwrap();
+                want.insert(s.lib.join(folder).join(&pid), Some(bytes.to_vec()));
+                assert_eq!(tree(&s.lib), want);
+            }
+        }
+        assert_eq!(sent(&take_log(&s), "MOVE"), 0);
+        s.out_of_band(|lib| {
+            std::fs::remove_dir_all(lib.join(folder)).unwrap();
+            std::fs::remove_file(lib.join("Manga")).ok();
+        });
+    }
+    s.flags.decodes_first.store(false, SeqCst);
+    s.out_of_band(|lib| std::fs::create_dir_all(lib.join(folder).join("series")).unwrap());
+    let b = WebDavBackend::connect(cfg()).await.unwrap();
+    send(&b, "series/v01.cbz", tmp.path(), b"new")
+        .await
+        .unwrap();
+    let to = b.update("series/v01.cbz", None, Some("a;b.cbz"), None);
+    assert_eq!(to.await.unwrap().pid, "series/a;b.cbz");
+    let there = s.lib.join(folder).join("series/a;b.cbz");
+    assert_eq!(std::fs::read(there).unwrap(), b"new");
 }
 
 /// A tag that only loses its weak mark while the new bytes are on their way is the same

@@ -43,7 +43,8 @@ pub struct Probe {
     pub nested_propagation: bool,
     /// The hash `oc:checksums` reported for the probe file.
     pub hash_kind: Option<HashKind>,
-    /// A MOVE puts a file in place, and never over another one with `Overwrite: F`.
+    /// A MOVE puts a file in place, and never over another one with `Overwrite: F`. Not asked
+    /// where the path of the library folder has a sign in it that a MOVE may lose.
     pub moves: bool,
     /// Only with the bare path as its `Destination`: a server behind a proxy may not know the
     /// address Bunko has.
@@ -51,10 +52,22 @@ pub struct Probe {
 }
 
 /// The signs in a name that a server may read in another way in a `Destination` than in the
-/// address of a request: two groups, each with the piece of a name it is tried with. `␛0` is
-/// how the ASCII control characters start as Bunko shows them; the tab stands for them.
-pub(super) const SIGNS: [(&[&str], &str); 2] =
-    [(&["#", "%", "+"], "#%41+"), (&["?", ";", "␛0"], "?;␛009")];
+/// address of a request, each with the piece of a name it is tried with. `␛0` is how the ASCII
+/// control characters start as Bunko shows them; the tab stands for them.
+const SIGNS: [(&str, &str); 6] = [
+    ("#", "#"),
+    ("%", "%41"),
+    ("+", "+"),
+    ("?", "?"),
+    (";", ";"),
+    ("␛0", "␛009"),
+];
+
+/// A piece of a name with those of the [`SIGNS`] that are in `path`.
+pub(super) fn signs(path: &str) -> String {
+    let there = SIGNS.iter().filter(|(sign, _)| path.contains(sign));
+    there.map(|(_, piece)| *piece).collect()
+}
 
 /// How the `ETag` a PUT answers with relates to the `getetag` a listing then reports
 /// for the file, as the probe saw it.
@@ -378,7 +391,11 @@ async fn write_probes(b: &WebDavBackend, p: &mut Probe) -> Result<(), BErr> {
         p.depth_infinity = listed.is_ok() && deep;
     }
 
-    if let Some(by_path) = moves(b, &file).await? {
+    // A server that reads a sign in the folder's own path in another way would move the file
+    // out of the library.
+    if !b.signed_base()
+        && let Some(by_path) = moves(b, &file).await?
+    {
         p.moves = true;
         p.path_destination = by_path;
     }
@@ -448,16 +465,17 @@ async fn put_new(b: &WebDavBackend, pid: &str) -> Result<(), BErr> {
     }
 }
 
-/// Does a MOVE put a file exactly where it is told to, with these `signs` in the name of the
-/// folder and in its own? As with [`names`], an error is no answer: the next name asks again.
-pub(super) async fn lands(b: &WebDavBackend, signs: &str) -> Result<bool, BErr> {
+/// Does a MOVE put a file exactly where it is told to, with the [`signs`] `dir` in the name of
+/// the folder and `name` in its own? As with [`names`], an error is no answer: the next name
+/// asks again.
+pub(super) async fn lands(b: &WebDavBackend, [dir, name]: &[String; 2]) -> Result<bool, BErr> {
     let made = make_dir(b, MOVES_DIR).await?;
     if !matches!(made.status().as_u16(), 200..=299 | 405) {
         return Err(status_err(&made));
     }
-    let folder = format!("{MOVES_DIR}/d{signs}x");
+    let folder = format!("{MOVES_DIR}/d{dir}x");
     // Never the name of a file from an interrupted probe.
-    let to = format!("{folder}/f{signs}{}", unique_token());
+    let to = format!("{folder}/f{name}{}", unique_token());
     let there = async {
         // Where it is refused, no MOVE gets a file into it.
         mkcol(b, &folder).await?;
@@ -476,8 +494,8 @@ pub(super) async fn lands(b: &WebDavBackend, signs: &str) -> Result<bool, BErr> 
     let there = there?.is_some_and(|n| n.pid == to && n.size > 0);
     if !there {
         tracing::warn!(
-            "webdav: the server does not move a file to a name with one of the signs in \
-             {signs:?}; others can see it there while Bunko is still uploading it"
+            "webdav: the server does not move a file to a name like {name:?} in a folder like \
+             {dir:?}; others can see it there while Bunko is still uploading it"
         );
     }
     Ok(there)

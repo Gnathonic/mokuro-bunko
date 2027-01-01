@@ -323,6 +323,10 @@ files with certain signs, such as `?` or `;`, in the name or in the name of thei
 log says so when the first of them comes, and Bunko does not rename a file or a series to such
 a name there.
 
+Where the path of the library folder itself has one of the signs `#`, `%`, `+`, `?` or `;` in
+it, Bunko does not try whether the server keeps it in a rename. Files then get their own name
+before they are whole, on every server that takes uploads with a condition.
+
 #### Names Bunko shows another way
 
 A cloud library or a library folder can hold names that no path can. Bunko lists these

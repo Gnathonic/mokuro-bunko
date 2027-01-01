@@ -106,7 +106,7 @@
 mod probe;
 mod xml;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -289,9 +289,9 @@ pub struct WebDavBackend {
     left: Mutex<BTreeSet<Pid>>,
     /// Those among them that nobody will ask for: of any age, the sweep removes them.
     dropped: Mutex<HashSet<Pid>>,
-    /// Does a MOVE get a file to a name with the signs of each group ([`probe::SIGNS`])?
-    /// Asked once a path needs the answer, and locked meanwhile.
-    lands: tokio::sync::Mutex<[Option<bool>; 2]>,
+    /// Does a MOVE get a file to a name with these signs ([`probe::signs`]), in the path of its
+    /// folder and in its own name? Asked once a path needs the answer, and locked meanwhile.
+    lands: tokio::sync::Mutex<HashMap<[String; 2], bool>>,
     /// Shared by every upload that has a temporary name now.
     staging: tokio::sync::RwLock<()>,
     /// When the leftovers were looked at last.
@@ -717,8 +717,8 @@ impl WebDavBackend {
         tracing::info!(?p, "webdav capability probe");
         if !p.moves && (p.if_match || p.if_none_match) {
             tracing::warn!(
-                "webdav: the server does not move files into place; others can see a file \
-                 there while Bunko is still uploading it"
+                "webdav: Bunko does not move files into place on this server; others can see a \
+                 file there while it is still being uploaded"
             );
         }
         *self.caps.write() = caps_from(&p, self.disable_cas);
@@ -787,29 +787,34 @@ impl WebDavBackend {
         }
     }
 
-    /// Can a MOVE get a file to `pid`, with the signs in it? The server is asked about each
-    /// group of them once ([`probe::lands`]).
+    /// Does the path of the library folder itself have a sign that a MOVE may not keep? Then
+    /// no MOVE asks: it could end beside the library.
+    fn signed_base(&self) -> bool {
+        let signed = |seg: &String| !probe::signs(&mark(seg.as_bytes())).is_empty();
+        self.base.iter().any(signed)
+    }
+
+    /// Can a MOVE get a file to `pid`, with the signs in it? The server is asked once about the
+    /// same signs in the same places ([`probe::lands`]).
     async fn reaches(&self, pid: &str) -> Result<bool, BErr> {
-        for (i, (signs, piece)) in probe::SIGNS.iter().enumerate() {
-            if !signs.iter().any(|s| pid.contains(s)) {
-                continue;
-            }
-            let mut lands = self.lands.lock().await;
-            if lands[i].is_none() {
-                self.probed().await?;
-                // Boxed, as in `upload`: too large for the stack of a caller.
-                let ask = Box::pin(PROBING.scope(true, probe::lands(self, piece)));
-                lands[i] = match ask.await {
-                    // Bunko may not write where it asks. That says nothing about the signs.
-                    Err(BErr::AuthRevoked) => return Ok(false),
-                    r => Some(r?),
-                };
-            }
-            if lands[i] == Some(false) {
-                return Ok(false);
-            }
+        let (dir, name) = split_pid(pid);
+        let signs = [probe::signs(dir), probe::signs(name)];
+        if signs == ["", ""] || self.signed_base() {
+            return Ok(true);
         }
-        Ok(true)
+        let mut lands = self.lands.lock().await;
+        if let Some(there) = lands.get(&signs) {
+            return Ok(*there);
+        }
+        self.probed().await?;
+        // Boxed, as in `upload`: too large for the stack of a caller.
+        let there = match Box::pin(PROBING.scope(true, probe::lands(self, &signs))).await {
+            // Bunko may not write where it asks. That says nothing about the signs.
+            Err(BErr::AuthRevoked) => return Ok(false),
+            r => r?,
+        };
+        lands.insert(signs, there);
+        Ok(there)
     }
 
     /// The pid an href names, or `None` when it is outside the folder (or not a path).
@@ -2384,26 +2389,39 @@ mod tests {
     #[tokio::test]
     async fn a_name_a_move_does_not_keep_is_told_by_its_signs() {
         let mut b = backend("https://h", "mokuro-reader");
-        b.lands = [Some(true), Some(false)].into();
+        let known = [
+            (";", "", true),
+            ("", ";", false),
+            ("#", "%41+", true),
+            ("?", "", false),
+            ("", "␛009", false),
+        ];
+        let known = known.map(|(dir, name, there)| ([dir.into(), name.into()], there));
+        b.lands = HashMap::from(known).into();
         for (pid, there) in [
-            ("a#1/b+c 100%.cbz", true),
+            ("a!/b.cbz", true),
             ("a␛/b␛：.cbz", true),
-            ("a;b/c.cbz", false),
+            ("a;b/c.cbz", true),
+            ("a;b/c/d.cbz", true),
             ("a/b;c.cbz", false),
-            ("a#1?/b.cbz", false),
+            ("a;b", false),
+            ("a#1/b+c 100%.cbz", true),
+            ("a?/b.cbz", false),
             ("a/b␛009.cbz", false),
-            ("a␛013/b/c.cbz", false),
+            ("a/b␛013.cbz", false),
         ] {
             assert_eq!(b.reaches(pid).await, Ok(there), "{pid}");
         }
-        b.lands = [Some(false), Some(true)].into();
-        for (pid, there) in [
-            ("a;b?.cbz", true),
-            ("a#/b", false),
-            ("%/b", false),
-            ("a/+", false),
-        ] {
-            assert_eq!(b.reaches(pid).await, Ok(there), "{pid}");
+    }
+
+    #[test]
+    fn a_sign_in_the_path_of_the_library_folder_is_seen() {
+        for url in ["https://h", "https://h/dav/u@example.com/%C3%A9%20!&=,:"] {
+            assert!(!backend(url, "mokuro-reader").signed_base(), "{url}");
+        }
+        for sign in ["%23", "%25", "+", "%3F", ";", "%09", "%0D"] {
+            let b = backend(&format!("https://h/dav/Manga{sign}"), "mokuro-reader");
+            assert!(b.signed_base(), "{sign}");
         }
     }
 
