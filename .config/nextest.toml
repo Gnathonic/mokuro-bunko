@@ -1,0 +1,27 @@
+# cargo-nextest, the runner behind `cargo xtask suite` (docs/design/0.8.1-test-cycle.md).
+# xtask's tests read this file: the numbers here and in crates/xtask/src/suite must agree.
+nextest-version = "0.9.152"
+
+# Report-only: hosted CI, and a plain `cargo nextest run`. Nothing is killed.
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "20s" }
+status-level = "slow"
+final-status-level = "slow"
+
+# Machines that opted in (`cargo xtask suite setup --enforce`): the run stops at four
+# minutes of test time, and a test is killed at 60 s.
+[profile.enforce]
+global-timeout = "240s"
+slow-timeout = { period = "20s", terminate-after = 3 }
+
+# The allow-list: tests allowed more than 60 s. One entry per test, each saying why
+# and how long it takes. Empty is the goal.
+# [[profile.enforce.overrides]]
+# filter = 'package(bunko-x) & test(=the_exact_name)'
+# slow-timeout = { period = "20s", terminate-after = 6 }
+
+# Tests that share something on the machine and cannot run beside each other. An
+# override puts a test here with a comment naming what it shares.
+[test-groups]
+serial = { max-threads = 1 }

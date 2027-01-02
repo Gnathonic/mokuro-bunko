@@ -62,7 +62,10 @@ is no separate non-SSL path).
 bytes) is cut by cheroot. The production image puts nginx in front (`proxy_request_buffering off`,
 `client_max_body_size 2048M`, `proxy_read_timeout 300s`; `deploy/nginx-internal.conf.template`), so
 the effective limits behind the bundled nginx are nginx's. Open question Q1: what read/idle timeouts the Rust server
-should use.
+should use. *Rust: the head of a request has 30 s; a body 120 s without data arriving
+(WebDAV then answers as it does for any body it cannot read); a response 600 s without a
+write going through, more on Linux while the client still takes some of what was sent.
+Neither counts the length of a transfer.*
 
 TLS details:
 
@@ -82,7 +85,12 @@ TLS details:
    `Startup validation failed: <msg>` to stdout, `SystemExit(2)` (`server.py:602-606`). **KEEP**.
    * `config.storage.ensure_directories()`: mkdir -p `library`, `inbox`, `users`, and `library/thumbnails`
      (`config.py:98-103`). `thumbnails/` therefore exists in the library and shows up in PROPFIND of
-     `/mokuro-reader/` (section 8.3) (QUIRK).
+     `/mokuro-reader/` (section 8.3) (QUIRK). **Rust 0.8: no `thumbnails/` is made** (on a case-sensitive
+     disk it was a second spelling of a series `Thumbnails/`, and it made `thumbnails` behave differently
+     on a local and a cloud library); the empty one an earlier release left, listed under exactly that
+     name, is removed by the first 0.8 start only (`<base>/.legacy-thumbnails-checked` records it).
+     `thumbnails` is an ordinary name in any spelling on every store: an empty `thumbnails/` series made
+     later stays across restarts.
    * `_assert_writable_dir` for `base_path`, `library`, `inbox`, `users` (`server.py:50-61`): must exist, be
      a directory, and accept creating+deleting `<dir>/.mokuro-write-test` (content `ok`). Messages:
      `Required directory does not exist (<label>): <path>`, `Required path is not a directory (<label>): <path>`,
@@ -157,7 +165,7 @@ lists the order inside-out; this is the verified request-order:
 | 2 | `SecurityHeadersMiddleware` (`security_headers.py`) | adds headers to EVERY response (section 6) | |
 | 3 | `CorsMiddleware` iff `config.cors.enabled` (`server.py:409-410`) | preflight answers + CORS headers (section 5) | |
 | 4 | `StaticMiddleware` (`static/__init__.py`) | `/_static/*`, `/robots.txt` (section 7) | |
-| 5 | `SetupWizardAPI` | `/setup*`, `GET /` -> 302 `/setup` while no admin exists | other spec |
+| 5 | `SetupWizardAPI` | `/setup*`, `GET /` -> 302 `/setup` (0.8: `setup`) while no admin exists | other spec |
 | 6 | `HomePageAPI` | `/api/health`, `/api/stats`, `/_home/*`, `GET /` (browser) | other spec |
 | 7 | `AccountAPI` | `/account*`, `/api/account/*` | other spec |
 | 8 | `LoginAPI` | `/login*`, `/login/api/{check,token,me}`, `/api/nav/config` | other spec |
@@ -190,6 +198,24 @@ Consequences the Rust port must preserve:
 6. `app._propfind_cache`, `_library_index`, `_library_watcher`, `_metadata_service`, `_dyndns_service`,
    `_community_fetcher` are attached to the outermost object for `shutdown_app` / warm-up
    (`server.py:418-419,445-448,465`).
+
+**A full disk (0.8, `full_disk.rs`).** Bunko looks at the disk that holds `storage.base_path` at the
+start, before it serves anything, and then every 10 s. The disk is full when less than 16 MiB are free
+(5 % of the disk, if that is less) or a 4 KB test write finds no room (a quota); on a disk that reports
+no size, or one under 64 MiB, only the test write counts. It is no longer full once twice that is free
+and the test write works. While it is full, a layer just inside CORS, on the network port and on the
+desktop app's pages alike, answers first:
+
+| Request | Answer |
+|---|---|
+| `GET` whose `Accept` contains `text/html`, outside `/mokuro-reader/` | `503`, a page that says so and loads itself again |
+| any other `GET`, `HEAD`, `OPTIONS`, `PROPFIND`, `DELETE` under `/mokuro-reader/`, and `DELETE /login/api/token` (a sign-out) | as always |
+| `/api/health` | `200` as always, with `"status": "degraded"` and `"disk_full": true` |
+| everything else | `507` `{"error": "The server's disk is full. ..."}`; a `PUT` with a verdict (section 9): `disk-full` with the same sentence as its `detail` |
+
+Background work goes on, but no new OCR work is handed out (the queue says `storage-disk-low`). Each
+change is one line in the log (ERROR, then INFO). A start that finds no room to open the database, or,
+without a network port, for the control channel, ends with exit code 1 and a line that names the folder.
 
 ### 2.2 WsgiDAV configuration (`server.py:105-151`) and its inherited behaviour
 
@@ -249,8 +275,8 @@ owns the payload shapes.
 |---|---|---|
 | `GET /robots.txt` | Static (7.2) | none |
 | `GET /_static/<file>` | Static (7.1) | none |
-| `GET /setup/api/status`, `POST /setup/api/complete`, `GET /setup`, `/setup/`, `/setup/<file>`; `GET /` -> `302 /setup` when setup needed and `Accept` has `text/html` | SetupWizardAPI | local-only while no admin (`setup/api.py:67-115`) |
-| `GET\|OPTIONS /api/health`, `GET\|OPTIONS /api/stats` (other methods 405 JSON `{"error":"Method not allowed"}`), `GET /_home/<file>`, `GET /` (browser) -> `302 /catalog/` if `catalog.enabled && catalog.use_as_homepage`, else `index.html` | HomePageAPI (`home/api.py:101-141`) | none |
+| `GET /setup/api/status`, `POST /setup/api/complete`, `GET /setup`, `/setup/`, `/setup/<file>`; `GET /` -> `302 /setup` (0.8: `setup`) when setup needed and `Accept` has `text/html` | SetupWizardAPI | local-only while no admin (`setup/api.py:67-115`) |
+| `GET\|OPTIONS /api/health`, `GET\|OPTIONS /api/stats` (other methods 405 JSON `{"error":"Method not allowed"}`), `GET /_home/<file>`, `GET /` (browser) -> `302 /catalog/` (0.8: `catalog/`) if `catalog.enabled && catalog.use_as_homepage`, else `index.html` | HomePageAPI (`home/api.py:101-141`) | none |
 | `GET /account`, `/account/`, `/account/<file>`, `GET /api/account/stats`, `POST /api/account/password`, `POST /api/account/delete`, `OPTIONS /api/account/*` | AccountAPI | own (bearer/basic) |
 | `POST /login/api/check`, `POST\|DELETE /login/api/token`, `GET /login/api/me`, `GET /api/nav/config`, `GET /login`, `/login/`, `/login/<file>` | LoginAPI | own |
 | `/api/register` (POST/GET/OPTIONS), `/api/register/config` (GET/OPTIONS), `/register`, `/register/`, `/register/<file>` | RegistrationAPI | none |
@@ -279,6 +305,14 @@ to the unchanged string on `UnicodeError`.
 that Unicode string. A path that is not valid UTF-8: Python raises inside WsgiDAV -> cheroot answers a bare
 500 for DAV paths and the auth layer silently uses the latin-1 string (QUIRK, no folder can match it).
 Rust should answer `400`/`404`; no client depends on the 500.
+
+**0.8: a path below `/mokuro-reader` has one form** (`bunko_dav::one_form`, called in `path_guard`). It is
+decoded, and its empty and `.` segments go: `//mokuro-reader/S/./V.cbz` is `/mokuro-reader/S/V.cbz`, and one closing
+`/` (or `/.`) stays a closing `/`. The path of the request and that of its `Destination` get it before anything
+decides by them, so the reader routes, the owner rules, the locks and WebDAV have the same string, and an answer names
+that one. A path that has the form is handed on byte for byte as it was sent. The paths in an `If:` header are compared
+in that form too. A path that does not fit in a request line in it is `400`, as is one with a `..` segment, a NUL
+byte or invalid UTF-8 (on Windows also a `\`). All other paths are left alone.
 
 ### 3.2 Client IP and trusted proxies (`security.py:31-80`)
 
@@ -365,10 +399,14 @@ Predicates (`auth.py:114-165`), all on the path with `"/" + path.strip("/")` nor
   `volume-data.json`, `profiles.json`, `goals.json` (case-sensitive; `Volume-Data.json` is a shared
   library file).
 * `is_library_path(p)`: starts with `/mokuro-reader/`, remainder non-empty and not a per-user file name.
-* **0.7.8 (Rust, `bunko_core::reader_tree`):** the per-user names are `volume-data.json`,
+* **0.8 (Rust, `bunko_core::reader_tree`):** the per-user names are `volume-data.json`,
   `profiles.json`, `goals.json`, `positions.json` and the `history` tree (`history`,
   `history/<device>`, `history/<device>/<file>`, each segment `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`),
-  still exact and case-sensitive (`History/` is a library series). `is_progress_path` covers all of
+  matched in any case (0.8: `History/` and `Goals.json` ARE the caller's `history/` and `goals.json`;
+  PathCase rewrites the first segment to the canonical spelling before auth, and the physical path
+  is built from the canonical name; a library folder spelled like one is hidden and named by
+  doctor; 0.7.8 backported these names to the 0.7 line, where they match exactly and
+  case-sensitively and `History/` is a library series). `is_progress_path` covers all of
   them: PUT, MKCOL and DELETE there need `WRITE_PROGRESS` (so `registered` keeps its own history);
   MOVE, COPY, LOCK, UNLOCK and PROPPATCH on or into `history` are refused (403, 401 anonymous).
 * `is_inbox_path`, `is_admin_path` (`startswith("/_admin")`), `is_processor_path`
@@ -427,6 +465,83 @@ Evaluated in this exact order for `method` = request method, `path` = `re_encode
 13. `PROPPATCH`: `MODIFY_DELETE` (401 / 403 `Permission denied`).
 14. Any other method (`POST`, `TRACE`, ...): allow here (WsgiDAV then answers 405).
 
+**0.8 (D27): layer files.** Before step 8, a write (`PUT DELETE MOVE COPY LOCK UNLOCK PROPPATCH`) whose
+library file name reads as one of these layer classes (`sidecar_names::layer_class`, the id exactly as
+written, and not a listed `.cbz`'s own primary) is decided here; every other name falls through to the
+table above:
+
+| Class (ids) | Decision |
+|---|---|
+| personal (`edit`, `edit-<n>`) | `_authorize_progress_write` (every `WRITE_PROGRESS` account writes its own copy, `registered` included). A MOVE/COPY to any other name: 403 `Permission denied: corrections can only move between correction files`, and so is one INTO a personal name from any other. A `.gz` PUT: 403 `Permission denied: corrections are saved as plain .mokuro`. DAV then refuses a MOVE/COPY to a `.gz` name (403) or to one not ending in exactly `.mokuro` (409), as it does a PUT. |
+| curated (`curated`) | PUT: `MODIFY_DELETE` on any volume, or `uploader` where `can_user_delete_library_path` (the volume it uploaded), the first create included; else 401 / 403 `Permission denied: cannot publish shared corrections for this volume`. DELETE/MOVE/COPY keep steps 10-13. |
+| reserved (`curated-<n>`) | a PUT, or a MOVE/COPY into one: 401 / 403 `Permission denied: this layer name is reserved`. A MOVE that keeps the id (a volume rename: the reader moves every listed layer) keeps steps 10-13. |
+
+`original`, `gcv`, `updated-ocr`, `tr-*` and hand-made ids keep the table above (shared files).
+
+**0.8: series owners.** The account whose MKCOL creates a top-level library folder owns it
+(`series_folder_owners`, keyed by the series fold); folders that existed before 0.8 get the one uploader
+of their tracked volumes, once, at startup. While volumes of a series are hidden (8.3.5) it keeps what it
+has, an owner or none: whoever makes its folder again, in any spelling, joins it, as a folder moved to
+its name does; at startup hidden volumes count like listed ones. An archive sent or moved to the name of
+a hidden one, in any spelling, gets no record of its own (8.6): it is that volume's uploader's, or nobody's
+when none is recorded. In all of this a volume that is not listed counts also when another listed archive
+has its id; only at startup, one without a recorded uploader does not. For roles below `MODIFY_DELETE` (the
+uploader), replacing the ownership rows of 4.4 step 4, step 10 and 4.6:
+
+* every segment rule reads the path with its empty and `.` segments dropped (as DAV resolves it);
+* nothing new (a PUT of a new file, an MKCOL) goes inside a folder another account owns, nor at a
+  top-level spelling of one: 403 `Permission denied: this series belongs to another account`;
+* a FILE governed by a listed archive (`sidecar_names::governing_archives`: the archive, its
+  sidecars, a `.mokuro` sidecar names rule 2 reads as its primary or layer, a name nested under it by a layer
+  id with a letter, ids folded like stems) is created, replaced or deleted only by an account that
+  controls it: the archive's uploader, or the owner of its folder. The NEAREST listed archive
+  governs (a listed `Berserk.v01.cbz` is its own, whoever adds `Berserk.cbz` later; a name not
+  listed yet takes the nearest listed archive above it), except that an archive hiding a reserved
+  layer of the one above it (`V.curated.cbz`, `V.edit.cbz`, `V.curated-2.cbz` beside `V.cbz`)
+  passes control up to it. A new one is otherwise 403
+  `Permission denied: this file belongs to a volume this account did not upload`; an existing
+  one keeps 4.4's replace refusal. What nothing governs is the folder owner's to replace or delete,
+  except that a DELETE of a volume that is not listed, or of its text or cover, is also its recorded
+  uploader's. Where neither the name nor a volume of it is listed or recorded any more, a DELETE of the
+  volume, its text or its cover is also the account's that deleted it (its last 200 audit entries say so),
+  and one of a series folder that is not listed is its owner's;
+  a new volume in an unowned folder is anyone's to add;
+* nobody below `MODIFY_DELETE` creates such a hiding archive beside a listed volume, its
+  controller included: 403 `Permission denied: this name is kept for a layer of the volume beside
+  it` (it would turn every account's correction of `V`, or its curated layer, into the
+  shared primary of the new archive);
+* a folder is never governed: only its series owner deletes one (the series folder included) or
+  makes one named after a volume. A library MKCOL never makes a missing parent (409);
+* `series.json` (4.4 step 2) needs the series' recorded owner; curated needs control of the volume
+  (its uploader, or the series owner);
+* a folder whose listing cannot be read answers 503 with `Retry-After` rather than governing
+  nothing;
+* so does an ownership lookup that cannot be answered: a series owner, an archive's
+  uploader or the adoption state the database fails to read, or a library root that cannot be
+  listed when a record's own folder name is not there (another spelling may be). Whichever way
+  the answer would have gone, it never reads as "no owner" or "adoption done";
+* while startup adoption is pending, additions answer 503 with `Retry-After` (adoption is retried
+  in the process until it is done; a cloud library whose store does not run holds nothing back,
+  since nothing reaches it, and is adopted at a later start).
+
+Known residual: in a folder nobody owns, a sidecar (`V.mokuro`, `V.webp`, a layer file) of a volume
+not listed yet is anyone's to add, and becomes that volume's when its archive arrives. A reader
+sends a volume's sidecars before its archive, so they cannot be refused there; the archive's
+controller may replace or delete them.
+
+A decision made from a listing is `Grant::Owner`: DAV makes it again just before a PUT is published,
+before a DELETE removes anything, and before an MKCOL makes its folder. A refused PUT's verdict carries the reason as its `detail`.
+A recheck that cannot decide now (adoption pending, an unreadable listing, a failed lookup) answers
+503 with its `Retry-After` (a PUT's verdict `retry: true`), never the per-file 403 a reader takes
+as final (`bunko_dav::Refusal::retry_after`).
+
+The owner records follow the folders through DAV's and the store's hooks. A hook that cannot list
+the library root gives no folder an owner (a new folder may be a spelling of a listed series, and its
+owner would control every account's volumes in it) and forgets no record: a stale record is inert,
+since every read checks that its folder is listed.
+Personal corrections and reserved ids keep the table above; MOVE, COPY, LOCK and
+PROPPATCH stay `MODIFY_DELETE`.
+
 `_authorize_progress_write` (`auth.py:889-921`): unauthenticated -> 401 `Authentication required to save progress`;
 role lacks `WRITE_PROGRESS` (anonymous/processor) -> 403 `Permission denied: cannot save progress`;
 username present -> allow (the file is always the caller's own; the path maps to
@@ -472,7 +587,14 @@ In order:
 uploader); owner = `get_volume_owner(rel)` where the key is `rel` with the extension swapped to `.cbz`
 (`.cbz`, `.mokuro`, `.mokuro.gz`, `.webp`, `.nocover` all map to the archive; other files -> `None`);
 if none, an OCR layer file `<stem>.<layer>.mokuro[.gz]` (layer matches `^(?=[a-z0-9-]*[a-z])[a-z0-9-]{1,32}$`)
-borrows the owner of `<stem>.cbz`; allowed iff `owner == username`. Byte-exact (no case/NFC folding).
+borrows the owner of `<stem>.cbz`; allowed iff `owner == username`. 0.8: the key is the canonical
+spelling Bunko wrote; a lookup that misses falls back to the filename fold (full Unicode case
+folding and canonical normalization) over every row, taking a row only when its spelling leads, through the
+folder listings segment by segment, to the very entry the request reaches (`fsutil::ListedWalk`):
+a volume or series folder respelled outside Bunko keeps its uploader on every host. A row that
+spells a listed entry of its own (a case variant a case-sensitive disk or a cloud folder holds
+beside this one, shadowed) belongs to that entry, never to the one the request reaches. A DELETE
+or MOVE takes the matched row along (see db-auth-admin `get_volume_owner`).
 Consequently an uploader can delete **files** they uploaded (and their sidecars/layers) but never a folder.
 
 ### 4.7 `gate_read(environ, start_response, path)` (`auth.py:441-468`)
@@ -637,7 +759,8 @@ Physical layout: `<base>/library/` (shared), `<base>/inbox/` (never exposed), `<
 | `/` | virtual collection, displayname `mokuro-bunko`, only member `mokuro-reader` | none |
 | `/mokuro-reader` | virtual **merged** collection | none |
 | `/mokuro-reader/volume-data.json`, `.../profiles.json`, `.../goals.json` | file; **only visible to an authenticated user**; maps to that user's own file | `users/<username>/<name>` |
-| 0.7.8: `/mokuro-reader/positions.json`, `/mokuro-reader/history/**` | the same per-user rule: `positions.json` a file, `history` and `history/<device>` collections the reader creates (MKCOL 201; 405 when it exists; 409 without its parent), `history/<device>/<file>` files (PUT ≤ 16 MiB, 413; ≤ 256 MiB an account, 507). Depth 1 on `/mokuro-reader` lists `history/` to its owner only; Depth infinity on `/` and `/mokuro-reader` adds the caller's own tree and nobody else's | `users/<username>/…` |
+| 0.8: `/mokuro-reader/positions.json`, `/mokuro-reader/history/**` | the same per-user rule: `positions.json` a file, `history` and `history/<device>` collections the reader creates (MKCOL 201; 405 when it exists; 409 without its parent), `history/<device>/<file>` files (PUT ≤ 16 MiB, 413; ≤ 256 MiB an account, 507). Depth 1 on `/mokuro-reader` lists `history/` to its owner only; Depth infinity on `/` and `/mokuro-reader` adds the caller's own tree and nobody else's | `users/<username>/…`; for a cloud library's `progress_user`, the cloud root itself (0.8 design §10) |
+| 0.8: `/mokuro-reader/<folder>/<Vol>.edit[-<n>].mokuro` (D27: the id read folded, `V.EDIT.mokuro` and `V.ed<U+200B>it.mokuro` included and kept as `<listed archive stem>.edit.mokuro` whatever spelling the library folder lists, and no listed `.cbz`'s own primary, sidecar names rule 2) | a **personal correction**: each signed-in caller's own file at the same path, anonymous none (404). Listed (Depth 1 and infinity) only to its owner and only beside its `.cbz`. PUT: the `.cbz` must be listed (409 `no-volume`), plain lowercase `.mokuro` (`.gz` 403, other spellings 409), body a JSON object with a `pages` array and no `ocr_engine` (422 `not-a-layer`), ≤ 32 MiB (413); `curated` takes the same checks. A PUT into the shared folder itself (`curated`, or the cloud-root owner's correction) while the folder lists the file in a spelling Mokuro Reader 1.11 and 1.12 pair with no volume (`V.Curated.mokuro`, `STRASSE.curated.mokuro` beside `Straße.cbz`) and the client asked for another (its own spelling, `PathCase` keeps it as `AsSent`): 409 `case-variant`, retry false, naming the rename; a PUT in the listed spelling is taken. MOVE/COPY only to another correction name (403 otherwise), with no archive check. No upload record, no OCR row, no provenance rewrite; audited as `personal`. Every account's overlays follow their volume (`PersonalOverlays`): an archive MOVE renames them to the new stem, a folder MOVE carries them, and so do the same changes made in a cloud folder and a case merge (a trashed byte-identical loser's go to the kept spelling); a duplicate-folder merge keeps the path, so they stay valid. One already at the destination is kept and the moving one takes the next free `edit-<n>`. A deleted archive or folder takes them along (rule 6 decides which stem is the archive's); an overlay folder is matched to the library folder in any case, except one spelled like a library folder of its own (a shadowed case variant on a case-sensitive disk): that stays that folder's, untouched by anything done to the one that shadows it, and while it is the account's only overlay folder of that name the shadowing folder's corrections are not read (404 on GET; on a folding `users/` disk they would be one folder) and their writes answer 409 (the two library folders are a frozen case-variant group) and a hook moving a volume there leaves the correction in place (a case merge: the folder is the winner's once the loser is gone); a `Depth: infinity` listing shows each overlay under the library folder's listed spelling, as `Depth: 1` does; a self-delete removes `users/<u>/` with them, an admin soft delete keeps them | `users/<username>/edits/<rel>`; for a cloud library's `progress_user`, the physical `library/<rel>` (hidden from everyone else) |
 | `/mokuro-reader/<anything else>` | shared library file/collection | `library/<rel>` via `safe_resolve_under` |
 | `/inbox`, `/inbox/*` | **nothing**: `get_resource_inst` returns `None` => GET/PROPFIND/DELETE 404 (PathMapper maps it but the provider never serves it) | |
 | every other path | `None` => 404 | |
@@ -648,7 +771,17 @@ Physical layout: `<base>/library/` (shared), `<base>/inbox/` (never exposed), `<
 user dir containment failure -> `None`; **file exists** -> file resource, else `None` (so a GET before
 the first save is 404 and the file is created by PUT through the parent's `create_empty_resource`).
 Library path: `virtual_to_physical` -> `None` if it escapes the library (traversal and
-symlink-out), `is_dir()` -> folder resource, `exists()` -> file resource, else `None`.
+symlink-out), `is_dir()` -> folder resource, `exists()` -> file resource, else `None`. **Rust 0.8:**
+existence is decided from the listings: every segment must be listed exactly as requested, as the
+entry a request for it reaches (`path_case::reachable_as_spelled`), else `None`, never by opening the
+requested spelling (so `Vol 2.cbz` beside a listed `vol 2.cbz` is missing on APFS, NTFS and casefold
+too, and a hidden entry, below, is missing for everyone). A per-user path (`Target::Progress`) is
+found the same way: under `users/<u>/` its per-user name is the canonical one when that folder lists
+it so (a stray `Goals.json` made beside `goals.json` outside Bunko is left alone, never read or
+written), else the entry it lists in another spelling (a `Goals.json` alone is the account's
+`goals.json`, read and written under its own spelling), and each segment must be listed exactly so;
+in the cloud-root owner's
+folder the name is the canonical one, so a listed `Goals.json` is not found there on any host.
 
 Per-user isolation: two users PUT/GET the same URL and get different files. `users/<username>` is
 created lazily by the first PUT of a progress file (`create_empty_resource`, `resources.py:1313-1317`).
@@ -678,7 +811,31 @@ auth gate (4.3 step 5/6, 4.4 steps 2-3).
 * physical folder -> `os.scandir` order (unsorted, filesystem order). Nothing is filtered: hidden files,
   `thumbnails/`, `.nocover`, `.mokuro-write-test` and in-flight upload staging files
   (`.<name>.upload-*.tmp`, section 8.9) are all listed. (Rust: sorting is fine; hiding staging files
-  would be an improvement, Q3.)
+  would be an improvement, Q3.) **Rust 0.8:** in-flight staging files and the temporary
+  `.bunko-case-*` name of an interrupted case-only rename are never listed (nor copied, nor entered by
+  the OCR walk; doctor names the latter); a shadowed case variant is never listed, nor is a file sidecar
+  names rule 2 gives to a shadowed archive (`v.mokuro`, `v.webp`, `v.edit.mokuro` beside a hidden
+  `v.cbz`; `FoldGroups::hidden`). No request reads either: PathCase never resolves a spelling onto
+  one, a read answers 404. Writes: the freeze, below.
+* **The freeze (0.8, `bunko_core::fold_groups`).** A folder listing two or more names that fold alike
+  (the one fold) holds a case-variant group. Until it is merged by hand it is frozen: every
+  member (the reachable winner included), every file rule 2 gives, or would give once written, to
+  an archive of the group or to an archive whose own files hold a member (`Vol.cbz` beside
+  `VOL.mokuro` and `vol.mokuro`; `STRASSE.mokuro` beside `Straße.cbz` is such a file too),
+  and everything inside a member folder. A PUT, DELETE,
+  MKCOL, COPY, MOVE, PROPPATCH or LOCK whose target, COPY/MOVE source or destination is frozen, in
+  any folder on the way, answers `409 Conflict` before anything else in DAV (after PathCase and the
+  auth gate), as spelled and where the handler would write it (the physical path the request
+  resolves to: a `.` segment, `%2E` included, stays in its folder, symlinks are followed, `\` is a
+  separator on Windows; a `..` segment is held, never "not frozen"), its body naming the folder and the members and pointing to doctor and MIGRATING-0.7's
+  manual merge (`methods::frozen_refusal`); so does a DELETE, COPY or MOVE of a folder holding a group
+  anywhere below it, and a COPY or MOVE onto one (checked again under the folder's write lock). A
+  new archive whose own files rule 2 (R4: an exact stem is the archive's primary) would take one
+  the group holds or hides is frozen too (`V.edit.cbz` beside a frozen `V.cbz`'s `V.edit.mokuro`,
+  `v.hayai.cbz` beside a hidden `v.cbz`'s `v.hayai.mokuro`): writing it would move that file out of
+  the group. A correction (overlay) of a frozen archive's name answers 409 too. Reads (GET, HEAD, PROPFIND) are unchanged: the winner is served, the losers stay
+  hidden. Decided from the folder listings alone, the same on every host; a case-insensitive disk can
+  hold no group, so nothing is frozen there.
 * `OSError` while listing -> empty list.
 Child kind comes from the DirEntry (`is_dir(follow_symlinks=True)`), with `stat` pre-populated
 (`follow_symlinks=True`). Listing therefore does **not** apply `safe_resolve_under`: a symlink pointing
@@ -733,6 +890,11 @@ statuses below are those of an authorised caller.
   `UploadMiddleware`, `X-Mokuro-Put: verified` for DAV paths, section 9).
   * existing collection (incl. `/`, `/mokuro-reader`): `Allow: OPTIONS, HEAD, GET, PROPFIND, DELETE, COPY,
     MOVE, PROPPATCH, LOCK, UNLOCK` (note: no PUT/MKCOL listed even though MKCOL under it is permitted).
+    **0.8 (X9):** the list follows the account, `PUT, MKCOL` inserted after `PROPFIND`: an AddFiles
+    account gets both on every collection at or under `/mokuro-reader`; a WriteProgress account
+    without AddFiles (`registered`) gets both on `/mokuro-reader` and `history/**`, and `PUT` alone on
+    library collections (its personal corrections, D27). Anonymous, processor, `/` and `/inbox`
+    keep the list above. Advisory only: `authorize()` still decides each request.
   * existing file: `Allow: OPTIONS, HEAD, GET, PROPFIND, PUT, DELETE, COPY, MOVE, PROPPATCH, LOCK, UNLOCK` and
     `Accept-Ranges: bytes` unless `support_ranges()` is false (nginx offload).
   * non-existent path whose **parent resolves to an existing collection**: `Allow: OPTIONS, PUT, MKCOL`
@@ -813,7 +975,24 @@ Order of checks and effects:
    * physical folder parent: `safe_resolve_under(folder, name)`, `None` -> `403`. (No directories are created.)
    Existing file: DAV-lock check on it.
 5. `begin_write` (below): path write-lock; on conflict `423 Locked` ("Resource is locked by another write
-   operation") + audit `lock_conflict` (`operation: "write"`).
+   operation") + audit `lock_conflict` (`operation: "write"`). **0.8:** the lock is keyed by the folded path,
+   and a library file that is not there as spelled is checked again under it, from the folder listing: when
+   the folder lists the name in another spelling (an upload in that spelling took it after PathCase
+   resolved this request; a group is refused before, by the freeze), or the caller's own correction
+   in that folder does (`V.edit.mokuro` in its overlay, for a library file `v.EDIT.mokuro`: its listings
+   show both), the PUT answers `409`, reason `case-variant`, retry true,
+   nothing staged; sent again, it reaches that file and is judged as a write to it. The same answer on
+   every host (a case-insensitive disk no longer writes over the other spelling's file). A COPY or MOVE
+   destination is checked the same way under its write lock (409), and an MKCOL under the folder name's
+   write lock (405). Bunko never creates a second spelling.
+   **0.8, the one name refusal (sidecar names rule 2, `methods::name_refusal`):** a PUT, MKCOL,
+   PROPPATCH or LOCK of a library name, or a COPY or MOVE onto one, whose volume-file suffix (`.cbz`,
+   `.mokuro`, `.mokuro.gz`, `.webp`, `.nocover`) only its fold shows (`bunko_core::names::hides_suffix`:
+   `V.cb<U+200B>z`, `V.mo<U+212A>uro`, `V.cbz<U+200B>`) answers `409` for every account, reason
+   `unsupported-name` in a PUT's verdict, unless the folder (or, for a correction, the caller's overlay
+   folder) already lists the name in some spelling: then the write lands on that entry. Stateless and
+   listing-free otherwise; reads, DELETE and a MOVE away are never refused. Every other crafted
+   spelling decides exactly as its canonical twin (one fold); the 0.8 betas' `ambiguous-name` is retired.
 6. Body streamed (8192-byte reads) into the writer; `close()` runs the finalize/verify/commit sequence (8.9). Any
    exception: `end_write(with_errors=True)` aborts the writer (temp file discarded, path lock released) and the
    request fails with the exception's status (non-DAV exceptions -> `500`; `DAVError` keeps its code, e.g. `422`,
@@ -845,7 +1024,8 @@ On a successful commit `_on_write_committed(existed_before)` (`resources.py:643-
    does not change the SQL: both branches are identical). So a PUT over an **untracked** archive by a role that may
    replace it (`MODIFY_DELETE`) makes the writer its recorded uploader/owner; over a tracked one only the modifier
    fields move. A sidecar path (`.mokuro`, `.webp`, ...) only updates `last_modified_*` of an existing row, never
-   creates one (so sidecar edits cannot capture a volume).
+   creates one (so sidecar edits cannot capture a volume). Rust 0.8: not called for a new archive with the name
+   of a hidden volume (4.3, series owners).
 3. `_forget_ocr_records(db, rel, archive_too=False)`: a PUT of `*.mokuro`/`*.mokuro.gz` deletes that sidecar's
    provenance row (`forget_ocr_sidecar`); a `.cbz` PUT keeps its sidecar rows. (OCR-provenance, OCR-QUEUE.)
 4. Audit event `edit` (existed) or `upload` (new): `target_type` `library` (`target_path`
@@ -893,6 +1073,88 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
    (`target_type library_folder`). Virtual folders (`/`, `/mokuro-reader`) have no `folder_path`: **no-op, still `204`**.
 4. Success: `204 No Content`, `Content-Length: 0`. A failure on the root -> that status; several errors -> `207`
    multistatus of `<response><href/><status/></response>`.
+5. **Rust 0.8: `204` only when the storage said yes to every file.**
+   * Before the first file goes, each one of the volume is asked about (`fs::removable`), and on the server's own disk
+     those of every volume of a series and its folder (no other files in it): when one cannot go, as another program on Windows has it open without
+     sharing its deletion, the answer is the error that its removal would give, and everything stays. In a library
+     folder a file in use is asked about three times, as its removal is tried. A cloud is not asked. What changes
+     after that ends as below.
+   * A `.cbz` goes as its text, cover and layers, then the archive, then the corrections (`edit`, `curated`), and
+     the first file that stays ends it with an error. So does an archive that is there again: it is asked for before
+     each correction, and the folder is listed at the end. Nothing more goes then, `503`. What came to the volume
+     meanwhile goes at the end too, and the folder is listed once more then: what is still there is `503`. The
+     volume's records, and every account's own corrections of it, go once the archive went, whatever stays beside it.
+   * A file by itself (a text, an account's own correction) and the folder of a series are looked for after the
+     storage's yes. One that is still there is `503`, and the next DELETE goes on: a pool of disks can hold several,
+     and one goes for each yes.
+   * A symbolic link in the library goes itself, as the volume, the file or the series of its name: by a DELETE, by a
+     MOVE onto it and by a COPY of a file onto it. What it leads to stays. (A folder is copied into the one that the
+     link leads to.) So does a link to nothing, when the place that it names is in the library. One that leads out of
+     the library is refused when it is asked for by its own name, whether something is there or not, as that can be on
+     a disk that is away: DELETE `404`, MOVE or COPY onto it `403`. The library does not list a link to nothing: its
+     volume is hidden (below). As long as a link is there, whatever it leads to, a DELETE of it is not `204`.
+   * A network share lists a file or a folder whose removal it said yes to until nobody has it open any more. That one
+     is gone too, for the rest of the request (`Effects::went`), as long as it is only listed (`fs::is_going`): nothing
+     can be opened there, by "not found" or, on Windows, by the system's own "delete pending". Only a plain file or a
+     folder is opened for that: anything else is there. One that can be opened, or where nobody can say, is there. Such
+     a file's folder cannot go yet: a DELETE of the series, or a MOVE onto it, is `503` then, with its volumes gone and
+     forgotten, and the next one takes the folder. A later DELETE of such a file is `503` until nobody reads it, and so
+     is one that finds it left of a volume. Where the storage does not give the name of an archive to a new file until
+     then, a COPY onto it is an error.
+   * A `.cbz` that is not there is `204` only when its folder lists nothing more of it: the files that a DELETE of
+     the archive would take, by any spelling of its name. Where the answer would be `204`, what is listed goes
+     first, also when somebody removed the archive by hand (this leaves the records alone): under the DAV and write locks
+     of an ordinary DELETE, looked at again under them, the corrections last, each file with the storage's yes and
+     an audit entry of its own. Whatever stays is an error, and the next DELETE takes the rest. Once the archive is
+     listed again nothing more goes: `503`. Where the answer is an error, as the volume can be on a disk that is
+     away, nothing goes at all. A file that a listed archive has is not left over and stays, whatever its name could
+     mean too: `V.id.mokuro` beside `V.cbz` is the layer `id` of that one, once `V.id.cbz` is not there.
+   * What is left of a volume is deleted by whoever could delete the volume, and by the account whose DELETE broke
+     off. That one is known by its audit entry, `delete` of the archive with `details {"complete": false, "left":
+     {<file>: <version>}}`: while each file has that version and no volume of the name has a record. By the same
+     entry such a volume counts as gone, whatever else the library shows. When the archive is there again, the entry
+     has the corrections that were beside it when it went and did not go, with the versions they had then.
+   * A DELETE of a series goes volume by volume on the server's own disk: when one breaks off, the others go, and
+     the next DELETE, of the series or of that volume, takes the rest. The folder goes last. When it stays, that is
+     an error too, but for the empty folder that a disk is mounted on: that counts as gone, whatever the system
+     answered to its removal. It is known by its device, which is not that of the folder around it, or on Linux by
+     its mount id (`fs::is_mounted`); where the system tells neither, by the answer "in use".
+   * A volume Bunko has a record of (`volume_uploads`, `ocr_sidecars`, `volume_identities`, `series_entry_cache`)
+     and the library does not list is *hidden*, unless another listed archive has its id. The name asked for and the
+     recorded one are compared by the filename fold. A DELETE of it is
+     `503`, `Retry-After: 60`, never `404`, unless it is *gone* (below). `V.id.mokuro[.gz]` belongs to `V.cbz` as a
+     layer and to `V.id.cbz` as its text here: it is hidden with either. A `PROPFIND` with `Depth: 0` of a missing series folder that has hidden
+     volumes is answered as a folder, for an account that may add files (any other gets the `404`): Mokuro Reader
+     sends the DELETE or the upload only then. A PUT into such a series makes the folder, and so does a MKCOL;
+     neither changes who owns the series.
+     With a volume goes its id under any other name that is not listed and that no other table has: a rename left
+     it there.
+     So does all that is recorded of it, its uploader too, under any other spelling of its name that is not listed:
+     one name is one volume. A name whose file or folder was renamed in the connected storage itself counts as
+     listed until its records have followed (`LibraryStore::moving`), and so does one that is gone from there and
+     can turn out to be renamed. The same holds for everything else that forgets or moves records and corrections
+     by another spelling, after a DELETE, a MOVE or a change in the storage. When Bunko deletes what was renamed
+     before the records have followed, they go too, if the two names differ in their spelling only.
+   * What is not listed is *gone*, and not on a disk that is away, when the library shows at that moment that its
+     place is there. Its series folder lists an archive, in it or below, and the library folder another series that
+     Bunko has a record of, if there is one; or its series folder is not listed, and at least half of the other
+     series with records are, and at least one. A series folder without an archive, a folder that cannot be read
+     and a remote store that is not `Online` prove nothing. A DELETE of a hidden volume or series that is gone, and
+     of any missing `.cbz`, `.mokuro`, `.mokuro.gz` or `.webp` that is, is `204`, as often as it is sent. The DELETE
+     forgets nothing and has no audit entry: Bunko did not see it go. A volume or series that a connected folder or
+     WebDAV server lists no more, and that is gone by the same rule once the grace is over, is forgotten as after a
+     delete (0.8-remote-storage.md 5.4): Bunko never knew it from then on. Nothing watches the server's own disk.
+   * What is there by another spelling of its name when the DELETE looks again is not gone: `503`.
+   * Before each such `204`, and that of the last point, a connected storage (`LibraryStore::has_any`) is asked itself whether it has that file,
+     that folder or one of the hidden volumes of the folder, in any letter case and Unicode form, whatever its
+     index lists. If it has, or does not say, the answer is `503`. In every library a folder with hidden volumes is
+     looked at again once they are found to be gone, and again before the rest of it goes: if other volumes are in it
+     by then, that is `503`.
+   * A folder with hidden volumes in it that are not gone is `403` and nothing of it goes: its volumes go one by
+     one. When they are gone the rest goes, and only that is forgotten. In both cases, and when a DELETE breaks
+     off, the series keeps its owner.
+   * A `.mokuro`, `.mokuro.gz` or `.webp` that is not there, that belongs to no hidden volume and whose archive its
+     folder does not list either is `204` in any case: Mokuro Reader can delete the archive first.
 See QUIRK 14.3 for the lock-conflict "wipe" path on virtual folders.
 
 #### 8.3.6 MKCOL (`request_server.py:488-539`, `resources.py:1340-1373`)
@@ -928,18 +1190,36 @@ Bunko-specific handlers (authoritative semantics):
 
 * **File MOVE** (`handle_move`): destination resolved with `PathMapper.virtual_to_physical`; source and destination
   must be the same class (`library`->`library` or `progress`->`progress`, else `handle_move` returns False: QUIRK
-  14.1). Locks `[src, dst]` (sorted by casefolded resolved path; `423` + audit on conflict). Steps:
+  14.1). Locks `[src, dst]` (sorted by casefolded resolved path; `423` + audit on conflict). 0.8: a MOVE that
+  only changes the case of its source answers `409 Conflict` before anything is deleted while the destination
+  still exists as another entry, or (checked under the locks, from the listing) while the source's folder lists
+  any other spelling of the name besides the source (a case-variant group: the freeze refuses it first). A
+  file DELETE or MOVE takes only the sidecars the folder lists (rule 2), never a constructed
+  `<stem>.mokuro` opened on the chance it exists. Steps:
   `_remember_primary_uuid`; `mkdir -p dst.parent`; `os.replace(src, dst)` (atomic; overwrites); `archives_removed += [src]`
   if `.cbz`; `archive_written = dst` if `.cbz` in library; DB `rename_volume_upload(old, new)` (ownership follows
   the file; upsert); `_forget_ocr_records(old)` (archive => all sidecar rows of the old volume) and
   `_forget_ocr_records(new, archive_too=False)`; audit `move` with `details {"destination": <header path>}`.
   **Sidecars are NOT moved** (they stay under the old name; pinned by
   `test_move_library_file_as_admin_preserves_sidecars_and_owner`). `204`.
+  **0.8 (Rust):** one exception, a cover the server's thumbnailer made in the last ten minutes
+  and nobody replaced since (by size): a `.cbz` MOVE inside the library takes it to the new
+  stem, or removes it when the new stem has a cover already (`DavHooks::archive_moved`; a
+  DELETE or a MOVE away removes it, `archives_removed`). A reader renaming a volume moves its
+  cover before the archive, and a cover made in between, from the archive still under the old
+  name, would otherwise be left beside nothing. A WebDAV MOVE or DELETE does it before it
+  answers, on a cloud library too, so a listing right after it never shows the stray cover. A
+  move or removal seen in the cloud does it just after, on one thread that runs these in order
+  (a MOVE's "goes along" before its "archive gone"), never on the store's events thread. A
+  removed FOLDER takes no cover (`Series/` is not `Series.cbz`). Pinned by
+  `crates/bunko-server/tests/cover_rename.rs`, `cloud_bridge_put.rs` and `cloud_e2e.rs`.
 * **File COPY** (generic loop -> `copy_move_single(is_move=False)`): locks `[dst]`; `mkdir -p dst.parent`;
   `shutil.copy2` (preserves mtime/permission bits); `archive_written = dst` if `.cbz`; DB `_forget_ocr_records(new, archive_too=False)`;
   audit `copy`. **No `record_volume_upload` for the copy (the copy is untracked/unowned; QUIRK)**. Sidecars not
   copied. `201` (new) / `204` (overwrite; WsgiDAV `delete()`s the existing destination file first, which also
-  runs the file `delete` side effects, i.e. its sidecars go if it is a `.cbz`).
+  runs the file `delete` side effects, i.e. its sidecars go if it is a `.cbz`). **0.8:** where a DELETE of the
+  `.cbz` at the destination broke off, what that left goes first (8.3.5, by its audit entry; not with
+  `Overwrite: F`), or the COPY is an error. Nothing else goes for a COPY or MOVE to a name where nothing is.
 * **Folder MOVE**: if the destination exists (`Overwrite: T`) WsgiDAV first `delete()`s it (rmtree + DB forgets,
   as DELETE). Then `move_recursive`: requires `folder_path` set and destination in the library
   (`support_recursive_move`); locks `[src, dst]` (`423` on conflict); records `.cbz` volume paths under the folder;
@@ -947,9 +1227,17 @@ Bunko-specific handlers (authoritative semantics):
   DB: for each recorded volume `rename_volume_upload(old, new)`, `rename_ocr_sidecars_under_prefix`,
   `rename_volume_uuids_under_prefix` (if the new prefix is outside the library: `forget_*_under_prefix` instead);
   audit `move`. Pinned by `test_move_series_folder_as_admin_preserves_sidecars_and_owner`.
-* **Folder COPY** (generic): `Depth: infinity` copies the tree pre-order (folders `mkdir -p`, files as File COPY);
+* **Folder COPY** (generic): 0.8 locks `[dst]`, the whole destination folder, until the copy is done.
+  `Depth: infinity` copies the tree pre-order (folders `mkdir -p`, files as File COPY);
   when the destination exists and is a collection too, destination members absent from the source are deleted first
-  (RFC 9.8.4 no-merge); `Depth: 0` creates only the destination folder. Folder `copy_move_single` creates the
+  (RFC 9.8.4 no-merge); `Depth: 0` creates only the destination folder. **0.8:** members pair by name in any
+  case, as on a case-insensitive disk, on every host: a destination member is absent only when no source member
+  folds like it, a source member is copied onto the destination member spelled in any case (which keeps its
+  spelling), and the delete hooks get the paths really listed. A source or destination folder holding a
+  case-variant group anywhere below it answers 409 (the freeze), and a member whose name the
+  destination lists only in another spelling answers 409 rather than making a second one. A destination with
+  hidden volumes (8.3.5) that are not gone is `403` and nothing of it goes; when a member that was listed is
+  not there any more, or a volume is out of sight once the others went, that is `503`. Folder `copy_move_single` creates the
   destination directory only if it is a library path (`dest_type == "library"`).
 * The auth gate only requires `MODIFY_DELETE` (or progress write for per-user *source*) and checks the
   Destination only for compiled metadata paths (4.3 step 6).
@@ -971,7 +1259,8 @@ Nothing in the repo or reader uses this. **Proposal: DROP** (or answer `207` wit
 
 Auth: progress files by `WRITE_PROGRESS` holders, otherwise `MODIFY_DELETE`; never on compiled metadata.
 WsgiDAV's in-memory `LockManager(LockStorageDict)`; nothing is persisted; **default timeout 604800 s (1 week)**,
-header `Timeout: Second-N | Infinite` (values over ~10 years => infinite).
+header `Timeout: Second-N | Infinite` (values over ~10 years => infinite). *Rust: a week is also the most given,
+`Infinite` included; one account holds at most 100 locks (`507`), and an `owner` over 4 KiB is refused (`400`).*
 
 * LOCK on an **existing** resource: `Depth` default `infinity` (only `0`/`infinity` else `400`); body
   `<D:lockinfo>` with `lockscope` (`exclusive`|`shared`), `locktype` `write`, optional `owner`
@@ -1034,14 +1323,14 @@ All DB calls are best-effort inside the request thread (a DB failure surfaces as
 
 | Operation | `volume_uploads` | OCR provenance / identities | Audit `action` (target_type) |
 |---|---|---|---|
-| PUT `.cbz` new / replace | insert row (uploader = writer) if none; else update `last_modified_by/at` only | none | `upload` / `edit` (`library`) |
+| PUT `.cbz` new / replace | insert row (uploader = writer) if none; else update `last_modified_by/at` only. Rust 0.8: nothing for a new archive with the name of a hidden volume | none | `upload` / `edit` (`library`) |
 | PUT sidecar (`.mokuro/.webp/...`) | updates `last_modified_by/at` of an EXISTING row only | `.mokuro[.gz]` -> forget that sidecar row | `upload`/`edit` (`library`) |
 | PUT progress file | none | none | `upload`/`edit` (`progress`) |
 | DELETE `.cbz` | forget row | forget all sidecar rows + volume uuid | `delete` |
 | DELETE other file | none | sidecar -> forget its row | `delete` |
 | DELETE folder | forget rows under prefix | forget sidecars + uuids under prefix | `delete` (`library_folder`) |
-| MOVE file | rename row | forget old (all sidecars of old volume), forget new sidecar row | `move` |
-| MOVE folder | rename each row | rename sidecar + uuid prefixes | `move` |
+| MOVE file | rename row (Rust 0.8: to the name of a hidden volume, forget it) | forget old (all sidecars of old volume), forget new sidecar row | `move` |
+| MOVE folder | rename each row (Rust 0.8: as for a file) | rename sidecar + uuid prefixes | `move` |
 | COPY file | none (untracked copy) | forget new sidecar row | `copy` |
 | MKCOL | none | none | `mkdir` (`library_folder`) |
 | any 423 | none | none | `lock_conflict` with `{"operation": ...}` |
@@ -1053,18 +1342,39 @@ exists (never in the PROPFIND cache's synthetic requests).
 
 Process-local registry `_PATH_WRITE_LOCKS` of held paths, **non-blocking**:
 
-* key = tuple of **casefolded** parts of `path.resolve()`.
+* key = tuple of **casefolded** parts of `path.resolve()` (Rust 0.8: the filename fold, full Unicode case folding
+  and canonical normalization, per part, so a decomposed spelling conflicts with the composed one).
 * `acquire(path)`: fails (False) if ANY held key conflicts, i.e. is equal to, an **ancestor** of, or a **descendant** of
   the candidate; else records and returns True. (A folder move blocks writes inside it and vice versa; `Series/Vol.CBZ`
   conflicts with `series/vol.cbz`.) `blocking=True` raises `ValueError`.
 * `_try_acquire_all(paths)`: sorts by casefolded resolved string, acquires all-or-none (rolls back).
 * `path_write_lock(path)` context manager for non-DAV writers (the metadata compiler writes `series.json`/`catalog.json`
   under the same lock so it cannot interleave with an upload or folder move): raises `DAVError(423)` when busy.
-* Held by: `begin_write` (from first byte until close/abort), file `delete`, folder `delete`, file `handle_move`
-  (`[src, dst]`), file `copy_move_single` (`[dst]` copy / `[src,dst]` move), `move_recursive` (`[src, dst]`).
+* Held by (0.5.2; 0.8 see below): `begin_write` (from first byte until close/abort), file `delete`, folder `delete`,
+  file `handle_move` (`[src, dst]`), file `copy_move_single` (`[dst]` copy / `[src,dst]` move), `move_recursive`
+  (`[src, dst]`).
 * Conflict => `DAVError(423, "Resource is locked by another write operation")` + audit `lock_conflict`; **reads are not
   blocked and see the old file until the atomic replace** (pinned by `TestConcurrentRead`).
 Rust: a `Mutex<Vec<Vec<String>>>` (or tree) with the same prefix/casefold conflict rule; release on drop.
+
+**0.8: DELETE, MKCOL, COPY and MOVE wait** (`methods/write.rs` `answer`, `PathWriteLocks::wait`). Bunko's own writers
+(cover maker, OCR install, metadata compiler) hold a volume's names for a moment, and Mokuro Reader does not repeat
+these requests. All locks of a request are taken at once, before its first change (`hold`): `[src, dst]` for a MOVE and
+for a correction's COPY, `[dst]` for any other COPY. A DELETE of an archive that is not there takes that of the archive
+and of each file that is left of it (8.3.5). The owner rules are asked again under them, for just these files: when
+there is another one by then, the answer is `503`, `Retry-After: 60`, and the next DELETE takes it. When one is held:
+* the request asks again every 50 ms, for 5 s in all. It holds no lock and no thread meanwhile, and a client that hangs
+  up ends the wait;
+* once it has the locks, the whole request is answered again under them, from the refusals before the method on: source,
+  destination, conditions, owner rules and names count as they are now (404, 405, 409, 412 as for a new request);
+* when a file that would go (the target of a DELETE, the destination of a COPY or MOVE, in a folder every file but what
+  Bunko writes there itself) was uploaded or replaced since the request came, it answers `423` and changes nothing;
+* after 5 s: `423` and one audit `lock_conflict`, as without the wait.
+
+In a DELETE of one file, the text, cover or other layer of a listed volume (not a correction or the curated layer) is not
+compared, whoever wrote it last. A PUT whose lock is held answers `423` at once, with `retry: true`. Only while another
+request is making a series folder, its own or any other, does it wait for the end of that and ask once more
+(`lock_in_new_series`). A COPY or MOVE of a folder onto one above it is refused (403) before any lock.
 
 ### 8.8 Writers (`resources.py:1476-1852`): atomic, verified, digest-checked
 
@@ -1082,6 +1392,8 @@ Rust: a `Mutex<Vec<Vec<String>>>` (or tree) with the same prefix/casefold confli
   `abort()` (client disconnected / error elsewhere): discard temp, destination untouched, no outcome.
 * Error mapping: `OSError` errno in `{ENOSPC, EDQUOT}` -> `507 disk-full` ("The server's disk is full; the upload was not stored.", retry false);
   any other `OSError` -> `500 server-error` ("The server failed <writing the upload|saving the upload|checking the upload|reading the upload back|moving the upload into place>: <strerror>.", retry true).
+  **Rust 0.8:** the text ends after what failed; a signed-in admin's `detail` adds the
+  error's own message.
 * Size check: `expected_size` (the `Content-Length`) set and `!= staged size` (shorter OR longer) -> `422 truncated`
   ("Received N of M bytes; the upload was cut short.", retry true). No `Content-Length` (chunked) -> no check.
 * Digest check: if `Content-Digest` parsed, SHA-256/512 of the staged bytes != expected -> `422 corrupted-in-transit`
@@ -1176,7 +1488,7 @@ Tests: `tests/unit/test_nginx_accel.py`, `tests/integration/test_webdav_ops.py::
 
 | Path | When | Notes |
 |---|---|---|
-| `<base>/library/`, `inbox/`, `users/`, `library/thumbnails/` | startup (`ensure_directories`, also by `PathMapper.ensure_directories` and `create_app`) | mkdir -p; default permissions per umask |
+| `<base>/library/`, `inbox/`, `users/`, `library/thumbnails/` | startup (`ensure_directories`, also by `PathMapper.ensure_directories` and `create_app`) | mkdir -p; default permissions per umask. Rust 0.8: no `library/thumbnails/` (an empty one is removed) |
 | `<dir>/.mokuro-write-test` | startup validation, in `base`, `library`, `inbox`, `users` | write `ok` then unlink |
 | `<base>/mokuro.db` | `create_app` | SQLite (DB spec) |
 | `<base>/logs/<server log>` (+ rotated copies) | `run_server` | 2 MiB x 5 |
@@ -1232,7 +1544,7 @@ Resolution of `(status, reason, detail, retry)`:
    `archive-damaged`, `archive-refused`, `not-an-archive` -> `422`; `disk-full` -> `507`; `server-error` -> `500`).
 2. else by the inner status `code`: `401` -> `forbidden`, retry false, `Sign in to upload.`; `403` -> `forbidden`,
    retry false, `This account may not upload this file.`; `429` -> `forbidden`, retry false,
-   `Too many failed sign-ins; wait and try again.`; `507` -> `disk-full`, `The server's disk is full.`, retry false;
+   `Too many failed sign-ins; wait and try again.`; `507` -> `disk-full`, `The server's disk is full.`, retry false (0.8: the full disk layer's own sentence, section 2.1);
    anything else (`405 409 412 415 423 501 ...`) -> `server-error`, retry = `code >= 500 or code in (408, 423)`,
    detail `The server could not store the upload (<code>).`.
 3. Status line `"<code> " + http.HTTPStatus(code).phrase` (`422 Unprocessable Content` on Python >= 3.13,
@@ -1278,6 +1590,11 @@ port may implement them without a cache (Q6).
    untouched; otherwise the XML is re-serialised with declaration `<?xml version='1.0' encoding='utf-8'?>`. Other
    paths get no injection. Pinned by `test_propfind_mokuro_reader_depth_infinity_authenticated_injects_progress`,
    `..._root_depth_infinity_authenticated_injects_progress`, `test_utf8_user_gets_propfind_cache_injection`.
+   **0.8 (D27, personal corrections):** every cached collection at or under `/mokuro-reader` (and `/`) also
+   gets the caller's own `<Vol>.edit[-n].mokuro` files below it appended, each only beside its `.cbz`: the overlays
+   under `users/<u>/edits/<prefix>`, or for a cloud library's `progress_user` the physical files the anonymous walk hid,
+   which the entry keeps rendered beside the shared part (`owner_tail`). Anonymous gets none. An overlay write
+   invalidates nothing (no shared listing holds it); a write of the owner's physical file drops the entries above it.
 5. Response: status `207`; stored headers minus `Content-Length`/`Content-Encoding`/`Transfer-Encoding`, plus
    `Vary: Accept-Encoding`, plus `Content-Encoding: gzip` (level 6) iff `"gzip"` appears anywhere in `Accept-Encoding`
    (no q-value parsing), plus `Content-Length`. The stored `Date` header is the generation time (stale on hits; QUIRK).
@@ -1336,7 +1653,7 @@ Document (`build_document`, `queue_file.py:64-95`; `json.dumps(..., separators=(
  "generated_at": "YYYY-MM-DDTHH:MM:SSZ",          # UTC, excluded from the ETag
  "held": null | {"reason": <plain code string>},
  "next_check_after": null | <int seconds>,        # recheck_after(all jobs, now) (section 9)
- "pending_volumes": <int>,                        # ALL waiting volumes; `volumes` lists running + only the next 100 waiting
+ "pending_volumes": <int>,                        # every waiting volume (a job waiting, none running); volumes list every running job + the next 100 waiting jobs, soonest first
  "volumes": [ {"series": s, "volume": v,
                "path": "/mokuro-reader/<enc s>/<enc v>.cbz",          # percent-encoded, safe "!*'()"
                "manifest": "/catalog/api/manifest?series=<enc>&volume=<enc>",
@@ -1381,6 +1698,8 @@ Tests: `tests/unit/test_queue_file.py`.
 * No debounce of its own (debouncing is the PROPFIND cache's timer and the metadata service's scheduler).
 * `classify_change(library_root, path)` (`:43-65`): path not under the root -> `("library", None)`; fewer than 2 relative parts
   (a top-level entry or the root) -> `("library", None)`; first part `thumbnails` -> `("ignore", None)`; else `("series", <first part>)`.
+  Rust 0.8: no `thumbnails` case (it is a series name like any); a first part spelled like a per-user name,
+  in any case, -> ignore.
   Pinned by `tests/unit/test_fs_watcher.py`.
 
 ### 12.2 Invalidation graph
@@ -1445,17 +1764,17 @@ Numbered for cross-reference. **[VERIFIED]** = reproduced against the real app/W
 | 14.7 | Locks keyed by URL (cross-user collision on per-user files), principal `""`, `LOCK` of a missing path -> 500 + dangling lock, `Content-Type: application; charset=utf-8`. | Q4. |
 | 14.8 | `PROPFIND` `<propname/>` (the RFC element) unrecognised -> empty responses. | implement properly (harmless). |
 | 14.9 | `Depth:infinity` PROPFIND answers allprop whatever the body asks; cached `Date` is stale; `Depth: Infinity` bypasses the cache. | keep allprop; Date fresh. |
-| 14.10 | `OPTIONS` of any not-yet-existing path under an existing collection (incl. `/inbox`) is `200 Allow: OPTIONS, PUT, MKCOL`. `OPTIONS` on `/inbox/x`: `404`. Collections advertise no `PUT`/`MKCOL`. | replicate (clients ignore). |
+| 14.10 | `OPTIONS` of any not-yet-existing path under an existing collection (incl. `/inbox`) is `200 Allow: OPTIONS, PUT, MKCOL`. `OPTIONS` on `/inbox/x`: `404`. Collections advertise no `PUT`/`MKCOL`. | replicate; 0.8 lists `PUT`/`MKCOL` on collections the account may write (§8.3.1, X9): Mokuro Reader reads `Allow`. |
 | 14.11 | 405 answers (`POST`, unknown methods) carry no `Allow`. | add `Allow` (harmless). |
 | 14.12 | `201`/`MKCOL` responses carry an HTML body; `204` has none. | any small body is fine. |
-| 14.13 | `library/thumbnails/` is created at startup and listed in PROPFIND of `/mokuro-reader/`; in-flight staging files (`.<n>.upload-*.tmp`) and dotfiles are listed. | Q3. |
+| 14.13 | `library/thumbnails/` is created at startup and listed in PROPFIND of `/mokuro-reader/`; in-flight staging files (`.<n>.upload-*.tmp`) and dotfiles are listed. | **changed in 0.8**: no `thumbnails/` is created; the first 0.8 start removes the empty one an earlier release left (once, `.legacy-thumbnails-checked`); after that `thumbnails` is an ordinary name in any spelling, local and cloud alike; staging files and `.bunko-case-*` leftovers are hidden; other dotfiles are listed (Q3). |
 | 14.14 | One audit row per successful PUT incl. each progress save; a DB error after the rename makes the PUT `500` although the file was stored. | decide in DB spec; at least do not 500 after commit. |
-| 14.15 | Per-user names are matched case-sensitively; `Volume-Data.json` is a shared library file. | replicate. |
+| 14.15 | Per-user names are matched case-sensitively; `Volume-Data.json` is a shared library file. | **changed in 0.8** (deliberate): per-user names match in any case, so `Volume-Data.json` is the caller's `volume-data.json`. The library is case-insensitive and case-preserving on every host. |
 | 14.16 | `AuthMiddleware` error bodies have no `Content-Length` (cheroot frames them); 429 has no `Retry-After`. | add `Content-Length`; `Retry-After` optional. |
 | 14.17 | Two independent auth limiters (WebDAV vs login/queue pages); limiter map grows per distinct key; failures from non-existent users count the same as existing ones. | Q7. |
 | 14.18 | No SIGTERM handler. | **FIX** (1.2). |
 | 14.19 | Non-UTF-8 request path => 500 from the DAV layer. | 400/404. |
-| 14.20 | A symlink leaving the library is listed but 404 on access; a symlink inside to another in-library path works. | replicate resolve-and-contain. |
+| 14.20 | A symlink leaving the library is listed but 404 on access; a symlink inside to another in-library path works. | replicate resolve-and-contain. What goes is the link (8.3.5). |
 | 14.21 | COPY'd `.cbz` is untracked (no owner row); COPY over an existing `.cbz` deletes the destination first, which also deletes its sidecars and ownership. MOVE over an existing destination `os.replace`s without that cleanup. | replicate, or document. |
 | 14.22 | `handle_move` for a library file requires `MODIFY_DELETE`, so `uploader` may rename nothing, even its own uploads. | replicate. |
 | 14.23 | Anonymous GET of `/mokuro-reader/` (with trailing slash) bypasses the "browse disabled" 401 (only the exact strings `/` and `/mokuro-reader` are gated), then 403 "Directory browsing is not enabled". | harmless. |

@@ -1,11 +1,62 @@
 //! MOVE/COPY (incl. the fixed destructive quirks 14.1–14.3), LOCK/UNLOCK and PROPPATCH.
 
+// Fixtures are set up and checked with std::fs on purpose.
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use common::*;
 
 fn dest(path: &str) -> String {
     format!("http://localhost:8080{path}")
+}
+
+/// An archive's MOVE tells the hooks before the rename (`archive_moving`) and keeps the
+/// guard they gave until `archive_moved` ran; a rename that fails drops it without the
+/// hook. Another file's MOVE tells nothing of the kind.
+#[tokio::test]
+async fn an_archive_move_is_announced_before_the_rename_and_over_after_its_hook() {
+    let env = Env::new();
+    for name in ["a.cbz", "b.cbz", "a.mokuro"] {
+        std::fs::write(env.lib(name), b"x").unwrap();
+    }
+    let mv = |from: &'static str, to: &'static str| {
+        let env = &env;
+        async move {
+            let d = dest(&format!("/mokuro-reader/{to}"));
+            env.req(
+                Some("admin"),
+                "MOVE",
+                &format!("/mokuro-reader/{from}"),
+                &[("destination", &d)],
+                b"",
+            )
+            .await
+            .code()
+        }
+    };
+    assert_eq!(mv("a.cbz", "c.cbz").await, 204);
+    assert_eq!(
+        env.hooks.moves(),
+        [
+            "moving a.cbz c.cbz",
+            "moved a.cbz c.cbz",
+            "over a.cbz c.cbz"
+        ]
+    );
+    env.hooks.moves.lock().clear();
+    assert_eq!(mv("a.mokuro", "c.mokuro").await, 204);
+    assert!(env.hooks.moves().is_empty(), "{:?}", env.hooks.moves());
+
+    env.hooks
+        .fail_moves
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(mv("b.cbz", "d.cbz").await, 204);
+    assert_eq!(
+        env.hooks.moves(),
+        ["moving b.cbz d.cbz", "over b.cbz d.cbz"]
+    );
+    assert!(!env.lib("d.cbz").exists());
 }
 
 #[tokio::test]
@@ -213,12 +264,13 @@ async fn file_and_collection_never_replace_each_other() {
         )
         .await;
     assert_eq!(r.code(), 409);
+    std::fs::create_dir_all(env.lib("folder")).unwrap();
     let r = env
         .req(
             Some("admin"),
             "MOVE",
             "/mokuro-reader/series/big.bin",
-            &[("destination", &dest("/mokuro-reader/thumbnails"))],
+            &[("destination", &dest("/mokuro-reader/folder"))],
             b"",
         )
         .await;
@@ -830,4 +882,31 @@ async fn copy_or_move_onto_itself_by_another_spelling_is_refused() {
         .await;
     assert_eq!(r.code(), 201);
     assert_eq!(std::fs::read(dir.join("B/x.cbz")).unwrap(), b"PK-x");
+}
+
+const LOCK_VOL: &str = "/mokuro-reader/series/vol1.cbz";
+
+const SHARED_LOCK: &str = r#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>OWNER</D:owner></D:lockinfo>"#;
+
+#[tokio::test]
+async fn a_lock_ends_and_no_account_takes_every_place() {
+    let env = Env::new();
+    let lock = |user: &'static str, owner: String| {
+        let body = SHARED_LOCK.replace("OWNER", &owner);
+        let env = &env;
+        async move {
+            let headers = [("depth", "0"), ("timeout", "Infinite")];
+            env.req(Some(user), "LOCK", LOCK_VOL, &headers, body.as_bytes())
+                .await
+        }
+    };
+    let long = lock("admin", "&amp;".repeat(2000)).await;
+    assert_eq!(long.code(), 400, "{}", long.text());
+    for n in 0..100 {
+        let r = lock("admin", "me".into()).await;
+        assert_eq!(r.code(), 200, "{n}: {}", r.text());
+        assert!(!r.text().contains("Infinite"), "{}", r.text());
+    }
+    assert_eq!(lock("admin", "me".into()).await.code(), 507);
+    assert_eq!(lock("editor", "me".into()).await.code(), 200);
 }

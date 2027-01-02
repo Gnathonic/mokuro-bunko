@@ -163,7 +163,7 @@
       esc(s.library || form().url) + (s.name ? ' as ' + esc(s.name) : '') + (r.pid ? ' (pid ' + esc(r.pid) + ')' : '') +
       (r.by_tray ? '; the tray runs it (its Quit stops it)' : '') + '.</div>' +
       '<div id="p-done-ocr" role="status" hidden></div>' +
-      '<p class="form-hint mt-2">The library\'s admin panel lists it under Settings → OCR → Processors.</p>';
+      '<p class="form-hint mt-2">The library\'s admin panel lists it under Processors.</p>';
     $('p-done-links').innerHTML = [
       '<li><a href="#" id="p-dash">Go to its dashboard</a> <span class="form-hint" id="p-dash-note"></span></li>',
       '<li class="form-hint">Change it later in <a href="/app/settings">Processor</a>; "Start at login" is in the tray menu.</li>',

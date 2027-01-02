@@ -9,8 +9,6 @@ use crate::VlmError;
 use crate::pyfmt::round_half_even;
 
 #[cfg(feature = "onnx-vlm")]
-mod gpu;
-#[cfg(feature = "onnx-vlm")]
 mod onnx;
 #[cfg(feature = "onnx-vlm")]
 pub use onnx::PaddleManga;
@@ -59,28 +57,6 @@ pub struct PaddleAssets {
     pub embed: PathBuf,
     /// The base repo's `tokenizer.json`.
     pub tokenizer: PathBuf,
-    /// The WebGPU backend's graphs (`tools/webgpu_export`): a directory holding the
-    /// layered vision tower and the shared decoder ([`webgpu_files`]), used instead of
-    /// `vision`/`decoder` on a GPU when present (fp32).
-    pub gpu_dir: Option<PathBuf>,
-}
-
-/// The files of the WebGPU backend's paddle-manga graphs (one directory).
-pub fn webgpu_files() -> Vec<String> {
-    let mut v: Vec<String> = [
-        "weights", "embed", "layer", "qkv", "attn", "post", "tail", "decoder",
-    ]
-    .iter()
-    .map(|p| format!("paddle-manga_webgpu_{p}_fp32.onnx"))
-    .collect();
-    v.push("paddle-manga_webgpu_weights_fp32.onnx.data".into());
-    v.push("paddle-manga_webgpu_vision.json".into());
-    v
-}
-
-/// Whether `dir` holds every file of [`webgpu_files`].
-pub fn webgpu_complete(dir: &Path) -> bool {
-    webgpu_files().iter().all(|f| dir.join(f).is_file())
 }
 
 impl PaddleAssets {
@@ -92,7 +68,6 @@ impl PaddleAssets {
             decoder: dir.join("decoder.onnx"),
             embed: dir.join("embed.npy"),
             tokenizer: tokenizer.to_path_buf(),
-            gpu_dir: None,
         }
     }
 }

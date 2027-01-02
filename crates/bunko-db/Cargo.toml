@@ -23,9 +23,12 @@ parking_lot.workspace = true
 # `time`'s local offset is unavailable in multi-threaded programs on Unix; chrono reads
 # TZ / /etc/localtime itself.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# NFC fold of series folder names (ownership), as 0.5.2's `unicodedata.normalize`.
-unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
 anyhow.workspace = true
+# The token tests count the writes of a last use, and choose how they fail.
+rusqlite = { workspace = true, features = ["functions"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

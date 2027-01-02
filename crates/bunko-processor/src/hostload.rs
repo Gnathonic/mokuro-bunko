@@ -5,10 +5,22 @@
 //! (`/proc/pressure/cpu`, `some avg10` / 100). `other_cpu` is the host's busy time
 //! minus this process's own CPU time over a window, as a share of the host's total
 //! (the in-process replacement for 0.5.2's walk over runner process trees). Both are
-//! `None` where the kernel does not say (anything but Linux).
+//! `None` where the kernel does not say (anything but Linux). A server's OCR worker
+//! counts its server's CPU as its own ([`count_as_own`]): the server feeding it is no
+//! other load.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+/// A process whose CPU time counts as this one's (0: none).
+static ALSO_OWN: AtomicU32 = AtomicU32::new(0);
+
+/// From now on, `pid`'s CPU time counts as this process's own in `other_cpu` (the OCR
+/// worker names its server).
+pub fn count_as_own(pid: u32) {
+    ALSO_OWN.store(pid, Ordering::Relaxed);
+}
 
 /// `some avg10` of `/proc/pressure/cpu`, as a share (0–1, 3 dp).
 pub fn cpu_pressure() -> Option<f64> {
@@ -39,10 +51,17 @@ impl HostSample {
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         let own = std::fs::read_to_string("/proc/self/stat").ok()?;
         let (host_busy, host_total) = parse_proc_stat(&stat)?;
+        let also = match ALSO_OWN.load(Ordering::Relaxed) {
+            0 => 0,
+            pid => std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| parse_self_stat(&s))
+                .unwrap_or(0),
+        };
         Some(HostSample {
             host_busy,
             host_total,
-            own: parse_self_stat(&own)?,
+            own: parse_self_stat(&own)? + also,
         })
     }
 }
@@ -144,6 +163,24 @@ mod tests {
         };
         assert_eq!(other_cpu_share(Some(a), Some(b)), Some(0.3));
         assert_eq!(other_cpu_share(None, Some(b)), None);
+    }
+
+    /// Linux: another process's CPU is added to this one's (here: this one again).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_counted_as_own_adds_its_time() {
+        // Some CPU time of our own first, so the doubling shows.
+        let mut x = 0u64;
+        let until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < until {
+            x = x.wrapping_add(std::hint::black_box(1));
+        }
+        std::hint::black_box(x);
+        let alone = HostSample::now().unwrap().own;
+        count_as_own(std::process::id());
+        let both = HostSample::now().unwrap().own;
+        count_as_own(0);
+        assert!(alone > 0 && both >= 2 * alone, "{alone} {both}");
     }
 
     #[test]

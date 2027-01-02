@@ -1,12 +1,39 @@
 //! Python / numpy semantics that the 0.5.2 code relies on and a port must reproduce
 //! (spec `ocr-ppocr-layout.md` Appendix A).
 
+struct StackBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
 /// Python `round(x, ndigits)`: correctly rounded on the exact binary value, ties to
 /// even. Rust's `{:.N}` formatting is exact with the same tie rule, so format and
 /// parse back (never `(x * 100).round() / 100`, which double-rounds).
 pub fn round_to(x: f64, ndigits: usize) -> f64 {
+    use std::fmt::Write as _;
     if !x.is_finite() {
         return x;
+    }
+    let mut sb = StackBuf {
+        buf: [0; 64],
+        len: 0,
+    };
+    if write!(&mut sb, "{x:.ndigits$}").is_ok()
+        && let Ok(s) = std::str::from_utf8(&sb.buf[..sb.len])
+    {
+        return s.parse().unwrap_or(x);
     }
     format!("{x:.ndigits$}").parse().unwrap_or(x)
 }

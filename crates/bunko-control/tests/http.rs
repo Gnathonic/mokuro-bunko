@@ -339,6 +339,36 @@ async fn stop_only_for_managed_instances() {
     server.shutdown().await;
 }
 
+/// The tray's Quit (`{"release": true}`) sets the instance's quit flag before it
+/// stops it; a restart for an update (an empty body, or `{}`) does not.
+#[tokio::test]
+async fn a_quit_stop_sets_the_release_flag_and_a_restart_does_not() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (body, release) in [
+        (None, false),
+        (Some("{}"), false),
+        (Some(r#"{"release":false}"#), false),
+        (Some(r#"{"release":true}"#), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, server, stop) = start(dir.path(), Role::Server, true).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        c.set_release_on_quit(flag.clone());
+        let mut req = client()
+            .post(format!("{}/control/stop", server.url()))
+            .bearer_auth(server.token());
+        if let Some(b) = body {
+            req = req.header("content-type", "application/json").body(b);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 202, "{body:?}");
+        assert!(stop.is_cancelled(), "{body:?}");
+        assert_eq!(flag.load(Ordering::SeqCst), release, "{body:?}");
+        server.shutdown().await;
+    }
+}
+
 /// `status.install` and its failure as a problem; `POST /control/ocr-install` runs the
 /// instance's trigger (409 without one).
 #[tokio::test]

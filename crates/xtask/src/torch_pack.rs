@@ -1427,19 +1427,8 @@ pub fn split(archive: &Path, max: u64) -> Result<Vec<PathBuf>> {
 
 /// Read `pack.json` (the first entry) from a pack archive or its first part.
 pub fn read_pack_json(first_part: &Path) -> Result<PackManifest> {
-    let dec = zstd::stream::read::Decoder::new(std::fs::File::open(first_part)?)?;
-    let mut tar = tar::Archive::new(dec);
-    let mut entry = tar.entries()?.next().context("empty pack archive")??;
-    let path = entry.path()?.to_string_lossy().to_string();
-    if !path.ends_with(&format!("/{PACK_JSON}")) {
-        bail!(
-            "{}: the first entry is {path}, not pack.json",
-            first_part.display()
-        );
-    }
-    let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes)?;
-    PackManifest::parse(&bytes).map_err(|e| anyhow::anyhow!("{e}"))
+    bunko_update::backend::read_archive_manifest(&[first_part.to_path_buf()])
+        .map_err(|e| anyhow::anyhow!("{}: {e}", first_part.display()))
 }
 
 #[cfg(test)]

@@ -24,32 +24,32 @@
             <!-- Processor -->
             <section id="sec-processor" data-section="processor" aria-labelledby="h-proc" hidden>
                 <div class="panel">
-                    <h2 id="h-proc">Processor</h2>
-                    <p class="panel__lede"><code id="pcfg-path"></code> — changes apply when the processor restarts.</p>
-                    <div class="alert alert--info" id="no-pcfg" hidden>No processor is set up here. <a href="/app/setup/processor">Pair one</a>.</div>
+                    <h2 id="h-proc">Processor connection</h2>
+                    <p class="panel__lede">Restart the processor to apply saved changes. Settings are stored in <code id="pcfg-path"></code>.</p>
+                    <div class="alert alert--info" id="no-pcfg" hidden>No processor is set up here. <a href="/app/setup/processor">Connect to a library</a>.</div>
                     <div id="pform">
                         <p class="form-hint" id="pstatus"></p>
                         <div class="form-group"><label class="form-label" for="p-url">Library address</label><input class="form-input" id="p-url"></div>
                         <div class="form-row">
                             <div class="form-group"><label class="form-label" for="p-user">Username</label><input class="form-input" id="p-user" autocomplete="username"></div>
-                            <div class="form-group"><label class="form-label" for="p-pass">New password (empty: keep)</label><input class="form-input" id="p-pass" type="password" autocomplete="new-password"></div>
+                            <div class="form-group"><label class="form-label" for="p-pass">Password</label><input class="form-input" id="p-pass" type="password" autocomplete="new-password" aria-describedby="password-hint"><p class="form-hint" id="password-hint">Leave blank to keep the saved password. Enter it to test the connection.</p></div>
                         </div>
-                        <div class="form-group"><label class="form-label" for="p-tls">Certificate check (true, false or a certificate file) <span class="cli-hint">--tls-verify</span></label>
-                            <div class="input-row"><input class="form-input" id="p-tls"><button type="button" class="btn btn--secondary" data-pick="p-tls" data-files="pem,crt,cer" data-title="Library certificate">Browse…</button></div></div>
+                        <div class="form-group"><label class="form-label" for="p-tls">Certificate verification</label>
+                            <div class="input-row"><input class="form-input" id="p-tls" aria-describedby="tls-hint"><button type="button" class="btn btn--secondary" data-pick="p-tls" data-files="pem,crt,cer" data-title="Library certificate">Browse…</button></div><p class="form-hint" id="tls-hint">Use <code>true</code> to verify the library certificate or choose a certificate file. <code>false</code> disables verification.</p></div>
                         <div class="form-row">
-                            <div class="form-group"><label class="form-label" for="p-name">Name <span class="cli-hint">--name</span></label><input class="form-input" id="p-name"></div>
-                            <div class="form-group"><label class="form-label" for="p-public">Public name</label><input class="form-input" id="p-public" maxlength="64"></div>
+                            <div class="form-group"><label class="form-label" for="p-name">Processor name</label><input class="form-input" id="p-name"></div>
+                            <div class="form-group"><label class="form-label" for="p-public">Public queue name</label><input class="form-input" id="p-public" maxlength="64"><p class="form-hint">Leave blank to show a numbered machine name.</p></div>
                         </div>
                         <div class="form-row">
                             <div class="form-group"><label class="form-label" for="p-sessions">Volumes at once</label><input class="form-input" id="p-sessions" type="number" min="1"></div>
-                            <div class="form-group"><label class="form-label" for="p-mem">Archive RAM (MB)</label><input class="form-input" id="p-mem" type="number" min="0"></div>
+                            <div class="form-group"><label class="form-label" for="p-mem">Archive memory limit (MB)</label><input class="form-input" id="p-mem" type="number" min="0"><p class="form-hint">Linux shares this limit across all sessions. Set it to 0 to use disk only. Other systems always use disk.</p></div>
                         </div>
                         <div class="form-group"><label class="form-label" for="p-storage">Working folder</label>
                             <div class="input-row"><input class="form-input" id="p-storage"><button type="button" class="btn btn--secondary" data-pick="p-storage" data-title="Working folder">Browse…</button></div></div>
-                        <label class="check"><input type="checkbox" id="p-auto"> Install updates automatically when the library updates <span class="cli-hint">processor.auto_update</span></label>
+                        <label class="check"><input type="checkbox" id="p-auto"> Install updates automatically when the library updates</label>
                         <p class="form-error" id="err-proc" role="alert" hidden></p>
-                        <div id="ptest"></div>
-                        <div class="panel__footer"><button type="button" class="btn btn--secondary" data-job="processor-status">Last status</button><button type="button" class="btn btn--secondary" id="p-start">Start it</button><span class="spacer"></span><button type="button" class="btn btn--secondary" id="p-test">Test the connection</button><button type="button" class="btn btn--primary" id="p-save">Save</button></div>
+                        <div id="ptest" role="status"></div>
+                        <div class="panel__footer"><button type="button" class="btn btn--secondary" data-job="processor-status">Last status</button><button type="button" class="btn btn--secondary" id="p-start">Start processor</button><span class="spacer"></span><button type="button" class="btn btn--secondary" id="p-test">Test connection</button><button type="button" class="btn btn--primary" id="p-save">Save settings</button></div>
                         <div id="job-processor"></div>
                     </div>
                 </div>
@@ -59,14 +59,14 @@
             <section id="sec-ocr" data-section="ocr" aria-labelledby="h-ocr" hidden>
                 <div class="panel">
                     <h2 id="h-ocr">OCR backend &amp; models</h2>
-                    <p class="panel__lede">The processor's backend pack and models. Install or replace the pack with the <a href="/app/setup/ocr">OCR install</a> step.</p>
+                    <p class="panel__lede">Use <a href="/app/setup/ocr">OCR setup</a> to install or replace the processor’s backend pack.</p>
                     <dl class="kv" id="ocr-kv"></dl>
                     <div class="form-row mt-3">
-                        <div class="form-group"><label class="form-label" for="ocr-engine">Engine (downloads)</label>
-                            <select class="form-select" id="ocr-engine"><option value="">the configured ones</option><option>hayai-nova</option><option>paddle-manga</option><option>ppocr-manga</option></select>
+                        <div class="form-group"><label class="form-label" for="ocr-engine">Models to download</label>
+                            <select class="form-select" id="ocr-engine"><option value="">All configured models</option></select>
                             <p class="form-hint" id="ocr-engine-note" hidden></p></div>
                     </div>
-                    <div class="panel__footer"><button type="button" class="btn btn--secondary" data-job="install-ocr-list">Packs and hardware</button><button type="button" class="btn btn--secondary" data-job="models-list">List the models</button><button type="button" class="btn btn--secondary" data-job="models-verify">Verify them</button><button type="button" class="btn btn--primary" data-job="models-download">Download</button></div>
+                    <div class="panel__footer"><button type="button" class="btn btn--secondary" data-job="install-ocr-list">Packs and hardware</button><button type="button" class="btn btn--secondary" data-job="models-list">List models</button><button type="button" class="btn btn--secondary" data-job="models-verify">Verify models</button><button type="button" class="btn btn--primary" data-job="models-download">Download</button></div>
                     <div id="job-ocr"></div>
                 </div>
             </section>
@@ -80,7 +80,7 @@
                         <select class="form-select" id="log-file" aria-label="Log file"></select>
                         <button type="button" class="btn btn--secondary" id="log-refresh">Refresh</button>
                     </div>
-                    <label class="check mt-2"><input type="checkbox" id="log-follow"> Follow (refresh every 3 s)</label>
+                    <label class="check mt-2"><input type="checkbox" id="log-follow"> Refresh every 3 seconds</label>
                     <pre class="log-view" id="log-text" tabindex="0">Choose a log.</pre>
                 </div>
             </section>
@@ -89,8 +89,8 @@
             <section id="sec-doctor" data-section="doctor" aria-labelledby="h-doctor" hidden>
                 <div class="panel">
                     <h2 id="h-doctor">Diagnostics</h2>
-                    <p class="panel__lede">The processor's checks (<code>mokuro-bunko doctor --processor</code>): its configuration, the OCR backend and models, disk.</p>
-                    <div class="panel__footer"><button type="button" class="btn btn--primary" data-job="doctor">Run the checks</button></div>
+                    <p class="panel__lede">Check the processor settings, OCR backend, models and disk.</p>
+                    <div class="panel__footer"><button type="button" class="btn btn--primary" data-job="doctor">Run diagnostics</button></div>
                     <div id="job-doctor"></div>
                 </div>
             </section>
@@ -99,11 +99,11 @@
             <section id="sec-update" data-section="update" aria-labelledby="h-update" hidden>
                 <div class="panel">
                     <h2 id="h-update">Updates</h2>
-                    <p class="panel__lede">Signed releases (<code>mokuro-bunko update</code>). A library server on this machine updates from its admin panel.</p>
+                    <p class="panel__lede">Check for signed Bunko releases. A library server on this machine updates from its admin panel.</p>
                     <dl class="kv" id="update-kv"><dt>Status</dt><dd>Checking…</dd></dl>
                     <div class="form-group" id="update-auto-box">
-                        <label class="check" id="update-auto-proc-row" hidden><input type="checkbox" id="update-auto-proc"> Install updates automatically (processor) <span class="cli-hint">processor.auto_update</span></label>
-                        <p class="form-hint">Off by default. When on, an update is held until nothing is running (the running volume or upload finishes first), installed, and the program restarts. Never a downgrade.</p>
+                        <label class="check" id="update-auto-proc-row" hidden><input type="checkbox" id="update-auto-proc"> Install updates automatically (processor)</label>
+                        <p class="form-hint">On by default. An update is held until nothing is running (the running volume or upload finishes first), installed, and the program restarts. Never a downgrade. Untick the box to update by hand (Docker and package-managed installs are always updated by you).</p>
                         <p class="form-error" id="err-update-auto" role="alert" hidden></p>
                     </div>
                     <div class="panel__footer"><button type="button" class="btn btn--secondary" id="update-check">Check again</button><button type="button" class="btn btn--primary" data-job="update-apply" id="update-apply" disabled>Install the update</button></div>
@@ -113,6 +113,7 @@
 
         </main>
     </div>
+    <script src="/_static/poll.js"></script>
     <script src="/app/app.js"></script>
     <script src="/app/settings.js"></script>
 </body>

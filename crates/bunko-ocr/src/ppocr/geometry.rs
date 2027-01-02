@@ -54,14 +54,21 @@ pub fn centre(pts: &[[f32; 2]]) -> [f32; 2] {
 /// start at the corner whose outgoing edge points most nearly along +x.
 pub fn order_quad(points: &Quad) -> Quad {
     let c = centre(points);
-    let angles: Vec<f32> = points
-        .iter()
-        .map(|p| (p[1] - c[1]).atan2(p[0] - c[0]))
-        .collect();
+    let angles: [f32; 4] = [
+        (points[0][1] - c[1]).atan2(points[0][0] - c[0]),
+        (points[1][1] - c[1]).atan2(points[1][0] - c[0]),
+        (points[2][1] - c[1]).atan2(points[2][0] - c[0]),
+        (points[3][1] - c[1]).atan2(points[3][0] - c[0]),
+    ];
     let mut order = [0usize, 1, 2, 3];
     // numpy argsort on 4 elements is an insertion sort: stable.
     order.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
-    let pts: Vec<[f32; 2]> = order.iter().map(|&i| points[i]).collect();
+    let pts: [[f32; 2]; 4] = [
+        points[order[0]],
+        points[order[1]],
+        points[order[2]],
+        points[order[3]],
+    ];
     let mut best = 0;
     let mut best_dx = f64::NEG_INFINITY;
     for start in 0..4 {
@@ -198,9 +205,6 @@ pub fn polygon_area(pts: &[[f32; 2]]) -> f64 {
 /// `cv2.intersectConvexConvex` returns as its first value.
 pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
     let to64 = |p: &[f32; 2]| [p[0] as f64, p[1] as f64];
-    let mut poly: Vec<[f64; 2]> = a.iter().map(to64).collect();
-    let clip: Vec<[f64; 2]> = b.iter().map(to64).collect();
-    // Orientation of the clip polygon decides which side is "inside".
     let signed = |p: &[[f64; 2]]| {
         let n = p.len();
         let mut s = 0.0;
@@ -210,6 +214,76 @@ pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
         }
         s
     };
+    // Fast stack-allocated path for the standard quad-vs-quad case: two convex quads
+    // never clip to more than 8 vertices. A pass that would write a ninth (a bow-tie
+    // or otherwise non-convex input) leaves this path for the Vec one below, which
+    // does the same arithmetic without the bound.
+    'stack: {
+        if !(a.len() <= 4 && b.len() <= 4) {
+            break 'stack;
+        }
+        let mut buf_a = [[0.0f64; 2]; 8];
+        let mut buf_b = [[0.0f64; 2]; 8];
+        let mut len = a.len();
+        for (dst, src) in buf_a.iter_mut().zip(a) {
+            *dst = to64(src);
+        }
+        let mut clip = [[0.0f64; 2]; 4];
+        let cn = b.len();
+        for (dst, src) in clip.iter_mut().zip(b) {
+            *dst = to64(src);
+        }
+        let orient = if signed(&clip[..cn]) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let mut use_a = true;
+        for i in 0..cn {
+            if len == 0 {
+                break;
+            }
+            let (c0, c1) = (clip[i], clip[(i + 1) % cn]);
+            let side = |p: [f64; 2]| {
+                orient * ((c1[0] - c0[0]) * (p[1] - c0[1]) - (c1[1] - c0[1]) * (p[0] - c0[0]))
+            };
+            let (input, output) = if use_a {
+                (&buf_a[..len], &mut buf_b)
+            } else {
+                (&buf_b[..len], &mut buf_a)
+            };
+            let m = input.len();
+            let mut out_len = 0usize;
+            for k in 0..m {
+                let cur = input[k];
+                let prev = input[(k + m - 1) % m];
+                let (sc, sp) = (side(cur), side(prev));
+                if out_len + 2 > output.len() {
+                    break 'stack;
+                }
+                if sc >= 0.0 {
+                    if sp < 0.0 {
+                        output[out_len] = intersect(prev, cur, sp, sc);
+                        out_len += 1;
+                    }
+                    output[out_len] = cur;
+                    out_len += 1;
+                } else if sp >= 0.0 {
+                    output[out_len] = intersect(prev, cur, sp, sc);
+                    out_len += 1;
+                }
+            }
+            len = out_len;
+            use_a = !use_a;
+        }
+        if len < 3 {
+            return 0.0;
+        }
+        let poly = if use_a { &buf_a[..len] } else { &buf_b[..len] };
+        return (signed(poly) * 0.5).abs();
+    }
+    let mut poly: Vec<[f64; 2]> = a.iter().map(to64).collect();
+    let clip: Vec<[f64; 2]> = b.iter().map(to64).collect();
     let orient = if signed(&clip) >= 0.0 { 1.0 } else { -1.0 };
     let n = clip.len();
     for i in 0..n {
@@ -236,16 +310,10 @@ pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
             }
         }
     }
-    let n = poly.len();
-    if n < 3 {
+    if poly.len() < 3 {
         return 0.0;
     }
-    let mut s = 0.0;
-    for i in 0..n {
-        let (u, v) = (poly[i], poly[(i + 1) % n]);
-        s += u[0] * v[1] - u[1] * v[0];
-    }
-    (s * 0.5).abs()
+    (signed(&poly) * 0.5).abs()
 }
 
 fn intersect(p: [f64; 2], q: [f64; 2], sp: f64, sq: f64) -> [f64; 2] {
@@ -416,6 +484,49 @@ pub fn project(q: &Quad, f: &Frame) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quads of any shape (bow-ties, near-collinear points): no panic, and the same
+    /// area as the unbounded clip (the Vec path, called through a fifth vertex that
+    /// repeats the first so the quad path is not taken).
+    #[test]
+    fn any_quads_clip_without_a_bound() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut coord = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) % 21) as f32 - 10.0
+        };
+        let bow_tie = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]];
+        let mut cases = vec![(
+            bow_tie,
+            [[2.0, -5.0], [8.0, -5.0], [8.0, 15.0], [2.0, 15.0]],
+        )];
+        for _ in 0..20_000 {
+            let a = [
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+            ];
+            let b = [
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+            ];
+            cases.push((a, b));
+        }
+        for (a, b) in cases {
+            let quad = convex_intersection_area(&a, &b);
+            let b5 = [b[0], b[1], b[2], b[3], b[0]];
+            let unbounded = convex_intersection_area(&a, &b5);
+            assert!(
+                quad == unbounded || (quad.is_nan() && unbounded.is_nan()),
+                "{a:?} {b:?}: {quad} vs {unbounded}"
+            );
+        }
+    }
 
     #[test]
     fn order_quad_starts_top_left() {

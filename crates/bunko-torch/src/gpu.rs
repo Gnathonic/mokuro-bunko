@@ -145,6 +145,21 @@ pub fn init(lib_dir: Option<&Path>, cpu_only: bool) -> Result<(), String> {
     }
 }
 
+/// The library of libtorch's GPU half that was loaded (`file` in the pack's `lib`), as a
+/// reference of our own: symbols looked up in it are those of the vendor runtime it is
+/// linked to, whatever else of that name is loaded. None when it is not loaded.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_half(file: &str) -> Option<libloading::os::unix::Library> {
+    use libloading::os::unix::{Library, RTLD_LAZY};
+    const RTLD_NOLOAD: c_int = 0x4;
+    let path = match LIB_DIR.get().cloned().flatten() {
+        Some(d) => d.join(file),
+        None => PathBuf::from(file),
+    };
+    // SAFETY: NOLOAD loads nothing, so no initialiser runs.
+    unsafe { Library::open(Some(path), RTLD_LAZY | RTLD_NOLOAD) }.ok()
+}
+
 fn vendor_lib(names: &[&str]) -> Option<libloading::Library> {
     let dir = LIB_DIR.get().cloned().flatten();
     for n in names {

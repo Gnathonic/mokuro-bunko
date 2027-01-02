@@ -37,6 +37,9 @@ type AuthCache = HashMap<[u8; 32], (Instant, u64, Option<String>)>;
 
 struct Built {
     version: u64,
+    /// The install the body names ([`installing_variant`]): no scheduler state, so its
+    /// end never moves the page version.
+    installing: Option<String>,
     at: Instant,
     etag: String,
     body: bytes::Bytes,
@@ -53,7 +56,7 @@ pub struct StatusCache {
 impl Default for StatusCache {
     fn default() -> Self {
         let mut key = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut key);
         StatusCache {
             key,
             auth: Mutex::new(HashMap::new()),
@@ -153,10 +156,14 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
     if let Some(token) = auth.strip_prefix("Bearer ") {
         let token = token.trim().to_string();
         let backend = core.backend.clone();
-        let user = tokio::task::spawn_blocking(move || backend.resolve_token(&token))
+        let user = bunko_core::mem::spawn_blocking(move || backend.resolve_token_detail(&token))
             .await
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|(_, passwordless)| {
+                crate::accounts::local::token_honoured(&core, *passwordless, headers)
+            })
+            .map(|(u, _)| u);
         return match user {
             Some(u) => Viewer {
                 role: Some(u.role.as_str().to_string()),
@@ -210,7 +217,7 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
             };
         }
     };
-    let key = format!("{client_ip}:{}", creds.0);
+    let key = crate::http::limiter::login_key(client_ip, &creds.0);
     if core.dav_limiter.allow(&key).is_err() {
         return Viewer {
             limited: true,
@@ -218,7 +225,7 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
         };
     }
     let backend = core.backend.clone();
-    let user = tokio::task::spawn_blocking(move || backend.check_password(&creds.0, &creds.1))
+    let user = bunko_core::mem::spawn_blocking(move || backend.check_password(&creds.0, &creds.1))
         .await
         .ok()
         .flatten();
@@ -245,7 +252,15 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
 
 /// `GET /queue/api/status`.
 async fn status(State(ocr): State<OcrControl>, ctx: RequestCtx, headers: HeaderMap) -> Response {
-    let who = viewer(&ocr, &headers, &ctx.client_ip).await;
+    // The desktop app's owner (its control channel) sees what an admin sees.
+    let who = if ctx.identity.in_app {
+        Viewer {
+            role: Some("admin".into()),
+            ..Viewer::default()
+        }
+    } else {
+        viewer(&ocr, &headers, &ctx.client_ip).await
+    };
     let (public, level) = {
         let c = ocr.core().config.read();
         (
@@ -307,8 +322,10 @@ pub async fn build(ocr: &OcrControl, level: &str, admin: bool) -> Option<(String
     let cache = ocr.status_cache();
     let slot = (level.to_string(), admin);
     let version = ocr.ask(|s| s.page_version()).await?;
+    let installing = if admin { installing_variant(ocr) } else { None };
     let fresh = |c: &HashMap<(String, bool), Built>| {
         c.get(&slot)
+            .filter(|b| b.installing == installing)
             .filter(|b| b.version == version || b.at.elapsed().as_secs_f64() < REBUILD_SECONDS)
             .map(|b| (b.etag.clone(), b.body.clone()))
     };
@@ -320,7 +337,7 @@ pub async fn build(ocr: &OcrControl, level: &str, admin: bool) -> Option<(String
         return Some(hit);
     }
     let lvl = level.to_string();
-    let (version, payload) = ocr
+    let (version, mut payload) = ocr
         .ask(move |s| {
             let raw = s.raw_status();
             let version = s.page_version();
@@ -328,6 +345,11 @@ pub async fn build(ocr: &OcrControl, level: &str, admin: bool) -> Option<(String
             (version, shaped)
         })
         .await?;
+    if let Some(variant) = &installing {
+        // This server's own machine reports what runs now (CPU) until the pack is in.
+        payload["backend"] = json!(variant_backend(variant));
+        payload["backend_installing"] = json!(true);
+    }
     let text = crate::ocr::pyjson::dumps(&payload, crate::ocr::pyjson::SORTED_DEFAULT);
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
     let etag = format!(
@@ -340,10 +362,30 @@ pub async fn build(ocr: &OcrControl, level: &str, admin: bool) -> Option<(String
         slot,
         Built {
             version,
+            installing,
             at: Instant::now(),
             etag: etag.clone(),
             body: body.clone(),
         },
     );
     Some((etag, body))
+}
+
+/// The pack variant this server's background install is fetching now (`rocm7.1`).
+fn installing_variant(ocr: &OcrControl) -> Option<String> {
+    ocr.installer()?
+        .view()
+        .filter(|v| v.running())
+        .and_then(|v| v.variant)
+}
+
+/// The backend a pack variant runs on: `rocm7.1` -> `rocm`, `cu130` -> `cuda`.
+fn variant_backend(variant: &str) -> &str {
+    if variant.starts_with("rocm") {
+        "rocm"
+    } else if variant.starts_with("cu") {
+        "cuda"
+    } else {
+        variant
+    }
 }

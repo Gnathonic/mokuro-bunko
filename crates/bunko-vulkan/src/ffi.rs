@@ -70,10 +70,10 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<String, TorchError> {
     serde_json::to_string(v).map_err(|e| TorchError::Run(e.to_string()))
 }
 
-/// Tear the runtimes down while the Vulkan driver is still loaded (ncnn's instance, ONNX
-/// Runtime's WebGPU contexts and Dawn's instance). Optional symbol: the host calls it
+/// Tear ncnn down while the Vulkan driver is still loaded (its instance).
+/// Optional symbol: the host calls it
 /// from an exit handler of its own executable, which runs before the operating system
-/// unloads libraries (on Windows the driver goes first and the runtimes' static
+/// unloads libraries (on Windows the driver goes first and ncnn's static
 /// destructors then crash the exiting process, 0xC0000005).
 #[unsafe(no_mangle)]
 pub extern "C" fn bv_shutdown() {

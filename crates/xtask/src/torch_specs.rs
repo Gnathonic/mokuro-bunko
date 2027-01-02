@@ -219,11 +219,28 @@ const CU130_LINUX_WHEELS: &[Wheel] = &[
             size: 366_173_588,
         },
         license: "LicenseRef-NVIDIA-cuDNN-SLA",
-        // libcudnn.so.9 is a dispatcher that dlopen()s the engine/op libraries on first
-        // use. libtorch_cuda links it, but neither recognizer calls cuDNN (LD_DEBUG on
-        // an RTX 4090: hayai-nova and paddle-manga, bf16, load none of the seven
-        // sub-libraries), so only the dispatcher is kept (-490 MB).
-        libs: &["nvidia/cudnn/lib/libcudnn.so.9"],
+        // libcudnn.so.9 (linked by libtorch_cuda) is only a dispatcher: on first use it
+        // dlopen()s its seven component libraries by name, so they never show up as a
+        // NEEDED entry and the closure check cannot see them. The recognizers' graphs
+        // (hayai-nova, paddle-manga) call no cuDNN function, but every CUDA graph with
+        // convolutions does: the AnimeText block detector (charspot-small, nar-small,
+        // paddle-blocks) and charspot-small's dense graph. Without the components the
+        // dispatcher ends the process on the first convolution ("Cannot load symbol
+        // cudnnGetVersion"; 0.8.0-beta.1 shipped the dispatcher alone). They need only
+        // each other, the base set and zlib; at run time they open libcublasLt,
+        // libnvrtc and libcuda, all in the pack or the system list. Each SONAME is its
+        // file name. +470 MiB unpacked; the wheel was downloaded whole either way.
+        // `cudnn_libraries_come_together` holds this list together.
+        libs: &[
+            "nvidia/cudnn/lib/libcudnn.so.9",
+            "nvidia/cudnn/lib/libcudnn_adv.so.9",
+            "nvidia/cudnn/lib/libcudnn_cnn.so.9",
+            "nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9",
+            "nvidia/cudnn/lib/libcudnn_engines_runtime_compiled.so.9",
+            "nvidia/cudnn/lib/libcudnn_graph.so.9",
+            "nvidia/cudnn/lib/libcudnn_heuristic.so.9",
+            "nvidia/cudnn/lib/libcudnn_ops.so.9",
+        ],
         license_files: &["nvidia_cudnn_cu13-9.20.0.48.dist-info/licenses/License.txt"],
     },
     Wheel {
@@ -373,8 +390,29 @@ const CU130_WINDOWS_WHEELS: &[Wheel] = &[
             size: 350_712_614,
         },
         license: "LicenseRef-NVIDIA-cuDNN-SLA",
-        // As on Linux: only the dispatcher (the recognizers never call cuDNN).
-        libs: &["nvidia/cudnn/bin/cudnn64_9.dll"],
+        // As on Linux: cudnn64_9.dll is a dispatcher that loads its seven component
+        // DLLs by name (LoadLibrary, no import entry) on first use, and every CUDA graph
+        // with convolutions (AnimeText, charspot-small's dense graph) uses them. With
+        // the dispatcher alone the worker died on its first page, 0xC0000409 in
+        // cudnn64_9.dll after "Cannot load symbol cudnnGetVersion" (0.8.0-beta.1, RTX
+        // 3070). They import only each other and KERNEL32; +418 MiB unpacked. Measured on
+        // that card (Ampere) with charspot-small and nar-small: graph, heuristic,
+        // engines_precompiled and engines_runtime_compiled load; ops, cnn and adv did
+        // not. All seven ship anyway: a missing one is an uncatchable abort, and cuDNN's
+        // heuristics may choose differently on other GPU generations. The dispatcher's
+        // bare-name LoadLibrary does not search the pack's lib/ (AddDllDirectory only
+        // serves LOAD_LIBRARY_SEARCH_* loads), so bunko-engines' loader preloads them by
+        // full path (`Pack::prepare_cudnn`) before such a graph goes onto the GPU.
+        libs: &[
+            "nvidia/cudnn/bin/cudnn64_9.dll",
+            "nvidia/cudnn/bin/cudnn_adv64_9.dll",
+            "nvidia/cudnn/bin/cudnn_cnn64_9.dll",
+            "nvidia/cudnn/bin/cudnn_engines_precompiled64_9.dll",
+            "nvidia/cudnn/bin/cudnn_engines_runtime_compiled64_9.dll",
+            "nvidia/cudnn/bin/cudnn_graph64_9.dll",
+            "nvidia/cudnn/bin/cudnn_heuristic64_9.dll",
+            "nvidia/cudnn/bin/cudnn_ops64_9.dll",
+        ],
         license_files: &["nvidia_cudnn_cu13-9.20.0.48.dist-info/licenses/License.txt"],
     },
 ];
@@ -684,5 +722,89 @@ mod tests {
             );
         }
         assert!(TORCH_LICENSES_WHEEL.url.ends_with(".whl"));
+    }
+
+    /// cuDNN's dispatcher (`libcudnn.so.9`, `cudnn64_9.dll`) loads its component
+    /// libraries by name at run time, so no import table names them and the pack
+    /// builder's closure check cannot notice them missing. 0.8.0-beta.1 shipped the
+    /// dispatcher alone and every CUDA graph with convolutions killed the OCR worker on
+    /// its first page. This holds the list together: a pack that carries the dispatcher
+    /// carries every component, and a platform for which the convolutional graphs
+    /// (the block detectors, the text-box models) are published as CUDA packages has a
+    /// CUDA pack with cuDNN in full.
+    #[test]
+    fn cudnn_libraries_come_together() {
+        const COMPONENTS: &[&str] = &[
+            "adv",
+            "cnn",
+            "engines_precompiled",
+            "engines_runtime_compiled",
+            "graph",
+            "heuristic",
+            "ops",
+        ];
+        let libs = |s: &Spec| -> Vec<&str> {
+            s.wheels
+                .iter()
+                .flat_map(|w| w.libs.iter().map(|m| m.rsplit('/').next().unwrap()))
+                .collect()
+        };
+        let full_cudnn = |s: &Spec| {
+            let names = libs(s);
+            let windows = s.targets.iter().any(|t| t.contains("windows"));
+            let file = |c: &str| {
+                if windows {
+                    format!("cudnn_{c}64_9.dll")
+                } else {
+                    format!("libcudnn_{c}.so.9")
+                }
+            };
+            let dispatcher = if windows {
+                "cudnn64_9.dll"
+            } else {
+                "libcudnn.so.9"
+            };
+            names.contains(&dispatcher)
+                && COMPONENTS.iter().all(|c| names.contains(&file(c).as_str()))
+        };
+        for s in SPECS {
+            let names = libs(s);
+            if names.iter().any(|n| n.contains("cudnn")) {
+                assert!(
+                    full_cudnn(s),
+                    "{} {:?}: cuDNN's dispatcher needs all of {COMPONENTS:?}; has {names:?}",
+                    s.variant,
+                    s.targets
+                );
+            }
+        }
+        let root = crate::util::workspace_root().join("crates/bunko-ocr/src");
+        let mut platforms = std::collections::BTreeSet::new();
+        for manifest in ["detector_torch_models.json", "textbox_torch_models.json"] {
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(root.join(manifest)).unwrap())
+                    .unwrap();
+            for f in json["files"].as_array().unwrap() {
+                if let Some((os, _)) = f["target"].as_str().and_then(|t| t.split_once("-cuda-")) {
+                    platforms.insert(os.to_string());
+                }
+            }
+        }
+        assert!(
+            platforms.contains("linux") && platforms.contains("windows"),
+            "{platforms:?}"
+        );
+        for os in platforms {
+            let target = match os.as_str() {
+                "linux" => "x86_64-unknown-linux-gnu",
+                "windows" => "x86_64-pc-windows-msvc",
+                other => panic!("CUDA graphs for {other}, which has no CUDA pack"),
+            };
+            let spec = find("cu130", target).unwrap();
+            assert!(
+                full_cudnn(spec),
+                "{os}: convolutional CUDA graphs are published, so the cu130 pack needs cuDNN in full"
+            );
+        }
     }
 }

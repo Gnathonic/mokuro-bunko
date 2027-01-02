@@ -35,8 +35,12 @@ pub async fn start(
     control: &Control,
     config_path: PathBuf,
     processor_config: Option<PathBuf>,
+    storage: Option<std::sync::Arc<bunko_server::storage::StorageControl>>,
+    library_pages: Option<axum::Router>,
 ) -> Option<ControlServer> {
-    let listener = match ControlListener::bind().await {
+    // A restart (an update, a setup or library change) keeps the address and token of
+    // the listener it replaces: a page the desktop app has open stays signed in.
+    let listener = match ControlListener::bind_resuming(control.storage(), control.role()).await {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!("Control API not started: binding 127.0.0.1 failed: {e}");
@@ -49,6 +53,8 @@ pub async fn start(
         listener.login_codes(),
         config_path,
         processor_config,
+        storage,
+        library_pages,
     );
     match listener.serve(control.clone(), Some(app)) {
         Ok(server) => Some(server),
@@ -72,7 +78,7 @@ pub fn watch_problems(
         let mut again = again;
         loop {
             let run = check.clone();
-            if let Ok(problems) = tokio::task::spawn_blocking(move || run()).await {
+            if let Ok(problems) = bunko_core::mem::spawn_blocking(move || run()).await {
                 control.set_problems(problems);
             }
             tokio::select! {
@@ -93,12 +99,18 @@ pub fn watch_problems(
     });
 }
 
-/// The server's library queue for the status (`library.queue_pending`), every few
-/// seconds until `stop`.
+/// The server's library queue for the status (`library.queue_pending`) and its
+/// storage (`library.storage`, what `library status` prints), every few seconds until
+/// `stop`; and where its pages are: its web address `url`, or, while its setup and admin
+/// pages are the desktop app's (`Core::app_interface`: no network port), no web address
+/// and `urls.admin` on this listener.
 pub fn watch_queue(
     control: Control,
     url: String,
+    core: bunko_server::core::Core,
     ocr: bunko_server::ocr::OcrControl,
+    storage: std::sync::Arc<bunko_server::storage::StorageControl>,
+    setup_owed: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     stop: CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -128,12 +140,30 @@ pub fn watch_queue(
                     }
                 )
             });
+            let st = storage.clone();
+            let storage_block =
+                bunko_core::mem::spawn_blocking(move || bunko_server::admin::storage_block(&st))
+                    .await
+                    .ok();
+            // The first-run setup (a database read until it is done, then a flag).
+            let owed = setup_owed.clone();
+            let owed_now = bunko_core::mem::spawn_blocking(move || owed())
+                .await
+                .unwrap_or(false);
+            let in_app = core.app_interface();
+            if in_app {
+                control.set_pages(None, Some(APP_PAGES));
+            } else {
+                control.set_pages(Some(&url), None);
+            }
             control.set_library(bunko_control::LibraryView {
-                url: Some(url.clone()),
+                url: (!in_app).then(|| url.clone()),
                 connected: true,
                 queue_pending: pending,
                 error: None,
                 activity,
+                storage: storage_block,
+                setup_owed: owed_now,
             });
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -143,12 +173,17 @@ pub fn watch_queue(
     });
 }
 
-/// The library's own address (`server.host` 0.0.0.0 / :: shown as localhost).
+/// Where the desktop app's pages of a library server are on its control listener.
+pub const APP_PAGES: &str = "/app/library/";
+
+/// The library's own address (`server.host` 0.0.0.0 / :: shown as localhost; an IPv6
+/// address such as the simple setup's `::1` in brackets).
 pub fn library_url(config: &bunko_core::Config) -> String {
     let scheme = if config.ssl.enabled { "https" } else { "http" };
     let host = match config.server.host.as_str() {
-        "0.0.0.0" | "::" | "" => "localhost",
-        h => h,
+        "0.0.0.0" | "::" | "" => "localhost".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
     };
     format!("{scheme}://{host}:{}", config.server.port)
 }
@@ -191,4 +226,18 @@ pub fn config(
     let mut c = bunko_control::ControlConfig::new(role, name, bunko_core::VERSION, storage);
     c.ocr = ocr;
     c
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn library_urls() {
+        let mut c = bunko_core::Config::default();
+        c.server.port = 8095;
+        assert_eq!(super::library_url(&c), "http://localhost:8095");
+        c.server.host = "127.0.0.1".into();
+        assert_eq!(super::library_url(&c), "http://127.0.0.1:8095");
+        c.server.host = "::1".into();
+        assert_eq!(super::library_url(&c), "http://[::1]:8095");
+    }
 }

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs the test suite before a commit: docs/design/0.8.1-test-cycle.md.
+# Turned on per clone by `cargo xtask suite setup`. `git commit --no-verify` is the owner's.
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+wrapper=${BUNKO_SUITE_WRAPPER:-$(git config --get bunko.suite.wrapper)}
+if [ -n "$wrapper" ]; then
+  # A machine's own sandbox: <wrapper> <worktree> <command...>. The wrapper is one
+  # executable path (spaces allowed), not a command line.
+  exec "$wrapper" "$root" cargo run --locked -p xtask -- suite hook
+fi
+exec cargo run --locked -p xtask -- suite hook

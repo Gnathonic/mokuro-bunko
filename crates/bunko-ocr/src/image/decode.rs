@@ -47,12 +47,61 @@ pub fn decode_bgr_limited(bytes: &[u8], max_alloc: u64) -> Result<BgrImage> {
     let dynamic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.decode()))
         .map_err(|_| Error::Decode("the image decoder panicked".into()))?
         .map_err(|e| Error::Decode(e.to_string()))?;
-    let rgb = dynamic.into_rgb8();
-    let (width, height) = (rgb.width() as usize, rgb.height() as usize);
-    let mut data = rgb.into_raw();
-    for px in data.as_chunks_mut::<3>().0 {
-        px.swap(0, 2);
-    }
+    let (width, height, data) = match dynamic {
+        ::image::DynamicImage::ImageLuma8(gray) => {
+            let (w, h) = (gray.width() as usize, gray.height() as usize);
+            let raw = gray.into_raw();
+            let mut bgr = vec![0u8; w * h * 3];
+            for (dst, &v) in bgr.as_chunks_mut::<3>().0.iter_mut().zip(&raw) {
+                *dst = [v, v, v];
+            }
+            (w, h, bgr)
+        }
+        ::image::DynamicImage::ImageLumaA8(gray_a) => {
+            let (w, h) = (gray_a.width() as usize, gray_a.height() as usize);
+            let raw = gray_a.into_raw();
+            let mut bgr = vec![0u8; w * h * 3];
+            for (dst, src) in bgr
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(raw.as_chunks::<2>().0)
+            {
+                let v = src[0];
+                *dst = [v, v, v];
+            }
+            (w, h, bgr)
+        }
+        ::image::DynamicImage::ImageRgba8(rgba) => {
+            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+            let raw = rgba.into_raw();
+            let mut bgr = vec![0u8; w * h * 3];
+            for (dst, src) in bgr
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(raw.as_chunks::<4>().0)
+            {
+                *dst = [src[2], src[1], src[0]];
+            }
+            (w, h, bgr)
+        }
+        other => {
+            let is_luma = matches!(
+                other,
+                ::image::DynamicImage::ImageLuma16(_) | ::image::DynamicImage::ImageLumaA16(_)
+            );
+            let rgb = other.into_rgb8();
+            let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+            let mut data = rgb.into_raw();
+            if !is_luma {
+                for px in data.as_chunks_mut::<3>().0 {
+                    px.swap(0, 2);
+                }
+            }
+            (w, h, data)
+        }
+    };
     Ok(BgrImage {
         width,
         height,

@@ -42,6 +42,8 @@ pub fn generate_self_signed(
 }
 
 /// [`generate_self_signed`] with an explicit validity in days (`ssl generate --days`).
+// unmounted: TLS certificate and key files (config), never in the library.
+#[allow(clippy::disallowed_methods)]
 pub fn generate_self_signed_days(
     cert_path: &Path,
     key_path: &Path,
@@ -78,11 +80,18 @@ pub fn generate_self_signed_days(
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(cert_path, cert.pem())?;
-    write_private(key_path, key.serialize_pem().as_bytes())?;
-    Ok(())
+    // The key first: without the certificate the next start makes a new pair.
+    let written = write_private(key_path, key.serialize_pem().as_bytes())
+        .and_then(|()| std::fs::write(cert_path, cert.pem()));
+    if written.as_ref().is_err_and(bunko_remote::disk::no_space) {
+        // An empty or half one would be taken for good.
+        let _ = std::fs::remove_file(cert_path);
+    }
+    Ok(written?)
 }
 
+// unmounted: TLS certificate and key files (config), never in the library.
+#[allow(clippy::disallowed_methods)]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -171,6 +180,8 @@ fn build_server_config(
 }
 
 /// The rustls config for the server, generating the auto certificate when needed.
+// unmounted: TLS certificate and key files (config), never in the library.
+#[allow(clippy::disallowed_methods)]
 pub fn server_config(ssl: &SslConfig) -> Result<Option<Arc<rustls::ServerConfig>>, TlsError> {
     if !ssl.enabled {
         return Ok(None);
@@ -212,6 +223,29 @@ pub fn describe(ssl: &SslConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk without room for one of the two leaves no certificate, so that the next start
+    /// makes a new pair.
+    // unmounted: TLS certificate and key files, never in the library.
+    #[allow(clippy::disallowed_methods)]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pair_without_room_is_made_again() {
+        for no_room_for in ["c.pem", "k.pem"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (c, k) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+            // One of an earlier pair that lost its key.
+            std::fs::write(&c, "old").unwrap();
+            let full = dir.path().join(no_room_for);
+            let _ = std::fs::remove_file(&full);
+            std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+            assert!(generate_self_signed(&c, &k, "localhost").is_err());
+            assert!(c.symlink_metadata().is_err(), "{no_room_for}");
+            let _ = std::fs::remove_file(&full);
+            generate_self_signed(&c, &k, "localhost").unwrap();
+            assert!(validate_pair(&c, &k).0.is_empty());
+        }
+    }
 
     #[test]
     fn self_signed_roundtrip() {

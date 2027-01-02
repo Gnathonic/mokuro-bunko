@@ -68,7 +68,7 @@
         try { hw = await get('/app/api/ocr/hardware'); renderHardware(); } catch (_) {}
         const links = [
           '<li><a href="/app/settings/ocr">OCR settings and models</a></li>',
-          '<li class="form-hint">The first volume of each engine measures its speed on this machine (the benchmark the scheduler uses).</li>',
+          '<li class="form-hint">With automatic benchmarking on, a processor that supports it measures each engine briefly before its first volume, for a first estimate of its speed; full tuning (the benchmark the scheduler uses) follows after that volume.</li>',
         ];
         $('ocr-next').innerHTML = links.join('');
         $('ocr-done').hidden = false;

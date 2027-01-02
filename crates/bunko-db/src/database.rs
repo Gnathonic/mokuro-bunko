@@ -35,7 +35,8 @@
 use crate::error::{DbError, Result};
 use crate::schema;
 use bunko_core::config::DatabaseConfig;
-use parking_lot::{Condvar, Mutex};
+use bunko_core::open_retry::retry_open_by;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -91,7 +92,7 @@ struct Reader {
 /// A `mokuro.db` handle. See the module docs for the connection model.
 pub struct Database {
     path: PathBuf,
-    writer: Mutex<Connection>,
+    pub(crate) writer: Mutex<Connection>,
     readers: Mutex<Vec<Reader>>,
     reader_available: Condvar,
     reader_count: usize,
@@ -101,6 +102,8 @@ pub struct Database {
     pub(crate) bcrypt_cost: u32,
     pub(crate) users_version: AtomicU64,
     pub(crate) last_audit_prune: Mutex<Option<Instant>>,
+    /// When a token's last use could not be written (`tokens.rs` `touch_auth_token`).
+    pub(crate) touch_failed: Mutex<Option<Instant>>,
     /// See `users.rs` `dummy_hash`: made on the first failed lookup.
     pub(crate) dummy_hash: std::sync::OnceLock<String>,
 }
@@ -118,15 +121,69 @@ pub(crate) fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(err, _) if err.code == ErrorCode::DatabaseBusy)
 }
 
+/// Cap `-wal` file growth after large writes/prunes (8 MiB, matching `analytics.sqlite`).
+const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
+/// Prepared statement cache per connection (default 16 thrashes on ~35+ distinct queries).
+const STMT_CACHE_CAPACITY: usize = 64;
+
+/// SQLite's extended result code of `e`.
+fn sqlite_code(e: &DbError) -> Option<i32> {
+    match e {
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => Some(err.extended_code),
+        _ => None,
+    }
+}
+
+/// [`bunko_core::open_retry::retry_open`] for this crate's databases. [`Database::retry`]
+/// is no help here: it waits out locks, and the first statement of a new connection
+/// already fails.
+pub(crate) fn retry_open<T>(path: &Path, open: impl FnMut() -> Result<T>) -> Result<T> {
+    let pause = |d| {
+        #[cfg(test)]
+        tests::while_waiting();
+        std::thread::sleep(d);
+    };
+    retry_open_by(path, Instant::now, pause, sqlite_code, open)
+}
+
+/// How many times this process could not read or store a page of a mapped `-shm` file and
+/// SQLite answered `SQLITE_IOERR_IN_PAGE` for it (always 0 off Linux).
+///
+/// The function is in our own copy of SQLite only (third_party/README.md). Cargo no more
+/// than warns when a newer rusqlite takes another one. [`open_connection`] calls this, so
+/// that such a build does not link.
+pub fn wal_faults() -> u32 {
+    unsafe extern "C" {
+        safe fn bunko_wal_faults() -> std::ffi::c_uint;
+    }
+    bunko_wal_faults()
+}
+
 fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<Connection> {
+    wal_faults();
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags)?;
+    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
     conn.busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))?;
     conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
     Ok(conn)
+}
+
+/// The schema step, and once more if it found no room: `fold` puts what the last run left
+/// in the `-wal` file into the database, and its room back to the disk. Only then: a fold
+/// that stops for want of room keeps what it took, and with it the room an open needs that
+/// has little or nothing to write.
+fn or_make_room(step: impl Fn() -> Result<()>, fold: impl FnOnce() -> Result<()>) -> Result<()> {
+    match step() {
+        Err(e) if e.is_disk_full() => {
+            fold()?;
+            step()
+        }
+        done => done,
+    }
 }
 
 impl Database {
@@ -136,9 +193,15 @@ impl Database {
     }
 
     /// Open (creating if needed) the database at `path`, bring its schema up to date
-    /// (every 0.5.2 migration step, idempotently) and open the read pool.
+    /// (every 0.5.2 migration step, idempotently) and open the read pool. Tries again for
+    /// a few seconds when the `-shm` file cannot be used yet ([`retry_open`]).
     pub fn open_with(path: impl AsRef<Path>, options: &DbOptions) -> Result<Database> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
+        retry_open(path, || Self::open_once(path, options))
+    }
+
+    fn open_once(path: &Path, options: &DbOptions) -> Result<Database> {
+        let path = path.to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
                 path: parent.to_path_buf(),
@@ -163,6 +226,7 @@ impl Database {
             bcrypt_cost: options.bcrypt_cost.clamp(4, 31),
             users_version: AtomicU64::new(0),
             last_audit_prune: Mutex::new(None),
+            touch_failed: Mutex::new(None),
             dummy_hash: std::sync::OnceLock::new(),
         };
         {
@@ -174,8 +238,9 @@ impl Database {
                     })
                     .map_err(DbError::from)
             })?;
+            writer.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
         }
-        db.write(schema::init)?;
+        or_make_room(|| db.write(schema::init), || db.fold_wal(busy))?;
         let mut readers = Vec::with_capacity(options.read_connections);
         for _ in 0..options.read_connections {
             let conn = open_connection(&db.path, busy, per_conn_kib)?;
@@ -231,15 +296,15 @@ impl Database {
     }
 
     pub fn busy_timeout_ms(&self) -> u32 {
-        self.busy_timeout_ms.load(Ordering::SeqCst)
+        self.busy_timeout_ms.load(Ordering::Relaxed)
     }
 
     pub fn lock_retries(&self) -> u32 {
-        self.lock_retries.load(Ordering::SeqCst)
+        self.lock_retries.load(Ordering::Relaxed)
     }
 
     pub fn retry_initial_delay_seconds(&self) -> f64 {
-        f64::from_bits(self.retry_delay_bits.load(Ordering::SeqCst))
+        f64::from_bits(self.retry_delay_bits.load(Ordering::Relaxed))
     }
 
     /// The busy timeout the writer connection actually has (`PRAGMA busy_timeout`).
@@ -250,20 +315,36 @@ impl Database {
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))?)
     }
 
+    /// Put what the `-wal` file holds into the database, as far as nobody reads it. It never
+    /// waits: it would hold the write lock meanwhile, and a running server's writes with it.
+    fn fold_wal(&self, busy_timeout_ms: u32) -> Result<()> {
+        let writer = self.writer.lock();
+        writer.busy_timeout(Duration::ZERO)?;
+        let _ = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        writer.busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))?;
+        Ok(())
+    }
+
     /// Run `op` up to `lock_retries` times while it fails with "database is locked",
     /// sleeping `delay`, `2*delay`, ... in between (0.5.2 `_RetryingConnection.execute`).
     pub(crate) fn retry<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        let err = match op() {
+            Err(e) if e.is_busy() => e,
+            other => return other,
+        };
         let attempts = self.lock_retries();
+        if attempts <= 1 {
+            return Err(err);
+        }
         let mut delay = self.retry_initial_delay_seconds();
         let mut attempt = 0;
         loop {
+            tracing::debug!(attempt, delay, "database is locked; retrying");
+            std::thread::sleep(Duration::from_secs_f64(delay));
+            delay *= 2.0;
+            attempt += 1;
             match op() {
-                Err(e) if e.is_busy() && attempt + 1 < attempts => {
-                    tracing::debug!(attempt, delay, "database is locked; retrying");
-                    std::thread::sleep(Duration::from_secs_f64(delay));
-                    delay *= 2.0;
-                    attempt += 1;
-                }
+                Err(e) if e.is_busy() && attempt + 1 < attempts => {}
                 other => return other,
             }
         }
@@ -272,9 +353,17 @@ impl Database {
     /// Run `f` in one write transaction (`BEGIN IMMEDIATE` ... `COMMIT`); any error rolls
     /// everything back (0.5.2 `_connection()` around a block that writes).
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.writer.lock();
+        self.write_on(&self.writer.lock(), f)
+    }
+
+    /// [`write`](Self::write) for a caller that holds the writer (`conn`) already.
+    pub(crate) fn write_on<T>(
+        &self,
+        conn: &MutexGuard<'_, Connection>,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         self.retry(|| conn.execute_batch("BEGIN IMMEDIATE").map_err(DbError::from))?;
-        let outcome = f(&conn).and_then(|value| {
+        let outcome = f(conn).and_then(|value| {
             self.retry(|| conn.execute_batch("COMMIT").map_err(DbError::from))
                 .map(|()| value)
         });
@@ -362,8 +451,9 @@ pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use bunko_core::open_retry::{OPEN_RETRY_EVERY, OPEN_RETRY_FOR, may_pass};
 
     fn quick() -> DbOptions {
         DbOptions {
@@ -389,6 +479,194 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert_eq!(db.live_busy_timeout_ms().unwrap(), 5000);
+        // Every commit is synced (FULL, 2), and temp tables keep the default store.
+        let pragma = |name: &str| -> i64 {
+            db.with_writer_connection(|c| c.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)))
+                .unwrap()
+        };
+        assert_eq!(pragma("synchronous"), 2);
+        assert_eq!(pragma("temp_store"), 0);
+        // The `-wal` file is cut back to 8 MiB after a checkpoint, as analytics' is.
+        assert_eq!(pragma("journal_size_limit"), JOURNAL_SIZE_LIMIT);
+        assert_eq!(JOURNAL_SIZE_LIMIT, 8 * 1024 * 1024);
+    }
+
+    thread_local! {
+        /// What is in the way of this thread's opens, and how often one waited for it.
+        static IN_THE_WAY: std::cell::RefCell<(Option<PathBuf>, u32)> =
+            const { std::cell::RefCell::new((None, 0)) };
+    }
+
+    /// [`retry_open`] waits: the third time, what was in the way goes.
+    pub(crate) fn while_waiting() {
+        IN_THE_WAY.with_borrow_mut(|(file, waits)| {
+            *waits += 1;
+            if *waits == 3
+                && let Some(file) = file.take()
+            {
+                std::fs::remove_file(file).unwrap();
+            }
+        });
+    }
+
+    /// How often an open of this thread waited.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn waits() -> u32 {
+        IN_THE_WAY.with_borrow(|w| w.1)
+    }
+
+    /// A file at `<db>-shm` that SQLite cannot use as its shared memory (a FIFO cannot
+    /// be cut to a size), until an open waited for it three times: what a server that
+    /// starts while its predecessor is still ending meets on Windows, where cutting the
+    /// predecessor's `-shm` fails until that process is gone.
+    ///
+    /// Linux only: macOS cuts a FIFO but takes no lock on one, which SQLite asks for first
+    /// and reports as an error that is not retried.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shm_in_the_way(db: &Path) {
+        let mut shm = db.as_os_str().to_owned();
+        shm.push("-shm");
+        let made = std::process::Command::new("mkfifo").arg(&shm).status();
+        assert!(made.unwrap().success());
+        IN_THE_WAY.set((Some(shm.into()), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_waits_out_a_predecessor_that_is_still_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        drop(Database::open_with(&path, &quick()).unwrap());
+        shm_in_the_way(&path);
+        let db = Database::open_with(&path, &quick()).unwrap();
+        assert_eq!(waits(), 3);
+        // A retried open waits for locks as any other does.
+        assert_eq!(db.live_busy_timeout_ms().unwrap(), 5000);
+        assert_eq!(db.lock_retries(), DbOptions::default().lock_retries);
+        db.log_audit_event(&crate::NewAuditEvent::new("probe"))
+            .unwrap();
+    }
+
+    fn io_error(code: i32) -> DbError {
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ))
+    }
+
+    /// [`retry_open_by`] on a clock of its own: a pause takes `slept` times what was asked,
+    /// `open` gets the number of the try and says how long it took. Returns the result
+    /// and when, after the start, each try began.
+    fn retried(
+        slept: u32,
+        mut open: impl FnMut(usize) -> (Duration, Result<()>),
+    ) -> (Result<()>, Vec<Duration>) {
+        let (start, spent) = (Instant::now(), std::cell::Cell::new(Duration::ZERO));
+        let mut began = Vec::new();
+        let r = retry_open_by(
+            Path::new("m.db"),
+            || start + spent.get(),
+            |d| spent.set(spent.get() + d * slept),
+            sqlite_code,
+            || {
+                began.push(spent.get());
+                let (took, r) = open(began.len());
+                spent.set(spent.get() + took);
+                r
+            },
+        );
+        (r, began)
+    }
+
+    const QUICK: Duration = Duration::from_millis(1);
+
+    /// `bunko-core` has no SQLite: it knows the codes by number.
+    #[test]
+    fn the_codes_that_may_pass_are_the_shm_files() {
+        use rusqlite::ffi;
+        let shm = [
+            ffi::SQLITE_IOERR_TRUNCATE,
+            ffi::SQLITE_IOERR_SHMOPEN,
+            ffi::SQLITE_IOERR_SHMSIZE,
+            ffi::SQLITE_IOERR_SHMLOCK,
+            ffi::SQLITE_IOERR_SHMMAP,
+        ];
+        let passing: Vec<i32> = (0..=0xffff).filter(|c| may_pass(*c)).collect();
+        assert_eq!(passing, shm);
+    }
+
+    /// An error that stays is returned, the last one met, and no try starts late.
+    #[test]
+    fn no_open_starts_after_the_deadline() {
+        use rusqlite::ffi::{SQLITE_IOERR_SHMMAP, SQLITE_IOERR_TRUNCATE};
+        let (r, began) = retried(1, |n| {
+            let code = if n == 1 {
+                SQLITE_IOERR_TRUNCATE
+            } else {
+                SQLITE_IOERR_SHMMAP
+            };
+            (QUICK, Err(io_error(code)))
+        });
+        assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_SHMMAP));
+        let last = *began.last().unwrap();
+        assert!(last < OPEN_RETRY_FOR, "{last:?}");
+        assert!(last > OPEN_RETRY_FOR - 2 * OPEN_RETRY_EVERY, "{last:?}");
+
+        let held = |took| move |_| (took, Err(io_error(SQLITE_IOERR_TRUNCATE)));
+        // A sleep that takes far longer than asked: past the deadline nothing is tried.
+        let (r, began) = retried(30, held(QUICK));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 3, "{began:?}");
+        assert!(began.iter().all(|at| *at < OPEN_RETRY_FOR), "{began:?}");
+        let (r, began) = retried(1000, held(QUICK));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 1, "{began:?}");
+        // The first try alone took the time.
+        let (r, began) = retried(1, held(OPEN_RETRY_FOR));
+        assert!(r.is_err());
+        assert_eq!(began.len(), 1, "{began:?}");
+    }
+
+    /// A try that has begun counts, however long it takes.
+    #[test]
+    fn an_open_under_way_at_the_deadline_may_finish() {
+        let (r, began) = retried(1, |n| match n {
+            1 => (
+                OPEN_RETRY_FOR / 2,
+                Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMLOCK)),
+            ),
+            _ => (OPEN_RETRY_FOR * 2, Ok(())),
+        });
+        r.unwrap();
+        assert_eq!(began.len(), 2);
+    }
+
+    #[test]
+    fn an_open_stops_at_an_error_that_does_not_pass() {
+        use rusqlite::ffi::{SQLITE_IOERR_SHMOPEN, SQLITE_IOERR_WRITE, SQLITE_NOTADB};
+        let (r, began) = retried(1, |n| {
+            let code = if n < 3 {
+                SQLITE_IOERR_SHMOPEN
+            } else {
+                SQLITE_NOTADB
+            };
+            (QUICK, Err(io_error(code)))
+        });
+        assert!(r.unwrap_err().is_corrupt());
+        assert_eq!(began.len(), 3);
+        let (r, began) = retried(1, |_| (QUICK, Err(io_error(SQLITE_IOERR_WRITE))));
+        assert_eq!(sqlite_code(&r.unwrap_err()), Some(SQLITE_IOERR_WRITE));
+        assert_eq!(began.len(), 1);
+    }
+
+    #[test]
+    fn an_open_gets_over_an_error_that_passes() {
+        let (r, began) = retried(1, |n| match n {
+            1..=4 => (QUICK, Err(io_error(rusqlite::ffi::SQLITE_IOERR_SHMSIZE))),
+            _ => (QUICK, Ok(())),
+        });
+        r.unwrap();
+        assert_eq!(began.len(), 5);
     }
 
     #[test]
@@ -461,6 +739,120 @@ mod tests {
         assert_eq!(db.get_user("alice").unwrap().unwrap().notes, "");
         other.execute_batch("COMMIT").unwrap();
         assert_eq!(db.get_user("alice").unwrap().unwrap().notes, "x");
+    }
+
+    /// Room is made only for a schema step that found none, and it gets one more try.
+    #[test]
+    fn room_is_made_only_when_there_was_none() {
+        let full = || {
+            DbError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                None,
+            ))
+        };
+        for (answers, folds, steps, ends_well) in [
+            (vec![None], 0, 1, true),
+            (vec![Some(full()), None], 1, 2, true),
+            (vec![Some(full()), Some(full())], 1, 2, false),
+            (vec![Some(DbError::invalid("other"))], 0, 1, false),
+        ] {
+            let left = std::cell::RefCell::new(answers.into_iter());
+            let (step, fold) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let done = or_make_room(
+                || {
+                    step.set(step.get() + 1);
+                    left.borrow_mut().next().unwrap().map_or(Ok(()), Err)
+                },
+                || {
+                    fold.set(fold.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                (fold.get(), step.get(), done.is_ok()),
+                (folds, steps, ends_well)
+            );
+        }
+    }
+
+    /// Opening a database this build has opened before writes nothing: on a full disk
+    /// there is no room for it, and the server would not start. Nor does it take the
+    /// `-wal` file from a server that runs beside it.
+    #[test]
+    fn opening_an_up_to_date_database_needs_no_room() {
+        let (dir, db) = crate::testutil::temp_db();
+        let path = dir.path().join("mokuro.db");
+        let wal = || std::fs::metadata(dir.path().join("mokuro.db-wal")).map(|m| m.len());
+        let before = wal().unwrap();
+        assert!(before > 0);
+        let again = Database::open_with(&path, &quick()).unwrap();
+        assert_eq!(wal().unwrap(), before);
+        // An older marker is still brought up to date.
+        again
+            .write(|c| Ok(c.execute("UPDATE schema_version SET version = 6", [])?))
+            .unwrap();
+        drop(again);
+        let _again = Database::open_with(&path, &quick()).unwrap();
+        let version: i64 = db
+            .with_writer_connection(|c| {
+                c.query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(version, schema::SCHEMA_VERSION);
+    }
+
+    /// A command-line tool opens the database while the server reads from it: neither the
+    /// tool nor the server's writes wait for the read to end.
+    #[test]
+    fn opening_beside_a_running_read_holds_nobody_up() {
+        // Far apart: a slow machine is not taken for a wait.
+        const SOON: Duration = Duration::from_secs(10);
+        const WAIT_MS: u32 = 30_000;
+        let (dir, db) = crate::testutil::temp_db();
+        let path = dir.path().join("mokuro.db");
+        let write = |db: &Database| {
+            db.log_audit_event(&crate::NewAuditEvent::new("probe"))
+                .unwrap();
+        };
+        let reading = Connection::open(&path).unwrap();
+        reading.execute_batch("BEGIN").unwrap();
+        let _: i64 = reading
+            .query_row("SELECT count(*) FROM users", [], |r| r.get(0))
+            .unwrap();
+        // More in the `-wal` file than the read has seen.
+        write(&db);
+        let slowest = std::thread::scope(|s| {
+            let open = s.spawn(|| {
+                let started = Instant::now();
+                let options = DbOptions {
+                    busy_timeout_ms: WAIT_MS,
+                    ..quick()
+                };
+                let second = Database::open_with(&path, &options).unwrap();
+                second.fold_wal(WAIT_MS).unwrap();
+                (started.elapsed(), second)
+            });
+            let mut slowest = Duration::ZERO;
+            loop {
+                let last = open.is_finished();
+                let started = Instant::now();
+                write(&db);
+                slowest = slowest.max(started.elapsed());
+                if last {
+                    break;
+                }
+                // Without a pause the writes leave the second open no turn at all.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (took, second) = open.join().unwrap();
+            assert!(took < SOON, "the second open and its fold took {took:?}");
+            // Only the fold goes without the timeout.
+            assert_eq!(second.live_busy_timeout_ms().unwrap(), i64::from(WAIT_MS));
+            write(&second);
+            slowest
+        });
+        assert!(slowest < SOON, "a write took {slowest:?}");
+        reading.execute_batch("COMMIT").unwrap();
     }
 
     #[test]

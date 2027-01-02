@@ -1,7 +1,7 @@
 """Assemble the Vulkan model release (docs/rust-port/VULKAN.md §3).
 
     python make_release.py --out <flat dir> --json <vulkan_models.json> \
-        --engine hayai-nova --ncnn <dir> --webgpu <dir> --golden <hayai-nova.json> \
+        --engine hayai-nova --ncnn <dir> --golden <hayai-nova.json> \
         [--release vulkan-models-v1]
 
 Hard-links each file into <flat dir> under its release asset name
@@ -33,21 +33,14 @@ SOURCES = {
     ],
 }
 # What each runtime loads per engine (anything else in the directory is left out).
+# crates/bunko-vulkan/tests/manifest.rs checks the Rust side's lists against the
+# description this writes.
 # ncnn graphs format 2 (tools/ncnn_export): prefill and step share decoder.bin.
 NCNN_COMMON = ["vision.param", "vision.bin", "prefill.param", "step.param", "decoder.bin", "ncnn.json"]
 FILES = {
     "ncnn": {
         "hayai-nova": NCNN_COMMON + ["token_embeddings.f32"],
         "paddle-manga": NCNN_COMMON + ["embeddings.f32", "pos_table.f32"],
-    },
-    # bunko_vlm::HayaiGpuGraphs::{VISION,DECODER}, bunko_vlm::paddle::webgpu_files()
-    # (tools/webgpu_export build). crates/bunko-vulkan/tests/manifest.rs checks the Rust
-    # side's lists against the description this writes.
-    "webgpu": {
-        "hayai-nova": ["hayai-nova_webgpu_vision_fp32.onnx", "hayai-nova_webgpu_decoder_fp32.onnx"],
-        "paddle-manga": [f"paddle-manga_webgpu_{p}_fp32.onnx" for p in
-                         ["weights", "embed", "layer", "qkv", "attn", "post", "tail", "decoder"]]
-        + ["paddle-manga_webgpu_weights_fp32.onnx.data", "paddle-manga_webgpu_vision.json"],
     },
 }
 
@@ -76,7 +69,6 @@ def main():
     ap.add_argument("--json", type=Path, required=True)
     ap.add_argument("--engine", default="hayai-nova")
     ap.add_argument("--ncnn", type=Path)
-    ap.add_argument("--webgpu", type=Path)
     ap.add_argument("--golden", type=Path, required=True)
     ap.add_argument("--release", default="vulkan-models-v1")
     a = ap.parse_args()
@@ -93,7 +85,7 @@ def main():
             "kind": f"vulkan-{runtime}" if runtime else "vulkan-selftest",
         })
 
-    for runtime, d in (("ncnn", a.ncnn), ("webgpu", a.webgpu)):
+    for runtime, d in (("ncnn", a.ncnn),):
         if d is None:
             continue
         for f in FILES[runtime].get(a.engine, []):

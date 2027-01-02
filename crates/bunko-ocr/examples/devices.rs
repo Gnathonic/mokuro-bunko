@@ -1,5 +1,5 @@
 //! Print the device catalog, then load a model on the given targets and report
-//! where it landed: `cargo run -p bunko-ocr --example devices -- <model.onnx> webgpu cpu`.
+//! where it landed: `cargo run -p bunko-ocr --example devices -- <model.onnx> cuda cpu`.
 use bunko_ocr::runtime::{ExecutionTarget, Model, RuntimeOptions, device_catalog, ep_compiled};
 
 fn main() -> anyhow::Result<()> {

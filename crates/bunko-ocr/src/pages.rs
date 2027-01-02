@@ -293,6 +293,45 @@ impl ZipArchive {
                 ),
             });
         }
+        // Fast path for Stored entries (method 0, unencrypted, standard CBZ layout for
+        // JPEG/WebP/PNG): one direct `read_exact` + SIMD `crc32fast::hash` without
+        // BufReader or dyn Read. Only the happy path: an entry whose bytes the file
+        // does not hold (the buffer is sized only once the file can fill it), a bad
+        // local header, a short read or a CRC mismatch goes the general way below,
+        // which answers as it always did.
+        'fast: {
+            let Some(entry) = self.entries.get(index) else {
+                break 'fast;
+            };
+            if !(entry.method == 0 && entry.flags & 0x1 == 0 && entry.compressed_size == size) {
+                break 'fast;
+            }
+            let offset = entry.header_offset + self.concat;
+            let expected_crc = entry.crc32;
+            let Ok(file_len) = self.file.metadata().map(|m| m.len()) else {
+                break 'fast;
+            };
+            if self.file.seek(SeekFrom::Start(offset)).is_err() {
+                break 'fast;
+            }
+            let mut lh = [0u8; 30];
+            if self.file.read_exact(&mut lh).is_err() || &lh[0..4] != b"PK\x03\x04" {
+                break 'fast;
+            }
+            let skip = u64::from(le16(&lh, 26)) + u64::from(le16(&lh, 28));
+            let data_at = offset + 30 + skip;
+            if data_at.checked_add(size).is_none_or(|end| end > file_len) {
+                break 'fast;
+            }
+            if skip != 0 && self.file.seek(SeekFrom::Start(data_at)).is_err() {
+                break 'fast;
+            }
+            let mut out = vec![0u8; size as usize];
+            if self.file.read_exact(&mut out).is_err() || crc32fast::hash(&out) != expected_crc {
+                break 'fast;
+            }
+            return Ok(out);
+        }
         let path = self.path.clone();
         let mut out = Vec::with_capacity(size.min(16 << 20) as usize);
         self.reader(index)?
@@ -624,6 +663,103 @@ mod tests {
         let names: Vec<&str> = zip.entries().iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["1.jpg", "2.jpg"]);
         assert_eq!(zip.read(1).unwrap(), b"two");
+    }
+
+    /// The largest single allocation this thread asks for while `f` runs.
+    mod alloc_probe {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ARMED: Cell<bool> = const { Cell::new(false) };
+            static LARGEST: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn note(size: usize) {
+            if ARMED.try_with(Cell::get).unwrap_or(false) {
+                let _ = LARGEST.try_with(|c| c.set(c.get().max(size)));
+            }
+        }
+
+        struct Probe;
+
+        // SAFETY: forwards to the system allocator unchanged.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc_zeroed(layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                note(new_size);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Probe = Probe;
+
+        pub(super) fn largest<T>(f: impl FnOnce() -> T) -> (T, usize) {
+            LARGEST.with(|c| c.set(0));
+            ARMED.with(|c| c.set(true));
+            let out = f();
+            ARMED.with(|c| c.set(false));
+            (out, LARGEST.with(Cell::get))
+        }
+    }
+
+    /// A Stored entry whose directory claims 200 MiB in a file of a few bytes: the fast
+    /// path must not size a buffer from the claim (no request above the general
+    /// path's 16 MiB first capacity), and the answer is the general path's, as before
+    /// the fast path (the same for a CRC mismatch).
+    #[test]
+    fn a_stored_entry_larger_than_its_file_is_refused_as_before() {
+        let mut bytes = stored_zip(&[("1.jpg", b"one", 3)]);
+        let cd = 30 + 5 + 3;
+        let claim = (200u32 << 20).to_le_bytes();
+        bytes[cd + 20..cd + 24].copy_from_slice(&claim);
+        bytes[cd + 24..cd + 28].copy_from_slice(&claim);
+        let (_d, path) = write(&bytes);
+        let mut zip = ZipArchive::open(&path).unwrap();
+        assert_eq!(zip.entries()[0].size, 200 << 20);
+        let (read, largest) = alloc_probe::largest(|| zip.read(0).map(|b| b.len()));
+        let err = read.expect_err("refused").to_string();
+        assert!(err.contains("bad CRC-32 or size for '1.jpg'"), "{err}");
+        assert!(
+            largest <= 16 << 20,
+            "a {largest}-byte buffer for a 3-byte entry"
+        );
+
+        let mut bytes = stored_zip(&[("1.jpg", b"one", 3)]);
+        bytes[30 + 5] = b'O';
+        let (_d, path) = write(&bytes);
+        let err = ZipArchive::open(&path)
+            .unwrap()
+            .read(0)
+            .map(|b| b.len())
+            .expect_err("refused");
+        assert!(
+            err.to_string().contains("bad CRC-32 or size for '1.jpg'"),
+            "{err}"
+        );
+    }
+
+    /// An index past the directory gets the general reader's answer, as before the
+    /// fast path.
+    #[test]
+    fn an_entry_past_the_directory_is_refused_as_before() {
+        let (_d, path) = write(&stored_zip(&[("1.jpg", b"one", 3)]));
+        let err = ZipArchive::open(&path)
+            .unwrap()
+            .read(5)
+            .expect_err("refused");
+        assert!(err.to_string().contains("no entry #5"), "{err}");
     }
 
     /// Regression: the zip64 entry count went straight into `Vec::with_capacity`, so

@@ -1,0 +1,573 @@
+== before the upkeep
+24h traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 2688039, bytes_out: 2718009, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 682f3e4dfd8dab6d
+24h traffic by None, per bucket true = [TrafficAgg { bucket: Some(508788), key: "", counts: TrafficCounts { requests: 384006, bytes_out: 390000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_byt... 7447c31a64bb403d
+24h traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 896013, bytes_out: 906003, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_byte... 793e4fe84edd4903
+24h traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(508788), key: "listing", counts: TrafficCounts { requests: 128002, bytes_out: 130000, est_bytes_out: 0, bytes_in: 0, aborted: 0, abor... 6d6f9b80f26395d8
+24h traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 1792021, bytes_out: 1807006, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 2602a6f3ea1852f1
+24h traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(508788), key: "2", counts: TrafficCounts { requests: 256003, bytes_out: 259000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 17f56e82095ff5b0
+24h errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 896018 }]
+24h latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 896008, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 1, 0... 9711e435bff2c374
+24h failed sign-ins = 896013
+24h failed sign-ins, when = [(508788, 128002), (508799, 5), (508800, 2), (508810, 256002), (508811, 512002)]
+24h failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 640004, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 256002, usernames: ["guess"], ... 7f2122ebeac6c34e
+24h failing names = [("guess", 896013)]
+24h slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... ecb48503bce1fa4f
+24h kinds = (2, 8, 1)
+24h active = 10
+24h active accounts = 2
+24h active a day = [(21199, 7), (21200, 7)]
+24h principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 140, bytes_out: 12070, bytes_in: 100 }, by_category: [("listing", PrincipalCounts { reques... 344654dbefb3c54d
+24h principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 24, bytes_out: 2014, bytes_in: 20 }, by_category: [("listing", PrincipalCounts ... 0fae5af6910a5e32
+24h principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 24, bytes_out: 2014, bytes_in: 20 }, by_category: [("listing", PrincipalCounts ... 4ccbbc3d8b5d54bd
+24h downloads = (10, 7)
+24h series = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 5, downloaders: 5, bytes: 620, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", downl... b3c20e2cd3c347ab
+24h series before = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 5, downloaders: 5, bytes: 620, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", downl... b3c20e2cd3c347ab
+24h clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 48, bytes_out: 800 }, MixRow { app: "reader", client: "c... a99b127f192abe65
+24h who by client = [{"reader": 11}, {"chrome": 5, "firefox": 6}, {"Chrome": 5, "Firefox": 6}, {"linux": 11}, {"dav": 11}, {"chrome": 5, "firefox": 6}, {"reader": 11}]
+24h origins = [("https://o9.example.com", 6), ("https://o1.example.com", 3), ("https://o2.example.com", 3)]
+24h countries = [("JP", 8, 1000)]
+24h crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... 2058293f2dbd8928
+24h crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 1, last_at: 1831680500, bytes_out: 700 }]
+24h crawls a day = [(21199, 1), (21200, 1)]
+24h crawl count = 1
+24h reading = ReadingTotals { reads: 4, readers: 2, minutes: 2.0, pages: 0 }
+24h reading a day = [ReadingDay { day: 21199, readers: 2, reads: 3, opens: 2, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21200, readers: 1, reads: 1, opens: 0, pages:... eb24a39e0f319cc7
+24h reading sources = (2, 2)
+24h readers = [ReaderTotals { username: "alice", reads: 2, days: 2, volumes: 2, pages: 0, chars: 0, dwell_ms: 120000 }, ReaderTotals { username: "bob", reads: 2, days: 1, vol... fa2a324c201d8cb6
+24h volumes read = [VolumeReading { volume_uuid: "uuid-2", volume_key: Some("S0/v2.cbz"), volume_title: Some("v2"), series_key: "s0", series_title: Some("S0"), readers: 1, reads: ... 4bb39227cc2250f1
+24h library = [LibraryDay { day: 21198, series: 2, volumes: 4, bytes: 25198, json: Some("{}") }, LibraryDay { day: 21199, series: 2, volumes: 4, bytes: 25199, json: Some("{}"... f91fec5ff0be5a12
+24h uploads = [UploadDay { day: 21199, username: "alice", volumes: 1, bytes: 5001 }, UploadDay { day: 21200, username: "alice", volumes: 1, bytes: 5000 }]
+24h host minutes = [HostMinute { minute: 30527285, rss_avg: Some(128100), rss_max: Some(128200), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30... 64aa493be605684a
+24h host hours = [HostHour { hour: 508788, rss_avg: Some(128100), rss_max: Some(128200), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour ... 27bff168af989709
+7d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3048252, bytes_out: 3138162, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 592670c5a7a915e2
+7d traffic by None, per bucket true = [TrafficAgg { bucket: Some(508644), key: "", counts: TrafficCounts { requests: 24006, bytes_out: 30000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes... 824fb01b61edccd5
+7d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1016084, bytes_out: 1046054, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 5cc28914641900c1
+7d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(508644), key: "listing", counts: TrafficCounts { requests: 8002, bytes_out: 10000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted... 9f5012beeaab49e7
+7d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2032153, bytes_out: 2077108, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 0f68e6c43f68be8f
+7d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(508644), key: "2", counts: TrafficCounts { requests: 16003, bytes_out: 19000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_byte... de2b4414b34e640d
+7d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1016099 }]
+7d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1016069, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 1, ... d77d19874c15d96c
+7d failed sign-ins = 1016084
+7d failed sign-ins, when = [(508644, 8002), (508655, 17), (508656, 14), (508679, 15), (508752, 6), (508763, 16002), (508764, 32002), (508775, 7), (508776, 4), (508787, 64002), (508788, 12... 20d612e0b44c944a
+7d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 680019, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 336027, usernames: ["guess"], ... 96861fac94b23dc2
+7d failing names = [("guess", 1016084)]
+7d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... a9e7419e245a678a
+7d kinds = (2, 17, 1)
+7d active = 19
+7d active accounts = 2
+7d active a day = [(21193, 7), (21194, 7), (21198, 7), (21199, 7), (21200, 7)]
+7d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 350, bytes_out: 30180, bytes_in: 250 }, by_category: [("listing", PrincipalCounts { reques... 9c5a82e88cd8cbe7
+7d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 60, bytes_out: 5036, bytes_in: 50 }, by_category: [("listing", PrincipalCounts ... 90e3eb50c99e84da
+7d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 60, bytes_out: 5036, bytes_in: 50 }, by_category: [("listing", PrincipalCounts ... a4e332db9db16684
+7d downloads = (25, 13)
+7d series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 13, downloaders: 9, bytes: 1580, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", dow... b99f3b4fd24e4d7a
+7d series before = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 8, downloaders: 7, bytes: 960, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", downl... 7afd66491d60de00
+7d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 120, bytes_out: 2000 }, MixRow { app: "reader", client: ... 40785c5ce4479995
+7d who by client = [{"reader": 20}, {"chrome": 8, "firefox": 12}, {"Chrome": 8, "Firefox": 12}, {"linux": 20}, {"dav": 20}, {"chrome": 8, "firefox": 12}, {"reader": 20}]
+7d origins = [("https://o9.example.com", 15), ("https://o1.example.com", 6), ("https://o2.example.com", 6), ("https://o0.example.com", 3)]
+7d countries = [("JP", 20, 2500)]
+7d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... d4e10aae4f23885e
+7d crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 2, last_at: 1831680500, bytes_out: 1400 }, EpisodesByIp { ip: "192.0.2.61", country: None, episodes: ... 0cf1756237be788a
+7d crawls a day = [(21193, 1), (21194, 1), (21198, 1), (21199, 1), (21200, 1)]
+7d crawl count = 4
+7d reading = ReadingTotals { reads: 8, readers: 2, minutes: 5.0, pages: 0 }
+7d reading a day = [ReadingDay { day: 21193, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21194, readers: 1, reads: 1, opens: 0, pages:... 32c3c541f158eb54
+7d reading sources = (3, 5)
+7d readers = [ReaderTotals { username: "alice", reads: 5, days: 5, volumes: 4, pages: 0, chars: 0, dwell_ms: 300000 }, ReaderTotals { username: "bob", reads: 3, days: 2, vol... 315038ccb0f57d95
+7d volumes read = [VolumeReading { volume_uuid: "uuid-0", volume_key: Some("S0/v0.cbz"), volume_title: Some("v0"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 9040d5efc3c4cea3
+7d library = [LibraryDay { day: 21192, series: 2, volumes: 4, bytes: 25192, json: Some("{}") }, LibraryDay { day: 21193, series: 2, volumes: 4, bytes: 25193, json: Some("{}"... db2c2bd15b04e6a5
+7d uploads = [UploadDay { day: 21193, username: "alice", volumes: 1, bytes: 5007 }, UploadDay { day: 21194, username: "alice", volumes: 1, bytes: 5006 }, UploadDay { day: 21... ac72ccd353d3ea51
+7d host minutes = [HostMinute { minute: 30518645, rss_avg: Some(8100), rss_max: Some(8200), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 305193... d0ecc691e24f6e18
+7d host hours = [HostHour { hour: 508644, rss_avg: Some(8100), rss_max: Some(8200), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { ho... b24923c5afa0f784
+30d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3070179, bytes_out: 3238011, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 22951c4e7f1ac3fb
+30d traffic by None, per bucket true = [TrafficAgg { bucket: Some(21171), key: "", counts: TrafficCounts { requests: 363, bytes_out: 12351, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 71154ff474425621
+30d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1023393, bytes_out: 1079337, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... a4cbdf27ab58030a
+30d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(21171), key: "listing", counts: TrafficCounts { requests: 121, bytes_out: 4117, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 13501ab0e32eefaf
+30d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2046758, bytes_out: 2130674, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 45e4efb134aaf2b9
+30d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(21171), key: "2", counts: TrafficCounts { requests: 240, bytes_out: 6234, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 279a8fa9af20d349
+30d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1023421 }]
+30d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1023365, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 45,... 176073b27a4cc1a9
+30d failed sign-ins = 1023393
+30d failed sign-ins, when = [(21171, 121), (21185, 65), (21186, 3065), (21192, 37), (21193, 12037), (21194, 29), (21198, 48017), (21199, 192013), (21200, 768009)]
+30d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 682148, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 341175, usernames: ["guess"], ... 6d867b248da9fa3d
+30d failing names = [("guess", 1023393)]
+30d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... 4a8eb7d386e4bd92
+30d kinds = (2, 29, 1)
+30d active = 31
+30d active accounts = 2
+30d active a day = [(21171, 7), (21185, 7), (21186, 7), (21192, 7), (21193, 7), (21194, 7), (21198, 7), (21199, 7), (21200, 7)]
+30d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 630, bytes_out: 54310, bytes_in: 450 }, by_category: [("listing", PrincipalCounts { reques... 2615b765bae41037
+30d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 108, bytes_out: 9062, bytes_in: 90 }, by_category: [("listing", PrincipalCounts... b062478c8e431993
+30d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 108, bytes_out: 9062, bytes_in: 90 }, by_category: [("listing", PrincipalCounts... 9559fd9b68452b63
+30d downloads = (45, 21)
+30d series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 23, downloaders: 13, bytes: 2820, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", do... 95b0771f636cb54f
+30d series before = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 8, downloaders: 7, bytes: 960, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", downl... 50fb9b56a4749c48
+30d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 216, bytes_out: 3600 }, MixRow { app: "reader", client: ... 4a827f758527a393
+30d who by client = [{"reader": 32}, {"chrome": 12, "firefox": 20}, {"Chrome": 12, "Firefox": 20}, {"linux": 32}, {"dav": 32}, {"chrome": 12, "firefox": 20}, {"reader": 32}]
+30d origins = [("https://o9.example.com", 27), ("https://o0.example.com", 12), ("https://o2.example.com", 9), ("https://o1.example.com", 6)]
+30d countries = [("JP", 36, 4500)]
+30d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... ac97acb21a46f5cd
+30d crawls by ip = [EpisodesByIp { ip: "192.0.2.60", country: None, episodes: 4, last_at: 1831507700, bytes_out: 2800 }, EpisodesByIp { ip: "192.0.2.62", country: None, episodes: ... e139d4ec16370228
+30d crawls a day = [(21171, 1), (21185, 1), (21186, 1), (21192, 1), (21193, 1), (21194, 1), (21198, 1), (21199, 1), (21200, 1)]
+30d crawl count = 9
+30d reading = ReadingTotals { reads: 12, readers: 2, minutes: 9.0, pages: 0 }
+30d reading a day = [ReadingDay { day: 21171, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21185, readers: 1, reads: 1, opens: 0, pages:... 33470117fac0fcb2
+30d reading sources = (3, 9)
+30d readers = [ReaderTotals { username: "alice", reads: 9, days: 9, volumes: 4, pages: 0, chars: 0, dwell_ms: 540000 }, ReaderTotals { username: "bob", reads: 3, days: 2, vol... 489a561d6f643627
+30d volumes read = [VolumeReading { volume_uuid: "uuid-0", volume_key: Some("S0/v0.cbz"), volume_title: Some("v0"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 67524dc5ca586bc8
+30d library = [LibraryDay { day: 21170, series: 2, volumes: 4, bytes: 25170, json: Some("{}") }, LibraryDay { day: 21171, series: 2, volumes: 4, bytes: 25171, json: Some("{}"... 1e8e7dbab8cc4c25
+30d uploads = [UploadDay { day: 21171, username: "alice", volumes: 1, bytes: 5029 }, UploadDay { day: 21185, username: "alice", volumes: 1, bytes: 5015 }, UploadDay { day: 21... aabf46a1ebdca5c5
+30d host minutes = [HostMinute { minute: 30486245, rss_avg: Some(158), rss_max: Some(258), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30487625... 138eacc93ba07cdd
+30d host hours = [HostHour { hour: 508104, rss_avg: Some(158), rss_max: Some(258), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { hour... 4c66a4e597c0b9d6
+90d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3073482, bytes_out: 3301254, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 42c318aea2d9e195
+90d traffic by None, per bucket true = [TrafficAgg { bucket: Some(21111), key: "", counts: TrafficCounts { requests: 1083, bytes_out: 13071, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: ... 8db5e1782535689c
+90d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1024494, bytes_out: 1100418, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... e478b793edc22250
+90d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(21111), key: "listing", counts: TrafficCounts { requests: 361, bytes_out: 4357, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 5b05d52d0ec64d63
+90d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2048950, bytes_out: 2162836, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 0db66e5a9b135a92
+90d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(21111), key: "2", counts: TrafficCounts { requests: 720, bytes_out: 6714, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 8e776fac5a09ec2c
+90d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1024532 }]
+90d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1024456, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 229... 45f03f69899ca88a
+90d failed sign-ins = 1024494
+90d failed sign-ins, when = [(21111, 361), (21140, 245), (21141, 241), (21169, 129), (21170, 125), (21171, 121), (21185, 65), (21186, 3065), (21192, 37), (21193, 12037), (21194, 29), (2119... 93198440da654090
+90d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 682514, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 341661, usernames: ["guess"], ... e4e26940d664d90c
+90d failing names = [("guess", 1024494)]
+90d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... be4e2597d4100e7c
+90d kinds = (2, 44, 1)
+90d active = 46
+90d active accounts = 2
+90d active a day = [(21111, 7), (21140, 7), (21141, 7), (21169, 7), (21170, 7), (21171, 7), (21185, 7), (21186, 7), (21192, 7), (21193, 7), (21194, 7), (21198, 7), (21199, 7), (21... d61f28bbed92ac03
+90d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 980, bytes_out: 84410, bytes_in: 700 }, by_category: [("listing", PrincipalCounts { reques... 8878541b938aab87
+90d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 168, bytes_out: 14082, bytes_in: 140 }, by_category: [("listing", PrincipalCoun... a25c26e0be93a347
+90d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 168, bytes_out: 14082, bytes_in: 140 }, by_category: [("listing", PrincipalCoun... 52e207f241817717
+90d downloads = (70, 31)
+90d series = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 35, downloaders: 17, bytes: 4340, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", do... 61986ca270e905cf
+90d series before = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 8, downloaders: 7, bytes: 960, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", downl... 7afd66491d60de00
+90d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 336, bytes_out: 5600 }, MixRow { app: "reader", client: ... 338d8b59bfbb63fd
+90d who by client = [{"reader": 47}, {"chrome": 17, "firefox": 30}, {"Chrome": 17, "Firefox": 30}, {"linux": 47}, {"dav": 47}, {"chrome": 17, "firefox": 30}, {"reader": 47}]
+90d origins = [("https://o9.example.com", 42), ("https://o0.example.com", 18), ("https://o2.example.com", 15), ("https://o1.example.com", 9)]
+90d countries = [("JP", 56, 7000)]
+90d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... 763e52b9a05476dc
+90d crawls by ip = [EpisodesByIp { ip: "192.0.2.60", country: None, episodes: 6, last_at: 1831507700, bytes_out: 4200 }, EpisodesByIp { ip: "192.0.2.62", country: None, episodes: ... 9dc3dd7ae9abd5c4
+90d crawls a day = [(21111, 1), (21140, 1), (21141, 1), (21169, 1), (21170, 1), (21171, 1), (21185, 1), (21186, 1), (21192, 1), (21193, 1), (21194, 1), (21198, 1), (21199, 1), (21... 1a3a6ce76ac20f03
+90d crawl count = 14
+90d reading = ReadingTotals { reads: 17, readers: 2, minutes: 14.0, pages: 0 }
+90d reading a day = [ReadingDay { day: 21111, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21140, readers: 1, reads: 1, opens: 0, pages:... 9fe649b683f026c9
+90d reading sources = (3, 14)
+90d readers = [ReaderTotals { username: "alice", reads: 14, days: 14, volumes: 4, pages: 0, chars: 0, dwell_ms: 840000 }, ReaderTotals { username: "bob", reads: 3, days: 2, v... 6bc2d69487f7083c
+90d volumes read = [VolumeReading { volume_uuid: "uuid-2", volume_key: Some("S0/v2.cbz"), volume_title: Some("v2"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 98b6c461c2621747
+90d library = [LibraryDay { day: 21110, series: 2, volumes: 4, bytes: 25110, json: Some("{}") }, LibraryDay { day: 21111, series: 2, volumes: 4, bytes: 25111, json: Some("{}"... 5c4538635deb8334
+90d uploads = [UploadDay { day: 21111, username: "alice", volumes: 1, bytes: 5089 }, UploadDay { day: 21140, username: "alice", volumes: 1, bytes: 5060 }, UploadDay { day: 21... 488214e1509d2a8b
+90d host minutes = [HostMinute { minute: 30399845, rss_avg: Some(278), rss_max: Some(378), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30401225... ed67be2c7b1c5ac2
+90d host hours = [HostHour { hour: 506664, rss_avg: Some(278), rss_max: Some(378), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { hour... 4d54996cbe5a3e5f
+365d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3084513, bytes_out: 3372225, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 24c3ef0fba20a238
+365d traffic by None, per bucket true = [TrafficAgg { bucket: Some(20836), key: "", counts: TrafficCounts { requests: 4383, bytes_out: 16371, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: ... f6b12bde3b83fe55
+365d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1028171, bytes_out: 1124075, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... a965bccb2ddd79ff
+365d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(20836), key: "listing", counts: TrafficCounts { requests: 1461, bytes_out: 5457, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_b... 8ae6ce123fb142cd
+365d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2056294, bytes_out: 2200150, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 69e828060bb329df
+365d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(20836), key: "2", counts: TrafficCounts { requests: 2920, bytes_out: 8914, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: ... b87b5518ecb16e30
+365d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1028219 }]
+365d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1028123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 958... 9436bce51984b55b
+365d failed sign-ins = 1028171
+365d failed sign-ins, when = [(20836, 1461), (21020, 725), (21021, 721), (21100, 405), (21110, 365), (21111, 361), (21140, 245), (21141, 241), (21169, 129), (21170, 125), (21171, 121), (211... d10f781edc363d0f
+365d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 683807, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 342567, usernames: ["guess"], ... 6b9f2b4e465303df
+365d failing names = [("guess", 1028171)]
+365d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... 7e73c2ae1ed67a94
+365d kinds = (2, 59, 1)
+365d active = 61
+365d active accounts = 2
+365d active a day = [(20836, 7), (21020, 7), (21021, 7), (21100, 7), (21110, 7), (21111, 7), (21140, 7), (21141, 7), (21169, 7), (21170, 7), (21171, 7), (21185, 7), (21186, 7), (21... d16e740b22e485d0
+365d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 1330, bytes_out: 114580, bytes_in: 950 }, by_category: [("listing", PrincipalCounts { requ... fa9f27682770b724
+365d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 228, bytes_out: 19116, bytes_in: 190 }, by_category: [("listing", PrincipalCoun... 7f38674822535d17
+365d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 228, bytes_out: 19116, bytes_in: 190 }, by_category: [("listing", PrincipalCoun... 09596fed601c8dcd
+365d downloads = (95, 41)
+365d series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 49, downloaders: 25, bytes: 5980, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", do... 4535acaeb7afbbf2
+365d series before = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 10, downloaders: 7, bytes: 1240, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", dow... 229410d95a7f8381
+365d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 456, bytes_out: 7600 }, MixRow { app: "reader", client: ... fbe3452c136fc417
+365d who by client = [{"reader": 62}, {"chrome": 22, "firefox": 40}, {"Chrome": 22, "Firefox": 40}, {"linux": 62}, {"dav": 62}, {"chrome": 22, "firefox": 40}, {"reader": 62}]
+365d origins = [("https://o9.example.com", 57), ("https://o0.example.com", 21), ("https://o2.example.com", 21), ("https://o1.example.com", 15)]
+365d countries = [("JP", 76, 9500)]
+365d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... e61aeb9ad58afc7c
+365d crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 7, last_at: 1831680500, bytes_out: 4900 }, EpisodesByIp { ip: "192.0.2.60", country: None, episodes: ... 1914b86f546493ae
+365d crawls a day = [(20836, 1), (21020, 1), (21021, 1), (21100, 1), (21110, 1), (21111, 1), (21140, 1), (21141, 1), (21169, 1), (21170, 1), (21171, 1), (21185, 1), (21186, 1), (21... 2dca3234bd4d91e2
+365d crawl count = 19
+365d reading = ReadingTotals { reads: 22, readers: 2, minutes: 19.0, pages: 0 }
+365d reading a day = [ReadingDay { day: 20836, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21020, readers: 1, reads: 1, opens: 0, pages:... 116a3294477de5b8
+365d reading sources = (3, 19)
+365d readers = [ReaderTotals { username: "alice", reads: 19, days: 19, volumes: 4, pages: 0, chars: 0, dwell_ms: 1140000 }, ReaderTotals { username: "bob", reads: 3, days: 2, ... 6cfa55e36a8039ae
+365d volumes read = [VolumeReading { volume_uuid: "uuid-1", volume_key: Some("S1/v1.cbz"), volume_title: Some("v1"), series_key: "s1", series_title: Some("S1"), readers: 2, reads: ... 06bcd78cdddcc739
+365d library = [LibraryDay { day: 20835, series: 2, volumes: 4, bytes: 24835, json: Some("{}") }, LibraryDay { day: 20836, series: 2, volumes: 4, bytes: 24836, json: Some("{}"... d2877c48db0ecd1b
+365d uploads = [UploadDay { day: 20836, username: "alice", volumes: 1, bytes: 5364 }, UploadDay { day: 21020, username: "alice", volumes: 1, bytes: 5180 }, UploadDay { day: 21... 426fea706567ee74
+365d host minutes = [HostMinute { minute: 30003845, rss_avg: Some(828), rss_max: Some(928), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30005225... d1ccb66878c67caf
+365d host hours = [HostHour { hour: 500064, rss_avg: Some(828), rss_max: Some(928), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { hour... 80287d8a76d67639
+all traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3161700, bytes_out: 3557304, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 6e30ae5da55df69b
+all traffic by None, per bucket true = [TrafficAgg { bucket: Some(20000), key: "", counts: TrafficCounts { requests: 14415, bytes_out: 26403, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes:... b88f9d10ed1833be
+all traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1053900, bytes_out: 1185768, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 88aec057761c62b0
+all traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(20000), key: "listing", counts: TrafficCounts { requests: 4805, bytes_out: 8801, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_b... 393fff091b5a5ae6
+all traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2107734, bytes_out: 2305536, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... d710106eb6ce3691
+all traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(20000), key: "2", counts: TrafficCounts { requests: 9608, bytes_out: 15602, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes:... bdb9a8c94fc08c70
+all errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1053966 }]
+all latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1053834, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 482... 41a4dd94ceb3d738
+all failed sign-ins = 1053900
+all failed sign-ins, when = [(20000, 4805), (20100, 4405), (20400, 3205), (20469, 2929), (20470, 2925), (20471, 2921), (20800, 1605), (20834, 1469), (20835, 1465), (20836, 1461), (21020, 7... d5e92d298a545c2e
+all failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 692075, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 353166, usernames: ["guess"], ... 082448ad6ca4dc09
+all failing names = [("guess", 1053900)]
+all slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... c2aa87addac141f8
+all kinds = (2, 86, 1)
+all active = 88
+all active accounts = 2
+all active a day = [(20000, 7), (20100, 7), (20400, 7), (20469, 7), (20470, 7), (20471, 7), (20800, 7), (20834, 7), (20835, 7), (20836, 7), (21020, 7), (21021, 7), (21100, 7), (21... 5677e115f5831dd0
+all principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 1960, bytes_out: 168780, bytes_in: 1400 }, by_category: [("listing", PrincipalCounts { req... f3fe4062c6e51a39
+all principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 336, bytes_out: 28156, bytes_in: 280 }, by_category: [("listing", PrincipalCoun... 3ab746a66f45a3dd
+all principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 336, bytes_out: 28156, bytes_in: 280 }, by_category: [("listing", PrincipalCoun... 5e03ba6c9adc8b4b
+all downloads = (140, 59)
+all series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 73, downloaders: 37, bytes: 8860, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", do... 678ed1fe0adf9668
+all clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 672, bytes_out: 11200 }, MixRow { app: "reader", client:... 940d03c5e933fa1b
+all who by client = [{"reader": 89}, {"chrome": 31, "firefox": 58}, {"Chrome": 31, "Firefox": 58}, {"linux": 89}, {"dav": 89}, {"chrome": 31, "firefox": 58}, {"reader": 89}]
+all origins = [("https://o9.example.com", 84), ("https://o0.example.com", 33), ("https://o2.example.com", 30), ("https://o1.example.com", 21)]
+all countries = [("JP", 112, 14000)]
+all crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... 109e99d3607390ec
+all crawls by ip = [EpisodesByIp { ip: "192.0.2.60", country: None, episodes: 11, last_at: 1831507700, bytes_out: 7700 }, EpisodesByIp { ip: "192.0.2.62", country: None, episodes:... 28660416b7df3b3d
+all crawls a day = [(20000, 1), (20100, 1), (20400, 1), (20469, 1), (20470, 1), (20471, 1), (20800, 1), (20834, 1), (20835, 1), (20836, 1), (21020, 1), (21021, 1), (21100, 1), (21... 847de91e4c6e20d0
+all crawl count = 28
+all reading = ReadingTotals { reads: 31, readers: 2, minutes: 28.0, pages: 12 }
+all reading a day = [ReadingDay { day: 20000, readers: 1, reads: 1, opens: 0, pages: 3, chars: 90, dwell_ms: 60000 }, ReadingDay { day: 20100, readers: 1, reads: 1, opens: 0, pages... f583c5b1db2ce940
+all reading sources = (3, 28)
+all readers = [ReaderTotals { username: "alice", reads: 28, days: 28, volumes: 4, pages: 12, chars: 360, dwell_ms: 1680000 }, ReaderTotals { username: "bob", reads: 3, days: ... 9d6c6adc3212d9a7
+all volumes read = [VolumeReading { volume_uuid: "uuid-0", volume_key: Some("S0/v0.cbz"), volume_title: Some("v0"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 4bcbd441049b49c9
+all library = [LibraryDay { day: 20000, series: 2, volumes: 4, bytes: 24000, json: Some("{}") }, LibraryDay { day: 20100, series: 2, volumes: 4, bytes: 24100, json: Some("{}"... 21982ba20c1db3db
+all uploads = [UploadDay { day: 20000, username: "alice", volumes: 1, bytes: 6200 }, UploadDay { day: 20100, username: "alice", volumes: 1, bytes: 6100 }, UploadDay { day: 20... 013aaa2b712b0866
+all host minutes = [HostMinute { minute: 28800005, rss_avg: Some(2500), rss_max: Some(2600), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 288013... 0325aae85b089e84
+all host hours = [HostHour { hour: 480000, rss_avg: Some(2500), rss_max: Some(2600), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { ho... c7963d9d612866e5
+active lately = (7, 16, 31) (2, 2, 2)
+downloaders by series = [("s0", "S0", 25), ("s1", "S1", 37)]
+downloaders of s0 = [("S0/v0.cbz", 14), ("S0/v2.cbz", 14)]
+downloaders of s1 = [("S1/v1.cbz", 20), ("S1/v3.cbz", 20)]
+progress = ProgressCounts { started: 3, completed: 1 }
+== after the upkeep
+24h traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 2688039, bytes_out: 2718009, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 682f3e4dfd8dab6d
+24h traffic by None, per bucket true = [TrafficAgg { bucket: Some(508788), key: "", counts: TrafficCounts { requests: 384006, bytes_out: 390000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_byt... 7447c31a64bb403d
+24h traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 896013, bytes_out: 906003, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_byte... 793e4fe84edd4903
+24h traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(508788), key: "listing", counts: TrafficCounts { requests: 128002, bytes_out: 130000, est_bytes_out: 0, bytes_in: 0, aborted: 0, abor... 6d6f9b80f26395d8
+24h traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 1792021, bytes_out: 1807006, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 2602a6f3ea1852f1
+24h traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(508788), key: "2", counts: TrafficCounts { requests: 256003, bytes_out: 259000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 17f56e82095ff5b0
+24h errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 896018 }]
+24h latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 896008, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 1, 0... 9711e435bff2c374
+24h failed sign-ins = 896013
+24h failed sign-ins, when = [(508788, 128002), (508799, 5), (508800, 2), (508810, 256002), (508811, 512002)]
+24h failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 640004, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 256002, usernames: ["guess"], ... 7f2122ebeac6c34e
+24h failing names = [("guess", 896013)]
+24h slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... ecb48503bce1fa4f
+24h kinds = (2, 8, 1)
+24h active = 10
+24h active accounts = 2
+24h active a day = [(21199, 7), (21200, 7)]
+24h principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 140, bytes_out: 12070, bytes_in: 100 }, by_category: [("listing", PrincipalCounts { reques... 344654dbefb3c54d
+24h principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 24, bytes_out: 2014, bytes_in: 20 }, by_category: [("listing", PrincipalCounts ... 0fae5af6910a5e32
+24h principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 24, bytes_out: 2014, bytes_in: 20 }, by_category: [("listing", PrincipalCounts ... 4ccbbc3d8b5d54bd
+24h downloads = (10, 7)
+24h series = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 5, downloaders: 5, bytes: 620, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", downl... b3c20e2cd3c347ab
+24h series before = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 5, downloaders: 5, bytes: 620, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", downl... b3c20e2cd3c347ab
+24h clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 48, bytes_out: 800 }, MixRow { app: "reader", client: "c... a99b127f192abe65
+24h who by client = [{"reader": 11}, {"chrome": 5, "firefox": 6}, {"Chrome": 5, "Firefox": 6}, {"linux": 11}, {"dav": 11}, {"chrome": 5, "firefox": 6}, {"reader": 11}]
+24h origins = [("https://o9.example.com", 6), ("https://o1.example.com", 3), ("https://o2.example.com", 3)]
+24h countries = [("JP", 8, 1000)]
+24h crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... 2058293f2dbd8928
+24h crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 1, last_at: 1831680500, bytes_out: 700 }]
+24h crawls a day = [(21199, 1), (21200, 1)]
+24h crawl count = 1
+24h reading = ReadingTotals { reads: 4, readers: 2, minutes: 2.0, pages: 0 }
+24h reading a day = [ReadingDay { day: 21199, readers: 2, reads: 3, opens: 2, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21200, readers: 1, reads: 1, opens: 0, pages:... eb24a39e0f319cc7
+24h reading sources = (2, 2)
+24h readers = [ReaderTotals { username: "alice", reads: 2, days: 2, volumes: 2, pages: 0, chars: 0, dwell_ms: 120000 }, ReaderTotals { username: "bob", reads: 2, days: 1, vol... fa2a324c201d8cb6
+24h volumes read = [VolumeReading { volume_uuid: "uuid-2", volume_key: Some("S0/v2.cbz"), volume_title: Some("v2"), series_key: "s0", series_title: Some("S0"), readers: 1, reads: ... 4bb39227cc2250f1
+24h library = [LibraryDay { day: 21198, series: 2, volumes: 4, bytes: 25198, json: Some("{}") }, LibraryDay { day: 21199, series: 2, volumes: 4, bytes: 25199, json: Some("{}"... f91fec5ff0be5a12
+24h uploads = [UploadDay { day: 21199, username: "alice", volumes: 1, bytes: 5001 }, UploadDay { day: 21200, username: "alice", volumes: 1, bytes: 5000 }]
+24h host minutes = [HostMinute { minute: 30527285, rss_avg: Some(128100), rss_max: Some(128200), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30... 64aa493be605684a
+24h host hours = [HostHour { hour: 508788, rss_avg: Some(128100), rss_max: Some(128200), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour ... 27bff168af989709
+7d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3048252, bytes_out: 3138162, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 592670c5a7a915e2
+7d traffic by None, per bucket true = [TrafficAgg { bucket: Some(508644), key: "", counts: TrafficCounts { requests: 24006, bytes_out: 30000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes... 824fb01b61edccd5
+7d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1016084, bytes_out: 1046054, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 5cc28914641900c1
+7d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(508644), key: "listing", counts: TrafficCounts { requests: 8002, bytes_out: 10000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted... 9f5012beeaab49e7
+7d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2032153, bytes_out: 2077108, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 0f68e6c43f68be8f
+7d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(508644), key: "2", counts: TrafficCounts { requests: 16003, bytes_out: 19000, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_byte... de2b4414b34e640d
+7d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1016099 }]
+7d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1016069, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 1, ... d77d19874c15d96c
+7d failed sign-ins = 1016084
+7d failed sign-ins, when = [(508644, 8002), (508655, 17), (508656, 14), (508679, 15), (508752, 6), (508763, 16002), (508764, 32002), (508775, 7), (508776, 4), (508787, 64002), (508788, 12... 20d612e0b44c944a
+7d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 680019, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 336027, usernames: ["guess"], ... 96861fac94b23dc2
+7d failing names = [("guess", 1016084)]
+7d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... d0b0a45f06fb8a8f
+7d kinds = (2, 17, 1)
+7d active = 19
+7d active accounts = 2
+7d active a day = [(21193, 7), (21194, 7), (21198, 7), (21199, 7), (21200, 7)]
+7d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 350, bytes_out: 30180, bytes_in: 250 }, by_category: [("listing", PrincipalCounts { reques... 9c5a82e88cd8cbe7
+7d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 60, bytes_out: 5036, bytes_in: 50 }, by_category: [("listing", PrincipalCounts ... 90e3eb50c99e84da
+7d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 60, bytes_out: 5036, bytes_in: 50 }, by_category: [("listing", PrincipalCounts ... a4e332db9db16684
+7d downloads = (25, 13)
+7d series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 13, downloaders: 9, bytes: 1580, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", dow... b99f3b4fd24e4d7a
+7d series before = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 8, downloaders: 7, bytes: 960, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", downl... 7afd66491d60de00
+7d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 120, bytes_out: 2000 }, MixRow { app: "reader", client: ... 40785c5ce4479995
+7d who by client = [{"reader": 20}, {"chrome": 8, "firefox": 12}, {"Chrome": 8, "Firefox": 12}, {"linux": 20}, {"dav": 20}, {"chrome": 8, "firefox": 12}, {"reader": 20}]
+7d origins = [("https://o9.example.com", 15), ("https://o1.example.com", 6), ("https://o2.example.com", 6), ("https://o0.example.com", 3)]
+7d countries = [("JP", 20, 2500)]
+7d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... d4e10aae4f23885e
+7d crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 2, last_at: 1831680500, bytes_out: 1400 }, EpisodesByIp { ip: "192.0.2.61", country: None, episodes: ... 0cf1756237be788a
+7d crawls a day = [(21193, 1), (21194, 1), (21198, 1), (21199, 1), (21200, 1)]
+7d crawl count = 4
+7d reading = ReadingTotals { reads: 8, readers: 2, minutes: 5.0, pages: 0 }
+7d reading a day = [ReadingDay { day: 21193, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21194, readers: 1, reads: 1, opens: 0, pages:... 32c3c541f158eb54
+7d reading sources = (3, 5)
+7d readers = [ReaderTotals { username: "alice", reads: 5, days: 5, volumes: 4, pages: 0, chars: 0, dwell_ms: 300000 }, ReaderTotals { username: "bob", reads: 3, days: 2, vol... 315038ccb0f57d95
+7d volumes read = [VolumeReading { volume_uuid: "uuid-0", volume_key: Some("S0/v0.cbz"), volume_title: Some("v0"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 9040d5efc3c4cea3
+7d library = [LibraryDay { day: 21192, series: 2, volumes: 4, bytes: 25192, json: Some("{}") }, LibraryDay { day: 21193, series: 2, volumes: 4, bytes: 25193, json: Some("{}"... db2c2bd15b04e6a5
+7d uploads = [UploadDay { day: 21193, username: "alice", volumes: 1, bytes: 5007 }, UploadDay { day: 21194, username: "alice", volumes: 1, bytes: 5006 }, UploadDay { day: 21... ac72ccd353d3ea51
+7d host minutes = [HostMinute { minute: 30519305, rss_avg: Some(115), rss_max: Some(215), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30519365... 44170517032da1cf
+7d host hours = [HostHour { hour: 508644, rss_avg: Some(8100), rss_max: Some(8200), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { ho... b24923c5afa0f784
+30d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3070179, bytes_out: 3238011, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 22951c4e7f1ac3fb
+30d traffic by None, per bucket true = [TrafficAgg { bucket: Some(21171), key: "", counts: TrafficCounts { requests: 363, bytes_out: 12351, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 71154ff474425621
+30d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1023393, bytes_out: 1079337, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... a4cbdf27ab58030a
+30d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(21171), key: "listing", counts: TrafficCounts { requests: 121, bytes_out: 4117, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 13501ab0e32eefaf
+30d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2046758, bytes_out: 2130674, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 45e4efb134aaf2b9
+30d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(21171), key: "2", counts: TrafficCounts { requests: 240, bytes_out: 6234, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 279a8fa9af20d349
+30d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1023421 }]
+30d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1023365, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 45,... 176073b27a4cc1a9
+30d failed sign-ins = 1023393
+30d failed sign-ins, when = [(21171, 121), (21185, 65), (21186, 3065), (21192, 37), (21193, 12037), (21194, 29), (21198, 48017), (21199, 192013), (21200, 768009)]
+30d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 682148, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 341175, usernames: ["guess"], ... 6d867b248da9fa3d
+30d failing names = [("guess", 1023393)]
+30d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... d0b0a45f06fb8a8f
+30d kinds = (2, 29, 1)
+30d active = 31
+30d active accounts = 2
+30d active a day = [(21171, 7), (21185, 7), (21186, 7), (21192, 7), (21193, 7), (21194, 7), (21198, 7), (21199, 7), (21200, 7)]
+30d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 630, bytes_out: 54310, bytes_in: 450 }, by_category: [("listing", PrincipalCounts { reques... 2615b765bae41037
+30d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 108, bytes_out: 9062, bytes_in: 90 }, by_category: [("listing", PrincipalCounts... b062478c8e431993
+30d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 108, bytes_out: 9062, bytes_in: 90 }, by_category: [("listing", PrincipalCounts... 9559fd9b68452b63
+30d downloads = (45, 21)
+30d series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 23, downloaders: 13, bytes: 2820, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", do... 95b0771f636cb54f
+30d series before = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 8, downloaders: 7, bytes: 960, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", downl... 50fb9b56a4749c48
+30d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 216, bytes_out: 3600 }, MixRow { app: "reader", client: ... 4a827f758527a393
+30d who by client = [{"reader": 32}, {"chrome": 12, "firefox": 20}, {"Chrome": 12, "Firefox": 20}, {"linux": 32}, {"dav": 32}, {"chrome": 12, "firefox": 20}, {"reader": 32}]
+30d origins = [("https://o9.example.com", 27), ("https://o0.example.com", 12), ("https://o2.example.com", 9), ("https://o1.example.com", 6)]
+30d countries = [("JP", 36, 4500)]
+30d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... ac97acb21a46f5cd
+30d crawls by ip = [EpisodesByIp { ip: "192.0.2.60", country: None, episodes: 4, last_at: 1831507700, bytes_out: 2800 }, EpisodesByIp { ip: "192.0.2.62", country: None, episodes: ... e139d4ec16370228
+30d crawls a day = [(21171, 1), (21185, 1), (21186, 1), (21192, 1), (21193, 1), (21194, 1), (21198, 1), (21199, 1), (21200, 1)]
+30d crawl count = 9
+30d reading = ReadingTotals { reads: 12, readers: 2, minutes: 9.0, pages: 0 }
+30d reading a day = [ReadingDay { day: 21171, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21185, readers: 1, reads: 1, opens: 0, pages:... 33470117fac0fcb2
+30d reading sources = (3, 9)
+30d readers = [ReaderTotals { username: "alice", reads: 9, days: 9, volumes: 4, pages: 0, chars: 0, dwell_ms: 540000 }, ReaderTotals { username: "bob", reads: 3, days: 2, vol... 489a561d6f643627
+30d volumes read = [VolumeReading { volume_uuid: "uuid-0", volume_key: Some("S0/v0.cbz"), volume_title: Some("v0"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 67524dc5ca586bc8
+30d library = [LibraryDay { day: 21170, series: 2, volumes: 4, bytes: 25170, json: Some("{}") }, LibraryDay { day: 21171, series: 2, volumes: 4, bytes: 25171, json: Some("{}"... 1e8e7dbab8cc4c25
+30d uploads = [UploadDay { day: 21171, username: "alice", volumes: 1, bytes: 5029 }, UploadDay { day: 21185, username: "alice", volumes: 1, bytes: 5015 }, UploadDay { day: 21... aabf46a1ebdca5c5
+30d host minutes = [HostMinute { minute: 30519305, rss_avg: Some(115), rss_max: Some(215), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30519365... 44170517032da1cf
+30d host hours = [HostHour { hour: 508104, rss_avg: Some(158), rss_max: Some(258), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { hour... 4c66a4e597c0b9d6
+90d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3073482, bytes_out: 3301254, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 42c318aea2d9e195
+90d traffic by None, per bucket true = [TrafficAgg { bucket: Some(21111), key: "", counts: TrafficCounts { requests: 1083, bytes_out: 13071, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: ... 8db5e1782535689c
+90d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1024494, bytes_out: 1100418, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... e478b793edc22250
+90d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(21111), key: "listing", counts: TrafficCounts { requests: 361, bytes_out: 4357, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 5b05d52d0ec64d63
+90d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2048950, bytes_out: 2162836, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 0db66e5a9b135a92
+90d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(21111), key: "2", counts: TrafficCounts { requests: 720, bytes_out: 6714, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 8e776fac5a09ec2c
+90d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1024532 }]
+90d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1024456, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 229... 45f03f69899ca88a
+90d failed sign-ins = 1024494
+90d failed sign-ins, when = [(21111, 361), (21140, 245), (21141, 241), (21169, 129), (21170, 125), (21171, 121), (21185, 65), (21186, 3065), (21192, 37), (21193, 12037), (21194, 29), (2119... 93198440da654090
+90d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 682148, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 341238, usernames: ["guess"], ... 07db4353be1c3da6
+90d failing names = [("guess", 1023518)]
+90d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... d0b0a45f06fb8a8f
+90d kinds = (2, 44, 1)
+90d active = 46
+90d active accounts = 2
+90d active a day = [(21111, 7), (21140, 7), (21141, 7), (21169, 7), (21170, 7), (21171, 7), (21185, 7), (21186, 7), (21192, 7), (21193, 7), (21194, 7), (21198, 7), (21199, 7), (21... d61f28bbed92ac03
+90d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 980, bytes_out: 84410, bytes_in: 700 }, by_category: [("listing", PrincipalCounts { reques... 8878541b938aab87
+90d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 168, bytes_out: 14082, bytes_in: 140 }, by_category: [("listing", PrincipalCoun... a25c26e0be93a347
+90d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 168, bytes_out: 14082, bytes_in: 140 }, by_category: [("listing", PrincipalCoun... 52e207f241817717
+90d downloads = (70, 31)
+90d series = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 35, downloaders: 17, bytes: 4340, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", do... 61986ca270e905cf
+90d series before = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 8, downloaders: 7, bytes: 960, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", downl... 7afd66491d60de00
+90d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 336, bytes_out: 5600 }, MixRow { app: "reader", client: ... 338d8b59bfbb63fd
+90d who by client = [{"reader": 35}, {"chrome": 13, "firefox": 22}, {"Chrome": 13, "Firefox": 22}, {"linux": 35}, {"dav": 35}, {"chrome": 13, "firefox": 22}, {"reader": 35}]
+90d origins = [("https://o9.example.com", 42), ("https://o0.example.com", 18), ("https://o2.example.com", 15), ("https://o1.example.com", 9)]
+90d countries = [("JP", 56, 7000)]
+90d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... b40470234fe0fcd6
+90d crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 4, last_at: 1831680500, bytes_out: 2800 }, EpisodesByIp { ip: "192.0.2.60", country: None, episodes: ... b51285d5cd3d8dad
+90d crawls a day = [(21111, 1), (21140, 1), (21141, 1), (21169, 1), (21170, 1), (21171, 1), (21185, 1), (21186, 1), (21192, 1), (21193, 1), (21194, 1), (21198, 1), (21199, 1), (21... 1a3a6ce76ac20f03
+90d crawl count = 14
+90d reading = ReadingTotals { reads: 17, readers: 2, minutes: 14.0, pages: 0 }
+90d reading a day = [ReadingDay { day: 21111, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21140, readers: 1, reads: 1, opens: 0, pages:... 9fe649b683f026c9
+90d reading sources = (3, 14)
+90d readers = [ReaderTotals { username: "alice", reads: 14, days: 14, volumes: 4, pages: 0, chars: 0, dwell_ms: 840000 }, ReaderTotals { username: "bob", reads: 3, days: 2, v... 6bc2d69487f7083c
+90d volumes read = [VolumeReading { volume_uuid: "uuid-2", volume_key: Some("S0/v2.cbz"), volume_title: Some("v2"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 98b6c461c2621747
+90d library = [LibraryDay { day: 21110, series: 2, volumes: 4, bytes: 25110, json: Some("{}") }, LibraryDay { day: 21111, series: 2, volumes: 4, bytes: 25111, json: Some("{}"... 5c4538635deb8334
+90d uploads = [UploadDay { day: 21111, username: "alice", volumes: 1, bytes: 5089 }, UploadDay { day: 21140, username: "alice", volumes: 1, bytes: 5060 }, UploadDay { day: 21... 488214e1509d2a8b
+90d host minutes = [HostMinute { minute: 30519305, rss_avg: Some(115), rss_max: Some(215), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30519365... 44170517032da1cf
+90d host hours = [HostHour { hour: 506664, rss_avg: Some(278), rss_max: Some(378), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { hour... 4d54996cbe5a3e5f
+365d traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3084513, bytes_out: 3372225, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 24c3ef0fba20a238
+365d traffic by None, per bucket true = [TrafficAgg { bucket: Some(20836), key: "", counts: TrafficCounts { requests: 4383, bytes_out: 16371, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: ... f6b12bde3b83fe55
+365d traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1028171, bytes_out: 1124075, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... a965bccb2ddd79ff
+365d traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(20836), key: "listing", counts: TrafficCounts { requests: 1461, bytes_out: 5457, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_b... 8ae6ce123fb142cd
+365d traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2056294, bytes_out: 2200150, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... 69e828060bb329df
+365d traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(20836), key: "2", counts: TrafficCounts { requests: 2920, bytes_out: 8914, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: ... b87b5518ecb16e30
+365d errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1028219 }]
+365d latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1028123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 958... 9436bce51984b55b
+365d failed sign-ins = 1028171
+365d failed sign-ins, when = [(20836, 1461), (21020, 725), (21021, 721), (21100, 405), (21110, 365), (21111, 361), (21140, 245), (21141, 241), (21169, 129), (21170, 125), (21171, 121), (211... d10f781edc363d0f
+365d failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 682148, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 341238, usernames: ["guess"], ... 07db4353be1c3da6
+365d failing names = [("guess", 1023518)]
+365d slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... d0b0a45f06fb8a8f
+365d kinds = (2, 59, 1)
+365d active = 61
+365d active accounts = 2
+365d active a day = [(20836, 7), (21020, 7), (21021, 7), (21100, 7), (21110, 7), (21111, 7), (21140, 7), (21141, 7), (21169, 7), (21170, 7), (21171, 7), (21185, 7), (21186, 7), (21... d16e740b22e485d0
+365d principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 1330, bytes_out: 114580, bytes_in: 950 }, by_category: [("listing", PrincipalCounts { requ... fa9f27682770b724
+365d principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 228, bytes_out: 19116, bytes_in: 190 }, by_category: [("listing", PrincipalCoun... 7f38674822535d17
+365d principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 228, bytes_out: 19116, bytes_in: 190 }, by_category: [("listing", PrincipalCoun... 09596fed601c8dcd
+365d downloads = (95, 41)
+365d series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 49, downloaders: 25, bytes: 5980, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", do... 4535acaeb7afbbf2
+365d series before = [SeriesDownloads { series_key: "s0", title: "S0", downloads: 10, downloaders: 7, bytes: 1240, volumes: 2 }, SeriesDownloads { series_key: "s1", title: "S1", dow... 229410d95a7f8381
+365d clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 456, bytes_out: 7600 }, MixRow { app: "reader", client: ... fbe3452c136fc417
+365d who by client = [{"reader": 35}, {"chrome": 13, "firefox": 22}, {"Chrome": 13, "Firefox": 22}, {"linux": 35}, {"dav": 35}, {"chrome": 13, "firefox": 22}, {"reader": 35}]
+365d origins = [("https://o9.example.com", 57), ("https://o0.example.com", 21), ("https://o2.example.com", 21), ("https://o1.example.com", 15)]
+365d countries = [("JP", 76, 9500)]
+365d crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... b40470234fe0fcd6
+365d crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 4, last_at: 1831680500, bytes_out: 2800 }, EpisodesByIp { ip: "192.0.2.60", country: None, episodes: ... b51285d5cd3d8dad
+365d crawls a day = [(21111, 1), (21140, 1), (21141, 1), (21169, 1), (21170, 1), (21171, 1), (21185, 1), (21186, 1), (21192, 1), (21193, 1), (21194, 1), (21198, 1), (21199, 1), (21... 1a3a6ce76ac20f03
+365d crawl count = 14
+365d reading = ReadingTotals { reads: 22, readers: 2, minutes: 19.0, pages: 0 }
+365d reading a day = [ReadingDay { day: 20836, readers: 1, reads: 1, opens: 0, pages: 0, chars: 0, dwell_ms: 60000 }, ReadingDay { day: 21020, readers: 1, reads: 1, opens: 0, pages:... 116a3294477de5b8
+365d reading sources = (3, 19)
+365d readers = [ReaderTotals { username: "alice", reads: 19, days: 19, volumes: 4, pages: 0, chars: 0, dwell_ms: 1140000 }, ReaderTotals { username: "bob", reads: 3, days: 2, ... 6cfa55e36a8039ae
+365d volumes read = [VolumeReading { volume_uuid: "uuid-1", volume_key: Some("S1/v1.cbz"), volume_title: Some("v1"), series_key: "s1", series_title: Some("S1"), readers: 2, reads: ... 06bcd78cdddcc739
+365d library = [LibraryDay { day: 20835, series: 2, volumes: 4, bytes: 24835, json: Some("{}") }, LibraryDay { day: 20836, series: 2, volumes: 4, bytes: 24836, json: Some("{}"... d2877c48db0ecd1b
+365d uploads = [UploadDay { day: 20836, username: "alice", volumes: 1, bytes: 5364 }, UploadDay { day: 21020, username: "alice", volumes: 1, bytes: 5180 }, UploadDay { day: 21... 426fea706567ee74
+365d host minutes = [HostMinute { minute: 30519305, rss_avg: Some(115), rss_max: Some(215), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30519365... 44170517032da1cf
+365d host hours = [HostHour { hour: 506663, rss_avg: Some(281), rss_max: Some(381), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { hour... 4b0eccae8a5cdf75
+all traffic by None, per bucket false = [TrafficAgg { bucket: None, key: "", counts: TrafficCounts { requests: 3161700, bytes_out: 3557304, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0,... 6e30ae5da55df69b
+all traffic by None, per bucket true = [TrafficAgg { bucket: Some(20000), key: "", counts: TrafficCounts { requests: 14415, bytes_out: 26403, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes:... b88f9d10ed1833be
+all traffic by Some(Category), per bucket false = [TrafficAgg { bucket: None, key: "listing", counts: TrafficCounts { requests: 1053900, bytes_out: 1185768, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_by... 88aec057761c62b0
+all traffic by Some(Category), per bucket true = [TrafficAgg { bucket: Some(20000), key: "listing", counts: TrafficCounts { requests: 4805, bytes_out: 8801, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_b... 393fff091b5a5ae6
+all traffic by Some(StatusClass), per bucket false = [TrafficAgg { bucket: None, key: "2", counts: TrafficCounts { requests: 2107734, bytes_out: 2305536, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes: 0... d710106eb6ce3691
+all traffic by Some(StatusClass), per bucket true = [TrafficAgg { bucket: Some(20000), key: "2", counts: TrafficCounts { requests: 9608, bytes_out: 15602, est_bytes_out: 0, bytes_in: 0, aborted: 0, aborted_bytes:... bdb9a8c94fc08c70
+all errors = [ErrorAgg { status: 404, protocol: "dav", method: "GET", category: "volume", count: 1053966 }]
+all latency = [LatencyAgg { protocol: "dav", method: "GET", category: "volume", headers: [0, 0, 1053834, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: [0, 0, 0, 0, 0, 482... 41a4dd94ceb3d738
+all failed sign-ins = 1053900
+all failed sign-ins, when = [(20000, 4805), (20100, 4405), (20400, 3205), (20469, 2929), (20470, 2925), (20471, 2921), (20800, 1605), (20834, 1469), (20835, 1465), (20836, 1461), (21020, 7... d5e92d298a545c2e
+all failing ips = [AuthFailureIp { ip: "192.0.2.11", count: 682148, usernames: ["guess"], country: None }, AuthFailureIp { ip: "192.0.2.10", count: 341238, usernames: ["guess"], ... 07db4353be1c3da6
+all failing names = [("guess", 1023518)]
+all slow = [SlowRequest { at: 1831719600, method: "GET", path: "/library/512000", status: 200, ms: 521000, principal: "u:alice", ip: "192.0.2.0" }, SlowRequest { at: 18317... d0b0a45f06fb8a8f
+all kinds = (2, 86, 1)
+all active = 88
+all active accounts = 2
+all active a day = [(20000, 7), (20100, 7), (20400, 7), (20469, 7), (20470, 7), (20471, 7), (20800, 7), (20834, 7), (20835, 7), (20836, 7), (21020, 7), (21021, 7), (21100, 7), (21... 5677e115f5831dd0
+all principals Grouped = [PrincipalAgg { principal: "a:*", totals: PrincipalCounts { requests: 1960, bytes_out: 168780, bytes_in: 1400 }, by_category: [("listing", PrincipalCounts { req... f3fe4062c6e51a39
+all principals Each = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 336, bytes_out: 28156, bytes_in: 280 }, by_category: [("listing", PrincipalCoun... 3ab746a66f45a3dd
+all principals Only = [PrincipalAgg { principal: "a:00000000beef", totals: PrincipalCounts { requests: 336, bytes_out: 28156, bytes_in: 280 }, by_category: [("listing", PrincipalCoun... 5e03ba6c9adc8b4b
+all downloads = (140, 59)
+all series = [SeriesDownloads { series_key: "s1", title: "S1", downloads: 73, downloaders: 37, bytes: 8860, volumes: 2 }, SeriesDownloads { series_key: "s0", title: "S0", do... 678ed1fe0adf9668
+all clients = [MixRow { app: "reader", client: "firefox", browser: "Firefox", os: "linux", protocol: "dav", requests: 672, bytes_out: 11200 }, MixRow { app: "reader", client:... 940d03c5e933fa1b
+all who by client = [{"reader": 35}, {"chrome": 13, "firefox": 22}, {"Chrome": 13, "Firefox": 22}, {"linux": 35}, {"dav": 35}, {"chrome": 13, "firefox": 22}, {"reader": 35}]
+all origins = [("https://o9.example.com", 84), ("https://o0.example.com", 33), ("https://o2.example.com", 30), ("https://o1.example.com", 21)]
+all countries = [("JP", 112, 14000)]
+all crawls = [EpisodeRow { id: 28, ip: "192.0.2.62", country: None, principals: ["u:bob"], client: None, user_agent: None, kind: "download", started_at: 1831680000, last_at:... b40470234fe0fcd6
+all crawls by ip = [EpisodesByIp { ip: "192.0.2.62", country: None, episodes: 4, last_at: 1831680500, bytes_out: 2800 }, EpisodesByIp { ip: "192.0.2.60", country: None, episodes: ... b51285d5cd3d8dad
+all crawls a day = [(21111, 1), (21140, 1), (21141, 1), (21169, 1), (21170, 1), (21171, 1), (21185, 1), (21186, 1), (21192, 1), (21193, 1), (21194, 1), (21198, 1), (21199, 1), (21... 1a3a6ce76ac20f03
+all crawl count = 14
+all reading = ReadingTotals { reads: 31, readers: 2, minutes: 28.0, pages: 12 }
+all reading a day = [ReadingDay { day: 20000, readers: 1, reads: 1, opens: 0, pages: 3, chars: 90, dwell_ms: 60000 }, ReadingDay { day: 20100, readers: 1, reads: 1, opens: 0, pages... f583c5b1db2ce940
+all reading sources = (3, 28)
+all readers = [ReaderTotals { username: "alice", reads: 28, days: 28, volumes: 4, pages: 12, chars: 360, dwell_ms: 1680000 }, ReaderTotals { username: "bob", reads: 3, days: ... 9d6c6adc3212d9a7
+all volumes read = [VolumeReading { volume_uuid: "uuid-0", volume_key: Some("S0/v0.cbz"), volume_title: Some("v0"), series_key: "s0", series_title: Some("S0"), readers: 2, reads: ... 4bcbd441049b49c9
+all library = [LibraryDay { day: 20000, series: 2, volumes: 4, bytes: 24000, json: Some("{}") }, LibraryDay { day: 20100, series: 2, volumes: 4, bytes: 24100, json: Some("{}"... 21982ba20c1db3db
+all uploads = [UploadDay { day: 20000, username: "alice", volumes: 1, bytes: 6200 }, UploadDay { day: 20100, username: "alice", volumes: 1, bytes: 6100 }, UploadDay { day: 20... 013aaa2b712b0866
+all host minutes = [HostMinute { minute: 30519305, rss_avg: Some(115), rss_max: Some(215), cpu_pct: Some(1.5), connections_max: 3, inflight_max: 2 }, HostMinute { minute: 30519365... 44170517032da1cf
+all host hours = [HostHour { hour: 506663, rss_avg: Some(281), rss_max: Some(381), cpu_avg: Some(1.5), cpu_max: Some(1.5), connections_max: 3, inflight_max: 2 }, HostHour { hour... 4b0eccae8a5cdf75
+active lately = (7, 16, 31) (2, 2, 2)
+downloaders by series = [("s0", "S0", 25), ("s1", "S1", 37)]
+downloaders of s0 = [("S0/v0.cbz", 14), ("S0/v2.cbz", 14)]
+downloaders of s1 = [("S1/v1.cbz", 20), ("S1/v3.cbz", 20)]
+progress = ProgressCounts { started: 3, completed: 1 }
+== the file
+CREATE TABLE anon_ips ( day INTEGER NOT NULL, principal TEXT NOT NULL, ip TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, principal, ip) ) WITHOUT ROWID
+  40 rows, a24945e30a47d48a
+CREATE TABLE archive_pages ( volume_key TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, pages INTEGER NOT NULL DEFAULT 0, formats TEXT NOT NULL DEFAULT '{}', scanned_at INTEGER NOT NULL )
+  0 rows, cbf29ce484222325
+CREATE TABLE auth_failures ( hour INTEGER NOT NULL, ip TEXT NOT NULL, attempted_username TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (hour, ip, attempted_username) ) WITHOUT ROWID
+  30 rows, da6b7ad45cac5864
+CREATE TABLE auth_failures_daily ( day INTEGER PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0 )
+  27 rows, e6a800cac3ae1d4b
+CREATE TABLE client_mix_principals ( day INTEGER NOT NULL, app TEXT NOT NULL, client TEXT NOT NULL, browser TEXT NOT NULL, os TEXT NOT NULL, protocol TEXT NOT NULL, principal TEXT NOT NULL, PRIMARY KEY (day, app, client, browser, os, protocol, principal) ) WITHOUT ROWID
+  80 rows, ff6cfe5c1e49ea1a
+CREATE TABLE client_principals ( day INTEGER NOT NULL, app TEXT NOT NULL, principal TEXT NOT NULL, PRIMARY KEY (day, app, principal) ) WITHOUT ROWID
+  80 rows, 3cfad4974bef2bdc
+CREATE TABLE clients_daily ( day INTEGER NOT NULL, app TEXT NOT NULL, client TEXT NOT NULL, browser TEXT NOT NULL, os TEXT NOT NULL, protocol TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, app, client, browser, os, protocol) ) WITHOUT ROWID
+  56 rows, 26cd2c80fed97df1
+CREATE TABLE crawl_episodes ( id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT NOT NULL, country TEXT, principals TEXT NOT NULL DEFAULT '[]', client TEXT, user_agent TEXT, kind TEXT NOT NULL, started_at INTEGER NOT NULL, last_at INTEGER NOT NULL, series INTEGER NOT NULL DEFAULT 0, volumes INTEGER NOT NULL DEFAULT 0, catalog_series INTEGER NOT NULL DEFAULT 0, coverage REAL NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'open' )
+  14 rows, d29f5e45e1b07f9c
+CREATE TABLE devices ( username TEXT NOT NULL, device_id TEXT NOT NULL, label TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY (username, device_id) ) WITHOUT ROWID
+  0 rows, cbf29ce484222325
+CREATE TABLE errors_daily ( day INTEGER NOT NULL, protocol TEXT NOT NULL, method TEXT NOT NULL, category TEXT NOT NULL, status INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, protocol, method, category, status) ) WITHOUT ROWID
+  27 rows, 2249938ac8d385e1
+CREATE TABLE errors_hourly ( hour INTEGER NOT NULL, protocol TEXT NOT NULL, method TEXT NOT NULL, category TEXT NOT NULL, status INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (hour, protocol, method, category, status) ) WITHOUT ROWID
+  39 rows, d6c7ec53871d4630
+CREATE TABLE geo_daily ( day INTEGER NOT NULL, country TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, country) ) WITHOUT ROWID
+  28 rows, 0232769763107c8e
+CREATE TABLE history_cursor ( username TEXT NOT NULL, device TEXT NOT NULL, segment TEXT NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (username, device, segment) ) WITHOUT ROWID
+  6 rows, c46952e03dda583d
+CREATE TABLE host_hourly ( hour INTEGER PRIMARY KEY, rss_avg INTEGER, rss_max INTEGER, cpu_avg REAL, cpu_max REAL, connections_max INTEGER NOT NULL DEFAULT 0, inflight_max INTEGER NOT NULL DEFAULT 0 )
+  39 rows, 2bb7a993fecd8c5e
+CREATE TABLE host_minute ( minute INTEGER PRIMARY KEY, rss_avg INTEGER, rss_max INTEGER, cpu_pct REAL, connections_max INTEGER NOT NULL DEFAULT 0, inflight_max INTEGER NOT NULL DEFAULT 0 )
+  15 rows, c0e753887020bf34
+CREATE INDEX idx_anon_ips_principal ON anon_ips (principal, day)
+CREATE INDEX idx_client_principals_principal ON client_principals (principal, day)
+CREATE INDEX idx_crawl_episodes_ip ON crawl_episodes (ip)
+CREATE INDEX idx_crawl_episodes_last_at ON crawl_episodes (last_at)
+CREATE INDEX idx_ip_daily_ip_day ON ip_daily (ip, day DESC)
+CREATE INDEX idx_reading_daily_series ON reading_daily (series_key, day)
+CREATE INDEX idx_reading_daily_user ON reading_daily (username, volume_uuid)
+CREATE INDEX idx_reading_pages_last ON reading_pages (last_ms)
+CREATE INDEX idx_slow_requests_at ON slow_requests (at)
+CREATE INDEX idx_volume_downloads_day ON volume_downloads (day)
+CREATE INDEX idx_volume_downloads_series ON volume_downloads (series_key, day)
+CREATE INDEX idx_volume_progress_series ON volume_progress (series_key)
+CREATE TABLE ip_daily ( day INTEGER NOT NULL, ip TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0, auth_failures INTEGER NOT NULL DEFAULT 0, principals TEXT NOT NULL DEFAULT '[]', user_agent TEXT, country TEXT, PRIMARY KEY (day, ip) ) WITHOUT ROWID
+  80 rows, 523c8db9ed58f8e5
+CREATE TABLE latency_daily ( day INTEGER NOT NULL, protocol TEXT NOT NULL, method TEXT NOT NULL, category TEXT NOT NULL, headers_hist TEXT NOT NULL, total_hist TEXT NOT NULL, PRIMARY KEY (day, protocol, method, category) ) WITHOUT ROWID
+  27 rows, a5322d8c9627b9c6
+CREATE TABLE latency_hourly ( hour INTEGER NOT NULL, protocol TEXT NOT NULL, method TEXT NOT NULL, category TEXT NOT NULL, headers_hist TEXT NOT NULL, total_hist TEXT NOT NULL, PRIMARY KEY (hour, protocol, method, category) ) WITHOUT ROWID
+  39 rows, 8ff85ee03721a89f
+CREATE TABLE library_daily ( day INTEGER PRIMARY KEY, series INTEGER NOT NULL DEFAULT 0, volumes INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, json TEXT )
+  28 rows, 832279fa2be9547b
+CREATE TABLE library_scan ( id INTEGER PRIMARY KEY CHECK (id = 1), scanned_at INTEGER NOT NULL, json TEXT NOT NULL )
+  0 rows, cbf29ce484222325
+CREATE TABLE library_series ( series_key TEXT PRIMARY KEY, title TEXT NOT NULL, volumes INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0 ) WITHOUT ROWID
+  0 rows, cbf29ce484222325
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
+  5 rows, 4e672d563f00ae51
+CREATE TABLE origins_daily ( day INTEGER NOT NULL, origin TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, origin) ) WITHOUT ROWID
+  56 rows, aea3f954c461e36c
+CREATE TABLE principal_daily ( day INTEGER NOT NULL, principal TEXT NOT NULL, category TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, principal, category) ) WITHOUT ROWID
+  448 rows, 8cac5376b8fb5a25
+CREATE TABLE principal_seen ( principal TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL )
+  89 rows, 1ce721081ef29f99
+CREATE TABLE read_positions ( username TEXT NOT NULL, volume_uuid TEXT NOT NULL, t_ms INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, device TEXT, PRIMARY KEY (username, volume_uuid) ) WITHOUT ROWID
+  4 rows, 6cfc3002f97f18d5
+CREATE TABLE reading_daily ( day INTEGER NOT NULL, username TEXT NOT NULL, volume_uuid TEXT NOT NULL, volume_key TEXT, series_key TEXT NOT NULL DEFAULT '', series_title TEXT, volume_title TEXT, opens INTEGER NOT NULL DEFAULT 0, pages INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, dwell_ms INTEGER NOT NULL DEFAULT 0, sources INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, username, volume_uuid) ) WITHOUT ROWID
+  31 rows, 1e3895e8135b55d7
+CREATE TABLE reading_pages ( username TEXT NOT NULL, volume_uuid TEXT NOT NULL, pass_t INTEGER NOT NULL, pages BLOB NOT NULL DEFAULT x'', last_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (username, volume_uuid, pass_t) ) WITHOUT ROWID
+  4 rows, 9b6f2e292893aa2c
+CREATE TABLE slow_requests ( id INTEGER PRIMARY KEY, at INTEGER NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL, ms INTEGER NOT NULL, principal TEXT NOT NULL, ip TEXT NOT NULL )
+  31 rows, 7f01c481b16cdef2
+CREATE TABLE sqlite_sequence(name,seq)
+  1 rows, 61d432b981a1014a
+CREATE TABLE traffic_daily ( day INTEGER NOT NULL, protocol TEXT NOT NULL, method TEXT NOT NULL, category TEXT NOT NULL, detail TEXT NOT NULL, status_class INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, est_bytes_out INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0, aborted INTEGER NOT NULL DEFAULT 0, aborted_bytes INTEGER NOT NULL DEFAULT 0, resumed INTEGER NOT NULL DEFAULT 0, not_modified INTEGER NOT NULL DEFAULT 0, saved_bytes INTEGER NOT NULL DEFAULT 0, gzip_raw_bytes INTEGER NOT NULL DEFAULT 0, gzip_sent_bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, protocol, method, category, detail, status_class) ) WITHOUT ROWID
+  81 rows, d403ac5b217642ff
+CREATE TABLE traffic_hourly ( hour INTEGER NOT NULL, protocol TEXT NOT NULL, method TEXT NOT NULL, category TEXT NOT NULL, detail TEXT NOT NULL, status_class INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, est_bytes_out INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0, aborted INTEGER NOT NULL DEFAULT 0, aborted_bytes INTEGER NOT NULL DEFAULT 0, resumed INTEGER NOT NULL DEFAULT 0, not_modified INTEGER NOT NULL DEFAULT 0, saved_bytes INTEGER NOT NULL DEFAULT 0, gzip_raw_bytes INTEGER NOT NULL DEFAULT 0, gzip_sent_bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (hour, protocol, method, category, detail, status_class) ) WITHOUT ROWID
+  117 rows, 4e4433af3d5fc4f1
+CREATE TABLE uploads_daily ( day INTEGER NOT NULL, username TEXT NOT NULL, volumes INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, username) ) WITHOUT ROWID
+  28 rows, 2a43d81410b6362c
+CREATE TABLE volume_downloads ( day INTEGER NOT NULL, principal TEXT NOT NULL, volume_key TEXT NOT NULL, series_key TEXT NOT NULL, series_title TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, principal, volume_key) ) WITHOUT ROWID
+  224 rows, bad689bd1a3939fa
+CREATE TABLE volume_progress ( username TEXT NOT NULL, volume_uuid TEXT NOT NULL, series_uuid TEXT, series_key TEXT NOT NULL DEFAULT '', series_title TEXT, volume_title TEXT, progress INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0, completed_at INTEGER, time_read_min REAL NOT NULL DEFAULT 0, last_progress_update INTEGER, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (username, volume_uuid) ) WITHOUT ROWID
+  3 rows, bfb45915e82ec70b

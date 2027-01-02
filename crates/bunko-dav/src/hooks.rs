@@ -6,12 +6,32 @@
 //! `Database` calls they replace (spec §8.6) so the mapping stays one-to-one.
 //!
 //! **Timing:** every hook runs after the filesystem change it reports has happened
-//! (0.5.2 ran the DB calls in the same order, inside the request). Hooks are called from a
-//! blocking thread (`spawn_blocking`), so synchronous SQLite work is fine; they must not
-//! panic, and they cannot fail the request: a database error after the file is in place is
-//! the server's to log (spec 14.14: never answer 500 after commit).
+//! (0.5.2 ran the DB calls in the same order, inside the request), except the few named
+//! as running before it. Hooks are called from a blocking thread (`spawn_blocking`), so
+//! synchronous SQLite work is fine; they must not panic, and they cannot fail the
+//! request: a database error after the file is in place is the server's to log (spec
+//! 14.14: never answer 500 after commit).
 
 use std::path::{Path, PathBuf};
+
+/// What a hook told of a write about to happen keeps until that write is over: the
+/// request drops it once the write is done and its hooks ran, or as soon as the write
+/// failed, so nothing it holds outlives the request.
+#[derive(Default)]
+pub struct HookGuard(Vec<Box<dyn Send>>);
+
+impl HookGuard {
+    /// A guard that keeps `held` until the write is over.
+    pub fn new(held: impl Send + 'static) -> HookGuard {
+        HookGuard(vec![Box::new(held)])
+    }
+
+    /// Both guards, kept together.
+    pub fn and(mut self, other: HookGuard) -> HookGuard {
+        self.0.extend(other.0);
+        self
+    }
+}
 
 /// One audit row (0.5.2 `Database.log_audit_event`).
 #[derive(Debug, Clone, PartialEq)]
@@ -53,25 +73,92 @@ pub trait DavHooks: Send + Sync + 'static {
     fn forget_ocr_sidecars_of_volume(&self, _rel: &str) {}
     /// A `.mokuro`/`.mokuro.gz` was written, deleted or moved over WebDAV.
     fn forget_ocr_sidecar(&self, _rel: &str) {}
-    /// A library file was moved: ownership follows it (upsert).
-    fn rename_volume_upload(&self, _old_rel: &str, _new_rel: &str) {}
+    /// Archives are about to be put at `rels`: is each, in any spelling, the name of a volume
+    /// that the server has a record of and the library does not list now? No upload is
+    /// recorded for the new file then: that volume's uploader, or none, stays. One answer for
+    /// each, asked once for all of a request.
+    fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
+        vec![false; rels.len()]
+    }
+    /// [`Self::are_volumes_out_of_sight`] for one.
+    fn is_volume_out_of_sight(&self, rel: &str) -> bool {
+        self.are_volumes_out_of_sight(&[rel.to_string()]) != [false]
+    }
+    /// A library file was moved: ownership follows it (upsert), unless `out_of_sight`:
+    /// what [`Self::are_volumes_out_of_sight`] said of the new name before.
+    fn rename_volume_upload(&self, _old_rel: &str, _new_rel: &str, _out_of_sight: bool) {}
     /// A library folder was deleted (or overwritten by a folder MOVE).
     fn forget_volume_uploads_under_prefix(&self, _prefix: &str) {}
     fn forget_ocr_sidecars_under_prefix(&self, _prefix: &str) {}
     fn forget_volume_uuids_under_prefix(&self, _prefix: &str) {}
+    /// The archives and folders `rels` were deleted and are forgotten by their names: so is
+    /// all that the server knows of their volumes by another spelling, their uploaders too, but
+    /// for a name that the library lists. Told once for all of a request.
+    fn forget_other_spellings(&self, _rels: &[String]) {}
+    /// The volumes at or below `rel` (an archive, its sidecar, or a folder) that the server
+    /// has a record of and the library does not list now. `None`: nobody can say.
+    fn hidden_volumes(&self, _rel: &str) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    /// `rel` names something that the library does not list. Does the library show that its
+    /// place is there, so that it is gone, and not on a disk that is away? `false`: nobody can
+    /// say.
+    fn is_gone(&self, _rel: &str) -> bool {
+        false
+    }
+    /// Are the files `left` what a delete of the archive `rel` left there, each unchanged
+    /// since? The audit event of such a delete has them ([`crate::left_versions`]), and nothing
+    /// that is known of `rel` now. `false`: nobody can say.
+    fn left_by_a_delete(&self, _rel: &str, _left: &[PathBuf]) -> bool {
+        false
+    }
     /// A library folder was moved inside the library (its sidecars moved with it).
     fn rename_ocr_sidecars_under_prefix(&self, _old_prefix: &str, _new_prefix: &str) {}
     fn rename_volume_uuids_under_prefix(&self, _old_prefix: &str, _new_prefix: &str) {}
+    /// A client's MKCOL or PUT created the top-level library folder `rel` (a series folder):
+    /// `actor` owns it (0.8), unless volumes of the series are hidden. Only for the request
+    /// that created it, never for one that found it there already.
+    fn series_folder_created(&self, _rel: &str, _actor: &str) {}
+    /// A library folder was deleted (or overwritten by a folder MOVE), or moved out of
+    /// the library.
+    fn series_folder_removed(&self, _rel: &str) {}
+    /// A library folder is about to be moved to `new_rel`, where no folder is: is that a
+    /// series with hidden volumes, which it joins then?
+    fn series_folder_moving(&self, _new_rel: &str) -> bool {
+        false
+    }
+    /// A library folder was moved inside the library. `joins`: what
+    /// [`Self::series_folder_moving`] said before.
+    fn series_folder_moved(&self, _old_rel: &str, _new_rel: &str, _joins: bool) {}
+    /// A PUT of a plain `.mokuro` has staged its body at `staged` and checked it (size,
+    /// digest), and is about to publish it as `dest`. The one hook that runs BEFORE the
+    /// write: the server may rewrite the staged file (critique C5: it puts Bunko's
+    /// `ocr_engine` block back on a main an older reader regenerated without it). Called
+    /// under `dest`'s write lock; blocking; it must leave a readable file at `staged`.
+    fn ocr_sidecar_staged(&self, _dest: &Path, _staged: &Path) {}
     /// A volume's primary sidecar (`<stem>.mokuro[.gz]` with `<stem>.cbz` beside it) is
     /// about to be deleted or moved away (0.5.2 `_remember_primary_uuid`). Called BEFORE
     /// the file goes, so the server can read the volume id out of it.
     fn primary_sidecar_leaving(&self, _rel: &str, _sidecar: &Path) {}
 
-    /// Library paths (a `.cbz`, or a whole folder) a successful DELETE or MOVE took away:
-    /// cancel their OCR.
+    /// Library paths (a `.cbz`, or a whole folder) a DELETE or MOVE took away: cancel their
+    /// OCR.
     fn archives_removed(&self, _paths: &[PathBuf]) {}
     /// A library `.cbz` is now in place (PUT, or MOVE/COPY into place): queue its OCR.
     fn archive_arrived(&self, _cbz: &Path) {}
+    /// A file MOVE is about to rename the library `.cbz` `from` to the library `.cbz`
+    /// `to`. Called BEFORE the rename, under both paths' write locks, with `to`'s folder
+    /// in place. The guard it returns is dropped right after `archive_moved` ran, or as
+    /// soon as the rename failed (no `archive_moved` then): the archive is under `to`
+    /// for a moment before `archive_moved` runs, and a store's change event may already
+    /// have announced it there.
+    fn archive_moving(&self, _from: &Path, _to: &Path) -> HookGuard {
+        HookGuard::default()
+    }
+    /// A file MOVE renamed the library `.cbz` `from` to the library `.cbz` `to` (its
+    /// sidecars stay where they are). Called right after the rename, under both paths'
+    /// write locks, before `archives_removed`.
+    fn archive_moved(&self, _from: &Path, _to: &Path) {}
     /// After `archive_arrived` for a PUT only: the follow-up headers, if any OCR is owed.
     /// `series` is the archive's parent relative to the library (`.` for a loose root
     /// file), `volume` its stem.

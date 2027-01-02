@@ -54,7 +54,7 @@ async function loadStats() {
     });
 
     try {
-        const response = await fetch('/api/stats');
+        const response = await fetch('api/stats');
         if (!response.ok) {
             throw new Error('Failed to fetch stats');
         }
@@ -109,8 +109,25 @@ async function logout() {
     window.location.reload();
 }
 
+// What this server offers: no Register card when nobody may join, and no reader
+// steps on a server that serves no readers.
+async function applyServerConfig() {
+    try {
+        const response = await fetch('api/nav/config');
+        if (!response.ok) return;
+        const config = await response.json();
+        const readers = config.serve_readers !== false;
+        document.getElementById('stats-grid').closest('section').hidden = !readers;
+        if (readers) loadStats();
+        document.getElementById('register-card').hidden = !readers || !config.registration_enabled || !!window.mokuroAuth.token();
+        document.getElementById('get-started').hidden = !readers;
+        document.getElementById('how-it-works').hidden = !readers;
+        document.getElementById('no-readers').hidden = readers;
+    } catch (_) { loadStats(); }
+}
+
 // Initialize when DOM is ready
 document.addEventListener('DOMContentLoaded', () => {
     updateNav();
-    loadStats();
+    applyServerConfig();
 });

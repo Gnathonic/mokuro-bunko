@@ -16,7 +16,10 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bunko_processor::config::{LibrarySettings, ProcessorSettings, TlsVerify};
-use bunko_processor::{FakeConfig, FakePipeline, ProcessorConfig, ServeOptions, serve};
+use bunko_processor::worker::in_process::{InProcessSpawner, serving_link};
+use bunko_processor::{
+    BenchConfig, FakeConfig, FakePipeline, ProcessorConfig, ServeOptions, remote, serve,
+};
 use bunko_proto::{Availability, Event, OcrInstall, Op, RegisterRequest};
 use parking_lot::Mutex;
 use serde_json::json;
@@ -27,6 +30,9 @@ struct Lib {
     /// `register:<reason or ->`, `socket`, `<event>`, `availability:<paused>:<reason>:<stage>:<percent>`.
     log: Vec<String>,
     registrations: Vec<Option<Availability>>,
+    logins: usize,
+    /// The install is done by the login of this number.
+    done_at_login: Option<(usize, watch::Sender<Option<OcrInstall>>)>,
 }
 
 type Shared = Arc<(Mutex<Lib>, Notify)>;
@@ -36,7 +42,15 @@ fn push(lib: &Shared, entry: String) {
     lib.1.notify_waiters();
 }
 
-async fn token() -> Response {
+async fn token(State(lib): State<Shared>) -> Response {
+    {
+        let mut l = lib.0.lock();
+        l.logins += 1;
+        let login = l.logins;
+        if let Some((_, tx)) = l.done_at_login.take_if(|(at, _)| *at == login) {
+            tx.send_replace(done());
+        }
+    }
     axum::Json(json!({"token": "t", "token_type": "Bearer"})).into_response()
 }
 
@@ -139,6 +153,7 @@ fn options(url: &str, storage: &std::path::Path) -> ServeOptions {
             max_sessions: 1,
             storage: storage.to_path_buf(),
             archive_memory_mb: 0,
+            worker_memory_mb: None,
             auto_update: false,
         },
         update: Default::default(),
@@ -179,6 +194,14 @@ fn running(stage: &str, percent: Option<u32>) -> Option<OcrInstall> {
         stage: stage.into(),
         percent,
         variant: Some("cpu".into()),
+        ..OcrInstall::default()
+    })
+}
+
+fn done() -> Option<OcrInstall> {
+    Some(OcrInstall {
+        state: OcrInstall::DONE.into(),
+        stage: "done".into(),
         ..OcrInstall::default()
     })
 }
@@ -358,6 +381,91 @@ async fn an_install_that_finishes_later_registers_again() {
     // Once: the new connection does not take the old "done" for another install.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(registrations(&lib), 2);
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+}
+
+/// The install ends while the worker the processor registers with is starting: that
+/// worker runs what was there before, so the processor registers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_that_ends_while_the_worker_starts_registers_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library().await;
+    let (tx, rx) = watch::channel(running("models", Some(90)));
+    let config = options(&url, dir.path()).config;
+    let pipeline = Arc::new(FakePipeline::new(FakeConfig::default()));
+    let (work, storage) = (remote::work_dir(&config), config.processor.storage.clone());
+    let spawner = InProcessSpawner::new(move |_| {
+        tx.send_replace(Some(OcrInstall {
+            state: OcrInstall::DONE.into(),
+            stage: "done".into(),
+            ..OcrInstall::default()
+        }));
+        Ok(serving_link(
+            pipeline.clone(),
+            work.clone(),
+            BenchConfig::default(),
+            Some(remote::remote_options(storage.clone(), 0, 2)),
+        ))
+    });
+    let mut o = ServeOptions::with_workers(config, spawner);
+    o.backoff_start = Duration::from_millis(100);
+    o.install = Some(rx);
+    let stop = o.shutdown.clone();
+    let task = tokio::spawn(serve(o));
+    wait_for(&lib, 10, |l| {
+        l.iter().filter(|e| e.starts_with("register")).count() == 2
+    })
+    .await;
+    let log = lib.0.lock().log.clone();
+    assert!(has(&log, "register:installing"), "{log:?}");
+    assert_eq!(lib.0.lock().registrations[1], None, "{log:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(registrations(&lib), 2);
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+}
+
+/// No worker started while the install ran, then one did, and the install ends after that
+/// connection and before the next login, when nothing watches it. The worker that waits
+/// for the registration runs what was there before: another registers after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_that_ends_between_two_connections_registers_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, lib) = library().await;
+    let (tx, rx) = watch::channel(running("models", Some(90)));
+    lib.0.lock().done_at_login = Some((2, tx));
+    let config = options(&url, dir.path()).config;
+    let pipeline = Arc::new(FakePipeline::new(FakeConfig::default()));
+    let (work, storage) = (remote::work_dir(&config), config.processor.storage.clone());
+    let mut tried = false;
+    let spawner = InProcessSpawner::new(move |_| {
+        if !std::mem::replace(&mut tried, true) {
+            return Err(std::io::Error::other("no such driver"));
+        }
+        Ok(serving_link(
+            pipeline.clone(),
+            work.clone(),
+            BenchConfig::default(),
+            Some(remote::remote_options(storage.clone(), 0, 2)),
+        ))
+    });
+    let mut o = ServeOptions::with_workers(config, spawner.clone());
+    o.backoff_start = Duration::from_millis(100);
+    o.install = Some(rx);
+    let stop = o.shutdown.clone();
+    let task = tokio::spawn(serve(o));
+    wait_for(&lib, 10, |l| has(l, "register:-")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let log = lib.0.lock().log.clone();
+    let registered: Vec<&String> = log.iter().filter(|e| e.starts_with("register")).collect();
+    // Without a worker, with the one started before the install ended, and with its own.
+    assert_eq!(
+        registered,
+        ["register:installing", "register:installing", "register:-"],
+        "{log:?}"
+    );
+    assert_eq!(spawner.spawned(), 2, "a worker started after the install");
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
 }

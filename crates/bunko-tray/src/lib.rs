@@ -22,7 +22,10 @@ pub mod selfupdate;
 pub mod session;
 pub mod status;
 pub mod supervise;
+#[cfg(all(test, unix))]
+mod test_exe;
 pub mod trayconf;
+pub mod window;
 
 use anyhow::{Context, Result};
 use paths::{Layout, ProcessEnv};
@@ -139,4 +142,12 @@ pub fn run(opts: Options, exe: PathBuf) -> Result<()> {
         cli,
         lock,
     })
+}
+
+/// Show the library in the desktop file manager.
+pub fn open_library(path: &std::path::Path) -> std::result::Result<(), String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("The library folder is unavailable".into());
+    }
+    open::that_detached(path).map_err(|e| e.to_string())
 }

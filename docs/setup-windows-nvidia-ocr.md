@@ -47,7 +47,7 @@ tag with `-Version`, e.g. `& ([scriptblock]::Create((irm https://raw.githubuserc
 Prefer a zip? Download `mokuro-bunko-<version>-windows.zip` from the
 [releases page](https://github.com/Gnathonic/mokuro-bunko/releases), extract
 it anywhere and double-click `mokuro-bunko.exe` (the tray; the first time it
-opens a chooser in your browser: pick **Library server**), or run `run.bat`
+opens its setup in Bunko's own window: pick a library purpose), or run `run.bat`
 for the server in a console window. In the zip everything stays in `data\`
 next to it (portable mode).
 
@@ -129,8 +129,8 @@ the reader) and watch it appear on `http://127.0.0.1:8080/queue`. A
 ## Using this PC as an OCR processor for another library
 
 If the library runs on another (small) server, make this PC its processor:
-double-click `mokuro-bunko.exe` and choose **Processor** in the chooser (with
-nothing set up yet it opens by itself). Its pairing page checks the account,
+double-click `mokuro-bunko.exe` and choose **Use this computer as a processor** on its first
+screen (with nothing set up yet it opens by itself). Its pairing page checks the account,
 saves `processor.yaml` and starts the processor from the tray; its OCR backend
 installs in the background. Or from a terminal:
 

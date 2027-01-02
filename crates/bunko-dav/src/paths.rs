@@ -7,9 +7,12 @@
 //! | `/` | none (virtual, one member `mokuro-reader`) |
 //! | `/mokuro-reader` | none (virtual merged view) |
 //! | `/mokuro-reader/{volume-data,profiles,goals,positions}.json` | `users/<username>/<name>` |
+//! | `/mokuro-reader/history/**` | `users/<username>/history/**` |
+//! | `/mokuro-reader/<folder>/<Vol>.edit[-<n>].mokuro` | `users/<username>/edits/<rel>` (D27, `personal`) |
 //! | `/mokuro-reader/<rel>` | `library/<rel>` (resolved, must stay inside) |
 //! | anything else (incl. `/inbox`) | nothing |
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -19,9 +22,9 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use bunko_core::reader_tree;
 pub use bunko_core::reader_tree::{PER_USER_FILES, READER_ROOT};
 
-/// One of the account's root files (`goals.json`, ...), exactly as written.
+/// One of the account's root files (`goals.json`, ...), in any case.
 pub fn is_per_user_name(name: &str) -> bool {
-    PER_USER_FILES.contains(&name)
+    PER_USER_FILES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// Percent-decode a request path to UTF-8 (spec §3.1). `None` for invalid UTF-8 or a NUL
@@ -34,6 +37,73 @@ pub fn decode_request_path(raw: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// May a request name this decoded path? Not with a NUL byte or a `..` segment, and on
+/// Windows not with a `\`: no name there has one, and `/` separates the folders of a
+/// request.
+pub fn is_clean_path(decoded: &str) -> bool {
+    !decoded.contains('\0')
+        && !(cfg!(windows) && decoded.contains('\\'))
+        && !decoded.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// A `Destination` header value, still encoded, in its parts (`prefix`, `path` and
+/// `suffix` follow each other in it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Destination<'a> {
+    /// `http://host` of a full address, empty for a bare path.
+    pub prefix: &'a str,
+    /// The `host[:port]` of a full address.
+    pub authority: Option<&'a str>,
+    pub path: &'a str,
+    /// The query and the fragment, which are not part of the path.
+    pub suffix: &'a str,
+}
+
+impl<'a> Destination<'a> {
+    /// Split a header value: an address, or a path when it starts with `/` (a `://` in
+    /// it is part of the path). Nothing is decoded before the split, so an escaped `#` or
+    /// `?` belongs to a name, and an escaped `/` starts no address: it separates folders,
+    /// as in a request's own path.
+    pub fn split(raw: &'a str) -> Self {
+        let (address, suffix) = raw.split_at(raw.find(['?', '#']).unwrap_or(raw.len()));
+        let host = (!address.starts_with('/'))
+            .then(|| address.find("://"))
+            .flatten()
+            .map(|i| i + 3);
+        let Some(host) = host else {
+            return Self {
+                prefix: "",
+                authority: None,
+                path: address,
+                suffix,
+            };
+        };
+        let (prefix, path) = match address[host..].find('/') {
+            Some(i) => address.split_at(host + i),
+            None => (address, "/"),
+        };
+        Self {
+            prefix,
+            authority: Some(&prefix[host..]),
+            path,
+            suffix,
+        }
+    }
+
+    /// The path, decoded once. `None` when it is not UTF-8 or not [`is_clean_path`]: such
+    /// a request is refused.
+    pub fn decoded_path(&self) -> Option<String> {
+        decode_request_path(self.path).filter(|p| is_clean_path(p))
+    }
+}
+
+/// The decoded path a `Destination` header names. Everything that reads the header
+/// (authorization and WebDAV above all) takes the path from here, so that all of them get
+/// the same decoded one. `None`: WebDAV refuses the request (400).
+pub fn destination_path(raw: &str) -> Option<String> {
+    Destination::split(raw).decoded_path()
+}
+
 /// `"/" + path.strip("/")`, the normalisation every 0.5.2 path helper applies.
 pub fn normalize(path: &str) -> String {
     let trimmed = path.trim_matches('/');
@@ -43,13 +113,30 @@ pub fn normalize(path: &str) -> String {
     out
 }
 
+/// `path`, decoded and below the reader root, in the one form that all of Bunko decides by and
+/// acts on: no empty and no `.` segment in it, the closing `/` of a folder kept. `None`: it has
+/// that form, or it is no path below the reader root.
+pub(crate) fn one_form(path: &str) -> Option<String> {
+    let Cow::Owned(mut form) = crate::canonical_path(path) else {
+        return None;
+    };
+    if path.ends_with('/') || path.ends_with("/.") {
+        form.push('/');
+    }
+    match classify(&form) {
+        Target::ReaderRoot | Target::Progress(_) | Target::Library(_) => Some(form),
+        Target::Root | Target::Inbox | Target::Other => None,
+    }
+}
+
 /// What a (normalised) virtual path is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Root,
     ReaderRoot,
     /// `/mokuro-reader/<rel>` of the caller's own tree (`reader_tree::per_user`): a root
-    /// file, `history` or below it. Carries the rel, trailing `/` trimmed.
+    /// file, `history` or below it, in any case. Carries the rel with its per-user name
+    /// in the canonical spelling, trailing `/` trimmed.
     Progress(String),
     /// `/mokuro-reader/<rel>` (rel non-empty, not a per-user name)
     Library(String),
@@ -79,8 +166,8 @@ pub fn classify(path: &str) -> Target {
         return Target::ReaderRoot;
     }
     if let Some(rel) = norm.strip_prefix(&format!("{reader}/")) {
-        if reader_tree::is_per_user_rel(rel) {
-            return Target::Progress(rel.trim_matches('/').to_string());
+        if let Some(canonical) = reader_tree::canonical_per_user_rel(rel) {
+            return Target::Progress(canonical.trim_matches('/').to_string());
         }
         return Target::Library(rel.to_string());
     }
@@ -155,11 +242,19 @@ const HREF_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-pub fn href(path: &str, collection: bool) -> String {
-    let mut p = utf8_percent_encode(path, HREF_ESCAPE).to_string();
-    if collection && !p.ends_with('/') {
-        p.push('/');
+pub fn push_href(out: &mut String, path: &str, collection: bool) {
+    let start = out.len();
+    for chunk in utf8_percent_encode(path, HREF_ESCAPE) {
+        out.push_str(chunk);
     }
+    if collection && !out[start..].ends_with('/') {
+        out.push('/');
+    }
+}
+
+pub fn href(path: &str, collection: bool) -> String {
+    let mut p = String::with_capacity(path.len() + usize::from(collection));
+    push_href(&mut p, path, collection);
     p
 }
 
@@ -201,14 +296,23 @@ pub fn file_name(path: &Path) -> String {
 /// `Path.resolve()` (realpath, non-strict), and require the result to stay inside `base`
 /// (0.5.2 `safe_resolve_under`, spec §3.3). `base` must already be canonical.
 pub fn resolve_under(base: &Path, rel: &str) -> Option<PathBuf> {
-    let mut pending: VecDeque<OsString> = split_rel(rel).into_iter().map(OsString::from).collect();
+    resolve(base, rel, true)
+}
+
+/// [`resolve_under`], but `rel` itself as its folder lists it: a link, not what it leads to.
+pub fn entry_under(base: &Path, rel: &str) -> Option<PathBuf> {
+    resolve(base, rel, false)
+}
+
+fn resolve(base: &Path, rel: &str, follow_last: bool) -> Option<PathBuf> {
+    let names = split_rel(rel)
+        .into_iter()
+        .filter(|n| !["", "."].contains(n));
+    let mut pending: VecDeque<OsString> = names.map(OsString::from).collect();
     let mut cur = base.to_path_buf();
     let mut links = 0u32;
     let mut probing = true;
     while let Some(comp) = pending.pop_front() {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
         if comp == ".." {
             // After a missing component the rest is only joined lexically, so a `..`
             // there could step back out through a symlink the OS would follow
@@ -223,13 +327,13 @@ pub fn resolve_under(base: &Path, rel: &str) -> Option<PathBuf> {
         if !probing {
             continue;
         }
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+        match bunko_store::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.is_symlink() && (follow_last || !pending.is_empty()) => {
                 links += 1;
                 if links > 40 {
                     return None;
                 }
-                let target = std::fs::read_link(&cur).ok()?;
+                let target = bunko_store::fs::read_link(&cur).ok()?;
                 cur.pop();
                 let mut front: Vec<OsString> = Vec::new();
                 if target.is_absolute() {
@@ -286,11 +390,16 @@ pub fn is_compiled_metadata_path(path: &str) -> bool {
     if rel.is_empty() || reader_tree::is_per_user_rel(rel) {
         return false;
     }
-    if rel.eq_ignore_ascii_case("catalog.json") {
-        return true;
-    }
+    // Every spelling the filename fold joins (`ſeries.json`, `catalog\u{200B}.json`):
+    // every host makes them one file with the compiled one.
     let parts: Vec<&str> = rel.split('/').collect();
-    parts.len() == 2 && !parts[0].trim().is_empty() && parts[1].eq_ignore_ascii_case("series.json")
+    match parts.as_slice() {
+        [name] => bunko_core::names::is_fixed_name(name, "catalog.json"),
+        [series, name] => {
+            !series.trim().is_empty() && bunko_core::names::is_fixed_name(name, "series.json")
+        }
+        _ => false,
+    }
 }
 
 /// `posixpath.normpath("/" + p.strip("/"))`.
@@ -308,13 +417,18 @@ fn lexical_normpath(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
-/// The staging files of in-flight uploads (`.<name>.upload-<random>.tmp`); hidden from
-/// listings (spec Q3).
+/// Bunko's own temporary names, hidden from listings and never walked: the staging
+/// files of in-flight uploads (`.<name>.upload-<random>.tmp`, spec Q3) and the name a
+/// case-only rename passes through (`.bunko-case-...`,
+/// [`bunko_store::fs::CASE_RENAME_PREFIX`]; one an interrupted rename left behind is
+/// doctor's to report, never a client's to delete).
 pub fn is_staging_name(name: &str) -> bool {
-    name.starts_with('.') && name.ends_with(".tmp") && name.contains(".upload-")
+    (name.starts_with('.') && name.ends_with(".tmp") && name.contains(".upload-"))
+        || name.starts_with(bunko_store::fs::CASE_RENAME_PREFIX)
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // fixtures are written with std::fs
 mod tests {
     use super::*;
 
@@ -339,17 +453,22 @@ mod tests {
             classify("/mokuro-reader/history/dev/x.events"),
             Target::Progress("history/dev/x.events".into())
         );
+        // A per-user name in any case is the caller's own entry, canonically spelled.
         assert_eq!(
             classify("/mokuro-reader/History/v.cbz"),
-            Target::Library("History/v.cbz".into())
+            Target::Progress("history/v.cbz".into())
         );
         assert!(is_history_path("/mokuro-reader/history"));
         assert!(is_history_path("/mokuro-reader/history/d/x"));
         assert!(!is_history_path("/mokuro-reader/goals.json"));
-        assert!(!is_history_path("/mokuro-reader/History/x"));
+        assert!(is_history_path("/mokuro-reader/History/x"));
         assert_eq!(
             classify("/mokuro-reader/Goals.json"),
-            Target::Library("Goals.json".into())
+            Target::Progress("goals.json".into())
+        );
+        assert_eq!(
+            classify("/mokuro-reader/S/Goals.json"),
+            Target::Library("S/Goals.json".into())
         );
         assert_eq!(
             classify("/mokuro-reader/S/v.cbz/"),
@@ -422,6 +541,16 @@ mod tests {
                 resolve_under(&lib, "inside/v.cbz"),
                 Some(lib.join("S/v.cbz"))
             );
+            for (rel, entry) in [
+                ("inside", "inside"),
+                ("inside/./", "inside"),
+                ("inside/v.cbz", "S/v.cbz"),
+                ("S/../inside/.", "inside"),
+                ("inside/..", ""),
+            ] {
+                assert_eq!(entry_under(&lib, rel), Some(lib.join(entry)), "{rel}");
+            }
+            assert_eq!(entry_under(&lib, "out/escape"), None);
         }
     }
 }

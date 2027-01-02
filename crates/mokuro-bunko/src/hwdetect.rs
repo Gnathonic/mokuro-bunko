@@ -22,16 +22,9 @@
 use bunko_update::tools::Windowless;
 use std::path::Path;
 
-/// CUDA 13.0 needs this NVIDIA driver (Linux 580.65.06, Windows 580.88).
-pub const MIN_NVIDIA_DRIVER: (u32, u32) = (580, 65);
-
-/// ROCm architectures the rocm7.1 pack carries kernels for (packaging spec), and the
-/// RDNA2 parts that run gfx1030 kernels with `HSA_OVERRIDE_GFX_VERSION=10.3.0` (which
-/// the backend sets itself when the variable is unset: `bunko_torch::abi::prepare_rocm_env`).
-pub const ROCM_ARCHS: &[&str] = &[
-    "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201",
-];
-const ROCM_OVERRIDE_1030: &[&str] = &["gfx1031", "gfx1032", "gfx1034"];
+// Which GPUs the libtorch packs cover: shared with the OCR runtime's Vulkan device filter.
+pub use bunko_core::gpu_packs::{MIN_NVIDIA_DRIVER, ROCM_ARCHS};
+use bunko_core::gpu_packs::{ROCM_OVERRIDE_1030, driver_ok, machine_covered};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hardware {
@@ -47,6 +40,12 @@ pub struct Hardware {
     /// GPUs no libtorch pack drives on this platform, so only the Vulkan pack can use
     /// them: Windows AMD and Intel adapters (DXGI). Empty elsewhere.
     pub vulkan_gpus: Vec<Adapter>,
+    /// An x86-64 CPU without AVX2 and FMA
+    /// ([`bunko_ocr::models::cpu_runs_packs`] does not hold): the libtorch packs' code
+    /// does not run on it and no pack is used there (cpu, CUDA, ROCm or Vulkan), so none
+    /// is chosen, whatever the card
+    /// ([`choose`], [`preferred`], [`vulkan_wanted`]).
+    pub cpu_below_v3: bool,
 }
 
 /// PCI vendor ids as DXGI reports them.
@@ -102,7 +101,7 @@ impl Adapter {
 }
 
 /// The adapters only the Vulkan pack can drive: AMD and Intel hardware adapters.
-/// NVIDIA is found through its driver (the CUDA pack, Vulkan as its fallback); software
+/// NVIDIA is found through its driver (the CUDA pack); software
 /// adapters (WARP) and other vendors are left out.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn vulkan_only(adapters: &[Adapter]) -> Vec<Adapter> {
@@ -208,7 +207,10 @@ pub struct Choice {
 }
 
 pub fn detect() -> Hardware {
-    let mut hw = Hardware::default();
+    let mut hw = Hardware {
+        cpu_below_v3: !bunko_ocr::models::cpu_runs_packs(),
+        ..Hardware::default()
+    };
     if cfg!(target_os = "linux") {
         if let Ok(text) = std::fs::read_to_string("/proc/driver/nvidia/version") {
             hw.nvidia_driver = parse_nvidia_proc(&text);
@@ -446,13 +448,6 @@ pub fn parse_nvidia_proc(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn driver_ok(v: &str) -> bool {
-    let mut it = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    let major = it.next().unwrap_or(0);
-    let minor = it.next().unwrap_or(0);
-    (major, minor) >= MIN_NVIDIA_DRIVER || (cfg!(windows) && major >= 580)
-}
-
 /// KFD topology: each GPU node's `properties` has `gfx_target_version 120001`
 /// (major * 10000 + minor * 100 + stepping, minor/stepping printed in hex: gfx1201,
 /// gfx90a). CPU nodes say 0.
@@ -483,20 +478,39 @@ pub fn gfx_name(v: u32) -> String {
     format!("gfx{}{:x}{:x}", v / 10000, (v / 100) % 100, v % 100)
 }
 
+/// The choice on an x86-64 CPU without AVX2 and FMA: no pack runs there, whatever the
+/// card ([`bunko_ocr::models::cpu_pack_refusal`]). `cpu` names the CPU the ONNX Runtime
+/// engines read on; callers install, suggest and open no pack there.
+fn old_cpu_choice(hw: &Hardware) -> Option<Choice> {
+    hw.cpu_below_v3.then(|| Choice {
+        variant: "cpu",
+        reason: bunko_ocr::models::cpu_pack_refusal(),
+        hint: None,
+    })
+}
+
 /// The pack variant for this machine and target triple.
 pub fn choose(hw: &Hardware, target: &str) -> Choice {
-    nvidia_choice(hw, target)
-        .or_else(|| amd_choice(hw, target))
-        .or_else(|| vulkan_only_choice(hw, target))
-        .unwrap_or_else(|| Choice {
-            variant: "cpu",
-            reason: if hw.hidden.is_empty() {
-                "no supported GPU found".into()
-            } else {
-                format!("no GPU visible: {}", hw.hidden.join("; "))
-            },
-            hint: None,
-        })
+    if let Some(c) = old_cpu_choice(hw) {
+        return c;
+    }
+    let amd = || amd_choice(hw, target);
+    match nvidia_choice(hw, target) {
+        // An NVIDIA driver too old for CUDA 13 beside an AMD GPU the ROCm pack runs: the
+        // ROCm pack. With no usable AMD pack the CPU choice stands, with its driver hint.
+        Some(nv) if nv.variant == "cpu" => Some(amd().filter(|a| a.variant != "cpu").unwrap_or(nv)),
+        nv => nv.or_else(amd),
+    }
+    .or_else(|| vulkan_only_choice(hw, target))
+    .unwrap_or_else(|| Choice {
+        variant: "cpu",
+        reason: if hw.hidden.is_empty() {
+            "no supported GPU found".into()
+        } else {
+            format!("no GPU visible: {}", hw.hidden.join("; "))
+        },
+        hint: None,
+    })
 }
 
 /// The pack variant for the owner's preference `pref` (`ocr.backend`: `auto`, `cpu`,
@@ -504,6 +518,9 @@ pub fn choose(hw: &Hardware, target: &str) -> Choice {
 /// whose GPU is not usable here falls back to `cpu` with a hint, as 0.5.2 fell back
 /// to CPU torch: a GPU pack would only run on the CPU, after a far larger download.
 pub fn preferred(pref: &str, hw: &Hardware, target: &str) -> Choice {
+    if let Some(c) = old_cpu_choice(hw) {
+        return c;
+    }
     let pref = pref.trim().to_ascii_lowercase();
     let gpu = |vendor: &str, want: &str, found: Option<Choice>| match found {
         Some(c) if c.variant == want => Choice {
@@ -544,38 +561,42 @@ pub fn preferred(pref: &str, hw: &Hardware, target: &str) -> Choice {
 }
 
 /// Why this machine also wants the Vulkan backend pack (docs/rust-port/VULKAN.md), or
-/// None. With `ocr.backend: auto` every GPU's runtimes are candidates the benchmark
-/// measures, so any GPU here asks for it; `vulkan` always does; a pinned libtorch
-/// backend or the CPU never. On Windows automatically only for the GPUs no libtorch
-/// pack drives (AMD, Intel): beside the CUDA pack an NVIDIA GPU's Vulkan runtimes are
-/// fallback-only, so an NVIDIA-only Windows machine fetches nothing for them.
+/// None. With `ocr.backend: auto` only a machine no libtorch GPU pack covers asks for it
+/// ([`machine_covered`], the rule the OCR runtime applies too): with one covered GPU the
+/// Vulkan pack is not used there at all, not for its other GPUs either. Its GPUs are then
+/// the AMD ones outside the ROCm pack (Linux), the AMD and Intel ones (Windows) and an
+/// NVIDIA one whose driver is too old for CUDA 13. `vulkan` always asks for it; a pinned
+/// libtorch backend or the CPU never.
 pub fn vulkan_wanted(pref: &str, hw: &Hardware, target: &str) -> Option<String> {
     let linux = target.starts_with("x86_64") && target.contains("-linux-");
-    let windows = is_windows_x64(target);
-    if !(linux || windows) {
+    // No pack is used on a CPU without AVX2 and FMA (bunko_ocr::models::cpu_pack_refusal).
+    if !(linux || is_windows_x64(target)) || hw.cpu_below_v3 {
         return None;
     }
-    let gpus: Vec<String> = if windows {
-        hw.vulkan_gpus.iter().map(Adapter::label).collect()
-    } else {
-        hw.amd_gfx
-            .iter()
-            .map(|g| format!("AMD {g}"))
-            .chain(hw.nvidia_gpus.iter().cloned())
-            .chain(
-                (hw.nvidia_gpus.is_empty() && hw.nvidia_driver.is_some())
-                    .then(|| "NVIDIA GPU".to_string()),
-            )
-            .collect()
-    };
     match pref.trim().to_ascii_lowercase().as_str() {
-        "vulkan" => Some("ocr.backend: vulkan".into()),
-        "" | "auto" if !gpus.is_empty() => Some(format!(
-            "its ncnn and WebGPU runtimes are benchmark candidates on {}",
-            gpus.join(", ")
-        )),
-        _ => None,
+        "vulkan" => return Some("ocr.backend: vulkan".into()),
+        "" | "auto" if !machine_covered(hw.nvidia_driver.as_deref(), &hw.amd_gfx) => {}
+        _ => return None,
     }
+    // Not covered, so an NVIDIA driver here is one too old for CUDA 13.
+    let old_nvidia = match (&hw.nvidia_driver, hw.nvidia_gpus.is_empty()) {
+        (None, _) => Vec::new(),
+        (Some(_), true) => vec!["NVIDIA GPU".to_string()],
+        (Some(_), false) => hw.nvidia_gpus.clone(),
+    };
+    let gpus: Vec<String> = hw
+        .amd_gfx
+        .iter()
+        .map(|g| format!("AMD {g}"))
+        .chain(hw.vulkan_gpus.iter().map(Adapter::label))
+        .chain(old_nvidia)
+        .collect();
+    (!gpus.is_empty()).then(|| {
+        format!(
+            "no libtorch pack covers a GPU here ({}): the Vulkan pack reads on them",
+            gpus.join(", ")
+        )
+    })
 }
 
 /// NVIDIA's part of [`choose`]: `cu130`, or `cpu` for a driver too old for CUDA 13;
@@ -673,8 +694,8 @@ fn vulkan_only_choice(hw: &Hardware, target: &str) -> Option<Choice> {
             labels(&hw.vulkan_gpus)
         ),
         hint: Some(
-            "The Vulkan pack (ncnn and WebGPU) reads on this GPU; the CPU pack is the floor \
-             the machine's benchmark measures it against."
+            "The Vulkan pack (ncnn) reads on this GPU; the CPU pack is the floor, \
+             for what ncnn cannot read."
                 .into(),
         ),
     })
@@ -1060,15 +1081,63 @@ mod tests {
         assert_eq!(choose(&with(&amd, &all), linux).variant, "cpu");
     }
 
+    /// Review round 2: the Vulkan pack is per machine. One GPU a libtorch pack covers
+    /// and the machine does without it; only a machine with no covered GPU asks for it.
     #[test]
-    fn the_vulkan_pack_is_wanted_where_its_runtimes_are_candidates() {
+    fn the_vulkan_pack_is_wanted_only_on_a_machine_no_libtorch_pack_covers() {
         let linux = "x86_64-unknown-linux-gnu";
         let win = "x86_64-pc-windows-msvc";
-        let polaris = Hardware {
-            amd_gfx: vec!["gfx803".into()],
+        let amd = |gfx: &[&str]| Hardware {
+            amd_gfx: gfx.iter().map(|g| g.to_string()).collect(),
             ..Hardware::default()
         };
-        assert!(vulkan_wanted("auto", &polaris, linux).is_some());
+        let nvidia = |driver: &str| Hardware {
+            nvidia_driver: Some(driver.into()),
+            nvidia_gpus: vec!["NVIDIA GeForce RTX 4060".into()],
+            ..Hardware::default()
+        };
+        // An uncovered card alone asks for it.
+        let polaris = amd(&["gfx803"]);
+        let why = vulkan_wanted("auto", &polaris, linux).expect("no covered GPU");
+        assert!(why.contains("gfx803"), "{why}");
+        // A covered card beside an integrated GPU (gfx1036) or an older AMD card: no.
+        assert!(vulkan_wanted("auto", &amd(&["gfx1100", "gfx1036"]), linux).is_none());
+        assert!(vulkan_wanted("auto", &amd(&["gfx1201", "gfx803"]), linux).is_none());
+        let both = Hardware {
+            amd_gfx: vec!["gfx803".into()],
+            ..nvidia("595.58.03")
+        };
+        assert!(vulkan_wanted("auto", &both, linux).is_none());
+        // An NVIDIA driver whose version was not read counts as covered.
+        let unread = Hardware {
+            amd_gfx: vec!["gfx1036".into()],
+            ..nvidia("")
+        };
+        assert!(vulkan_wanted("auto", &unread, linux).is_none());
+        assert!(vulkan_wanted("auto", &nvidia("595.58.03"), linux).is_none());
+        // An NVIDIA driver too old for CUDA 13, alone: it asks for it.
+        let why = vulkan_wanted("auto", &nvidia("550.120"), linux).expect("too old for CUDA 13");
+        assert!(why.contains("RTX 4060"), "{why}");
+        // An NVIDIA driver too old for CUDA 13 beside a Radeon the ROCm pack covers: the
+        // ROCm pack, and no Vulkan pack. Beside an uncovered card: the CPU pack with the
+        // driver hint, and the Vulkan pack for both.
+        let old_and_rdna2 = Hardware {
+            amd_gfx: vec!["gfx1030".into()],
+            ..nvidia("550.120")
+        };
+        assert_eq!(choose(&old_and_rdna2, linux).variant, "rocm7.1");
+        assert!(vulkan_wanted("auto", &old_and_rdna2, linux).is_none());
+        let old_and_polaris = Hardware {
+            amd_gfx: vec!["gfx803".into()],
+            ..nvidia("550.120")
+        };
+        let c = choose(&old_and_polaris, linux);
+        assert_eq!(c.variant, "cpu");
+        assert!(c.hint.is_some_and(|h| h.contains("NVIDIA driver")));
+        let why = vulkan_wanted("auto", &old_and_polaris, linux).expect("nothing covered");
+        assert!(why.contains("gfx803") && why.contains("RTX 4060"), "{why}");
+        // The override asks for it on a covered machine too.
+        assert!(vulkan_wanted("vulkan", &both, linux).is_some());
         assert!(vulkan_wanted("vulkan", &Hardware::default(), linux).is_some());
         assert!(
             vulkan_wanted("auto", &Hardware::default(), linux).is_none(),
@@ -1078,7 +1147,6 @@ mod tests {
             vulkan_wanted("rocm", &polaris, linux).is_none(),
             "libtorch pinned"
         );
-        assert!(vulkan_wanted("auto", &polaris, win).is_none());
         assert!(vulkan_wanted("vulkan", &polaris, win).is_some());
         assert_eq!(preferred("vulkan", &polaris, linux).variant, "cpu");
     }
@@ -1094,6 +1162,78 @@ mod tests {
     }
 
     /// Windows, as `detect` builds it: NVIDIA from its driver, the rest from DXGI.
+    /// C1 + I7 + round 2: on an x86-64 CPU without AVX2 and FMA no backend pack is
+    /// chosen or wanted, whatever the card (a covered NVIDIA or AMD one too: the GPU
+    /// packages' host code needs x86-64-v3) or `ocr.backend` asks for; the reason is the
+    /// one sentence, and no hint suggests a pack.
+    #[test]
+    fn a_cpu_without_avx2_chooses_no_pack_whatever_the_card() {
+        let linux = "x86_64-unknown-linux-gnu";
+        let win = "x86_64-pc-windows-msvc";
+        let old = |hw: Hardware| Hardware {
+            cpu_below_v3: true,
+            ..hw
+        };
+        let nvidia = Hardware {
+            nvidia_driver: Some("595.58.03".into()),
+            nvidia_gpus: vec!["NVIDIA GeForce RTX 3060".into()],
+            ..Hardware::default()
+        };
+        let amd = Hardware {
+            amd_gfx: vec!["gfx1100".into()],
+            ..Hardware::default()
+        };
+        let intel = windows_hw(
+            false,
+            &[Adapter {
+                vendor_id: VENDOR_INTEL,
+                name: "Intel(R) HD Graphics".into(),
+                ..Adapter::default()
+            }],
+        );
+        // Cards no libtorch pack covers: a Polaris Radeon, an NVIDIA driver too old for
+        // CUDA 13.
+        let polaris = Hardware {
+            amd_gfx: vec!["gfx803".into()],
+            ..Hardware::default()
+        };
+        let old_driver = Hardware {
+            nvidia_driver: Some("550.120".into()),
+            ..nvidia.clone()
+        };
+        // A CPU that runs the packs gets the GPU pack for a covered card, and the Vulkan
+        // pack for one no libtorch pack covers.
+        assert_eq!(choose(&nvidia, linux).variant, "cu130");
+        assert_eq!(choose(&amd, linux).variant, "rocm7.1");
+        assert!(vulkan_wanted("auto", &intel, win).is_some());
+        assert!(vulkan_wanted("auto", &polaris, linux).is_some());
+        assert!(vulkan_wanted("auto", &old_driver, linux).is_some());
+        for (hw, target) in [
+            (old(nvidia.clone()), linux),
+            (old(nvidia), win),
+            (old(amd), linux),
+            (old(intel), win),
+            (old(polaris), linux),
+            (old(old_driver.clone()), linux),
+            (old(old_driver), win),
+            (old(Hardware::default()), linux),
+        ] {
+            for pref in ["auto", "cpu", "cuda", "rocm", "vulkan"] {
+                let c = preferred(pref, &hw, target);
+                assert_eq!(c.variant, "cpu", "{pref} {hw:?}");
+                assert!(
+                    c.reason.contains(bunko_ocr::models::CPU_REFUSAL),
+                    "{}",
+                    c.reason
+                );
+                assert!(!c.reason.contains("GPU"), "{}", c.reason);
+                assert_eq!(c.hint, None);
+                assert_eq!(vulkan_wanted(pref, &hw, target), None);
+            }
+            assert_eq!(choose(&hw, target), preferred("auto", &hw, target));
+        }
+    }
+
     fn windows_hw(nvidia: bool, adapters: &[Adapter]) -> Hardware {
         Hardware {
             nvidia_driver: nvidia.then(|| "610.62".to_string()),
@@ -1160,12 +1300,20 @@ mod tests {
             "pinned: always"
         );
 
-        // NVIDIA + Intel iGPU: CUDA for the NVIDIA GPU, the Vulkan pack for the iGPU.
-        let hw = windows_hw(true, &[rtx, uhd.clone(), warp]);
-        assert_eq!(hw.vulkan_gpus, vec![uhd]);
+        // NVIDIA + Intel iGPU: CUDA for the NVIDIA GPU; the machine is covered, so no
+        // Vulkan pack, also not for the iGPU (`ocr.backend: vulkan` still fetches it).
+        let hw = windows_hw(true, &[rtx, uhd.clone(), warp.clone()]);
+        assert_eq!(hw.vulkan_gpus, vec![uhd.clone()]);
         assert_eq!(choose(&hw, win).variant, "cu130");
-        let why = vulkan_wanted("auto", &hw, win).unwrap();
-        assert!(why.contains("UHD") && !why.contains("RTX"), "{why}");
+        assert!(vulkan_wanted("auto", &hw, win).is_none());
+        assert!(vulkan_wanted("vulkan", &hw, win).is_some());
+        // ... with a driver too old for CUDA 13 nothing is covered: the pack reads on both.
+        let hw = Hardware {
+            nvidia_driver: Some("552.22".into()),
+            ..hw
+        };
+        let why = vulkan_wanted("auto", &hw, win).expect("nothing covered");
+        assert!(why.contains("UHD") && why.contains("RTX"), "{why}");
 
         // No GPU at all (WARP only): nothing.
         let hw = windows_hw(

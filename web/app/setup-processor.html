@@ -11,12 +11,12 @@
     <header class="mokuro-header" id="app-header" data-current="settings"></header>
     <main class="app-main app-main--narrow">
         <h1 class="page-title">Pair a processor</h1>
-        <p class="page-lede">This machine reads OCR for a library elsewhere. The library's admin makes a <em>processor</em> account.</p>
+        <p class="page-lede">Use this computer to recognize text for another library. Ask its admin for a processor account.</p>
         <div class="wizard-card">
             <form id="proc-form" novalidate>
             <section class="wizard-step" id="p-library" aria-labelledby="h-plib">
                 <h2 id="h-plib">The library</h2>
-                <p class="step-lede">Its address as a browser reaches it, and the processor account.</p>
+                <p class="step-lede">Enter the address you use to open the library in a browser.</p>
                 <div class="alert alert--warning" id="p-exists" hidden></div>
                 <div class="form-group">
                     <label class="form-label" for="url">Library address</label>
@@ -33,9 +33,9 @@
                     </div>
                 </div>
                 <fieldset class="form-group">
-                    <legend class="form-label">Check the library's certificate (https)</legend>
+                    <legend class="form-label">Verify the library’s HTTPS certificate</legend>
                     <div class="radio-cards">
-                        <label class="radio-card"><input type="radio" name="tls" value="true" checked><div class="radio-card__content"><strong>Yes</strong><span>A normal certificate (Let's Encrypt, a tunnel, …).</span></div></label>
+                        <label class="radio-card"><input type="radio" name="tls" value="true" checked><div class="radio-card__content"><strong>Yes</strong><span>Use the system’s trusted certificates.</span></div></label>
                         <label class="radio-card"><input type="radio" name="tls" value="cert"><div class="radio-card__content"><strong>Trust this certificate file</strong><span>The library's self-signed certificate.</span></div></label>
                         <label class="radio-card"><input type="radio" name="tls" value="false"><div class="radio-card__content"><strong>No</strong><span>Only on a network you trust.</span></div></label>
                     </div>
@@ -45,12 +45,12 @@
                     <div class="input-row"><input class="form-input" id="tls-cert"><button type="button" class="btn btn--secondary" data-pick="tls-cert" data-files="pem,crt,cer" data-title="Choose the library's certificate">Browse…</button></div>
                 </div>
                 <div id="test-result" aria-live="polite"></div>
-                <div class="wizard-actions"><a class="btn btn--ghost" href="/app/">Back</a><span class="spacer"></span><button type="button" class="btn btn--secondary" id="test-btn">Test the connection</button><button type="button" class="btn btn--primary" id="lib-next">Next</button></div>
+                <div class="wizard-actions"><a class="btn btn--ghost" href="/app/">Back</a><span class="spacer"></span><button type="button" class="btn btn--secondary" id="test-btn">Test connection</button><button type="button" class="btn btn--primary" id="lib-next">Next</button></div>
             </section>
 
             <section class="wizard-step" id="p-machine" aria-labelledby="h-pmach" hidden>
                 <h2 id="h-pmach">This machine</h2>
-                <p class="step-lede">How the library shows it, and how much work it takes on.</p>
+                <p class="step-lede">Choose how this computer appears in the queue and how many volumes it can process at once.</p>
                 <div class="form-row">
                     <div class="form-group">
                         <label class="form-label" for="name">Name (admins see it)</label>
@@ -65,17 +65,17 @@
                     <div class="form-group">
                         <label class="form-label" for="sessions">Volumes at once (max sessions)</label>
                         <input class="form-input" id="sessions" type="number" min="1" max="16" value="1">
-                        <p class="form-hint">1 suits most GPUs; more for big ones or many CPU cores.</p>
+                        <p class="form-hint">Start with one volume. Increase this if your computer has capacity to spare.</p>
                     </div>
                     <div class="form-group">
                         <label class="form-label" for="archive-mb">RAM for queued archives (MB)</label>
                         <input class="form-input" id="archive-mb" type="number" min="0" value="2048">
-                        <p class="form-hint">0 keeps them on disk.</p>
+                        <p class="form-hint">Set to 0 to keep archives on disk.</p>
                     </div>
                 </div>
                 <div class="form-group">
-                    <label class="check"><input type="checkbox" id="auto-update"> Update this processor automatically when its library updates</label>
-                    <p class="form-hint">Off by default. The running volume finishes first; never a downgrade. <span class="cli-hint">processor.auto_update</span></p>
+                    <label class="check"><input type="checkbox" id="auto-update" checked> Update this processor automatically when its library updates</label>
+                    <p class="form-hint">The processor finishes the current volume before installing a newer release and restarting. Docker and package installations need manual updates.</p>
                 </div>
                 <div class="form-group">
                     <label class="form-label" for="pstorage">Working folder (logs, downloads, OCR backend, models)</label>
@@ -88,7 +88,7 @@
 
             <section class="wizard-step" id="p-ocr" aria-labelledby="h-pocr" hidden>
                 <h2 id="h-pocr">OCR install</h2>
-                <p class="step-lede">The pack and the models install in the background once the processor runs: it connects at once (taking no work until the backend is ready), and its dashboard shows the download.</p>
+                <p class="step-lede">The processor connects immediately and installs OCR in the background. Follow the download on the dashboard. Processing starts when installation finishes.</p>
                 <div id="ocr-fields"><p class="form-hint">Detecting the hardware…</p></div>
                 <p class="form-error" id="err-ocr" role="alert" hidden></p>
                 <div class="wizard-actions"><button type="button" class="btn btn--secondary" data-prev>Back</button><span class="spacer"></span><button type="button" class="btn btn--primary" id="ocr-next">Next</button></div>
@@ -96,7 +96,7 @@
 
             <section class="wizard-step" id="p-save" aria-labelledby="h-psave" hidden>
                 <h2 id="h-psave">Save and start</h2>
-                <p class="step-lede">Saves processor.yaml (readable by you only) and starts the processor from the tray.</p>
+                <p class="step-lede">Review your settings before Bunko saves processor.yaml and starts the processor from the tray.</p>
                 <dl class="summary" id="p-summary"></dl>
                 <label class="check" id="p-overwrite-row" hidden><input type="checkbox" id="p-overwrite"> Replace the existing processor.yaml</label>
                 <ul class="run-list" id="run-list" hidden></ul>

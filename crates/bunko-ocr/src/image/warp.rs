@@ -141,25 +141,79 @@ pub fn warp_perspective_cubic(
     dst_h: usize,
 ) -> BgrImage {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: the CPU supports FMA (checked just above), which is all the
-        // `target_feature` function requires.
-        return unsafe { warp_fma(src, m, dst_w, dst_h) };
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: CPU supports AVX2 + FMA (checked just above).
+            return unsafe { warp_avx2_fma::<false>(src, m, dst_w, dst_h) };
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: CPU supports FMA (checked just above).
+            return unsafe { warp_fma::<false>(src, m, dst_w, dst_h) };
+        }
     }
-    warp_impl(src, m, dst_w, dst_h)
+    warp_impl::<false>(src, m, dst_w, dst_h)
+}
+
+/// Fused [`warp_perspective_cubic`] followed by [`rotate90_ccw`] (writes directly to
+/// rotated coordinates without allocating or transposing an intermediate crop).
+pub(crate) fn warp_perspective_cubic_ccw(
+    src: ImageView<'_>,
+    m: &Matrix3,
+    dst_w: usize,
+    dst_h: usize,
+) -> BgrImage {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: CPU supports AVX2 + FMA (checked just above).
+            return unsafe { warp_avx2_fma::<true>(src, m, dst_w, dst_h) };
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: CPU supports FMA (checked just above).
+            return unsafe { warp_fma::<true>(src, m, dst_w, dst_h) };
+        }
+    }
+    warp_impl::<true>(src, m, dst_w, dst_h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn warp_avx2_fma<const ROTATE_CCW: bool>(
+    src: ImageView<'_>,
+    m: &Matrix3,
+    dst_w: usize,
+    dst_h: usize,
+) -> BgrImage {
+    warp_impl::<ROTATE_CCW>(src, m, dst_w, dst_h)
 }
 
 /// The same kernel compiled with hardware FMA, so `mul_add` is one instruction
 /// instead of a libm call (≈20× faster; results are identical by definition).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
-unsafe fn warp_fma(src: ImageView<'_>, m: &Matrix3, dst_w: usize, dst_h: usize) -> BgrImage {
-    warp_impl(src, m, dst_w, dst_h)
+unsafe fn warp_fma<const ROTATE_CCW: bool>(
+    src: ImageView<'_>,
+    m: &Matrix3,
+    dst_w: usize,
+    dst_h: usize,
+) -> BgrImage {
+    warp_impl::<ROTATE_CCW>(src, m, dst_w, dst_h)
 }
 
 #[inline(always)]
-fn warp_impl(src: ImageView<'_>, m: &Matrix3, dst_w: usize, dst_h: usize) -> BgrImage {
-    let mut out = BgrImage::zeros(dst_w, dst_h);
+fn warp_impl<const ROTATE_CCW: bool>(
+    src: ImageView<'_>,
+    m: &Matrix3,
+    dst_w: usize,
+    dst_h: usize,
+) -> BgrImage {
+    let mut out = if ROTATE_CCW {
+        BgrImage::zeros(dst_h, dst_w)
+    } else {
+        BgrImage::zeros(dst_w, dst_h)
+    };
     let (sw, sh) = (src.width(), src.height());
     if dst_w == 0 || dst_h == 0 || sw == 0 || sh == 0 {
         return out;
@@ -171,6 +225,8 @@ fn warp_impl(src: ImageView<'_>, m: &Matrix3, dst_w: usize, dst_h: usize) -> Bgr
     let (m_xx, m_yx, m_zx) = (mf[0][0] as f64, mf[1][0] as f64, mf[2][0] as f64);
     let big_w = sw.max(16) as f32;
     let big_h = sh.max(16) as f32;
+    let sw_i = sw as i64;
+    let sh_i = sh as i64;
     let data = &mut out.data;
     for y in 0..dst_h {
         let yf = y as f32;
@@ -198,27 +254,46 @@ fn warp_impl(src: ImageView<'_>, m: &Matrix3, dst_w: usize, dst_h: usize) -> Bgr
             let wx = bicubic_weights(vx - ix);
             let wy = bicubic_weights(vy - iy);
             let (ix, iy) = (ix as i64 - 1, iy as i64 - 1);
-            let mut xo = [0usize; 4];
-            let mut yo = [0usize; 4];
-            for i in 0..4 {
-                xo[i] = (ix + i as i64).clamp(0, sw as i64 - 1) as usize * 3;
-                yo[i] = (iy + i as i64).clamp(0, sh as i64 - 1) as usize;
-            }
             let mut acc = [0.0f32; 3];
-            for (r, &yy) in yo.iter().enumerate() {
-                let row = src.row(yy);
-                for (c, a) in acc.iter_mut().enumerate() {
-                    let v = |j: usize| row[xo[j] + c] as f32;
-                    let mut sum = v(1).mul_add(wx[1], v(0) * wx[0]);
-                    sum = v(2).mul_add(wx[2], sum);
-                    sum = v(3).mul_add(wx[3], sum);
-                    *a = sum.mul_add(wy[r], *a);
+            if ix >= 0 && ix + 3 < sw_i && iy >= 0 && iy + 3 < sh_i {
+                // Interior fast path: 4 contiguous pixels per row (4 slice checks instead of 48).
+                let ix3 = (ix as usize) * 3;
+                let iy0 = iy as usize;
+                for (r, &wyr) in wy.iter().enumerate() {
+                    let s = &src.row(iy0 + r)[ix3..ix3 + 12];
+                    for c in 0..3 {
+                        let mut sum = (s[3 + c] as f32).mul_add(wx[1], (s[c] as f32) * wx[0]);
+                        sum = (s[6 + c] as f32).mul_add(wx[2], sum);
+                        sum = (s[9 + c] as f32).mul_add(wx[3], sum);
+                        acc[c] = sum.mul_add(wyr, acc[c]);
+                    }
+                }
+            } else {
+                let mut xo = [0usize; 4];
+                let mut yo = [0usize; 4];
+                for i in 0..4 {
+                    xo[i] = (ix + i as i64).clamp(0, sw_i - 1) as usize * 3;
+                    yo[i] = (iy + i as i64).clamp(0, sh_i - 1) as usize;
+                }
+                for (r, &yy) in yo.iter().enumerate() {
+                    let row = src.row(yy);
+                    for (c, a) in acc.iter_mut().enumerate() {
+                        let v = |j: usize| row[xo[j] + c] as f32;
+                        let mut sum = v(1).mul_add(wx[1], v(0) * wx[0]);
+                        sum = v(2).mul_add(wx[2], sum);
+                        sum = v(3).mul_add(wx[3], sum);
+                        *a = sum.mul_add(wy[r], *a);
+                    }
                 }
             }
-            let dst = (y * dst_w + x) * 3;
-            for c in 0..3 {
-                data[dst + c] = (acc[c].round_ties_even() as i32).clamp(0, 255) as u8;
-            }
+            let dst = if ROTATE_CCW {
+                ((dst_w - 1 - x) * dst_h + y) * 3
+            } else {
+                (y * dst_w + x) * 3
+            };
+            data[dst] = (acc[0].round_ties_even() as i32).clamp(0, 255) as u8;
+            data[dst + 1] = (acc[1].round_ties_even() as i32).clamp(0, 255) as u8;
+            data[dst + 2] = (acc[2].round_ties_even() as i32).clamp(0, 255) as u8;
         }
     }
     out

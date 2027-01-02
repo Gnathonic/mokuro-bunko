@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install mokuro-bunko from a GitHub release (Linux, macOS).
+# Install mokuro-bunko from a GitHub release (Linux, macOS on Apple silicon).
 #
 #   curl -fsSL https://raw.githubusercontent.com/Gnathonic/mokuro-bunko/main/scripts/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --flavor lite --systemd
@@ -113,7 +113,10 @@ Linux)
 	glibc=1
 	if ldd --version 2>&1 | grep -qi musl || [ -e /lib/ld-musl-"$arch".so.1 ]; then glibc=0; fi
 	;;
-Darwin) ;;
+Darwin)
+	# A shell under Rosetta on an Apple silicon Mac says x86_64 too.
+	if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then arch=aarch64; fi
+	;;
 *) die "unsupported OS: $os (Windows: scripts/install.ps1)" ;;
 esac
 
@@ -212,6 +215,9 @@ url="$(manifest_get "$triple" "$FLAVOR" url)"
 want_sha="$(manifest_get "$triple" "$FLAVOR" sha256)"
 if [ -z "$url" ] || [ -z "$want_sha" ]; then
 	have="$(manifest_get "$triple" "" "" | tr '\n' ' ')"
+	if [ "$triple" = x86_64-apple-darwin ] && [ -z "$have" ]; then
+		die "there is no build for Intel Macs, only for Macs with Apple silicon. The Docker image works on an Intel Mac: https://github.com/$REPO#docker"
+	fi
 	die "release $release_version has no $FLAVOR build for $triple (available: ${have:-none})"
 fi
 

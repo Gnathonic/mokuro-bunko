@@ -105,6 +105,12 @@ impl<T> Queue<T> {
         Ok(())
     }
 
+    /// Whether [`Queue::get`] would wait now: empty, and neither finished nor closed.
+    fn would_wait(&self) -> bool {
+        let s = self.state.lock();
+        s.items.is_empty() && !s.finished && !s.closed
+    }
+
     /// The next item, waiting for one; `None` once finished and empty, or closed.
     pub fn get(&self) -> Option<T> {
         let mut s = self.state.lock();
@@ -345,6 +351,11 @@ fn worker<T: Send + 'static>(
     on_panic: Option<PanicFn<T>>,
 ) {
     loop {
+        // About to wait for work: hand this worker's allocator thread cache back first,
+        // so an idle worker holds none of the page and tensor buffers it freed.
+        if inq.would_wait() {
+            bunko_core::mem::release_thread_cache();
+        }
         let waited = Instant::now();
         let Some(item) = inq.get() else {
             return;

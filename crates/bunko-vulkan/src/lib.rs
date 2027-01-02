@@ -2,16 +2,14 @@
 //! on GPUs that no compiled libtorch package covers — AMD Polaris/Vega/RDNA1 on Linux,
 //! and on request any GPU with a Vulkan driver.
 //!
-//! Two runtimes for the same engines, both fp32 and text-identical to 0.5.2's torch:
-//! **ncnn** Vulkan (`bunko-ncnn`, custom GEMM/attention kernels) and ONNX Runtime
-//! **WebGPU** over Dawn (`bunko-vlm`'s GPU-resident hayai graphs). They implement one
-//! contract ([`backend`]); the host (`bunko-engines::vulkan`) picks one per (device,
-//! engine) by a self-test and falls back to the other when one fails on a machine.
+//! One runtime, fp32 and text-identical to 0.5.2's torch: **ncnn** Vulkan (`bunko-ncnn`,
+//! custom GEMM/attention kernels; [`backend`]). The host (`bunko-engines::vulkan`)
+//! checks it per (device, engine) by a self-test.
 //!
 //! The library exports the libtorch pack's C ABI (`bunko_torch::abi`): `bt_devices`
-//! lists the catalog GPUs ([`probe`]) a runtime serves as `gpu:<catalog index>`, kind
-//! `vulkan`, with the runtimes that serve each; `bt_load` takes the runtime in
-//! `LoadOptions::backend`.
+//! lists the catalog GPUs ([`probe`]) ncnn serves as `gpu:<catalog index>`, kind
+//! `vulkan`, `backends` `["ncnn"]`; `bt_load` accepts `LoadOptions::backend` unset or
+//! `ncnn` (the ABI's field, from when a pack carried two runtimes).
 
 pub mod backend;
 mod ffi;
@@ -19,8 +17,6 @@ mod ffi;
 mod ncnn;
 pub mod probe;
 pub mod runtime;
-#[cfg(feature = "webgpu")]
-mod webgpu;
 
 use bunko_torch::abi;
 

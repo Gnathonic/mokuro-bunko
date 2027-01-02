@@ -1,7 +1,6 @@
 //! `xtask vulkan-pack`: build the Vulkan backend pack (docs/rust-port/VULKAN.md §1): the
-//! `bunko-vulkan` cdylib with both runtimes (ncnn statically, ONNX Runtime's WebGPU build
-//! statically) and Dawn beside it in `lib/`, licences, `pack.json`, and
-//! `mokuro-bunko-backend-<ver>-<platform>-vulkan.tar.zst`.
+//! `bunko-vulkan` cdylib with ncnn linked statically, libgomp beside it in `lib/` (Linux),
+//! licences, `pack.json`, and `mokuro-bunko-backend-<ver>-<platform>-vulkan.tar.zst`.
 //!
 //! ncnn comes from `--ncnn-dir` (or `BUNKO_NCNN_DIR`): the install prefix
 //! `packaging/vulkan/build-ncnn.sh` makes (pinned tag, static, Vulkan + glslang).
@@ -40,21 +39,13 @@ pub struct VulkanPackArgs {
     pub max_part: u64,
     #[arg(long)]
     pub locked: bool,
-    /// Without ncnn (the WebGPU runtime alone): a platform whose ncnn build is not ready.
-    #[arg(long)]
-    pub no_ncnn: bool,
     /// Use this prebuilt bunko_vulkan library (a cross build: `cargo xwin build -p
-    /// bunko-vulkan --features ncnn,webgpu`); Dawn's libraries are taken from beside it.
+    /// bunko-vulkan --features ncnn`).
     #[arg(long)]
     pub cdylib: Option<PathBuf>,
 }
 
-fn build(
-    root: &Path,
-    target: &str,
-    ncnn: Option<&Path>,
-    locked: bool,
-) -> Result<(PathBuf, PathBuf)> {
+fn build(root: &Path, target: &str, ncnn: &Path, locked: bool) -> Result<PathBuf> {
     let tdir = util::target_dir(root).join("vulkan-pack");
     let mut cmd = util::cargo();
     cmd.current_dir(root)
@@ -64,24 +55,16 @@ fn build(
             "-p",
             "bunko-vulkan",
             "--features",
-            if ncnn.is_some() {
-                "ncnn,webgpu"
-            } else {
-                "webgpu"
-            },
+            "ncnn",
             "--lib",
             "--target",
             target,
             "--message-format=json-render-diagnostics",
         ])
-        // Its own target directory: the `webgpu` ORT build must never be unified into
-        // the binary's.
+        // Its own target directory: the `ncnn` build stays out of the workspace's.
         .env("CARGO_TARGET_DIR", &tdir)
+        .env("BUNKO_NCNN_DIR", ncnn)
         .stdout(Stdio::piped());
-    match ncnn {
-        Some(n) => cmd.env("BUNKO_NCNN_DIR", n),
-        None => cmd.env_remove("BUNKO_NCNN_DIR"),
-    };
     if locked {
         cmd.arg("--locked");
     }
@@ -106,19 +89,7 @@ fn build(
     if !child.wait()?.success() {
         bail!("building bunko-vulkan failed");
     }
-    let lib = lib.context("cargo built no bunko_vulkan library")?;
-    // `ort`'s copy-dylibs puts Dawn beside the build outputs.
-    let dawn_name = if target.contains("windows") {
-        "webgpu_dawn.dll"
-    } else {
-        "libwebgpu_dawn.so"
-    };
-    let dawn = lib
-        .parent()
-        .map(|d| d.join(dawn_name))
-        .filter(|p| p.exists())
-        .with_context(|| format!("no {dawn_name} beside {}", lib.display()))?;
-    Ok((lib, std::fs::canonicalize(dawn)?))
+    lib.context("cargo built no bunko_vulkan library")
 }
 
 /// The host's libgomp (ncnn's OpenMP), bundled so a slim system needs none.
@@ -139,34 +110,17 @@ pub fn run(args: &VulkanPackArgs) -> Result<PathBuf> {
         Some(t) => t.clone(),
         None => util::host_triple()?,
     };
-    let ncnn = if args.no_ncnn || args.cdylib.is_some() {
-        None
-    } else {
-        Some(
-            args.ncnn_dir
+    let version = util::workspace_version(&root)?;
+    let lib = match &args.cdylib {
+        Some(lib) => lib.clone(),
+        None => {
+            let ncnn = args
+                .ncnn_dir
                 .clone()
                 .or_else(|| std::env::var_os("BUNKO_NCNN_DIR").map(PathBuf::from))
-                .context(
-                    "--ncnn-dir or BUNKO_NCNN_DIR (packaging/vulkan/build-ncnn.sh), or --no-ncnn",
-                )?,
-        )
-    };
-    let version = util::workspace_version(&root)?;
-    let (lib, dawn) = match &args.cdylib {
-        Some(lib) => {
-            let name = if target.contains("windows") {
-                "webgpu_dawn.dll"
-            } else {
-                "libwebgpu_dawn.so"
-            };
-            let dawn = lib
-                .parent()
-                .map(|d| d.join(name))
-                .filter(|p| p.exists())
-                .with_context(|| format!("no {name} beside {}", lib.display()))?;
-            (lib.clone(), std::fs::canonicalize(dawn)?)
+                .context("--ncnn-dir or BUNKO_NCNN_DIR (packaging/vulkan/build-ncnn.sh)")?;
+            build(&root, &target, &ncnn, args.locked)?
         }
-        None => build(&root, &target, ncnn.as_deref(), args.locked)?,
     };
     let library = lib
         .file_name()
@@ -176,50 +130,22 @@ pub fn run(args: &VulkanPackArgs) -> Result<PathBuf> {
 
     let mut staged: BTreeMap<String, PathBuf> = BTreeMap::new();
     staged.insert(library.clone(), lib.clone());
-    staged.insert(
-        format!(
-            "lib/{}",
-            dawn.file_name().context("name")?.to_string_lossy()
-        ),
-        dawn.clone(),
-    );
     if target.contains("-linux-")
         && let Some(g) = libgomp()
     {
         staged.insert("lib/libgomp.so.1".into(), g);
     }
-    // Dawn's D3D12 backend compiles shaders with DXC (Windows).
-    if target.contains("windows") {
-        for f in ["dxcompiler.dll", "dxil.dll"] {
-            if let Some(p) = dawn.parent().map(|d| d.join(f)).filter(|p| p.exists()) {
-                staged.insert(format!("lib/{f}"), std::fs::canonicalize(p)?);
-            }
-        }
-    }
     let lic = root.join("packaging/vulkan/licenses");
-    for f in [
-        "ncnn-LICENSE.txt",
-        "glslang-LICENSE.txt",
-        "dawn-LICENSE.txt",
-    ] {
+    for f in ["ncnn-LICENSE.txt", "glslang-LICENSE.txt"] {
         staged.insert(format!("licenses/{f}"), lic.join(f));
     }
     let work = util::target_dir(&root).join("vulkan-pack-stage");
     std::fs::create_dir_all(&work)?;
-    std::fs::write(
-        work.join("onnxruntime-LICENSE.txt"),
-        crate::licenses::ORT_MIT,
-    )?;
-    staged.insert(
-        "licenses/onnxruntime-LICENSE.txt".into(),
-        work.join("onnxruntime-LICENSE.txt"),
-    );
     let readme = format!(
         "# Vulkan backend pack {version}\n\n\
-         Runtimes: ncnn {NCNN_TAG} (BSD-3-Clause, with glslang: BSD-3-Clause/MIT/Apache-2.0 parts), \
-         ONNX Runtime (MIT) with its WebGPU execution provider and Dawn (BSD-3-Clause; Dawn \
-         bundles Abseil and SPIRV-Tools/Tint parts under Apache-2.0). libgomp (Linux): GCC \
-         runtime library, GPL-3.0 with the GCC Runtime Library Exception.\n\n\
+         Runtime: ncnn {NCNN_TAG} (BSD-3-Clause, with glslang: BSD-3-Clause/MIT/Apache-2.0 \
+         parts). libgomp (Linux): GCC runtime library, GPL-3.0 with the GCC Runtime Library \
+         Exception.\n\n\
          The Rust code of `libbunko_vulkan` is mokuro-bunko's (MPL-2.0) and crates listed in the \
          release's THIRD-PARTY-LICENSES.md, plus `ash` (MIT OR Apache-2.0).\n"
     );
@@ -252,11 +178,7 @@ pub fn run(args: &VulkanPackArgs) -> Result<PathBuf> {
         format: PACK_FORMAT,
         name: name.clone(),
         variant: VARIANT.into(),
-        torch: if ncnn.is_some() || (args.cdylib.is_some() && !args.no_ncnn) {
-            format!("ncnn {NCNN_TAG}, onnxruntime webgpu")
-        } else {
-            "onnxruntime webgpu".into()
-        },
+        torch: format!("ncnn {NCNN_TAG}"),
         torch_build: String::new(),
         target: target.clone(),
         os: os.into(),

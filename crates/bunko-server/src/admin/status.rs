@@ -1,11 +1,13 @@
 //! `GET /api/status` and the tunnel / DynDNS wrappers (spec db-auth-admin §18.7, §18.9).
 
-use super::{AdminState, blocking, error, internal, ok};
+use super::{AdminState, ApiRequest, blocking, error, internal, ok};
 use axum::response::Response;
 use bunko_db::UserStatus;
 use serde_json::{Map, Value, json};
 
 /// `shutil.disk_usage`: (total, used, free); zeros when the path cannot be asked.
+// unmounted: statvfs measures the storage disk, not the library store (a remote
+// store's `capacity()` arrives in M2).
 fn disk_usage(path: &std::path::Path) -> (u64, u64, u64) {
     match fs4::statvfs(path) {
         Ok(st) => {
@@ -20,19 +22,38 @@ fn disk_usage(path: &std::path::Path) -> (u64, u64, u64) {
     }
 }
 
-pub(super) async fn status(s: &AdminState) -> Response {
+/// The `library.storage` block: the cloud store's status (or a library on this disk),
+/// with the sign-in in progress.
+pub fn storage_block(storage: &crate::storage::StorageControl) -> Value {
+    storage.status_json()
+}
+
+pub(super) async fn status(s: &AdminState, req: &ApiRequest) -> Response {
     let uptime = s.core().started_at.elapsed().as_secs_f64();
-    let (host, port, base, library) = {
+    let (host, port, base, serve_readers) = {
         let c = s.core().config.read();
         (
             c.server.host.clone(),
             c.server.port,
             c.storage.base_path.clone(),
-            c.storage.library_path(),
+            c.server.serve_readers,
         )
     };
+    let local_only = crate::accounts::local::local_only(s.core());
+    let in_app = req.ctx.identity.in_app;
+    let actor = req.actor().filter(|_| !in_app);
+    // A cloud library's root is its store's synthetic mount point (0.8).
+    let library = s.core().layout.library();
+    let storage = s.storage_control.clone();
     let db = s.db();
     let result = blocking(move || -> Result<Value, bunko_db::DbError> {
+        // The signed-in admin has no password (a local-only server's, `accounts::local`);
+        // the desktop app's owner has no account: readers then need an admin with one.
+        let passwordless = match &actor {
+            Some(name) => db.passwordless_user(name)?.is_some(),
+            None if in_app => !crate::accounts::local::admin_with_password(&db)?,
+            None => false,
+        };
         let users = db.list_users(None)?;
         let user_count = users
             .iter()
@@ -42,13 +63,13 @@ pub(super) async fn status(s: &AdminState) -> Response {
         let (disk_total, disk_used, disk_free) = disk_usage(&storage_path);
         // Series folders: the immediate directories of the library (0.5.2 counts these
         // as "volumes"), not a cloud root owner's reading history.
-        let volume_count = std::fs::read_dir(&library)
+        let volume_count = bunko_store::fs::read_dir(&library)
             .map(|it| {
                 it.filter_map(Result::ok)
                     .filter(|e| {
                         !bunko_core::reader_tree::is_per_user_root_name(
                             &e.file_name().to_string_lossy(),
-                        ) && e.path().is_dir()
+                        ) && bunko_store::fs::is_dir(e.path())
                     })
                     .count()
             })
@@ -66,6 +87,19 @@ pub(super) async fn status(s: &AdminState) -> Response {
             "stats": {},
             // 0.7: the running version (the panel's footer).
             "version": bunko_core::VERSION,
+            // 0.8: where the library lives (spec §11, the Storage panel).
+            "library": {"storage": storage_block(&storage)},
+            // What the panel shows: without readers, the tabs of an install that
+            // hosts none. Turning readers on asks a passwordless admin for a password,
+            // and says readers elsewhere need the server on the network.
+            "panel": {
+                "serve_readers": serve_readers,
+                "local_only": local_only,
+                "has_password": !passwordless,
+                // Shown in the desktop app (admin.in_app): no account is signed in, and
+                // turning readers on opens the network port (with an admin account).
+                "in_app": in_app,
+            },
         }))
     })
     .await;

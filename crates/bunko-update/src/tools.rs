@@ -11,6 +11,37 @@
 //! console, and no window. It changes nothing for a program whose output is captured
 //! or thrown away, which is the only kind to use it on; elsewhere it does nothing.
 
+use std::time::{Duration, Instant};
+
+/// How long [`retry_busy`] tries a program that is still "busy".
+const BUSY_FOR: Duration = Duration::from_secs(2);
+
+/// Start a program this process may just have written (an update's new executable):
+/// `start` (a spawn, or an exec) again while it fails with ETXTBSY ("Text file busy"),
+/// for up to two seconds, then its last result.
+///
+/// The file was written and closed, but a thread that forked a child meanwhile (to run
+/// a probe, a worker, a tool) gave that child a copy of the write descriptor, which
+/// close-on-exec closes only when the child gets to its own exec: until then the file
+/// counts as open for writing, and Linux will not run it. Nothing ran when this error
+/// comes back, so starting again is safe.
+pub fn retry_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let until = Instant::now() + BUSY_FOR;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match start() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && Instant::now() < until =>
+            {
+                tracing::debug!("the program is still being written to ({e}); again");
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// `CREATE_NO_WINDOW`: a console program runs without a console window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -43,6 +74,58 @@ impl Windowless for tokio::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_program_is_started_again_and_other_errors_are_not() {
+        let mut tries = 0;
+        let r = retry_busy(|| {
+            tries += 1;
+            if tries < 4 {
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(tries)
+            }
+        });
+        assert_eq!(r.unwrap(), 4);
+        let mut tries = 0;
+        let r: std::io::Result<()> = retry_busy(|| {
+            tries += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(tries, 1);
+    }
+
+    /// The race itself: a script this process writes and runs at once while another
+    /// thread keeps forking children. Without [`retry_busy`] some starts fail with
+    /// ETXTBSY; with it, none does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_written_while_another_thread_forks_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut failed = Vec::new();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            });
+            for i in 0..200 {
+                let p = dir.path().join(format!("prog-{i}"));
+                std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                match retry_busy(|| std::process::Command::new(&p).status()) {
+                    Ok(status) if status.success() => {}
+                    other => failed.push(format!("{i}: {other:?}")),
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
 
     /// The flag changes nothing about what a program is given or returns.
     #[test]

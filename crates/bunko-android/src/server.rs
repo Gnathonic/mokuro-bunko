@@ -56,7 +56,11 @@ pub fn start(opts: StartOptions) -> Result<String, String> {
 fn start_locked(opts: &StartOptions) -> Result<Running, String> {
     let config = config::prepare(opts)?;
     logs::init(&config.storage.base_path);
-    app::validate_startup(&config).map_err(|m| format!("Startup validation failed: {m}"))?;
+    let no_room =
+        app::validate_startup(&config).map_err(|m| format!("Startup validation failed: {m}"))?;
+    if let Some(w) = no_room {
+        warn!("{w}");
+    }
     // Fail early (and readably) when the port is taken: serve_router would only log it.
     std::net::TcpListener::bind((opts.host(), opts.port))
         .map_err(|e| format!("Port {} is not available: {e}", opts.port))?;
@@ -89,6 +93,8 @@ fn start_locked(opts: &StartOptions) -> Result<Running, String> {
         flavor: crate::FLAVOR,
         local: None,
         machine: None,
+        bcrypt_cost: None,
+        library_policy: None,
     };
     let services = {
         let _guard = runtime.enter();
@@ -224,7 +230,7 @@ mod tests {
         // First run: the root sends the WebView (Accept: text/html) to the setup wizard.
         let root = get(port, "/");
         assert!(
-            root.starts_with("HTTP/1.1 302") && root.contains("/setup"),
+            root.starts_with("HTTP/1.1 302") && root.contains("location: setup\r\n"),
             "{}",
             &root[..root.len().min(300)]
         );

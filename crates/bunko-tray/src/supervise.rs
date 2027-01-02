@@ -471,6 +471,7 @@ fn spawn(
         .envs(env.iter().map(|(k, v)| (k, v)))
         // bunko-control: an instance the tray started accepts `POST /control/stop`.
         .env("MOKURO_CONTROL_MANAGED", "1")
+        .env(bunko_control::types::CONSOLE_LOG_ENV, &console)
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
@@ -673,10 +674,8 @@ exec sleep 30",
     /// A stand-in for mokuro-bunko: a shell script (Unix only).
     #[cfg(unix)]
     fn fake_cli(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("mokuro-bunko");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exe::write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
         p
     }
 
@@ -696,7 +695,7 @@ exec sleep 30",
         let cli = fake_cli(
             dir.path(),
             &format!(
-                "echo run >> '{c}'\nn=$(wc -l < '{c}')\n[ \"$n\" -le 2 ] && exit 3\nexec sleep 30",
+                "echo \"to $MOKURO_CONSOLE_LOG\"\necho run >> '{c}'\nn=$(wc -l < '{c}')\n[ \"$n\" -le 2 ] && exit 3\nexec sleep 30",
                 c = count.display()
             ),
         );
@@ -737,7 +736,12 @@ exec sleep 30",
         );
         assert_eq!(slot.state(), SlotState::Stopped);
         assert_eq!(runs(), 3);
-        assert!(dir.path().join("logs/tray-processor-console.log").exists());
+        // Each instance is told which file its console is.
+        let console = dir.path().join("logs/tray-processor-console.log");
+        assert_eq!(
+            std::fs::read_to_string(&console).unwrap(),
+            format!("to {}\n", console.display()).repeat(3)
+        );
     }
 
     #[cfg(unix)]

@@ -8,21 +8,17 @@ use crate::response::DavError;
 
 /// WsgiDAV `parse_if_match_header`: comma-split, `W/` and quotes stripped (weak tags
 /// compare equal to the strong ones).
-fn parse_etag_list(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in value.split(',') {
-        let mut tag = raw.trim();
-        tag = tag.strip_prefix("W/").unwrap_or(tag);
+fn parse_etag_list(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').filter_map(|raw| {
+        let tag = raw.trim();
+        let tag = tag.strip_prefix("W/").unwrap_or(tag);
         let unquoted = if tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"') {
             &tag[1..tag.len() - 1]
         } else {
             tag
         };
-        if !unquoted.is_empty() {
-            out.push(unquoted.to_string());
-        }
-    }
-    out
+        (!unquoted.is_empty()).then_some(unquoted)
+    })
 }
 
 pub fn parse_http_date(value: &str) -> Option<i64> {
@@ -54,7 +50,7 @@ pub fn evaluate_http(
     let etag = etag.unwrap_or("[]");
     let read = method == Method::GET || method == Method::HEAD;
     if let Some(v) = header(headers, "if-match")
-        && !parse_etag_list(v).iter().any(|t| t == etag || t == "*")
+        && !parse_etag_list(v).any(|t| t == etag || t == "*")
     {
         return Err(DavError::new(
             StatusCode::PRECONDITION_FAILED,
@@ -71,7 +67,7 @@ pub fn evaluate_http(
         ));
     }
     if let Some(v) = header(headers, "if-none-match") {
-        if parse_etag_list(v).iter().any(|t| t == etag || t == "*") {
+        if parse_etag_list(v).any(|t| t == etag || t == "*") {
             if read {
                 return Err(DavError::status(StatusCode::NOT_MODIFIED));
             }
@@ -198,7 +194,8 @@ impl IfHeader {
     }
 }
 
-/// A tagged-list resource (`<http://host/path>` or `</path>`) as a normalised path.
+/// A tagged-list resource (`<http://host/path>` or `</path>`) as a normalised path, in the one
+/// form that the request's own has ([`crate::one_form`]).
 fn normalize_tag(tag: &str) -> String {
     if tag == "*" {
         return "*".to_string();
@@ -210,7 +207,8 @@ fn normalize_tag(tag: &str) -> String {
         },
         None => tag,
     };
-    paths::normalize(&paths::decode_request_path(path).unwrap_or_else(|| path.to_string()))
+    let path = paths::decode_request_path(path).unwrap_or_else(|| path.to_string());
+    paths::normalize(&crate::canonical_path(&path))
 }
 
 /// What to send of a file.
@@ -430,5 +428,15 @@ mod tests {
         assert!(parsed.test("/mokuro-reader/a b", Some("1-2"), &[]));
         assert!(!parsed.test("/mokuro-reader/a b", Some("1-3"), &[]));
         assert!(parsed.test("/other", Some("1-3"), &[]));
+        // The tag names what a request of that path does.
+        for tag in ["http://h//mokuro-reader//a%20b", "/mokuro-reader/./a%20b/."] {
+            let h = headers(&[("if", &format!("<{tag}> ([\"1-2\"])"))]);
+            let parsed = IfHeader::parse(&h).unwrap();
+            assert!(parsed.test("/mokuro-reader/a b", Some("1-2"), &[]), "{tag}");
+            assert!(
+                !parsed.test("/mokuro-reader/a b", Some("1-3"), &[]),
+                "{tag}"
+            );
+        }
     }
 }

@@ -119,6 +119,9 @@ pub fn run(args: &DockerContextArgs) -> Result<()> {
             // tray in the full binary never starts there: nothing runs `tray`).
             let _ = std::fs::remove_dir_all(dest.join("share"));
             files.retain(|f| !f.starts_with("share"));
+            // Nor Bunko's window (a desktop program, and its libraries are not there).
+            let _ = std::fs::remove_file(dest.join(names::WINDOW_BIN));
+            files.retain(|f| f != Path::new(names::WINDOW_BIN));
             eprintln!("    {arch}/{flavor_dir}: {} files from {name}", files.len());
             slots.push((arch.to_string(), dest));
         }

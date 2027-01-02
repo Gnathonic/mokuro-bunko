@@ -19,6 +19,15 @@ use super::{
 use crate::ocr::profiles::{LOCAL_PROFILE, profile_key};
 use crate::ocr::types::{Job, LOCAL, token_hex};
 
+/// Why a session whose runner said it cannot go on drains (until its `exit`): what it
+/// gives back must not come straight back to it.
+const RUNNER_FAILED: &str = "its runner failed";
+
+/// Did the session's `exit` say its runner never had `claim`?
+fn unread(claim: &String, unfinished: Option<&[String]>) -> bool {
+    unfinished.is_some_and(|had| !had.contains(claim))
+}
+
 /// One open session: one machine running one row snapshot.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -35,11 +44,19 @@ pub struct Session {
     pub completed: u32,
     /// Claims in submit order.
     pub order: Vec<String>,
+    /// Claims whose archive is being spooled from a remote store before they are
+    /// submitted (spec §8 `spooling`; the queue shows them as queued).
+    pub spooling: Vec<Job>,
     pub jobs: HashMap<String, SessionJob>,
     pub closing: bool,
     pub closing_since: f64,
     pub draining: Option<String>,
     pub fatal_error: Option<String>,
+    /// The processor said `spawn_failed`: its runner was never started, so nothing the
+    /// session held was ever read. This server's OCR worker host also says it for a
+    /// session its worker took down that is not to blame: one whose models were still
+    /// loading, or one beside the session the host killed the worker for.
+    pub spawn_failed: bool,
     pub next_claim_at: f64,
 }
 
@@ -52,6 +69,9 @@ pub struct SessionJob {
     /// The runner has it (local: from submit; remote: `fetch ready` / `volume_started`).
     pub delivered: bool,
     pub archive_size: Option<u64>,
+    /// The archive's `(size, mtime_ns)` when the op was sent: a copy a processor kept
+    /// from the volume's earlier job is that version (its ETag matched the op's).
+    pub sent_stamp: Option<crate::ocr::types::Stamp>,
     pub sidecar_name: String,
     pub first_page_at: Option<f64>,
     pub done: i64,
@@ -98,11 +118,13 @@ impl Scheduler {
             last_event: self.mono(),
             completed: 0,
             order: Vec::new(),
+            spooling: Vec::new(),
             jobs: HashMap::new(),
             closing: false,
             closing_since: 0.0,
             draining: None,
             fatal_error: None,
+            spawn_failed: false,
             next_claim_at: 0.0,
         };
         let sent = self.machines.get(&claimed.pid).is_some_and(|m| {
@@ -112,7 +134,12 @@ impl Scheduler {
             })
         });
         if !sent {
-            self.fail_session_start(&claimed.pid, &row, &job, &format!("{name} disconnected"));
+            let why = if local {
+                "this server's OCR stopped".to_string()
+            } else {
+                format!("{name} disconnected")
+            };
+            self.fail_session_start(&claimed.pid, &row, &job, &why);
             return;
         }
         self.sessions.insert(sid.clone(), session);
@@ -157,11 +184,49 @@ impl Scheduler {
             .row(&job.gid)
             .cloned()
             .unwrap_or_else(|| session.row.clone());
-        self.claim_seq += 1;
-        let claim = format!("v{}", self.claim_seq);
         let library = self.library();
         let cbz = job.path(&library);
-        let stamp = crate::ocr::types::stamp_of(&cbz);
+        // A local runner opens the archive as a file: on a remote store it reads a
+        // spooled copy, fetched first on a helper thread (spec §8). By volume the copy
+        // spooled for the volume's earlier job serves this one.
+        let spool = if local && self.remote_library() {
+            let held = self
+                .claims
+                .get(job)
+                .and_then(|c| c.spool.clone())
+                .or_else(|| self.owner_spool(job));
+            match held {
+                Some(hold) => {
+                    if let Some(c) = self.claims.get_mut(job) {
+                        c.spool = Some(hold.clone());
+                    }
+                    Some(hold)
+                }
+                None => return self.start_spooling(sid, job, &cbz),
+            }
+        } else {
+            None
+        };
+        self.claim_seq += 1;
+        let claim = format!("v{}", self.claim_seq);
+        let meta = bunko_store::fs::metadata(&cbz).ok().filter(|m| m.is_file());
+        let stamp = meta
+            .as_ref()
+            .map(|m| (m.len(), crate::ocr::types::mtime_ns(m)));
+        // A remote processor is told the archive's ETag (what a GET serves it with) and,
+        // by volume, whether more of the volume's jobs follow on it: then it keeps its
+        // copy rather than download the archive again. It is also told every archive it
+        // still runs volumes of (none by generation): a copy it kept of any other one
+        // goes, so a switch to generation order frees what it kept by volume.
+        let (etag, keep_archive, kept_archives) = if local {
+            (None, false, None)
+        } else {
+            (
+                meta.as_ref().map(bunko_dav::strong_file_etag),
+                self.more_of_volume_for(&pid, job),
+                Some(self.volumes_held_by(&pid)),
+            )
+        };
         let series_name =
             bunko_layout::sidecar::derive_series_name(&cbz, &library, &self.deps.layout.inbox());
         let volume_uuid = self
@@ -173,7 +238,9 @@ impl Scheduler {
         let op = VolumeOp {
             sid: sid.to_string(),
             claim: claim.clone(),
-            archive: if local {
+            archive: if let Some(hold) = &spool {
+                hold.path().to_string_lossy().into_owned()
+            } else if local {
                 cbz.to_string_lossy().into_owned()
             } else {
                 format!("{}{}", bunko_proto::ARCHIVES_ROOT, job.rel)
@@ -184,7 +251,9 @@ impl Scheduler {
             title_uuid: Some(bunko_layout::sidecar::title_uuid(&series_name)),
             volume_uuid,
             size: stamp.map(|s| s.0),
-            etag: None,
+            etag,
+            keep_archive,
+            kept_archives,
         };
         let sent = self
             .machines
@@ -218,6 +287,7 @@ impl Scheduler {
                     claim,
                     delivered: local,
                     archive_size: stamp.map(|s| s.0),
+                    sent_stamp: stamp,
                     sidecar_name,
                     first_page_at: None,
                     done: 0,
@@ -228,6 +298,92 @@ impl Scheduler {
         let lane = self.claims.get(job).map(|c| c.lane).unwrap_or_default();
         self.begin_card(job, &row, &machine, lane, ready, local, started_at);
         true
+    }
+
+    /// The `spooling` step of a local claim on a remote store (spec §8): fetch the
+    /// archive into the store's spool on a helper thread ([`Msg::Spooled`] submits it).
+    /// The session counts it as in flight meanwhile.
+    fn start_spooling(&mut self, sid: &str, job: &Job, cbz: &std::path::Path) -> bool {
+        let Some(store) = bunko_store::store_for(cbz) else {
+            self.release(job, "the library store is not mounted", false);
+            return false;
+        };
+        if let Some(s) = self.sessions.get_mut(sid) {
+            s.spooling.push(job.clone());
+        }
+        // The claim names the session it is fetched for: a fetch that ends after the
+        // claim went back (this server's OCR turned off) leaves the job's next claim alone.
+        if let Some(c) = self.claims.get_mut(job) {
+            c.sid = Some(sid.to_string());
+        }
+        self.log(format!(
+            "Fetching {} from the cloud for local OCR",
+            job.file_name()
+        ));
+        let (sid, job, cbz) = (sid.to_string(), job.clone(), cbz.to_path_buf());
+        self.run_background(Box::new(move || {
+            let result = store
+                .local_path(&cbz, None)
+                .map(|lp| super::SpoolHold(std::sync::Arc::new(lp)))
+                .map_err(|e| e.to_string());
+            super::Msg::Spooled { sid, job, result }
+        }));
+        true
+    }
+
+    /// A spooled archive arrived: submit its claim, unless the claim, its session or
+    /// the archive's version moved on meanwhile (then the claim goes back).
+    pub fn spooled(&mut self, sid: &str, job: &Job, result: Result<super::SpoolHold, String>) {
+        let was_spooling = self.sessions.get_mut(sid).is_some_and(|s| {
+            let before = s.spooling.len();
+            s.spooling.retain(|j| j != job);
+            s.spooling.len() != before
+        });
+        let ours = self
+            .claims
+            .get(job)
+            .is_some_and(|c| c.sid.as_deref() == Some(sid) && c.claim.is_none());
+        if !ours {
+            // Returned meanwhile (its machine dropped), and maybe claimed again since by
+            // another session or machine: that claim is not this fetch's. The pin goes
+            // with `result`.
+        } else {
+            match result {
+                Err(e) => self.release(
+                    job,
+                    &format!("could not fetch the archive from the cloud: {e}"),
+                    false,
+                ),
+                Ok(hold) => {
+                    // A draining session still runs what it accepted, this claim
+                    // included (by volume every session drains after its first claim:
+                    // the lane's next job is another row's).
+                    let alive = was_spooling && self.sessions.get(sid).is_some_and(|s| !s.closing);
+                    let claimed = self.claims.get(job).and_then(|c| c.stamp);
+                    let now = crate::ocr::types::stamp_of(&job.path(&self.library()));
+                    if !alive {
+                        self.release(job, "its session ended while the archive was fetched", true);
+                    } else if claimed != now {
+                        self.release(
+                            job,
+                            "the archive differs from the one claimed (a new version arrived)",
+                            true,
+                        );
+                    } else {
+                        self.keep_owner_spool(job, &hold);
+                        if let Some(c) = self.claims.get_mut(job) {
+                            c.spool = Some(hold);
+                        }
+                        if !self.submit(sid, job)
+                            && let Some(s) = self.sessions.get_mut(sid)
+                        {
+                            s.draining = Some("the runner stopped accepting volumes".into());
+                        }
+                    }
+                }
+            }
+        }
+        // `pump` (after every message) tops the session up or closes it.
     }
 
     /// `begin_ocr_job`: the running card.
@@ -291,8 +447,14 @@ impl Scheduler {
         if self.stopping {
             return Some("the worker is stopping".into());
         }
+        if s.local && !self.settings.local_processing {
+            return Some("local processing was turned off".into());
+        }
         if self.held(&s.machine) {
             return Some("the queue is held".into());
+        }
+        if self.machine_replacing(&s.pid) {
+            return Some("its OCR worker is being replaced".into());
         }
         if self.machine_paused(&s.pid) {
             return Some("its owner paused it".into());
@@ -345,18 +507,25 @@ impl Scheduler {
                 return;
             };
             let now = self.mono();
+            // Claims being spooled count as in flight.
+            let held = s.order.len() + s.spooling.len();
             if s.draining.is_some()
-                || s.order.len() >= SESSION_LOOKAHEAD
-                || (!s.order.is_empty() && now < s.next_claim_at)
+                || held >= SESSION_LOOKAHEAD
+                || (held > 0 && now < s.next_claim_at)
             {
                 break;
             }
             let (job, preempt) = self.claim(lane, Some(&row_id));
+            let drain_reason = if self.settings.by_volume {
+                "the lane's next job is another generation's"
+            } else {
+                "an earlier generation has work"
+            };
             let Some(job) = job else {
                 let poll = self.settings.poll_interval.max(1.0);
                 let s = self.sessions.get_mut(&sid).expect("session exists");
                 if preempt {
-                    s.draining = Some("an earlier generation has work".into());
+                    s.draining = Some(drain_reason.into());
                 } else {
                     s.next_claim_at = now + poll;
                 }
@@ -373,12 +542,16 @@ impl Scheduler {
             }
             if preempt {
                 if let Some(s) = self.sessions.get_mut(&sid) {
-                    s.draining = Some("an earlier generation has work".into());
+                    s.draining = Some(drain_reason.into());
                 }
                 break;
             }
         }
-        if self.sessions.get(&sid).is_some_and(|s| s.order.is_empty()) {
+        // A machine that replaces its OCR worker does not wait for an archive still being
+        // fetched: its claim goes back when the fetch ends (`spooled`).
+        if self.sessions.get(&sid).is_some_and(|s| {
+            s.order.is_empty() && (s.spooling.is_empty() || self.machine_replacing(&s.pid))
+        }) {
             self.close_session(&sid);
         }
     }
@@ -437,6 +610,13 @@ impl Scheduler {
         let mut overdue: Vec<String> = Vec::new();
         for (sid, s) in &self.sessions {
             if s.closing {
+                // One whose machine replaces its OCR worker may still load its models, and
+                // fail at it: its host says how it ended before the machine is back. The
+                // owner's pause may be the one shown for a while meanwhile.
+                let loading = s.ready_at.is_none() && s.order.is_empty();
+                if self.machine_replacing(&s.pid) || loading && self.machine_paused(&s.pid) {
+                    continue;
+                }
                 if now - s.closing_since > CLOSE_GRACE_SECONDS {
                     overdue.push(sid.clone());
                 }
@@ -472,7 +652,8 @@ impl Scheduler {
         }
     }
 
-    /// A wedged runner: killed, and judged like a crash (the oldest delivered volume).
+    /// A wedged runner: killed, and judged like a crash (the oldest delivered volume);
+    /// but one that had said it cannot go on only hung as it ended, and read nothing.
     fn kill_session_blaming(&mut self, sid: &str, error: String) {
         let Some(s) = self.sessions.get(sid) else {
             return;
@@ -491,10 +672,14 @@ impl Scheduler {
                 sid: sid.to_string(),
             });
         }
+        let mut unfinished = None;
         if let Some(s) = self.sessions.get_mut(sid) {
-            s.fatal_error = Some(error);
+            if s.fatal_error.is_some() {
+                unfinished = Some([].as_slice());
+            }
+            s.fatal_error.get_or_insert(error);
         }
-        self.end_session(sid, None, false);
+        self.end_session(sid, unfinished, false);
     }
 
     // --- events ------------------------------------------------------------------------------
@@ -559,16 +744,28 @@ impl Scheduler {
         }
         session.last_event = self.deps.clock.monotonic();
         match event {
-            Event::Exit { returncode, .. } => {
-                let error = self.session_exit_error(&sid, returncode);
+            Event::Exit {
+                returncode,
+                unfinished,
+                ..
+            } => {
+                let error = self.session_exit_error(&sid, returncode, unfinished.as_deref());
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.fatal_error = error;
                 }
-                self.end_session(&sid, returncode, false);
+                self.end_session(&sid, unfinished.as_deref(), false);
             }
-            Event::Fatal { error, .. } | Event::SpawnFailed { error, .. } => {
+            Event::Fatal { error, .. } => {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.fatal_error = Some(error);
+                    s.draining.get_or_insert_with(|| RUNNER_FAILED.into());
+                }
+            }
+            Event::SpawnFailed { error, .. } => {
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.fatal_error = Some(error);
+                    s.spawn_failed = true;
+                    s.draining.get_or_insert_with(|| RUNNER_FAILED.into());
                 }
             }
             Event::Ready {
@@ -607,13 +804,13 @@ impl Scheduler {
                 id, state, detail, ..
             } => {
                 if state == "ready" {
-                    let Some(job) = self
+                    let Some((job, sent)) = self
                         .sessions
                         .get_mut(&sid)
                         .and_then(|s| s.jobs.get_mut(&id))
                         .map(|j| {
                             j.delivered = true;
-                            j.job.clone()
+                            (j.job.clone(), j.sent_stamp)
                         })
                     else {
                         return;
@@ -621,7 +818,7 @@ impl Scheduler {
                     let mut u = Map::new();
                     u.insert("delivered".into(), json!(true));
                     self.update_card(&job, u);
-                    self.download_delivered(pid, &job, &detail);
+                    self.download_delivered(pid, &job, &detail, sent);
                 }
             }
             Event::VolumeReturned {
@@ -718,6 +915,8 @@ impl Scheduler {
         Some(entry)
     }
 
+    // unmounted: removes a result's `.processing` spool directory.
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn drop_result(&mut self, sid: &str, claim: &str) {
         if let Some((path, _)) = self.results.remove(&(sid.to_string(), claim.to_string()))
             && let Some(dir) = path.parent()
@@ -801,6 +1000,7 @@ impl Scheduler {
         let first_of_session = s.completed == 0;
         s.completed += 1;
         let (machine, local) = (s.machine.clone(), s.local);
+        self.quick_volume_done(&machine);
         let mut ev = Map::new();
         ev.insert("cpu_pressure".into(), json!(cpu_pressure));
         ev.insert("other_cpu".into(), json!(other_cpu));
@@ -857,6 +1057,9 @@ impl Scheduler {
                 contended,
                 now,
             );
+            // A processor's measured rate moved: the run order is decided again. This
+            // server's own rate moves when the volume is installed (`finish`).
+            self.run_order_changed();
         }
         // The local, uncontended record goes into this server's congestion history at
         // collection (it only counts if the volume is installed).
@@ -880,13 +1083,16 @@ impl Scheduler {
     }
 
     /// `_session_exit_error`.
-    fn session_exit_error(&self, sid: &str, code: Option<i32>) -> Option<String> {
+    fn session_exit_error(
+        &self,
+        sid: &str,
+        code: Option<i32>,
+        unfinished: Option<&[String]>,
+    ) -> Option<String> {
         let s = self.sessions.get(sid)?;
-        let clean = matches!(code, None | Some(0));
-        if s.closing && s.order.is_empty() && clean {
-            return None;
-        }
-        if s.order.is_empty() && clean {
+        // (A runner that was never started has no status of its own to say.)
+        let clean = matches!(code, None | Some(0)) && !s.spawn_failed;
+        if clean && s.order.iter().all(|c| unread(c, unfinished)) {
             return None;
         }
         let detail = s.fatal_error.clone();
@@ -902,7 +1108,11 @@ impl Scheduler {
     }
 
     /// `_end_session`: settle whatever was still in flight (§9.8).
-    pub fn end_session(&mut self, sid: &str, _code: Option<i32>, killed: bool) {
+    ///
+    /// `unfinished`: what its `exit` said its runner had left ([`Event::Exit`]). It
+    /// settles the session's books: a claim it does not name was read by nobody, however
+    /// late it was sent, and goes back for the next session to take.
+    pub fn end_session(&mut self, sid: &str, unfinished: Option<&[String]>, killed: bool) {
         let Some(s) = self.sessions.remove(sid) else {
             return;
         };
@@ -915,10 +1125,20 @@ impl Scheduler {
         let fatal_error = s.fatal_error.clone();
         let processor_left = !self.machines.contains_key(&s.pid);
         // A processor that paused itself ends its sessions on purpose: nothing that
-        // ends with them is anybody's failure, and its runner did not fail to start.
-        let paused = self.machine_paused(&s.pid);
+        // ends with them is anybody's failure, and its runner did not fail to start. (One
+        // that replaces its OCR worker is no such.)
+        let paused = self.machine_excused(&s.pid);
         let cancelled = s.jobs.values().any(|j| self.cancelled.contains(&j.job));
         let ready = s.ready_at.is_some();
+        // This server's runner that was never started (its OCR worker did not come up),
+        // or that its worker took down for no doing of its own (models still loading, or
+        // the worker killed for another session or for breaking the protocol): its
+        // volumes go back unrecorded and it is no strike; a runner that was not ready
+        // also backs its row's start off (below), and a ready one's volumes wait for
+        // the next scan (below). A processor's runner that never
+        // became ready already blames no volume (below) but is a strike on that
+        // machine, as in 0.5.2.
+        let not_its_doing = s.local && s.spawn_failed;
         if !ready
             && !killed
             && fatal_error.is_some()
@@ -942,6 +1162,7 @@ impl Scheduler {
                 && !processor_left
                 && !paused
                 && !killed
+                && !not_its_doing
             {
                 self.strike(&s.row, &s.machine, error);
             }
@@ -954,12 +1175,19 @@ impl Scheduler {
             )
         });
         let blame_oldest = !self.stopping && !processor_left && !paused;
-        let environment = (!s.local && !ready) || precision_refused(fatal_error.as_deref());
+        let environment =
+            (!s.local && !ready) || not_its_doing || precision_refused(fatal_error.as_deref());
         let oldest = s
             .order
-            .first()
+            .iter()
+            .find(|c| !unread(c, unfinished))
             .filter(|c| blame_oldest && !environment && s.jobs.get(*c).is_some_and(|j| j.delivered))
             .cloned();
+        // A ready runner this server's worker took down for no doing of its own (the
+        // worker was killed for another session, a protocol break or a wedge) is not
+        // blamed, but what it read may be what brought the worker down: its volumes
+        // wait for the next scan, so none can bring worker after worker down at once.
+        let retry_this_scan = !(not_its_doing && ready);
         for claim in &s.order {
             let Some(entry) = s.jobs.get(claim) else {
                 continue;
@@ -968,10 +1196,15 @@ impl Scheduler {
             if Some(claim) == oldest.as_ref() {
                 self.finish(&entry.job, false, Some(error.clone()), None);
             } else {
-                self.release(&entry.job, &error, true);
+                let retry = retry_this_scan || unread(claim, unfinished);
+                self.release(&entry.job, &error, retry);
             }
         }
-        if !blame_oldest || cancelled || killed {
+        // A clean end that only crossed volumes on their way to it.
+        if fatal_error.is_none() && s.order.iter().all(|c| unread(c, unfinished)) {
+            return;
+        }
+        if !blame_oldest || cancelled || killed || not_its_doing {
             return;
         }
         if s.completed == 0 {

@@ -1,10 +1,12 @@
 # A remote OCR processor on a GPU machine, working for a mokuro-bunko library
 # elsewhere (protocol: docs/rust-port/PROTOCOL.md). processor.yaml (library URL,
 # processor account) goes in ./processor/. `processor serve` connects at once (taking
-# no work until it is ready) and downloads in the background the OCR backend pack for the GPU the container is given into the volume
-# (NVIDIA: `gpus: all`, driver >= 580 and the NVIDIA container toolkit, about 2 GB;
-# AMD: the `devices` lines below, about 3 GB; neither: the CPU), with the models;
-# later starts reuse them. MOKURO_OCR_BACKEND=cpu|cuda|rocm overrides the choice.
+# no work until it is ready) and downloads in the background the OCR backend pack for
+# the GPU the container is given (NVIDIA: `gpus: all`, driver >= 580 and the NVIDIA
+# container toolkit, about 2 GB; AMD: the `devices` lines below, about 3 GB; neither:
+# the CPU), with the models. They go in the processor-data volume, under
+# /data/mokuro-bunko-processor unless processor.yaml sets processor.storage, and later
+# starts reuse them. MOKURO_OCR_BACKEND=cpu|cuda|rocm overrides the choice.
 #
 #   docker compose -f deploy/docker-compose.processor.yml up -d
 services:
@@ -12,6 +14,14 @@ services:
     image: ghcr.io/gnathonic/mokuro-bunko:latest
     container_name: mokuro-bunko-processor
     restart: unless-stopped
+    # Optional: limit what `docker logs` keeps. Docker's json-file driver then replaces a
+    # driver set for the whole daemon (journald, a log collector), and older lines are
+    # dropped.
+    # logging:
+    #   driver: json-file
+    #   options:
+    #     max-size: "10m"
+    #     max-file: "3"
     command: ["processor", "serve", "--config", "/config/processor.yaml"]
     volumes:
       - ./processor:/config
@@ -19,6 +29,11 @@ services:
     environment:
       - PUID=1000
       - PGID=1000
+      # The processor's storage: /data/mokuro-bunko-processor, on the volume above. It holds
+      # the backend, the models and the logs, and is not MOKURO_STORAGE. processor.storage in
+      # processor.yaml wins over this. Without either it is inside the container, and gone
+      # with it.
+      - XDG_DATA_HOME=/data
     # The processor only dials out; no ports. No healthcheck needed.
     healthcheck:
       disable: true

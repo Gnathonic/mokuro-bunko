@@ -13,13 +13,12 @@ use super::{
 };
 use crate::crop::{LINE_MARGIN_EM, Quad, SECOND_MARGIN_EM, paddle_quad_crop};
 use crate::detok::Detokenizer;
-use crate::gpudec::{Call, SharedDecoder};
 use crate::image::{Bgr, Rgb};
-use crate::npy::Npy;
+use crate::npy::{Npy, NpyDtype};
 use crate::pyfmt::py_strip;
 use crate::resample::{Filter, resize};
-use crate::runtime::{Provider, SessionFactory, SessionOptions, SharedSession, WebGpuGuard};
-use crate::tensor::{FloatKind, argmax_rows, floats, halfs, i64s, to_f32};
+use crate::runtime::{SessionFactory, SessionOptions, SharedSession};
+use crate::tensor::{FloatKind, argmax_tensor, floats, halfs, i64s, to_f32};
 use crate::{CropSet, Precision, Recognizer, RecognizerInfo, VlmError, read_flat};
 
 /// Input slots of the decoder graph.
@@ -39,20 +38,35 @@ struct Prepped {
     gw: usize,
 }
 
+/// Exact lookup table for `(f32::from(v) / 255.0 - 0.5) / 0.5`.
+const NORM_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32 / 255.0 - 0.5) / 0.5;
+        i += 1;
+    }
+    lut
+};
+
+/// Token embedding table stored in native precision (keeps f16 tables at 212 MB instead of
+/// widening to 424 MB f32 when the decoder itself runs in f16).
+enum EmbedTable {
+    F32(Vec<f32>),
+    F16(Vec<f16>),
+}
+
 /// The paddle-manga recognizer. One instance (two sessions) serves every thread.
 pub struct PaddleManga {
-    /// The exported graphs; None when the WebGPU graphs replace them.
-    vision: Option<SharedSession>,
-    decoder: Option<SharedSession>,
-    gpu: Option<super::gpu::PaddleGpu>,
-    provider: Provider,
+    vision: SharedSession,
+    decoder: SharedSession,
     vis_in: Vec<&'static str>,
     pix_kind: FloatKind,
     vis_aux_kind: FloatKind,
     dec_kind: FloatKind,
     dec_in: Vec<DecIn>,
     n_kv: usize,
-    embed: Vec<f32>,
+    embed: EmbedTable,
     d_model: usize,
     vocab: usize,
     detok: Detokenizer,
@@ -74,33 +88,11 @@ impl PaddleManga {
         assets: &PaddleAssets,
         opts: &SessionOptions,
     ) -> Result<Self, VlmError> {
-        let gpu_dir = match opts.device {
-            crate::Device::Gpu(_) => assets.gpu_dir.as_ref(),
-            crate::Device::Cpu => None,
-        };
-        let gpu = gpu_dir
-            .map(|d| super::gpu::PaddleGpu::load(factory, d, opts))
-            .transpose()?;
-        let vision = match gpu {
-            Some(_) => None,
-            None => Some(factory.open(&assets.vision, opts)?),
-        };
+        let vision = factory.open(&assets.vision, opts)?;
         let mut vis_in = Vec::new();
         let mut pix_kind = FloatKind::F32;
         let mut vis_aux_kind = FloatKind::F32;
-        let vin: Vec<(usize, String)> = vision
-            .iter()
-            .flat_map(|v| {
-                v.input_names()
-                    .map(str::to_owned)
-                    .enumerate()
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        for (i, n) in vin.iter().map(|(i, n)| (*i, n.as_str())) {
-            let vision = vision
-                .as_ref()
-                .ok_or_else(|| VlmError::Runtime("no vision".into()))?;
+        for (i, n) in vision.input_names().enumerate() {
             let name = match n {
                 "pixel_values" => {
                     pix_kind = FloatKind::of(vision.input_type(i), "paddle pixel_values")?;
@@ -122,53 +114,54 @@ impl PaddleManga {
             };
             vis_in.push(name);
         }
-        let (decoder, dec_in, n_kv, dec_kind) = match &gpu {
-            Some(g) => (None, Vec::new(), 0, g.decoder.kind()),
-            None => {
-                let decoder = factory.open(&assets.decoder, opts)?;
-                let outs: Vec<String> = decoder.output_names().map(str::to_owned).collect();
-                if outs.first().map(String::as_str) != Some("logits") {
-                    return Err(VlmError::Asset(
-                        "paddle decoder: first output is not logits".into(),
-                    ));
-                }
-                let mut dec_in = Vec::new();
-                for n in decoder.input_names() {
-                    dec_in.push(match n {
-                        "inputs_embeds" => DecIn::Embeds,
-                        "cos" => DecIn::Cos,
-                        "sin" => DecIn::Sin,
-                        "bias" => DecIn::Bias,
-                        p if p.starts_with("past_") => {
-                            let want = p.replacen("past_", "present_", 1);
-                            let j = outs.iter().position(|o| *o == want).ok_or_else(|| {
-                                VlmError::Asset(format!("paddle decoder: no output {want}"))
-                            })?;
-                            DecIn::Past(j)
-                        }
-                        other => {
-                            return Err(VlmError::Asset(format!(
-                                "paddle decoder: unknown input {other}"
-                            )));
-                        }
-                    });
-                }
-                let n_kv = dec_in
-                    .iter()
-                    .filter(|d| matches!(d, DecIn::Past(_)))
-                    .count();
-                let dec_kind = FloatKind::of(decoder.input_type(0), "paddle decoder input")?;
-                (Some(decoder), dec_in, n_kv, dec_kind)
+        let (decoder, dec_in, n_kv, dec_kind) = {
+            let decoder = factory.open(&assets.decoder, opts)?;
+            let outs: Vec<String> = decoder.output_names().map(str::to_owned).collect();
+            if outs.first().map(String::as_str) != Some("logits") {
+                return Err(VlmError::Asset(
+                    "paddle decoder: first output is not logits".into(),
+                ));
             }
+            let mut dec_in = Vec::new();
+            for n in decoder.input_names() {
+                dec_in.push(match n {
+                    "inputs_embeds" => DecIn::Embeds,
+                    "cos" => DecIn::Cos,
+                    "sin" => DecIn::Sin,
+                    "bias" => DecIn::Bias,
+                    p if p.starts_with("past_") => {
+                        let want = p.replacen("past_", "present_", 1);
+                        let j = outs.iter().position(|o| *o == want).ok_or_else(|| {
+                            VlmError::Asset(format!("paddle decoder: no output {want}"))
+                        })?;
+                        DecIn::Past(j)
+                    }
+                    other => {
+                        return Err(VlmError::Asset(format!(
+                            "paddle decoder: unknown input {other}"
+                        )));
+                    }
+                });
+            }
+            let n_kv = dec_in
+                .iter()
+                .filter(|d| matches!(d, DecIn::Past(_)))
+                .count();
+            let dec_kind = FloatKind::of(decoder.input_type(0), "paddle decoder input")?;
+            (decoder, dec_in, n_kv, dec_kind)
         };
         let emb = Npy::load(&assets.embed)?;
         let (vocab, d_model) = match emb.shape[..] {
             [a, b] => (a, b),
             _ => return Err(VlmError::Asset("embed.npy is not 2-D".into())),
         };
-        // the f16 table, or the f32 one (the libtorch packs' host file) kept as is: f16
-        // would round its smallest values
-        let embed = emb.into_f32_widened()?;
+        // Keep f16 embedding tables in f16 when the decoder is f16 (saves ~212 MB RSS and
+        // avoids per-step f32->f16 conversion); otherwise widen or keep f32 as is.
+        let embed = if dec_kind == FloatKind::F16 && emb.dtype == NpyDtype::F16 {
+            EmbedTable::F16(emb.into_f16()?)
+        } else {
+            EmbedTable::F32(emb.into_f32_widened()?)
+        };
         let detok = Detokenizer::from_file(&assets.tokenizer)?;
         let text_inv: [f32; T_HD / 2] =
             std::array::from_fn(|i| 1.0 / 500_000f32.powf((2 * i) as f32 / T_HD as f32));
@@ -192,8 +185,6 @@ impl PaddleManga {
         Ok(Self {
             vision,
             decoder,
-            gpu,
-            provider: opts.provider,
             vis_in,
             pix_kind,
             vis_aux_kind,
@@ -213,17 +204,21 @@ impl PaddleManga {
         let (hb, wb) = smart_resize(crop.height, crop.width)?;
         let img = resize(crop, wb, hb, Filter::Bicubic);
         let (gh, gw) = (hb / PATCH, wb / PATCH);
-        let mut pixels = vec![0f32; gh * gw * 3 * PATCH * PATCH];
+        const PLANE: usize = PATCH * PATCH;
+        let mut pixels = vec![0f32; gh * gw * 3 * PLANE];
         for r in 0..gh {
             for c in 0..gw {
-                let base = (r * gw + c) * 3 * PATCH * PATCH;
+                let base = (r * gw + c) * 3 * PLANE;
+                let (p0, rest) = pixels[base..base + 3 * PLANE].split_at_mut(PLANE);
+                let (p1, p2) = rest.split_at_mut(PLANE);
                 for iy in 0..PATCH {
+                    let src_start = ((r * PATCH + iy) * wb + c * PATCH) * 3;
+                    let src_row = &img.data[src_start..src_start + PATCH * 3];
+                    let dst_off = iy * PATCH;
                     for ix in 0..PATCH {
-                        let s = ((r * PATCH + iy) * wb + c * PATCH + ix) * 3;
-                        for ch in 0..3 {
-                            let v = f32::from(img.data[s + ch]);
-                            pixels[base + (ch * PATCH + iy) * PATCH + ix] = (v / 255.0 - 0.5) / 0.5;
-                        }
+                        p0[dst_off + ix] = NORM_LUT[usize::from(src_row[ix * 3])];
+                        p1[dst_off + ix] = NORM_LUT[usize::from(src_row[ix * 3 + 1])];
+                        p2[dst_off + ix] = NORM_LUT[usize::from(src_row[ix * 3 + 2])];
                     }
                 }
             }
@@ -246,36 +241,61 @@ impl PaddleManga {
             let i1 = (i0 + 1).min(SIDE - 1);
             (i0, i1, src - fl)
         };
-        let inv: [f32; V_HALF / 2] =
+        const Q: usize = V_HALF / 2;
+        let inv: [f32; Q] =
             std::array::from_fn(|i| 1.0 / 10000f32.powf((2 * i) as f32 / V_HALF as f32));
+        // Precompute per-row and per-col taps & trig once (O(gh + gw) instead of O(gh * gw)).
+        let col_taps: Vec<(usize, usize, f64)> = (0..gw).map(|c| taps(c, gw)).collect();
+        let mut r_cos = Vec::with_capacity(gh * Q);
+        let mut r_sin = Vec::with_capacity(gh * Q);
+        for r in 0..gh {
+            let rf = r as f32;
+            for &f in &inv {
+                let a = rf * f;
+                r_cos.push(a.cos());
+                r_sin.push(a.sin());
+            }
+        }
+        let mut c_cos = Vec::with_capacity(gw * Q);
+        let mut c_sin = Vec::with_capacity(gw * Q);
+        for c in 0..gw {
+            let cf = c as f32;
+            for &f in &inv {
+                let a = cf * f;
+                c_cos.push(a.cos());
+                c_sin.push(a.sin());
+            }
+        }
         let mut pos_idx = Vec::with_capacity(n * 4);
         let mut pos_w = Vec::with_capacity(n * 4);
         let mut cos = Vec::with_capacity(n * 2 * V_HALF);
         let mut sin = Vec::with_capacity(n * 2 * V_HALF);
         for r in 0..gh {
             let (r0, r1, fr) = taps(r, gh);
-            for c in 0..gw {
-                let (c0, c1, fc) = taps(c, gw);
-                pos_idx.extend(
-                    [
-                        r0 * SIDE + c0,
-                        r0 * SIDE + c1,
-                        r1 * SIDE + c0,
-                        r1 * SIDE + c1,
-                    ]
-                    .map(|v| v as i64),
-                );
-                let (rw0, rw1, cw0, cw1) = (1.0 - fr, fr, 1.0 - fc, fc);
-                pos_w.extend([rw0 * cw0, rw0 * cw1, rw1 * cw0, rw1 * cw1].map(|v| v as f32));
-                let mut ang = [0f32; V_HALF];
-                for (k, &f) in inv.iter().enumerate() {
-                    ang[k] = r as f32 * f;
-                    ang[V_HALF / 2 + k] = c as f32 * f;
-                }
-                for _ in 0..2 {
-                    cos.extend(ang.iter().map(|a| a.cos()));
-                    sin.extend(ang.iter().map(|a| a.sin()));
-                }
+            let (rw0, rw1) = (1.0 - fr, fr);
+            let rc = &r_cos[r * Q..(r + 1) * Q];
+            let rs = &r_sin[r * Q..(r + 1) * Q];
+            for (c, &(c0, c1, fc)) in col_taps.iter().enumerate() {
+                pos_idx.extend_from_slice(&[
+                    (r0 * SIDE + c0) as i64,
+                    (r0 * SIDE + c1) as i64,
+                    (r1 * SIDE + c0) as i64,
+                    (r1 * SIDE + c1) as i64,
+                ]);
+                let (cw0, cw1) = (1.0 - fc, fc);
+                pos_w.extend_from_slice(&[
+                    (rw0 * cw0) as f32,
+                    (rw0 * cw1) as f32,
+                    (rw1 * cw0) as f32,
+                    (rw1 * cw1) as f32,
+                ]);
+                let start = cos.len();
+                cos.extend_from_slice(rc);
+                cos.extend_from_slice(&c_cos[c * Q..(c + 1) * Q]);
+                cos.extend_from_within(start..start + V_HALF);
+                sin.extend_from_slice(rs);
+                sin.extend_from_slice(&c_sin[c * Q..(c + 1) * Q]);
+                sin.extend_from_within(start..start + V_HALF);
             }
         }
         let (hb, wb) = (gh / 2, gw / 2);
@@ -293,15 +313,7 @@ impl PaddleManga {
                 );
             }
         }
-        if let Some(g) = &self.gpu {
-            return g
-                .vision
-                .forward(n, p.pixels, pos_idx, pos_w, cos, sin, merge);
-        }
-        let vision = self
-            .vision
-            .as_ref()
-            .ok_or_else(|| VlmError::Runtime("paddle vision not loaded".into()))?;
+        let vision = &self.vision;
         let mut pixels = Some(p.pixels);
         let mut pos_idx = Some(pos_idx);
         let mut pos_w = Some(pos_w);
@@ -337,24 +349,56 @@ impl PaddleManga {
     }
 
     fn embed_row(&self, id: usize, out: &mut Vec<f32>) {
-        out.extend_from_slice(&self.embed[id * self.d_model..(id + 1) * self.d_model]);
+        let start = id * self.d_model;
+        let end = start + self.d_model;
+        match &self.embed {
+            EmbedTable::F32(v) => out.extend_from_slice(&v[start..end]),
+            EmbedTable::F16(v) => out.extend(v[start..end].iter().map(|h| h.to_f32())),
+        }
+    }
+
+    fn embed_step(&self, ids: &[usize]) -> Result<DynValue, VlmError> {
+        let b = ids.len();
+        let dm = self.d_model;
+        match (self.dec_kind, &self.embed) {
+            (FloatKind::F16, EmbedTable::F16(v)) => {
+                let mut xs = Vec::with_capacity(b * dm);
+                for &id in ids {
+                    xs.extend_from_slice(&v[id * dm..(id + 1) * dm]);
+                }
+                halfs(&[b, 1, dm], xs)
+            }
+            (dk, _) => {
+                let mut xs = Vec::with_capacity(b * dm);
+                for &id in ids {
+                    self.embed_row(id, &mut xs);
+                }
+                floats(dk, &[b, 1, dm], xs)
+            }
+        }
+    }
+
+    /// Half-width cos/sin rows (64 each) for M-RoPE position (t, h, w).
+    fn mrope_half(&self, t: i64, h: i64, w: i64, cos: &mut Vec<f32>, sin: &mut Vec<f32>) {
+        let pos = [t as f32, h as f32, w as f32];
+        let mut o = 0;
+        for (axis, &sz) in MROPE.iter().enumerate() {
+            let p = pos[axis];
+            for &inv in &self.text_inv[o..o + sz] {
+                let a = p * inv;
+                cos.push(a.cos());
+                sin.push(a.sin());
+            }
+            o += sz;
+        }
     }
 
     /// cos/sin rows (128 each) for M-RoPE position (t, h, w) (spec §6.7).
     fn mrope(&self, t: i64, h: i64, w: i64, cos: &mut Vec<f32>, sin: &mut Vec<f32>) {
-        let mut ang = [0f32; T_HD / 2];
-        let pos = [t as f32, h as f32, w as f32];
-        let mut o = 0;
-        for (axis, &sz) in MROPE.iter().enumerate() {
-            for (k, a) in ang.iter_mut().enumerate().skip(o).take(sz) {
-                *a = pos[axis] * self.text_inv[k];
-            }
-            o += sz;
-        }
-        for _ in 0..2 {
-            cos.extend(ang.iter().map(|a| a.cos()));
-            sin.extend(ang.iter().map(|a| a.sin()));
-        }
+        let start = cos.len();
+        self.mrope_half(t, h, w, cos, sin);
+        cos.extend_from_within(start..start + T_HD / 2);
+        sin.extend_from_within(start..start + T_HD / 2);
     }
 
     /// One batch: greedy decode with a token cap per row; texts stripped, batch order.
@@ -370,9 +414,6 @@ impl PaddleManga {
             .iter()
             .map(|c| Self::prep(c))
             .collect::<Result<Vec<_>, _>>()?;
-        // WebGPU: one context per process, not thread-safe (`runtime::WebGpuGuard`); held
-        // until this batch's last device tensor is gone (declared before them).
-        let _webgpu = (self.provider == Provider::WebGpu).then(WebGpuGuard::lock);
         // per-row prompt embeddings and positions
         let mut rows: Vec<(Vec<f32>, Vec<[i64; 3]>)> = Vec::with_capacity(b);
         for p in prepped {
@@ -404,10 +445,11 @@ impl PaddleManga {
         let mut x = Vec::with_capacity(b * s * dm);
         let mut cos = Vec::with_capacity(b * s * T_HD);
         let mut sin = Vec::with_capacity(b * s * T_HD);
-        let mut valid = vec![false; b * s];
+        let mut pads = Vec::with_capacity(b);
         let mut base = vec![0i64; b];
         for (i, (e, pos)) in rows.iter().enumerate() {
             let pad = s - pos.len();
+            pads.push(pad);
             for _ in 0..pad {
                 self.embed_row(0, &mut x);
                 self.mrope(0, 0, 0, &mut cos, &mut sin);
@@ -416,7 +458,6 @@ impl PaddleManga {
             for p in pos {
                 self.mrope(p[0], p[1], p[2], &mut cos, &mut sin);
             }
-            valid[i * s + pad..(i + 1) * s].fill(true);
             base[i] = pos
                 .iter()
                 .flat_map(|p| p.iter().copied())
@@ -425,32 +466,24 @@ impl PaddleManga {
                 + 1;
         }
         drop(rows);
-        if let Some(g) = &self.gpu {
-            return self.decode_gpu(&g.decoder, b, s, x, cos, sin, valid, &base, caps, neg);
-        }
-        let decoder = self
-            .decoder
-            .as_ref()
-            .ok_or_else(|| VlmError::Runtime("paddle decoder not loaded".into()))?;
+        let decoder = &self.decoder;
         let mut bias = vec![0f32; b * s * s];
         for i in 0..b {
+            let pad = pads[i];
             for q in 0..s {
-                for k in 0..s {
-                    let allow = (k <= q && valid[i * s + k]) || k == q;
+                let row = &mut bias[(i * s + q) * s..(i * s + q + 1) * s];
+                for (k, cell) in row.iter_mut().enumerate() {
+                    let allow = (k <= q && k >= pad) || k == q;
                     if !allow {
-                        bias[(i * s + q) * s + k] = neg;
+                        *cell = neg;
                     }
                 }
             }
         }
 
         let dk = self.dec_kind;
-        // Device-resident KV for CUDA only (WebGPU: see hayai's `gpu.rs`).
-        let alloc = if decoder.provider() == Provider::WebGpu {
-            None
-        } else {
-            decoder.device_allocator()?
-        };
+        // Device-resident KV where the EP has a device allocator (CUDA).
+        let alloc = decoder.device_allocator()?;
         let mut past: Vec<DynValue> = Vec::with_capacity(self.n_kv);
         for _ in 0..self.n_kv {
             past.push(floats(dk, &[b, KV_HEADS, 0, T_HD], Vec::new())?);
@@ -482,16 +515,9 @@ impl PaddleManga {
             }
             let mut out = decoder.run(&feeds, pre)?;
             drop(feeds);
-            let logits = to_f32(&out[0])?;
-            if logits.len() != b * self.vocab {
-                return Err(VlmError::Runtime(format!(
-                    "decoder returned {} logits for {b} rows of {}",
-                    logits.len(),
-                    self.vocab
-                )));
-            }
+            let next = argmax_tensor(&out[0], b, self.vocab)?;
             *past = out.split_off(1);
-            Ok(argmax_rows(&logits, self.vocab))
+            Ok(next)
         };
 
         let inputs = [
@@ -509,7 +535,7 @@ impl PaddleManga {
         let max_new = caps.iter().copied().max().unwrap_or(DEFAULT_MAX_NEW_TOKENS) as usize;
         let mut out: Vec<Vec<u32>> = vec![Vec::new(); b];
         let mut done: Vec<bool> = caps.iter().map(|&c| c == 0).collect();
-        let mut keyvalid = valid;
+        let mut step_ids = vec![0usize; b];
         let mut total = s;
         for step in 0..max_new {
             for i in 0..b {
@@ -529,38 +555,18 @@ impl PaddleManga {
             if done.iter().all(|&d| d) || step + 1 == max_new {
                 break;
             }
-            let mut xs = Vec::with_capacity(b * dm);
+            total += 1;
             let mut cs = Vec::with_capacity(b * T_HD);
             let mut sn = Vec::with_capacity(b * T_HD);
-            let mut nb = Vec::with_capacity(b * (total + 1));
+            let mut nb = vec![0.0f32; b * total];
             for i in 0..b {
-                let t = if done[i] { 0 } else { tok[i] as usize };
-                self.embed_row(t, &mut xs);
+                step_ids[i] = if done[i] { 0 } else { tok[i] as usize };
                 let p = base[i] + step as i64;
                 self.mrope(p, p, p, &mut cs, &mut sn);
-                nb.extend(
-                    keyvalid[i * total..(i + 1) * total]
-                        .iter()
-                        .map(|&v| if v { 0.0 } else { neg }),
-                );
-                nb.push(0.0);
+                nb[i * total..i * total + pads[i]].fill(neg);
             }
-            // grow the key-validity rows by one valid slot
-            let mut kv2 = Vec::with_capacity(b * (total + 1));
-            for i in 0..b {
-                kv2.extend_from_slice(&keyvalid[i * total..(i + 1) * total]);
-                kv2.push(true);
-            }
-            keyvalid = kv2;
-            total += 1;
-            let x = match dk {
-                FloatKind::F16 => {
-                    halfs(&[b, 1, dm], xs.iter().map(|&v| f16::from_f32(v)).collect())?
-                }
-                FloatKind::F32 => floats(dk, &[b, 1, dm], xs)?,
-            };
             let inputs = [
-                x,
+                self.embed_step(&step_ids)?,
                 floats(dk, &[b, 1, T_HD], cs)?,
                 floats(dk, &[b, 1, T_HD], sn)?,
                 floats(dk, &[b, 1, 1, total], nb)?,
@@ -571,162 +577,6 @@ impl PaddleManga {
                 total,
             )?;
         }
-        Ok(out
-            .into_iter()
-            .zip(caps)
-            .map(|(mut t, &cap)| {
-                t.truncate(cap as usize);
-                py_strip(&self.detok.decode(&t)).to_owned()
-            })
-            .collect())
-    }
-
-    /// The batch on the WebGPU decoder graph (`crate::gpudec`): same masks, positions and
-    /// greedy loop as the exported decoder's, the KV cache on the device throughout.
-    #[allow(clippy::too_many_arguments)]
-    fn decode_gpu(
-        &self,
-        g: &SharedDecoder,
-        b: usize,
-        s: usize,
-        x: Vec<f32>,
-        cos: Vec<f32>,
-        sin: Vec<f32>,
-        valid: Vec<bool>,
-        base: &[i64],
-        caps: &[u32],
-        neg: f32,
-    ) -> Result<Vec<String>, VlmError> {
-        // The allocator outlives every device tensor of this batch (declared first).
-        let alloc = g.allocator()?;
-        let dm = self.d_model;
-        let half = |v: &[f32]| -> Vec<f32> {
-            v.as_chunks::<T_HD>()
-                .0
-                .iter()
-                .flat_map(|r| r[..T_HD / 2].iter().copied())
-                .collect()
-        };
-        // prefill: gen_bias (b, 1, s, 1 + s) = the dummy key, then the exported mask
-        let w = 1 + s;
-        let mut gen_bias = vec![neg; b * s * w];
-        for i in 0..b {
-            for q in 0..s {
-                let row = &mut gen_bias[(i * s + q) * w..(i * s + q + 1) * w];
-                for k in 0..s {
-                    if (k <= q && valid[i * s + k]) || k == q {
-                        row[1 + k] = 0.0;
-                    }
-                }
-            }
-        }
-        let dummy_ctx = g.dummy("ctx", b)?;
-        let dummy_gen = g.dummy("gen", b)?;
-        // the prompt in chunks (bounded attention scores per run): every query keeps
-        // exactly its keys and mask row
-        let step = super::gpu::prefill_chunk(b, s + 1);
-        let (cos, sin) = (half(&cos), half(&sin));
-        let mut first = Vec::new();
-        let mut acc: Option<crate::gpudec::Kv> = None;
-        for a in (0..s).step_by(step) {
-            let e = (a + step).min(s);
-            let c = e - a;
-            let rows = |v: &[f32], width: usize| -> Vec<f32> {
-                (0..b)
-                    .flat_map(|i| v[(i * s + a) * width..(i * s + e) * width].iter().copied())
-                    .collect()
-            };
-            // gen keys so far: [dummy, tokens 0..e)
-            let mut gb = Vec::with_capacity(b * c * (1 + e));
-            for i in 0..b {
-                for q in a..e {
-                    gb.extend_from_slice(&gen_bias[(i * s + q) * w..(i * s + q) * w + 1 + e]);
-                }
-            }
-            let (nx, gr) = g.run(
-                alloc.as_ref(),
-                Call {
-                    b,
-                    s: c,
-                    x: rows(&x, dm),
-                    cos: rows(&cos, T_HD / 2),
-                    sin: rows(&sin, T_HD / 2),
-                    ctx: &dummy_ctx,
-                    ctx_bias: vec![neg; b * c],
-                    grow: acc.as_ref().unwrap_or(&dummy_gen),
-                    gen_bias: gb,
-                },
-                dm,
-            )?;
-            first = nx;
-            acc = Some(gr);
-        }
-        let grow = acc.ok_or_else(|| VlmError::Runtime("empty prompt".into()))?;
-        drop(dummy_ctx);
-        let ctx = SharedDecoder::into_ctx(grow);
-        let ctx_bias: Vec<f32> = (0..b)
-            .flat_map(|i| {
-                std::iter::once(neg).chain(
-                    valid[i * s..(i + 1) * s]
-                        .iter()
-                        .map(move |&v| if v { 0.0 } else { neg }),
-                )
-            })
-            .collect();
-        let mut grow = dummy_gen;
-        let mut tok: Vec<u32> = first.iter().map(|&t| t as u32).collect();
-        let max_new = caps.iter().copied().max().unwrap_or(DEFAULT_MAX_NEW_TOKENS) as usize;
-        let mut out: Vec<Vec<u32>> = vec![Vec::new(); b];
-        let mut done: Vec<bool> = caps.iter().map(|&c| c == 0).collect();
-        for step in 0..max_new {
-            for i in 0..b {
-                if done[i] {
-                    continue;
-                }
-                if tok[i] == EOS {
-                    done[i] = true;
-                } else {
-                    out[i].push(tok[i]);
-                    if out[i].len() >= caps[i] as usize {
-                        done[i] = true;
-                    }
-                }
-            }
-            if done.iter().all(|&d| d) || step + 1 == max_new {
-                break;
-            }
-            let t = SharedDecoder::len(&grow);
-            let mut xs = Vec::with_capacity(b * dm);
-            let mut cs = Vec::with_capacity(b * T_HD);
-            let mut sn = Vec::with_capacity(b * T_HD);
-            for i in 0..b {
-                let id = if done[i] { 0 } else { tok[i] as usize };
-                self.embed_row(id, &mut xs);
-                let p = base[i] + step as i64;
-                self.mrope(p, p, p, &mut cs, &mut sn);
-            }
-            let gen_bias: Vec<f32> = (0..b)
-                .flat_map(|_| std::iter::once(neg).chain(std::iter::repeat_n(0.0, t)))
-                .collect();
-            let (got, grown) = g.run(
-                alloc.as_ref(),
-                Call {
-                    b,
-                    s: 1,
-                    x: xs,
-                    cos: half(&cs),
-                    sin: half(&sn),
-                    ctx: &ctx,
-                    ctx_bias: ctx_bias.clone(),
-                    grow: &grow,
-                    gen_bias,
-                },
-                dm,
-            )?;
-            grow = grown;
-            tok = got.iter().map(|&t| t as u32).collect();
-        }
-        drop((ctx, grow));
         Ok(out
             .into_iter()
             .zip(caps)
@@ -757,37 +607,10 @@ impl PaddleManga {
         });
         let mut texts = vec![String::new(); crops.len()];
         for batch in order.chunks(BATCH) {
-            // WebGPU: a batch of big crops is split so rows x prompt^2 stays bounded (rows
-            // are independent: the texts do not change)
-            let mut groups: Vec<Vec<usize>> = Vec::new();
-            if self.gpu.is_some() {
-                let mut cost = 0usize;
-                for &i in batch {
-                    let p = super::gpu::prompt_len(crops[i].height, crops[i].width);
-                    let s2 = p.saturating_mul(p);
-                    match groups.last_mut() {
-                        Some(g)
-                            if (g.len() + 1).saturating_mul(cost.max(s2))
-                                <= super::gpu::BATCH_COST =>
-                        {
-                            g.push(i);
-                            cost = cost.max(s2);
-                        }
-                        _ => {
-                            groups.push(vec![i]);
-                            cost = s2;
-                        }
-                    }
-                }
-            } else {
-                groups.push(batch.to_vec());
-            }
-            for group in groups {
-                let gc: Vec<&Rgb> = group.iter().map(|&i| crops[i]).collect();
-                let gcaps: Vec<u32> = group.iter().map(|&i| caps[i]).collect();
-                for (&i, t) in group.iter().zip(self.generate(&gc, &gcaps)?) {
-                    texts[i] = t;
-                }
+            let bc: Vec<&Rgb> = batch.iter().map(|&i| crops[i]).collect();
+            let bcaps: Vec<u32> = batch.iter().map(|&i| caps[i]).collect();
+            for (&i, t) in batch.iter().zip(self.generate(&bc, &bcaps)?) {
+                texts[i] = t;
             }
         }
         Ok(texts)

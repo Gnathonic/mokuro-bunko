@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use crate::Precision;
 
 #[cfg(feature = "onnx-vlm")]
-mod gpu;
-#[cfg(feature = "onnx-vlm")]
 mod onnx;
 #[cfg(feature = "onnx-vlm")]
 pub use onnx::HayaiNova;
@@ -52,31 +50,6 @@ pub struct HayaiAssets {
     pub token_embeddings: PathBuf,
     /// The model repo's `tokenizer.json`.
     pub tokenizer: PathBuf,
-    /// The WebGPU backend's graphs (`tools/webgpu_export`), used instead of
-    /// `vision`/`decoder` on a GPU when present.
-    pub gpu: Option<HayaiGpuGraphs>,
-}
-
-/// The WebGPU backend's hayai-nova graphs: the vision tower + projector, and the shared
-/// decoder graph that serves prefill and every decode step (`crate::gpudec`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct HayaiGpuGraphs {
-    pub vision: PathBuf,
-    pub decoder: PathBuf,
-}
-
-impl HayaiGpuGraphs {
-    pub const VISION: &'static str = "hayai-nova_webgpu_vision_fp32.onnx";
-    pub const DECODER: &'static str = "hayai-nova_webgpu_decoder_fp32.onnx";
-
-    /// Both graphs in `dir` (fp32 only), when both exist.
-    pub fn in_dir(dir: &Path, precision: Precision) -> Option<Self> {
-        let g = Self {
-            vision: dir.join(Self::VISION),
-            decoder: dir.join(Self::DECODER),
-        };
-        (precision == Precision::Fp32 && g.vision.is_file() && g.decoder.is_file()).then_some(g)
-    }
 }
 
 impl HayaiAssets {
@@ -95,7 +68,6 @@ impl HayaiAssets {
             pos_table: dir.join("pos_table.npy"),
             token_embeddings: dir.join("token_embeddings.npy"),
             tokenizer: tokenizer.to_path_buf(),
-            gpu: None,
         }
     }
 }
@@ -122,6 +94,19 @@ pub fn size_for_budget(h: usize, w: usize, budget: usize) -> (usize, usize) {
     (scaled(lo, h), scaled(lo, w))
 }
 
+/// Whether graphs written for `graphs` patches per crop read at patch budget `budget`:
+/// any budget from 1 to `graphs`. A crop resized for a smaller budget fills fewer of the
+/// graphs' patches and the rest are masked padding, as for any crop that is small
+/// already; a larger budget does not fit the graphs.
+pub fn check_budget(budget: usize, graphs: usize) -> Result<(), String> {
+    if budget == 0 || budget > graphs {
+        return Err(format!(
+            "hayai-nova's graphs read patch budgets 1 to {graphs}, not {budget}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +122,25 @@ mod tests {
         assert_eq!(size_for_budget(3, 3, 512).0 % 16, 0);
         let (a, b) = size_for_budget(64, 64, 256);
         assert_eq!((a, b), (256, 256));
+    }
+
+    /// The settings' budgets fit the 512-patch graphs; nothing above them, nor zero.
+    #[test]
+    fn budgets_up_to_the_graphs_read() {
+        for b in [1, 256, 384, 512] {
+            assert_eq!(check_budget(b, 512), Ok(()), "{b}");
+        }
+        for b in [0, 513, 1024] {
+            let e = check_budget(b, 512).unwrap_err();
+            assert_eq!(
+                e,
+                format!("hayai-nova's graphs read patch budgets 1 to 512, not {b}")
+            );
+        }
+        // A smaller budget is a smaller resize: never more patches than it allows.
+        for b in [256, 384] {
+            let (h, w) = size_for_budget(716, 64, b);
+            assert!((h / PATCH) * (w / PATCH) <= b);
+        }
     }
 }

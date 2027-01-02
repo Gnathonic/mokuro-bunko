@@ -73,13 +73,19 @@ processor:
   # goes to `storage` on disk instead. 0 = always disk. Other platforms always
   # use the disk.
   archive_memory_mb: 2048
+  # How much memory (MB) the process that reads the volumes may hold before a
+  # fresh one takes over, always between two volumes. Unset: half of this
+  # machine's memory, from 3072 to 12288 (on Windows, where the memory used on the
+  # card counts too, from 10240 to 16384). 0 = no limit.
+  # worker_memory_mb: 6144
   # Follow the library's version (off by default). When the library reports a
   # newer mokuro-bunko than this one (it compares the two at registration),
   # the processor finishes and uploads its running volume, takes no new work,
   # installs exactly the library's release (program, OCR backend pack, models),
   # restarts and reconnects. Never a downgrade: a library that is older is only
   # reported. Only a self-managed install updates itself.
-  auto_update: false
+  # On by default; set false to update this machine yourself.
+  auto_update: true
 
 # Where releases come from: for auto_update, and for the OCR backend pack
 # download even with `auto_update: false`.

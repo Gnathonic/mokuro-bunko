@@ -5,11 +5,9 @@
 //! own `/setup` page.)
 
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
 
 /// The processor wizard's answers (and the processor settings page's).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct ProcessorForm {
     pub url: String,
@@ -23,9 +21,27 @@ pub struct ProcessorForm {
     pub max_sessions: Option<u32>,
     pub storage: String,
     pub archive_memory_mb: Option<u64>,
-    /// `processor.auto_update`: install the library's updates (opt-in).
+    /// `processor.auto_update`: install the library's updates (on unless turned off).
     pub auto_update: bool,
     pub overwrite: bool,
+}
+
+impl Default for ProcessorForm {
+    fn default() -> Self {
+        ProcessorForm {
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            tls_verify: String::new(),
+            name: String::new(),
+            public_name: String::new(),
+            max_sessions: None,
+            storage: String::new(),
+            archive_memory_mb: None,
+            auto_update: true,
+            overwrite: false,
+        }
+    }
 }
 
 #[cfg(feature = "ocr")]
@@ -36,7 +52,9 @@ mod full {
     use super::*;
     use bunko_processor::config::{DEFAULT_ARCHIVE_MEMORY_MB, TlsVerify, default_name};
     use bunko_processor::setup as ps;
+    use serde_json::{Value, json};
     use serde_yaml_ng::{Mapping, Value as Yaml};
+    use std::path::Path;
 
     fn tls(raw: &str) -> Result<TlsVerify, String> {
         ps::parse_tls_verify(if raw.is_empty() { "true" } else { raw }).map_err(|e| e.0)
@@ -114,10 +132,11 @@ mod full {
                 p.remove("archive_memory_mb");
             }
         }
+        // On is the default, so it is left out; off is written.
         if form.auto_update {
-            p.insert("auto_update".into(), Yaml::Bool(true));
-        } else {
             p.remove("auto_update");
+        } else {
+            p.insert("auto_update".into(), Yaml::Bool(false));
         }
         if !p.is_empty() {
             data.insert("processor".into(), Yaml::Mapping(p));
@@ -152,7 +171,7 @@ mod full {
             None,
             &tls(&form.tls_verify)?,
             &default_name(),
-            false,
+            form.auto_update,
         );
         let mut data: Mapping = serde_yaml_ng::from_str(&text).map_err(|e| e.to_string())?;
         put_processor_keys(&mut data, form)?;
@@ -271,7 +290,7 @@ mod full {
                 max_sessions: Some(3),
                 storage: "/srv/p".into(),
                 archive_memory_mb: Some(512),
-                auto_update: true,
+                auto_update: false,
                 ..ProcessorForm::default()
             };
             put_processor_keys(&mut data, &form).unwrap();
@@ -282,7 +301,7 @@ mod full {
                 "max_sessions: 3",
                 "storage: /srv/p",
                 "archive_memory_mb: 512",
-                "auto_update: true",
+                "auto_update: false",
             ] {
                 assert!(text.contains(k), "{text}");
             }
@@ -292,63 +311,5 @@ mod full {
             };
             assert!(put_processor_keys(&mut data, &bad).is_err());
         }
-    }
-}
-
-/// The directories and files a picker may show under `dir`: subdirectories, and
-/// with `files`, the files whose extension is in `exts` (empty: none).
-pub fn list_dir(dir: &Path, exts: &[String]) -> Result<Value, String> {
-    let dir = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !dir.is_dir() {
-        return Err(format!("{} is not a folder", dir.display()));
-    }
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for e in rd.flatten().take(5000) {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let Ok(ft) = e.file_type() else { continue };
-        let is_dir = ft.is_dir() || (ft.is_symlink() && e.path().is_dir());
-        if is_dir {
-            dirs.push(name);
-        } else if !exts.is_empty() {
-            let ext = Path::new(&name)
-                .extension()
-                .map(|x| x.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if exts.iter().any(|x| x.eq_ignore_ascii_case(&ext)) {
-                files.push(name);
-            }
-        }
-    }
-    dirs.sort_by_key(|a| a.to_lowercase());
-    files.sort_by_key(|a| a.to_lowercase());
-    let parent: Option<PathBuf> = dir.parent().map(Path::to_path_buf);
-    Ok(
-        json!({"path": dir, "parent": parent, "dirs": dirs, "files": files,
-              "sep": std::path::MAIN_SEPARATOR.to_string()}),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn picker_lists_folders_and_chosen_files() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("Manga")).unwrap();
-        std::fs::create_dir(dir.path().join(".hidden")).unwrap();
-        std::fs::write(dir.path().join("cert.PEM"), "x").unwrap();
-        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
-        let v = list_dir(dir.path(), &[]).unwrap();
-        assert_eq!(v["dirs"], json!(["Manga"]));
-        assert_eq!(v["files"], json!([]));
-        let v = list_dir(dir.path(), &["pem".into()]).unwrap();
-        assert_eq!(v["files"], json!(["cert.PEM"]));
-        assert!(list_dir(&dir.path().join("nope"), &[]).is_err());
     }
 }

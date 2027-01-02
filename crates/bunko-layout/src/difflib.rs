@@ -66,9 +66,23 @@ impl<'s, T: Eq + Hash> SequenceMatcher<'s, T> {
     pub fn find_longest_match(&self, alo: usize, ahi: usize, blo: usize, bhi: usize) -> Match {
         let (a, b) = (self.a, self.b);
         let (mut besti, mut bestj, mut bestsize) = (alo, blo, 0usize);
-        let mut j2len: HashMap<usize, usize> = HashMap::new();
+        let span = bhi.saturating_sub(blo);
+        if span == 0 {
+            return Match {
+                a: besti,
+                b: bestj,
+                size: 0,
+            };
+        }
+        // Two flat arrays indexed by `j - blo` + touched-index lists replace the
+        // per-iteration `HashMap<usize, usize>` allocations while preserving exact
+        // CPython match order.
+        let mut prev_len = vec![0usize; span];
+        let mut cur_len = vec![0usize; span];
+        let mut prev_touched: Vec<usize> = Vec::new();
+        let mut cur_touched: Vec<usize> = Vec::new();
         for (i, ai) in a.iter().enumerate().take(ahi).skip(alo) {
-            let mut newj2len: HashMap<usize, usize> = HashMap::new();
+            cur_touched.clear();
             if let Some(js) = self.b2j.get(ai) {
                 for &j in js {
                     if j < blo {
@@ -77,13 +91,11 @@ impl<'s, T: Eq + Hash> SequenceMatcher<'s, T> {
                     if j >= bhi {
                         break;
                     }
-                    let prev = if j > 0 {
-                        j2len.get(&(j - 1)).copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
+                    let idx = j - blo;
+                    let prev = if idx > 0 { prev_len[idx - 1] } else { 0 };
                     let k = prev + 1;
-                    newj2len.insert(j, k);
+                    cur_len[idx] = k;
+                    cur_touched.push(idx);
                     if k > bestsize {
                         besti = i + 1 - k;
                         bestj = j + 1 - k;
@@ -91,7 +103,11 @@ impl<'s, T: Eq + Hash> SequenceMatcher<'s, T> {
                     }
                 }
             }
-            j2len = newj2len;
+            for &idx in &prev_touched {
+                prev_len[idx] = 0;
+            }
+            std::mem::swap(&mut prev_len, &mut cur_len);
+            std::mem::swap(&mut prev_touched, &mut cur_touched);
         }
         // The junk-extension passes of CPython: with no junk every element is
         // "not junk", so these extend over equal neighbours exactly as it does

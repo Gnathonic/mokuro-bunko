@@ -1,0 +1,31 @@
+[package]
+name = "bunko-web"
+description = "bunko's PP-OCR page reader and line layout for the browser (wasm32): models run in JavaScript (onnxruntime-web)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bunko-layout = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+wasm-bindgen = "=0.2.130"  # must equal the wasm-bindgen CLI that generates the JS glue
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# bunko-layout only mints deterministic v5 uuids, but uuid refuses wasm32 without a randomness source
+uuid = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+flate2 = "1"
+# native reference for the browser build (examples/native_pages.rs)
+bunko-ocr = { workspace = true }
+anyhow = { workspace = true }
+sha2 = { workspace = true }

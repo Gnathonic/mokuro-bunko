@@ -24,131 +24,181 @@ const DIRS: [(isize, isize); 8] = [
     (1, 1),
 ];
 
-fn dir_of(dy: isize, dx: isize) -> usize {
-    DIRS.iter().position(|&d| d == (dy, dx)).unwrap_or(0)
-}
-
 /// Borders of the non-zero pixels of a `width × height` mask.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn find_contours(mask: &[bool], width: usize, height: usize) -> Vec<Contour> {
-    // Padded label image: 0 background, 1 unvisited foreground, ±nbd visited.
     let pw = width + 2;
     let ph = height + 2;
-    let mut f = vec![0i32; pw * ph];
+    let mut f = vec![0i8; pw * ph];
     for y in 0..height {
-        for x in 0..width {
-            if mask[y * width + x] {
-                f[(y + 1) * pw + x + 1] = 1;
+        let src = &mask[y * width..(y + 1) * width];
+        let dst = &mut f[(y + 1) * pw + 1..(y + 1) * pw + 1 + width];
+        for (d, &m) in dst.iter_mut().zip(src) {
+            if m {
+                *d = 1;
             }
         }
     }
-    let at = |y: isize, x: isize| (y as usize) * pw + x as usize;
+    find_contours_grid(&mut f, width, height)
+}
+
+/// Borders of pixels with `prob > thresh` in a row-major `width × height` probability
+/// map whose rows are `stride` elements apart (avoids allocating a separate `Vec<bool>`).
+pub(crate) fn find_contours_from_prob(
+    prob: &[f32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    thresh: f32,
+) -> Vec<Contour> {
+    let pw = width + 2;
+    let ph = height + 2;
+    let mut f = vec![0i8; pw * ph];
+    for y in 0..height {
+        let src = &prob[y * stride..y * stride + width];
+        let dst = &mut f[(y + 1) * pw + 1..(y + 1) * pw + 1 + width];
+        for (d, &v) in dst.iter_mut().zip(src) {
+            *d = i8::from(v > thresh);
+        }
+    }
+    find_contours_grid(&mut f, width, height)
+}
+
+/// Suzuki–Abe RETR_LIST over a padded `(width + 2) × (height + 2)` grid of `i8`
+/// states: `0` background, `1` unvisited foreground, `2` visited non-east-zero border,
+/// `-1` visited east-zero border. Since RETR_LIST never uses border IDs (only `== 0`,
+/// `== 1`, `>= 1`, `!= 0`), 4 states suffice and cut grid memory 4×.
+fn find_contours_grid(f: &mut [i8], width: usize, height: usize) -> Vec<Contour> {
+    let pw = width + 2;
+    let pw_i = pw as isize;
+    let offsets: [isize; 8] = [1, -pw_i + 1, -pw_i, -pw_i - 1, -1, pw_i - 1, pw_i, pw_i + 1];
     let mut contours: Vec<Contour> = Vec::new();
-    let mut nbd: i32 = 1;
-    for i in 1..(ph as isize - 1) {
-        for j in 1..(pw as isize - 1) {
-            let v = f[at(i, j)];
+    for i in 1..=height {
+        let row_base = i * pw;
+        let mut j = 1usize;
+        while j <= width {
+            // Fast-skip 8 background bytes at a time (90%+ of DBNet maps are 0).
+            while j + 8 <= width + 1 {
+                let idx = row_base + j;
+                let word = u64::from_ne_bytes([
+                    f[idx] as u8,
+                    f[idx + 1] as u8,
+                    f[idx + 2] as u8,
+                    f[idx + 3] as u8,
+                    f[idx + 4] as u8,
+                    f[idx + 5] as u8,
+                    f[idx + 6] as u8,
+                    f[idx + 7] as u8,
+                ]);
+                if word == 0 {
+                    j += 8;
+                } else {
+                    break;
+                }
+            }
+            if j > width {
+                break;
+            }
+            let idx = row_base + j;
+            let v = f[idx];
             if v == 0 {
+                j += 1;
                 continue;
             }
-            let (i2, j2) = if v == 1 && f[at(i, j - 1)] == 0 {
-                (i, j - 1) // outer border
-            } else if v >= 1 && f[at(i, j + 1)] == 0 {
-                (i, j + 1) // hole border
+            let d0 = if v == 1 && f[idx - 1] == 0 {
+                4usize // west background -> outer border
+            } else if v >= 1 && f[idx + 1] == 0 {
+                0usize // east background -> hole border
             } else {
+                j += 1;
                 continue;
             };
-            nbd += 1;
-            contours.push(trace(&mut f, pw, (i, j), (i2, j2), nbd));
+            contours.push(trace(f, pw, &offsets, (i as isize, j as isize), idx, d0));
+            j += 1;
         }
     }
     contours.reverse();
     contours
 }
 
-/// Steps 3.1–3.5 of Suzuki–Abe from start `(i, j)` with the background neighbour
-/// `(i2, j2)`; returns the simplified polygon in unpadded coordinates.
+/// Steps 3.1–3.5 of Suzuki–Abe from `start` with initial background direction `d0`;
+/// returns the CHAIN_APPROX_SIMPLE polygon in unpadded coordinates directly.
 fn trace(
-    f: &mut [i32],
-    pw: usize,
+    f: &mut [i8],
+    _pw: usize,
+    offsets: &[isize; 8],
     start: (isize, isize),
-    from: (isize, isize),
-    nbd: i32,
+    start_idx: usize,
+    d0: usize,
 ) -> Contour {
-    let at = |y: isize, x: isize| (y as usize) * pw + x as usize;
     let (i, j) = start;
-    // 3.1: clockwise from `from` for a non-zero neighbour.
-    let d0 = dir_of(from.0 - i, from.1 - j);
+    // 3.1: clockwise from `from` (direction `d0`) for a non-zero neighbour.
     let mut found = None;
     for k in 0..8 {
-        let d = (d0 + 8 - k) % 8;
-        let (dy, dx) = DIRS[d];
-        if f[at(i + dy, j + dx)] != 0 {
-            found = Some((i + dy, j + dx));
+        let d = (d0 + 8 - k) & 7;
+        let n_idx = (start_idx as isize + offsets[d]) as usize;
+        if f[n_idx] != 0 {
+            found = Some((n_idx, d));
             break;
         }
     }
-    let Some(p1) = found else {
-        f[at(i, j)] = -nbd;
+    let Some((p1_idx, d_to_p1)) = found else {
+        f[start_idx] = -1;
         return vec![[(j - 1) as i32, (i - 1) as i32]];
     };
-    let mut pts: Vec<(isize, isize)> = Vec::new();
-    let mut p2 = p1;
-    let mut p3 = (i, j);
+    let mut out: Contour = Vec::with_capacity(16);
+    out.push([(j - 1) as i32, (i - 1) as i32]);
+    let mut p3 = start;
+    let mut p3_idx = start_idx;
+    // Direction from p3 to p2 (initially p2 = p1, so direction from start to p1 is d_to_p1).
+    let mut dprev = d_to_p1;
+    let mut first_dir = 0usize;
+    let mut prev_dir = 0usize;
+    let mut step_count = 0usize;
     loop {
-        pts.push(p3);
         // 3.3: counter-clockwise from the element after p2.
-        let dprev = dir_of(p2.0 - p3.0, p2.1 - p3.1);
         let mut east_zero = false;
-        let mut p4 = p3;
+        let mut cur_dir = 0usize;
+        let mut p4_idx = p3_idx;
         for k in 1..=8 {
-            let d = (dprev + k) % 8;
-            let (dy, dx) = DIRS[d];
-            let q = (p3.0 + dy, p3.1 + dx);
-            if f[at(q.0, q.1)] != 0 {
-                p4 = q;
+            let d = (dprev + k) & 7;
+            let q_idx = (p3_idx as isize + offsets[d]) as usize;
+            if f[q_idx] != 0 {
+                cur_dir = d;
+                p4_idx = q_idx;
                 break;
             }
             if d == 0 {
                 east_zero = true;
             }
         }
+        // CHAIN_APPROX_SIMPLE on the fly: record vertices where chain direction changes.
+        if step_count == 0 {
+            first_dir = cur_dir;
+        } else if cur_dir != prev_dir {
+            out.push([(p3.1 - 1) as i32, (p3.0 - 1) as i32]);
+        }
+        prev_dir = cur_dir;
+        step_count += 1;
         // 3.4
-        let idx = at(p3.0, p3.1);
         if east_zero {
-            f[idx] = -nbd;
-        } else if f[idx] == 1 {
-            f[idx] = nbd;
+            f[p3_idx] = -1;
+        } else if f[p3_idx] == 1 {
+            f[p3_idx] = 2;
         }
         // 3.5
-        if p4 == (i, j) && p3 == p1 {
+        if p4_idx == start_idx && p3_idx == p1_idx {
+            // Check whether start (out[0]) is collinear with incoming last step & outgoing first step.
+            if step_count > 2 && prev_dir == first_dir && out.len() > 1 {
+                out.remove(0);
+            }
             break;
         }
-        p2 = p3;
-        p3 = p4;
-    }
-    simplify(&pts)
-}
-
-/// CHAIN_APPROX_SIMPLE: keep the vertices where the chain changes direction.
-fn simplify(pts: &[(isize, isize)]) -> Contour {
-    let n = pts.len();
-    let to_xy = |p: (isize, isize)| [(p.1 - 1) as i32, (p.0 - 1) as i32];
-    if n <= 2 {
-        return pts.iter().map(|&p| to_xy(p)).collect();
-    }
-    let mut out = Vec::new();
-    for k in 0..n {
-        let prev = pts[(k + n - 1) % n];
-        let cur = pts[k];
-        let next = pts[(k + 1) % n];
-        let d_in = (cur.0 - prev.0, cur.1 - prev.1);
-        let d_out = (next.0 - cur.0, next.1 - cur.1);
-        if d_in != d_out {
-            out.push(to_xy(cur));
-        }
-    }
-    if out.is_empty() {
-        out.push(to_xy(pts[0]));
+        let (dy, dx) = DIRS[cur_dir];
+        p3 = (p3.0 + dy, p3.1 + dx);
+        p3_idx = p4_idx;
+        // New p2 is old p3; direction from new p3 to new p2 is the reverse of cur_dir.
+        dprev = (cur_dir + 4) & 7;
     }
     out
 }

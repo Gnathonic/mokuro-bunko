@@ -16,6 +16,24 @@ pub fn run(ctx: &Ctx, cmd: ConfigCmd) -> CmdResult {
             print!("{}", config.to_yaml());
         }
         ConfigCmd::Set { key, value } => {
+            // A preset whose models this build cannot run (made without `gpl-models` or
+            // `nc-models`) is refused here; a lite build's processors decide for it.
+            if key == "ocr.preset"
+                && cfg!(feature = "ocr")
+                && let Some(p) = bunko_core::presets::preset(value.trim())
+            {
+                let offered = crate::license_classes();
+                if let Some(why) = p
+                    .layers
+                    .iter()
+                    .find_map(|l| bunko_core::presets::class_refusal(l, &offered))
+                {
+                    return Err(exit_with(format!(
+                        "Error: {} cannot be used: {why}, and this one was built without it",
+                        p.label
+                    )));
+                }
+            }
             let mut config = cfgfile::load_for_write(path)?;
             if let Err(e) = config.set_by_dotted_key(&key, &value) {
                 // `UnknownKey` already carries the whole sentence (`Unknown config
@@ -27,7 +45,16 @@ pub fn run(ctx: &Ctx, cmd: ConfigCmd) -> CmdResult {
                 return Err(exit_with(format!("Error: {msg}")));
             }
             cfgfile::save(&config, path)?;
-            println!("Set {key} = {value}");
+            match value.trim().parse::<u32>() {
+                // The former default reads as not set (every 0.8 beta wrote it).
+                Ok(v) if bunko_core::config::is_former_default(&key, v) => println!(
+                    "Set {key} = {value}: that is the former default, so automatic sizing \
+                     applies (the store sizes this budget to its disk). To pin it, set \
+                     another number, such as {}.",
+                    v + 1
+                ),
+                _ => println!("Set {key} = {value}"),
+            }
         }
         ConfigCmd::Path => {
             println!("Config file: {}", path.display());

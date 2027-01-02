@@ -14,9 +14,20 @@ const ALWAYS: &[(&str, &str)] = &[
     ("x-robots-tag", "noindex, nofollow"),
 ];
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn is_no_cache_path(path: &str) -> bool {
+    ends_with_ignore_ascii_case(path, ".mokuro")
+        || ends_with_ignore_ascii_case(path, ".mokuro.gz")
+        || ends_with_ignore_ascii_case(path, ".cbz")
+}
+
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let method = req.method().clone();
-    let path_lower = req.uri().path().to_ascii_lowercase();
+    let no_cache_path =
+        matches!(*req.method(), Method::GET | Method::HEAD) && is_no_cache_path(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     for (name, value) in ALWAYS {
@@ -28,23 +39,14 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         let media = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-            })
-            .unwrap_or_default();
-        let value = if media == "application/json" {
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            .unwrap_or("");
+        let value = if media.eq_ignore_ascii_case("application/json") {
             Some("no-store")
-        } else if media.starts_with("image/") {
+        } else if media.len() >= 6 && media.as_bytes()[..6].eq_ignore_ascii_case(b"image/") {
             Some("private, max-age=86400")
-        } else if (method == Method::GET || method == Method::HEAD)
-            && (path_lower.ends_with(".mokuro")
-                || path_lower.ends_with(".mokuro.gz")
-                || path_lower.ends_with(".cbz"))
-        {
+        } else if no_cache_path {
             Some("no-cache")
         } else {
             None
@@ -81,11 +83,12 @@ pub async fn request_log(req: Request, next: Next) -> Response {
     resp
 }
 
-/// Refuse request paths whose percent-decoded form has a `..` segment, a NUL byte or
-/// invalid UTF-8 (400). Authorisation and WebDAV then always see the same normalised
-/// path; no client sends such paths legitimately.
+/// Refuse request paths whose percent-decoded form has a `..` segment, a NUL byte,
+/// invalid UTF-8 or, on Windows, a `\` (400, [`bunko_dav::is_clean_path`]), and give a path
+/// below the reader root its one form ([`bunko_dav::one_form`]). Authorisation, WebDAV and all
+/// between them then see the same path for the same file, however a client writes it.
 ///
-/// The same rule covers the `Destination` of a MOVE/COPY: it names a second path the
+/// The same covers the `Destination` of a MOVE/COPY: it names a second path the
 /// request writes to (a `..` there let `COPY x` with `Destination: d/../x` resolve onto
 /// its own source and delete it).
 pub async fn path_guard(req: Request, next: Next) -> Response {
@@ -93,7 +96,9 @@ pub async fn path_guard(req: Request, next: Next) -> Response {
         .headers()
         .get("destination")
         .is_none_or(|v| v.to_str().is_ok_and(destination_is_clean));
-    if !path_is_clean(req.uri().path()) || !dest_ok {
+    let clean = path_is_clean(req.uri().path()) && dest_ok;
+    let (mut parts, body) = req.into_parts();
+    if !clean || !bunko_dav::one_form(&mut parts) {
         let mut resp = Response::new(axum::body::Body::from("Bad Request: invalid path"));
         *resp.status_mut() = http::StatusCode::BAD_REQUEST;
         resp.headers_mut().insert(
@@ -102,24 +107,18 @@ pub async fn path_guard(req: Request, next: Next) -> Response {
         );
         return resp;
     }
-    next.run(req).await
+    next.run(Request::from_parts(parts, body)).await
 }
 
-/// [`path_is_clean`] for a `Destination` header value: an absolute URL or a path; the
-/// path part (before any query or fragment) must be clean.
+/// [`path_is_clean`] for the path of a `Destination` header value.
 pub fn destination_is_clean(raw: &str) -> bool {
-    let path = match raw.find("://") {
-        Some(i) => raw[i + 3..].find('/').map_or("/", |j| &raw[i + 3 + j..]),
-        None => raw,
-    };
-    path_is_clean(path.split(['?', '#']).next().unwrap_or(""))
+    bunko_dav::destination_path(raw).is_some()
 }
 
 pub fn path_is_clean(raw: &str) -> bool {
-    let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8() else {
-        return false;
-    };
-    !decoded.contains('\0') && !decoded.split(['/', '\\']).any(|seg| seg == "..")
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .is_ok_and(|decoded| bunko_dav::is_clean_path(&decoded))
 }
 
 #[cfg(test)]
@@ -136,6 +135,14 @@ mod tests {
         assert!(!path_is_clean("/mokuro-reader/x/..%5cVol.cbz"));
         assert!(!path_is_clean("/a%00b"));
         assert!(!path_is_clean("/a%ff"));
+        // Windows separates folders at a `\` too; elsewhere it is part of a name.
+        for path in [
+            "/mokuro-reader/S/.%5C/series.json",
+            "/mokuro-reader/S/.\\/series.json",
+            "/mokuro-reader/S/a%5cb.cbz",
+        ] {
+            assert_eq!(path_is_clean(path), !cfg!(windows), "{path}");
+        }
     }
 
     /// Regression (review finding): MOVE/COPY destinations with `..` reached WebDAV.
@@ -156,6 +163,88 @@ mod tests {
         ));
         assert!(!destination_is_clean("/mokuro-reader/A/x%00.cbz"));
         assert!(!destination_is_clean("/mokuro-reader/A/x%ff.cbz"));
+    }
+
+    /// The path and the `Destination` as everything behind the guard sees them, or its refusal.
+    async fn seen(path: &str, destination: &str) -> Result<(String, String), http::StatusCode> {
+        use tower::ServiceExt;
+        let behind = |req: super::Request| async move {
+            format!(
+                "{}\n{}",
+                req.uri(),
+                req.headers()["destination"].to_str().unwrap()
+            )
+        };
+        let app = axum::Router::new()
+            .fallback(behind)
+            .layer(axum::middleware::from_fn(super::path_guard));
+        let req = http::Request::builder()
+            .uri(path)
+            .header("destination", destination)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let (path, destination) = body.split_once('\n').ok_or(status)?;
+        Ok((path.to_string(), destination.to_string()))
+    }
+
+    /// Everything decides by, and acts on, one form of a library path: the request's own and the
+    /// one in its `Destination`.
+    #[tokio::test]
+    async fn a_library_path_has_one_form() {
+        let file = "/mokuro-reader/S%20%232/100%25%3F.cbz";
+        let folder = "/mokuro-reader/S/";
+        for (sent, form) in [
+            ("//mokuro-reader/S%20%232/100%25%3F.cbz", file),
+            ("///mokuro-reader/S%20%232/100%25%3F.cbz", file),
+            ("/./mokuro-reader/S%20%232/100%25%3F.cbz", file),
+            ("/%2F%6Dokuro-reader/S%20%232/100%25%3F.cbz", file),
+            ("/mokuro-reader//S%20%232/100%25%3F.cbz", file),
+            ("/mokuro-reader/%2FS%20%232/100%25%3F.cbz", file),
+            ("/mokuro-reader/./S%20%232/100%25%3F.cbz", file),
+            ("/mokuro-reader/%2E/S%20%232/100%25%3F.cbz", file),
+            ("/mokuro-reader/S%20%232//./100%25%3F.cbz", file),
+            // A folder's closing slash stays, and is one.
+            ("/mokuro-reader/S//", folder),
+            ("/mokuro-reader/S/.", folder),
+            ("/mokuro-reader/S/./", folder),
+            ("//mokuro-reader/S/%2E", folder),
+            ("/mokuro-reader//", "/mokuro-reader/"),
+            ("/mokuro-reader/.", "/mokuro-reader/"),
+            ("//mokuro-reader/%2E/", "/mokuro-reader/"),
+            ("//mokuro-reader", "/mokuro-reader"),
+            ("/mokuro-reader//goals.json", "/mokuro-reader/goals.json"),
+        ] {
+            let got = seen(sent, sent).await;
+            assert_eq!(got, Ok((form.into(), form.into())), "{sent}");
+            let whole = |path: &str| format!("http://library.example.com:8080{path}?x=//a/./b");
+            let got = seen(&whole(sent), &whole(sent)).await;
+            assert_eq!(got, Ok((whole(form), whole(form))), "{sent}");
+        }
+        // One that has the form, and a path of something else, is handed on as it was sent.
+        for path in [
+            file,
+            folder,
+            "/mokuro-reader",
+            "/mokuro-reader/",
+            "/mokuro-reader/S%2fa+b(1).cbz",
+            "/mokuro-reader/.hidden/a..b.cbz",
+            "/",
+            "//",
+            "/catalog//x/./y",
+            "/Mokuro-Reader//S",
+            "/mokuro-readers//S",
+        ] {
+            assert_eq!(seen(path, path).await, Ok((path.into(), path.into())));
+        }
+        // One that is too long in that form is refused.
+        let long = format!("/mokuro-reader//{}", "(".repeat(40_000));
+        assert_eq!(seen(&long, "/x").await, Err(http::StatusCode::BAD_REQUEST));
     }
 }
 
