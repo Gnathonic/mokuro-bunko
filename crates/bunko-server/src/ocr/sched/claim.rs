@@ -844,9 +844,13 @@ impl Scheduler {
     /// `storage-outbox-full` (its outbox over `outbox_hold_mb`), `storage-disk-low`
     /// (its disk under the free-space floor), `storage-not-writable` (the library did
     /// not take this Bunko's marker) or `storage-offline` (its markers could not be read).
-    /// None on a local library.
+    /// On a local library only `storage-disk-low`: no result can be saved while the disk
+    /// of the storage folder is full.
     pub fn storage_hold(&self) -> Option<&'static str> {
         use bunko_store::{Blocked, Health};
+        if self.disk_full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some("storage-disk-low");
+        }
         let store = bunko_store::store_for(&self.library())?;
         if !store.caps().remote {
             return None;

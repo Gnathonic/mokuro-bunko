@@ -15,6 +15,7 @@ pub mod davhooks;
 #[cfg(test)]
 mod destination_tests;
 pub mod fs_browse;
+pub mod full_disk;
 pub mod glue;
 pub mod http;
 pub mod library;

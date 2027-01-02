@@ -24,8 +24,11 @@ pub fn run(ctx: &Ctx, mut args: ServeArgs) -> CmdResult {
     }
     args.verbose = ctx.verbose;
     if ctx.verbose {
-        println!("Verbose mode enabled");
-        println!("Storage path: {}", config.storage.base_path.display());
+        crate::out::say("Verbose mode enabled");
+        crate::out::say(format_args!(
+            "Storage path: {}",
+            config.storage.base_path.display()
+        ));
     }
     crate::serve::run(args, config, ctx.config_path.clone()).map_err(Fail::from)
 }

@@ -55,10 +55,17 @@ fn library_policy(opts: &ServeOptions) -> bunko_library::DebouncePolicy {
 
 /// 0.5.2 `_validate_startup_environment`: directories exist and are writable; TLS
 /// material is present and valid. The message is printed as
-/// `Startup validation failed: <msg>` and the process exits 2.
-// unmounted: the std calls here touch only the TLS certificate and key paths (config).
-#[allow(clippy::disallowed_methods)]
-pub fn validate_startup(config: &Config) -> Result<(), String> {
+/// `Startup validation failed: <msg>` and the process exits 2. `Some`: a warning for the
+/// log (which may not be up yet), when the start goes on without room on the disk.
+pub fn validate_startup(config: &Config) -> Result<Option<String>, String> {
+    validate_startup_by(config, &bunko_core::storage::probe_room)
+}
+
+/// [`validate_startup`] by the write test `probe`.
+fn validate_startup_by(
+    config: &Config,
+    probe: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<Option<String>, String> {
     let layout = config.storage.layout();
     layout.ensure_directories().map_err(|e| {
         format!(
@@ -66,17 +73,34 @@ pub fn validate_startup(config: &Config) -> Result<(), String> {
             layout.base.display()
         )
     })?;
-    StorageLayout::assert_writable_dir(&layout.base, "storage.base_path")?;
+    let mut full = Vec::new();
+    let mut writable = |path: &Path, label: &str| -> Result<(), String> {
+        if !StorageLayout::assert_writable_dir(path, label, probe)? {
+            full.push(format!("{} ({label})", path.display()));
+        }
+        Ok(())
+    };
+    writable(&layout.base, "storage.base_path")?;
     // A cloud library's root is a mount point, never a folder on this disk.
     if !layout.cloud_library() {
-        StorageLayout::assert_writable_dir(&layout.library(), "storage.library_path")?;
+        writable(&layout.library(), "storage.library_path")?;
     }
-    StorageLayout::assert_writable_dir(&layout.inbox(), "storage.inbox_path")?;
-    StorageLayout::assert_writable_dir(&layout.users(), "storage.users_path")?;
-    if !config.ssl.enabled {
-        return Ok(());
+    writable(&layout.inbox(), "storage.inbox_path")?;
+    writable(&layout.users(), "storage.users_path")?;
+    if config.ssl.enabled {
+        validate_tls(&config.ssl, &mut writable)?;
     }
-    if config.ssl.auto_cert {
+    Ok((!full.is_empty())
+        .then(|| crate::full_disk::words::LOG_START.replace("{folders}", &full.join(", "))))
+}
+
+// unmounted: the std calls here touch only the TLS certificate and key paths (config).
+#[allow(clippy::disallowed_methods)]
+fn validate_tls(
+    ssl: &bunko_core::config::SslConfig,
+    writable: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    if ssl.auto_cert {
         let (cert, key) = crate::tls::default_cert_paths();
         for (p, label) in [
             (&cert, "ssl auto-cert directory"),
@@ -84,13 +108,13 @@ pub fn validate_startup(config: &Config) -> Result<(), String> {
         ] {
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
-                StorageLayout::assert_writable_dir(parent, label)?;
+                writable(parent, label)?;
             }
         }
         return Ok(());
     }
-    let cert = bunko_core::storage::expand_user(Path::new(&config.ssl.cert_file));
-    let key = bunko_core::storage::expand_user(Path::new(&config.ssl.key_file));
+    let cert = bunko_core::storage::expand_user(Path::new(&ssl.cert_file));
+    let key = bunko_core::storage::expand_user(Path::new(&ssl.key_file));
     if !cert.is_file() {
         return Err(format!(
             "SSL certificate file not found: {}",
@@ -281,7 +305,20 @@ impl Services {
                     (crate::library::mount_local(&layout.library()), None, layout)
                 }
             };
-        let db = Arc::new(Database::open_with(layout.database(), &db_options)?);
+        let db = Database::open_with(layout.database(), &db_options).map_err(|e| {
+            // Where not even an empty file can be made, SQLite only says "unable to open".
+            let no_room = || {
+                bunko_core::storage::probe_room(&layout.base)
+                    .is_err_and(|e| bunko_remote::disk::no_space(&e))
+            };
+            if e.is_disk_full() || no_room() {
+                let disk = crate::full_disk::FullDisk::new(layout.base.clone());
+                anyhow::anyhow!("{} ({e})", disk.no_start())
+            } else {
+                e.into()
+            }
+        })?;
+        let db = Arc::new(db);
         // The first 0.8 start of a 0.7 library (its series folders not adopted yet): the
         // volume files released readers read otherwise than rule 2, and those spelled
         // unlike their archive, are logged once (doctor lists them any time). A cloud
@@ -319,6 +356,7 @@ impl Services {
             layout.library(),
         ));
         let core = Core::with_layout(config, config_path, backend, layout.clone());
+        core.full_disk.look();
         // The desktop app's pages (`admin.in_app`): no network port while readers are not
         // served or no admin account with a password exists; without readers the app's
         // owner is the admin, so no setup is owed (crate::accounts::local).
@@ -681,7 +719,7 @@ async fn auth_gate(
 }
 
 /// `/mokuro-reader` and everything under it (percent-decoded).
-fn is_reader_path(path: &str) -> bool {
+pub(crate) fn is_reader_path(path: &str) -> bool {
     path.strip_prefix('/')
         .and_then(|p| p.strip_prefix(auth::paths::READER_ROOT))
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -825,6 +863,11 @@ pub fn build_router_with(
     ))
     // Outside the `/` gate (the home page) and every module's pages.
     .layer(axum::middleware::from_fn(base_href::inject))
+    // Inside CORS: a reader on another site reads the answer too.
+    .layer(axum::middleware::from_fn_with_state(
+        core.clone(),
+        crate::full_disk::middleware,
+    ))
     .layer(axum::middleware::from_fn_with_state(
         core.clone(),
         cors::cors,
@@ -934,6 +977,7 @@ pub async fn serve_router_with(
         }
         services.updates.start(stop.clone());
         services.analytics.start(stop.clone());
+        tokio::spawn(crate::full_disk::watch(services.core.clone(), stop.clone()));
         start_library_services(services, stop.clone())
     };
     let gauges = Some(services.analytics.gauges().clone());
@@ -1551,6 +1595,10 @@ pub fn app_pages(
     }
     r.layer(axum::middleware::from_fn(base_href::inject))
         .layer(axum::middleware::from_fn(base_href::mark_in_app))
+        .layer(axum::middleware::from_fn_with_state(
+            core.clone(),
+            crate::full_disk::middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(core, app_pages_gate))
         .layer(axum::middleware::from_fn(headers::security_headers))
 }
@@ -1766,6 +1814,45 @@ pub fn not_found_json() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A full disk does not stop the start; it is said once, whatever the number of
+    /// folders. A folder that is not writable stops it, on a full disk too.
+    #[test]
+    fn a_full_disk_passes_the_startup_check_and_is_said_once() {
+        use std::io::ErrorKind as K;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.base_path = dir.path().join("storage");
+        let users = config.storage.layout().users();
+        let start = |users_fail: K, rest: Option<K>| {
+            validate_startup_by(&config, &|p| {
+                let e = if p == users { Some(users_fail) } else { rest };
+                e.map_or(Ok(()), |k| Err(k.into()))
+            })
+        };
+        assert_eq!(validate_startup(&config), Ok(None));
+        for full in [K::StorageFull, K::QuotaExceeded] {
+            let said = start(full, Some(full)).unwrap().unwrap();
+            assert_eq!(said.lines().count(), 1, "{said}");
+            assert!(said.starts_with("The disk is full"), "{said}");
+            let base = config.storage.base_path.display().to_string();
+            assert!(
+                said.contains(&format!("{base} (storage.base_path)")),
+                "{said}"
+            );
+            // Only the folder without room is named.
+            let said = start(full, None).unwrap().unwrap();
+            assert!(said.contains("(storage.users_path)"), "{said}");
+            assert!(!said.contains("(storage.base_path)"), "{said}");
+        }
+        assert_eq!(
+            start(K::PermissionDenied, Some(K::StorageFull)),
+            Err(format!(
+                "Directory is not writable (storage.users_path): {}",
+                users.display()
+            ))
+        );
+    }
 
     #[test]
     fn the_password_cost_is_the_production_one_unless_a_test_lowers_it() {

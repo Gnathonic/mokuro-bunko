@@ -42,6 +42,8 @@ pub struct CoreInner {
     pub app_interface: std::sync::atomic::AtomicBool,
     /// Where a server started with its network port closed waits for it.
     pub network: NetworkGate,
+    /// Whether the disk that holds the storage folder is full.
+    pub full_disk: crate::full_disk::FullDisk,
 }
 
 /// The network port of a server started with it closed (`admin.in_app`): the server
@@ -109,6 +111,7 @@ impl Core {
         Core(Arc::new(CoreInner {
             config,
             config_path,
+            full_disk: crate::full_disk::FullDisk::new(layout.base.clone()),
             layout,
             proxies: RwLock::new(proxies),
             backend,

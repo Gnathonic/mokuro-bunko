@@ -128,7 +128,11 @@ pub const SERVE_START: Duration = Duration::from_secs(30);
 /// outgoing connection's source port): the server then exits with "Address already in
 /// use". Fails at once, with the log, when the server exits.
 pub fn serve(cmd: std::process::Command, log: PathBuf) -> (Running, u16) {
-    let mut server = Running::spawn(cmd, log);
+    wait_until_it_serves(Running::spawn(cmd, log))
+}
+
+/// [`serve`] for a process that is started already; its port is in [`Running::log`].
+pub fn wait_until_it_serves(mut server: Running) -> (Running, u16) {
     let end = Instant::now() + SERVE_START;
     let mut port = None;
     loop {

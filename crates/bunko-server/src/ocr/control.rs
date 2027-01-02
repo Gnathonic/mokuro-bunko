@@ -353,7 +353,7 @@ impl OcrControl {
             generator(),
         ));
         up.configure(&settings.upgrade, &settings.rows);
-        let sched = Scheduler::new(
+        let mut sched = Scheduler::new(
             SchedDeps {
                 layout: layout.clone(),
                 db: deps.db.clone(),
@@ -367,6 +367,7 @@ impl OcrControl {
             },
             settings,
         );
+        sched.disk_full = deps.core.full_disk.full.clone();
         OcrControl(Arc::new(Inner {
             core: deps.core,
             db: deps.db,
