@@ -793,7 +793,10 @@ fn a_reader_goes_back_to_an_earlier_version() {
         let mut t = T::new(fake, &[("S/v.cbz", b"zip")]);
         t.adopted();
         t.server.recompile.store(recompile, Ordering::Release);
-        let offset = |t: &T| t.server.facts.lock()["S"]["spine_offset"].clone();
+        let offset = |t: &T| {
+            let facts = t.server.facts.lock();
+            facts.get("S").map_or(Value::Null, |f| f["spine_offset"].clone())
+        };
         for (i, want) in [3, 0, 3, 0, 0].into_iter().enumerate() {
             let body = series(
                 "2026-04-01T00:00:00.000Z",
@@ -801,8 +804,12 @@ fn a_reader_goes_back_to_an_earlier_version() {
             );
             t.fake.reader_put(&format!("{FOLDER}/S/series.json"), &body);
             t.sync_feed();
+            // Read and answered in the background.
+            wait_until(
+                &format!("offset {want} (recompile {recompile}, write {i})"),
+                || offset(&t) == want,
+            );
             t.idle();
-            assert_eq!(offset(&t), want, "recompile {recompile}, write {i}");
             assert_eq!(t.remote_json("S/series.json")["spine_offset"], want);
         }
         let calls = t.server.calls().len();
