@@ -44,6 +44,8 @@ try {
     await page.route('**/*', async (route) => {
         const path = new URL(route.request().url()).pathname;
         if (held && path === held.path) await held.until;
+        // As over a slow connection: whatever a person can click before it is there is a fault.
+        if (path === '/setup/setup.js') await new Promise((done) => setTimeout(done, 300));
         if (optionsFailure && path === '/setup/api/options') return route.fulfill(optionsFailure);
         if (offline && path === '/queue/api/status') return route.fulfill({ status: 503, json: {} });
         if (path.endsWith('/autostart') && route.request().method() !== 'GET') {

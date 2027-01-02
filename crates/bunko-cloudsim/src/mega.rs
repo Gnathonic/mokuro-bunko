@@ -52,11 +52,13 @@ pub fn knob(m: &MegaHandle, k: &str, v: &Value) -> Result<(), String> {
         "fail_command" => {
             let cmd = v["command"]
                 .as_str()
-                .ok_or("fail_command takes {command, code}")?;
+                .ok_or("fail_command takes {command, code, times?}")?;
             let code = v["code"]
                 .as_i64()
-                .ok_or("fail_command takes {command, code}")?;
-            m.fail_command(cmd, code);
+                .ok_or("fail_command takes {command, code, times?}")?;
+            for _ in 0..v["times"].as_u64().unwrap_or(1) {
+                m.fail_command(cmd, code);
+            }
         }
         _ => return Err(format!("no MEGA knob {k:?}")),
     }

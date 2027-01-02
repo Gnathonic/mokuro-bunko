@@ -1346,6 +1346,11 @@ impl MockMega {
             .push_back(code);
     }
 
+    /// No command fails any more.
+    pub fn lift_commands(&self) {
+        self.lock().faults.command.clear();
+    }
+
     /// Every `sn` issued so far becomes stale (`sc` answers `-6`).
     pub fn lose_cursor(&self) {
         let mut st = self.lock();

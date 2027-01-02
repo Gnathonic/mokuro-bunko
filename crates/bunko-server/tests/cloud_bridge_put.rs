@@ -1690,6 +1690,12 @@ async fn a_series_uploaded_again_is_still_its_makers() {
     })
     .await;
     assert_eq!(put("bob").await, 403);
+    // The text of the first upload can still be on its way in; a PUT does not wait for it (423).
+    let locks = server.services.dav.write_locks();
+    eventually("the text is in", Duration::from_secs(30), || {
+        locks.held_count() == 0
+    })
+    .await;
     assert_eq!(put("alice").await, 201);
     assert_eq!(owner().as_deref(), Some("alice"));
     server.stop().await;
