@@ -110,11 +110,13 @@ async fn stats(State(d): State<AccountsDeps>) -> Response {
     )
 }
 
-/// `GET /api/health`: always 200; `status` is `degraded` when a probe failed.
+/// `GET /api/health`: always 200; `status` is `degraded` when a probe failed or
+/// the server's disk is full (then with `disk_full`).
 async fn health(State(d): State<AccountsDeps>) -> Response {
     let uptime = d.core.started_at.elapsed().as_secs();
     let body = blocking(move || {
-        let mut healthy = true;
+        let disk_full = d.core.full_disk.is_full();
+        let mut healthy = !disk_full;
         let (db_status, total_users) = match d.db.count_users(None) {
             Ok(n) => ("ok", json!(n)),
             Err(e) => {
@@ -152,7 +154,7 @@ async fn health(State(d): State<AccountsDeps>) -> Response {
                 .map_or(Value::Null, Value::from);
             m.insert("pending".into(), pending);
         }
-        json!({
+        let mut body = json!({
             "status": if healthy { "ok" } else { "degraded" },
             "uptime_seconds": uptime,
             "db_status": db_status,
@@ -160,7 +162,11 @@ async fn health(State(d): State<AccountsDeps>) -> Response {
             "total_users": total_users,
             "total_volumes": total_volumes,
             "ocr": ocr,
-        })
+        });
+        if disk_full {
+            body["disk_full"] = json!(true);
+        }
+        body
     })
     .await;
     match body {

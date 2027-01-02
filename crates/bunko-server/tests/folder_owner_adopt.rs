@@ -147,20 +147,31 @@ fn a_database_tracking_nothing_is_adopted_at_once() {
     assert_eq!(adopt_series_folder_owners(&db, dir.path()), None);
 }
 
-/// Only what is there counts (F3, OWN-7): a row whose archive is gone vouches for
-/// nothing, and a folder holding what adoption cannot see into gets no owner.
+/// A row whose archive is not listed gives no folder away, but the volume can come back: it
+/// counts against another uploader, in any spelling of the series, and against everybody
+/// when nobody is known to have uploaded it. So does what adoption cannot see into (OWN-7).
 #[test]
-fn only_listed_volumes_count_and_hidden_ones_count_against() {
+fn only_listed_volumes_count_and_the_others_count_against() {
     let lib = Lib::new();
     // Every archive removed outside WebDAV: an empty folder, no owner.
     std::fs::create_dir_all(lib.root.join("Gone")).unwrap();
     lib.db
         .record_volume_upload("Gone/Vol 1.cbz", "alice")
         .unwrap();
-    // A stale row of another account does not make a folder mixed.
+    // Not listed, and hers like the others.
     lib.upload("Solo/Vol 1.cbz", "alice");
     lib.db
-        .record_volume_upload("Solo/Vol 9.cbz", "bob")
+        .record_volume_upload("Solo/Vol 9.cbz", "Alice")
+        .unwrap();
+    // Not listed, and another account's or nobody's.
+    for folder in ["Shared", "Spelled", "Copied"] {
+        lib.upload(&format!("{folder}/Vol 1.cbz"), "alice");
+    }
+    for rel in ["Shared/Vol 9.cbz", "SPELLED/Vol 9.cbz"] {
+        lib.db.record_volume_upload(rel, "bob").unwrap();
+    }
+    lib.db
+        .remember_volume_uuid("Copied/Vol 9.cbz", "id-9")
         .unwrap();
     // A hidden folder or archive is not seen into: it counts as untracked.
     lib.upload("Hidden/Vol 1.cbz", "alice");
@@ -175,14 +186,41 @@ fn only_listed_volumes_count_and_hidden_ones_count_against() {
         lib.adopt(),
         Some(FolderAdoption {
             owned: 2,
-            unowned: 3
+            unowned: 6
         })
     );
     assert_eq!(lib.owner("Solo").as_deref(), Some("alice"));
     assert_eq!(lib.owner("Staging").as_deref(), Some("alice"));
-    for folder in ["Gone", "Hidden", "Dotted"] {
+    for folder in ["Gone", "Shared", "Spelled", "Copied", "Hidden", "Dotted"] {
         assert_eq!(lib.owner(folder), None, "{folder}");
     }
+}
+
+/// The id of a volume says nothing of its uploader: one that is not listed counts for whoever
+/// uploaded it, also when a listed volume has its id, and in each spelling of its name. A name
+/// of which only the id is left, and whose volume is listed under another, does not count.
+#[test]
+fn the_id_of_a_volume_gives_no_series_away() {
+    let lib = Lib::new();
+    for folder in ["Shared", "Twice", "Renamed"] {
+        lib.upload(&format!("{folder}/Vol 1.cbz"), "bob");
+    }
+    let row = |rel: &str, user: &str| lib.db.record_volume_upload(rel, user).unwrap();
+    row("Shared/Vol 9.cbz", "alice");
+    row("Twice/VOL 9.cbz", "bob");
+    row("Twice/Vol 9.cbz", "alice");
+    for (rel, id) in [
+        ("Shared/Vol 1.cbz", "id-1"),
+        ("Shared/Vol 9.cbz", "id-1"),
+        ("Renamed/Vol 1.cbz", "id-2"),
+        ("Renamed/Vol 01.cbz", "id-2"),
+    ] {
+        lib.db.remember_volume_uuid(rel, id).unwrap();
+    }
+    lib.adopt().unwrap();
+    assert_eq!(lib.owner("Shared"), None);
+    assert_eq!(lib.owner("Twice"), None);
+    assert_eq!(lib.owner("Renamed").as_deref(), Some("bob"));
 }
 
 /// A name that is not UTF-8 is not seen into either (OWN-7).

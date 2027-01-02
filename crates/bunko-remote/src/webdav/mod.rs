@@ -1405,7 +1405,12 @@ impl WebDavBackend {
             });
         }
         let status = self.checked(resp, pid).await?.status();
-        self.all_gone(status, pid).await
+        self.all_gone(status, pid).await?;
+        match status {
+            // It said that something stayed behind, and shows nothing now: that is no yes.
+            StatusCode::MULTI_STATUS => Err(BErr::NotFound),
+            _ => Ok(()),
+        }
     }
 
     /// Does the server show a folder at `pid`? An error only when it says more than the
@@ -2282,7 +2287,7 @@ impl Backend for WebDavBackend {
         self.delete(pid, false, if_cver).await
     }
 
-    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+    async fn trash_folder(&self, pid: &str, _archives: &[Pid]) -> Result<(), BErr> {
         self.delete(pid, true, None).await
     }
 

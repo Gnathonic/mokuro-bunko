@@ -48,10 +48,11 @@ pub use analytics::{
 pub use bunko_core::reader_tree::Caller;
 pub use cache::{CacheConfig, PropfindCache};
 pub use hooks::{AuditEvent, DavHooks, HookGuard, NoHooks, PutFollowUp};
-pub use path_case::{LibraryPathCanonicalizer, PathCase, fold_name};
+pub use path_case::{LibraryPathCanonicalizer, PathCase, fold_name, one_form};
 pub use paths::{destination_path, is_clean_path};
 pub use personal::{EDITS_DIR, MAX_LAYER_BYTES, PersonalOverlays};
 pub use resource::strong_file_etag;
+pub use sidecars::left_versions;
 pub use upload::{DamageMemory, DigestAlgo, parse_content_digest};
 pub use write_locks::{AccountWriteGuard, AccountWriteLocks, PathWriteLocks, WriteLockGuard};
 
@@ -100,7 +101,7 @@ pub struct Refusal {
 /// a folder and reads the database).
 pub type OwnershipRecheck = Arc<dyn Fn() -> Result<(), Refusal> + Send + Sync>;
 
-/// A response extension the server's auth layer puts on a refusal it answered itself:
+/// A response extension the server puts on a refusal it answered itself (403, 507):
 /// the `detail` its PUT verdict carries ([`put_refusal_verdict`]) in place of the
 /// generic one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,9 +123,9 @@ pub struct DavContext {
     /// lands in between makes the path that archive's shared primary.
     pub personal_only: bool,
     /// Auth admitted this write by a series owner rule (0.8), decided from a folder
-    /// listing and the database: asked again just before the write lands (a PUT's
-    /// publish, a DELETE's removal), so an archive that arrived meanwhile and governs
-    /// the path now refuses it.
+    /// listing and the database: asked again under its write locks, just before the write
+    /// lands (a PUT's publish, a DELETE's removal), so an archive that arrived meanwhile
+    /// and governs the path now refuses it.
     pub ownership_recheck: Option<OwnershipRecheck>,
     /// `MOKURO_NGINX_ACCEL=1`: answer library GET/HEAD with `X-Accel-Redirect` (§8.10).
     pub nginx_accel: bool,
@@ -336,7 +337,7 @@ pub fn put_gives_verdict(path: &str) -> bool {
 /// a body limit, ...) into the JSON verdict a reader expects (spec §9; in 0.5.2 the upload
 /// middleware wrapped the auth layer). Other headers (`WWW-Authenticate`) are kept. A
 /// response for a path without a verdict, or a success, is returned unchanged; a `.cbz`
-/// PUT always gets `X-Mokuro-Put: verified`. A 403 carrying a [`RefusalDetail`] says
+/// PUT always gets `X-Mokuro-Put: verified`. A 403 or 507 carrying a [`RefusalDetail`] says
 /// why in its verdict's `detail`.
 pub fn put_refusal_verdict(path: &str, resp: Response<Body>) -> Response<Body> {
     methods::put::refusal_verdict(path, resp)

@@ -22,9 +22,15 @@ async function updateNav() {
     }
 }
 
+let signedOut = false; // then the page does not sign in by itself
+
+// Stays here, unlike on the other pages: leaving would cut off a sign-in sent since.
 async function logout() {
+    form.reset(); // or the next person here only has to press Sign In
+    signedOut = true;
     await window.mokuroAuth.signOut();
-    window.location.href = './';
+    headerNav.querySelector('button')?.remove(); // also when the server is away
+    updateNav();
 }
 
 updateNav();
@@ -51,7 +57,7 @@ function safeNext() {
     try {
         const r = await fetch('login/api/local', { cache: 'no-store' });
         const d = r.ok ? await r.json() : {};
-        if (!d.username) return;
+        if (!d.username || signedOut) return;
         await window.mokuroAuth.signIn(d.username, '');
         window.location.replace(safeNext());
     } catch (_) { /* the form, then */ }

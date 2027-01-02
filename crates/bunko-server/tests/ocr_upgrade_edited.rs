@@ -21,7 +21,7 @@ use bunko_core::{Config, Role};
 use bunko_db::{AuditDetails, NewAuditEvent, OcrSidecar, UserStatus};
 use bunko_server::app::{ServeOptions, Services, assemble};
 use bunko_server::ocr::collect::{CollectRequest, Outcome};
-use bunko_server::ocr::types::{FileFacts, Job, stamp_of};
+use bunko_server::ocr::types::{FileFacts, Job, PathLocks, stamp_of};
 use bunko_server::ocr::upgrade::{Upgrade, Verdict};
 use http::{Request, StatusCode};
 use serde_json::Value;
@@ -243,6 +243,12 @@ impl Env {
 
     /// An upgrade job's result, handed to the collector with the archive as it is now.
     fn collect_upgrade(&self, rel: &str) -> Outcome {
+        let locks = self.services.dav.write_locks().clone();
+        self.collect(rel, Some(self.up().clone()), Arc::new(DavLocks(locks)))
+    }
+
+    /// The result of an upgrade job of `upgrade`, or of a first OCR.
+    fn collect(&self, rel: &str, upgrade: Option<Arc<Upgrade>>, locks: PathLocks) -> Outcome {
         let layout = self.services.core.layout.clone();
         let spool = self.storage.join(".processing/s-1/c-1");
         std::fs::create_dir_all(&spool).unwrap();
@@ -252,9 +258,12 @@ impl Env {
         let row = rows.iter().find(|r| r.primary).unwrap().clone();
         let stamp = stamp_of(&self.lib(rel));
         assert!(stamp.is_some());
-        let locks = self.services.dav.write_locks().clone();
+        let job = match upgrade {
+            Some(_) => Job::upgrade(rel, &row.id),
+            None => Job::new(rel, &row.id),
+        };
         bunko_server::ocr::collect::run(CollectRequest {
-            job: Job::upgrade(rel, &row.id),
+            job,
             rows,
             row,
             library: layout.library(),
@@ -270,11 +279,11 @@ impl Env {
             generator: "mokuro-bunko test".into(),
             db: Some(self.services.db.clone()),
             facts: Arc::new(FileFacts),
-            locks: Arc::new(DavLocks(locks)),
+            locks,
             sid: "s-1".into(),
             claim: "c-1".into(),
             congestion: None,
-            upgrade: Some(self.up().clone()),
+            upgrade,
         })
         .outcome
     }
@@ -976,10 +985,16 @@ async fn an_upgrade_writes_nothing_for_a_volume_that_was_deleted() {
     let stamp = stamp_of(&archive);
     assert!(stamp.is_some());
     std::fs::write(&archive, cbz(4)).unwrap();
-    let r = env.up().install_for_edited(&archive, &result, stamp);
+    let r = env
+        .up()
+        .install_for_edited(&archive, &result, stamp)
+        .map(|(path, _)| path);
     assert_eq!(r, Err(Outcome::Discarded));
     std::fs::remove_file(&archive).unwrap();
-    let r = env.up().install_for_edited(&archive, &result, None);
+    let r = env
+        .up()
+        .install_for_edited(&archive, &result, None)
+        .map(|(path, _)| path);
     assert_eq!(r, Err(Outcome::Discarded));
     assert_eq!(sidecars(&env.lib("B")), ["V1.mokuro"]);
 }
@@ -1034,6 +1049,84 @@ async fn a_volume_is_not_deleted_while_its_new_ocr_is_put_in_place() {
     let r = send_via(&env.app, "DELETE", "/mokuro-reader/A/V1.cbz", b"").await;
     assert_eq!(r, StatusCode::NO_CONTENT);
     assert_eq!(sidecars(&env.lib("A")), Vec::<String>::new());
+}
+
+/// Write locks that note, when an archive's is given back, whether the OCR file `sidecar`
+/// has its record.
+#[derive(Clone)]
+struct Recorded {
+    db: Arc<bunko_db::Database>,
+    sidecar: Arc<parking_lot::Mutex<String>>,
+    seen: Arc<parking_lot::Mutex<Vec<bool>>>,
+}
+
+struct RecordedGuard(Option<Recorded>);
+
+impl Drop for RecordedGuard {
+    fn drop(&mut self) {
+        let Some(r) = &self.0 else { return };
+        let row = r.db.get_ocr_sidecar(&r.sidecar.lock()).unwrap();
+        let new = row.is_some_and(|r| r.engine.as_deref() == Some("hayai-nova"));
+        r.seen.lock().push(new);
+    }
+}
+
+impl bunko_library::service::PathWriteLocks for Recorded {
+    fn try_lock(&self, path: &Path) -> Option<Box<dyn Send>> {
+        let archive = path.extension().is_some_and(|e| e == "cbz");
+        Some(Box::new(RecordedGuard(archive.then(|| self.clone()))))
+    }
+}
+
+/// The archive is locked until the new OCR has its record too, however it gets there: a
+/// delete of the volume in between would leave the record of a volume that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_archive_stays_locked_until_the_new_ocr_is_recorded() {
+    let env = Env::without_scheduler();
+    let locks = Recorded {
+        db: env.services.db.clone(),
+        sidecar: Arc::default(),
+        seen: Arc::default(),
+    };
+    let up = Upgrade::new(
+        env.storage.join("library"),
+        Some(env.services.db.clone()),
+        Arc::new(FileFacts),
+        Arc::new(locks.clone()),
+        "mokuro-bunko test".into(),
+    );
+    let (config, rows) = (env.up().config.lock().clone(), env.up().rows.lock().clone());
+    up.configure(&config, &rows);
+    let up = Arc::new(up);
+    let done = |what: &str, sidecar: &str, r: Outcome| {
+        assert_eq!(r, Outcome::Installed(env.lib(sidecar)), "{what}");
+        let seen = std::mem::take(&mut *locks.seen.lock());
+        assert_eq!(seen, [true], "{what}: {sidecar}");
+    };
+    let next = |sidecar: &str| *locks.sidecar.lock() = sidecar.into();
+
+    next("New/V1.mokuro");
+    env.volume_on_disk("New", LEGACY);
+    std::fs::remove_file(env.lib("New/V1.mokuro")).unwrap();
+    let r = env.collect("New/V1.cbz", None, Arc::new(locks.clone()));
+    done("a first OCR", "New/V1.mokuro", r);
+
+    next("Old/V1.mokuro");
+    env.volume_on_disk("Old", LEGACY);
+    let r = env.collect("Old/V1.cbz", Some(up.clone()), Arc::new(locks.clone()));
+    done("a better one", "Old/V1.mokuro", r);
+
+    next("Edited/V1.hayai-nova.mokuro");
+    env.volume_on_disk("Edited", &sealed_then_edited(BUNKO_OLD));
+    let r = env.collect("Edited/V1.cbz", Some(up.clone()), Arc::new(locks.clone()));
+    done("beside an edited one", "Edited/V1.hayai-nova.mokuro", r);
+
+    next("Layer/V1.mokuro");
+    env.volume_on_disk("Layer", LEGACY);
+    env.bunko_layer("Layer/V1.hayai-nova.mokuro");
+    let layer = env.lib("Layer/V1.hayai-nova.mokuro");
+    let r = up.direct_replace(&env.lib("Layer/V1.cbz"), &layer).unwrap();
+    done("from its layer", "Layer/V1.mokuro", Outcome::Installed(r));
 }
 
 /// While a client writes the archive its result waits for the next scan (the archive would

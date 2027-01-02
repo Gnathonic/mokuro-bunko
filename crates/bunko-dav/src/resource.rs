@@ -550,6 +550,38 @@ impl Roots {
         }
     }
 
+    /// [`Roots::lookup`] of what is to go: a link in the library itself, never the file or the
+    /// folder that it leads to, and also when nothing is there. One that leads out of the library
+    /// is not found, whatever is there: that can be on a disk that is away. Blocking.
+    pub fn lookup_entry(&self, path: &str, caller: Option<Caller<'_>>) -> Option<Resource> {
+        let found = self.lookup(path, caller);
+        let Target::Library(rel) = paths::classify(path) else {
+            return found;
+        };
+        // What the name is was decided with what was found; it is asked again only for a link.
+        let of_the_library = match &found {
+            Some(found) => found.kind() == Some(FileKind::Library),
+            None => self.personal(&rel).is_none(),
+        };
+        if !of_the_library {
+            return found;
+        }
+        let entry = paths::entry_under(&self.library, &rel)?;
+        self.library_rel(&entry)?;
+        let Some(mut found) = found else {
+            let target = self.library_member(&self.library, &rel)?;
+            let link = fs::symlink_metadata(&entry).ok()?;
+            let to_nothing = link.is_symlink() && fs::metadata(target).is_err();
+            let shown = to_nothing && !self.is_marker(&entry) && self.listed_as_spelled(&entry);
+            let (path, stat) = (paths::normalize(path), Stat::from_meta(&link));
+            return shown.then(|| Self::resource(path, entry, stat, FileKind::Library));
+        };
+        if let Resource::File { phys, .. } | Resource::Folder { phys, .. } = &mut found {
+            *phys = entry;
+        }
+        Some(found)
+    }
+
     /// Does a library path exist as spelled: is each of its segments listed exactly so,
     /// as the entry a request reaches ([`crate::path_case::reachable_as_spelled`])? A
     /// path outside the library (an overlay, found through its listings already) is

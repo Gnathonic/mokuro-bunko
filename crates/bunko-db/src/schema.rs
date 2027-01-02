@@ -411,6 +411,8 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
                 "mokuro.db is marked by a newer build; leaving its schema_version alone"
             );
         }
+        // Nothing to write: an open that changes nothing needs no room on the disk.
+        Some(SCHEMA_VERSION) => {}
         Some(_) => {
             conn.execute(
                 "UPDATE schema_version SET version = ?",

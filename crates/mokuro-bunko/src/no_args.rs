@@ -148,7 +148,7 @@ pub fn spawn_processor(config: &Path) -> Option<std::process::Child> {
     match cmd.spawn() {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("Error: could not start the processor: {e}");
+            crate::out::say_err(format_args!("Error: could not start the processor: {e}"));
             None
         }
     }

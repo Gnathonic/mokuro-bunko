@@ -28,6 +28,16 @@ pub struct Recorder {
     pub moves: Arc<Mutex<Vec<String>>>,
     /// `archive_moving` removes the source first: the rename that follows fails.
     pub fail_moves: std::sync::atomic::AtomicBool,
+    /// The volumes the server has a record of, the library they are looked for in, and
+    /// whether it cannot say.
+    pub known: Mutex<Vec<String>>,
+    pub library: Mutex<PathBuf>,
+    pub silent: std::sync::atomic::AtomicBool,
+    /// Is the place there of what the library does not list? Unset: only when nothing that is
+    /// known is missing.
+    pub there: Mutex<Option<bool>>,
+    /// How long the record of a new series folder's owner takes.
+    pub slow_owner: Mutex<std::time::Duration>,
 }
 
 fn file_name(p: &Path) -> String {
@@ -50,6 +60,12 @@ impl Recorder {
     fn push(&self, s: String) {
         self.calls.lock().push(s);
     }
+    pub fn know(&self, volumes: &[&str]) {
+        *self.known.lock() = volumes.iter().map(|v| v.to_string()).collect();
+    }
+    fn forget(&self, gone: impl Fn(&str) -> bool) {
+        self.known.lock().retain(|v| !gone(v));
+    }
 }
 
 impl DavHooks for Recorder {
@@ -64,9 +80,13 @@ impl DavHooks for Recorder {
         self.push(format!(
             "record_volume_upload {rel} {actor} {existed_before}"
         ));
+        if rel.ends_with(".cbz") {
+            self.known.lock().push(rel.to_string());
+        }
     }
     fn forget_volume_upload(&self, rel: &str) {
         self.push(format!("forget_volume_upload {rel}"));
+        self.forget(|v| v == rel);
     }
     fn forget_volume_uuid(&self, rel: &str) {
         self.push(format!("forget_volume_uuid {rel}"));
@@ -77,17 +97,55 @@ impl DavHooks for Recorder {
     fn forget_ocr_sidecar(&self, rel: &str) {
         self.push(format!("forget_ocr_sidecar {rel}"));
     }
-    fn rename_volume_upload(&self, old: &str, new: &str) {
+    fn rename_volume_upload(&self, old: &str, new: &str, _out_of_sight: bool) {
         self.push(format!("rename_volume_upload {old} {new}"));
     }
     fn forget_volume_uploads_under_prefix(&self, p: &str) {
         self.push(format!("forget_volume_uploads_under_prefix {p}"));
+        self.forget(|v| v.starts_with(&format!("{p}/")));
+    }
+    fn hidden_volumes(&self, rel: &str) -> Option<Vec<String>> {
+        let library = self.library.lock().clone();
+        let silent = self.silent.load(std::sync::atomic::Ordering::SeqCst);
+        if silent || bunko_store::fs::read_dir(&library).is_err() {
+            return None;
+        }
+        // The archive of a name like `S/V.edit.mokuro`, and all below a folder.
+        let name = rel.rfind('/').map_or(0, |at| at + 1);
+        let stem = rel[name..].split('.').next().unwrap_or_default();
+        let (archive, below) = (format!("{}{stem}.cbz", &rel[..name]), format!("{rel}/"));
+        let mut hidden = self.known.lock().clone();
+        hidden.retain(|v| *v == archive || v.starts_with(&below));
+        hidden.retain(|v| !bunko_store::fs::exists(library.join(v)));
+        Some(hidden)
+    }
+    fn is_gone(&self, rel: &str) -> bool {
+        let there = *self.there.lock();
+        match there {
+            Some(there) => there && bunko_store::fs::read_dir(&*self.library.lock()).is_ok(),
+            None => self.hidden_volumes(rel).is_some_and(|v| v.is_empty()),
+        }
+    }
+    fn left_by_a_delete(&self, rel: &str, left: &[PathBuf]) -> bool {
+        let now = bunko_dav::left_versions(left);
+        let target = format!("/mokuro-reader/{rel}");
+        let is_its = |e: &AuditEvent| {
+            let left = e.details.as_ref().and_then(|details| details.get("left"));
+            let its = |(name, version)| left.is_some_and(|left| left.get(name) == Some(version));
+            e.action == "delete" && e.target_path == target && now.iter().all(its)
+        };
+        now.len() == left.len()
+            && !self.known.lock().iter().any(|v| v == rel)
+            && self.audits.lock().iter().any(is_its)
     }
     fn forget_ocr_sidecars_under_prefix(&self, p: &str) {
         self.push(format!("forget_ocr_sidecars_under_prefix {p}"));
     }
     fn forget_volume_uuids_under_prefix(&self, p: &str) {
         self.push(format!("forget_volume_uuids_under_prefix {p}"));
+    }
+    fn forget_other_spellings(&self, rels: &[String]) {
+        self.push(format!("forget_other_spellings {}", rels.join(", ")));
     }
     fn rename_ocr_sidecars_under_prefix(&self, o: &str, n: &str) {
         self.push(format!("rename_ocr_sidecars_under_prefix {o} {n}"));
@@ -97,11 +155,13 @@ impl DavHooks for Recorder {
     }
     fn series_folder_created(&self, rel: &str, actor: &str) {
         self.push(format!("series_folder_created {rel} {actor}"));
+        let slow = *self.slow_owner.lock();
+        std::thread::sleep(slow);
     }
     fn series_folder_removed(&self, rel: &str) {
         self.push(format!("series_folder_removed {rel}"));
     }
-    fn series_folder_moved(&self, old: &str, new: &str) {
+    fn series_folder_moved(&self, old: &str, new: &str, _joins: bool) {
         self.push(format!("series_folder_moved {old} {new}"));
     }
     fn primary_sidecar_leaving(&self, rel: &str, _sidecar: &Path) {
@@ -190,11 +250,13 @@ impl Env {
 
     pub fn with_config(dir: tempfile::TempDir, base: PathBuf, config: DavConfig) -> Env {
         let dav = Dav::new(&StorageLayout::new(&base), config).unwrap();
+        let hooks = Recorder::default();
+        *hooks.library.lock() = std::fs::canonicalize(base.join("library")).unwrap_or_default();
         Env {
             dir,
             base,
             dav,
-            hooks: Arc::new(Recorder::default()),
+            hooks: Arc::new(hooks),
         }
     }
 

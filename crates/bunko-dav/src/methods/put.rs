@@ -130,7 +130,7 @@ pub(crate) fn refusal_verdict(path: &str, mut resp: Resp) -> Resp {
     if crate::put_gives_verdict(path) && !resp.status().is_success() {
         let (status, reason, mut detail, retry) =
             upload::failure_for_status(resp.status().as_u16());
-        if let (403, Some(why)) = (status, resp.extensions().get::<crate::RefusalDetail>()) {
+        if let (403 | 507, Some(why)) = (status, resp.extensions().get::<crate::RefusalDetail>()) {
             detail = why.0.to_string();
         }
         let body = upload::failure_json(reason, &detail, retry).into_bytes();
@@ -249,7 +249,10 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
         );
     }
     let parent = match paths::uri_parent(&req.path) {
-        Some(p) => lookup(inner, &p, req).await?,
+        Some(p) => match lookup(inner, &p, req).await? {
+            None => super::write::series_for_put(inner, req, &p).await?,
+            found => found,
+        },
         None => None,
     };
     let Some(parent) = parent.filter(Resource::is_collection) else {
@@ -303,7 +306,14 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     super::personal_grant_holds(req, kind)?;
     let personal = kind == Some(FileKind::Personal);
 
-    let Some(_guard) = inner.write_locks.try_lock(&dest) else {
+    let guard = match inner.write_locks.try_lock(&dest) {
+        None => {
+            let (inner2, dest2) = (inner.clone(), dest.clone());
+            super::blocking(move || super::write::lock_in_new_series(&inner2, &dest2)).await?
+        }
+        guard => guard,
+    };
+    let Some(_guard) = guard else {
         return Err(write_lock_conflict(
             req,
             audit_target_of(inner, kind, &req.path, &dest),
@@ -517,6 +527,12 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
             .into());
         }
     }
+    // Asked while the file is not there yet: once it is, its name is a listed volume's.
+    let out_of_sight = kind == Some(FileKind::Library) && !existed_before && is_cbz(&dest) && {
+        let rel = inner.roots.library_rel(&dest).unwrap_or_default();
+        let hooks = req.ctx.hooks.clone();
+        super::blocking(move || hooks.is_volume_out_of_sight(&rel)).await?
+    };
     let stored: Stored = staging.commit(&inner.damage, req.username()).await?;
 
     // Committed: the rest reports it and never fails the request. Decide the ETag
@@ -531,7 +547,15 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     let (inner2, req2, dest2) = (inner.clone(), req.clone(), dest.clone());
     let unchanged = stored.unchanged;
     let (follow_up, etag) = match super::blocking(move || {
-        let follow = after_commit(&inner2, &req2, &dest2, kind, existed_before, unchanged);
+        let follow = after_commit(
+            &inner2,
+            &req2,
+            &dest2,
+            kind,
+            existed_before,
+            unchanged,
+            out_of_sight,
+        );
         let etag = if !bunko_store::mount::is_remote(&dest2) {
             #[allow(clippy::disallowed_methods)]
             let local = std::fs::metadata(&dest2)
@@ -674,6 +698,7 @@ fn after_commit(
     kind: Option<FileKind>,
     existed_before: bool,
     unchanged: bool,
+    out_of_sight: bool,
 ) -> Option<crate::PutFollowUp> {
     let target = audit_target_of(inner, kind, &req.path, dest);
     if unchanged {
@@ -701,7 +726,7 @@ fn after_commit(
         return None;
     }
     let rel = inner.roots.library_rel(dest);
-    if let (Some(rel), Some(actor)) = (rel.as_deref(), req.username()) {
+    if let (Some(rel), Some(actor), false) = (rel.as_deref(), req.username(), out_of_sight) {
         req.ctx
             .hooks
             .record_volume_upload(rel, actor, existed_before);

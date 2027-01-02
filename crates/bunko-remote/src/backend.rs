@@ -373,6 +373,14 @@ pub trait Backend: Send + Sync + 'static {
     /// provider's own feed names it as it is.
     fn removed(&self, _pid: &str) {}
     fn stat(&self, pid: &str) -> impl Future<Output = Result<Option<RNode>, BErr>> + Send;
+    /// Where the ids are paths: is anything at `pid`, also what no listing gives (a link, a file
+    /// that is still being written)? By default only what [`Backend::stat`] finds.
+    fn occupied(&self, pid: &str) -> impl Future<Output = Result<bool, BErr>> + Send {
+        async move {
+            let there = self.stat(pid).await?;
+            Ok(there.is_some_and(|n| crate::names::answers_for(&n.pid, pid)))
+        }
+    }
     fn read(
         &self,
         pid: &str,
@@ -457,6 +465,11 @@ pub trait Backend: Send + Sync + 'static {
         parent: &str,
         name: &str,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
+    /// Could the file `pid` be removed now? Asked before the first of several goes; it changes
+    /// nothing, and costs no request. By default yes: only a folder on this computer can tell.
+    fn removable(&self, _pid: &str) -> impl Future<Output = Result<(), BErr>> + Send {
+        async { Ok(()) }
+    }
     /// Move to the provider's trash (D16). For a folder ask [`Backend::trash_folder`]: where
     /// the id is the path, a folder can have taken the place of the file `pid` by now, and
     /// this never asks a server a second time for one it refused.
@@ -465,8 +478,14 @@ pub trait Backend: Send + Sync + 'static {
         pid: &str,
         if_cver: Option<&str>,
     ) -> impl Future<Output = Result<(), BErr>> + Send;
-    /// [`Backend::trash`] for what the caller was asked to remove as a folder.
-    fn trash_folder(&self, pid: &str) -> impl Future<Output = Result<(), BErr>> + Send {
+    /// [`Backend::trash`] for what the caller was asked to remove as a folder. `archives`:
+    /// those Bunko shows in it, for a driver that can look for them right before it goes.
+    fn trash_folder(
+        &self,
+        pid: &str,
+        archives: &[Pid],
+    ) -> impl Future<Output = Result<(), BErr>> + Send {
+        let _ = archives;
         async move { self.trash(pid, None).await }
     }
     /// Permanent delete of a file: Bunko's own ledger versions only (D16).

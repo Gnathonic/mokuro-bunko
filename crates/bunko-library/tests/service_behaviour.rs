@@ -53,10 +53,22 @@ impl MetadataHooks for RecordingHooks {
     }
 }
 
-/// A store that can be made slow, to hold the pass lock.
+/// A store that can be made slow, to hold the pass lock, and during whose next look at the
+/// compiled entry of an archive that archive can be deleted.
 struct SlowStore {
     inner: SqliteStore,
     slow: AtomicBool,
+    deletes: Mutex<Option<PathBuf>>,
+}
+
+impl SlowStore {
+    fn new() -> Self {
+        Self {
+            inner: SqliteStore::new(&schema()),
+            slow: AtomicBool::new(false),
+            deletes: Mutex::default(),
+        }
+    }
 }
 
 impl MetadataStore for SlowStore {
@@ -70,16 +82,13 @@ impl MetadataStore for SlowStore {
         self.inner.put_series_facts(row)
     }
     fn cached_volume_entry(&self, key: &str) -> StoreResult<Option<CachedEntryRow>> {
+        if let Some(file) = self.deletes.lock().take_if(|f| f.ends_with(key)) {
+            std::fs::remove_file(file).unwrap();
+        }
         self.inner.cached_volume_entry(key)
     }
     fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()> {
         self.inner.put_cached_volume_entry(write)
-    }
-    fn prune_series_entry_cache(
-        &self,
-        keep: &std::collections::HashSet<String>,
-    ) -> StoreResult<usize> {
-        self.inner.prune_series_entry_cache(keep)
     }
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()> {
         self.inner.upsert_catalog_series(row)
@@ -266,10 +275,7 @@ fn a_cloud_submission_keeps_the_facts_of_a_folder_without_volumes() {
 #[test]
 fn a_put_waiting_too_long_for_the_pass_lock_is_busy() {
     let (_temp, root) = fixture_library();
-    let store = Arc::new(SlowStore {
-        inner: SqliteStore::new(&schema()),
-        slow: AtomicBool::new(false),
-    });
+    let store = Arc::new(SlowStore::new());
     let policy = DebouncePolicy {
         update_lock_timeout: Duration::from_millis(20),
         ..DebouncePolicy::default()
@@ -683,6 +689,104 @@ static WARNINGS_ARE_ON: LazyLock<[tracing::Dispatch; 2]> =
 fn fixture_library() -> (tempfile::TempDir, PathBuf) {
     LazyLock::force(&WARNINGS_ARE_ON);
     common::fixture_library()
+}
+
+/// The lock is taken between the look at the folder and the save: there, the series folder
+/// `0` is deleted, once.
+struct DeletedMeanwhile(PathBuf, AtomicBool);
+
+impl PathWriteLocks for DeletedMeanwhile {
+    fn try_lock(&self, path: &Path) -> Option<Box<dyn Send>> {
+        if path.parent() == Some(&self.0) && !self.1.swap(true, Ordering::SeqCst) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+        Some(Box::new(()))
+    }
+}
+
+/// A series deleted while its `series.json` is written stays deleted, and nothing is wrong.
+#[test]
+fn a_series_deleted_while_its_file_is_written_stays_deleted() {
+    let (_temp, root) = fixture_library();
+    let series = root.join("Dr Stone");
+    let service = MetadataService::new(
+        &root,
+        Arc::new(SqliteStore::new(&schema())),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(DeletedMeanwhile(series.clone(), AtomicBool::new(false))),
+        DebouncePolicy::default(),
+    );
+    let warnings = Warnings::default();
+    warnings.during(|| assert!(service.recompile_all().unwrap() > 0));
+    assert!(!series.exists(), "the series folder is there again");
+    assert_eq!(warnings.take(), Vec::<String>::new());
+}
+
+/// The compiled entries, without the time each was made.
+fn compiled(store: &SqliteStore) -> Vec<Vec<(String, String)>> {
+    let columns = ["volume_key", "entry_json", "cbz_size", "sidecar_key"];
+    common::dump_table(store, "series_entry_cache", "volume_key", &columns)
+}
+
+/// A library that lists nothing may be one whose disk is away: the entries stay, for one
+/// series that is not listed as for all of them. The catalog shows what is listed.
+#[test]
+fn a_pass_over_an_empty_library_keeps_what_it_compiled() {
+    let (temp, root) = fixture_library();
+    let store = Arc::new(SqliteStore::new(&schema()));
+    let service = MetadataService::new(
+        &root,
+        store.clone(),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    let folders = || common::dump_table(&store, "catalog_folders", "folder_name", &["folder_name"]);
+    service.recompile_all().unwrap();
+    let (before, all) = (compiled(&store), folders().len());
+    assert!(before.len() > 1 && all > 1);
+
+    std::fs::rename(root.join("Dr Stone"), temp.path().join("away")).unwrap();
+    service.recompile_all().unwrap();
+    assert_eq!(compiled(&store), before);
+    assert_eq!(folders().len(), all - 1);
+
+    std::fs::rename(&root, temp.path().join("all away")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    service.recompile_all().unwrap();
+    assert_eq!(compiled(&store), before);
+    assert_eq!(folders().len(), 0);
+}
+
+/// An archive deleted while the pass reads its volume leaves no entry behind: it would say
+/// that Bunko knows a volume it does not find.
+#[test]
+fn no_entry_is_saved_for_an_archive_that_went() {
+    const KEY: &str = "Dr Stone/Dr Stone 01.cbz";
+    let (_temp, root) = fixture_library();
+    let store = Arc::new(SlowStore::new());
+    let service = MetadataService::new(
+        &root,
+        store.clone(),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(NoPathLocks),
+        DebouncePolicy::default(),
+    );
+    service.recompile_all().unwrap();
+    // An entry from before the hash was kept: the pass reads the sidecar for it.
+    let sql = "UPDATE series_entry_cache SET entry_json = \
+               json_remove(entry_json, '$.mokuro_sha256') WHERE volume_key = ?";
+    assert_eq!(store.inner.conn.lock().execute(sql, [KEY]).unwrap(), 1);
+    let entry = |store: &SlowStore| {
+        let row = store.inner.cached_volume_entry(KEY).unwrap().unwrap();
+        row.entry_json.contains("mokuro_sha256")
+    };
+    assert!(!entry(&store));
+
+    *store.deletes.lock() = Some(root.join(KEY));
+    service.recompile_series("Dr Stone").unwrap();
+    assert!(!root.join(KEY).exists());
+    assert!(!entry(&store), "the entry was saved");
 }
 
 fn warnings_to<W>(writer: W) -> impl tracing::Subscriber + Send + Sync

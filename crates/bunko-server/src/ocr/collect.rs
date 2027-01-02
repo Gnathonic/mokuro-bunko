@@ -377,6 +377,9 @@ pub(crate) fn locked(path: &Path, cbz: &Path) -> Outcome {
     }
 }
 
+/// DAV write locks that are held.
+pub(super) type Guards = Vec<Box<dyn Send>>;
+
 /// Try the DAV write locks of both paths for a while: most writes in flight are short. None
 /// is held while the other is waited for. The error is the path that stayed locked.
 fn lock_both<'a>(
@@ -527,9 +530,13 @@ fn install(req: &CollectRequest) -> Outcome {
         return Outcome::Superseded(SHADOWED.into());
     }
     let mut mode = None;
+    // Until the result is in place and recorded: a DELETE of the volume waits for the
+    // archive's, and takes both along.
+    let guards: Guards;
     let destination = if req.job.upgrade {
         match super::upgrade::swap_in_generated(req, &cbz) {
-            Ok((path, swapped)) => {
+            Ok((path, swapped, held)) => {
+                guards = held;
                 if swapped == super::upgrade::Swapped::EditedMainLayer {
                     mode = Some("edited-main-layer");
                 }
@@ -543,10 +550,9 @@ fn install(req: &CollectRequest) -> Outcome {
         let Some((plain, gz)) = listed_sidecar_paths(&cbz, &row.sidecar_suffix()) else {
             return Outcome::Superseded(SHADOWED.into());
         };
-        // The archive's lock too, until the result is in place: a DELETE of the volume holds
-        // only that one.
-        let _guards = match lock_both(&req.locks, &cbz, &plain) {
-            Ok(guards) => guards,
+        // The archive's lock too: a DELETE of the volume holds only that one.
+        guards = match lock_both(&req.locks, &cbz, &plain) {
+            Ok(both) => both.into(),
             Err(path) => return locked(path, &cbz),
         };
         // Whoever held a lock may have deleted the volume, or put another in its place.
@@ -632,6 +638,7 @@ fn install(req: &CollectRequest) -> Outcome {
             mode,
         },
     );
+    drop(guards);
     req.facts.sidecar_installed(&cbz);
     Outcome::Installed(destination)
 }

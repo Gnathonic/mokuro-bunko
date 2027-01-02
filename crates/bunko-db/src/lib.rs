@@ -61,7 +61,9 @@ pub use schema::SCHEMA_VERSION;
 pub use series::{CatalogSeries, CommunityDetails, SeriesDisplayFacts, SeriesFacts};
 pub use sidecar_facts::{SidecarFacts, SidecarFactsKey};
 pub use tokens::{TOKEN_TOUCH_SECONDS, TokenKind, token_hash};
-pub use uploads::{fold_series_title_key, layer_sidecar_volume_path, normalize_volume_key};
+pub use uploads::{
+    fold_series_title_key, layer_sidecar_volume_path, normalize_volume_key, sidecar_volumes,
+};
 pub use users::{KeepAdmin, LAST_ADMIN_MESSAGE, User, UserStatus, normalize_role};
 pub use validation::{validate_password, validate_username};
 

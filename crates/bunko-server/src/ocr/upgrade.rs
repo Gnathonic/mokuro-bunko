@@ -33,7 +33,7 @@ use bunko_store::{Durability, Mode, Origin, Version, WriteIntent, fs};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::collect::{CollectRequest, Outcome};
+use super::collect::{CollectRequest, Guards, Outcome};
 use super::owed::UpgradeProbe;
 use super::sidecar_facts::{ObjectFacts, SidecarFacts, SidecarFactsCache};
 use super::types::{LibraryFacts, PathLocks, Stamp, mtime_ns, rel_of};
@@ -564,13 +564,14 @@ impl Upgrade {
     /// replaced; anything else stays and the result is discarded). Under the write locks
     /// of the main and the layer, the main is judged again first: still EDITED, or the
     /// result is discarded (the next walk judges it afresh). So it is when the archive is
-    /// not the one `stamp` pinned any more. The main is never touched.
+    /// not the one `stamp` pinned any more. The main is never touched. The caller gives the
+    /// locks back once the layer has its record.
     pub fn install_for_edited(
         &self,
         cbz: &Path,
         result: &Path,
         stamp: Option<Stamp>,
-    ) -> Result<PathBuf, Outcome> {
+    ) -> Result<(PathBuf, Guards), Outcome> {
         let layer_row = self
             .edited_main_layer()
             .ok_or_else(|| Outcome::Failed("no primary generation".into()))?;
@@ -583,10 +584,10 @@ impl Upgrade {
         let (plain, gz) = super::owed::listed_sidecar_paths(cbz, &layer_row.sidecar_suffix())
             .ok_or_else(|| Outcome::Superseded(super::collect::SHADOWED.into()))?;
         let locked = |p: &Path| super::collect::locked(p, cbz);
-        let _bare_guard = self.locks.try_lock(&bare).ok_or_else(|| locked(&bare))?;
-        let _guard = self.locks.try_lock(&plain).ok_or_else(|| locked(&plain))?;
-        // A DELETE of the volume holds this one, and takes only the files it found at first.
-        let _archive_guard = self.locks.try_lock(cbz).ok_or_else(|| locked(cbz))?;
+        let lock = |p: &Path| self.locks.try_lock(p).ok_or_else(|| locked(p));
+        // A DELETE of the volume holds the archive's, and takes only the files it found at
+        // first.
+        let guards = vec![lock(&bare)?, lock(&plain)?, lock(cbz)?];
         if !super::collect::still_the_archive(cbz, stamp) {
             return Err(Outcome::Discarded);
         }
@@ -659,7 +660,7 @@ impl Upgrade {
             "Wrote the new OCR of {rel} beside its edited main sidecar, as {}",
             rel_of(&self.library, &plain).unwrap_or_default()
         );
-        Ok(plain)
+        Ok((plain, guards))
     }
 
     fn bare_rel(rel: &str) -> String {
@@ -1129,9 +1130,11 @@ impl Upgrade {
             let bytes = self.layer_source(cbz, new)?;
             return self
                 .swap_install(cbz, Install::Direct(bytes))
+                .map(|(bare, _)| bare)
                 .map_err(|e| e.text);
         }
         self.swap_install(cbz, Install::Generated(new, None))
+            .map(|(bare, _)| bare)
             .map_err(|e| e.text)
     }
 
@@ -1155,7 +1158,12 @@ impl Upgrade {
         })
     }
 
-    fn swap_install(&self, cbz: &Path, install: Install<'_>) -> Result<PathBuf, SwapError> {
+    /// The new bare file, and the locks: the caller gives them back once it has its record.
+    fn swap_install(
+        &self,
+        cbz: &Path,
+        install: Install<'_>,
+    ) -> Result<(PathBuf, Guards), SwapError> {
         if let Some(frozen) = bunko_library::fsutil::frozen_path(&self.library, cbz) {
             return Err(frozen.describe().into());
         }
@@ -1163,15 +1171,14 @@ impl Upgrade {
             "the volume is in a case-variant group, or its OCR's name is another volume's"
                 .to_string()
         })?;
-        // The archive's lock too, until the file is in place: a DELETE of the volume holds
-        // only that one.
+        // The archive's lock too: a DELETE of the volume holds only that one.
         let lock = |p: &Path| {
             self.locks.try_lock(p).ok_or_else(|| SwapError {
                 locked: Some(super::collect::locked(p, cbz)),
                 ..format!("{} is locked by a WebDAV write", p.display()).into()
             })
         };
-        let _guards = [lock(&bare)?, lock(cbz)?];
+        let guards = vec![lock(&bare)?, lock(cbz)?];
         // Under the lock, from a fresh listing: a file that reached the name since, in
         // another spelling, is the volume's primary now (judged by the next census).
         if bunko_library::sidecar::sibling(cbz, ".mokuro").as_ref() != Some(&bare) {
@@ -1186,7 +1193,7 @@ impl Upgrade {
         if result.is_err() {
             self.census.lock().remove(&rel);
         }
-        result
+        result.map(|bare| (bare, guards))
     }
 
     fn swap_locked(
@@ -1281,7 +1288,7 @@ impl Upgrade {
     pub fn direct_replace(&self, cbz: &Path, layer: &Path) -> Result<PathBuf, String> {
         let bytes = self.layer_source(cbz, layer)?;
         let rel = rel_of(&self.library, cbz).unwrap_or_default();
-        let bare = self
+        let (bare, guards) = self
             .swap_install(cbz, Install::Direct(bytes))
             .map_err(|e| e.text)?;
         let layer_rel = rel_of(&self.library, layer).unwrap_or_default();
@@ -1300,6 +1307,7 @@ impl Upgrade {
             // are, so it still checks on the main sidecar).
             let _ = db.record_ocr_sidecar(&lr);
         }
+        drop(guards);
         let layer_name = Self::layer_id(layer);
         // The row that writes this layer (a non-primary row of that name).
         let enabled = self
@@ -1603,8 +1611,12 @@ pub enum Swapped {
 }
 
 /// An upgrade job's result: swapped in as the bare file, or, when a reader marked that
-/// file EDITED, written beside it as a layer (called by the collector).
-pub fn swap_in_generated(req: &CollectRequest, cbz: &Path) -> Result<(PathBuf, Swapped), Outcome> {
+/// file EDITED, written beside it as a layer (called by the collector, which gives the locks
+/// back once the file has its record).
+pub(super) fn swap_in_generated(
+    req: &CollectRequest,
+    cbz: &Path,
+) -> Result<(PathBuf, Swapped, Guards), Outcome> {
     let Some(upgrade) = req.upgrade.clone() else {
         return Err(Outcome::Failed(
             "generation upgrades are not configured".into(),
@@ -1614,17 +1626,17 @@ pub fn swap_in_generated(req: &CollectRequest, cbz: &Path) -> Result<(PathBuf, S
     if upgrade.judge(cbz, &rel).1 == Verdict::Edited {
         return upgrade
             .install_for_edited(cbz, &req.result, req.stamp)
-            .map(|p| (p, Swapped::EditedMainLayer));
+            .map(|(p, held)| (p, Swapped::EditedMainLayer, held));
     }
     match upgrade.swap_install(cbz, Install::Generated(&req.result, req.stamp)) {
-        Ok(p) => Ok((p, Swapped::Main)),
+        Ok((p, held)) => Ok((p, Swapped::Main, held)),
         Err(e) if e.archive_gone => Err(Outcome::Discarded),
         // The census judged the main from its kept facts; its bytes, read under its
         // lock, are a person's text now: the result goes beside it, as for any EDITED
         // main (judged again there, under both locks).
         Err(e) if e.edited => upgrade
             .install_for_edited(cbz, &req.result, req.stamp)
-            .map(|p| (p, Swapped::EditedMainLayer)),
+            .map(|(p, held)| (p, Swapped::EditedMainLayer, held)),
         // The cloud store cannot take it now (this Bunko is still claiming the library,
         // say): not a failure of the volume; the job goes back to the queue, as a plain
         // install's does.

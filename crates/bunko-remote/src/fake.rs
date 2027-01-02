@@ -140,6 +140,7 @@ pub enum FakeOp {
     Read,
     Upload,
     AcceptsName,
+    Removable,
     Mkdir,
     Update,
     Copy,
@@ -663,7 +664,7 @@ impl FakeBackend {
 
     /// The next change page that holds an item for `pid` is cut as usual (the log as
     /// it is then), then waits to be answered until the [`PageHold`] is released or
-    /// dropped. Pages without such an item pass.
+    /// dropped. Pages without such an item pass. One let go before that holds no page.
     pub fn hold_page_with(&self, pid: &str) -> PageHold {
         let inner = std::sync::Arc::new(HoldInner {
             pid: pid.to_string(),
@@ -1785,6 +1786,7 @@ impl Backend for FakeBackend {
         };
         let hold = {
             let mut holds = self.page_holds.lock();
+            holds.retain(|h| !h.released.load(std::sync::atomic::Ordering::SeqCst));
             let at = holds.iter().position(|h| {
                 items.iter().any(|i| match i {
                     ChangeItem::Upsert(n) => n.pid == h.pid,
@@ -1983,6 +1985,14 @@ impl Backend for FakeBackend {
             return Err(e);
         }
         st.check_new_name(name)
+    }
+
+    async fn removable(&self, _pid: &str) -> Result<(), BErr> {
+        // No request, as with a name.
+        let mut st = self.state.lock();
+        *st.calls.entry(FakeOp::Removable).or_default() += 1;
+        let fail = st.fail.get_mut(&FakeOp::Removable);
+        fail.and_then(VecDeque::pop_front).map_or(Ok(()), Err)
     }
 
     async fn mkdir(&self, parent: &str, name: &str, _op: &OpCtx) -> Result<RNode, BErr> {

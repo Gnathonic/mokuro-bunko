@@ -1,11 +1,14 @@
 //! The files that belong to a volume archive and go when it goes (0.5.2
 //! `ocr.generations.sidecar_siblings`, spec §8.3.5 / §8.9).
 
+use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use bunko_core::sidecar_names::{self, LayerClass};
+use bunko_core::sidecar_names::{self, Folder, LayerClass};
 
 use crate::paths;
+use crate::resource::Stat;
 
 /// Every sidecar of the archive `cbz`, as its folder lists them: every file
 /// [`sidecar_names::sweep_set`] gives that volume (`<stem>.mokuro[.gz]`, `<stem>.webp`,
@@ -21,36 +24,100 @@ use crate::paths;
 /// `V.cbz`) would otherwise take `V`'s own `V.edit.mokuro` or `V.curated.mokuro` with
 /// it, for good.
 pub fn siblings(cbz: &Path) -> Vec<PathBuf> {
-    let name = paths::file_name(cbz);
     let Some(dir) = cbz.parent() else {
         return Vec::new();
     };
-    let mut out: Vec<PathBuf> = Vec::new();
     let Ok(entries) = bunko_store::fs::read_dir(dir) else {
-        return out;
+        return Vec::new();
     };
-    let mut names: Vec<String> = entries
+    let names = entries
         .flatten()
         .filter(|e| !e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
+    let mut of_each = siblings_among(dir, names, &[paths::file_name(cbz)]);
+    of_each.pop().unwrap_or_default()
+}
+
+/// [`siblings`] of each archive of `cbzs`, in the folder `dir` that lists the files `names`.
+pub fn siblings_among(dir: &Path, mut names: Vec<String>, cbzs: &[String]) -> Vec<Vec<PathBuf>> {
     names.sort();
+    names.dedup();
     let listed: Vec<&str> = names.iter().map(String::as_str).collect();
-    for entry in sidecar_names::sweep_set(&name, &listed) {
-        let path = dir.join(&entry);
-        if !out.contains(&path) {
-            out.push(path);
+    let folder = Folder::new(&listed);
+    let stem = |name: &str| sidecar_names::cbz_stem(name).map(sidecar_names::fold);
+    let mut others = HashSet::new();
+    let shared: HashSet<String> = listed
+        .iter()
+        .filter_map(|name| stem(name))
+        .filter(|stem| !others.insert(stem.clone()))
+        .collect();
+    let siblings_of = |cbz: &String| {
+        // `others` are the stems of every other archive here.
+        let own = stem(cbz).filter(|own| names.binary_search(cbz).is_ok() && !shared.contains(own));
+        if let Some(own) = &own {
+            others.remove(own);
         }
-    }
-    let others = sidecar_names::volume_stems(listed.iter().copied().filter(|n| *n != name));
-    out.retain(|path| {
-        let leaving = paths::file_name(path);
-        !matches!(
-            sidecar_names::layer_class_of_name(&leaving, &others),
-            Some(LayerClass::Personal | LayerClass::Curated)
-        )
+        let files = folder.volume_files(cbz).into_iter().filter(|(leaving, _)| {
+            !matches!(
+                sidecar_names::layer_class_of_name(leaving, &others),
+                Some(LayerClass::Personal | LayerClass::Curated)
+            )
+        });
+        let files = files.map(|(name, _)| dir.join(name)).collect();
+        others.extend(own);
+        files
+    };
+    cbzs.iter().map(siblings_of).collect()
+}
+
+/// What the folder of the archive `cbz`, which is not there, still lists as that one's
+/// ([`Folder::left_files`]). `None`: it lists the archive, in some spelling. Nothing is left
+/// where that folder is not there, nor of a file that `went` in this request and is only listed
+/// still ([`bunko_store::fs::is_going`]).
+pub fn left_of(cbz: &Path, went: &HashSet<PathBuf>) -> io::Result<Option<Vec<PathBuf>>> {
+    use io::ErrorKind::{NotADirectory, NotFound};
+    let dir = cbz.parent().unwrap_or(cbz);
+    let entries = match bunko_store::fs::read_dir(dir).and_then(|entries| entries.collect()) {
+        Ok(entries) => entries,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let entries = entries.iter().filter(|e: &&bunko_store::fs::DirEntry| {
+        // A folder is no file of a volume.
+        !e.file_type().is_ok_and(|t| t.is_dir())
     });
-    out
+    let is_going = |p: &PathBuf| went.contains(p) && bunko_store::fs::is_going(p);
+    let mut names: Vec<String> = entries
+        .filter(|e| !is_going(&e.path()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    let archive = paths::file_name(cbz);
+    if names
+        .iter()
+        .any(|name| crate::fold_name(name) == crate::fold_name(&archive))
+    {
+        return Ok(None);
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let left = Folder::new(&names).left_files(&archive);
+    Ok(Some(left.into_iter().map(|name| dir.join(name)).collect()))
+}
+
+/// Files by their names, each with its version.
+pub type Versions = serde_json::Map<String, serde_json::Value>;
+
+/// The version of each of `files`, by its name, but for one that cannot be read: what a delete
+/// left of a volume, in its audit event (`left`).
+pub fn left_versions(files: impl IntoIterator<Item = impl AsRef<Path>>) -> Versions {
+    let version = |p: &Path| {
+        let meta = bunko_store::fs::symlink_metadata(p).ok()?;
+        let version = Stat::from_meta(&meta).file_etag();
+        Some((paths::file_name(p), version.into()))
+    };
+    let files = files.into_iter();
+    files.filter_map(|p| version(p.as_ref())).collect()
 }
 
 /// `<stem>` when `name` is a bare primary sidecar `<stem>.mokuro[.gz]` (any case).
@@ -161,6 +228,15 @@ mod tests {
                 .map(|p| paths::file_name(p))
                 .collect()
         };
+        // One listing answers for every archive in it.
+        let listed: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let cbzs = ["V.curated.cbz", "V.cbz", "V.edit.cbz", "V.hayai.cbz"].map(String::from);
+        for (cbz, of_it) in cbzs.iter().zip(siblings_among(d, listed, &cbzs)) {
+            assert_eq!(of_it, siblings(&d.join(cbz)), "{cbz}");
+        }
         assert!(!names("V.edit.cbz").contains(&"V.edit.mokuro".to_string()));
         assert!(!names("V.curated.cbz").contains(&"V.curated.mokuro".to_string()));
         // An engine id is no such layer: the nested volume's own primary goes with it.

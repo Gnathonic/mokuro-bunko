@@ -1,6 +1,6 @@
 //! On-disk layout under `storage.base_path`, identical to 0.5.2.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,8 +138,14 @@ impl StorageLayout {
     /// The file in the storage base that says the 0.7 cover folder was looked for.
     pub const LEGACY_COVERS_CHECKED: &'static str = ".legacy-thumbnails-checked";
 
-    /// Fail unless `path` is an existing directory we can create files in.
-    pub fn assert_writable_dir(path: &Path, label: &str) -> Result<(), String> {
+    /// Fail unless `path` is an existing directory where `probe` ([`probe_room`]) can
+    /// create a file. `Ok(false)`: only room is missing (a full disk, or this user's quota
+    /// on it is used up).
+    pub fn assert_writable_dir(
+        path: &Path,
+        label: &str,
+        probe: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<bool, String> {
         if !path.exists() {
             return Err(format!(
                 "Required directory does not exist ({label}): {}",
@@ -152,8 +158,21 @@ impl StorageLayout {
                 path.display()
             ));
         }
-        probe_writable(path)
-            .map_err(|_| format!("Directory is not writable ({label}): {}", path.display()))
+        match probe(path) {
+            Ok(()) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(_) => Err(format!(
+                "Directory is not writable ({label}): {}",
+                path.display()
+            )),
+        }
     }
 }
 
@@ -161,6 +180,19 @@ impl StorageLayout {
 /// The probe is created exclusively under a fresh name (`create_new` never follows a
 /// symlink planted at that name nor overwrites an existing file).
 pub fn probe_writable(dir: &Path) -> std::io::Result<()> {
+    probe_with(dir, |_| Ok(()))
+}
+
+/// [`probe_writable`] with data in the file: a full disk may still take an empty one.
+pub fn probe_room(dir: &Path) -> std::io::Result<()> {
+    probe_with(dir, |file| file.write_all(&[0; 4096]))
+}
+
+/// A test file that cannot be removed is reported before what became of its data.
+fn probe_with(
+    dir: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -171,11 +203,13 @@ pub fn probe_writable(dir: &Path) -> std::io::Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)?;
-    std::fs::remove_file(&probe)
+    let written = write(&mut file);
+    drop(file);
+    std::fs::remove_file(&probe).and(written)
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -389,6 +423,59 @@ mod tests {
         assert_eq!(local.cloud_store_dir(), None);
     }
 
+    /// A folder where only room is missing passes, and says so; any other failure is a
+    /// refusal, as is a folder that is not there.
+    #[test]
+    fn a_full_disk_is_no_unwritable_folder() {
+        use io::ErrorKind as K;
+        let dir = tempfile::tempdir().unwrap();
+        let check = |at: &Path, e: Option<K>| {
+            StorageLayout::assert_writable_dir(at, "storage.base_path", |_| {
+                e.map_or(Ok(()), |k| Err(k.into()))
+            })
+        };
+        assert_eq!(check(dir.path(), None), Ok(true));
+        assert_eq!(check(dir.path(), Some(K::StorageFull)), Ok(false));
+        assert_eq!(check(dir.path(), Some(K::QuotaExceeded)), Ok(false));
+        for other in [K::PermissionDenied, K::ReadOnlyFilesystem, K::Other] {
+            assert_eq!(
+                check(dir.path(), Some(other)),
+                Err(format!(
+                    "Directory is not writable (storage.base_path): {}",
+                    dir.path().display()
+                ))
+            );
+        }
+        assert!(check(&dir.path().join("gone"), Some(K::StorageFull)).is_err());
+    }
+
+    /// A write test that finds no room says so and leaves nothing behind. One whose file
+    /// cannot be removed refuses the folder, on a full disk too.
+    #[test]
+    fn a_test_file_that_stays_refuses_the_folder_on_a_full_disk_too() {
+        use io::ErrorKind as K;
+        let dir = tempfile::tempdir().unwrap();
+        let full = |_: &mut std::fs::File| Err(K::StorageFull.into());
+        let check = |probe: &dyn Fn(&Path) -> io::Result<()>| {
+            StorageLayout::assert_writable_dir(dir.path(), "storage.base_path", probe)
+        };
+        assert_eq!(
+            probe_with(dir.path(), full).unwrap_err().kind(),
+            K::StorageFull
+        );
+        assert_eq!(check(&|p| probe_with(p, full)), Ok(false));
+        assert!(names(dir.path()).is_empty());
+        // The removal fails: the file is gone already.
+        let gone = |p: &Path| {
+            probe_with(p, |file| {
+                std::fs::remove_file(p.join(&names(p)[0])).unwrap();
+                full(file)
+            })
+        };
+        assert_eq!(gone(dir.path()).unwrap_err().kind(), K::NotFound);
+        assert!(check(&gone).is_err());
+    }
+
     /// The probe leaves nothing behind, never touches an existing file, and fails
     /// in a folder this user cannot write.
     #[test]
@@ -397,7 +484,7 @@ mod tests {
         let keep = dir.path().join(".mokuro-write-test");
         std::fs::write(&keep, b"mine").unwrap();
         probe_writable(dir.path()).unwrap();
-        probe_writable(dir.path()).unwrap();
+        probe_room(dir.path()).unwrap();
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())

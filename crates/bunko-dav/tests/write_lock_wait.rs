@@ -327,13 +327,13 @@ async fn a_file_that_comes_while_a_request_waits_is_never_removed_by_it() {
 /// The conditions and the names of a request count for what is there after the wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_waited_is_judged_by_what_is_there_then() {
-    // A volume moved away meanwhile: nothing to delete, nothing to move.
-    for ask in [
-        Ask("DELETE", "S/V1.cbz", None),
-        Ask("DELETE", "S", None),
-        Ask("MOVE", "S/V1.cbz", Some("T/V1.cbz")),
-        Ask("MOVE", "S", Some("T")),
-        Ask("COPY", "S", Some("T")),
+    // A volume moved away meanwhile: it is gone, and there is nothing to move.
+    for (ask, status) in [
+        (Ask("DELETE", "S/V1.cbz", None), 204),
+        (Ask("DELETE", "S", None), 404),
+        (Ask("MOVE", "S/V1.cbz", Some("T/V1.cbz")), 404),
+        (Ask("MOVE", "S", Some("T")), 404),
+        (Ask("COPY", "S", Some("T")), 404),
     ] {
         let env = library();
         let other = hold(&env, &env.lib(""));
@@ -342,7 +342,7 @@ async fn a_request_that_waited_is_judged_by_what_is_there_then() {
         let before = tree(&env);
         drop(other);
         let r = done(task).await;
-        assert_eq!(r.code(), 404, "{} {}: {}", ask.0, ask.1, r.text());
+        assert_eq!(r.code(), status, "{} {}: {}", ask.0, ask.1, r.text());
         assert_eq!(tree(&env), before, "{} {}", ask.0, ask.1);
     }
 
@@ -431,13 +431,10 @@ fn waiting_requests_keep_no_thread() {
         let r = tokio::time::timeout(SOON, put).await.expect("answered");
         assert_eq!(r.code(), 201, "{}", r.text());
         drop(other);
-        let mut codes = Vec::new();
         for task in tasks {
-            codes.push(done(task).await.code());
+            assert_eq!(done(task).await.code(), 204);
         }
-        codes.sort();
-        assert_eq!(codes[0], 204, "{codes:?}");
-        assert!(codes[1..].iter().all(|c| *c == 404), "{codes:?}");
+        assert!(!env.lib("S/V1.webp").exists());
     });
 }
 

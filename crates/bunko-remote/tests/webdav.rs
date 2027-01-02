@@ -1009,10 +1009,10 @@ async fn a_folder_is_moved_copied_and_deleted_on_a_server_that_wants_its_final_s
         );
         let (found, _) = b.find_named("series", "c d").await.expect(server);
         assert!(found[0].is_dir, "{server}");
-        b.trash_folder("series/c d").await.expect(server);
+        b.trash_folder("series/c d", &[]).await.expect(server);
         assert!(!there("series/c d") && there("series/vol1.cbz"), "{server}");
         // Gone already.
-        assert_eq!(b.trash_folder("series/c d").await, Err(BErr::NotFound));
+        assert_eq!(b.trash_folder("series/c d", &[]).await, Err(BErr::NotFound));
 
         std::fs::write(s.lib.join("series/x"), b"x").unwrap();
         s.dav.propfind_cache().invalidate();
@@ -1093,9 +1093,9 @@ async fn a_409_for_a_delete_is_a_refusal() {
     };
     refused(b.trash("series/vol1.cbz", None).await, "a file");
     refused(b.delete_permanent("series/vol1.cbz").await, "for good");
-    refused(b.trash_folder("series").await, "a folder");
+    refused(b.trash_folder("series", &[]).await, "a folder");
     assert_eq!(b.trash("nope", None).await, Err(BErr::NotFound));
-    assert_eq!(b.trash_folder("nope").await, Err(BErr::NotFound));
+    assert_eq!(b.trash_folder("nope", &[]).await, Err(BErr::NotFound));
     // The question itself fails: no answer about the node, and it may pass.
     for looks in [500, 503, DROPPED] {
         answer(&s, move |m, _| match m {
@@ -1103,7 +1103,10 @@ async fn a_409_for_a_delete_is_a_refusal() {
             "PROPFIND" => Some(looks),
             _ => None,
         });
-        for r in [b.trash("nope", None).await, b.trash_folder("series").await] {
+        for r in [
+            b.trash("nope", None).await,
+            b.trash_folder("series", &[]).await,
+        ] {
             assert!(matches!(r, Err(BErr::Transient(_))), "{looks}: {r:?}");
         }
     }
@@ -2329,7 +2332,7 @@ async fn a_folder_put_back_with_a_hidden_name_is_named_again() {
     let files = ["series/vol1.cbz", "series/vol1.mokuro", HIDDEN];
     let was = as_it_is(&s.lib, &files);
     b.held(vec![held(HIDDEN, "v1", false)]);
-    b.trash_folder("series").await.unwrap();
+    b.trash_folder("series", &[]).await.unwrap();
     b.removed("series");
     s.out_of_band(|_| was.iter().for_each(put_back));
     let (items, c2) = page(b.changes(&c1).await.unwrap());
