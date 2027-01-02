@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 ### Fixed
+- **Bunko uploads files to a WebDAV server under temporary names.** The
+  server renames each file once the upload is complete. A volume you replace
+  stays available until then. If the server cannot rename a file, Bunko
+  uploads it under its final name and says so in the log.
+  Bunko removes leftover temporary files at the next start or after a day.
+- **Bunko lists WebDAV libraries folder by folder** on servers that return
+  only one level at a time, including those built on SabreDAV.
 - **When the server's disk is full, Bunko shows a page explaining how to make room.**
   You can still read volumes in Mokuro Reader and usually delete them. Bunko refuses
   uploads and new sign-ins and waits to start new OCR jobs. Normal service resumes

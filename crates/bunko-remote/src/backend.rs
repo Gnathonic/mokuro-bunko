@@ -393,6 +393,11 @@ pub trait Backend: Send + Sync + 'static {
         src: UploadSource<'_>,
         op: &mut OpCtx,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
+    /// The upload `op` to `to` was interrupted and is not taken up again: remove what is
+    /// there of it under a temporary name. By default there is none that can be told.
+    fn drop_upload(&self, _to: UploadTarget<'_>, _op: &OpCtx) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// New bytes for the file `pid` that the caller's index holds, in as few requests
     /// as the provider allows (the Status fast path, queue file v2 §6.6): no preflight
     /// read, no same-content check, and where the write's answer describes the new
