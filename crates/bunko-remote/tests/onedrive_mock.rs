@@ -963,6 +963,26 @@ async fn a_411_is_not_an_account_without_permanent_delete() {
     assert_eq!(e.mock.count("DELETE", "/me/drive/items/"), deletes);
 }
 
+/// OneDrive can answer 409 to a permanent delete, and take the same one a moment later. It
+/// says nothing about a name there: the outbox tries again, and it is no conflict.
+#[tokio::test]
+async fn a_permanent_delete_refused_with_409_can_be_tried_again() {
+    let e = env().await;
+    let l = library(&e.mock);
+    let deletes = e.mock.count("DELETE", "/me/drive/items/");
+    e.mock
+        .fault(Some("POST"), "/permanentDelete", 409, "resourceModified");
+    let r = e.be.delete_permanent(&l.v1m).await;
+    assert!(
+        matches!(&r, Err(BErr::Transient(why)) if why.contains("resourceModified")),
+        "{r:?}"
+    );
+    assert!(e.be.stat(&l.v1m).await.unwrap().is_some());
+    e.be.delete_permanent(&l.v1m).await.unwrap();
+    assert_eq!(e.mock.count("POST", "permanentDelete"), 2, "asked again");
+    assert_eq!(e.mock.count("DELETE", "/me/drive/items/"), deletes);
+}
+
 #[tokio::test]
 async fn forbidden_names_are_refused_before_any_request() {
     let e = env().await;
