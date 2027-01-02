@@ -71,11 +71,10 @@ pub fn siblings_among(dir: &Path, mut names: Vec<String>, cbzs: &[String]) -> Ve
     cbzs.iter().map(siblings_of).collect()
 }
 
-/// What the folder of the archive `cbz`, which is not there, still lists as that one's
-/// ([`Folder::left_files`]). `None`: it lists the archive, in some spelling. Nothing is left
-/// where that folder is not there, nor of a file that `went` in this request and is only listed
-/// still ([`bunko_store::fs::is_going`]).
-pub fn left_of(cbz: &Path, went: &HashSet<PathBuf>) -> io::Result<Option<Vec<PathBuf>>> {
+/// The files that the folder of the archive `cbz`, which is not there, still lists. `None`: it
+/// lists the archive, in some spelling. There is nothing where that folder is not there, nor is
+/// a file that `went` in this request and is only listed still ([`bunko_store::fs::is_going`]).
+pub fn files_without(cbz: &Path, went: &HashSet<PathBuf>) -> io::Result<Option<Vec<String>>> {
     use io::ErrorKind::{NotADirectory, NotFound};
     let dir = cbz.parent().unwrap_or(cbz);
     let entries = match bunko_store::fs::read_dir(dir).and_then(|entries| entries.collect()) {
@@ -100,9 +99,7 @@ pub fn left_of(cbz: &Path, went: &HashSet<PathBuf>) -> io::Result<Option<Vec<Pat
     {
         return Ok(None);
     }
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let left = Folder::new(&names).left_files(&archive);
-    Ok(Some(left.into_iter().map(|name| dir.join(name)).collect()))
+    Ok(Some(names))
 }
 
 /// Files by their names, each with its version.
@@ -118,6 +115,20 @@ pub fn left_versions(files: impl IntoIterator<Item = impl AsRef<Path>>) -> Versi
     };
     let files = files.into_iter();
     files.filter_map(|p| version(p.as_ref())).collect()
+}
+
+/// The archives that the text or layer `name`, which goes with the archive `cbz` beside it,
+/// would belong to if they were listed: `V.x.cbz` for `V.x.mokuro`, a layer of `V.cbz`, and
+/// `V.cbz` for the text of `V.edit.cbz`.
+pub fn other_archives(cbz: &str, name: &str) -> Vec<String> {
+    let own = sidecar_names::cbz_stem(cbz).map(sidecar_names::fold);
+    let text_of = sidecar_names::split_mokuro(name).map(|(stem, _)| stem);
+    let layer_of = sidecar_names::split_layer(name).map(|(stem, ..)| stem);
+    let stems = text_of.into_iter().chain(layer_of);
+    stems
+        .filter(|stem| own != Some(sidecar_names::fold(stem)))
+        .map(|stem| format!("{stem}.cbz"))
+        .collect()
 }
 
 /// `<stem>` when `name` is a bare primary sidecar `<stem>.mokuro[.gz]` (any case).

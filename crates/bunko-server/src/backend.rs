@@ -243,11 +243,19 @@ impl AuthBackend for DbAuthBackend {
     /// By the audit log: nothing else is left of such a volume.
     fn deleted_by(&self, virtual_path: &str, user: &str, left: &[String]) -> bool {
         let library = self.layout.library();
+        let Some(rel) = paths::library_rel(virtual_path) else {
+            return false;
+        };
+        // What can be a file of another volume that is out of sight is not left of this one.
+        let is_its = |file: &&String| {
+            let others = bunko_dav::other_archives(&rel, file);
+            others.is_empty()
+                || !hidden::are_out_of_sight(&self.db, &library, &others).contains(&true)
+        };
+        let left = left.iter().filter(is_its).map(|rel| library.join(rel));
+        let left: Vec<PathBuf> = left.collect();
         if !left.is_empty() {
-            let left: Vec<PathBuf> = left.iter().map(|rel| library.join(rel)).collect();
-            return paths::library_rel(virtual_path).is_some_and(|rel| {
-                hidden::left_by_a_delete(&self.db, &library, &rel, &left, Some(user))
-            });
+            return hidden::left_by_a_delete(&self.db, &library, &rel, &left, Some(user));
         }
         let volume = |path: &str| {
             let suffixes = [Suffix::Cbz, Suffix::MokuroGz, Suffix::Mokuro, Suffix::Webp];
@@ -255,11 +263,11 @@ impl AuthBackend for DbAuthBackend {
             suffixes.into_iter().find_map(stem).map(sidecar_names::fold)
         };
         // Somebody else's volume of that name can be away: whatever its spelling and its id.
-        let known = |rel: String| hidden::volumes_out_of_sight(&self.db, &library, &rel);
+        let known = hidden::volumes_out_of_sight(&self.db, &library, &rel);
         let asked = volume(virtual_path);
         let events = self.db.list_audit_events(200, Some(user));
         asked.is_some()
-            && paths::library_rel(virtual_path).and_then(known) == Some(Vec::new())
+            && known == Some(Vec::new())
             && events
                 .unwrap_or_default()
                 .iter()

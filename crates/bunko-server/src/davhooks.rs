@@ -146,6 +146,9 @@ impl DavHooks for ServerDavHooks {
     fn forget_ocr_sidecar(&self, rel: &str) {
         Self::log("forget_ocr_sidecar", self.db.forget_ocr_sidecar(rel));
     }
+    fn numbered_texts(&self, cbz: &Path) -> std::io::Result<Vec<(PathBuf, bunko_store::Meta)>> {
+        crate::ocr::orphans::numbered_texts(&self.library, &self.db, cbz)
+    }
     fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
         crate::library::hidden::are_out_of_sight(&self.db, &self.library, rels)
     }
@@ -218,16 +221,22 @@ impl DavHooks for ServerDavHooks {
         crate::library::owners::folder_moved(&self.db, &self.library, old, new, joins);
     }
 
-    fn primary_sidecar_leaving(&self, rel: &str, sidecar: &Path) {
+    fn primary_sidecar_leaving(&self, rel: &str, sidecar: &Path, cbz: &Path) {
         // 0.5.2 `_remember_primary_uuid`: a re-uploaded volume keeps its id (and reading
-        // progress) even though its sidecar went away first.
+        // progress) even though its sidecar went away first. Not when the volume was deleted
+        // while this was read, which takes the sidecar first, or renamed, which leaves it.
         if let Some(uuid) = sidecar_volume_uuid(sidecar) {
+            let there = || {
+                bunko_store::fs::exists(cbz)
+                    && bunko_store::fs::exists(sidecar)
+                    && !bunko_store::fs::is_removed(sidecar)
+            };
             Self::log(
                 "remember_volume_uuid",
-                self.db.remember_volume_uuid(rel, &uuid),
+                self.db.remember_volume_uuid_if(rel, &uuid, there),
             );
         }
-        self.each(|l| l.primary_sidecar_leaving(rel, sidecar));
+        self.each(|l| l.primary_sidecar_leaving(rel, sidecar, cbz));
     }
 
     fn archives_removed(&self, paths: &[PathBuf]) {

@@ -163,7 +163,11 @@ impl MetadataStore for DbMetadataStore {
         Ok(row)
     }
 
-    fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()> {
+    fn put_cached_volume_entry(
+        &self,
+        write: &CachedEntryWrite<'_>,
+        stands: &dyn Fn() -> bool,
+    ) -> StoreResult<()> {
         // bunko-db re-serialises the object in 0.5.2's `json.dumps(ensure_ascii=False)`
         // form and derives the identity with the same rule as `write.identity`.
         let entry: Map<String, Value> = match serde_json::from_str(write.entry_json)? {
@@ -178,6 +182,7 @@ impl MetadataStore for DbMetadataStore {
             &entry,
             (write.cbz_size, write.cbz_mtime, write.sidecar_key),
             write.identity.is_some(),
+            stands,
         )?;
         Ok(())
     }

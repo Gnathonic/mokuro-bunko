@@ -6,7 +6,9 @@
 //! files, written before the seal), and of the volume they are numbered after (their
 //! `volume` names it; a row, if any, is keyed by it). An orphan takes the canonical name when that is
 //! free; when it is taken the orphan is a stale second copy and goes. Anything else
-//! that looks numbered stays where it is, counted.
+//! that looks numbered stays where it is, counted. So does one while the server knows a
+//! volume of its name that the library does not list now. A volume that is deleted takes along
+//! the ones that would be its ([`numbered_texts`]).
 //!
 //! Names follow sidecar names rule 2 ([`sidecar_names`]): only a `.cbz` anchors, and a
 //! numbered name that is itself any archive's stem (`Vol_1.cbz`) is a volume, never an
@@ -22,16 +24,17 @@
 //! ([`bunko_core::fold_groups`]).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bunko_core::sidecar_names::{self, Folder};
-use bunko_db::Database;
+use bunko_db::{Database, OcrSidecar};
 use bunko_library::sidecar;
-use bunko_store::{Durability, Mode, Origin, Version, WriteIntent, fs};
+use bunko_store::{Durability, ErrorClass, Meta, Mode, Origin, Version, WriteIntent, classify, fs};
 use parking_lot::Mutex;
 
 use super::types::{PathLocks, mtime_ns, rel_of};
+use crate::library::hidden::are_out_of_sight;
 
 /// A folder's archive stems, as [`orphan_target`] needs them.
 pub struct OrphanStems<'a> {
@@ -39,6 +42,8 @@ pub struct OrphanStems<'a> {
     cbz: HashSet<&'a str>,
     /// Folded stems of every archive extension ([`sidecar_names::ARCHIVE_EXTENSIONS`]).
     archives: HashSet<String>,
+    /// The folded stem of a `.cbz` that is not there any more: it counts in any spelling.
+    gone: Option<String>,
 }
 
 impl<'a> OrphanStems<'a> {
@@ -46,6 +51,7 @@ impl<'a> OrphanStems<'a> {
         let mut stems = OrphanStems {
             cbz: HashSet::new(),
             archives: HashSet::new(),
+            gone: None,
         };
         for &name in names {
             if let Some(stem) = sidecar_names::cbz_stem(name) {
@@ -59,6 +65,10 @@ impl<'a> OrphanStems<'a> {
             }
         }
         stems
+    }
+
+    fn is_cbz(&self, stem: &str) -> bool {
+        self.cbz.contains(stem) || self.gone.as_ref() == Some(&sidecar_names::fold(stem))
     }
 }
 
@@ -79,12 +89,11 @@ fn orphan_of<'n>(name: &'n str, stems: &OrphanStems<'_>) -> Option<(String, &'n 
         return None;
     }
     let canonical = format!("{base}{}", &name[numbered.len()..]);
-    if stems.cbz.contains(base) {
+    if stems.is_cbz(base) {
         return Some((canonical, base));
     }
     let (stem, id) = base.rsplit_once('.')?;
-    (bunko_core::generations::is_layer_id(id) && stems.cbz.contains(stem))
-        .then_some((canonical, stem))
+    (bunko_core::generations::is_layer_id(id) && stems.is_cbz(stem)).then_some((canonical, stem))
 }
 
 /// Is `canonical` (a name [`orphan_target`] gave) taken in `names`, in any spelling rule
@@ -125,7 +134,8 @@ pub struct SweepReport {
     /// Of `unproven`: unchanged since judged, so not read again ([`Unproven`]).
     pub remembered: u64,
     /// Left in place: its canonical name is listed in another spelling that is not
-    /// the volume's file, or a case-variant group freezes it.
+    /// the volume's file, a case-variant group freezes it, or a volume of its name is
+    /// out of sight.
     pub left: u64,
     /// Locked, or a write failed: tried again after the next walk.
     pub failed: u64,
@@ -139,11 +149,17 @@ pub struct Unproven(pub Mutex<HashMap<String, Stamp>>);
 
 type Stamp = (u64, i128, Option<Version>);
 
+fn stamp_at(path: &Path) -> Option<Stamp> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), mtime_ns(&m), m.version().cloned()))
+}
+
 enum Swept {
     Moved,
     Removed,
     Unproven,
-    /// Its canonical name is another file's spelling, or it is frozen.
+    /// Its canonical name is another file's spelling, it is frozen, or it can be the text
+    /// of a volume out of sight.
     Left,
     /// No longer there, or no longer an orphan (the folder changed since the walk).
     Gone,
@@ -175,9 +191,7 @@ pub fn sweep_with(
     let mut report = SweepReport::default();
     let mut paced = false;
     for rel in orphans {
-        let stamp = fs::metadata(library.join(rel))
-            .ok()
-            .map(|m| (m.len(), mtime_ns(&m), m.version().cloned()));
+        let stamp = stamp_at(&library.join(rel));
         if stamp.is_some() && seen.0.lock().get(rel) == stamp.as_ref() {
             report.unproven += 1;
             report.remembered += 1;
@@ -208,6 +222,79 @@ pub fn sweep_with(
         }
     }
     report
+}
+
+/// Is the numbered text `rel` provably Bunko's own, and of the volume `anchor` with the archive
+/// `cbz`? With its provenance row.
+///
+/// Bunko's own: the content seal, or (0.7, before the seal) that row. And the collector's
+/// numbering of THIS volume: a numbered name alone is not, since a reader renaming `Vol (2)`
+/// to `Vol_2` uploads the new main (sealed again, C5) before it moves the archive. The
+/// collector wrote the archive's stem into `volume` (a reader writes the title it renames to)
+/// and keyed the row by that archive.
+fn proven(
+    library: &Path,
+    db: Option<&Database>,
+    rel: &str,
+    anchor: &str,
+    cbz: &Path,
+) -> std::io::Result<(bool, Option<OcrSidecar>)> {
+    let row = db.and_then(|db| db.get_ocr_sidecar(rel).ok().flatten());
+    let bytes = sidecar::read_sidecar_bytes(&library.join(rel))?;
+    let sealed = bunko_layout::seal::is_sealed(&bytes);
+    let text = serde_json::from_slice::<serde_json::Value>(super::upgrade::strip_bom(&bytes));
+    let names_anchor =
+        text.is_ok_and(|text| text.get("volume").and_then(|v| v.as_str()) == Some(anchor));
+    let volume = rel_of(library, cbz).map(|rel| sidecar_names::fold(&rel));
+    let row_ours = row
+        .as_ref()
+        .is_none_or(|r| Some(sidecar_names::fold(&r.volume_key)) == volume);
+    Ok((names_anchor && row_ours && (sealed || row.is_some()), row))
+}
+
+/// The numbered texts beside the archive `cbz` that [`sweep`] would take for that volume's, also
+/// when it is not there any more, each with what it was before it was read. An error when the
+/// storage does not give one now.
+pub fn numbered_texts(
+    library: &Path,
+    db: &Database,
+    cbz: &Path,
+) -> std::io::Result<Vec<(PathBuf, Meta)>> {
+    let mut out = Vec::new();
+    let archive = cbz.file_name().and_then(|n| n.to_str());
+    let (Some(dir), Some(archive)) = (cbz.parent(), archive.and_then(sidecar_names::cbz_stem))
+    else {
+        return Ok(out);
+    };
+    let Some((entries, groups)) = bunko_library::fsutil::listed_groups(dir, false) else {
+        return Ok(out);
+    };
+    let files = entries.iter().filter(|(_, is_dir)| !is_dir);
+    let names: Vec<&str> = files.map(|(name, _)| name.as_str()).collect();
+    let mut stems = OrphanStems::new(&names);
+    let folded = sidecar_names::fold(archive);
+    stems.gone = (!stems.archives.contains(&folded)).then_some(folded);
+    for name in &names {
+        let path = dir.join(name);
+        let (Some((_, anchor)), Some(rel)) = (orphan_of(name, &stems), rel_of(library, &path))
+        else {
+            continue;
+        };
+        let its = anchor == archive || stems.gone.as_deref() == Some(&*sidecar_names::fold(anchor));
+        if !its || groups.is_frozen(name) {
+            continue;
+        }
+        let read = fs::metadata(&path)
+            .and_then(|meta| Ok((meta, proven(library, Some(db), &rel, anchor, cbz)?.0)));
+        match read {
+            Ok((meta, true)) => out.push((path, meta)),
+            Ok((_, false)) => {}
+            // Gone, or no text that anybody can read.
+            Err(e) if matches!(classify(&e), ErrorClass::NotFound | ErrorClass::Other) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 fn sweep_one(
@@ -243,37 +330,37 @@ fn sweep_one(
     {
         return Ok(Swept::Left);
     }
-    // Bunko's own: the content seal, or (0.7, before the seal) its provenance row. And
-    // the collector's numbering of THIS volume: a numbered name alone is not, since a
-    // reader renaming `Vol (2)` to `Vol_2` uploads the new main (sealed again, C5) before
-    // it moves the archive. The collector wrote the archive's stem into `volume` (a
-    // reader writes the title it renames to) and keyed the row by that archive.
-    let row = db.and_then(|db| db.get_ocr_sidecar(rel).ok().flatten());
-    let bytes = sidecar::read_sidecar_bytes(&path).ok();
-    let sealed = bytes.as_deref().is_some_and(bunko_layout::seal::is_sealed);
-    let names_anchor = bytes
-        .as_deref()
-        .and_then(|b| {
-            serde_json::from_slice::<serde_json::Value>(super::upgrade::strip_bom(b)).ok()
-        })
-        .is_some_and(|d| d.get("volume").and_then(|v| v.as_str()) == Some(anchor));
-    let anchor_rel = names
-        .iter()
-        .find(|n| sidecar_names::cbz_stem(n) == Some(anchor))
-        .and_then(|cbz| rel_of(library, &dir.join(cbz)));
-    let row_ours = row
-        .as_ref()
-        .is_none_or(|r| Some(&r.volume_key) == anchor_rel.as_ref());
-    if !names_anchor || !row_ours || (!sealed && row.is_none()) {
-        return Ok(Swept::Unproven);
+    let its_own = sidecar_names::split_mokuro(rel).map(|(volume, _)| format!("{volume}.cbz"));
+    if let (Some(db), Some(its_own)) = (db, its_own)
+        && are_out_of_sight(db, library, &[its_own]) != [false]
+    {
+        return Ok(Swept::Left);
     }
+    let Some(archive) = names
+        .iter()
+        .copied()
+        .find(|n| sidecar_names::cbz_stem(n) == Some(anchor))
+    else {
+        return Ok(Swept::Gone);
+    };
+    let cbz = dir.join(archive);
+    let stamp = stamp_at(&path);
+    let Ok((true, row)) = proven(library, db, rel, anchor, &cbz) else {
+        return Ok(Swept::Unproven);
+    };
+    // Its exact bytes, read before anything is locked: a storage elsewhere can take long.
+    let bytes = sidecar::read_capped(&path, sidecar::MAX_SIDECAR_BYTES)
+        .map_err(|e| format!("could not read it: {e}"))?;
     let target = dir.join(&canonical);
     let locked = |p: &Path| format!("{} is locked by a WebDAV write", p.display());
+    // The archive's lock too, until all is done: a DELETE of the volume always holds that
+    // one, but not always the target's.
+    let _archive_guard = locks.try_lock(&cbz).ok_or_else(|| locked(&cbz))?;
     let _orphan_guard = locks.try_lock(&path).ok_or_else(|| locked(&path))?;
     let _target_guard = locks.try_lock(&target).ok_or_else(|| locked(&target))?;
-    // Decided again under both locks, from a fresh listing: a client's upload that
-    // reached either name, in any spelling, since the first listing is seen (no
-    // WebDAV write lands while the locks are held).
+    // Decided again under the locks, from a fresh listing: a client's upload that
+    // reached either name, in any spelling, since the first listing is seen, and so is
+    // that the volume was deleted (no WebDAV write lands while the locks are held).
     let Some((entries, groups)) = bunko_library::fsutil::listed_groups(dir, false) else {
         return Ok(Swept::Gone);
     };
@@ -283,8 +370,11 @@ fn sweep_one(
         .map(|(n, _)| n.clone())
         .collect();
     let names: Vec<&str> = listed.iter().map(String::as_str).collect();
-    if !names.contains(&name) {
+    if !names.contains(&name) || !names.contains(&archive) {
         return Ok(Swept::Gone);
+    }
+    if stamp_at(&path) != stamp {
+        return Err("it changed while it was read".into());
     }
     if orphan_of(name, &OrphanStems::new(&names)).map(|(c, _)| c) != Some(canonical.clone())
         || groups.is_frozen(name)
@@ -307,9 +397,6 @@ fn sweep_one(
     } else {
         // The orphan's exact bytes, under the name a reader matches, free in the
         // listing taken under the locks.
-        let stamp = super::types::stamp_of(&path);
-        let bytes = sidecar::read_capped(&path, sidecar::MAX_SIDECAR_BYTES)
-            .map_err(|e| format!("could not read it: {e}"))?;
         let intent = WriteIntent::new(Mode::CreateNew, Origin::Upgrade, Durability::Sync);
         let tmp = target.with_file_name(format!(".{canonical}.orphan.tmp"));
         super::upgrade::stage_and_publish(&tmp, &target, &bytes, &intent)
@@ -317,7 +404,7 @@ fn sweep_one(
         // The new row is as young as the new file, which says "as Bunko wrote it" (see
         // [`super::unusable`]). An orphan somebody has changed since gets none.
         let own = bunko_layout::seal::is_sealed(&bytes)
-            || super::unusable::bunkos_own(library, db, &path, stamp);
+            || super::unusable::bunkos_own(library, db, &path, stamp.map(|(len, at, _)| (len, at)));
         if let (Some(db), Some(row), Some(target_rel), true) =
             (db, &row, rel_of(library, &target), own)
         {

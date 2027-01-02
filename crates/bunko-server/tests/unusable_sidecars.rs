@@ -3149,7 +3149,7 @@ mod server {
     /// storage status has the notices.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_started_server_shows_what_blocks_ocr() {
-        let server = Server::new(LibraryBackend::Local, None, |library| {
+        let mut server = Server::new(LibraryBackend::Local, None, |library| {
             for name in ["V", "W"] {
                 put(library, &format!("S/{name}.cbz"), &cbz(1));
             }
@@ -3163,6 +3163,8 @@ mod server {
             old.unwrap().set_modified(hour_ago).unwrap();
         })
         .await;
+        // A look leaves a file whose volume is being written just then, as by its new cover.
+        server.services.sidecar_look_every = Duration::from_millis(200);
         server.start();
         eventually("the first looks", || server.notices().len() == 3).await;
         let notices = server.notices();

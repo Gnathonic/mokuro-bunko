@@ -550,7 +550,8 @@ fn install(req: &CollectRequest) -> Outcome {
         let Some((plain, gz)) = listed_sidecar_paths(&cbz, &row.sidecar_suffix()) else {
             return Outcome::Superseded(SHADOWED.into());
         };
-        // The archive's lock too: a DELETE of the volume holds only that one.
+        // The archive's lock too: a DELETE of the volume always holds that one, but not
+        // always the text's.
         guards = match lock_both(&req.locks, &cbz, &plain) {
             Ok(both) => both.into(),
             Err(path) => return locked(path, &cbz),

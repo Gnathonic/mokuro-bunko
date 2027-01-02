@@ -1171,7 +1171,8 @@ impl Upgrade {
             "the volume is in a case-variant group, or its OCR's name is another volume's"
                 .to_string()
         })?;
-        // The archive's lock too: a DELETE of the volume holds only that one.
+        // The archive's lock too: a DELETE of the volume always holds that one, but not
+        // always the text's.
         let lock = |p: &Path| {
             self.locks.try_lock(p).ok_or_else(|| SwapError {
                 locked: Some(super::collect::locked(p, cbz)),

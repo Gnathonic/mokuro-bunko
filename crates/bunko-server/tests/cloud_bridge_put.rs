@@ -672,6 +672,13 @@ async fn an_overwrite_and_a_sidecar_put_land_in_the_cloud() {
     let url = "/mokuro-reader/Series/Vol%201.cbz";
     let head = server.dav("HEAD", url, &[], None).await;
     let etag = head.header("etag").unwrap().to_string();
+    // Bunko holds the archive's name while it writes the cover beside it, and a PUT does not
+    // wait for it (423): the cover first.
+    let locks = server.services.dav.write_locks();
+    eventually("the cover is there", Duration::from_secs(30), || {
+        cloud(&fake, "Series/Vol 1.webp").is_some() && locks.held_count() == 0
+    })
+    .await;
 
     let v2 = cbz(2, 99);
     let r = server.put(url, &v2, &[("if-match", &etag)]).await;
@@ -1616,6 +1623,12 @@ async fn a_file_sent_in_place_of_an_unlisted_volume_stays_its_uploaders() {
         })
         .await;
         assert_eq!(bunko_store::fs::exists(&root), !away.is_empty(), "{what}");
+        // Bunko can still be at work on the first uploads; a PUT does not wait for it (423).
+        let locks = server.services.dav.write_locks();
+        eventually("no write is under way", Duration::from_secs(30), || {
+            locks.held_count() == 0
+        })
+        .await;
 
         let r = ask("bob", "PUT", &volume(2), Some(second)).await;
         assert_eq!(r.0, 201, "{what}: {}", r.1);

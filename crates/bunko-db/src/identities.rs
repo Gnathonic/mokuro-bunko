@@ -167,13 +167,26 @@ impl Database {
         library_relative_path: &str,
         volume_uuid: &str,
     ) -> Result<()> {
+        self.remember_volume_uuid_if(library_relative_path, volume_uuid, || true)
+    }
+
+    /// [`Self::remember_volume_uuid`], unless the volume is gone: only while it `stands`
+    /// ([`Self::write_while`]).
+    pub fn remember_volume_uuid_if(
+        &self,
+        library_relative_path: &str,
+        volume_uuid: &str,
+        stands: impl Fn() -> bool,
+    ) -> Result<()> {
         let Some(key) = normalize_volume_key(library_relative_path) else {
             return Ok(());
         };
         if pyfmt::strip(volume_uuid).is_empty() {
             return Ok(());
         }
-        self.write(|conn| upsert_volume_identity(conn, &key, volume_uuid))
+        self.write_while(stands, |conn| {
+            upsert_volume_identity(conn, &key, volume_uuid)
+        })
     }
 
     /// The id this archive's primary last carried.
@@ -194,7 +207,7 @@ impl Database {
         let Some(key) = normalize_volume_key(library_relative_path) else {
             return Ok(());
         };
-        self.write(|conn| {
+        self.forget(|conn| {
             forget_entry(conn, &key)?;
             conn.execute(
                 "DELETE FROM volume_identities WHERE volume_key IN (?, ?)",
@@ -243,7 +256,7 @@ impl Database {
             return Ok(0);
         };
         let upper = slash_prefix_upper(&head);
-        self.write(|conn| {
+        self.forget(|conn| {
             forget_entries(conn, &head, &upper)?;
             Ok(conn
                 .prepare_cached(
@@ -266,7 +279,7 @@ impl Database {
         if old == new {
             return Ok(0);
         }
-        self.write(|conn| {
+        self.forget(|conn| {
             forget_entry(conn, &old)?;
             Ok(conn.execute(
                 "UPDATE OR REPLACE volume_identities SET volume_key = ? \
@@ -291,7 +304,7 @@ impl Database {
             return Ok(0);
         }
         let upper = slash_prefix_upper(&old_head);
-        self.write(|conn| {
+        self.forget(|conn| {
             forget_entries(conn, &old_head, &upper)?;
             Ok(conn
                 .prepare_cached(
@@ -669,5 +682,68 @@ mod tests {
         db.forget_volume_uuid("S/v.CBZ").unwrap();
         assert_eq!(db.rename_volume_uuid("S/w.CBZ", "S/x.cbz").unwrap(), 1);
         assert_eq!(keys(db.known_volumes("S").unwrap()), ["S/x.cbz"]);
+    }
+
+    /// What is known of a volume is written only while its archive is there. One that goes right
+    /// after that look is forgotten: then it is looked at again.
+    #[test]
+    fn nothing_is_kept_of_a_volume_that_is_forgotten_meanwhile() {
+        let forgets: [fn(&Database) -> Result<usize>; 4] = [
+            |db| db.forget_volume_uuid("S/V.cbz").map(|()| 0),
+            |db| db.forget_volume_uuids_under_prefix("S"),
+            |db| db.rename_volume_uuid("S/V.cbz", "S/W.cbz"),
+            |db| db.rename_volume_uuids_under_prefix("S", "T"),
+        ];
+        let compiled = obj(json!({"volume_uuid": "u1", "mokuro_sha256": "abc"}));
+        for (n, forget) in forgets.into_iter().enumerate() {
+            for stays in [false, true] {
+                for id_only in [false, true] {
+                    let (_dir, db) = temp_db();
+                    let looks = std::cell::Cell::new(0);
+                    let stands = || {
+                        looks.set(looks.get() + 1);
+                        if looks.get() == 1 {
+                            forget(&db).unwrap();
+                        }
+                        looks.get() == 1 || stays
+                    };
+                    match id_only {
+                        true => db.remember_volume_uuid_if("S/V.cbz", "u1", stands),
+                        false => {
+                            let stat = (1, 2.0, "");
+                            db.put_cached_volume_entry_with(
+                                "S/V.cbz", "s", &compiled, stat, true, stands,
+                            )
+                        }
+                    }
+                    .unwrap();
+                    let known: &[&str] = if stays { &["S/V.cbz"] } else { &[] };
+                    let what = format!("{n}, stays: {stays}, only an id: {id_only}");
+                    assert_eq!(keys(db.known_volumes("S").unwrap()), known, "{what}");
+                    assert_eq!(looks.get(), 2, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The look at the archive can take as long as its disk likes: every other write goes on.
+    #[test]
+    fn a_look_at_an_archive_holds_up_no_other_write() {
+        let (_dir, db) = temp_db();
+        let db = std::sync::Arc::new(db);
+        let stands = || {
+            let (other, (done, heard)) = (db.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                other.record_volume_upload("T/V.cbz", "alice").unwrap();
+                done.send(()).unwrap();
+            });
+            let waited = heard.recv_timeout(std::time::Duration::from_secs(10));
+            waited.expect("another write goes on");
+            true
+        };
+        db.remember_volume_uuid_if("S/V.cbz", "u1", stands).unwrap();
+        db.put_cached_volume_entry_with("S/W.cbz", "s", &Map::new(), (1, 2.0, ""), true, stands)
+            .unwrap();
+        assert_eq!(keys(db.known_volumes("S").unwrap()), ["S/V.cbz", "S/W.cbz"]);
     }
 }

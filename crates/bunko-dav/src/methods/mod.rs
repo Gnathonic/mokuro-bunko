@@ -714,12 +714,13 @@ pub(crate) fn primary_leaving(inner: &Inner, req: &Req, phys: &Path) {
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let folder = bunko_core::sidecar_names::Folder::new(&names);
-    if names
+    if let Some(archive) = names
         .iter()
         .filter(|n| bunko_core::sidecar_names::cbz_stem(n).is_some())
-        .any(|archive| folder.primary_of(archive) == Some(name.as_str()))
+        .find(|archive| folder.primary_of(archive) == Some(name.as_str()))
     {
-        req.ctx.hooks.primary_sidecar_leaving(&rel, phys);
+        let cbz = dir.join(archive);
+        req.ctx.hooks.primary_sidecar_leaving(&rel, phys, &cbz);
     }
 }
 
@@ -737,7 +738,8 @@ pub(crate) struct Effects {
     pub listings: Vec<String>,
     /// Physical library paths that changed.
     pub changed: Vec<PathBuf>,
-    /// Library archives and folders that were deleted, and are forgotten by these names.
+    /// Library archives and folders that were deleted or moved away, and are forgotten by
+    /// these names.
     pub deleted: Vec<String>,
     /// The files whose removal the storage said yes to. It can still list them
     /// ([`bunko_store::fs::is_going`]).

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bunko_dav::{DavHooks, PersonalOverlays};
+use bunko_dav::{DavHooks, PersonalOverlays, left_names};
 use bunko_db::{AuditDetails, Database, NewAuditEvent};
 use bunko_library::compat::normalize_volume_title_key;
 use bunko_library::store::MetadataStore;
@@ -264,6 +264,7 @@ impl CloudHooks for ServerCloudHooks {
                 crate::library::owners::folder_removed(&self.db, &self.root, old);
             }
             if let (Some(old), Some(new)) = (old.as_deref(), new.as_deref()) {
+                let mut left = Vec::new();
                 for cbz in &volumes {
                     let Some(new_rel) = self.rel(cbz) else {
                         continue;
@@ -275,12 +276,14 @@ impl CloudHooks for ServerCloudHooks {
                         format!("{old}/{suffix}")
                     };
                     self.dav.volume_moved(&old_rel, &new_rel, false);
+                    left.extend(left_names(&old_rel, &new_rel));
                 }
                 self.dav.rename_ocr_sidecars_under_prefix(old, new);
                 self.dav.rename_volume_uuids_under_prefix(old, new);
                 // After the upload records: a folder joining a series is judged by
                 // the uploaders of what it holds (OWN-5).
                 crate::library::owners::folder_moved(&self.db, &self.root, old, new, joins);
+                self.dav.forget_other_spellings(&left);
                 if let Some(o) = &self.overlays {
                     o.rename_prefix(old, new);
                 }
@@ -311,7 +314,11 @@ impl CloudHooks for ServerCloudHooks {
             if let Some(new) = new.as_deref() {
                 self.forget_ocr_records(to, new, false);
             }
-            if is_cbz(from) && is_cbz(to) && old.is_some() && new.is_some() {
+            if let (Some(old), Some(new)) = (old, new)
+                && is_cbz(from)
+                && is_cbz(to)
+            {
+                self.dav.forget_other_spellings(&left_names(&old, &new));
                 self.dav.archive_moved(from, to);
             }
             if is_cbz(from) {

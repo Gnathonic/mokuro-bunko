@@ -102,6 +102,8 @@ pub struct Database {
     pub(crate) bcrypt_cost: u32,
     pub(crate) users_version: AtomicU64,
     pub(crate) last_audit_prune: Mutex<Option<Instant>>,
+    /// How many times something was forgotten of a volume ([`Database::write_while`]).
+    forgotten: AtomicU64,
     /// When a token's last use could not be written (`tokens.rs` `touch_auth_token`).
     pub(crate) touch_failed: Mutex<Option<Instant>>,
     /// See `users.rs` `dummy_hash`: made on the first failed lookup.
@@ -226,6 +228,7 @@ impl Database {
             bcrypt_cost: options.bcrypt_cost.clamp(4, 31),
             users_version: AtomicU64::new(0),
             last_audit_prune: Mutex::new(None),
+            forgotten: AtomicU64::new(0),
             touch_failed: Mutex::new(None),
             dummy_hash: std::sync::OnceLock::new(),
         };
@@ -374,6 +377,42 @@ impl Database {
             tracing::warn!(error = %e, "rollback failed");
         }
         outcome
+    }
+
+    /// [`Self::write`] for what forgets something of a volume, or takes it to another name:
+    /// [`Self::write_while`] asks again then.
+    pub(crate) fn forget<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.write(|conn| {
+            self.forgotten.fetch_add(1, Ordering::SeqCst);
+            f(conn)
+        })
+    }
+
+    /// [`Self::write`] of what is known of a volume, only while that volume `stands`: its
+    /// archive is there. Whoever deletes it removes the archive first and forgets it after, so
+    /// what is written here is forgotten too, or `stands` is asked again and says no. It is
+    /// never asked during the write: a disk that hangs holds up no other one.
+    pub(crate) fn write_while(
+        &self,
+        stands: impl Fn() -> bool,
+        f: impl Fn(&Connection) -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let seen = self.forgotten.load(Ordering::SeqCst);
+            if !stands() {
+                return Ok(());
+            }
+            let written = self.write(|conn| {
+                let as_seen = self.forgotten.load(Ordering::SeqCst) == seen;
+                if as_seen {
+                    f(conn)?;
+                }
+                Ok(as_seen)
+            })?;
+            if written {
+                return Ok(());
+            }
+        }
     }
 
     /// Run the read-only closure `f` on a pooled read connection (or the writer when the

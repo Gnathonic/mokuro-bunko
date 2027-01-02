@@ -547,8 +547,9 @@ fn compiled_without_its_sidecar(object: &JsonObject, stats: &VolumeStats) -> boo
 /// Cache a compiled entry. `frozen`: the volume is in a case-variant group
 /// ([`bunko_core::fold_groups`]); its entry is cached (a read), but its recorded
 /// identity (`volume_identities`) is not re-keyed from it until the group is merged.
-/// Nothing is cached for an archive that went while it was read: its row would say that
-/// Bunko knows a volume that somebody has just deleted.
+/// Nothing is cached for an archive that went while it was read, or has another in its place:
+/// a row says that Bunko knows the volume, and by which id. The store asks right before it
+/// writes, as a DELETE can come until then ([`MetadataStore::put_cached_volume_entry`]).
 fn put_entry(
     store: &dyn MetadataStore,
     cbz_path: &Path,
@@ -557,16 +558,18 @@ fn put_entry(
     stats: &VolumeStats,
     frozen: bool,
 ) -> StoreResult<()> {
-    if !fsutil::is_file(cbz_path) {
-        return Ok(());
-    }
+    let stands = || {
+        fsutil::stat(cbz_path).is_some_and(|now| {
+            now.is_file() && size_of(&now) == stats.cbz_size && py_mtime(&now) == stats.cbz_mtime
+        }) && !bunko_store::fs::is_removed(cbz_path)
+    };
     let object = entry_to_object(entry);
     let text = pyjson::dumps(
         &JsonValue::Object(object.clone()),
         DumpOptions::DEFAULT_UTF8,
     )
     .unwrap_or_default();
-    store.put_cached_volume_entry(&CachedEntryWrite {
+    let write = CachedEntryWrite {
         volume_key: key,
         series_key,
         entry_json: &text,
@@ -578,7 +581,8 @@ fn put_entry(
         } else {
             identity_from_entry(&object)
         },
-    })
+    };
+    store.put_cached_volume_entry(&write, &stands)
 }
 
 /// Is the archive `cbz_path` (in a series folder directly under the library root) in a

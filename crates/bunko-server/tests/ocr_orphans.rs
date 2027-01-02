@@ -198,7 +198,8 @@ fn a_numbered_name_of_another_volume_is_never_swept() {
     std::fs::write(lib.join("A/V1_2.mokuro"), &renamed).unwrap();
     // B: the canonical name is free: V1 would have been given V1_2's text.
     std::fs::write(lib.join("B/V1_2.mokuro"), &renamed).unwrap();
-    // C: a row, but another volume's (Bunko once OCR'd a real `V1_2.cbz` there).
+    // C: a row, but another volume's (Bunko once OCR'd a real `V1_2.cbz` there, which is not
+    // listed now).
     std::fs::write(lib.join("C/V1_2.mokuro"), LEGACY).unwrap();
     h.db.as_ref()
         .unwrap()
@@ -239,5 +240,5 @@ fn a_numbered_name_of_another_volume_is_never_swept() {
             .unwrap()
             .is_some()
     );
-    assert_eq!(h.s.orphans_unproven, 3);
+    assert_eq!((h.s.orphans_unproven, h.s.orphans_left), (2, 1));
 }

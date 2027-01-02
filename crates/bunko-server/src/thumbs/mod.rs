@@ -27,7 +27,7 @@
 //! Neither pass enters a frozen case-variant group (`bunko_core::fold_groups`: its
 //! members, the files rule 2 gives their archives, member folders) nor a series
 //! spelled like a reader's per-user name; a cover or marker is written under the
-//! WebDAV write lock of its name.
+//! WebDAV write locks of its archive and of its name.
 //!
 //! **A cloud library** (0.8 §8, D13, D14): covers are made as archives arrive (the
 //! store's change events, plus one walk of its index at start and after a `Rescan`),
@@ -81,8 +81,10 @@ pub const MAX_DECODE_BYTES: u64 = 192 * 1024 * 1024;
 pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest cover side accepted.
 pub const MAX_SIDE: u32 = 20_000;
-/// How soon a cloud library looks again at an archive a case merge was moving.
+/// How soon a cloud library looks again at an archive that a case merge was moving.
 const MERGE_RETRY: Duration = Duration::from_secs(5);
+/// How soon at one that another write had: that is over in a moment, mostly.
+const WRITE_RETRY: Duration = Duration::from_secs(1);
 
 /// How long a cover this process made follows its archive. A reader renaming a volume
 /// moves what it listed before it began, the cover before the archive, so a cover made
@@ -109,6 +111,9 @@ pub struct MadeCovers(
     /// The WebDAV write locks (the folded per-name lock a PUT and the OCR install
     /// take), once the server has set them ([`Thumbnails::set_locks`]).
     std::sync::OnceLock<crate::ocr::types::PathLocks>,
+    /// The archives another write held when their cover's turn came, or replaced since they
+    /// were read: the pass that makes the covers hands them back for a later one.
+    Mutex<Vec<PathBuf>>,
 );
 
 /// A write lock on a cover or marker name could not be had: a WebDAV write holds it.
@@ -199,6 +204,38 @@ impl MadeCovers {
             None => Ok(None),
             Some(locks) => locks.try_lock(path).map(Some).ok_or(NameHeld),
         }
+    }
+
+    /// The WebDAV write lock on the archive `cbz`, asked for before that of the file to
+    /// write beside it: a DELETE of the volume always holds the archive's, but not always
+    /// that file's. Held for the write itself only, after another look at the archive, and
+    /// never waited for: whoever has it can be waiting for the cover lock. When another
+    /// write has it, the archive gets its turn later.
+    fn lock_archive(&self, cbz: &Path) -> Result<Option<Box<dyn Send>>, NameHeld> {
+        self.write_lock(cbz)
+            .inspect_err(|_| self.3.lock().push(cbz.to_path_buf()))
+    }
+
+    /// No other write has the archive, or not for long: a new one is announced while its
+    /// upload still holds it. Nothing is held here.
+    fn archive_free(&self, cbz: &Path) -> bool {
+        for _ in 0..20 {
+            if self.write_lock(cbz).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.lock_archive(cbz).is_ok()
+    }
+
+    /// The archive `cbz` is the one that was read, by its stamp. Another one in its place
+    /// gets its turn later, like one that another write has.
+    fn is_still(&self, cbz: &Path, read: Stamp) -> bool {
+        let now = stamp(cbz);
+        if now.is_some_and(|now| now != read) {
+            self.3.lock().push(cbz.to_path_buf());
+        }
+        now == Some(read) && !fs::is_removed(cbz)
     }
 
     /// The record of `cover` is kept under its folder as the disk names it, plus its
@@ -309,7 +346,23 @@ impl MadeCovers {
     /// uploaded the same picture again as a new one, and a replaced archive's cover
     /// would stay beside the archive moved over it. For a WebDAV MOVE the worker never
     /// covers `to` before this hook ran ([`Moving`]).
+    ///
+    /// Called under the write locks of the MOVE, so no DELETE of `to` comes in between.
     pub fn archive_moved(&self, from: &Path, to: &Path) {
+        self.cover_follows(from, to, None);
+    }
+
+    /// [`Self::archive_moved`] for a move seen in the cloud, which has no locks: the
+    /// archive's is taken here, and the archive looked at again under it: `moved` is its
+    /// stamp as the move was told of. Another write that keeps it, or another archive in its
+    /// place, has the cover made again later.
+    fn archive_moved_in_the_cloud(&self, from: &Path, to: &Path, moved: Option<Stamp>) {
+        self.archive_free(to);
+        self.cover_follows(from, to, Some(moved));
+    }
+
+    /// `moved`: with the archive's lock, and only for the archive of this stamp.
+    fn cover_follows(&self, from: &Path, to: &Path, moved: Option<Option<Stamp>>) {
         if crate::ocr::owed::merge_busy(from) || crate::ocr::owed::merge_busy(to) {
             return;
         }
@@ -317,6 +370,10 @@ impl MadeCovers {
         let Some((cover, size)) = Self::take_left(&mut made, from) else {
             return;
         };
+        let archive = moved.map_or(Ok(None), |_| self.write_lock(to));
+        if archive.is_err() || moved.is_some_and(|m| m.is_none() || stamp(to) != m) {
+            return self.give_up(&cover, to);
+        }
         // The cover `to` may have, as Bunko writes it (the listed spelling, else the
         // archive's): none when every listed spelling is another archive's (a hidden
         // case variant's own cover). Then the made cover goes: a second spelling is
@@ -533,12 +590,19 @@ impl NoCoverSet {
 
     /// Record that `cbz` (this version of it) has no cover.
     pub fn insert(&self, cbz: &Path) -> std::io::Result<()> {
-        let Some(k) = self.key(cbz) else {
+        self.insert_read(cbz, stamp(cbz))
+    }
+
+    /// [`Self::insert`] for the version that was read, which another may have replaced.
+    fn insert_read(&self, cbz: &Path, read: Option<Stamp>) -> std::io::Result<()> {
+        let rel = crate::ocr::types::rel_of(&self.library, cbz);
+        let Some((rel, (size, mtime))) = rel.zip(read) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "the archive is not in the library",
             ));
         };
+        let k = (rel, size, mtime);
         self.unchecked.lock().remove(&k.0);
         let rows = {
             let mut set = self.set.lock();
@@ -806,6 +870,14 @@ fn ensure_cover(
     if made.1.passes_over(cbz) {
         return Ok(false);
     }
+    // Nor while another write has it: nothing could be written beside it.
+    if !made.archive_free(cbz) {
+        return Ok(false);
+    }
+    // The archive that is read: what comes of it is for this one alone.
+    let Some(read) = stamp(cbz) else {
+        return Ok(false);
+    };
     let name = cbz
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -837,19 +909,28 @@ fn ensure_cover(
         Cover::None(why) => {
             info!("No cover image found in: {name} ({why})");
             match nocover {
-                Some(set) => set
-                    .insert(cbz)
-                    .map_err(|e| format!("could not record the missing cover: {e}"))?,
+                Some(set) => {
+                    set.insert_read(cbz, Some(read))
+                        .map_err(|e| format!("could not record the missing cover: {e}"))?;
+                    // Another one there now may have a picture.
+                    made.is_still(cbz, read);
+                }
                 // Never a marker another archive's listed `.nocover` would be, nor one
-                // in a frozen case-variant group; written under the WebDAV write lock
-                // of its name, the name looked up again under it.
+                // in a frozen case-variant group; written under the WebDAV write locks
+                // of the archive and of its name, both looked at again under them.
                 None => {
                     if let Some(marker) = bunko_library::sidecar::sibling(cbz, ".nocover") {
+                        let Ok(_archive) = made.lock_archive(cbz) else {
+                            return Ok(false);
+                        };
                         let Ok(_guard) = made.write_lock(&marker) else {
                             return Ok(false);
                         };
-                        if bunko_library::sidecar::sibling(cbz, ".nocover").as_ref()
-                            == Some(&marker)
+                        // Not when it was deleted since, or another one has its name: that
+                        // one was not read.
+                        if made.is_still(cbz, read)
+                            && bunko_library::sidecar::sibling(cbz, ".nocover").as_ref()
+                                == Some(&marker)
                         {
                             fs::File::create(marker)
                                 .map_err(|e| format!("could not write the .nocover marker: {e}"))?;
@@ -863,7 +944,7 @@ fn ensure_cover(
     let webp = bunko_thumb::make_thumbnail_limited(&bytes, MAX_DECODE_BYTES, MAX_SIDE)
         .map_err(|e| format!("Failed to generate thumbnail for {name}: {e}"))?;
     drop(bytes);
-    if !publish_cover(cbz, &webp, busy, made)? {
+    if !publish_cover(cbz, read, &webp, busy, made)? {
         return Ok(false);
     }
     // A marker the archive no longer needs: one that landed while the cover was made,
@@ -900,7 +981,8 @@ fn ensure_cover(
     Ok(true)
 }
 
-/// Write `webp` as `cbz`'s cover; false when the archive was gone. A reader renaming a
+/// Write `webp` as the cover of `cbz`, whose stamp was `read` when the picture was taken from
+/// it; false when that archive was gone, or another had its name. A reader renaming a
 /// volume moves its cover first and the archive last, and its series rename then moves
 /// both again: a cover made from the archive while it moved would land where nothing
 /// is left, an orphan that keeps the old folder from ever emptying. False too when a
@@ -908,14 +990,21 @@ fn ensure_cover(
 /// while a MOVE brings the archive in under this name ([`Moving`]): the move takes its
 /// cover along. A published cover is recorded in `made`, for the archive's move to
 /// take along.
-fn publish_cover(cbz: &Path, webp: &[u8], busy: Busy, made: &MadeCovers) -> Result<bool, String> {
-    publish_cover_with(cbz, webp, busy, made, &|_| {})
+fn publish_cover(
+    cbz: &Path,
+    read: Stamp,
+    webp: &[u8],
+    busy: Busy,
+    made: &MadeCovers,
+) -> Result<bool, String> {
+    publish_cover_with(cbz, read, webp, busy, made, &|_| {})
 }
 
 /// [`publish_cover`], calling `before_record` between the archive's last check and the
 /// record (tests land a MOVE or DELETE there).
 fn publish_cover_with(
     cbz: &Path,
+    read: Stamp,
     webp: &[u8],
     busy: Busy,
     made: &MadeCovers,
@@ -924,7 +1013,12 @@ fn publish_cover_with(
     let covers = made;
     let moving = &made.1;
     let mut made = made.0.lock();
-    if !fs::exists(cbz) || busy(cbz) {
+    let Ok(_archive) = covers.lock_archive(cbz) else {
+        // By a MOVE to this name: sent back to it as soon as that is over.
+        moving.passes_over(cbz);
+        return Ok(false);
+    };
+    if !covers.is_still(cbz, read) || busy(cbz) {
         return Ok(false);
     }
     // After the archive was found: a MOVE that brought it here registered before its
@@ -985,15 +1079,23 @@ fn publish_cover_with(
             let _ = fs::remove_file(&tmp);
             failed(e)
         })?;
-    // Moved away while the cover was published: take it back.
-    if !fs::exists(cbz) {
-        let _ = fs::remove_file(&out);
-        return Ok(false);
+    // Gone while the cover was published (in the storage itself: no WebDAV write moves or
+    // deletes it now): take it back.
+    let gone = !fs::exists(cbz);
+    if gone {
+        match fs::remove_file(&out) {
+            Ok(()) => return Ok(false),
+            // Recorded, so that it goes with the news of the archive's removal.
+            Err(e) => warn!(
+                "could not remove the cover of an archive that is gone, {}: {e}",
+                out.display()
+            ),
+        }
     }
     before_record(cbz);
     MadeCovers::prune(&mut made);
     made.insert(MadeCovers::key(&out), (webp.len() as u64, Instant::now()));
-    Ok(true)
+    Ok(!gone)
 }
 
 /// Every file below `dir`, leaving out what a case-variant group freezes (its members,
@@ -1121,7 +1223,6 @@ impl FollowUps {
     }
 
     /// Wait until every follow-up handed over so far has run.
-    #[cfg(test)]
     fn flush(&self) {
         let Some(tx) = self.0.lock().clone() else {
             return;
@@ -1145,10 +1246,14 @@ impl bunko_dav::DavHooks for Thumbnails {
         // the cover worker leaves the new name to it, as during a WebDAV MOVE. Its
         // archive is in the index already, so a worker that got there first is met by
         // the follow-up (`MadeCovers::archive_moved`).
-        let moving = bunko_remote::store::on_events_thread().then(|| self.made.moving(to));
+        let in_the_cloud = bunko_remote::store::on_events_thread();
+        let moving = in_the_cloud.then(|| (self.made.moving(to), stamp(to)));
         let (made, f, t) = (self.made.clone(), from.to_path_buf(), to.to_path_buf());
         self.follow.run(move || {
-            made.archive_moved(&f, &t);
+            match &moving {
+                Some((_, moved)) => made.archive_moved_in_the_cloud(&f, &t, *moved),
+                None => made.archive_moved(&f, &t),
+            }
             drop(moving);
         });
     }
@@ -1183,6 +1288,12 @@ impl Thumbnails {
         }
     }
 
+    /// Wait until every follow-up of the cloud's hooks so far has run (for tests).
+    #[doc(hidden)]
+    pub fn flush_follow_ups(&self) {
+        self.follow.flush();
+    }
+
     /// Volumes still waiting for a cover, as of the last scan.
     pub fn pending(&self) -> i64 {
         self.pending.load(Ordering::Relaxed)
@@ -1196,7 +1307,8 @@ impl Thumbnails {
     }
 
     /// Covers for `candidates` (minus those that would not decode at this version):
-    /// how many were written, and the archives left for after a case merge (`busy`).
+    /// how many were written, and the archives left for later: a case merge (`busy`) or
+    /// another write had them.
     fn make_covers_with(
         &self,
         candidates: Vec<PathBuf>,
@@ -1227,6 +1339,7 @@ impl Thumbnails {
                 self.pending.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
+            let read = stamp(&cbz);
             match ensure_cover(&cbz, nocover, busy, &self.made) {
                 Ok(true) => made += 1,
                 // The merge opened while the cover was being made.
@@ -1234,13 +1347,15 @@ impl Thumbnails {
                 Ok(false) => {}
                 Err(e) => {
                     warn!("{e}");
-                    if let Some(s) = stamp(&cbz) {
+                    // The one that was read, not one that replaced it since.
+                    if let Some(s) = read {
                         self.failed.lock().insert(cbz.clone(), s);
                     }
                 }
             }
             self.pending.fetch_sub(1, Ordering::Relaxed);
         }
+        deferred.append(&mut self.made.3.lock());
         (made, deferred)
     }
 
@@ -1378,13 +1493,15 @@ impl Thumbnails {
                 if stop.is_cancelled() {
                     return;
                 }
-                // Looked at again once the merge is likely done; no change event
-                // announces that.
+                // Looked at again once the merge or the write is likely done; no change
+                // event announces that.
                 if !deferred.is_empty() {
+                    let merging = deferred.iter().any(|p| crate::ocr::owed::merge_busy(p));
+                    let rest = if merging { MERGE_RETRY } else { WRITE_RETRY };
                     queue.0.lock().paths.extend(deferred);
                     tokio::select! {
                         _ = stop.cancelled() => return,
-                        _ = tokio::time::sleep(MERGE_RETRY) => {}
+                        _ = tokio::time::sleep(rest) => {}
                     }
                 }
             }
@@ -1748,6 +1865,18 @@ fn remove_corrupt_sidecars_with(
 mod tests {
     use super::*;
 
+    /// [`super::publish_cover`] for the archive as it is now.
+    fn publish_cover(
+        cbz: &Path,
+        webp: &[u8],
+        busy: Busy,
+        made: &MadeCovers,
+    ) -> Result<bool, String> {
+        stamp(cbz).map_or(Ok(false), |read| {
+            super::publish_cover(cbz, read, webp, busy, made)
+        })
+    }
+
     /// The cover's name as these fixtures spell it (no other spelling is listed).
     fn cover_of(cbz: &Path) -> PathBuf {
         cbz.with_extension("webp")
@@ -1863,6 +1992,77 @@ mod tests {
         assert_eq!(thumbs.scan_once(&lib, &stop), 1);
         assert!(series.join("V.webp").is_file());
         assert!(series.join("W.nocover").is_file());
+    }
+
+    /// Neither is anything written beside an archive another write holds. A cloud library,
+    /// which is not walked again, gets the archive handed back for a later pass.
+    #[test]
+    fn covers_and_markers_wait_while_the_archive_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (vol, bad) = (tmp.path().join("V.cbz"), tmp.path().join("W.cbz"));
+        cbz(&vol, &[("p.png", &png(50, 70))]);
+        cbz(&bad, &[("notes.txt", b"x")]);
+        let locks = bunko_dav::PathWriteLocks::new();
+        let thumbs = Thumbnails::default();
+        thumbs.set_locks(Arc::new(crate::ocr::types::DavLocks(locks.clone())));
+        let pass = |archives: Vec<PathBuf>| {
+            let stop = CancellationToken::new();
+            thumbs.make_covers_with(archives, None, &stop, &|_| false)
+        };
+        let both = vec![vol.clone(), bad.clone()];
+        let held = [&vol, &bad].map(|p| locks.try_lock(p).unwrap());
+        assert_eq!(pass(both.clone()), (0, both.clone()));
+        assert_eq!(names_in(tmp.path()), ["V.cbz", "W.cbz"]);
+        // The same when the write began while the cover was made.
+        assert!(!publish_cover(&vol, &thumb(10), &|_| false, &thumbs.made).unwrap());
+        let handed_back = std::mem::take(&mut *thumbs.made.3.lock());
+        assert_eq!(handed_back, std::slice::from_ref(&vol));
+        assert_eq!(names_in(tmp.path()), ["V.cbz", "W.cbz"]);
+        drop(held);
+        assert_eq!(pass(both), (1, vec![]));
+        let all = ["V.cbz", "V.webp", "W.cbz", "W.nocover"];
+        assert_eq!(names_in(tmp.path()), all);
+    }
+
+    /// The cover worker of a cloud library is back soon at an archive that another write had,
+    /// and no other archive waits long for it meanwhile. In paused time, which stands still
+    /// while a pass runs: only the worker's rests count.
+    #[test]
+    fn the_cloud_worker_is_back_soon_after_another_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("V.cbz");
+        cbz(&archive, &[("p.png", &png(50, 70))]);
+        let c = cloud(&[("Series/V.cbz", &std::fs::read(&archive).unwrap())]);
+        let vol = c.root.join("Series/V.cbz");
+        let locks = bunko_dav::PathWriteLocks::new();
+        let thumbs = Arc::new(Thumbnails::default());
+        thumbs.set_locks(Arc::new(crate::ocr::types::DavLocks(locks.clone())));
+        let write = locks.try_lock(&vol).unwrap();
+        let has_cover = async || {
+            let vol = vol.clone();
+            let look = bunko_core::mem::spawn_blocking(move || cover_path(&vol).is_some());
+            look.await.unwrap()
+        };
+        let paused = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        paused.block_on(async {
+            let stop = CancellationToken::new();
+            let worker = thumbs.spawn_remote(c.root.clone(), stop.clone());
+            // Its first pass is over then.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(!has_cover().await);
+            drop(write);
+            let free = tokio::time::Instant::now();
+            while !has_cover().await {
+                assert!(free.elapsed() < Duration::from_secs(2), "still no cover");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            stop.cancel();
+            worker.await.unwrap();
+        });
     }
 
     /// A `.nocover` marker older than its archive still stands: the archive is not
@@ -2098,7 +2298,10 @@ mod tests {
                 // Unlocked, the hook would be done by now, before the record.
                 let _ = finished.recv_timeout(Duration::from_millis(200));
             };
-            assert!(publish_cover_with(&from, &webp, &|_| false, &made, &before_record).unwrap());
+            let read = stamp(&from).unwrap();
+            assert!(
+                publish_cover_with(&from, read, &webp, &|_| false, &made, &before_record).unwrap()
+            );
             hook.lock().take().unwrap().join().unwrap();
             let want: &[&str] = if delete {
                 &[]

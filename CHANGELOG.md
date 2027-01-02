@@ -9,6 +9,12 @@
   automatically when there's enough space. Bunko can usually start on a full disk if
   it can open the database. If there's too little space to start, Bunko's log says the
   disk is full and names the affected folder.
+- **Deleting a volume also removes its OCR text and covers,** including any
+  that Bunko is writing at the time. Bunko keeps files that could belong to
+  another volume it knows about, even when that volume is offline.
+- **After you rename a volume, Bunko knows it only by its new name.**
+- **If you delete a volume and upload another under the same name,** Bunko
+  makes a cover from the new volume.
 
 ## [0.8.0-beta.5] - 2027-01-01
 

@@ -12,7 +12,10 @@
 //! request: a database error after the file is in place is the server's to log (spec
 //! 14.14: never answer 500 after commit).
 
+use std::io;
 use std::path::{Path, PathBuf};
+
+use bunko_store::Meta;
 
 /// What a hook told of a write about to happen keeps until that write is over: the
 /// request drops it once the write is done and its hooks ran, or as soon as the write
@@ -56,6 +59,17 @@ pub struct PutFollowUp {
     pub recheck_after: u64,
 }
 
+/// What [`DavHooks::forget_other_spellings`] is told of when the archive `old` is `new` now, and
+/// so is what is known of it. After a rename in letter case only, every other spelling of the
+/// old name is one of the new name.
+pub fn left_names(old: &str, new: &str) -> Vec<String> {
+    let mut names = vec![old.to_string()];
+    if crate::fold_name(old) == crate::fold_name(new) {
+        names.push(new.to_string());
+    }
+    names
+}
+
 /// Library-relative paths (`rel`) use `/` separators and no leading slash, exactly the
 /// `volume_uploads.volume_key` form (`Series/Vol 1.cbz`).
 pub trait DavHooks: Send + Sync + 'static {
@@ -73,10 +87,11 @@ pub trait DavHooks: Send + Sync + 'static {
     fn forget_ocr_sidecars_of_volume(&self, _rel: &str) {}
     /// A `.mokuro`/`.mokuro.gz` was written, deleted or moved over WebDAV.
     fn forget_ocr_sidecar(&self, _rel: &str) {}
-    /// Archives are about to be put at `rels`: is each, in any spelling, the name of a volume
-    /// that the server has a record of and the library does not list now? No upload is
-    /// recorded for the new file then: that volume's uploader, or none, stays. One answer for
-    /// each, asked once for all of a request.
+    /// Is each of the archives `rels`, in any spelling, the name of a volume that the server
+    /// has a record of and the library does not list now, or can nobody say? No upload is
+    /// recorded for a file that is put there then: that volume's uploader, or none, stays. And
+    /// a file that can be that volume's stays when another one goes. One answer for each, asked
+    /// once for all of a request.
     fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
         vec![false; rels.len()]
     }
@@ -91,9 +106,10 @@ pub trait DavHooks: Send + Sync + 'static {
     fn forget_volume_uploads_under_prefix(&self, _prefix: &str) {}
     fn forget_ocr_sidecars_under_prefix(&self, _prefix: &str) {}
     fn forget_volume_uuids_under_prefix(&self, _prefix: &str) {}
-    /// The archives and folders `rels` were deleted and are forgotten by their names: so is
-    /// all that the server knows of their volumes by another spelling, their uploaders too, but
-    /// for a name that the library lists. Told once for all of a request.
+    /// The archives and folders `rels` were deleted, or have another name now ([`left_names`]),
+    /// and are forgotten by their names: so is all that the server knows of their volumes by
+    /// another spelling, their uploaders too, but for a name that the library lists. Told once
+    /// for all that a request deleted, and once for all that it moved.
     fn forget_other_spellings(&self, _rels: &[String]) {}
     /// The volumes at or below `rel` (an archive, its sidecar, or a folder) that the server
     /// has a record of and the library does not list now. `None`: nobody can say.
@@ -136,11 +152,18 @@ pub trait DavHooks: Send + Sync + 'static {
     /// `ocr_engine` block back on a main an older reader regenerated without it). Called
     /// under `dest`'s write lock; blocking; it must leave a readable file at `staged`.
     fn ocr_sidecar_staged(&self, _dest: &Path, _staged: &Path) {}
-    /// A volume's primary sidecar (`<stem>.mokuro[.gz]` with `<stem>.cbz` beside it) is
+    /// A volume's primary sidecar (`<stem>.mokuro[.gz]` with its archive `cbz` beside it) is
     /// about to be deleted or moved away (0.5.2 `_remember_primary_uuid`). Called BEFORE
     /// the file goes, so the server can read the volume id out of it.
-    fn primary_sidecar_leaving(&self, _rel: &str, _sidecar: &Path) {}
+    fn primary_sidecar_leaving(&self, _rel: &str, _sidecar: &Path, _cbz: &Path) {}
 
+    /// The texts beside the library archive `cbz` that Bunko wrote for that volume under a
+    /// number (`V_1.mokuro`): they go with it. Each with what it was before it was read. Asked
+    /// before anything is locked, as a storage elsewhere can take long. An error when that does
+    /// not give one now.
+    fn numbered_texts(&self, _cbz: &Path) -> io::Result<Vec<(PathBuf, Meta)>> {
+        Ok(Vec::new())
+    }
     /// Library paths (a `.cbz`, or a whole folder) a DELETE or MOVE took away: cancel their
     /// OCR.
     fn archives_removed(&self, _paths: &[PathBuf]) {}

@@ -2364,6 +2364,134 @@ async fn both_records_of_a_volume_stay_when_it_was_not_deleted() {
     }
 }
 
+/// Every volume that Bunko has a record of, but for the one in `other`.
+fn all_known(db: &bunko_db::Database) -> Vec<String> {
+    let series = db.known_series().unwrap();
+    let mut volumes: Vec<String> = series.iter().flat_map(|s| known(db, s)).collect();
+    volumes.retain(|volume| volume != "other/v.cbz");
+    volumes.sort();
+    volumes
+}
+
+/// A library with `mine/vol 1.cbz`, which two accounts are recorded as the uploaders of in two
+/// spellings, and others: one in that series, one in another, and two that are away.
+fn with_two_uploaders() -> Env {
+    let env = Env::new();
+    let db = &env.services.db;
+    for volume in ["mine/vol 1.cbz", "mine/vol 2.cbz", "other/v.cbz"] {
+        let file = env.lib(volume);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, cbz(2)).unwrap();
+    }
+    for (volume, user) in [
+        ("Mine/Vol 1.cbz", "alice"),
+        ("mine/vol 1.cbz", "bob"),
+        ("mine/vol 2.cbz", "editor"),
+        ("Mine/Vol 9.cbz", "alice"),
+        ("Away/Vol 7.cbz", "alice"),
+    ] {
+        record_all(db, volume, user);
+    }
+    env
+}
+
+/// A volume that has another name now is known by that one only: nothing stays under any
+/// spelling of the old one. Every other volume keeps its records, one that is away too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renamed_volume_leaves_nothing_under_another_spelling() {
+    let (one, two) = ("mine/vol 1.cbz", "mine/vol 2.cbz");
+    for (from, to, volumes, uploader) in [
+        (
+            one,
+            "mine/vol 1.digital.cbz",
+            ["mine/vol 1.digital.cbz", two],
+            "bob",
+        ),
+        (one, "other/vol 1.cbz", [two, "other/vol 1.cbz"], "bob"),
+        // Onto another volume, which stays its uploader's.
+        (one, two, [two, two], "editor"),
+        // In letter case only.
+        (one, "mine/VOL 1.cbz", ["mine/VOL 1.cbz", two], "bob"),
+        ("mine", "MINE", ["MINE/vol 1.cbz", "MINE/vol 2.cbz"], "bob"),
+        // The whole series: a new name, and that of one whose volume is away.
+        ("mine", "new", ["new/vol 1.cbz", "new/vol 2.cbz"], "bob"),
+        ("mine", "away", ["away/vol 1.cbz", "away/vol 2.cbz"], "bob"),
+    ] {
+        let env = with_two_uploaders();
+        let db = &env.services.db;
+        let at = |rel: &str| format!("/mokuro-reader/{rel}");
+        let r = env.mv("editor", &at(from), &at(to)).await;
+        assert!(matches!(r.status, 201 | 204), "{to}: {}", r.text());
+
+        let mut left: Vec<&str> = volumes.to_vec();
+        left.extend(["Away/Vol 7.cbz", "Mine/Vol 9.cbz"]);
+        left.sort();
+        left.dedup();
+        assert_eq!(all_known(db), left, "{from} to {to}");
+        let moved = volumes
+            .iter()
+            .find(|v| !v.contains("vol 2"))
+            .unwrap_or(&two);
+        let owner = db.get_volume_owner_exact(moved).unwrap();
+        assert_eq!(owner.as_deref(), Some(uploader), "{from} to {to}");
+        for volume in ["Away/Vol 7.cbz", "Mine/Vol 9.cbz"] {
+            let owner = db.get_volume_owner_exact(volume).unwrap();
+            assert_eq!(owner.as_deref(), Some("alice"), "{from} to {to}: {volume}");
+        }
+    }
+}
+
+/// So the series that its last volume was moved out of can go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_can_go_when_its_last_volume_was_moved_away() {
+    let env = with_two_uploaders();
+    let db = &env.services.db;
+    std::fs::remove_file(env.lib("mine/vol 2.cbz")).unwrap();
+    for volume in ["mine/vol 2.cbz", "Mine/Vol 9.cbz", "Away/Vol 7.cbz"] {
+        db.forget_volume_upload(volume).unwrap();
+        db.forget_volume_uuid(volume).unwrap();
+        db.forget_ocr_sidecars_of_volume(volume).unwrap();
+    }
+    let (from, to) = (
+        "/mokuro-reader/mine/vol 1.cbz",
+        "/mokuro-reader/other/vol 1.cbz",
+    );
+    assert_eq!(env.mv("editor", from, to).await.status, 204);
+    let r = env.delete("editor", "/mokuro-reader/mine").await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert!(!env.lib("mine").exists());
+}
+
+/// A rename that the disk refuses changes nothing: every record of the volume stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_records_of_a_volume_stay_when_it_was_not_renamed() {
+    let env = with_two_uploaders();
+    let db = &env.services.db;
+    let before = all_known(db);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let library = std::fs::canonicalize(env.storage.join("library")).unwrap();
+    let (rule, _mounts) = disk::mount(&library, elsewhere.path(), false);
+    *rule.lock() = Some(Box::new(|op, _| match op {
+        "rename" => Err(std::io::ErrorKind::PermissionDenied.into()),
+        _ => Ok(()),
+    }));
+    for (from, to) in [
+        ("mine/vol 1.cbz", "mine/vol 3.cbz"),
+        ("mine/vol 1.cbz", "mine/VOL 1.cbz"),
+        ("mine", "new"),
+        ("mine", "MINE"),
+    ] {
+        let at = |rel: &str| format!("/mokuro-reader/{rel}");
+        let r = env.mv("editor", &at(from), &at(to)).await;
+        assert!(r.status >= 400, "{to}: {} {}", r.status, r.text());
+        assert_eq!(all_known(db), before, "{to}");
+        for (volume, user) in [("Mine/Vol 1.cbz", "alice"), ("mine/vol 1.cbz", "bob")] {
+            let owner = db.get_volume_owner_exact(volume).unwrap();
+            assert_eq!(owner.as_deref(), Some(user), "{to}: {volume}");
+        }
+    }
+}
+
 /// `Vol 1.digital.mokuro` can be the text of `Vol 1.digital.cbz` or a layer of `Vol 1.cbz`.
 /// While the disk of either is away, nobody hears that it was deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2524,6 +2652,40 @@ async fn the_uploader_deletes_a_volume_that_was_removed_by_hand() {
     for file in ["V1.cbz", "V2.cbz"] {
         let r = env.delete("alice", &path(file)).await;
         assert_eq!(r.status, 503, "{file}: {}", r.text());
+    }
+}
+
+/// A text that can be of another volume, which Bunko knows and the library does not list now,
+/// stays when the volume with the shorter name goes. That one's uploader is done all the same,
+/// also when the DELETE broke off first, and hears so again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_uploader_deletes_a_volume_beside_the_text_of_one_that_is_away() {
+    let (at, text) = ("/mokuro-reader/Shared/V1.cbz", "V1.digital.mokuro");
+    for breaks_off in [false, true] {
+        let env = Env::new();
+        std::fs::create_dir_all(env.lib("Shared")).unwrap();
+        for volume in [at, "/mokuro-reader/Shared/V2.cbz"] {
+            assert_eq!(env.put("alice", volume, cbz(2)).await.status, 201);
+        }
+        let db = &env.services.db;
+        db.record_volume_upload("Shared/V1.digital.cbz", "bob")
+            .unwrap();
+        for name in [text, "V1.curated.mokuro"] {
+            std::fs::write(env.lib("Shared").join(name), b"{}").unwrap();
+        }
+        if breaks_off {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let _refusing = refusing(&env, elsewhere.path(), "V1.curated.mokuro");
+            assert_eq!(env.delete("alice", at).await.status, 403);
+            assert!(!env.lib("Shared/V1.cbz").exists());
+        }
+        for time in ["first", "second"] {
+            let r = env.delete("alice", at).await;
+            assert_eq!(r.status, 204, "{breaks_off}, {time} time: {}", r.text());
+            assert_eq!(names(&env.lib("Shared")), [text, "V2.cbz"], "{breaks_off}");
+        }
+        assert_eq!(env.delete("bob", at).await.status, 403, "{breaks_off}");
+        assert_eq!(known(db, "Shared/V1.digital.cbz").len(), 1, "{breaks_off}");
     }
 }
 

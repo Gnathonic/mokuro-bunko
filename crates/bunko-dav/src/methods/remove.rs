@@ -6,8 +6,8 @@
 //! its text, cover and OCR layers, then the archive, then the corrections beside it, but nothing
 //! goes while one of them cannot, or one of another volume of a series that goes
 //! ([`fs::removable`]). What Bunko knows of it (its uploader, its id, its OCR records,
-//! everybody's corrections) is forgotten with the archive. When it breaks off, the next try takes the rest, by what its folder lists
-//! ([`sidecars::left_of`]).
+//! everybody's corrections) is forgotten with the archive. When it breaks off, the next try
+//! takes the rest, by what its folder lists ([`left_of`]).
 //!
 //! What somebody removed outside Bunko counts as deleted too, while the library shows that
 //! its place is there ([`crate::hooks::DavHooks::is_gone`]). What is left of it goes, but
@@ -21,19 +21,19 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use bunko_core::sidecar_names::{self, LayerClass, Suffix};
+use bunko_core::sidecar_names::{self, Folder, LayerClass, Suffix};
 use bunko_store::{conflict, fs, mount, unavailable};
 use http::StatusCode;
 use serde_json::json;
 
-use super::write::{frozen_inside, hold, leaving_files};
+use super::write::{frozen_inside, hold, leaving_files, read_numbered};
 use super::{
     Effects, Req, audit, check_dav_locks, file_audit_target, folder_audit_target,
     forget_ocr_records, is_cbz, ownership_holds, personal_audit_target, primary_leaving,
 };
 use crate::Inner;
 use crate::paths::{self, Target};
-use crate::resource::{FileKind, Resource};
+use crate::resource::{FileKind, Resource, Stat};
 use crate::response::{self, DELETE_RETRY_AFTER, DavError, DavResult, Resp};
 use crate::sidecars::{self, Versions};
 
@@ -80,7 +80,8 @@ fn gone(inner: &Inner, req: &Req, path: &str) -> DavResult<Gone> {
     let mut names = vec![phys.clone()];
     let (mut archive, mut left) = (phys.clone(), Vec::new());
     if was_nothing && is_cbz(&phys) {
-        (archive, left) = left_now(inner, &rel, &HashSet::new())?;
+        read_numbered(inner, req, &as_listed(inner, &rel))?;
+        (archive, left) = left_now(inner, req, &rel, &HashSet::new())?;
         // Its name as Bunko knows it.
         names.extend(hidden.iter().map(|volume| library.join(volume)));
     }
@@ -95,7 +96,7 @@ fn gone(inner: &Inner, req: &Req, path: &str) -> DavResult<Gone> {
         not_in_the_storage(its, &names)?;
         // The same goes for what is left of it: the last look shows neither.
         if left.is_empty() && is_cbz(&phys) {
-            (archive, left) = left_now(inner, &rel, &HashSet::new())?;
+            (archive, left) = left_now(inner, req, &rel, &HashSet::new())?;
         }
         return Ok(Gone { rel, archive, left });
     }
@@ -136,18 +137,24 @@ fn nothing_at(inner: &Inner, req: &Req, rel: &str) -> DavResult<bool> {
     }
 }
 
+/// `rel`, by its folders as they are listed, below the library folder.
+fn as_listed(inner: &Inner, rel: &str) -> PathBuf {
+    let library = &inner.roots.library;
+    let listed = crate::path_case::resolve_existing(library, rel, true);
+    library.join(listed.trim_start_matches('/'))
+}
+
 /// The archive `rel`, which is not there, by its folder as that is listed, and what that one
 /// lists of it but for what `went`: one look for both, below the library folder. An error when
 /// the archive is listed. Blocking.
 fn left_now(
     inner: &Inner,
+    req: &Req,
     rel: &str,
     went: &HashSet<PathBuf>,
 ) -> DavResult<(PathBuf, Vec<PathBuf>)> {
-    let library = &inner.roots.library;
-    let listed = crate::path_case::resolve_existing(library, rel, true);
-    let archive = library.join(listed.trim_start_matches('/'));
-    match sidecars::left_of(&archive, went)? {
+    let archive = as_listed(inner, rel);
+    match left_of(inner, req, &archive, went)? {
         Some(left) => Ok((archive, left)),
         None => Err(not_now(format!("{rel}: it was not found a moment ago"))),
     }
@@ -197,7 +204,7 @@ pub(super) fn finish_for_copy(
     let Some(rel) = inner.roots.library_rel(phys).filter(|_| is_cbz(phys)) else {
         return Ok(());
     };
-    let (_, left) = left_now(inner, &rel, &effects.went)?;
+    let (_, left) = left_now(inner, req, &rel, &effects.went)?;
     match !left.is_empty() && req.ctx.hooks.left_by_a_delete(&rel, &left) {
         true => remove_left(inner, req, &rel, &left, effects),
         false => Ok(()),
@@ -223,7 +230,7 @@ fn remove_left(
         remove_file(p, effects)?;
         audit(req, "delete", target, None);
     }
-    match left_now(inner, rel, &effects.went)?.1.is_empty() {
+    match left_now(inner, req, rel, &effects.went)?.1.is_empty() {
         true => Ok(()),
         false => Err(more_came(rel)),
     }
@@ -332,16 +339,11 @@ pub(super) fn delete_file(
     // Only a library archive is a volume with sidecars and records.
     match rel.as_deref().filter(|_| is_cbz(phys)) {
         Some(volume) => {
-            let dir = phys.parent().unwrap_or(phys);
             let mut gone = Vec::new();
-            let mut removed = Ok(());
-            let found = volumes_in(dir, files_in(dir)?, vec![paths::file_name(phys)]);
-            all_removable(&found, None, effects)?;
-            for found in found {
-                removed = remove_volume(inner, req, &found, effects, &mut gone);
-            }
-            let removed = removed.and_then(|()| {
-                last_look(phys, effects)
+            let found = volume_at(inner, req, phys)?;
+            all_removable(std::slice::from_ref(&found), None, effects)?;
+            let removed = remove_volume(inner, req, &found, effects, &mut gone).and_then(|()| {
+                last_look(inner, req, phys, effects)
                     .inspect_err(|_| audit_left(inner, req, phys, effects, Versions::new()))
             });
             if !gone.is_empty() {
@@ -449,6 +451,101 @@ fn name_of(e: &fs::DirEntry) -> Option<String> {
 /// An archive and what is its ([`sidecars::siblings`]).
 type Volume = (PathBuf, Vec<PathBuf>);
 
+/// The archive `phys` with all that goes with it, as its folder lists that now.
+fn volume_at(inner: &Inner, req: &Req, phys: &Path) -> io::Result<Volume> {
+    let files = files_in(phys.parent().unwrap_or(phys))?;
+    Ok((phys.to_path_buf(), goes_with(inner, req, phys, files)))
+}
+
+/// What is left of the archive `cbz`, which is not there, but for what `went` in this request.
+/// `None`: it is listed.
+fn left_of(
+    inner: &Inner,
+    req: &Req,
+    cbz: &Path,
+    went: &HashSet<PathBuf>,
+) -> io::Result<Option<Vec<PathBuf>>> {
+    let files = sidecars::files_without(cbz, went)?;
+    Ok(files.map(|files| goes_with(inner, req, cbz, files)))
+}
+
+/// The numbered texts that the request read ([`read_numbered`]), each with its version.
+fn numbered_texts(req: &Req) -> impl Iterator<Item = (PathBuf, String)> + use<> {
+    let texts = req.turn.lock().numbered.clone();
+    texts.unwrap_or_default().into_iter()
+}
+
+/// What goes with the archive `cbz` of the `files` that its folder lists: its siblings, or when
+/// it is not one of them what is left of it ([`Folder::left_files`]), and the numbered texts
+/// that the request read before it held them ([`read_numbered`]). What can be a file of another
+/// volume that Bunko knows and the library does not list now stays.
+fn goes_with(inner: &Inner, req: &Req, cbz: &Path, mut files: Vec<String>) -> Vec<PathBuf> {
+    let (dir, name) = (cbz.parent().unwrap_or(cbz), paths::file_name(cbz));
+    let its_among = |files: &[String]| -> Vec<PathBuf> {
+        if files.contains(&name) {
+            let of_it = std::slice::from_ref(&name);
+            return sidecars::siblings_among(dir, files.to_vec(), of_it).concat();
+        }
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let left = Folder::new(&files).left_files(&name).into_iter();
+        left.map(|file| dir.join(file)).collect()
+    };
+    let mut its = its_among(&files);
+    let as_read = |text: &Path, version: &str| {
+        let now = fs::metadata(text).map(|m| Stat::from_meta(&m).file_etag());
+        files.iter().any(|file| dir.join(file) == text) && now.is_ok_and(|now| now == version)
+    };
+    let numbered = numbered_texts(req).filter(|(text, version)| as_read(text, version));
+    let mut numbered: Vec<PathBuf> = numbered.map(|(text, _)| text).collect();
+    let away = archives_out_of_sight(inner, req, cbz, its.iter().chain(&numbered));
+    if !away.is_empty() {
+        files.extend(away);
+        // A text of its own name is its own, if Bunko knows it, too.
+        let rel = inner.roots.library_rel(cbz);
+        if rel.is_some_and(|rel| req.ctx.hooks.is_volume_out_of_sight(&rel)) {
+            files.push(name.clone());
+        }
+        let still = its_among(&files);
+        its.retain(|file| still.contains(file));
+    }
+    let volumes = files.iter().filter_map(|file| {
+        let mut suffixes = sidecar_names::ARCHIVE_EXTENSIONS.iter();
+        let stem = suffixes.find_map(|suffix| sidecar_names::strip_suffix_folded(file, suffix));
+        stem.map(sidecar_names::fold)
+    });
+    let volumes: HashSet<String> = volumes.collect();
+    numbered.retain(|text| !stem_of_its(text).is_some_and(|stem| volumes.contains(&stem)));
+    its.extend(numbered);
+    its
+}
+
+/// The archives beside `cbz` that one of its `files` would belong to
+/// ([`sidecars::other_archives`]), and that Bunko knows and the library does not list now, or
+/// nobody can say.
+pub(super) fn archives_out_of_sight<'a>(
+    inner: &Inner,
+    req: &Req,
+    cbz: &Path,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<String> {
+    let name = paths::file_name(cbz);
+    let others = files.flat_map(|file| sidecars::other_archives(&name, &paths::file_name(file)));
+    let (names, rels): (Vec<String>, Vec<String>) = others
+        .filter_map(|other| {
+            let rel = inner.roots.library_rel(&cbz.with_file_name(&other))?;
+            Some((other, rel))
+        })
+        .unzip();
+    if rels.is_empty() {
+        return Vec::new();
+    }
+    let away = req.ctx.hooks.are_volumes_out_of_sight(&rels);
+    let of_each = names.into_iter().zip(away);
+    of_each
+        .filter_map(|(name, away)| away.then_some(name))
+        .collect()
+}
+
 /// The `archives` of the folder `dir`, which lists `files`.
 fn volumes_in(dir: &Path, files: Vec<String>, archives: Vec<String>) -> Vec<Volume> {
     let siblings = sidecars::siblings_among(dir, files, &archives);
@@ -497,9 +594,9 @@ fn there_again(p: &Path) -> io::Error {
 
 /// The last look at the volume of `archive`, which is gone: what came to it meanwhile goes too,
 /// and after a yes nothing of it is listed.
-fn last_look(archive: &Path, effects: &mut Effects) -> io::Result<()> {
+fn last_look(inner: &Inner, req: &Req, archive: &Path, effects: &mut Effects) -> io::Result<()> {
     let look = |effects: &Effects| {
-        sidecars::left_of(archive, &effects.went)?.ok_or_else(|| there_again(archive))
+        left_of(inner, req, archive, &effects.went)?.ok_or_else(|| there_again(archive))
     };
     let late = look(effects)?;
     late.iter().try_for_each(|p| remove_file(p, effects))?;
@@ -552,7 +649,7 @@ fn remove_volume(
 /// archive is there again, that is what did not go of the corrections that were beside it
 /// `before`, as they were then: one that somebody sent or changed since is not its rest.
 fn audit_left(inner: &Inner, req: &Req, archive: &Path, effects: &Effects, before: Versions) {
-    let left = match sidecars::left_of(archive, &effects.went) {
+    let left = match left_of(inner, req, archive, &effects.went) {
         Ok(Some(left)) => sidecars::left_versions(&left),
         _ => {
             let went = |name: &String| effects.went.contains(&archive.with_file_name(name));

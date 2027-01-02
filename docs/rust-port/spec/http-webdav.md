@@ -1084,6 +1084,10 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      each correction, and the folder is listed at the end. Nothing more goes then, `503`. What came to the volume
      meanwhile goes at the end too, and the folder is listed once more then: what is still there is `503`. The
      volume's records, and every account's own corrections of it, go once the archive went, whatever stays beside it.
+   * Whatever Bunko writes beside an archive (a cover, its marker, a text that gets its name) it writes under the
+     archive's write lock, and only for the archive it read. So a DELETE is answered `423`, or takes that along; what
+     was made of a deleted volume is not given to a new one of its name. What is recorded of a volume while it is
+     read is kept only if its archive is there after that. One that a network share lists still is not there.
    * A file by itself (a text, an account's own correction) and the folder of a series are looked for after the
      storage's yes. One that is still there is `503`, and the next DELETE goes on: a pool of disks can hold several,
      and one goes for each yes.
@@ -1109,6 +1113,15 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      listed again nothing more goes: `503`. Where the answer is an error, as the volume can be on a disk that is
      away, nothing goes at all. A file that a listed archive has is not left over and stays, whatever its name could
      mean too: `V.id.mokuro` beside `V.cbz` is the layer `id` of that one, once `V.id.cbz` is not there.
+   * With the archive go the texts that an older Bunko wrote for it under a number (`V_1.mokuro`, `V.id_1.mokuro`) and
+     that are provably its (`ocr::orphans`). They are read before anything is locked, and one that has changed since
+     stays. When a connected storage does not give one, the answer is `503` and nothing goes. When the archive is not
+     there, they are left of it like its other files (above).
+   * What can be a file of another volume that is not listed and that Bunko has a record of stays, also when nobody can
+     say: `V.id.mokuro[.gz]` while that is `V.id.cbz`, `V_1.mokuro` while it is `V_1.cbz`, and the corrections of
+     `V.cbz` when `V.edit.cbz` goes. `V.cbz` is deleted all the same (`204`), and nothing is left of it then. The same
+     holds when its archive is not there, when a COPY replaces `V.cbz`, and for the corrections that go along with a
+     MOVE of it. A text named after the volume that was asked for is its own, when Bunko has a record of that one.
    * What is left of a volume is deleted by whoever could delete the volume, and by the account whose DELETE broke
      off. That one is known by its audit entry, `delete` of the archive with `details {"complete": false, "left":
      {<file>: <version>}}`: while each file has that version and no volume of the name has a record. By the same
@@ -1129,12 +1142,13 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      neither changes who owns the series.
      With a volume goes its id under any other name that is not listed and that no other table has: a rename left
      it there.
-     So does all that is recorded of it, its uploader too, under any other spelling of its name that is not listed:
-     one name is one volume. A name whose file or folder was renamed in the connected storage itself counts as
-     listed until its records have followed (`LibraryStore::moving`), and so does one that is gone from there and
-     can turn out to be renamed. The same holds for everything else that forgets or moves records and corrections
-     by another spelling, after a DELETE, a MOVE or a change in the storage. When Bunko deletes what was renamed
-     before the records have followed, they go too, if the two names differ in their spelling only.
+     So does all that is recorded of it, its uploader too, under any other spelling of its name that is not listed: one
+     name is one volume. Nor does anything stay under a spelling of the old name when a volume or its folder is renamed,
+     through Bunko or in the storage itself. A name whose file or folder was renamed in the connected storage itself
+     counts as listed until its records have followed (`LibraryStore::moving`), and so does one that is gone from there
+     and can turn out to be renamed. The same holds for everything else that forgets or moves records and corrections by
+     another spelling, after a DELETE, a MOVE or a change in the storage. When Bunko deletes what was renamed before the
+     records have followed, they go too, if the two names differ in their spelling only.
    * What is not listed is *gone*, and not on a disk that is away, when the library shows at that moment that its
      place is there. Its series folder lists an archive, in it or below, and the library folder another series that
      Bunko has a record of, if there is one; or its series folder is not listed, and at least half of the other
@@ -1212,7 +1226,8 @@ Bunko-specific handlers (authoritative semantics):
   move or removal seen in the cloud does it just after, on one thread that runs these in order
   (a MOVE's "goes along" before its "archive gone"), never on the store's events thread. A
   removed FOLDER takes no cover (`Series/` is not `Series.cbz`). Pinned by
-  `crates/bunko-server/tests/cover_rename.rs`, `cloud_bridge_put.rs` and `cloud_e2e.rs`.
+  `crates/bunko-server/tests/cover_rename.rs`, `late_files.rs`, `cloud_bridge_put.rs` and
+  `cloud_e2e.rs`.
 * **File COPY** (generic loop -> `copy_move_single(is_move=False)`): locks `[dst]`; `mkdir -p dst.parent`;
   `shutil.copy2` (preserves mtime/permission bits); `archive_written = dst` if `.cbz`; DB `_forget_ocr_records(new, archive_too=False)`;
   audit `copy`. **No `record_volume_upload` for the copy (the copy is untracked/unowned; QUIRK)**. Sidecars not

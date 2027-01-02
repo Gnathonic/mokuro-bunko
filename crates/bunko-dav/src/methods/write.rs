@@ -13,8 +13,8 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use super::remove::{
-    delete_file, delete_resource, finish_for_copy, gone_before, hidden_in, missing, not_now,
-    series_is_hidden,
+    archives_out_of_sight, delete_file, delete_resource, finish_for_copy, gone_before, hidden_in,
+    missing, not_now, series_is_hidden,
 };
 use super::{
     Effects, Req, audit, blocking, check_dav_locks, eval_if, file_audit_target,
@@ -22,6 +22,7 @@ use super::{
     lookup_entry, ownership_holds, personal_audit_target, personal_grant_holds, primary_leaving,
     write_lock_conflict,
 };
+use crate::hooks::left_names;
 use crate::paths::{self, PathClass};
 use crate::propfind::resource_key;
 use crate::resource::{FileKind, Resource, Stat};
@@ -41,6 +42,8 @@ pub(crate) struct Turn {
     seen: Option<HashSet<(PathBuf, String)>>,
     /// The locks its last try did not get.
     refused: Option<Refused>,
+    /// The numbered texts of the archive it removes, each with its version ([`read_numbered`]).
+    pub numbered: Option<Vec<(PathBuf, String)>>,
 }
 
 struct Refused {
@@ -95,7 +98,8 @@ pub(crate) async fn answer(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
 /// The write locks of `paths` for the whole of a request that removes or replaces what `goes`
 /// ([`leaving`]): taken before its first change, and never waited for here. An error ends
 /// this try, and [`answer`] waits. A request that waited removes only what was there when it
-/// came: with a file uploaded or replaced since, all of it stays (423). Blocking.
+/// came: with a file uploaded or replaced since, all of it stays (423). The numbered texts of
+/// an archive that goes are locked with it ([`read_numbered`]). Blocking.
 pub(super) fn hold(
     inner: &Inner,
     req: &Req,
@@ -105,8 +109,13 @@ pub(super) fn hold(
     operation: &'static str,
     destination: Option<&str>,
 ) -> DavResult<WriteLockGuard> {
-    let keys = LockKeys::of(paths);
     let mut turn = req.turn.lock();
+    let texts = turn
+        .numbered
+        .iter()
+        .flatten()
+        .map(|(text, _)| text.as_path());
+    let keys = LockKeys::of(&paths.iter().copied().chain(texts).collect::<Vec<_>>());
     let waited_for = turn.guard.take().filter(|g| g.is_of(&keys));
     let unseen = turn.seen.as_ref().is_some_and(|seen| !goes.is_subset(seen));
     if !unseen && let Some(guard) = waited_for.or_else(|| inner.write_locks.try_keys(&keys)) {
@@ -120,6 +129,22 @@ pub(super) fn hold(
         destination: destination.map(str::to_string),
     });
     Err(DavError::status(StatusCode::LOCKED))
+}
+
+/// Read the numbered texts of `phys` ([`crate::hooks::DavHooks::numbered_texts`]), when that is a
+/// library archive that goes: once, before the request has any lock, as a storage elsewhere can
+/// take long. An error when that does not give one now: nobody can say whether it goes, too.
+/// Blocking.
+pub(super) fn read_numbered(inner: &Inner, req: &Req, phys: &Path) -> DavResult<()> {
+    let mut turn = req.turn.lock();
+    let its_turn = turn.numbered.is_none() && turn.guard.is_none();
+    if its_turn && is_cbz(phys) && inner.roots.library_rel(phys).is_some() {
+        let texts = req.ctx.hooks.numbered_texts(phys);
+        let texts = texts.map_err(|e| not_now(format!("{}: {e}", phys.display())))?;
+        let version = |(text, meta)| (text, Stat::from_meta(&meta).file_etag());
+        turn.numbered = Some(texts.into_iter().map(version).collect());
+    }
+    Ok(())
 }
 
 /// The files that go with `res`, each with its version, but none that Bunko writes itself
@@ -264,6 +289,9 @@ async fn delete(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             return Err(DavError::status(StatusCode::FORBIDDEN));
         };
         let target = audit_target(&inner2, &res);
+        if !res.is_collection() {
+            read_numbered(&inner2, &req2, phys)?;
+        }
         let goes = leaving(&res, true);
         let guard = hold(&inner2, &req2, &[phys], goes, target, "delete", None)?;
         if fs::symlink_metadata(phys).is_err() {
@@ -859,6 +887,11 @@ async fn copy_move(inner: &Arc<Inner>, req: &Req, is_move: bool) -> DavResult<Re
             .chain([dest_phys.as_path()])
             .chain(dest.as_ref().and_then(Resource::phys))
             .collect();
+        // What a copy replaces goes with all that is its.
+        let replaced = dest.as_ref().filter(|d| !is_move && !d.is_collection());
+        if let Some(replaced) = replaced.and_then(Resource::phys) {
+            read_numbered(&inner2, &req2, replaced)?;
+        }
         let guard = hold(
             &inner2,
             &req2,
@@ -1048,7 +1081,13 @@ fn move_file(
         if is_cbz(src) {
             let overlays = inner.overlays();
             overlays.rename_volume(old, new);
-            overlays.rename_physical(old, new);
+            overlays.rename_physical(old, new, |name| {
+                let file = [src.with_file_name(name)];
+                !archives_out_of_sight(inner, req, src, file.iter()).is_empty()
+            });
+        }
+        if volume {
+            effects.deleted.extend(left_names(old, new));
         }
     }
     forget_ocr_records(req, old_rel.as_deref(), true);
@@ -1199,6 +1238,7 @@ fn move_folder(
         (Some(old_prefix), Some(new_prefix)) => {
             for ((old, new), out_of_sight) in volumes.iter().zip(out_of_sight) {
                 req.ctx.hooks.rename_volume_upload(old, new, out_of_sight);
+                effects.deleted.extend(left_names(old, new));
             }
             req.ctx
                 .hooks
