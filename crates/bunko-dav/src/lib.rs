@@ -101,7 +101,7 @@ pub struct Refusal {
 /// a folder and reads the database).
 pub type OwnershipRecheck = Arc<dyn Fn() -> Result<(), Refusal> + Send + Sync>;
 
-/// A response extension the server's auth layer puts on a refusal it answered itself:
+/// A response extension the server puts on a refusal it answered itself (403, 507):
 /// the `detail` its PUT verdict carries ([`put_refusal_verdict`]) in place of the
 /// generic one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,7 +337,7 @@ pub fn put_gives_verdict(path: &str) -> bool {
 /// a body limit, ...) into the JSON verdict a reader expects (spec §9; in 0.5.2 the upload
 /// middleware wrapped the auth layer). Other headers (`WWW-Authenticate`) are kept. A
 /// response for a path without a verdict, or a success, is returned unchanged; a `.cbz`
-/// PUT always gets `X-Mokuro-Put: verified`. A 403 carrying a [`RefusalDetail`] says
+/// PUT always gets `X-Mokuro-Put: verified`. A 403 or 507 carrying a [`RefusalDetail`] says
 /// why in its verdict's `detail`.
 pub fn put_refusal_verdict(path: &str, resp: Response<Body>) -> Response<Body> {
     methods::put::refusal_verdict(path, resp)

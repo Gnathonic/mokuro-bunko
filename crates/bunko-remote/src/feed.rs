@@ -180,8 +180,8 @@ pub trait CloudHooks: Send + Sync {
             self.removed(path, *is_dir);
         }
     }
-    /// The same where the ids are paths: a folder or a server that lists `path` no more. Its
-    /// disk can be away, so nobody deleted it.
+    /// The same where the ids are paths: a folder or a server that lists `path` no more. It
+    /// was deleted, or its disk is away: the server decides.
     fn unlisted(&self, path: &Path, is_dir: bool) {
         self.removed(path, is_dir);
     }

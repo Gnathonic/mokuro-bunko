@@ -460,6 +460,11 @@ pub trait Backend: Send + Sync + 'static {
         parent: &str,
         name: &str,
     ) -> impl Future<Output = Result<RNode, BErr>> + Send;
+    /// Could the file `pid` be removed now? Asked before the first of several goes; it changes
+    /// nothing, and costs no request. By default yes: only a folder on this computer can tell.
+    fn removable(&self, _pid: &str) -> impl Future<Output = Result<(), BErr>> + Send {
+        async { Ok(()) }
+    }
     /// Move to the provider's trash (D16). For a folder ask [`Backend::trash_folder`]: where
     /// the id is the path, a folder can have taken the place of the file `pid` by now, and
     /// this never asks a server a second time for one it refused.

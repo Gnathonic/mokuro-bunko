@@ -3,17 +3,19 @@
 //! Bunko says "deleted" only when the storage said yes to every file, and nothing of the volume
 //! is listed any more. What it said yes to and a network share lists until nobody has it open
 //! is gone too ([`fs::is_going`]). A link goes itself, never what it leads to. A volume goes as
-//! its text, cover and OCR layers, then the archive, then the corrections beside it. What Bunko
-//! knows of it (its uploader, its id, its OCR records, everybody's corrections) is forgotten
-//! with the archive. When it breaks off, the next try takes the rest, by what its folder lists
-//! ([`left_of`]).
+//! its text, cover and OCR layers, then the archive, then the corrections beside it, but nothing
+//! goes while one of them cannot, or one of another volume of a series that goes
+//! ([`fs::removable`]). What Bunko knows of it (its uploader, its id, its OCR records,
+//! everybody's corrections) is forgotten with the archive. When it breaks off, the next try
+//! takes the rest, by what its folder lists ([`left_of`]).
 //!
 //! What somebody removed outside Bunko counts as deleted too, while the library shows that
 //! its place is there ([`crate::hooks::DavHooks::is_gone`]). What is left of it goes, but
-//! Bunko did not see it go, so nothing that is recorded of it is forgotten. A connected
-//! storage is asked itself first, as the library lists what Bunko saw there last. A volume
-//! that Bunko has a record of, and that can as well be on a disk that is away, was not
-//! deleted: whoever deletes it gets an error, never "it is not there", and nothing of it goes.
+//! nothing that is recorded of it is forgotten here: that is for the feed of a connected
+//! storage. Such a storage is asked itself first, as the library lists what Bunko saw there
+//! last. A volume that Bunko has a record of, and that can as well be on a disk that is away,
+//! was not deleted: whoever deletes it gets an error, never "it is not there", and nothing of
+//! it goes.
 
 use std::collections::HashSet;
 use std::io;
@@ -339,6 +341,7 @@ pub(super) fn delete_file(
         Some(volume) => {
             let mut gone = Vec::new();
             let found = volume_at(inner, req, phys)?;
+            all_removable(std::slice::from_ref(&found), None, effects)?;
             let removed = remove_volume(inner, req, &found, effects, &mut gone).and_then(|()| {
                 last_look(inner, req, phys, effects)
                     .inspect_err(|_| audit_left(inner, req, phys, effects, Versions::new()))
@@ -603,6 +606,17 @@ fn last_look(inner: &Inner, req: &Req, archive: &Path, effects: &mut Effects) ->
     }
 }
 
+/// Before anything goes: an error when one file of these `volumes` cannot, or their `folder`, as
+/// another program on Windows has it open. What went in this request is only listed still.
+fn all_removable(volumes: &[Volume], folder: Option<&Path>, effects: &Effects) -> io::Result<()> {
+    let files = volumes
+        .iter()
+        .flat_map(|(archive, its)| its.iter().chain([archive]));
+    let files = files.filter(|p| !effects.went.contains(*p));
+    let mut paths = files.map(PathBuf::as_path).chain(folder);
+    paths.try_for_each(|p| fs::removable(p).map_err(away(p)))
+}
+
 /// Remove an archive and what is its, until one of them stays: what OCR can make again
 /// first, and last the corrections, as long as the archive is not there again. That one is
 /// `gone` when the storage said yes to it.
@@ -694,6 +708,7 @@ fn delete_folder(
             answer
         }
         false => {
+            all_removable(&volumes, Some(phys), effects)?;
             let mut first = Ok(());
             for volume in volumes {
                 first = first.and(remove_volume(inner, req, &volume, effects, &mut gone));

@@ -1509,6 +1509,11 @@ impl<B: Backend> Backend for Governed<B> {
             .map(|n| self.shown(n))
     }
 
+    /// Not a governed call: there is no request in it.
+    async fn removable(&self, pid: &str) -> Result<(), BErr> {
+        self.inner.removable(pid).await
+    }
+
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
         self.gov
             .run(CallKind::Delete, self.inner.trash(pid, if_cver))

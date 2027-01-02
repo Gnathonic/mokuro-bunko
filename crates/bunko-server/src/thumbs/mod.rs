@@ -47,13 +47,13 @@
 //! then takes it for a volume it does not have). So a cover this process made lately
 //! ([`MADE_KEPT`]) goes with its archive: a file MOVE of the archive (DAV, or a move in
 //! the cloud) takes it along to the new name, or removes it when the new name has a
-//! cover already, and a deleted archive takes it too, as does one that a WebDAV MOVE
-//! replaces. A WebDAV request does this before it answers; a change seen in the cloud,
-//! just after, on one thread that runs these in order (never on the store's events
-//! thread). A cover a client wrote, or replaced since, stays where it is (sidecars are
-//! pinned on a MOVE). While a MOVE is on its way (from just before its rename until that
-//! follow-up ran) the cover worker leaves the archive's new name alone, and looks at it
-//! again after: a cover it made there would meet the one moving along.
+//! cover already, and a deleted archive takes it too. A WebDAV request does this
+//! before it answers; a change seen in the cloud, just after, on one thread that runs
+//! these in order (never on the store's events thread). A cover a client wrote, or
+//! replaced since, stays where it is (sidecars are pinned on a MOVE). While a MOVE is
+//! on its way (from just before its rename until that follow-up ran) the cover worker
+//! leaves the archive's new name alone, and looks at it again after: a cover it made
+//! there would meet the one moving along.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -144,8 +144,6 @@ struct MovingName {
     moves: usize,
     /// The cover worker came for it meanwhile, or the move's hook gave its cover up.
     passed: bool,
-    /// An archive was there before.
-    replaces: bool,
     since: Instant,
 }
 
@@ -295,18 +293,15 @@ impl MadeCovers {
     /// store's events thread calls it).
     pub fn moving(self: &Arc<Self>, to: &Path) -> MoveGuard {
         let key = Self::key(to);
-        let replaces = fs::is_file(to);
         let now = Instant::now();
         let mut names = self.1.names.lock();
         names.retain(|_, n| now.duration_since(n.since) < MOVING_KEPT);
         let n = names.entry(key.clone()).or_insert(MovingName {
             moves: 0,
             passed: false,
-            replaces: false,
             since: now,
         });
         n.moves += 1;
-        n.replaces |= replaces;
         n.since = now;
         drop(names);
         MoveGuard {
@@ -373,16 +368,6 @@ impl MadeCovers {
         }
         let mut made = self.0.lock();
         let Some((cover, size)) = Self::take_left(&mut made, from) else {
-            // No cover was made for it yet. One that Bunko made at `to` is of the archive it
-            // replaced. (After a move seen in the cloud it can be this archive's already.)
-            if moved.is_none()
-                && self.replaces(to)
-                && let Some(replaced) = cover_path(to)
-                && let Ok(_guard) = self.write_lock(&replaced)
-            {
-                Self::remove_own(&mut made, &replaced);
-                self.look_again(to);
-            }
             return;
         };
         let archive = moved.map_or(Ok(None), |_| self.write_lock(to));
@@ -445,17 +430,6 @@ impl MadeCovers {
                 cover.display()
             );
         }
-        self.look_again(to);
-    }
-
-    /// The move to `to` replaces another archive.
-    fn replaces(&self, to: &Path) -> bool {
-        let key = Self::key(to);
-        self.1.names.lock().get(&key).is_some_and(|n| n.replaces)
-    }
-
-    /// The cover worker looks at `to` once the move there is over.
-    fn look_again(&self, to: &Path) {
         let key = Self::key(to);
         if let Some(n) = self.1.names.lock().get_mut(&key) {
             n.passed = true;

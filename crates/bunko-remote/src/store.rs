@@ -1347,11 +1347,11 @@ impl<B: Backend> RemoteStore<B> {
         self.block_on("wait_outbox_idle", async move {
             let end = tokio::time::Instant::now() + timeout;
             loop {
-                let busy = core.ops.lock().values().any(|o| {
-                    o.state.live()
-                        || o.reconcile_only
-                        || o.state == crate::outbox::OpState::SupersedeOld
-                });
+                let busy = core
+                    .ops
+                    .lock()
+                    .values()
+                    .any(|o| o.state.live() || o.state == crate::outbox::OpState::SupersedeOld);
                 if !busy {
                     return true;
                 }
@@ -2394,6 +2394,15 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         self.block_on("move", async move {
             core.still_there(&rel, &pid, e.is_dir).await
         })
+    }
+
+    /// Only what the storage has is asked for: the removal itself says what else there is.
+    fn removable(&self, p: &Path) -> io::Result<()> {
+        let Some(pid) = self.lookup(p).ok().and_then(|e| e.winner_pid) else {
+            return Ok(());
+        };
+        self.block_on("removable", self.core.removable(&pid))
+            .map_err(berr_to_io)
     }
 
     /// A name that no entry is shown under is no entry's.

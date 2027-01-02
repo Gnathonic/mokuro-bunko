@@ -1,7 +1,8 @@
-//! Hidden volumes: the ones Bunko has a record of and the library does not list now. Nothing
-//! of them is forgotten: their disk can be away. Whoever deletes one is told that it is gone
-//! only when the rest of the library shows that its place is there ([`is_gone`]), and gets an
-//! error otherwise. This is the only place that decides both.
+//! Hidden volumes: the ones Bunko has a record of and the library does not list now. One is
+//! gone only when the rest of the library shows that its place is there ([`is_gone`]): whoever
+//! deletes it is told so, and what a connected storage lists no more is forgotten. Otherwise
+//! its disk can be away: a delete is an error, and nothing is forgotten. This is the only place
+//! that decides both.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

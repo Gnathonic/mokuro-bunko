@@ -477,6 +477,8 @@ pub struct Scheduler {
     /// Ended sessions per processor, for late events: sid → when.
     pub ended_sessions: HashMap<String, f64>,
     pub hold_logged: bool,
+    /// The disk that holds the storage folder is full ([`crate::full_disk`]).
+    pub disk_full: Arc<std::sync::atomic::AtomicBool>,
     /// The last [`Scheduler::storage_hold`] the tick saw (logged on change).
     pub storage_held: Option<&'static str>,
     /// The last [`Scheduler::upgrade_hold`] the tick saw: why upgrade jobs wait while
@@ -600,6 +602,7 @@ impl Scheduler {
             results: HashMap::new(),
             ended_sessions: HashMap::new(),
             hold_logged: false,
+            disk_full: Arc::default(),
             storage_held: None,
             upgrade_held: None,
             local_was_up: false,
@@ -872,8 +875,7 @@ impl Scheduler {
                 match reason {
                     "storage-outbox-full" =>
                         "too many results are still waiting to be uploaded to the library storage",
-                    "storage-disk-low" =>
-                        "the disk under the library's local store is short of free space",
+                    "storage-disk-low" => "the server's disk is short of free space",
                     "storage-not-writable" =>
                         "the library storage does not take this Bunko's writes",
                     _ => "the library storage is unavailable",

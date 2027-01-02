@@ -5,7 +5,9 @@ mod accounts_support;
 
 use accounts_support::*;
 use base64::Engine as _;
-use bunko_core::Role;
+use bunko_core::{Config, Role};
+use bunko_db::{Database, UserStatus};
+use bunko_server::app::{ServeOptions, Services, assemble};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::sync::Arc;
@@ -537,8 +539,8 @@ async fn logout_revokes_the_token_at_once() {
 
 /// From here on `event` on `auth_tokens` fails with SQLite's own "database or disk is
 /// full", as on a full disk.
-fn no_room_for(env: &Env, event: &str) {
-    env.db.with_writer_connection(|c| {
+fn no_room_for(db: &Database, event: &str) {
+    db.with_writer_connection(|c| {
         c.execute_batch(&format!(
             "CREATE TABLE no_room_filler (x BLOB); \
              CREATE TRIGGER no_room AFTER {event} ON auth_tokens BEGIN \
@@ -551,12 +553,23 @@ fn no_room_for(env: &Env, event: &str) {
     });
 }
 
+/// Every token's use was last written over a minute ago.
+fn age(db: &Database) {
+    db.with_writer_connection(|c| {
+        c.execute(
+            "UPDATE auth_tokens SET last_used_at = last_used_at - 61",
+            [],
+        )
+    })
+    .unwrap();
+}
+
 /// A sign-in needs room for its token: without it the answer says the disk is full, and
 /// only to someone who knows the password.
 #[tokio::test]
 async fn a_sign_in_on_a_full_disk_says_the_disk_is_full() {
     let env = token_env();
-    no_room_for(&env, "INSERT");
+    no_room_for(&env.db, "INSERT");
     let r = issue(&env, json!({"username": "alice", "password": APW})).await;
     assert_eq!(
         (r.status, r.json()),
@@ -583,15 +596,8 @@ async fn a_full_disk_signs_nobody_out() {
         .create_auth_token("alice", bunko_db::TokenKind::Web, "", Some(-1.0))
         .unwrap();
     env.db.disable_user("bob").unwrap();
-    env.db
-        .with_writer_connection(|c| {
-            c.execute(
-                "UPDATE auth_tokens SET last_used_at = last_used_at - 61",
-                [],
-            )
-        })
-        .unwrap();
-    no_room_for(&env, "UPDATE");
+    age(&env.db);
+    no_room_for(&env.db, "UPDATE");
     for _ in 0..2 {
         let r = me(&env, Some(&bearer(&alice))).await;
         assert_eq!((r.status, &r.json()["username"]), (200, &json!("alice")));
@@ -599,6 +605,71 @@ async fn a_full_disk_signs_nobody_out() {
     for refused in [&bob, &expired, &"nope".to_string()] {
         assert_eq!(me(&env, Some(&bearer(refused))).await.status, 401);
     }
+}
+
+/// A sign-out that cannot be written says the disk is full, and the token still works.
+#[tokio::test]
+async fn a_sign_out_on_a_full_disk_says_the_disk_is_full() {
+    let env = token_env();
+    let t = token(&env, "alice", APW).await;
+    no_room_for(&env.db, "DELETE");
+    let r = env
+        .send(empty(
+            req("DELETE", "/login/api/token").header("authorization", bearer(&t)),
+        ))
+        .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (507, json!({"error": bunko_core::no_room::TEXT}))
+    );
+    assert_eq!(me(&env, Some(&bearer(&t))).await.status, 200);
+}
+
+/// Through the whole server: with a last use due that cannot be written, an admin still
+/// deletes a volume, which makes room.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // The library is set up with std::fs on purpose.
+async fn a_volume_is_deleted_on_a_full_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.storage.base_path = dir.path().join("storage");
+    config.ocr.autobench = false;
+    config.ocr.local_processing = false;
+    let series = config.storage.layout().library().join("Series");
+    std::fs::create_dir_all(&series).unwrap();
+    for volume in ["Vol 1.cbz", "Vol 2.cbz"] {
+        std::fs::write(series.join(volume), b"a volume").unwrap();
+    }
+    let opts = ServeOptions::default();
+    let services = Services::new(config, None, &opts).unwrap();
+    let db = &services.db;
+    db.create_user("alice", APW, Role::Admin, UserStatus::Active, "")
+        .unwrap();
+    let (token, _) = db
+        .create_auth_token("alice", bunko_db::TokenKind::Web, "", None)
+        .unwrap();
+    age(db);
+    let last_used = || -> f64 {
+        db.with_writer_connection(|c| {
+            c.query_row("SELECT last_used_at FROM auth_tokens", [], |r| r.get(0))
+        })
+        .unwrap()
+    };
+    let old = last_used();
+    no_room_for(db, "UPDATE");
+    let r = send(
+        assemble(&services, &opts),
+        empty(
+            req("DELETE", "/mokuro-reader/Series/Vol%201.cbz")
+                .header("host", "localhost")
+                .header("authorization", bearer(&token)),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert!(!series.join("Vol 1.cbz").exists());
+    assert!(series.join("Vol 2.cbz").exists());
+    assert_eq!(last_used(), old, "the last use was due and not written");
 }
 
 #[tokio::test]

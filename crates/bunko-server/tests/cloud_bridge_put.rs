@@ -1334,13 +1334,13 @@ async fn a_correction_the_storage_keeps_is_an_error_until_it_goes() {
     }
 }
 
-/// Somebody removed the archive in the storage itself, and the correction is there: the DELETE
-/// of the volume takes it, and Bunko keeps what it knew before.
+/// Somebody removed the archive in the storage itself, beside another one: it is forgotten. The
+/// correction that is still there goes with a DELETE of the volume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_left_of_a_volume_in_a_storage_goes_when_it_is_deleted() {
     let volume = "/mokuro-reader/Series/Vol%201.cbz";
     let correction = "Series/Vol 1.curated.mokuro";
-    for (at, (name, mk)) in every_kind().into_iter().enumerate() {
+    for (name, mk) in every_kind() {
         let fake = fake_library(mk());
         fake.reader_put(&format!("{ROOT}/{correction}"), &mokuro("Vol 1", 2, "mine"));
         fake.reader_put(&format!("{ROOT}/Series/Vol 0.cbz"), &cbz(2, 5));
@@ -1352,11 +1352,8 @@ async fn what_is_left_of_a_volume_in_a_storage_goes_when_it_is_deleted() {
         server.idle().await;
         let known = Known::note(&server);
         fake.reader_delete(&format!("{ROOT}/Series/Vol 1.cbz"));
-        // Where a file has an id of its own, its delete is known.
-        let left = [at >= 3; 3];
-        let root = server.services.core.layout.library();
-        eventually("the feed", Duration::from_secs(30), || {
-            !bunko_store::fs::exists(root.join("Series/Vol 1.cbz")) && known.left(&server) == left
+        eventually("it is forgotten", Duration::from_secs(30), || {
+            known.left(&server) == [false; 3]
         })
         .await;
         assert!(cloud(&fake, correction).is_some(), "{name}");
@@ -1368,13 +1365,11 @@ async fn what_is_left_of_a_volume_in_a_storage_goes_when_it_is_deleted() {
                 if r.status != 503 || Instant::now() > until {
                     break r;
                 }
-                assert_eq!(known.left(&server), left, "{name}");
                 tokio::time::sleep(Duration::from_millis(200)).await;
             };
             assert_eq!(r.status, 204, "{name}: {}", r.text());
             assert!(cloud(&fake, correction).is_none(), "{name}");
             assert!(cloud(&fake, "Series/Vol 1.webp").is_none(), "{name}");
-            assert_eq!(known.left(&server), left, "{name}");
         }
         assert!(cloud(&fake, "Series/Vol 0.cbz").is_some(), "{name}");
         server.stop().await;
@@ -1533,10 +1528,10 @@ async fn went_by_itself(mk: fn() -> FakeBackend, rel: &str) -> (Server, Known) {
     (server, known)
 }
 
-/// A folder or a server that lists a volume no more: its disk can be away. Whoever deletes it
-/// gets an error, and everything about it stays for when it is there again.
+/// A folder or a server that lists its only volume no more: the disk can be away. Whoever
+/// deletes it gets an error, and everything about it stays for when it is there again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_leaves_a_path_storage_keeps_its_records() {
+async fn the_only_volume_of_a_path_storage_keeps_its_records() {
     for (name, mk) in every_kind().into_iter().skip(3) {
         for rel in ["Series/Vol 1.cbz", "Series"] {
             let (server, known) = went_by_itself(mk, rel).await;
@@ -1548,6 +1543,18 @@ async fn what_leaves_a_path_storage_keeps_its_records() {
             assert_eq!(known.left(&server), [true; 3], "{name}: {rel}");
             server.stop().await;
         }
+    }
+}
+
+/// Bunko knows of more series that the storage does not list: what goes now can be on their disk.
+fn others_are_away(server: &Server) {
+    for n in 1..=2 {
+        let volume = format!("Away {n}/Vol 1.cbz");
+        server
+            .services
+            .db
+            .record_volume_upload(&volume, "boss")
+            .unwrap();
     }
 }
 
@@ -1589,6 +1596,7 @@ async fn a_file_sent_in_place_of_an_unlisted_volume_stays_its_uploaders() {
             assert_eq!(r.0, 201, "{what}: {}", r.1);
         }
         server.idle().await;
+        others_are_away(&server);
         let root = server.services.core.layout.library().join("Series");
         let there = |name: &str| bunko_store::fs::exists(root.join(name));
         match away {
@@ -1646,8 +1654,8 @@ async fn a_file_sent_in_place_of_an_unlisted_volume_stays_its_uploaders() {
     }
 }
 
-/// On such a storage too a new series is its maker's, and stays so when it went from the
-/// storage by itself and is uploaded again.
+/// On such a storage too a new series is its maker's, and stays so when its disk was away and
+/// it is uploaded again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_series_uploaded_again_is_still_its_makers() {
     let fake = fake_library(FakeBackend::folder_like());
@@ -1674,6 +1682,7 @@ async fn a_series_uploaded_again_is_still_its_makers() {
     assert_eq!(put("alice").await, 201);
     assert_eq!(owner().as_deref(), Some("alice"));
     server.idle().await;
+    others_are_away(&server);
     fake.reader_delete(&format!("{ROOT}/Mine"));
     let root = server.services.core.layout.library().join("Mine");
     eventually("the feed", Duration::from_secs(30), || {

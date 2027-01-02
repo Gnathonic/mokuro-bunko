@@ -22,6 +22,10 @@ bytes = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# `fs::local_removable`: NtOpenFile.
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

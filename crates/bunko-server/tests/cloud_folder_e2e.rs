@@ -78,6 +78,12 @@ fn leased(c: &mut bunko_remote::RemoteStoreConfig) {
     c.retry_base = Duration::from_millis(50);
 }
 
+/// As [`leased`], and what is removed by hand is not forgotten while the test runs.
+fn not_soon(c: &mut bunko_remote::RemoteStoreConfig) {
+    leased(c);
+    c.quiet = Duration::from_secs(3600);
+}
+
 struct FakeLocal(bunko_processor::FakePipeline);
 
 impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
@@ -631,7 +637,7 @@ async fn a_delete_without_the_library_folder_is_a_503() {
 }
 
 /// What somebody removed from the library folder counts as deleted once Bunko has looked
-/// there again, and until then its delete is an error. Nothing of it is forgotten. While the
+/// there again, and until then its delete is an error. The delete forgets nothing. While the
 /// folder is away, nobody can say what was removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_removed_from_the_folder_counts_as_deleted() {
@@ -643,7 +649,7 @@ async fn what_was_removed_from_the_folder_counts_as_deleted() {
     let known = ["Series/Vol 1.cbz", "Series/Vol 2.cbz", "Other/Vol 1.cbz"];
     let mut c = config(base.clone(), &folder);
     c.server.serve_readers = true;
-    let server = Server::start_with(c, leased, |s| {
+    let server = Server::start_with(c, not_soon, |s| {
         let active = bunko_db::UserStatus::Active;
         s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
             .unwrap();
@@ -724,6 +730,59 @@ async fn what_was_removed_from_the_folder_counts_as_deleted() {
     server.stop().await;
 }
 
+/// A volume, or a series, of which another program on Windows has one file open so that nobody
+/// may remove it: the delete is an error, and every file stays.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_another_program_keeps_open_keeps_its_volume_in_the_folder() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_dir, base, folder) = dirs();
+    let mut c = config(base, &folder);
+    c.server.serve_readers = true;
+    let server = Server::start_with(c, leased, |s| {
+        let active = bunko_db::UserStatus::Active;
+        s.db.create_user("admin", "pass1234", bunko_core::Role::Admin, active, "")
+            .unwrap();
+        for volume in ["Series/Vol 1.cbz", "Series/Vol 2.cbz"] {
+            s.db.record_volume_upload(volume, "admin").unwrap();
+        }
+    })
+    .await;
+    let series = folder.join("Series");
+    let files = |volume: &str| ["cbz", "mokuro", "webp"].map(|s| format!("{volume}.{s}"));
+    let has = |volume: &str| files(volume).map(|name| series.join(name).exists());
+    let done = || has("Vol 1") == [true; 3] && has("Vol 2") == [true; 3];
+    eventually("text and covers", Duration::from_secs(60), done).await;
+    idle(&server.store()).await;
+
+    let volume = "/mokuro-reader/Series/Vol%201.cbz";
+    let whole = "/mokuro-reader/Series/";
+    for (path, held) in [
+        (volume, files("Vol 1").to_vec()),
+        (whole, files("Vol 2").to_vec()),
+    ] {
+        for name in held {
+            // Read and written by others, but not deleted.
+            let mut options = std::fs::OpenOptions::new();
+            let options = options.read(true).share_mode(3);
+            let open = options.open(series.join(&name)).unwrap();
+            let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+            assert_eq!(status, 503, "{name}, {path}: {page}");
+            assert_eq!(has("Vol 2"), [true; 3], "{name}, {path}");
+            let left = if path == volume { 3 } else { 0 };
+            assert_eq!(has("Vol 1"), [left == 3; 3], "{name}, {path}");
+            let uploads = server.services.db.volume_uploads_by("admin").unwrap();
+            assert_eq!(uploads.len(), 1 + left / 3, "{name}, {path}");
+            drop(open);
+        }
+        let (status, _, page) = server.ask_as("admin", "DELETE", path, b"").await;
+        assert_eq!(status, 204, "{path}: {page}");
+        assert_eq!(has("Vol 1"), [false; 3], "{path}");
+    }
+    assert_eq!(has("Vol 2"), [false; 3]);
+    server.stop().await;
+}
+
 /// A volume that was put back into the library folder and that Bunko does not list yet: it is
 /// deleted only when it is not there afterwards, whenever the client asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -795,8 +854,10 @@ async fn a_volume_the_folder_does_not_show_stays_its_uploaders() {
             s.db.create_user(name, "pass1234", role, active, "")
                 .unwrap();
         }
-        s.db.record_volume_upload("Series/Vol 1.cbz", "alice")
-            .unwrap();
+        // Another series is not there either: both can be on one disk.
+        for volume in ["Series/Vol 1.cbz", "Away/Vol 1.cbz"] {
+            s.db.record_volume_upload(volume, "alice").unwrap();
+        }
     })
     .await;
     eventually("both covers", Duration::from_secs(60), || {
@@ -829,7 +890,8 @@ async fn a_volume_the_folder_does_not_show_stays_its_uploaders() {
         let (got, _, page) = server.ask_as("bob", method, &path(name), body).await;
         assert_eq!(got, status, "{method} {name}: {page}");
     }
-    assert_eq!(db.volume_uploads_by("alice").unwrap(), ["Series/Vol 1.cbz"]);
+    let hers_left = db.volume_uploads_by("alice").unwrap();
+    assert_eq!(hers_left, ["Away/Vol 1.cbz", "Series/Vol 1.cbz"]);
     assert_eq!(db.volume_uploads_by("bob").unwrap(), [""; 0]);
     idle(&server.store()).await;
 

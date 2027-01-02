@@ -179,7 +179,7 @@ fn main() {
         Ok(()) => 0,
         Err(Fail::Exit(code)) => code,
         Err(Fail::Error(msg)) => {
-            eprintln!("Error: {msg}");
+            out::say_err(format_args!("Error: {msg}"));
             1
         }
     };

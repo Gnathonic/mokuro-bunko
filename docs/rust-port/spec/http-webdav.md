@@ -199,6 +199,24 @@ Consequences the Rust port must preserve:
    `_community_fetcher` are attached to the outermost object for `shutdown_app` / warm-up
    (`server.py:418-419,445-448,465`).
 
+**A full disk (0.8, `full_disk.rs`).** Bunko looks at the disk that holds `storage.base_path` at the
+start, before it serves anything, and then every 10 s. The disk is full when less than 16 MiB are free
+(5 % of the disk, if that is less) or a 4 KB test write finds no room (a quota); on a disk that reports
+no size, or one under 64 MiB, only the test write counts. It is no longer full once twice that is free
+and the test write works. While it is full, a layer just inside CORS, on the network port and on the
+desktop app's pages alike, answers first:
+
+| Request | Answer |
+|---|---|
+| `GET` whose `Accept` contains `text/html`, outside `/mokuro-reader/` | `503`, a page that says so and loads itself again |
+| any other `GET`, `HEAD`, `OPTIONS`, `PROPFIND`, `DELETE` under `/mokuro-reader/`, and `DELETE /login/api/token` (a sign-out) | as always |
+| `/api/health` | `200` as always, with `"status": "degraded"` and `"disk_full": true` |
+| everything else | `507` `{"error": "The server's disk is full. ..."}`; a `PUT` with a verdict (section 9): `disk-full` with the same sentence as its `detail` |
+
+Background work goes on, but no new OCR work is handed out (the queue says `storage-disk-low`). Each
+change is one line in the log (ERROR, then INFO). A start that finds no room to open the database, or,
+without a network port, for the control channel, ends with exit code 1 and a line that names the folder.
+
 ### 2.2 WsgiDAV configuration (`server.py:105-151`) and its inherited behaviour
 
 ```
@@ -1056,6 +1074,11 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
 4. Success: `204 No Content`, `Content-Length: 0`. A failure on the root -> that status; several errors -> `207`
    multistatus of `<response><href/><status/></response>`.
 5. **Rust 0.8: `204` only when the storage said yes to every file.**
+   * Before the first file goes, each one of the volume is asked about (`fs::removable`), and on the server's own disk
+     those of every volume of a series and its folder (no other files in it): when one cannot go, as another program on Windows has it open without
+     sharing its deletion, the answer is the error that its removal would give, and everything stays. In a library
+     folder a file in use is asked about three times, as its removal is tried. A cloud is not asked. What changes
+     after that ends as below.
    * A `.cbz` goes as its text, cover and layers, then the archive, then the corrections (`edit`, `curated`), and
      the first file that stays ends it with an error. So does an archive that is there again: it is asked for before
      each correction, and the folder is listed at the end. Nothing more goes then, `503`. What came to the volume
@@ -1084,7 +1107,7 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      then, a COPY onto it is an error.
    * A `.cbz` that is not there is `204` only when its folder lists nothing more of it: the files that a DELETE of
      the archive would take, by any spelling of its name. Where the answer would be `204`, what is listed goes
-     first, also when somebody removed the archive by hand (the records stay then): under the DAV and write locks
+     first, also when somebody removed the archive by hand (this leaves the records alone): under the DAV and write locks
      of an ordinary DELETE, looked at again under them, the corrections last, each file with the storage's yes and
      an audit entry of its own. Whatever stays is an error, and the next DELETE takes the rest. Once the archive is
      listed again nothing more goes: `503`. Where the answer is an error, as the volume can be on a disk that is
@@ -1131,8 +1154,10 @@ Test pins: `tests/unit/test_atomic_writes_locks.py`, `tests/unit/test_upload_ver
      Bunko has a record of, if there is one; or its series folder is not listed, and at least half of the other
      series with records are, and at least one. A series folder without an archive, a folder that cannot be read
      and a remote store that is not `Online` prove nothing. A DELETE of a hidden volume or series that is gone, and
-     of any missing `.cbz`, `.mokuro`, `.mokuro.gz` or `.webp` that is, is `204`, as often as it is sent. Nothing
-     is forgotten and there is no audit entry: Bunko did not see it go.
+     of any missing `.cbz`, `.mokuro`, `.mokuro.gz` or `.webp` that is, is `204`, as often as it is sent. The DELETE
+     forgets nothing and has no audit entry: Bunko did not see it go. A volume or series that a connected folder or
+     WebDAV server lists no more, and that is gone by the same rule once the grace is over, is forgotten as after a
+     delete (0.8-remote-storage.md 5.4): Bunko never knew it from then on. Nothing watches the server's own disk.
    * What is there by another spelling of its name when the DELETE looks again is not gone: `503`.
    * Before each such `204`, and that of the last point, a connected storage (`LibraryStore::has_any`) is asked itself whether it has that file,
      that folder or one of the hidden volumes of the folder, in any letter case and Unicode form, whatever its
@@ -1196,14 +1221,13 @@ Bunko-specific handlers (authoritative semantics):
   stem, or removes it when the new stem has a cover already (`DavHooks::archive_moved`; a
   DELETE or a MOVE away removes it, `archives_removed`). A reader renaming a volume moves its
   cover before the archive, and a cover made in between, from the archive still under the old
-  name, would otherwise be left beside nothing. A `.cbz` that replaces another one before it has
-  a cover of its own takes such a cover of the replaced one away, and gets its own (a WebDAV MOVE
-  only). A WebDAV MOVE or DELETE does it before it answers, on a cloud library too, so a listing
-  right after it never shows the stray cover. A move or removal seen in the cloud does it just
-  after, on one thread that runs these in order (a MOVE's "goes along" before its "archive gone"),
-  never on the store's events thread. A removed FOLDER takes no cover (`Series/` is not
-  `Series.cbz`). Pinned by `crates/bunko-server/tests/cover_rename.rs`, `late_files.rs`,
-  `cloud_bridge_put.rs` and `cloud_e2e.rs`.
+  name, would otherwise be left beside nothing. A WebDAV MOVE or DELETE does it before it
+  answers, on a cloud library too, so a listing right after it never shows the stray cover. A
+  move or removal seen in the cloud does it just after, on one thread that runs these in order
+  (a MOVE's "goes along" before its "archive gone"), never on the store's events thread. A
+  removed FOLDER takes no cover (`Series/` is not `Series.cbz`). Pinned by
+  `crates/bunko-server/tests/cover_rename.rs`, `late_files.rs`, `cloud_bridge_put.rs` and
+  `cloud_e2e.rs`.
 * **File COPY** (generic loop -> `copy_move_single(is_move=False)`): locks `[dst]`; `mkdir -p dst.parent`;
   `shutil.copy2` (preserves mtime/permission bits); `archive_written = dst` if `.cbz`; DB `_forget_ocr_records(new, archive_too=False)`;
   audit `copy`. **No `record_volume_upload` for the copy (the copy is untracked/unowned; QUIRK)**. Sidecars not
@@ -1535,7 +1559,7 @@ Resolution of `(status, reason, detail, retry)`:
    `archive-damaged`, `archive-refused`, `not-an-archive` -> `422`; `disk-full` -> `507`; `server-error` -> `500`).
 2. else by the inner status `code`: `401` -> `forbidden`, retry false, `Sign in to upload.`; `403` -> `forbidden`,
    retry false, `This account may not upload this file.`; `429` -> `forbidden`, retry false,
-   `Too many failed sign-ins; wait and try again.`; `507` -> `disk-full`, `The server's disk is full.`, retry false;
+   `Too many failed sign-ins; wait and try again.`; `507` -> `disk-full`, `The server's disk is full.`, retry false (0.8: the full disk layer's own sentence, section 2.1);
    anything else (`405 409 412 415 423 501 ...`) -> `server-error`, retry = `code >= 500 or code in (408, 423)`,
    detail `The server could not store the upload (<code>).`.
 3. Status line `"<code> " + http.HTTPStatus(code).phrase` (`422 Unprocessable Content` on Python >= 3.13,

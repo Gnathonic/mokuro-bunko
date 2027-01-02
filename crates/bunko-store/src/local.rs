@@ -114,6 +114,10 @@ impl LibraryStore for LocalStore {
         std::fs::create_dir_all(p)
     }
 
+    fn removable(&self, p: &Path) -> io::Result<()> {
+        crate::fs::local_removable(p)
+    }
+
     fn watch(&self, sink: WatchSink) -> io::Result<WatchGuard> {
         crate::watch::watch_local(&self.root, self.translate.as_ref(), sink)
     }

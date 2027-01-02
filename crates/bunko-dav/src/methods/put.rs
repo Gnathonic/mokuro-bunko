@@ -130,7 +130,7 @@ pub(crate) fn refusal_verdict(path: &str, mut resp: Resp) -> Resp {
     if crate::put_gives_verdict(path) && !resp.status().is_success() {
         let (status, reason, mut detail, retry) =
             upload::failure_for_status(resp.status().as_u16());
-        if let (403, Some(why)) = (status, resp.extensions().get::<crate::RefusalDetail>()) {
+        if let (403 | 507, Some(why)) = (status, resp.extensions().get::<crate::RefusalDetail>()) {
             detail = why.0.to_string();
         }
         let body = upload::failure_json(reason, &detail, retry).into_bytes();

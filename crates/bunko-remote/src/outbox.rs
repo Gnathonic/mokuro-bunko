@@ -1575,6 +1575,21 @@ impl<B: Backend> Core<B> {
         Err(gone)
     }
 
+    /// [`Backend::removable`], as patient as the removal of the file `pid` itself: another
+    /// program often lets go of it soon.
+    pub(crate) async fn removable(&self, pid: &str) -> Result<(), BErr> {
+        let mut attempt = 0;
+        loop {
+            match self.backend.removable(pid).await {
+                Err(BErr::Transient(_)) if attempt + 1 < SYNC_ATTEMPTS => {
+                    tokio::time::sleep(self.retry_base * 2u32.pow(attempt)).await;
+                    attempt += 1;
+                }
+                answer => return answer,
+            }
+        }
+    }
+
     /// Whether the storage has one of `rels` now, whatever the index shows: every folder on the
     /// way there is listed afresh, once, and names are compared by their [`fold`]. Where the ids
     /// are paths, and a listing says that it left something out, the path itself is asked for
@@ -1881,7 +1896,12 @@ impl<B: Backend> Core<B> {
             for n in &existing {
                 if self.content_proof(n, op).await == Proof::Proven {
                     let n = n.clone();
-                    return self.commit_put(op, n, &parent).map(Some);
+                    let step = self.commit_put(op, n, &parent)?;
+                    if op.reconcile_only {
+                        // As at a start: the echo is not needed.
+                        self.drop_op(op, false);
+                    }
+                    return Ok(Some(step));
                 }
             }
         }
@@ -3062,7 +3082,8 @@ impl<B: Backend> Core<B> {
                 if o.group.is_some() || unshown.contains(&o.id) {
                     continue;
                 }
-                if o.reconcile_only {
+                // An ended one keeps the mark: it must not come up again.
+                if o.reconcile_only && o.state.live() {
                     pick = pick.or(Some(o.id));
                     continue;
                 }

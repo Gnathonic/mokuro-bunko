@@ -349,6 +349,10 @@ impl Held {
     /// `files` are in the cloud, each `(path, uploader)` with all that Bunko can know of it
     /// (no uploader: it knows nothing).
     fn new(files: &[(&str, &str)], quiet: Duration) -> Held {
+        Held::on(FakeBackend::drive_like(), files, quiet)
+    }
+
+    fn on(fake: FakeBackend, files: &[(&str, &str)], quiet: Duration) -> Held {
         let dir = tempfile::tempdir().unwrap();
         let base = bunko_store::fs::canonicalize(dir.path()).unwrap();
         let mut config = Config::default();
@@ -356,12 +360,11 @@ impl Held {
         config.catalog.enrich_community = false;
         config.ocr.autobench = false;
         let services = Services::new(config, None, &ServeOptions::default()).unwrap();
-        let fake = Arc::new(FakeBackend::drive_like());
         let mut held = Held {
             _dir: dir,
             base,
             services,
-            fake,
+            fake: Arc::new(fake),
             store: None,
             quiet,
         };
@@ -372,13 +375,10 @@ impl Held {
             if user.is_empty() {
                 continue;
             }
-            let stem = volume.strip_suffix(".cbz").unwrap();
             db.record_volume_upload(volume, user).unwrap();
             db.remember_volume_uuid(volume, &format!("the id of {volume}"))
                 .unwrap();
-            let correction = held.corrections(user).join(format!("{stem}.edit.mokuro"));
-            bunko_store::fs::create_dir_all(correction.parent().unwrap()).unwrap();
-            bunko_store::fs::write(correction, b"{}").unwrap();
+            held.correct(user, volume);
         }
         held.start();
         for (volume, _) in files {
@@ -401,6 +401,13 @@ impl Held {
 
     fn corrections(&self, user: &str) -> PathBuf {
         self.services.core.layout.users().join(user).join("edits")
+    }
+
+    fn correct(&self, user: &str, volume: &str) {
+        let stem = volume.strip_suffix(".cbz").unwrap();
+        let correction = self.corrections(user).join(format!("{stem}.edit.mokuro"));
+        bunko_store::fs::create_dir_all(correction.parent().unwrap()).unwrap();
+        bunko_store::fs::write(correction, b"{}").unwrap();
     }
 
     /// Has `user` a correction of `volume`, in this very spelling? On some disks another one
@@ -527,6 +534,9 @@ impl CloudHooks for Told {
     }
     fn all_removed(&self, gone: &[(PathBuf, bool)]) {
         self.server.all_removed(gone);
+    }
+    fn unlisted(&self, path: &Path, is_dir: bool) {
+        self.server.unlisted(path, is_dir);
     }
     fn sidecar_overwritten(&self, path: &Path) {
         self.server.sidecar_overwritten(path);
@@ -708,5 +718,147 @@ async fn a_delete_takes_what_is_known_under_the_name_it_had_before() {
         assert_eq!(h.wrong("alice", volume, None), [""; 0], "{what}");
         let owner = (deleted != "S").then(|| "alice".to_string());
         assert_eq!(db.series_folder_owner("S").unwrap(), owner, "{what}");
+    }
+}
+
+// ---- a library whose ids are paths -----------------------------------------------------------
+
+type Make = fn() -> FakeBackend;
+const BY_PATH: [(&str, Make); 2] = [
+    ("a folder", FakeBackend::folder_like),
+    ("WebDAV", FakeBackend::webdav_plain),
+];
+
+/// What somebody removed by hand is forgotten, whoever's it was, while the rest of the library
+/// shows that its place is there: another series of that name inherits nothing. Otherwise its
+/// disk can be away: nothing is touched, and all is as before once the files are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_removed_by_hand_is_forgotten_while_the_rest_is_there() {
+    let four = [
+        "S/V 1.cbz",
+        "S/V 2.cbz",
+        "T/V 1.cbz",
+        "U/V 1.cbz",
+        "W/V 1.cbz",
+    ];
+    let (four, one) = (&four[..], &four[..2]);
+    // The library, what is removed from it, and whether that is forgotten.
+    let cases: [(&[&str], &[&str], bool); 7] = [
+        (four, &["S"], true),
+        (four, &["S/V 1.cbz"], true),
+        (one, &["S/V 1.cbz"], true),
+        (four, &["S", "T", "U", "W"], false),
+        (four, &["S", "T", "U"], false),
+        (one, &["S"], false),
+        (one, &["S/V 1.cbz", "S/V 2.cbz"], false),
+    ];
+    for ((name, mk), (volumes, removed, gone)) in BY_PATH
+        .into_iter()
+        .flat_map(|kind| cases.map(|case| (kind, case)))
+    {
+        let what = format!("{name}: {removed:?} of {volumes:?}");
+        let files: Vec<_> = volumes.iter().map(|volume| (*volume, "alice")).collect();
+        let h = Held::on(mk(), &files, SHORT);
+        let db = &h.services.db;
+        db.create_user("bob", "pass1234", Role::Uploader, UserStatus::Active, "")
+            .unwrap();
+        let series = |volume: &str| volume.split('/').next().unwrap().to_string();
+        let text = |volume: &str| volume.replace(".cbz", ".mokuro");
+        for volume in volumes {
+            h.correct("bob", volume);
+            db.record_ocr_sidecar(&bunko_db::OcrSidecar {
+                sidecar_path: text(volume),
+                volume_key: volume.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.record_series_folder_owner(&series(volume), "alice")
+                .unwrap();
+        }
+        // The uploader, the id, the OCR record and two accounts' corrections.
+        let known = |when: &str, owner_after: Option<&str>| {
+            for volume in volumes {
+                let goes = |rel: &str| gone && removed.contains(&rel);
+                let (series, what) = (series(volume), format!("{what}, {when}: {volume}"));
+                let knows = [
+                    db.get_volume_owner_exact(volume).unwrap().is_some(),
+                    db.remembered_volume_uuid(volume).unwrap().is_some(),
+                    db.get_ocr_sidecar(&text(volume)).unwrap().is_some(),
+                    h.corrected("alice", volume),
+                    h.corrected("bob", volume),
+                ];
+                assert_eq!(knows, [!goes(volume) && !goes(&series); 5], "{what}");
+                let owner = if goes(&series) {
+                    owner_after
+                } else {
+                    Some("alice")
+                };
+                assert_eq!(
+                    db.series_folder_owner(&series).unwrap().as_deref(),
+                    owner,
+                    "{what}"
+                );
+            }
+        };
+        for rel in removed {
+            h.fake.reader_delete(&format!("{ROOT}/{rel}"));
+        }
+        for rel in removed {
+            h.look(rel, false);
+        }
+        h.install(|| ());
+        known("removed", None);
+
+        if gone && removed.contains(&"S") {
+            let app = assemble(&h.services, &ServeOptions::default());
+            assert_eq!(
+                send(&app, "MKCOL", "bob", "/mokuro-reader/S").await,
+                201,
+                "{what}"
+            );
+        }
+        for volume in volumes {
+            if h.fake.node_at(&format!("{ROOT}/{volume}")).is_none() {
+                h.fake
+                    .reader_put(&format!("{ROOT}/{volume}"), volume.as_bytes());
+            }
+            h.look(volume, true);
+        }
+        known("there again", Some("bob"));
+    }
+}
+
+/// What is there again before its removal is heard of (Bunko stopped in between) keeps all
+/// that is known of it.
+#[test]
+fn what_is_back_before_its_removal_is_heard_of_keeps_what_is_known_of_it() {
+    for (name, mk) in BY_PATH {
+        let h = Held::on(mk(), &[("S/V 1.cbz", "alice")], SHORT);
+        h.fake.reader_delete(&format!("{ROOT}/S"));
+        h.look("S", false);
+        h.fake
+            .reader_put(&format!("{ROOT}/S/V 1.cbz"), b"S/V 1.cbz");
+        h.look("S/V 1.cbz", true);
+        h.install(|| ());
+        let owner = h.services.db.get_volume_owner_exact("S/V 1.cbz").unwrap();
+        assert!(owner.is_some(), "{name}: the uploader");
+        assert!(h.corrected("alice", "S/V 1.cbz"), "{name}: the correction");
+    }
+}
+
+/// A series or a volume that is renamed by hand keeps all that is known of it.
+#[test]
+fn what_is_renamed_by_hand_keeps_what_is_known_of_it() {
+    for (name, mk) in BY_PATH {
+        for (from, to, volume) in [
+            ("S", "Hers", "Hers/V 1.cbz"),
+            ("S/V 1.cbz", "S/Hers.cbz", "S/Hers.cbz"),
+        ] {
+            let h = Held::on(mk(), &[("S/V 1.cbz", "alice"), ("T/V 1.cbz", "bob")], SHORT);
+            h.rename(from, to);
+            h.install(|| ());
+            let wrong = h.wrong("alice", "S/V 1.cbz", Some(volume));
+            assert_eq!(wrong, [""; 0], "{name}: {from}");
+        }
     }
 }
