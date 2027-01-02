@@ -672,6 +672,13 @@ async fn an_overwrite_and_a_sidecar_put_land_in_the_cloud() {
     let url = "/mokuro-reader/Series/Vol%201.cbz";
     let head = server.dav("HEAD", url, &[], None).await;
     let etag = head.header("etag").unwrap().to_string();
+    // Bunko holds the archive's name while it writes the cover beside it, and a PUT does not
+    // wait for it (423): the cover first.
+    let locks = server.services.dav.write_locks();
+    eventually("the cover is there", Duration::from_secs(30), || {
+        cloud(&fake, "Series/Vol 1.webp").is_some() && locks.held_count() == 0
+    })
+    .await;
 
     let v2 = cbz(2, 99);
     let r = server.put(url, &v2, &[("if-match", &etag)]).await;
