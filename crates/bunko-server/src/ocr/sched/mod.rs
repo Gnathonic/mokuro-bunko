@@ -421,6 +421,8 @@ pub struct Scheduler {
     pub orphans_left: u64,
     /// Those, with the stat they were judged at: not read again while unchanged.
     pub orphans_seen: Arc<crate::ocr::orphans::Unproven>,
+    /// What arrived since the running walk began: it can have missed them.
+    arrived_since: HashSet<String>,
     pub last_walk_at: Option<f64>,
     /// Full walks finished (a testing build shows its admin: the interop rig waits for
     /// passes by it).
@@ -561,6 +563,7 @@ impl Scheduler {
             orphans_unproven: 0,
             orphans_left: 0,
             orphans_seen: Arc::default(),
+            arrived_since: HashSet::new(),
             last_walk_at: None,
             walks: 0,
             machines: IndexMap::new(),
@@ -933,6 +936,7 @@ impl Scheduler {
             return;
         }
         self.walking = true;
+        self.arrived_since.clear();
         self.owed.checked = 0;
         self.owed.total = 0;
         self.walk_cancel = CancellationToken::new();
@@ -1004,6 +1008,9 @@ impl Scheduler {
             return;
         }
         for (rel, mut v) in part.volumes {
+            if self.arrived_since.contains(&rel) {
+                continue;
+            }
             if let Some(old) = self.owed.volumes.get(&rel)
                 && let Some((stamp, read)) = &old.page_suffixes
                 && *stamp == (v.size, v.mtime_ns)
@@ -1036,6 +1043,12 @@ impl Scheduler {
             {
                 v.page_suffixes = Some((*stamp, read.clone()));
             }
+        }
+        for rel in std::mem::take(&mut self.arrived_since) {
+            match self.owed.volumes.remove(&rel) {
+                Some(v) => index.volumes.insert(rel, v),
+                None => index.volumes.remove(&rel),
+            };
         }
         self.owed = index;
         let owed = &self.owed.volumes;

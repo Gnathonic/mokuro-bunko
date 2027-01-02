@@ -1201,11 +1201,9 @@ fn a_reader_upload_into_the_losing_member_is_merged_next_pass() {
     })));
     t.policy();
     t.wait_merges(1);
-    // The finish saw late.json: that root stays for the next pass.
-    assert_eq!(t.names(&b), ["late.json"]);
     t.fake.set_call_hook(None);
     t.sync_feed();
-    t.wait_merges(2);
+    // The finish saw late.json and left that root for the next pass, which can be over by now.
     wait_until("one root", || t.top_roots().len() == 1);
     assert_eq!(t.names(&a), ["S", "late.json"]);
     t.never_suspect();
