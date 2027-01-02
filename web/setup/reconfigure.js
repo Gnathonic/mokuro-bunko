@@ -433,6 +433,7 @@ window.bunkoReconfigure = function (wizard) {
         document.querySelectorAll('[data-prev]').forEach(b => b.onclick = () => move(-1));
         document.querySelectorAll('[data-next], #start-btn, #where-next, #admin-next, #remote-next, #ocr-next')
             .forEach(b => b.onclick = () => move(1));
+        $('start-btn').disabled = false; // the page comes with it disabled: no click is lost
         $('change-provider').onclick = changeProvider;
         document.querySelector('.setup-card').addEventListener('change', event => {
             if (event.target.name === 'where' || event.target.name === 'purpose') $('where-error').hidden = true;

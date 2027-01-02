@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **On the setup page, the "Get started" or "Continue" button stays disabled**
+  until the page is ready to respond to a click.
+
 ## [0.8.0-beta.5] - 2027-01-01
 
 Bunko can finish deleting a volume on a second try. Large uploads to Google
