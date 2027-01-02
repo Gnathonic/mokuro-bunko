@@ -209,7 +209,7 @@ desktop app's pages alike, answers first:
 | Request | Answer |
 |---|---|
 | `GET` whose `Accept` contains `text/html`, outside `/mokuro-reader/` | `503`, a page that says so and loads itself again |
-| any other `GET`, `HEAD`, `OPTIONS`, `PROPFIND`, and `DELETE` under `/mokuro-reader/` | as always |
+| any other `GET`, `HEAD`, `OPTIONS`, `PROPFIND`, `DELETE` under `/mokuro-reader/`, and `DELETE /login/api/token` (a sign-out) | as always |
 | `/api/health` | `200` as always, with `"status": "degraded"` and `"disk_full": true` |
 | everything else | `507` `{"error": "The server's disk is full. ..."}`; a `PUT` with a verdict (section 9): `disk-full` with the same sentence as its `detail` |
 

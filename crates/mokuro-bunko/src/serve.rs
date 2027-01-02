@@ -15,9 +15,9 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
         Err(msg) => {
             // Logging is not up yet: the config's warnings would otherwise go unsaid.
             for w in &config.warnings {
-                eprintln!("Warning: {w}");
+                crate::out::say_err(format_args!("Warning: {w}"));
             }
-            println!("Startup validation failed: {msg}");
+            crate::out::say(format_args!("Startup validation failed: {msg}"));
             std::process::exit(2);
         }
     };
@@ -233,7 +233,7 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
                     config_path_shown(&services)
                 );
             }
-            println!("Press Ctrl+C to stop");
+            crate::out::say("Press Ctrl+C to stop");
             let served = app::serve_router_with(&services, routers.main, Some(installer)).await;
             let restarting = services
                 .restart_requested

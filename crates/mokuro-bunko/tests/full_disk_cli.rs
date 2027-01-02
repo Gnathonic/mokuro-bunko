@@ -65,18 +65,21 @@ fn serve(env: &Env, extra: &str, database: bool) -> std::process::Command {
     cmd
 }
 
-/// `cmd` ends with one line that names the storage folder and says that the disk is full.
-fn says_why_it_does_not_start(env: &Env, cmd: std::process::Command) {
-    let mut server = common::Running::spawn(cmd, env.root().join("console.log"));
+fn ends(server: &mut common::Running) -> std::process::ExitStatus {
     let end = std::time::Instant::now() + common::SERVE_START;
-    let status = loop {
+    loop {
         if let Some(status) = server.child.try_wait().unwrap() {
-            break status;
+            return status;
         }
         assert!(std::time::Instant::now() < end, "it still runs");
         std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    assert_eq!(status.code(), Some(1));
+    }
+}
+
+/// `cmd` ends with one line that names the storage folder and says that the disk is full.
+fn says_why_it_does_not_start(env: &Env, cmd: std::process::Command) {
+    let mut server = common::Running::spawn(cmd, env.root().join("console.log"));
+    assert_eq!(ends(&mut server).code(), Some(1));
     let log = server.log();
     let said: Vec<&str> = log.lines().filter(|l| l.starts_with("Error: ")).collect();
     let folder = env.storage().display().to_string();
@@ -145,4 +148,52 @@ fn serve_starts_without_room_and_its_log_says_so() {
         .filter(|n| n.starts_with(".mokuro-write-test"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// `cmd` as the desktop app starts it, with a console log on the full disk: no line goes in.
+fn with_a_full_console(mut cmd: std::process::Command, root: &std::path::Path) -> common::Running {
+    let full = || {
+        let file = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        file.unwrap()
+    };
+    let child = cmd
+        .env("MOKURO_CONSOLE_LOG", "/dev/full")
+        .stdin(std::process::Stdio::null())
+        .stdout(full())
+        .stderr(full())
+        .spawn()
+        .unwrap();
+    common::Running {
+        child,
+        log: root.join("storage/logs/server.log"),
+    }
+}
+
+/// What nobody can read any more stops no start.
+#[test]
+fn serve_starts_when_its_console_log_takes_no_line() {
+    for verbose in [false, true] {
+        let env = Env::new();
+        let mut cmd = serve(&env, "", true);
+        if verbose {
+            cmd.env("MOKURO_LOG", "debug");
+        }
+        let server = with_a_full_console(cmd, env.root());
+        common::wait_until_it_serves(server);
+    }
+}
+
+/// It ends with its own exit code, not in a panic over the line that says why: the console
+/// log takes none, and `server.log` neither.
+#[test]
+fn a_start_that_fails_ends_as_such_when_no_log_takes_a_line() {
+    let env = Env::new();
+    let cmd = serve(&env, "", false);
+    let logs = env.storage().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::os::unix::fs::symlink("/dev/full", logs.join("server.log")).unwrap();
+    let mut server = with_a_full_console(cmd, env.root());
+    // A failed test prints its log, and reading /dev/full never ends.
+    server.log = env.root().join("none.log");
+    assert_eq!(ends(&mut server).code(), Some(1));
 }

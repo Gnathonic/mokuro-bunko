@@ -4,7 +4,7 @@
 //! failure prints `Error: <msg>` on stderr and exits 1.
 
 use std::fmt::Display;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 
 /// How a command failed.
 #[derive(Debug)]
@@ -54,6 +54,17 @@ impl From<anyhow::Error> for Fail {
     fn from(e: anyhow::Error) -> Self {
         Fail::Error(format!("{e:#}"))
     }
+}
+
+/// `println!`, which panics where its file takes no more (the desktop app's console log on
+/// a full disk): a line of a server that starts is never worth its start.
+pub fn say(msg: impl Display) {
+    let _ = writeln!(std::io::stdout(), "{msg}");
+}
+
+/// [`say`] on stderr.
+pub fn say_err(msg: impl Display) {
+    let _ = writeln!(std::io::stderr(), "{msg}");
 }
 
 /// Print `msg` on stderr and fail with exit code 1 (click's `echo(err=True); exit(1)`).

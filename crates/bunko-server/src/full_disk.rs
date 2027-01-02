@@ -134,7 +134,8 @@ pub async fn watch(core: Core, stop: CancellationToken) {
 }
 
 /// While the disk is full: a page a person opens is [`words::PAGE`], reads and the library's
-/// deletes (they make room) go on, and anything else is refused before it touches anything.
+/// deletes (they make room) go on, a sign-out is tried (ending a session needs next to no
+/// room), and anything else is refused before it touches anything.
 pub async fn middleware(State(core): State<Core>, req: Request, next: Next) -> Response {
     if !core.full_disk.is_full() || req.uri().path() == "/api/health" {
         return next.run(req).await;
@@ -150,7 +151,7 @@ pub async fn middleware(State(core): State<Core>, req: Request, next: Next) -> R
     }
     let goes_on = match req.method().as_str() {
         "GET" | "HEAD" | "OPTIONS" | "PROPFIND" => true,
-        "DELETE" => library,
+        "DELETE" => library || path == "/login/api/token",
         _ => false,
     };
     if goes_on {
@@ -246,10 +247,20 @@ mod tests {
     async fn ask(app: &Router, method: &str, path: &str, accept: &str) -> (u16, String) {
         use base64::Engine as _;
         let login = base64::engine::general_purpose::STANDARD.encode("alice:alice-password");
+        ask_as(app, &format!("Basic {login}"), method, path, accept).await
+    }
+
+    async fn ask_as(
+        app: &Router,
+        login: &str,
+        method: &str,
+        path: &str,
+        accept: &str,
+    ) -> (u16, String) {
         let req = http::Request::builder()
             .method(method)
             .uri(path)
-            .header("authorization", format!("Basic {login}"))
+            .header("authorization", login)
             .header("origin", "http://localhost:3000")
             .header("accept", accept)
             .header("depth", "0")
@@ -278,6 +289,10 @@ mod tests {
             serde_json::from_str(&ask(&app.main, "GET", "/api/health", "*/*").await.1).unwrap();
         assert_eq!(health["status"], "ok");
         assert_eq!(health.get("disk_full"), None);
+
+        let db = &services.db;
+        let kind = bunko_db::TokenKind::Reader;
+        let (token, _) = db.create_auth_token("alice", kind, "", None).unwrap();
 
         *disk.sees.lock() = Some((None, NO_ROOM));
         disk.look();
@@ -320,6 +335,13 @@ mod tests {
         }
         assert!(!bunko_store::fs::exists(library.join("T")));
         assert!(!bunko_store::fs::exists(library.join("S/w.cbz")));
+        // A sign-out ends the session.
+        let session = || db.resolve_auth_token(&token).unwrap();
+        assert!(session().is_some());
+        let login = format!("Bearer {token}");
+        let (status, body) = ask_as(&app.main, &login, "DELETE", "/login/api/token", "*/*").await;
+        assert_eq!(status, 200, "{body}");
+        assert!(session().is_none());
         // A browser reads it too.
         let (status, health) = ask(&app.main, "GET", "/api/health", "text/html").await;
         let health: serde_json::Value = serde_json::from_str(&health).unwrap();

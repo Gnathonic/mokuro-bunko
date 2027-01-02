@@ -4,10 +4,11 @@
 
 ### Fixed
 - **When the server's disk is full, Bunko shows a page explaining how to make room.**
-  You can still read and delete volumes in Mokuro Reader. Bunko refuses uploads and
-  new sign-ins and waits to start new OCR jobs. Normal service resumes automatically
-  when there's enough space. Bunko can also start on a full disk if it can open the
-  database. If there's too little space to start, Bunko tells you why.
+  You can still read volumes in Mokuro Reader and usually delete them. Bunko refuses
+  uploads and new sign-ins and waits to start new OCR jobs. Normal service resumes
+  automatically when there's enough space. Bunko can usually start on a full disk if
+  it can open the database. If there's too little space to start, Bunko's log says the
+  disk is full and names the affected folder.
 
 ## [0.8.0-beta.5] - 2027-01-01
 
