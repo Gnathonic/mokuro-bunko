@@ -1505,6 +1505,16 @@ impl Backend for OneDriveBackend {
                 _ if e.has("notSupported") => {
                     self.0.no_permanent_delete.store(true, Ordering::Relaxed);
                 }
+                // Elsewhere a name that is taken; there is none here. It can pass: the outbox
+                // tries again.
+                409 => {
+                    tracing::warn!(codes = ?e.codes, message = %e.message, "onedrive: permanentDelete refused with 409");
+                    return Err(BErr::Transient(format!(
+                        "onedrive 409 to a permanent delete ({}): {}",
+                        e.codes.join(", "),
+                        e.message
+                    )));
+                }
                 _ => return Err(self.0.meaning(&e, ra).await),
             }
         }
