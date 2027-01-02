@@ -795,7 +795,9 @@ fn a_reader_goes_back_to_an_earlier_version() {
         t.server.recompile.store(recompile, Ordering::Release);
         let offset = |t: &T| {
             let facts = t.server.facts.lock();
-            facts.get("S").map_or(Value::Null, |f| f["spine_offset"].clone())
+            facts
+                .get("S")
+                .map_or(Value::Null, |f| f["spine_offset"].clone())
         };
         for (i, want) in [3, 0, 3, 0, 0].into_iter().enumerate() {
             let body = series(
