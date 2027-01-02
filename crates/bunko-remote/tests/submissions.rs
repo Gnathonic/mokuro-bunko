@@ -781,3 +781,45 @@ fn a_compile_overwrites_a_foreign_catalog_json() {
     assert_eq!(t.remote_json("catalog.json")["from"], "bunko");
     assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
 }
+
+/// Google Drive names a version by its content, so a reader that sets a shelf alignment back
+/// to an earlier one uploads a version that was answered before. It is applied again; the same
+/// version met again with nothing written since (a restart) is not.
+#[test]
+fn a_reader_goes_back_to_an_earlier_version() {
+    for recompile in [false, true] {
+        let fake = FakeBackend::drive_like();
+        fake.name_versions_by_content();
+        let mut t = T::new(fake, &[("S/v.cbz", b"zip")]);
+        t.adopted();
+        t.server.recompile.store(recompile, Ordering::Release);
+        let offset = |t: &T| {
+            let facts = t.server.facts.lock();
+            facts
+                .get("S")
+                .map_or(Value::Null, |f| f["spine_offset"].clone())
+        };
+        for (i, want) in [3, 0, 3, 0, 0].into_iter().enumerate() {
+            let body = series(
+                "2026-04-01T00:00:00.000Z",
+                json!({"tag": "reader", "spine_offset": want}),
+            );
+            t.fake.reader_put(&format!("{FOLDER}/S/series.json"), &body);
+            t.sync_feed();
+            // Read and answered in the background.
+            wait_until(
+                &format!("offset {want} (recompile {recompile}, write {i})"),
+                || offset(&t) == want,
+            );
+            t.idle();
+            assert_eq!(t.remote_json("S/series.json")["spine_offset"], want);
+        }
+        let calls = t.server.calls().len();
+        t.stop();
+        t.start(None);
+        t.adopted();
+        t.sync_feed();
+        assert_eq!(t.server.calls().len(), calls, "recompile {recompile}");
+        assert_eq!(offset(&t), 0);
+    }
+}

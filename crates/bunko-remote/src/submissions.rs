@@ -23,6 +23,10 @@
 //! (`submission.facts_only`); the index is never asked at answer time, since after an
 //! index rebuild the rows resume before the full sync has filled the new one, and
 //! every version would look unseen.
+//! Where a version is named by its content (Google Drive), a reader that goes back to an
+//! earlier state (a shelf alignment set back twice) uploads a version that is known: one
+//! answered before, or one that Bunko itself wrote. With another version of the file seen or
+//! written since, it is submitted again.
 //! Rows still `fetching` or `queued` are resumed at the next start; they wait for the
 //! server's hooks when those are not installed yet.
 //!

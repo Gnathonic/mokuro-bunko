@@ -223,6 +223,12 @@ pub trait FeedState: Send + Sync {
     fn is_own_echo(&self, _pid: &str, _parent_pid: Option<&str>, _name: &str, _cver: &str) -> bool {
         false
     }
+
+    /// `(pid, cver)` is a version Bunko wrote, and another one of that file was seen or
+    /// written since: met as new, it is a reader that went back to it.
+    fn is_own_of_before(&self, _pid: &str, _cver: &str) -> bool {
+        false
+    }
     /// The removal of `pid` (last indexed at `cver`) is Bunko's own trash.
     fn is_own_delete(&self, _pid: &str, _cver: &str) -> bool {
         false
@@ -992,10 +998,15 @@ impl<B: Backend> Core<B> {
             .is_own_echo(&n.pid, n.parent.as_deref(), &nfc(&n.name_raw), &n.cver);
         let changes = idx.upsert(tx, n, generation, self.caps.mtime_granularity_ns)?;
         let c: &Connection = tx;
+        let post = placed_path(idx, &n.pid);
+        // A reader that went back to what Bunko once wrote there is no echo.
+        let echo = echo
+            && !(changes.iter().any(
+                |ch| matches!(ch, IndexChange::ContentChanged { rel } if is_series_json(rel)),
+            ) && self.fstate.is_own_of_before(&n.pid, &n.cver));
         if echo && pre_node.is_some() {
             return Ok(false);
         }
-        let post = placed_path(idx, &n.pid);
         if echo {
             // A ledger echo the index did not know: it shows, but runs no hooks.
             if let Some(p) = &post
