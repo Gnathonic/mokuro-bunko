@@ -682,6 +682,10 @@ impl FeedState for LedgerFeed {
         true
     }
 
+    fn is_own_of_before(&self, pid: &str, cver: &str) -> bool {
+        self.state.is_own_of_before(pid, cver)
+    }
+
     fn is_own_delete(&self, pid: &str, cver: &str) -> bool {
         self.state.is_own_delete(pid, cver)
     }

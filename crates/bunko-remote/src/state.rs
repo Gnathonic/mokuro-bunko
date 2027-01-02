@@ -537,6 +537,23 @@ impl StateDb {
         .unwrap_or_default()
     }
 
+    /// `(pid, cver)` is a version Bunko wrote, and another one of that file was submitted or
+    /// written since.
+    pub fn is_own_of_before(&self, pid: &str, cver: &str) -> bool {
+        self.with("is_own_of_before", |c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ledger o WHERE o.pid = ?1 AND o.cver = ?2 \
+                 AND (EXISTS(SELECT 1 FROM ledger l WHERE l.pid = o.pid AND l.cver <> o.cver \
+                 AND l.echo_only = 0 AND l.trashed = 0 AND l.at > o.at) \
+                 OR EXISTS(SELECT 1 FROM submission s WHERE s.pid = o.pid AND s.cver <> o.cver \
+                 AND s.seen_at > o.at)))",
+                [pid, cver],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(false)
+    }
+
     /// The removal of `pid` at `cver` is Bunko's own trash or delete.
     pub fn is_own_delete(&self, pid: &str, cver: &str) -> bool {
         self.with("is_own_delete", |c| {
@@ -815,6 +832,10 @@ impl StateDb {
     /// The submission row for `(path, pid, cver)`, created in state `fetching` when
     /// there is none. `facts_only` (a merge's losing copy, [`SubmissionRow::facts_only`])
     /// marks a new row, and an existing one still owed an answer. `(id, state, created)`.
+    ///
+    /// An answered row is `fetching` again when another version of the file was seen or
+    /// written since: where a version is named by its content (Google Drive), a reader that
+    /// goes back to what it once had uploads a version that was answered before.
     pub fn submission_open(
         &self,
         path: &str,
@@ -833,9 +854,21 @@ impl StateDb {
                 .optional()?;
             let out = match found {
                 Some((id, state)) => {
-                    if facts_only && matches!(state.as_str(), "fetching" | "queued") {
+                    let owed = matches!(state.as_str(), "fetching" | "queued");
+                    if facts_only && owed {
                         tx.execute("UPDATE submission SET facts_only = 1 WHERE id = ?1", [id])?;
                     }
+                    let again = !facts_only
+                        && !owed
+                        && tx.execute(
+                            "UPDATE submission SET state = 'fetching', facts_only = 0, seen_at = ?2 \
+                             WHERE id = ?1 AND (EXISTS(SELECT 1 FROM submission s \
+                             WHERE s.path = submission.path AND s.seen_at > submission.seen_at) \
+                             OR EXISTS(SELECT 1 FROM ledger l WHERE l.pid = submission.pid \
+                             AND l.echo_only = 0 AND l.trashed = 0 AND l.at > submission.seen_at))",
+                            params![id, now_ms()],
+                        )? > 0;
+                    let state = if again { "fetching".into() } else { state };
                     (id, state, false)
                 }
                 None => {

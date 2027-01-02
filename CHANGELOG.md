@@ -9,6 +9,8 @@
   automatically when there's enough space. Bunko can usually start on a full disk if
   it can open the database. If there's too little space to start, Bunko's log says the
   disk is full and names the affected folder.
+- **Bunko applies changes to series settings on Google Drive** even when you switch
+  back to an earlier value in Mokuro Reader.
 
 ## [0.8.0-beta.5] - 2027-01-01
 

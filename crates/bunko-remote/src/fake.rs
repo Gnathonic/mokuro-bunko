@@ -259,6 +259,8 @@ struct State {
     /// Versions after this one have the mark of a weak entity tag
     /// ([`FakeBackend::weak_new_versions`]).
     weak_after: Option<u64>,
+    /// [`FakeBackend::name_versions_by_content`].
+    by_content: bool,
     /// Pids told by [`Backend::held`] since [`FakeBackend::take_held`].
     held: Vec<Pid>,
 }
@@ -614,6 +616,12 @@ impl FakeBackend {
             }
         }
         self.notify.notify_waiters();
+    }
+
+    /// A file's version names its content, as Google Drive's checksum does: the same bytes
+    /// written again later are the same version again.
+    pub fn name_versions_by_content(&self) {
+        self.state.lock().by_content = true;
     }
 
     /// Uploads and deletes of the nodes at `paths`, and of anything directly in them, are
@@ -1147,7 +1155,10 @@ impl State {
             base_mtime_ms: n.mtime_ms,
             created_ms: n.created_ms,
             version: format!("{mark}v{}", n.version),
-            cver: format!("{mark}c{}", n.cver),
+            cver: match file && self.by_content {
+                true => format!("m{}", hex::encode(&Sha256::digest(&n.data)[..16])),
+                false => format!("{mark}c{}", n.cver),
+            },
             pin: (file && prof.caps.pinned_read).then(|| format!("c{}", n.cver)),
             hash: prof
                 .caps
