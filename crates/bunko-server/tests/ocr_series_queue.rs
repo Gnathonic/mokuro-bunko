@@ -327,6 +327,28 @@ fn a_volume_off_the_board_with_a_layer_owed_is_not_finished() {
     assert_eq!(snap.finished["a"].1["A 1"], h.t0 + 70.0);
 }
 
+/// What arrives while a walk runs stays on the board when the walk ends without it, and what
+/// went again does not come back with the walk's answer.
+#[test]
+fn a_volume_that_arrives_during_a_walk_stays_on_the_board() {
+    let mut h = harness(vec![primary()]);
+    let old = h.add("A/A 1.cbz", 4);
+    h.at(0.0);
+    let (epoch, index) = (h.s.walk_epoch, h.s.owed.clone());
+    assert!(index.volumes.contains_key("A/A 1.cbz"));
+    h.s.walking = true;
+    let new = h.add("A/A 2.cbz", 4);
+    h.s.handle(Msg::ArchiveArrived(new));
+    std::fs::remove_file(&old).unwrap();
+    h.s.handle(Msg::ArchiveArrived(old));
+    let part = index.clone();
+    h.s.handle(Msg::WalkedPart { epoch, part });
+    let board = |h: &H| h.s.owed.volumes.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(board(&h), ["A/A 2.cbz"], "after a part");
+    h.s.handle(Msg::Walked { epoch, index });
+    assert_eq!(board(&h), ["A/A 2.cbz"], "after the walk");
+}
+
 /// A job held on its own (an outdated file written again, or an upgrade, waits while
 /// this Bunko claims a cloud library) is untimed, but its row is not held: the marker
 /// names no held row and the row's other jobs are not shown held (regression: the

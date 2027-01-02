@@ -9,6 +9,8 @@
   automatically when there's enough space. Bunko can usually start on a full disk if
   it can open the database. If there's too little space to start, Bunko's log says the
   disk is full and names the affected folder.
+- **A volume added during a library scan stays in the OCR queue** when the
+  scan ends. OCR can start without waiting for the next scan.
 
 ## [0.8.0-beta.5] - 2027-01-01
 

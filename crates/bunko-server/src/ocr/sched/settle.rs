@@ -769,6 +769,9 @@ impl Scheduler {
     }
 
     fn take_arrival(&mut self, rel: String, entry: Option<OwedVolume>) {
+        if self.walking {
+            self.arrived_since.insert(rel.clone());
+        }
         match entry {
             Some(v) => {
                 self.owed.volumes.insert(rel, v);
