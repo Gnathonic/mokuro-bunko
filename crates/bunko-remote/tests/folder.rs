@@ -1753,9 +1753,8 @@ async fn a_replace_never_lands_on_a_write_made_during_its_copy() {
     );
 }
 
-/// A folder's trash renames its files in place, then moves the folder: when the move
-/// fails, the files get their names back, so readers do not see the folder emptied
-/// with nothing in the trash.
+/// A folder goes to the trash in one rename: when that fails, nothing in it was touched, so
+/// readers do not see the folder emptied with nothing in the trash.
 #[tokio::test]
 async fn a_folder_trash_that_fails_leaves_the_folder_as_it_was() {
     let lib = Lib::new();
@@ -1770,11 +1769,102 @@ async fn a_folder_trash_that_fails_leaves_the_folder_as_it_was() {
         ["S", "S/Vol 1.cbz", "S/sub", "S/sub/Vol 2.cbz"]
     );
     assert_eq!(std::fs::read(lib.abs("S/sub/Vol 2.cbz")).unwrap(), b"two");
-    let left: Vec<_> = walk(&lib.abs("S"))
-        .into_iter()
-        .filter(|p| p.to_string_lossy().ends_with(".bunko-trashed"))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The folder may not leave the one it is in. No file in it got another name meanwhile: a
+/// rename shows in the time of its last change.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_may_not_move_is_not_touched() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let lib = Lib::new();
+    lib.put("A/S/Vol 1.cbz", b"one");
+    let may = |mode| {
+        std::fs::set_permissions(lib.abs("A"), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let changed = || {
+        let m = std::fs::metadata(lib.abs("A/S/Vol 1.cbz")).unwrap();
+        (m.ctime(), m.ctime_nsec())
+    };
+    let b = lib.open().await;
+    let before = changed();
+    // The clock of a filesystem can be coarse.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    may(0o555);
+    // Running as root: permissions do not apply.
+    let root = std::fs::write(lib.abs("A/probe"), b"").is_ok();
+    let r = b.trash("A/S", None).await;
+    may(0o755);
+    if root {
+        return;
+    }
+    assert!(r.is_err());
+    assert_eq!(pids(&b).await, ["A", "A/S", "A/S/Vol 1.cbz"]);
+    assert_eq!(changed(), before);
+}
+
+/// A folder without one of the archives that Bunko shows in it is another one, and stays.
+#[tokio::test]
+async fn a_folder_without_an_archive_it_should_hold_stays() {
+    let lib = Lib::new();
+    lib.put("S/Vol 1.cbz", b"one");
+    lib.put("S/sub/Vol 2.cbz", b"two");
+    let b = lib.open().await;
+    let all = pids(&b).await;
+    let ask = |more: &[&str]| -> Vec<String> {
+        let own = ["S/Vol 1.cbz", "S/sub/Vol 2.cbz"];
+        own.iter().chain(more).map(|p| p.to_string()).collect()
+    };
+    for more in ["S/Vol 3.cbz", "S/sub/Vol 3.cbz", "S/VOL 1.cbz", "S/sub"] {
+        let r = b.trash_folder("S", &ask(&[more])).await;
+        assert!(matches!(r, Err(BErr::Transient(_))), "{more}: {r:?}");
+        assert_eq!(pids(&b).await, all, "{more}");
+    }
+    b.trash_folder("S", &ask(&[])).await.unwrap();
+    assert_eq!(pids(&b).await, Vec::<String>::new());
+}
+
+/// Once the folder is in the trash it is deleted, also when its files do not get their trash
+/// names there (the disk went, a folder in it is read-only). They get them at the next purge.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_goes_to_the_trash_in_one_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let lib = Lib::new();
+    lib.put("S/Vol 1.cbz", b"one");
+    lib.put("S/sub/Vol 2.cbz", b"two");
+    lib.put("S/sub/Vol 2.cbz.bunko-trashed", b"another");
+    let may = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    may(&lib.abs("S/sub"), 0o555);
+    let b = lib.open().await;
+    b.trash("S", None).await.unwrap();
+    assert!(!lib.abs("S").exists());
+    assert_eq!(pids(&b).await, Vec::<String>::new());
+    assert_eq!(trashed(&lib, "Vol 1.cbz.bunko-trashed"), [b"one"]);
+    let mut batches = std::fs::read_dir(lib.abs(".mokuro-bunko-trash")).unwrap();
+    let batch = batches.next().unwrap().unwrap().path();
+    may(&batch.join("S/sub"), 0o755);
+    drop(b);
+    let _b = lib.open_watching().await;
+    let names = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+    let files = walk(&batch).into_iter().filter(|p| p.is_file()).map(names);
+    let mut files: Vec<String> = files.collect();
+    files.sort();
+    let token = batch
+        .to_string_lossy()
+        .rsplit('-')
+        .next()
+        .unwrap()
+        .to_string();
+    let second = format!("Vol 2.cbz~{token}.bunko-trashed");
+    let all = [
+        "Vol 1.cbz.bunko-trashed",
+        "Vol 2.cbz.bunko-trashed",
+        second.as_str(),
+    ];
+    assert_eq!(files, all);
 }
 
 // ---- 12. coarse modification times ------------------------------------------------------
@@ -2103,7 +2193,12 @@ async fn windows_names_and_sharing_violations() {
         .unwrap();
     let r = b.update("S/x.cbz", None, Some("y.cbz"), None).await;
     assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
+    // So does its removal, and that is known before.
+    for r in [b.removable("S/x.cbz").await, b.trash("S/x.cbz", None).await] {
+        assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
+    }
     drop(held);
+    b.removable("S/x.cbz").await.unwrap();
     b.update("S/x.cbz", None, Some("y.cbz"), None)
         .await
         .unwrap();

@@ -182,10 +182,6 @@ impl MetadataStore for DbMetadataStore {
         Ok(())
     }
 
-    fn prune_series_entry_cache(&self, keep: &HashSet<String>) -> StoreResult<usize> {
-        Ok(self.db.prune_series_entry_cache(keep)?)
-    }
-
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()> {
         self.db.upsert_catalog_series(&bunko_db::CatalogSeries {
             series_key: row.series_key.clone(),

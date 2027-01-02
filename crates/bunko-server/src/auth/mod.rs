@@ -113,6 +113,12 @@ pub trait AuthBackend: Send + Sync {
     fn volume_uploader(&self, _rel: &str) -> Result<Option<String>, OwnerUnknown> {
         Ok(None)
     }
+    /// Is the library path that of a volume that `user` deleted, or of its text or cover, and
+    /// is no such volume known any more? With files that are `left` of it (library rels):
+    /// only when that delete left them, and nobody changed one since.
+    fn deleted_by(&self, _virtual_path: &str, _user: &str, _left: &[String]) -> bool {
+        false
+    }
     /// Is the library path an existing folder?
     fn is_library_folder(&self, _virtual_path: &str) -> bool {
         false
@@ -420,8 +426,8 @@ fn owned_by_another(
 
 /// Does `user` control the library FILE at `path` (0.8)? The owner of the series folder
 /// it is in does (S3), and so does the uploader of the archive that governs it, of
-/// every one when case variants share that (S2). What no listed archive governs is the
-/// folder owner's only. Folders are never governed (C3): only their owner controls one.
+/// every one when case variants share that (S2). What nothing in `governors` governs is
+/// the folder owner's only. Folders are never governed (C3): only their owner controls one.
 /// A lookup that fails decides nothing ([`OwnerUnknown`]).
 fn controls(
     path: &str,
@@ -496,6 +502,14 @@ impl Listing {
             .collect()
     }
 
+    /// What is left of the path, an archive that is not listed ([`Folder::left_files`]).
+    ///
+    /// [`Folder::left_files`]: sidecar_names::Folder::left_files
+    fn left(&self) -> Vec<String> {
+        let left = sidecar_names::Folder::new(&self.refs()).left_files(&self.name);
+        left.into_iter().map(|name| self.rel(name)).collect()
+    }
+
     /// The path, a new archive, would turn a reserved layer of a listed volume into its
     /// own primary (OWN-2), as rule 2 reads it on the fold (`V.edit.cbz`, `v.EDIT.cbz`,
     /// `V.ed\u{200B}it.cbz`, `STRASSE.curated.cbz` beside `Straße.cbz`): control
@@ -536,6 +550,15 @@ fn adoption_pending() -> Denied {
             "The server is still giving its existing series their owners; try again shortly.",
         )
     }
+}
+
+/// A write that was allowed for the library's file, when its archive went meanwhile: the name
+/// is one of the account's own correction.
+pub(crate) fn own_correction_now() -> Denied {
+    Denied::new(
+        403,
+        "Permission denied: this name belongs to a correction of your own now",
+    )
 }
 
 /// The decision table of spec http-webdav §4.3, in order.
@@ -700,7 +723,8 @@ fn decide(
                 return progress_write(id);
             }
             // An uploader deletes what it controls (0.8): a file of a volume it uploaded,
-            // anything in a series it owns, the series folder itself.
+            // whether that is listed or not, anything in a series it owns, the series folder
+            // itself.
             if id.role() == Role::Uploader
                 && is_library_path(path)
                 && let Some(user) = id.username()
@@ -709,12 +733,24 @@ fn decide(
                 let allowed = if backend.is_library_folder(path) {
                     owns_folder(path, true, user, backend)?
                 } else {
-                    controls(
-                        path,
-                        user,
-                        &Listing::of(path, backend)?.governors(),
-                        backend,
-                    )?
+                    let mut listing = Listing::of(path, backend)?;
+                    let left = listing.left();
+                    if !left.is_empty() {
+                        // Its files go: whoever could delete the volume may.
+                        listing.names.push(listing.name.clone());
+                    }
+                    let mut governors = listing.governors();
+                    let none = !left.is_empty() || governors.is_empty() && !listing.lists_name();
+                    if governors.is_empty() {
+                        // Of a volume that is not listed: its recorded uploader's still.
+                        governors.extend(paths::library_rel(path));
+                    }
+                    controls(path, user, &governors, backend)?
+                        // Where nothing is listed: a series the user owns, and a volume the
+                        // user deleted.
+                        || none
+                            && (owns_folder(path, true, user, backend)?
+                                || backend.deleted_by(path, user, &left))
                 };
                 if allowed {
                     *grant = Grant::Owner;

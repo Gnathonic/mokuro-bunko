@@ -2,6 +2,7 @@
 //! OCR provenance, volume identities) plus fan-out of library events to the modules that
 //! care (OCR queue, metadata/index runtime).
 
+use bunko_core::sidecar_names::fold;
 use bunko_dav::{AuditEvent, DavHooks, HookGuard, PutFollowUp};
 use bunko_db::{AuditDetails, Database, NewAuditEvent};
 use bunko_library::fsutil::ListedWalk;
@@ -36,6 +37,41 @@ impl ServerDavHooks {
         if let Err(e) = r {
             warn!("{what} failed after a WebDAV write: {e}");
         }
+    }
+
+    /// The volumes at or below `rel` go: so does what a rename left under their old names.
+    fn forget_former_names(&self, rel: &str) {
+        let walk = ListedWalk::new(&self.library);
+        Self::log(
+            "forget_former_names",
+            self.db
+                .forget_former_names(rel, |name| walk.leads_nowhere(name)),
+        );
+    }
+
+    /// The volume `old` is `new` now: who uploaded it and its id go along. `keep`: `new`
+    /// has an uploader already, who stays, or stays without one.
+    pub(crate) fn volume_moved(&self, old: &str, new: &str, keep: bool) {
+        // Both are the archive's: a cover or text that moves alone leaves them.
+        let is_archive = |rel| bunko_core::sidecar_names::cbz_stem(rel).is_some();
+        if !is_archive(old) || !is_archive(new) {
+            return;
+        }
+        let walk = ListedWalk::new(&self.library);
+        // A volume that lands in a case-variant group (a folder moved whole in the
+        // cloud with two spellings of a volume in it) takes its own row only: a row of
+        // another spelling is that member's, whose own move follows (the group is
+        // frozen: no row of it is re-keyed or dropped for another).
+        let frozen = bunko_library::fsutil::frozen(&self.library, new).is_some();
+        let left = |k: &str| !frozen && walk.leads_nowhere(k);
+        Self::log(
+            "rename_volume_upload",
+            match keep {
+                true => self.db.forget_volume_upload_where(old, left),
+                false => self.db.rename_volume_upload_where(old, new, left),
+            },
+        );
+        Self::log("rename_volume_uuid", self.db.rename_volume_uuid(old, new));
     }
 
     fn each(&self, f: impl Fn(&dyn DavHooks)) {
@@ -78,10 +114,10 @@ impl DavHooks for ServerDavHooks {
     fn record_volume_upload(&self, rel: &str, actor: &str, existed_before: bool) {
         let walk = ListedWalk::new(&self.library);
         let key = bunko_db::normalize_volume_key(rel).unwrap_or_default();
-        // A row under another spelling of this volume's name is taken over only when
-        // this write replaced an existing file (the volume, respelled outside Bunko).
-        // A new file never inherits a row left behind by one deleted outside Bunko: auth
-        // judged it with no owner, and it is the writer's.
+        // A row under this very name keeps its uploader. A row under another spelling of the
+        // name is taken over only when this write replaced an existing file (the volume,
+        // respelled outside Bunko). Otherwise that row stays as it is. Not asked for a new
+        // archive with the name of a volume out of sight, which is that one's uploader's.
         Self::log(
             "record_volume_upload",
             self.db.record_volume_upload_where(rel, actor, |k| {
@@ -98,6 +134,7 @@ impl DavHooks for ServerDavHooks {
         );
     }
     fn forget_volume_uuid(&self, rel: &str) {
+        self.forget_former_names(rel);
         Self::log("forget_volume_uuid", self.db.forget_volume_uuid(rel));
     }
     fn forget_ocr_sidecars_of_volume(&self, rel: &str) {
@@ -109,18 +146,15 @@ impl DavHooks for ServerDavHooks {
     fn forget_ocr_sidecar(&self, rel: &str) {
         Self::log("forget_ocr_sidecar", self.db.forget_ocr_sidecar(rel));
     }
-    fn rename_volume_upload(&self, old: &str, new: &str) {
-        let walk = ListedWalk::new(&self.library);
-        // A volume that lands in a case-variant group (a folder moved whole in the
-        // cloud with two spellings of a volume in it) takes its own row only: a row of
-        // another spelling is that member's, whose own move follows (the group is
-        // frozen: no row of it is re-keyed or dropped for another).
-        let frozen = bunko_library::fsutil::frozen(&self.library, new).is_some();
-        Self::log(
-            "rename_volume_upload",
-            self.db
-                .rename_volume_upload_where(old, new, |k| !frozen && walk.leads_nowhere(k)),
-        );
+    fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
+        crate::library::hidden::are_out_of_sight(&self.db, &self.library, rels)
+    }
+    fn rename_volume_upload(&self, old: &str, new: &str, out_of_sight: bool) {
+        // A MOVE onto a listed volume deletes that one first. A row that the new name has
+        // now is of a volume that is not listed: as after a PUT, its first uploader stays.
+        let taken =
+            fold(old) != fold(new) && !matches!(self.db.get_volume_owner_exact(new), Ok(None));
+        self.volume_moved(old, new, taken || out_of_sight);
     }
     fn forget_volume_uploads_under_prefix(&self, p: &str) {
         let walk = ListedWalk::new(&self.library);
@@ -137,10 +171,27 @@ impl DavHooks for ServerDavHooks {
         );
     }
     fn forget_volume_uuids_under_prefix(&self, p: &str) {
+        self.forget_former_names(p);
         Self::log(
             "forget_volume_uuids_under_prefix",
             self.db.forget_volume_uuids_under_prefix(p),
         );
+    }
+    fn forget_other_spellings(&self, rels: &[String]) {
+        for key in crate::library::hidden::left_of(&self.db, &self.library, rels) {
+            Self::log("forget_volume_upload", self.db.forget_volume_upload(&key));
+            Self::log("forget_volume_uuid", self.db.forget_volume_uuid(&key));
+            self.forget_ocr_sidecars_of_volume(&key);
+        }
+    }
+    fn hidden_volumes(&self, rel: &str) -> Option<Vec<String>> {
+        crate::library::hidden::hidden_volumes(&self.db, &self.library, rel)
+    }
+    fn is_gone(&self, rel: &str) -> bool {
+        crate::library::hidden::is_gone(&self.db, &self.library, rel)
+    }
+    fn left_by_a_delete(&self, rel: &str, left: &[PathBuf]) -> bool {
+        crate::library::hidden::left_by_a_delete(&self.db, &self.library, rel, left, None)
     }
     fn rename_ocr_sidecars_under_prefix(&self, old: &str, new: &str) {
         Self::log(
@@ -160,8 +211,11 @@ impl DavHooks for ServerDavHooks {
     fn series_folder_removed(&self, rel: &str) {
         crate::library::owners::folder_removed(&self.db, &self.library, rel);
     }
-    fn series_folder_moved(&self, old: &str, new: &str) {
-        crate::library::owners::folder_moved(&self.db, &self.library, old, new);
+    fn series_folder_moving(&self, new: &str) -> bool {
+        crate::library::owners::joins_hidden(&self.db, &self.library, new)
+    }
+    fn series_folder_moved(&self, old: &str, new: &str, joins: bool) {
+        crate::library::owners::folder_moved(&self.db, &self.library, old, new, joins);
     }
 
     fn primary_sidecar_leaving(&self, rel: &str, sidecar: &Path) {

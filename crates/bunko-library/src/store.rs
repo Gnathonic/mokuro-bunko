@@ -185,14 +185,11 @@ pub trait MetadataStore: Send + Sync {
     /// one transaction.
     fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()>;
 
-    /// Delete every `series_entry_cache` row whose key is not in `keep`;
-    /// returns the number deleted.
-    fn prune_series_entry_cache(&self, keep: &HashSet<String>) -> StoreResult<usize>;
-
     /// Upsert a `catalog_folders` row by `folder_name` (`scanned_at = datetime('now')`).
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()>;
 
-    /// Delete every `catalog_folders` row whose `folder_name` is not in `keep`.
+    /// Delete every `catalog_folders` row whose `folder_name` is not in `keep`; returns the
+    /// number deleted.
     fn prune_catalog_series(&self, keep: &HashSet<String>) -> StoreResult<usize>;
 }
 
@@ -208,9 +205,6 @@ impl<T: MetadataStore + ?Sized> MetadataStore for std::sync::Arc<T> {
     }
     fn put_cached_volume_entry(&self, write: &CachedEntryWrite<'_>) -> StoreResult<()> {
         (**self).put_cached_volume_entry(write)
-    }
-    fn prune_series_entry_cache(&self, keep: &HashSet<String>) -> StoreResult<usize> {
-        (**self).prune_series_entry_cache(keep)
     }
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()> {
         (**self).upsert_catalog_series(row)

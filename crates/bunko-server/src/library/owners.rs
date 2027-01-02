@@ -1,26 +1,32 @@
 //! Series folder owners (0.8): the records of `bunko_db::folders` kept in step with the
 //! library folders, and given once to the folders that existed before them.
 //!
-//! * The request that CREATES a top-level folder (a WebDAV MKCOL; a PUT never makes a
-//!   folder) owns it ([`folder_created`]). One that adds a spelling of a series already
-//!   listed joins it: the record, or its absence, is unchanged.
+//! * The request that CREATES a top-level folder (a WebDAV MKCOL) owns it
+//!   ([`folder_created`]). One that adds a spelling of a series already listed joins it:
+//!   the record, or its absence, is unchanged.
+//! * A series keeps what it has, an owner or none, while Bunko knows volumes in it that the
+//!   library does not list ([`hides_volumes`]): their disk can come back, and the volumes
+//!   are still their uploaders'. Whoever makes its folder again (a PUT does it only then)
+//!   joins it, and so does a folder that is moved to its name. Its maker has the record
+//!   already and keeps it.
 //! * A record follows its folder through a rename and goes when the last spelling of
 //!   its series does ([`folder_moved`], [`folder_removed`]): WebDAV's and the cloud's
 //!   own changes alike. A cloud case merge only joins spellings of one series key, so
 //!   it changes no record.
 //! * Folders that existed before the records get one at startup, once
 //!   ([`adopt_series_folder_owners`]): the one uploader of their tracked volumes, when
-//!   no archive in them is untracked. The spellings of one series (one series key, or
-//!   one name by the filename fold) count together. Every other folder (mixed,
-//!   untracked, empty) gets none, and stays shared, and so does a series whose folder
-//!   is a member of a frozen case-variant group at the root (`Kingdom/` beside
-//!   `kingdom/`): background work never acts on one.
+//!   no archive in them is untracked. A volume that is not listed now counts like one that
+//!   is. The spellings of one series (one series key, or one name by the filename fold)
+//!   count together. Every other folder (mixed, untracked, empty) gets none, and stays
+//!   shared, and so does a series whose folder is a member of a frozen case-variant group
+//!   at the root (`Kingdom/` beside `kingdom/`): background work never acts on one.
 //!
 //! Records are read only through [`series_folder_is_live`]: a folder that went without
 //! a hook (a crash, a delete in the cloud while the server was off) leaves a record
-//! that nothing acts on, and the next creator of the folder replaces it. So a hook
-//! that cannot list the library root keeps a record rather than forget it, and gives
-//! no folder an owner it could not check: a stale record is inert, a wrong one is not.
+//! that nothing acts on, and the next creator of the folder replaces it. While volumes of
+//! the series are out of sight the record counts. So a hook that cannot list the library
+//! root keeps a record rather than forget it, and gives no folder an owner it could not
+//! check: a stale record is inert, a wrong one is not.
 //!
 //! Bunko's own writes (the processor, the compiler, covers, the inbox, a duplicate
 //! merge) never call these: they assign no owner.
@@ -34,6 +40,8 @@ use bunko_core::reader_tree;
 use bunko_core::sidecar_names::{ARCHIVE_EXTENSIONS, strip_suffix_folded};
 use bunko_db::{Database, fold_series_title_key};
 use tokio_util::sync::CancellationToken;
+
+use super::hidden::{as_spelled, hidden_among, out_of_sight_among};
 
 /// What one startup adoption did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,11 +141,14 @@ pub fn series_folder_is_live(library: &Path, folder: &str) -> std::io::Result<bo
     Ok(live_series_keys(library)?.contains(&key))
 }
 
-/// A folder of the series `key` other than the names in `except` is listed (`Err`:
-/// the root cannot be listed).
+/// A folder of the series `key` other than the names in `except` is listed, or was renamed in
+/// the storage, not to the first of them, and the record is to follow it yet (`Err`: the root
+/// cannot be listed).
 fn variant_listed(library: &Path, key: &str, except: &[&str]) -> std::io::Result<bool> {
-    Ok(series_folders(library)?
+    let listed = series_folders(library)?;
+    Ok(listed
         .iter()
+        .chain(&bunko_store::moving_in(library, except[0]))
         .any(|n| !except.contains(&n.as_str()) && fold_series_title_key(n) == key))
 }
 
@@ -156,11 +167,12 @@ fn log<T>(what: &str, r: bunko_db::Result<T>) {
     }
 }
 
-/// A client's MKCOL created the series folder `rel`: `actor` owns it, replacing a
+/// A client's MKCOL or PUT created the series folder `rel`: `actor` owns it, replacing a
 /// record its series kept from a folder that is gone. A new spelling of a series
 /// still listed joins it and owns nothing, and so does one made while the root cannot
 /// be listed: the series may be listed, and owning it would hand `actor` every other
-/// account's volumes in it. Blocking.
+/// account's volumes in it. For the same reason a series keeps what it has, an owner or
+/// none, while volumes of it are out of sight ([`hides_volumes`]). Blocking.
 pub fn folder_created(db: &Database, library: &Path, rel: &str, actor: &str) {
     let Some(folder) = top_level(rel) else {
         return;
@@ -168,7 +180,39 @@ pub fn folder_created(db: &Database, library: &Path, rel: &str, actor: &str) {
     if variant_known(library, &fold_series_title_key(folder), &[folder]) != Some(false) {
         return;
     }
+    if hides_volumes(db, library, folder) != Some(false) {
+        return;
+    }
     log("record", db.record_series_folder_owner(folder, actor));
+}
+
+/// Does Bunko have a record of volumes in `folder`'s series that the library does not list
+/// now ([`super::hidden::volumes_out_of_sight`])? A series is one in every spelling. `None`:
+/// nobody can say. Blocking.
+pub fn hides_volumes(db: &Database, library: &Path, folder: &str) -> Option<bool> {
+    let key = fold_series_title_key(folder);
+    for name in known_series(db)? {
+        if fold_series_title_key(&name) == key
+            && !out_of_sight_among(db, library, as_spelled(db, &name)?)?.is_empty()
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Every spelling of a series that Bunko knows volumes in. `None`: nobody can say.
+fn known_series(db: &Database) -> Option<Vec<String>> {
+    db.known_series()
+        .inspect_err(|e| tracing::warn!("[LIBRARY] series folder owner: known volumes: {e}"))
+        .ok()
+}
+
+/// Asked before a folder is renamed to the library folder `new`: is that a series folder
+/// with volumes out of sight, or can nobody say? What arrives there joins the series
+/// ([`folder_moved`]). Blocking.
+pub fn joins_hidden(db: &Database, library: &Path, new: &str) -> bool {
+    top_level(new).is_some_and(|new| hides_volumes(db, library, new) != Some(false))
 }
 
 /// The library folder `rel` went: its series' record goes with its last spelling. One
@@ -202,13 +246,14 @@ fn uploaders_under(db: &Database, rel: &str) -> Vec<String> {
 
 /// The library folder `old` is now `new` (both library rels), its volumes' upload
 /// records already moved with it. Joining a series still listed under another
-/// spelling, it keeps that series' owner only when it was that account's too (S1,
-/// OWN-5). Blocking.
+/// spelling, or one with volumes out of sight (`hidden`, [`joins_hidden`]), it keeps that
+/// series' owner only when it was that account's too (S1, OWN-5). A series without one
+/// stays without. Blocking.
 ///
 /// When the root cannot be listed, `old`'s record stays (inert if no spelling is
 /// listed) and `new` is taken to join a series of unknown uploaders: it keeps an owner
 /// only when it was that owner's already, and never gets one it could not check.
-pub fn folder_moved(db: &Database, library: &Path, old: &str, new: &str) {
+pub fn folder_moved(db: &Database, library: &Path, old: &str, new: &str, hidden: bool) {
     // An uploader no account is: a join with it agrees with no owner but a record.
     let unknown = || vec![String::new()];
     match (top_level(old), top_level(new)) {
@@ -217,8 +262,8 @@ pub fn folder_moved(db: &Database, library: &Path, old: &str, new: &str) {
             let old_lives_on =
                 variant_known(library, &fold_series_title_key(old), &others) != Some(false);
             let joins = match variant_known(library, &fold_series_title_key(new), &others) {
-                Some(true) => Some(uploaders_under(db, new)),
-                Some(false) => None,
+                Some(listed) if listed || hidden => Some(uploaders_under(db, new)),
+                Some(_) => None,
                 None => Some(unknown()),
             };
             log(
@@ -228,7 +273,8 @@ pub fn folder_moved(db: &Database, library: &Path, old: &str, new: &str) {
         }
         (Some(old), None) => folder_removed(db, library, old),
         (None, Some(new)) => {
-            if variant_known(library, &fold_series_title_key(new), &[new]) != Some(false) {
+            let listed = variant_known(library, &fold_series_title_key(new), &[new]);
+            if hidden || listed != Some(false) {
                 log(
                     "join",
                     db.series_folder_joined(new, &uploaders_under(db, new)),
@@ -309,9 +355,16 @@ fn contents_of(library: &Path, folder: &str) -> Contents {
     out
 }
 
+/// Does the library folder `folder` list an archive, in it or below? Blocking.
+pub(super) fn holds_an_archive(library: &Path, folder: &str) -> bool {
+    !contents_of(library, folder).archives.is_empty()
+}
+
 /// Give each series folder that existed before the owner records the one uploader of
 /// its tracked volumes, when no archive in it is untracked (any archive type counts:
-/// only `.cbz` uploads are tracked, so a folder holding another is left shared). Once:
+/// only `.cbz` uploads are tracked, so a folder holding another is left shared). A volume
+/// that Bunko knows and the library does not list counts like a listed one: its disk can
+/// come back, and whoever uploaded the others did not upload it. Once:
 /// `None` when it was done already, or cannot be done now (the root cannot be listed,
 /// the database failed), in which case the next start tries again. Blocking.
 pub fn adopt_series_folder_owners(db: &Database, library: &Path) -> Option<FolderAdoption> {
@@ -341,8 +394,13 @@ pub fn adopt_series_folder_owners(db: &Database, library: &Path) -> Option<Folde
             return None;
         }
     };
-    // Only rows whose archive is listed count (F3): a row left by a volume removed
-    // outside WebDAV neither gives an empty folder away nor makes a folder mixed.
+    let mut known: HashMap<String, Vec<String>> = HashMap::new();
+    for name in known_series(db)? {
+        let key = fold_series_title_key(&name);
+        known.entry(key).or_default().push(name);
+    }
+    // A row whose archive is not listed gives no folder away (F3), but it counts against
+    // another uploader.
     let uploader_of: HashMap<&str, &str> = tracked
         .iter()
         .map(|(k, u)| (k.as_str(), u.as_str()))
@@ -383,6 +441,24 @@ pub fn adopt_series_folder_owners(db: &Database, library: &Path) -> Option<Folde
                         holding.insert(name.as_str());
                     }
                     None => all_tracked = false,
+                }
+            }
+        }
+        for name in known
+            .get(&fold_series_title_key(&names[0]))
+            .into_iter()
+            .flatten()
+        {
+            // A former name that only an id is left of (its volume is listed elsewhere) does
+            // not count.
+            let its = as_spelled(db, name)?;
+            let hidden = hidden_among(db, library, its.clone())?;
+            for volume in out_of_sight_among(db, library, its)? {
+                match uploader_of.get(volume.as_str()) {
+                    Some(user) => {
+                        uploaders.entry(user.to_ascii_lowercase()).or_insert(*user);
+                    }
+                    None => all_tracked &= !hidden.contains(&volume),
                 }
             }
         }
@@ -507,7 +583,7 @@ mod tests {
     fn a_folder_moved_unseen_hands_over_nothing() {
         let (_dir, library, db) = library(&["t"]);
         db.record_series_folder_owner("S", "alice").unwrap();
-        let checked = unlistable(&library, || folder_moved(&db, &library, "S", "T"));
+        let checked = unlistable(&library, || folder_moved(&db, &library, "S", "T", false));
         if checked {
             assert_eq!(db.series_folder_owner("T").unwrap(), None);
             assert_eq!(

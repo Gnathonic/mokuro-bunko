@@ -1,6 +1,7 @@
 //! The process mount table: a path under a mounted store's root goes to that store.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -135,6 +136,29 @@ pub fn store_for(p: &Path) -> Option<Arc<dyn LibraryStore>> {
 /// ([`LibraryStore::note_activity`]). No store covers it: nothing.
 pub fn note_activity(p: &Path, why: Activity) {
     route(p, |s| s.note_activity(why), || ());
+}
+
+/// Have the store that covers `p` (if any) look for changes soon
+/// ([`LibraryStore::look_again`]).
+pub fn look_again(p: &Path) {
+    route(p, |s| s.look_again(), || ());
+}
+
+/// What the store that covers `p` (if any) says is being moved ([`LibraryStore::moving`]).
+/// Asked after the library was listed: what is listed no more is in here until its records
+/// have followed.
+pub fn moving(p: &Path) -> HashMap<PathBuf, PathBuf> {
+    route(p, |s| s.moving(), HashMap::new)
+}
+
+/// The former names of what is [`moving`] and was in the folder `dir`, but for what has the
+/// name `now` there.
+pub fn moving_in(dir: &Path, now: &str) -> Vec<String> {
+    let now = dir.join(now);
+    let others = moving(dir).into_iter();
+    let others = others.filter(|(from, to)| from.parent() == Some(dir) && *to != now);
+    let names = others.filter_map(|(from, _)| from.file_name()?.to_str().map(str::to_string));
+    names.collect()
 }
 
 /// Whether two handles are the same mounted store.

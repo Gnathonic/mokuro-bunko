@@ -194,7 +194,8 @@ impl IfHeader {
     }
 }
 
-/// A tagged-list resource (`<http://host/path>` or `</path>`) as a normalised path.
+/// A tagged-list resource (`<http://host/path>` or `</path>`) as a normalised path, in the one
+/// form that the request's own has ([`crate::one_form`]).
 fn normalize_tag(tag: &str) -> String {
     if tag == "*" {
         return "*".to_string();
@@ -206,7 +207,8 @@ fn normalize_tag(tag: &str) -> String {
         },
         None => tag,
     };
-    paths::normalize(&paths::decode_request_path(path).unwrap_or_else(|| path.to_string()))
+    let path = paths::decode_request_path(path).unwrap_or_else(|| path.to_string());
+    paths::normalize(&crate::canonical_path(&path))
 }
 
 /// What to send of a file.
@@ -426,5 +428,15 @@ mod tests {
         assert!(parsed.test("/mokuro-reader/a b", Some("1-2"), &[]));
         assert!(!parsed.test("/mokuro-reader/a b", Some("1-3"), &[]));
         assert!(parsed.test("/other", Some("1-3"), &[]));
+        // The tag names what a request of that path does.
+        for tag in ["http://h//mokuro-reader//a%20b", "/mokuro-reader/./a%20b/."] {
+            let h = headers(&[("if", &format!("<{tag}> ([\"1-2\"])"))]);
+            let parsed = IfHeader::parse(&h).unwrap();
+            assert!(parsed.test("/mokuro-reader/a b", Some("1-2"), &[]), "{tag}");
+            assert!(
+                !parsed.test("/mokuro-reader/a b", Some("1-3"), &[]),
+                "{tag}"
+            );
+        }
     }
 }

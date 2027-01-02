@@ -193,10 +193,6 @@ impl MetadataStore for SqliteStore {
         Ok(())
     }
 
-    fn prune_series_entry_cache(&self, keep: &HashSet<String>) -> StoreResult<usize> {
-        prune(&self.conn.lock(), "series_entry_cache", "volume_key", keep)
-    }
-
     fn upsert_catalog_series(&self, row: &CatalogSeriesRow) -> StoreResult<()> {
         self.conn.lock().execute(
             "INSERT INTO catalog_folders (series_key, folder_name, cover_path, volume_count, latest_volume_modified, \

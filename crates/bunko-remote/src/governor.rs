@@ -1392,6 +1392,10 @@ impl<B: Backend> Backend for Governed<B> {
         Ok(node.map(|n| self.shown(n)))
     }
 
+    async fn occupied(&self, pid: &str) -> Result<bool, BErr> {
+        self.gov.run(CallKind::Get, self.inner.occupied(pid)).await
+    }
+
     async fn read(
         &self,
         pid: &str,
@@ -1505,15 +1509,20 @@ impl<B: Backend> Backend for Governed<B> {
             .map(|n| self.shown(n))
     }
 
+    /// Not a governed call: there is no request in it.
+    async fn removable(&self, pid: &str) -> Result<(), BErr> {
+        self.inner.removable(pid).await
+    }
+
     async fn trash(&self, pid: &str, if_cver: Option<&str>) -> Result<(), BErr> {
         self.gov
             .run(CallKind::Delete, self.inner.trash(pid, if_cver))
             .await
     }
 
-    async fn trash_folder(&self, pid: &str) -> Result<(), BErr> {
+    async fn trash_folder(&self, pid: &str, archives: &[Pid]) -> Result<(), BErr> {
         self.gov
-            .run(CallKind::Delete, self.inner.trash_folder(pid))
+            .run(CallKind::Delete, self.inner.trash_folder(pid, archives))
             .await
     }
 

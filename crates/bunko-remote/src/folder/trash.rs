@@ -1,12 +1,13 @@
 //! The in-folder trash (D16): `<root>/.mokuro-bunko-trash/<UTC stamp>-<op8>/<path>`.
 //!
 //! Always on the library's own device, so every step is a rename. Every trashed file
-//! is renamed to `<name>.bunko-trashed`, and the trash folder's name is reserved: no
+//! is called `<name>.bunko-trashed`, and the trash folder's name is reserved: no
 //! reader lists anything in it (readers filter by basename suffix). A file goes in one
-//! rename; a folder first has every file below it renamed in place (deepest first),
-//! then moves whole. Re-running after a crash finishes the job. Batches older than
-//! [`KEEP_DAYS`] are purged at connect and daily.
+//! rename, and so does a folder, whole or not at all; the files in it get their marks in
+//! the trash. The purge, at connect and daily, removes batches older than [`KEEP_DAYS`]
+//! and sets the marks that are missing in the others (Bunko stopped, or the disk went).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -102,46 +103,73 @@ fn real_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
-/// Rename the file `abs` in place to `<name>.bunko-trashed` (unless it already ends
-/// so); a name already taken there gets a token before the suffix. Returns the new
-/// path when it renamed.
-fn suffix_in_place(abs: &Path, token: &str, rel: &str) -> Result<Option<PathBuf>, BErr> {
-    let Some(name) = abs.file_name() else {
-        return Ok(None);
-    };
-    let text = name.to_string_lossy().to_ascii_lowercase();
-    if text.ends_with(TRASHED_SUFFIX) {
-        return Ok(None);
-    }
-    let with = |more: &str| {
-        let mut n = name.to_os_string();
-        n.push(more);
-        abs.with_file_name(n)
-    };
-    let first = with(TRASHED_SUFFIX);
-    match super::rename_new(abs, &first, false) {
-        Ok(()) => Ok(Some(first)),
+/// The path `p` with `more` and the mark of a trashed file behind its name.
+fn marked(p: &Path, more: &str) -> PathBuf {
+    let mut name = p.file_name().unwrap_or_default().to_os_string();
+    name.push(more);
+    name.push(TRASHED_SUFFIX);
+    p.with_file_name(name)
+}
+
+/// Mark every file below `dir`, a batch or a folder in one, that is not marked. A name
+/// already taken there gets the `token` before the mark. What fails is left for the next
+/// purge.
+fn mark(dir: &Path, token: &str) {
+    let set = |f: &Path| match super::rename_new(f, &marked(f, ""), false) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let other = with(&format!("~{token}{TRASHED_SUFFIX}"));
-            super::rename_new(abs, &other, false).map_err(|e| io_err(&e, Act::Rename, rel))?;
-            Ok(Some(other))
+            super::rename_new(f, &marked(f, &format!("~{token}")), false)
         }
-        Err(e) => Err(io_err(&e, Act::Rename, rel)),
+        r => r,
+    };
+    let mut failed = None;
+    match files_below(dir) {
+        Ok(files) => {
+            for f in files {
+                let name = f.to_string_lossy().to_ascii_lowercase();
+                if !name.ends_with(TRASHED_SUFFIX)
+                    && let Err(e) = set(&f)
+                {
+                    failed = Some(e);
+                }
+            }
+        }
+        Err(e) => failed = Some(e),
+    }
+    if let Some(e) = failed {
+        tracing::warn!(
+            "folder: not every file in {} got its trash name: {e}",
+            dir.display()
+        );
     }
 }
 
-/// A folder's trash stopped before the folder moved: give the files renamed in place
-/// their names back, so the folder is as it was and not emptied in readers' eyes (an
-/// outbox retry renames them again). Best effort; what cannot go back stays suffixed.
-fn undo_suffixes(done: &[(PathBuf, PathBuf)]) {
-    for (orig, now) in done.iter().rev() {
-        if let Err(e) = super::rename_new(now, orig, false) {
-            tracing::warn!(
-                "folder: {} keeps its trash name after a failed trash: {e}",
-                now.display()
-            );
-        }
+/// Move the folder `abs`, in which the files `seen` were, to `dest`. When one of them did not
+/// come along, that was another folder (a disk was mounted there, or went): it goes back.
+fn move_folder(abs: &Path, dest: &Path, seen: &[PathBuf], pid: &str) -> Result<(), BErr> {
+    std::fs::rename(abs, dest).map_err(|e| io_err(&e, Act::Rename, pid))?;
+    whole_or_back(abs, dest, seen, pid)
+}
+
+/// [`move_folder`] after its rename.
+fn whole_or_back(abs: &Path, dest: &Path, seen: &[PathBuf], pid: &str) -> Result<(), BErr> {
+    let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let came = |f: &PathBuf| {
+        let to = f.strip_prefix(abs).map(|rel| dest.join(rel));
+        // A purge can have marked it by now.
+        to.is_ok_and(|to| there(&to) || there(&marked(&to, "")))
+    };
+    // Not even the folder is there: the disk of the library went after it said yes.
+    if seen.iter().all(came) || !there(dest) {
+        return Ok(());
     }
+    if let Err(e) = super::rename_new(dest, abs, true) {
+        tracing::warn!("folder: {} stays in the trash: {e}", dest.display());
+    }
+    Err(changed(pid))
+}
+
+fn changed(pid: &str) -> BErr {
+    BErr::Transient(format!("{pid} changed while it was deleted"))
 }
 
 /// Every non-folder entry below `dir` (symbolic links are not followed), deepest
@@ -169,11 +197,12 @@ fn files_below(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 /// Move the entry at `abs`, below `root`, into a new trash batch. The caller checked
-/// that it exists.
+/// that it exists. A folder comes with the `archives` that must be in it: without one of
+/// them it is another folder (its disk went), and stays.
 pub(crate) fn trash(
     root: &Path,
     abs: &Path,
-    is_dir: bool,
+    archives: Option<&[PathBuf]>,
     now: SystemTime,
     token: &str,
 ) -> Result<(), BErr> {
@@ -181,35 +210,26 @@ pub(crate) fn trash(
         .strip_prefix(root)
         .map_err(|_| BErr::Fatal("a path outside the library folder".into()))?;
     let pid = &*rel.to_string_lossy();
-    let mut dest = trash_dir(root)?
+    let dest = trash_dir(root)?
         .join(format!("{}-{token}", stamp(now)))
         .join(rel);
-    let mut done = Vec::new();
-    if is_dir {
-        let files = files_below(abs).map_err(|e| io_err(&e, Act::Read, pid))?;
-        for f in files {
-            match suffix_in_place(&f, token, pid) {
-                Ok(Some(now)) => done.push((f, now)),
-                Ok(None) => {}
-                Err(e) => {
-                    undo_suffixes(&done);
-                    return Err(e);
-                }
-            }
-        }
-    } else {
-        let mut name = dest.file_name().unwrap_or_default().to_os_string();
-        name.push(TRASHED_SUFFIX);
-        dest.set_file_name(name);
+    let seen = match archives {
+        Some(_) => files_below(abs).map_err(|e| io_err(&e, Act::Read, pid))?,
+        None => Vec::new(),
+    };
+    let mut missing: HashSet<&PathBuf> = archives.unwrap_or_default().iter().collect();
+    seen.iter().for_each(|f| _ = missing.remove(f));
+    if !missing.is_empty() {
+        return Err(changed(pid));
     }
-    let moved = dest
-        .parent()
+    dest.parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .map_err(|e| io_err(&e, Act::Create, FOLDER_TRASH_DIR))
-        .and_then(|()| std::fs::rename(abs, &dest).map_err(|e| io_err(&e, Act::Rename, pid)));
-    if let Err(e) = moved {
-        undo_suffixes(&done);
-        return Err(e);
+        .map_err(|e| io_err(&e, Act::Create, FOLDER_TRASH_DIR))?;
+    if archives.is_some() {
+        move_folder(abs, &dest, &seen, pid)?;
+        mark(&dest, token);
+    } else {
+        std::fs::rename(abs, marked(&dest, "")).map_err(|e| io_err(&e, Act::Rename, pid))?;
     }
     if let Some(parent) = abs.parent() {
         fsops::fsync_dir(parent);
@@ -217,8 +237,8 @@ pub(crate) fn trash(
     Ok(())
 }
 
-/// Remove the trash batches older than [`KEEP_DAYS`]; a batch whose name is not a
-/// stamp is left alone. Returns how many went.
+/// Remove the trash batches older than [`KEEP_DAYS`], and mark the files in the others; a
+/// batch whose name is not a stamp is left alone. Returns how many went.
 pub(crate) fn purge(root: &Path, now: SystemTime) -> usize {
     let dir = root.join(FOLDER_TRASH_DIR);
     // A link would have the purge empty a folder elsewhere.
@@ -236,10 +256,15 @@ pub(crate) fn purge(root: &Path, now: SystemTime) -> usize {
         let Some(at) = name.to_str().and_then(parse_stamp) else {
             continue;
         };
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
         if now_s - at <= keep {
+            if is_dir {
+                let token = name.to_str().and_then(|n| n.rsplit('-').next());
+                mark(&e.path(), token.unwrap_or_default());
+            }
             continue;
         }
-        let r = if e.file_type().is_ok_and(|t| t.is_dir()) {
+        let r = if is_dir {
             std::fs::remove_dir_all(e.path())
         } else {
             std::fs::remove_file(e.path())
@@ -255,6 +280,33 @@ pub(crate) fn purge(root: &Path, now: SystemTime) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Its disk went while a folder was on its way to the trash: the empty folder it was
+    /// mounted on goes back.
+    #[test]
+    fn a_folder_that_moved_without_its_files_goes_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (abs, dest) = (tmp.path().join("S"), tmp.path().join("trash"));
+        std::fs::create_dir(&abs).unwrap();
+        std::fs::write(abs.join("a.cbz"), b"a").unwrap();
+        let mut seen = files_below(&abs).unwrap();
+        seen.push(abs.join("b.cbz"));
+        let r = move_folder(&abs, &dest, &seen, "S");
+        assert!(matches!(r, Err(BErr::Transient(_))), "{r:?}");
+        assert!(abs.join("a.cbz").exists() && !dest.exists());
+        seen.pop();
+        move_folder(&abs, &dest, &seen, "S").unwrap();
+        assert!(dest.join("a.cbz").exists() && !abs.exists());
+    }
+
+    /// The rename was done, and the disk of the library went with all that was moved: the
+    /// folder is in the trash there.
+    #[test]
+    fn a_folder_that_moved_before_its_disk_went_is_in_the_trash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (abs, dest) = (tmp.path().join("S"), tmp.path().join("trash"));
+        whole_or_back(&abs, &dest, &[abs.join("a.cbz")], "S").unwrap();
+    }
 
     #[test]
     fn stamps_round_trip() {

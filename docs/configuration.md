@@ -458,6 +458,12 @@ folders may be chosen depends on who chooses:
   by hand. After 30 days Bunko deletes what lies there. A single file that Bunko itself
   wrote does not go there but is deleted at once: an OCR file, a cover, and also a
   volume uploaded through Bunko. A file that is replaced is overwritten.
+  A series folder that is a disk of its own is not deleted whole: delete its volumes one by
+  one. That works for volumes that Bunko itself wrote there. Others cannot go to the hidden
+  folder, which is on another disk: delete those by hand.
+- **Removed by hand.** A volume or series that somebody removed outside Bunko is forgotten a
+  few minutes later in a connected folder or on a WebDAV server, unless much of the library is
+  missing with it. If you remove all volumes of a series, remove its empty folder too.
 - **A missing folder** (an unplugged disk, a share that is down) makes the library
   offline: Bunko retries and removes nothing. A library folder that is gone while
   its parent is still there (deleted or renamed) is held as a changed library, as a
@@ -623,7 +629,11 @@ it is refused. Basic auth still works for any WebDAV client.
 Series have owners. The account that creates a series folder owns it for good
 (folders that existed before 0.8 belong to their only uploader, when every
 volume in them has a recorded uploader; any other folder has no owner and stays
-shared). For `uploader`:
+shared). While Bunko keeps records of volumes that the library does not show now, the
+series keeps its owner or stays without one, whoever makes its folder again. A file sent under the name of such a volume, in any
+letter case, is still the first uploader's. When none is recorded, it has no uploader
+either, and only the series owner, an editor or an admin replaces or deletes it. For
+`uploader`:
 
 - It adds nothing to a series another account owns. It adds new volumes to a
   series nobody owns, but no account becomes the owner that way.

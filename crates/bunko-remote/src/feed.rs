@@ -126,6 +126,9 @@ use crate::names::{CONTROL_FILES, answers_for, is_series_queue_path, mark, nfc};
 const OFFLINE_AFTER: u32 = 3;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The least rest between a look and the next one that [`FeedHandle::look_again`] asks for.
+/// It is at least as long as that look took: one at a WebDAV server lists the whole library.
+const LOOK_GAP: Duration = Duration::from_secs(5);
 /// The pause for a `Throttled` without `Retry-After`.
 const THROTTLE_DEFAULT: Duration = Duration::from_secs(30);
 /// How long the active poll cadence outlives the last [`Activity`] (§5.3).
@@ -136,6 +139,9 @@ const MIN_WAIT: Duration = Duration::from_secs(1);
 const SIG_CAP: usize = 20_000;
 /// Direct listings a restart may spend proving a vanished root was merged away.
 const VACATED_MAX_LISTINGS: usize = 200;
+
+/// How many deletes the server is told of together at most: other events wait meanwhile.
+const REMOVED_AT_ONCE: usize = 500;
 
 const HOOK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS feed_hook(id INTEGER PRIMARY KEY, \
     kind TEXT NOT NULL, a TEXT NOT NULL, b TEXT NOT NULL DEFAULT '', c TEXT NOT NULL DEFAULT '', \
@@ -168,6 +174,17 @@ pub trait CloudHooks: Send + Sync {
     fn moved(&self, from: &Path, to: &Path, is_dir: bool);
     /// A delete, after its tombstone expired.
     fn removed(&self, path: &Path, is_dir: bool);
+    /// Several of them, in this order: [`CloudHooks::removed`] for each.
+    fn all_removed(&self, gone: &[(PathBuf, bool)]) {
+        for (path, is_dir) in gone {
+            self.removed(path, *is_dir);
+        }
+    }
+    /// The same where the ids are paths: a folder or a server that lists `path` no more. It
+    /// was deleted, or its disk is away: the server decides.
+    fn unlisted(&self, path: &Path, is_dir: bool) {
+        self.removed(path, is_dir);
+    }
     /// A foreign new version of a `.mokuro`, `.mokuro.gz` or `.<layer>.mokuro`.
     fn sidecar_overwritten(&self, path: &Path);
     /// Apply a foreign `series.json` (`apply_series_update`; `crate::submissions`).
@@ -767,6 +784,10 @@ struct Core<B: Backend> {
     held_back: Arc<Mutex<HashSet<RelPath>>>,
     /// The first sync of this run is over ([`FeedHandle::wait_synced`]).
     synced: watch::Sender<bool>,
+    /// A look was asked for and has not begun ([`FeedHandle::look_again`]).
+    asked: Arc<AtomicBool>,
+    /// The queued move that the hooks are told of now, or were last ([`FeedHandle::moving`]).
+    told: Arc<AtomicI64>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -1370,19 +1391,38 @@ impl<B: Backend> Core<B> {
         let Some(last) = rows.last().map(|r| r.0) else {
             return;
         };
-        for (_, kind, a, b, cv, is_dir) in &rows {
+        // The server is told of deletes together that follow one another.
+        let removed = |row: &Row| row.1 == "removed" && !self.caps.path_ids;
+        let mut rows = rows.as_slice();
+        while let Some((row, rest)) = rows.split_first() {
+            let run = rows.iter().take(REMOVED_AT_ONCE).take_while(|r| removed(r));
+            let run = run.count();
+            if run > 0 {
+                let gone = rows[..run].iter().filter_map(|(_, _, a, _, _, is_dir)| {
+                    Some((self.abs(&RelPath::parse(a)?), *is_dir))
+                });
+                let gone: Vec<(PathBuf, bool)> = gone.collect();
+                if let Some(h) = &self.hooks {
+                    h.all_removed(&gone);
+                }
+                rows = &rows[run..];
+                continue;
+            }
+            rows = rest;
+            let (id, kind, a, b, cv, is_dir) = row;
             let Some(rel) = RelPath::parse(a) else {
                 continue;
             };
             match kind.as_str() {
                 "moved" => {
                     if let (Some(h), Some(to)) = (&self.hooks, RelPath::parse(b)) {
+                        self.told.store(*id, Ordering::Relaxed);
                         h.moved(&self.abs(&rel), &self.abs(&to), *is_dir);
                     }
                 }
                 "removed" => {
                     if let Some(h) = &self.hooks {
-                        h.removed(&self.abs(&rel), *is_dir);
+                        h.unlisted(&self.abs(&rel), *is_dir);
                     }
                 }
                 "sidecar" => {
@@ -1419,6 +1459,7 @@ impl<B: Backend> Core<B> {
         {
             tracing::warn!("feed hook queue: {e}");
         }
+        self.told.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1456,6 +1497,8 @@ impl<B: Backend> Feed<B> {
                 failing: Arc::default(),
                 held_back: Arc::default(),
                 synced: watch::channel(false).0,
+                asked: Arc::default(),
+                told: Arc::default(),
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1532,6 +1575,9 @@ impl<B: Backend> Feed<B> {
             failing: self.core.failing.clone(),
             held_back: self.core.held_back.clone(),
             synced: self.core.synced.subscribe(),
+            asked: self.core.asked.clone(),
+            told: self.core.told.clone(),
+            path_ids: self.core.caps.path_ids,
             #[cfg(feature = "testing")]
             page_hook: self.core.page_hook.clone(),
             join: None,
@@ -1554,6 +1600,7 @@ impl<B: Backend> Feed<B> {
             reauth: false,
             stop: false,
             sync_done: 0,
+            began: Instant::now(),
             deferred: Vec::new(),
         };
         FeedHandle {
@@ -1565,6 +1612,8 @@ impl<B: Backend> Feed<B> {
 
 enum Ctl {
     Wake,
+    /// Somebody set [`Core::asked`].
+    Look,
     Confirm,
     Resume,
     Shutdown,
@@ -1588,6 +1637,11 @@ pub struct FeedHandle {
     failing: Arc<Mutex<Option<String>>>,
     held_back: Arc<Mutex<HashSet<RelPath>>>,
     synced: watch::Receiver<bool>,
+    /// See [`Core::asked`].
+    asked: Arc<AtomicBool>,
+    /// See [`Core::told`].
+    told: Arc<AtomicI64>,
+    path_ids: bool,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
@@ -1613,6 +1667,24 @@ impl FeedHandle {
                 RelPath::from_segments(rel.segments()[..k].iter().cloned())
                     .is_some_and(|dir| held.contains(&dir))
             })
+    }
+
+    /// What was moved in the storage, while the hooks are still to be told, by its former name.
+    /// Also what is gone but can turn out to be moved: its name is still that one. `running`:
+    /// with the move that they are told of at this moment.
+    pub(crate) fn moving(&self, running: bool) -> rusqlite::Result<HashMap<PathBuf, PathBuf>> {
+        let idx = self.index.lock();
+        let first = self.told.load(Ordering::Relaxed) + i64::from(!running);
+        // Where an id is a path, what is gone never comes back as a move.
+        let sql = "SELECT a, b FROM feed_hook WHERE kind = 'moved' AND id >= ?1 \
+                   UNION ALL SELECT path, path FROM tombstone WHERE applied = ?2 AND NOT ?3";
+        let mut names = idx.conn().prepare_cached(sql)?;
+        names
+            .query_map(params![first, TOMB_LIVE, self.path_ids], |r| {
+                let path = |at: usize| r.get(at).map(|rel: String| self.root.join(rel));
+                Ok((path(0)?, path(1)?))
+            })?
+            .collect()
     }
 
     /// Bunko itself deleted the folder `dir`, and the index has it no more: one made there
@@ -1715,6 +1787,15 @@ impl FeedHandle {
     /// Poll now instead of at the next interval.
     pub fn poll_now(&self) {
         let _ = self.ctl.send(Ctl::Wake);
+    }
+
+    /// Poll soon, for somebody who asked for what the index does not show: at once, or when
+    /// the feed has rested for [`LOOK_GAP`] and for as long as its last look took. A look
+    /// always follows, however many ask.
+    pub fn look_again(&self) {
+        if !self.asked.swap(true, Ordering::AcqRel) {
+            let _ = self.ctl.send(Ctl::Look);
+        }
     }
 
     /// Apply the stashed removals (or follow a root change) after D19 tripped.
@@ -1833,9 +1914,29 @@ struct Engine<B: Backend> {
     reauth: bool,
     stop: bool,
     sync_done: u64,
+    /// When the look began that is running, or the last one.
+    began: Instant,
     /// What dropping a vacated root reported, announced after the FULL_SYNC that
     /// re-places its moved children (only what is then still gone).
     deferred: Vec<IndexChange>,
+}
+
+/// The next control message; or, from `due` on, that a look was asked for.
+async fn woken(
+    rx: &mut mpsc::UnboundedReceiver<Ctl>,
+    asked: &AtomicBool,
+    due: Instant,
+) -> Option<Ctl> {
+    loop {
+        let look = asked.load(Ordering::Acquire);
+        tokio::select! {
+            _ = tokio::time::sleep_until(due), if look => return Some(Ctl::Look),
+            c = rx.recv() => match c {
+                Some(Ctl::Look) => {}
+                c => return c,
+            },
+        }
+    }
 }
 
 impl<B: Backend> Engine<B> {
@@ -1845,6 +1946,9 @@ impl<B: Backend> Engine<B> {
         }
         self.publish_state();
         while !self.stop {
+            self.began = Instant::now();
+            // Whoever asks from here on can have missed something newer.
+            self.core.asked.swap(false, Ordering::AcqRel);
             let r = match self.phase {
                 Phase::Locate => self.locate().await,
                 Phase::FullSync => self.full_sync().await,
@@ -1951,18 +2055,24 @@ impl<B: Backend> Engine<B> {
                     self.confirmed = true;
                 }
             }
-            Some(Ctl::Wake) | Some(Ctl::Resume) => {}
+            Some(Ctl::Wake | Ctl::Look | Ctl::Resume) => {}
         }
     }
 
-    /// Sleep `d`, or less if a control message arrives.
+    /// The look is over: when the next one may come that somebody asked for.
+    fn rested(&self) -> Instant {
+        Instant::now() + self.began.elapsed().max(LOOK_GAP)
+    }
+
+    /// Sleep `d`, or less if a control message arrives or a look that was asked for is due.
     async fn idle(&mut self, d: Duration) {
         if self.stop {
             return;
         }
+        let due = self.rested();
         tokio::select! {
             _ = tokio::time::sleep(d) => {}
-            c = self.rx.recv() => self.on_ctl(c),
+            c = woken(&mut self.rx, &self.core.asked, due) => self.on_ctl(c),
         }
     }
 
@@ -2029,7 +2139,7 @@ impl<B: Backend> Engine<B> {
                     match self.rx.recv().await {
                         Some(Ctl::Resume) => break,
                         c @ (None | Some(Ctl::Shutdown) | Some(Ctl::Confirm)) => self.on_ctl(c),
-                        Some(Ctl::Wake) => {}
+                        Some(Ctl::Wake | Ctl::Look) => {}
                     }
                 }
                 self.reauth = false;
@@ -2112,7 +2222,8 @@ impl<B: Backend> Engine<B> {
             self.suspect = true;
             self.root_suspect = true;
             self.publish_state();
-            let d = self.core.cfg.suspect_relist;
+            // A look at the folder alone: it can be back soon.
+            let d = self.core.cfg.suspect_relist.min(self.core.cfg.poll_active);
             self.idle(d).await;
             return Ok(());
         }
@@ -2477,11 +2588,12 @@ impl<B: Backend> Engine<B> {
             let Some(cur) = self.cursor.clone() else {
                 return Ok(());
             };
+            let due = self.rested();
             let r = {
                 let core = &self.core;
                 tokio::select! {
                     r = core.backend.wait_change(&cur, wait) => Ok(r),
-                    c = self.rx.recv() => Err(c),
+                    c = woken(&mut self.rx, &core.asked, due) => Err(c),
                 }
             };
             match r {

@@ -73,24 +73,63 @@ pub trait DavHooks: Send + Sync + 'static {
     fn forget_ocr_sidecars_of_volume(&self, _rel: &str) {}
     /// A `.mokuro`/`.mokuro.gz` was written, deleted or moved over WebDAV.
     fn forget_ocr_sidecar(&self, _rel: &str) {}
-    /// A library file was moved: ownership follows it (upsert).
-    fn rename_volume_upload(&self, _old_rel: &str, _new_rel: &str) {}
+    /// Archives are about to be put at `rels`: is each, in any spelling, the name of a volume
+    /// that the server has a record of and the library does not list now? No upload is
+    /// recorded for the new file then: that volume's uploader, or none, stays. One answer for
+    /// each, asked once for all of a request.
+    fn are_volumes_out_of_sight(&self, rels: &[String]) -> Vec<bool> {
+        vec![false; rels.len()]
+    }
+    /// [`Self::are_volumes_out_of_sight`] for one.
+    fn is_volume_out_of_sight(&self, rel: &str) -> bool {
+        self.are_volumes_out_of_sight(&[rel.to_string()]) != [false]
+    }
+    /// A library file was moved: ownership follows it (upsert), unless `out_of_sight`:
+    /// what [`Self::are_volumes_out_of_sight`] said of the new name before.
+    fn rename_volume_upload(&self, _old_rel: &str, _new_rel: &str, _out_of_sight: bool) {}
     /// A library folder was deleted (or overwritten by a folder MOVE).
     fn forget_volume_uploads_under_prefix(&self, _prefix: &str) {}
     fn forget_ocr_sidecars_under_prefix(&self, _prefix: &str) {}
     fn forget_volume_uuids_under_prefix(&self, _prefix: &str) {}
+    /// The archives and folders `rels` were deleted and are forgotten by their names: so is
+    /// all that the server knows of their volumes by another spelling, their uploaders too, but
+    /// for a name that the library lists. Told once for all of a request.
+    fn forget_other_spellings(&self, _rels: &[String]) {}
+    /// The volumes at or below `rel` (an archive, its sidecar, or a folder) that the server
+    /// has a record of and the library does not list now. `None`: nobody can say.
+    fn hidden_volumes(&self, _rel: &str) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    /// `rel` names something that the library does not list. Does the library show that its
+    /// place is there, so that it is gone, and not on a disk that is away? `false`: nobody can
+    /// say.
+    fn is_gone(&self, _rel: &str) -> bool {
+        false
+    }
+    /// Are the files `left` what a delete of the archive `rel` left there, each unchanged
+    /// since? The audit event of such a delete has them ([`crate::left_versions`]), and nothing
+    /// that is known of `rel` now. `false`: nobody can say.
+    fn left_by_a_delete(&self, _rel: &str, _left: &[PathBuf]) -> bool {
+        false
+    }
     /// A library folder was moved inside the library (its sidecars moved with it).
     fn rename_ocr_sidecars_under_prefix(&self, _old_prefix: &str, _new_prefix: &str) {}
     fn rename_volume_uuids_under_prefix(&self, _old_prefix: &str, _new_prefix: &str) {}
-    /// A client's MKCOL created the top-level library folder `rel` (a series folder):
-    /// `actor` owns it (0.8). Only for the request that created it, never for one that
-    /// found it there already.
+    /// A client's MKCOL or PUT created the top-level library folder `rel` (a series folder):
+    /// `actor` owns it (0.8), unless volumes of the series are hidden. Only for the request
+    /// that created it, never for one that found it there already.
     fn series_folder_created(&self, _rel: &str, _actor: &str) {}
     /// A library folder was deleted (or overwritten by a folder MOVE), or moved out of
     /// the library.
     fn series_folder_removed(&self, _rel: &str) {}
-    /// A library folder was moved inside the library.
-    fn series_folder_moved(&self, _old_rel: &str, _new_rel: &str) {}
+    /// A library folder is about to be moved to `new_rel`, where no folder is: is that a
+    /// series with hidden volumes, which it joins then?
+    fn series_folder_moving(&self, _new_rel: &str) -> bool {
+        false
+    }
+    /// A library folder was moved inside the library. `joins`: what
+    /// [`Self::series_folder_moving`] said before.
+    fn series_folder_moved(&self, _old_rel: &str, _new_rel: &str, _joins: bool) {}
     /// A PUT of a plain `.mokuro` has staged its body at `staged` and checked it (size,
     /// digest), and is about to publish it as `dest`. The one hook that runs BEFORE the
     /// write: the server may rewrite the staged file (critique C5: it puts Bunko's
@@ -102,8 +141,8 @@ pub trait DavHooks: Send + Sync + 'static {
     /// the file goes, so the server can read the volume id out of it.
     fn primary_sidecar_leaving(&self, _rel: &str, _sidecar: &Path) {}
 
-    /// Library paths (a `.cbz`, or a whole folder) a successful DELETE or MOVE took away:
-    /// cancel their OCR.
+    /// Library paths (a `.cbz`, or a whole folder) a DELETE or MOVE took away: cancel their
+    /// OCR.
     fn archives_removed(&self, _paths: &[PathBuf]) {}
     /// A library `.cbz` is now in place (PUT, or MOVE/COPY into place): queue its OCR.
     fn archive_arrived(&self, _cbz: &Path) {}

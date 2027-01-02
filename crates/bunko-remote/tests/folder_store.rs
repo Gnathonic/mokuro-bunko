@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bunko_remote::Backend;
@@ -39,6 +40,7 @@ struct T {
     /// Where the store mounts it.
     root: PathBuf,
     tune: fn(&mut RemoteStoreConfig),
+    watch: bool,
     tmp: TempDir,
 }
 
@@ -72,9 +74,45 @@ impl T {
             store: None,
             mount: None,
             tune,
+            watch: true,
         };
         t.start();
         t
+    }
+
+    /// The library is this Bunko's, one of its volumes is its own upload, and what others
+    /// do in the folder is not looked at by itself.
+    fn unwatched(files: &[(&str, &[u8])]) -> T {
+        let mut t = T::with(files, lease_quick);
+        t.stop();
+        t.watch = false;
+        t.start();
+        wait_until("the lease", || {
+            t.s().lease().map(|l| l.event()) == Some(LeaseEvent::Acquired)
+        });
+        t.publish("S/own.cbz", b"own zip").unwrap();
+        t.idle();
+        t.settle_feed();
+        t
+    }
+
+    /// The look that a start ends with is over: one that is running when a test puts a
+    /// folder away can find a part of it gone. The first round can leave one more look to
+    /// come, the second does not.
+    fn settle_feed(&self) {
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(self.disk(name), b"a look").unwrap();
+            self.s().feed().poll_now();
+            wait_until("a look", || fs::exists(self.abs(name)));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn remove(&self, rel: &str) -> std::io::Result<()> {
+        match rel {
+            "S" => fs::remove_dir_all(self.abs(rel)),
+            _ => fs::remove_file(self.abs(rel)),
+        }
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -112,7 +150,7 @@ impl T {
                 path: self.lib.clone(),
                 root_name: FOLDER.into(),
                 state_dir: self.state_dir(),
-                watch: true,
+                watch: self.watch,
             }))
             .unwrap();
         drop(rt);
@@ -406,6 +444,25 @@ fn a_library_folder_that_is_gone_and_then_empty_is_left_alone() {
             );
         }
     }
+}
+
+/// A library folder that was not there at the start is found soon after it is back.
+#[test]
+fn a_library_folder_that_comes_back_is_found() {
+    let mut t = T::with(&[("S/Vol 1.cbz", b"zip")], |c| {
+        lease_quick(c);
+        c.poll_active = Duration::from_secs(1);
+    });
+    wait_until("the marker", || t.disk(MARKER_NAME).exists());
+    t.look();
+    t.stop();
+    let aside = t.tmp.path().join("aside");
+    wait_until("the move", || std::fs::rename(&t.lib, &aside).is_ok());
+    t.open();
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::rename(&aside, &t.lib).unwrap();
+    wait_until("the delete", || t.remove("S/Vol 1.cbz").is_ok());
+    assert!(!t.disk("S/Vol 1.cbz").exists());
 }
 
 /// An owner who removed the library folder has Bunko make a new one ("Create it", another
@@ -843,4 +900,272 @@ fn a_queue_file_without_read_permission_does_not_hold_a_merge_back() {
         });
         assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
     }
+}
+
+/// Moves aside what is in `from`, and `from` with it unless its place stays.
+fn set_aside(from: &Path, to: &Path, place_stays: bool) {
+    std::fs::rename(from, to).unwrap();
+    if place_stays {
+        std::fs::create_dir(from).unwrap();
+    }
+}
+
+fn put_back(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(from);
+    std::fs::rename(to, from).unwrap();
+}
+
+/// The look that a refused delete asks for: the library lists `rel` no more, which the test
+/// put away.
+fn wait_unlisted(t: &T, rel: &str) {
+    wait_until("the look", || !fs::exists(t.abs(rel)));
+}
+
+/// A delete that could not reach the library folder is an error, and takes no file. The next
+/// try after they are back does.
+#[test]
+fn a_delete_without_the_library_folder_is_an_error() {
+    // Its folder is gone, is empty, or holds a file that others left there.
+    for what in ["gone", "empty", "stray"] {
+        for rel in ["S/v.cbz", "S/own.cbz", "S"] {
+            let t = T::unwatched(&[("S/v.cbz", b"zip")]);
+            let aside = t.tmp.path().join("aside");
+            set_aside(&t.lib, &aside, what != "gone");
+            if what == "stray" {
+                std::fs::write(t.disk("notes.txt"), b"mine").unwrap();
+            }
+            let e = t.remove(rel).expect_err(&format!("{what}: {rel}"));
+            assert!(bunko_store::is_unavailable(&e), "{what}: {rel}: {e}");
+            assert!(aside.join(rel).exists(), "{what}: {rel}");
+            if what == "stray" {
+                wait_unlisted(&t, rel);
+            } else {
+                // Without its folder the library is away, and stays as it was.
+                assert!(fs::exists(t.abs(rel)), "{what}: {rel}");
+            }
+            put_back(&t.lib, &aside);
+            assert!(t.disk(rel).exists());
+            wait_until("the next try", || t.remove(rel).is_ok());
+            assert!(!t.disk(rel).exists(), "{what}: {rel}");
+            assert!(!fs::exists(t.abs(rel)), "{what}: {rel}");
+        }
+    }
+}
+
+/// The same for the folder of one series.
+#[test]
+fn a_delete_without_the_series_folder_is_an_error() {
+    for rel in ["S/v.cbz", "S/own.cbz"] {
+        let t = T::unwatched(&[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")]);
+        let aside = t.tmp.path().join("aside");
+        set_aside(&t.disk("S"), &aside, true);
+        let e = t.remove(rel).expect_err(rel);
+        assert!(bunko_store::is_unavailable(&e), "{rel}: {e}");
+        assert!(aside.join(&rel["S/".len()..]).exists(), "{rel}");
+        wait_unlisted(&t, rel);
+        put_back(&t.disk("S"), &aside);
+        wait_until("the next try", || t.remove(rel).is_ok());
+        assert!(!t.disk(rel).exists(), "{rel}");
+    }
+}
+
+/// The same with nothing beside it, and for the series itself.
+#[test]
+fn a_series_delete_without_its_folder_is_an_error() {
+    let one: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("A/a.cbz", b"zip")];
+    let more: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")];
+    let below: &[(&str, &[u8])] = &[("S/v.cbz", b"zip"), ("S/Extra/w.cbz", b"zip")];
+    let cases = [
+        (one, "S", "v.cbz", "S/v.cbz"),
+        (one, "S", "v.cbz", "S"),
+        (more, "S", "v.cbz", "S"),
+        (below, "S", "v.cbz", "S"),
+        (below, "S/Extra", "w.cbz", "S"),
+    ];
+    let case = |files: &[(&str, &[u8])], away: &str, archive: &str, rel: &str| {
+        let what = format!("{} files, {away} away: {rel}", files.len());
+        let mut t = T::with(files, lease_quick);
+        t.stop();
+        t.watch = false;
+        t.start();
+        wait_until("the lease", || {
+            t.s().lease().map(|l| l.event()) == Some(LeaseEvent::Acquired)
+        });
+        t.idle();
+        t.settle_feed();
+        let aside = t.tmp.path().join("aside");
+        set_aside(&t.disk(away), &aside, true);
+        let e = t.remove(rel).expect_err(&what);
+        assert!(bunko_store::is_unavailable(&e), "{what}: {e}");
+        assert!(aside.join(archive).exists(), "{what}");
+        assert!(t.disk(away).exists(), "{what}");
+        wait_unlisted(&t, &format!("{away}/{archive}"));
+        assert_eq!(fs::exists(t.abs("S/v.cbz")), away != "S", "{what}");
+        put_back(&t.disk(away), &aside);
+        wait_until("the next try", || t.remove(rel).is_ok());
+        assert!(!t.disk(rel).exists(), "{what}");
+        assert!(!fs::exists(t.abs(rel)), "{what}");
+    };
+    // All at once: the feed rests between two looks.
+    std::thread::scope(|s| {
+        for (files, away, archive, rel) in cases {
+            s.spawn(move || case(files, away, archive, rel));
+        }
+    });
+    // A series without a volume is a folder, and goes.
+    let t = T::unwatched(&[("S/v.cbz", b"zip")]);
+    fs::create_dir(t.abs("New")).unwrap();
+    fs::remove_dir_all(t.abs("New")).unwrap();
+    assert!(!t.disk("New").exists());
+}
+
+/// The files of a series go after Bunko found them all, and right before the folder does:
+/// the empty folder that is left is not the series.
+#[test]
+fn a_series_whose_files_go_during_its_delete_is_an_error() {
+    for (away, archive) in [("S", "v.cbz"), ("S/Extra", "w.cbz")] {
+        let t = T::unwatched(&[("S/v.cbz", b"zip"), ("S/Extra/w.cbz", b"zip")]);
+        let aside = t.tmp.path().join("aside");
+        let (from, to, first) = (t.disk(away), aside.clone(), AtomicBool::new(true));
+        t.s().set_failpoint(Some(Arc::new(move |at: &str| {
+            if at == "TRASHING" && first.swap(false, Ordering::SeqCst) {
+                set_aside(&from, &to, true);
+            }
+            false
+        })));
+        let e = t.remove("S").expect_err(away);
+        assert!(bunko_store::is_unavailable(&e), "{away}: {e}");
+        assert!(aside.join(archive).exists(), "{away}");
+        assert!(t.disk(away).exists(), "{away}");
+        wait_unlisted(&t, &format!("{away}/{archive}"));
+        assert_eq!(fs::exists(t.abs("S/v.cbz")), away != "S", "{away}");
+        put_back(&t.disk(away), &aside);
+        wait_until("the next try", || t.remove("S").is_ok());
+        assert!(!t.disk("S").exists() && !fs::exists(t.abs("S")), "{away}");
+    }
+}
+
+/// A series folder that lists all but one of its archives can be another folder.
+#[test]
+fn a_series_delete_with_one_archive_missing_is_an_error() {
+    let t = T::unwatched(&[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")]);
+    let aside = t.tmp.path().join("aside");
+    std::fs::rename(t.disk("S/w.cbz"), &aside).unwrap();
+    let e = t.remove("S").unwrap_err();
+    assert!(bunko_store::is_unavailable(&e), "{e}");
+    assert!(t.disk("S/v.cbz").exists() && t.disk("S/own.cbz").exists());
+    assert!(fs::exists(t.abs("S/v.cbz")));
+    std::fs::rename(&aside, t.disk("S/w.cbz")).unwrap();
+    wait_until("the next try", || t.remove("S").is_ok());
+    assert!(!t.disk("S").exists() && !fs::exists(t.abs("S")));
+}
+
+/// What Bunko may not reach, or finds under another spelling or being written, is there.
+#[test]
+fn a_file_bunko_cannot_take_is_not_deleted() {
+    #[cfg(unix)]
+    for mode in [0o000, 0o444] {
+        use std::os::unix::fs::PermissionsExt;
+        let t = T::unwatched(&[("S/v.cbz", b"zip")]);
+        let may = |mode| {
+            let p = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(t.disk("S"), p).unwrap();
+        };
+        may(mode);
+        // Root may do everything.
+        let bound = std::fs::metadata(t.disk("S/v.cbz")).is_err();
+        let results = ["S/v.cbz", "S/own.cbz"].map(|rel| (rel, t.remove(rel)));
+        may(0o755);
+        for (rel, r) in results.into_iter().filter(|_| bound) {
+            assert!(r.is_err(), "{mode:o}: {rel}");
+            assert!(t.disk(rel).exists(), "{mode:o}: {rel}");
+            wait_until("the next try", || t.remove(rel).is_ok());
+            assert!(!t.disk(rel).exists(), "{mode:o}: {rel}");
+        }
+    }
+    for (rel, other) in [("S/v.cbz", "S/V.cbz"), ("S/own.cbz", "S/Own.cbz")] {
+        let t = T::unwatched(&[("S/v.cbz", b"zip")]);
+        std::fs::rename(t.disk(rel), t.disk(other)).unwrap();
+        let e = t.remove(rel).expect_err(rel);
+        assert!(bunko_store::is_unavailable(&e), "{rel}: {e}");
+        assert!(t.disk(other).exists());
+    }
+    for rel in ["S/v.cbz", "S/own.cbz"] {
+        let t = T::unwatched(&[("S/v.cbz", b"zip")]);
+        // As Chromium writes: the file is empty, and its bytes come beside it.
+        std::fs::write(t.disk(rel), b"").unwrap();
+        std::fs::write(t.disk(&format!("{rel}.crswap")), b"half").unwrap();
+        let e = t.remove(rel).expect_err(rel);
+        assert!(bunko_store::is_unavailable(&e), "{rel}: {e}");
+        assert!(t.disk(rel).exists());
+    }
+}
+
+/// Somebody else deleted it. An empty folder where a disk was looks the same, so that is an
+/// error, and the library shows it no more after the next look.
+#[test]
+fn what_is_gone_from_the_folder_already_is_an_error_once() {
+    for rel in ["S/v.cbz", "S/own.cbz", "S"] {
+        let t = T::unwatched(&[("S/v.cbz", b"zip"), ("S/w.cbz", b"zip")]);
+        if rel == "S" {
+            std::fs::remove_dir_all(t.disk(rel)).unwrap();
+        } else {
+            std::fs::remove_file(t.disk(rel)).unwrap();
+        }
+        let e = t.remove(rel).expect_err(rel);
+        assert!(bunko_store::is_unavailable(&e), "{rel}: {e}");
+        wait_until("the feed", || !fs::exists(t.abs(rel)));
+    }
+}
+
+/// Whether the folder has a file at this moment is read from the folder, not from what is
+/// listed of it: in any letter case and Unicode form, also one that is never listed.
+#[test]
+fn whether_the_folder_has_a_file_is_read_from_the_folder() {
+    let t = T::unwatched(&[("S/v.cbz", b"zip")]);
+    let has = |rels: &[&str]| {
+        let paths: Vec<PathBuf> = rels.iter().map(|rel| t.abs(rel)).collect();
+        fs::has_any(&paths)
+    };
+    assert!(has(&["S"]).unwrap() && has(&["s/V.CBZ"]).unwrap());
+    assert!(!has(&["S/w.cbz", "S/v.cbz/x", "W", "W/w.cbz", "S/\u{304c}.cbz"]).unwrap());
+    // As macOS writes it: the letter and its mark apart.
+    std::fs::write(t.disk("S/\u{304b}\u{3099}.cbz"), b"zip").unwrap();
+    // As Chromium writes: the file is empty, and its bytes come beside it.
+    std::fs::write(t.disk("S/w.cbz"), b"").unwrap();
+    std::fs::write(t.disk("S/w.cbz.crswap"), b"half").unwrap();
+    std::fs::create_dir(t.disk("W")).unwrap();
+    for rel in [
+        "S/\u{304c}.cbz",
+        "S/\u{304c}.CBZ",
+        "S/w.cbz",
+        "S/W.cbz",
+        "w",
+    ] {
+        assert!(has(&[rel]).unwrap(), "{rel}");
+        assert!(has(&["S/none.cbz", rel]).unwrap(), "{rel}");
+    }
+    assert!(!has(&["S/none.cbz", "W/v.cbz"]).unwrap());
+    #[cfg(unix)]
+    {
+        // Links that lead out of the library, or nowhere.
+        let out = t.tmp.path().join("elsewhere");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("l.cbz"), b"zip").unwrap();
+        for (to, link) in [
+            (out.join("l.cbz"), "S/l.cbz"),
+            (out.join("none"), "S/m.cbz"),
+            (out.clone(), "L"),
+        ] {
+            assert!(!has(&[link]).unwrap(), "{link}");
+            std::os::unix::fs::symlink(to, t.disk(link)).unwrap();
+            assert!(has(&[link]).unwrap(), "{link}");
+        }
+        assert!(has(&["L/l.cbz"]).unwrap());
+    }
+    let aside = t.tmp.path().join("aside");
+    set_aside(&t.lib, &aside, false);
+    assert!(has(&["S/v.cbz"]).is_err(), "nobody can say");
+    put_back(&t.lib, &aside);
+    assert!(has(&["S/v.cbz"]).unwrap());
 }

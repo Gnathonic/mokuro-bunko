@@ -1,10 +1,12 @@
 //! `AuthBackend` on top of `bunko_db::Database` and the storage layout.
 
 use crate::auth::{AuthBackend, AuthUser, OwnerUnknown, paths};
+use crate::library::{hidden, owners};
 use bunko_core::StorageLayout;
 use bunko_core::reader_tree::{self, Caller};
-use bunko_core::sidecar_names;
+use bunko_core::sidecar_names::{self, Suffix};
 use bunko_db::Database;
+use bunko_library::fsutil::{ListedPath, ListedWalk};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::warn;
@@ -212,8 +214,14 @@ impl AuthBackend for DbAuthBackend {
                 return Err(OwnerUnknown);
             }
         };
-        match crate::library::owners::series_folder_is_live(&self.layout.library(), series) {
-            Ok(live) => Ok(live.then_some(owner)),
+        let library = self.layout.library();
+        match owners::series_folder_is_live(&library, series) {
+            Ok(true) => Ok(Some(owner)),
+            // It is still the owner's while its volumes are only out of sight.
+            Ok(false) => match owners::hides_volumes(&self.db, &library, series) {
+                Some(hides) => Ok(hides.then_some(owner)),
+                None => Err(OwnerUnknown),
+            },
             Err(e) => {
                 warn!("series owner lookup: the library root cannot be listed: {e}");
                 Err(OwnerUnknown)
@@ -230,6 +238,32 @@ impl AuthBackend for DbAuthBackend {
             warn!("volume owner lookup failed: {e}");
             OwnerUnknown
         })
+    }
+
+    /// By the audit log: nothing else is left of such a volume.
+    fn deleted_by(&self, virtual_path: &str, user: &str, left: &[String]) -> bool {
+        let library = self.layout.library();
+        if !left.is_empty() {
+            let left: Vec<PathBuf> = left.iter().map(|rel| library.join(rel)).collect();
+            return paths::library_rel(virtual_path).is_some_and(|rel| {
+                hidden::left_by_a_delete(&self.db, &library, &rel, &left, Some(user))
+            });
+        }
+        let volume = |path: &str| {
+            let suffixes = [Suffix::Cbz, Suffix::MokuroGz, Suffix::Mokuro, Suffix::Webp];
+            let stem = |s: Suffix| sidecar_names::strip_suffix_folded(path, s.as_str());
+            suffixes.into_iter().find_map(stem).map(sidecar_names::fold)
+        };
+        // Somebody else's volume of that name can be away: whatever its spelling and its id.
+        let known = |rel: String| hidden::volumes_out_of_sight(&self.db, &library, &rel);
+        let asked = volume(virtual_path);
+        let events = self.db.list_audit_events(200, Some(user));
+        asked.is_some()
+            && paths::library_rel(virtual_path).and_then(known) == Some(Vec::new())
+            && events
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.action == "delete" && e.target_path.as_deref().and_then(volume) == asked)
     }
 
     /// A listed folder, reached as spelled ([`listed_as_spelled`]), never a path opened
@@ -296,25 +330,29 @@ pub(crate) fn volume_owner_in(
 fn listed_as_spelled(library: &std::path::Path, rel: &str) -> bool {
     let rel = rel.trim_matches('/');
     matches!(
-        bunko_library::fsutil::ListedWalk::new(library).walk(rel),
-        Ok(bunko_library::fsutil::ListedPath::Reaches(listed)) if listed == rel
+        ListedWalk::new(library).walk(rel),
+        Ok(ListedPath::Reaches(listed)) if listed == rel
     )
 }
 
 /// See [`AuthBackend::library_listing`]: the files of the library folder that holds
-/// the path, as rule 2 lists them (no folders); empty when that folder is not there
-/// (a PUT into it answers 409 later), `None` when it cannot be read.
+/// the path, as rule 2 lists them (no folders). That folder is found by its name as WebDAV
+/// finds it, in the spelling that is listed by now; empty when it is not there (a PUT into it
+/// answers 409 later), `None` when it cannot be read.
 fn library_listing(layout: &StorageLayout, virtual_path: &str) -> Option<Vec<String>> {
     let Some(rel) = paths::library_rel(virtual_path) else {
         return Some(Vec::new());
     };
     let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-    // A folder not listed as spelled is not there, on every host (a case-insensitive
-    // disk would open another spelling of it).
-    if !dir.is_empty() && !listed_as_spelled(&layout.library(), dir) {
-        return Some(Vec::new());
-    }
-    let entries = match bunko_store::fs::read_dir(layout.library().join(dir)) {
+    let library = layout.library();
+    let entries = match ListedWalk::new(&library).walk(dir) {
+        Ok(ListedPath::Reaches(listed)) => bunko_store::fs::read_dir(library.join(listed)),
+        Ok(ListedPath::Missing) => return Some(Vec::new()),
+        // Another spelling hides it: no request is let into this one.
+        Ok(ListedPath::Shadowed) => return None,
+        Err(e) => Err(e),
+    };
+    let entries = match entries {
         Ok(entries) => entries,
         Err(e)
             if matches!(
@@ -426,6 +464,9 @@ mod tests {
         ]);
         assert_eq!(list("/mokuro-reader/S/V.curated.mokuro"), s);
         assert_eq!(list("/mokuro-reader//S/./X.cbz"), s);
+        // The folder that WebDAV finds by that name, however it is spelled.
+        assert_eq!(list("/mokuro-reader/s/X.cbz"), s);
+        assert_eq!(list("/mokuro-reader/S\u{200b}/X.cbz"), s);
         assert!(
             list("/mokuro-reader/loose.mokuro")
                 .unwrap()
@@ -696,7 +737,7 @@ mod tests {
         bunko_store::fs::create_dir_all(library.join("Other")).unwrap();
         bunko_store::fs::rename(library.join("Kingdom/W.cbz"), library.join("Other/W.cbz"))
             .unwrap();
-        hooks.rename_volume_upload("Kingdom/W.cbz", "Other/W.cbz");
+        hooks.rename_volume_upload("Kingdom/W.cbz", "Other/W.cbz", false);
         assert_eq!(db.get_volume_owner_exact("kingdom/W.cbz").unwrap(), None);
         assert_eq!(
             db.get_volume_owner_exact("Other/W.cbz").unwrap().as_deref(),
@@ -735,8 +776,8 @@ mod tests {
         db.record_volume_upload("F/v.cbz", "alice").unwrap();
         use bunko_dav::DavHooks;
         let hooks = crate::davhooks::ServerDavHooks::new(db.clone(), library.clone());
-        hooks.rename_volume_upload("F/V.cbz", "G/V.cbz");
-        hooks.rename_volume_upload("F/v.cbz", "G/v.cbz");
+        hooks.rename_volume_upload("F/V.cbz", "G/V.cbz", false);
+        hooks.rename_volume_upload("F/v.cbz", "G/v.cbz", false);
         assert_eq!(
             db.get_volume_owner_exact("G/V.cbz").unwrap().as_deref(),
             Some("bob")
@@ -770,9 +811,9 @@ mod tests {
     }
 
     /// A row left behind by a volume deleted outside Bunko never takes over another
-    /// account's new upload of another spelling of that name: auth judged that upload
-    /// with no owner, and it is the writer's own on every host. Only an overwrite of an
-    /// existing file (the volume respelled outside Bunko) takes a fold-matched row over.
+    /// account's upload that is recorded under another spelling of that name: auth judged
+    /// that upload with no owner, and it is the writer's own on every host. Only an overwrite
+    /// of an existing file (the volume respelled outside Bunko) takes a fold-matched row over.
     #[test]
     fn a_stale_row_never_takes_a_new_upload() {
         let dir = tempfile::tempdir().unwrap();
@@ -826,6 +867,7 @@ mod tests {
         bunko_store::fs::remove_file(library.join("Kingdom/V.cbz")).unwrap();
         hooks.forget_volume_upload("Kingdom/V.cbz");
         hooks.forget_volume_uploads_under_prefix("Kingdom");
+        hooks.forget_other_spellings(&["Kingdom/V.cbz".into(), "Kingdom".into()]);
         assert_eq!(
             db.get_volume_owner_exact("kingdom/V.cbz")
                 .unwrap()

@@ -652,7 +652,8 @@ pub fn dav_handler(
 }
 
 /// The same auth decision made again (series owners, 0.8): the request a grant of
-/// [`auth::Grant::Owner`] admitted, asked just before DAV writes. Blocking.
+/// [`auth::Grant::Owner`] admitted, asked just before DAV writes. A name that is one of the
+/// account's own corrections by now gives no right to the library's file. Blocking.
 fn ownership_recheck(core: &Core, req: &Request, ctx: &RequestCtx) -> bunko_dav::OwnershipRecheck {
     let method = req.method().clone();
     let path = percent_encoding::percent_decode_str(req.uri().path())
@@ -667,7 +668,7 @@ fn ownership_recheck(core: &Core, req: &Request, ctx: &RequestCtx) -> bunko_dav:
     let anon = core.anonymous_access();
     let backend = core.backend.clone();
     Arc::new(move || {
-        auth::authorize(
+        auth::authorize_grant(
             &method,
             &path,
             destination.as_deref(),
@@ -675,6 +676,10 @@ fn ownership_recheck(core: &Core, req: &Request, ctx: &RequestCtx) -> bunko_dav:
             anon,
             backend.as_ref(),
         )
+        .and_then(|grant| match grant {
+            auth::Grant::Personal => Err(auth::own_correction_now()),
+            _ => Ok(()),
+        })
         .map_err(auth::Denied::into_refusal)
     })
 }

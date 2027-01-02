@@ -3,8 +3,10 @@
 pub(crate) mod lock;
 pub(crate) mod put;
 pub(crate) mod read;
+mod remove;
 pub(crate) mod write;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -247,17 +249,31 @@ pub(crate) async fn lookup(
     blocking(move || inner.roots.lookup(&norm, ctx.caller())).await
 }
 
+/// [`lookup`] of what is to go ([`crate::resource::Roots::lookup_entry`]).
+pub(crate) async fn lookup_entry(
+    inner: &Arc<Inner>,
+    path: &str,
+    req: &Req,
+) -> DavResult<Option<Resource>> {
+    let (inner, ctx, path) = (inner.clone(), req.ctx.clone(), path.to_string());
+    blocking(move || inner.roots.lookup_entry(&path, ctx.caller())).await
+}
+
 /// A write auth admitted only as the caller's own correction
 /// ([`DavContext::personal_only`]) must find one where it writes: refused (409) when
 /// the path now resolves to anything else.
 pub(crate) fn personal_grant_holds(req: &Req, kind: Option<FileKind>) -> DavResult<()> {
     if req.ctx.personal_only && kind != Some(FileKind::Personal) {
-        return Err(DavError::new(
-            StatusCode::CONFLICT,
-            "The folder changed while this request was checked; try again.",
-        ));
+        return Err(folder_changed());
     }
     Ok(())
+}
+
+pub(crate) fn folder_changed() -> DavError {
+    DavError::new(
+        StatusCode::CONFLICT,
+        "The folder changed while this request was checked; try again.",
+    )
 }
 
 /// A write auth admitted by a series owner rule ([`DavContext::ownership_recheck`]) is
@@ -721,6 +737,11 @@ pub(crate) struct Effects {
     pub listings: Vec<String>,
     /// Physical library paths that changed.
     pub changed: Vec<PathBuf>,
+    /// Library archives and folders that were deleted, and are forgotten by these names.
+    pub deleted: Vec<String>,
+    /// The files whose removal the storage said yes to. It can still list them
+    /// ([`bunko_store::fs::is_going`]).
+    pub went: HashSet<PathBuf>,
 }
 
 impl Effects {
@@ -758,8 +779,18 @@ impl Effects {
         }
     }
 
+    /// What was deleted so far is forgotten by every other spelling, too. Before something
+    /// is moved to its name, else when the request is done ([`Self::fire`]).
+    pub fn forget_deleted(&mut self, req: &Req) {
+        let deleted = std::mem::take(&mut self.deleted);
+        if !deleted.is_empty() {
+            req.ctx.hooks.forget_other_spellings(&deleted);
+        }
+    }
+
     /// Fire the hooks (blocking context) and drop the affected cached listings.
-    pub fn fire(self, inner: &Inner, req: &Req) {
+    pub fn fire(mut self, inner: &Inner, req: &Req) {
+        self.forget_deleted(req);
         if !self.listings.is_empty() {
             inner.cache.invalidate_paths(&self.listings);
         }

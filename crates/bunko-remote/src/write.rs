@@ -748,6 +748,7 @@ impl<B: Backend> RemoteStore<B> {
                 } else {
                     Remove::File
                 },
+                &[],
             )?;
         }
         let id = self.core.next_seq();
@@ -764,8 +765,14 @@ impl<B: Backend> RemoteStore<B> {
     }
 
     /// `remove_file` / `remove_dir` / `remove_dir_all`: the provider trash, or a
-    /// permanent delete of a file version Bunko wrote (D16).
-    pub(crate) fn remove_impl(&self, p: &Path, how: Remove) -> io::Result<()> {
+    /// permanent delete of a file version Bunko wrote (D16). `archives`: what the caller
+    /// found in the tree ([`LibraryStore::remove_dir_with`]).
+    pub(crate) fn remove_impl(
+        &self,
+        p: &Path,
+        how: Remove,
+        archives: &[PathBuf],
+    ) -> io::Result<()> {
         self.alive()?;
         let rel = self.rel(p)?;
         self.check_target(&rel, p, None)?;
@@ -779,6 +786,8 @@ impl<B: Backend> RemoteStore<B> {
                 self.core.state.local_del(&rel.to_string());
                 return std::fs::remove_file(local);
             }
+            // The storage can have it again.
+            self.core.feed.look_again();
             return Err(kind_err(
                 io::ErrorKind::NotFound,
                 p,
@@ -807,6 +816,22 @@ impl<B: Backend> RemoteStore<B> {
             }
         };
         fits(&e)?;
+        // The feed can take an archive out of the index at any time. After this the op misses
+        // it; one that went before, and that the caller still saw, is missed right here.
+        let (mut held, mut elsewhere) = (Vec::new(), Vec::new());
+        if let (Remove::Tree, true, Some(pid)) = (how, self.core.caps().path_ids, &e.winner_pid) {
+            held = self.core.archives_in(pid);
+            for archive in archives {
+                let at = self.rel(archive)?;
+                let local = self.core.staging.lock().contains_key(&at);
+                let shown = self.core.index.lock().lookup(&at);
+                match shown.map(|e| e.winner_pid) {
+                    None if !local => return Err(self.core.not_shown(&rel)),
+                    Some(Some(pid)) if !held.contains(&pid) => elsewhere.push((at, pid)),
+                    _ => {}
+                }
+            }
+        }
         let unseen = |pid: &str| {
             let (core, pid) = (self.core.clone(), pid.to_string());
             self.block_on("remove", async move { core.holds_unseen(&pid).await })
@@ -837,20 +862,35 @@ impl<B: Backend> RemoteStore<B> {
         // is running there may be on its way: it is waited out, so the entry is looked
         // at again as it stands now (a write may have landed since the lookup above).
         self.cancel_deferred_under(&rel)?;
+        let had_node = e.winner_pid.is_some();
         let Some(e) = self.core.index.lock().lookup(&rel) else {
-            return Ok(()); // a local-only pending entry: cancelled above
+            return match had_node {
+                true => Err(self.core.not_shown(&rel)),
+                false => Ok(()), // a local-only pending entry: cancelled above
+            };
         };
         fits(&e)?;
         let Some(pid) = e.winner_pid.clone() else {
             // Still pending: an upload whose outcome is in doubt.
-            let (core, before) = (self.core.clone(), self.core.next_seq());
+            let (core, before, at) = (self.core.clone(), self.core.next_seq(), rel.clone());
             self.block_on("remove", async move {
                 if let Ok(_g) = tokio::time::timeout(BARRIER, core.exec.lock()).await {
-                    core.end_unlanded(&rel, before).await;
+                    core.end_unlanded(&at, before).await;
                 }
             });
-            return Ok(());
+            // It landed all the same, or nobody can say.
+            return match self.core.index.lock().lookup(&rel) {
+                Some(_) => Err(self.core.not_shown(&rel)),
+                None => Ok(()),
+            };
         };
+        // Another folder can have the same name in another Unicode form, and stays when this
+        // one goes: what the caller saw there is not deleted. (An upload can have landed
+        // here since.)
+        if !elsewhere.is_empty() {
+            let here = self.core.archives_in(&pid);
+            elsewhere.retain(|(_, archive)| !here.contains(archive));
+        }
         let own = !e.is_dir
             && e.cver
                 .as_ref()
@@ -860,13 +900,24 @@ impl<B: Backend> RemoteStore<B> {
         let mut op = Op::new(id, kind, rel, Origin::Admin, Durability::Sync);
         op.target_pid = Some(pid);
         op.shown = listed;
+        op.archives = held;
         op.folder = e.is_dir;
         op.state = OpState::Staged;
         self.core.save_op(&op)?;
         self.core.fail_at("STAGED")?;
         let core = self.core.clone();
-        self.block_on("remove", async move { core.run_sync(op).await })
-            .map(|_| ())
+        self.block_on("remove", async move { core.run_sync(op).await })?;
+        let mut others = elsewhere.iter().map(|(at, _)| at);
+        if let Some(at) = others.find(|at| self.core.index.lock().lookup(at).is_none()) {
+            return Err(self.core.not_shown(at));
+        }
+        match elsewhere.is_empty() {
+            true => Ok(()),
+            false => Err(conflict(format!(
+                "{}: the storage has another one of this name",
+                p.display()
+            ))),
+        }
     }
 
     /// Cancel the Deferred writes at or under `rel` that have not left: STAGED, HELD,

@@ -229,6 +229,43 @@ async fn a_recheck_that_cannot_decide_now_is_a_retryable_503() {
     assert!(!env.lib("series/Sub").exists());
 }
 
+/// A DELETE is decided again while it holds its write locks. Refused then, it has done
+/// nothing: no record goes, nothing is on the audit log or told to the rest of the server,
+/// and the locks are free.
+#[tokio::test]
+async fn a_delete_is_decided_again_under_its_write_locks() {
+    let env = Env::new();
+    for (name, retry_after) in [
+        ("series/vol1.cbz", None),
+        ("series/vol1.cbz", Some(10)),
+        ("series", None),
+        ("series", Some(10)),
+    ] {
+        let what = format!("{name}, {retry_after:?}");
+        let (locks, at) = (env.dav.write_locks().clone(), env.lib(name));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let mut ctx = env.ctx(Some("uploader"));
+        ctx.ownership_recheck = Some(Arc::new(move || {
+            assert!(locks.try_lock(&at).is_none(), "its lock is free");
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(Refusal {
+                message: "Not this one".into(),
+                detail: None,
+                retry_after,
+            })
+        }));
+        let path = format!("/mokuro-reader/{name}");
+        let r = env.send_ctx(ctx, request("DELETE", &path, &[], b"")).await;
+        let code = if retry_after.is_some() { 503 } else { 403 };
+        assert_eq!(r.code(), code, "{what}: {}", r.text());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{what}");
+        assert_eq!(env.hooks.calls(), Vec::<String>::new(), "{what}");
+        assert_eq!(env.dav.write_locks().held_count(), 0, "{what}");
+        assert!(env.lib("series/vol1.cbz").exists(), "{what}");
+    }
+}
+
 /// A folder is no archive (rule 2): one named `vol1.edit.cbz` makes no
 /// `vol1.edit.mokuro` its primary, so that name stays each account's own correction.
 #[tokio::test]
