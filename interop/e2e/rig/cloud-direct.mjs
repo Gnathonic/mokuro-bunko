@@ -1,8 +1,8 @@
 // The reader alone on a cloud (the direct suite, §7.1): its sign-in on each provider,
 // the files the cloud holds under the library folder, and how each cloud answers the
-// reader's next write of a file with a fault. cloudsim answers Drive and Graph faults
+// reader's writes of a file with a fault. cloudsim answers Drive and Graph faults
 // with `/_sim/fault` and MEGA's with its error-code knobs; rclone has no fault knobs,
-// so its answers are made at the browser's door (`page.route`) for that one request.
+// so its answers are made at the browser's door (`page.route`).
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -95,15 +95,19 @@ export async function cloudFile(rig, rel) {
 }
 
 /**
- * How this cloud answers the reader's NEXT write of `rel` (a file under the library
- * folder it already holds), once: `quota` (a full account), `rateLimit` (a rate limit
- * with Retry-After: 1) and `conflict` (412). A method is null where the cloud has no
- * such answer: MEGA has no conditional write to conflict with, and the reader's WebDAV
- * writes have no Retry-After rule to wait by (rclone never rate-limits). On rclone the
- * answer is made at the browser's door for `page`.
+ * How this cloud answers the reader's writes of `rel` (a file under the library folder
+ * it already holds): `quota` (a full account) and `conflict` (412) every one until
+ * `lift`, because the app's own sync may write before the spec's does; `rateLimit` (a
+ * rate limit with Retry-After: 1) the next one only. A method is null where the cloud
+ * has no such answer: MEGA has no conditional write to conflict with, and the reader's
+ * WebDAV writes have no Retry-After rule to wait by (rclone never rate-limits). On
+ * rclone the answer is made at the browser's door for `page`.
  */
 export function writeFaults(rig, page) {
     const account = rig.simAccount;
+    // More writes than a spec makes: the fault stays until it is lifted.
+    const STAYS = { times: 1000 };
+    const lift = () => rig.sim('DELETE', 'fault', { provider: rig.provider, account });
     switch (rig.provider) {
         case 'google': {
             // A file the reader replaces is a PATCH of its id (a resumable session).
@@ -121,9 +125,10 @@ export function writeFaults(rig, page) {
                 });
             };
             return {
-                quota: (rel) => fault(rel, 403, 'storageQuotaExceeded'),
+                quota: (rel) => fault(rel, 403, 'storageQuotaExceeded', STAYS),
                 rateLimit: (rel) => fault(rel, 429, 'rateLimitExceeded', { retry_after: 1 }),
-                conflict: (rel) => fault(rel, 412, 'conditionNotMet'),
+                conflict: (rel) => fault(rel, 412, 'conditionNotMet', STAYS),
+                lift,
             };
         }
         case 'microsoft': {
@@ -140,31 +145,33 @@ export function writeFaults(rig, page) {
                 });
             return {
                 // Graph answers a full drive 507, never 403 (R2.1).
-                quota: (rel) => fault(rel, 507, 'insufficientStorage'),
+                quota: (rel) => fault(rel, 507, 'insufficientStorage', STAYS),
                 rateLimit: (rel) => fault(rel, 429, 'activityLimitReached', { retry_after: 1 }),
-                conflict: (rel) => fault(rel, 412, 'preconditionFailed'),
+                conflict: (rel) => fault(rel, 412, 'preconditionFailed', STAYS),
+                lift,
             };
         }
         case 'mega': {
             // Codes are per command, not per file: `u` (an upload's URL) starts every
-            // upload, and the progress file is the first a sync uploads.
+            // upload, a cover's as well as the progress file's.
             const knobs = (k) => rig.sim('POST', 'knobs', { provider: 'mega', account, ...k });
             return {
-                quota: () => knobs({ fail_command: { command: 'u', code: -17 } }),
+                quota: () => knobs({ fail_command: { command: 'u', code: -17, ...STAYS } }),
                 // EAGAIN: MEGA's "busy, try again" for the next two commands.
                 rateLimit: () => knobs({ eagain: 2 }),
                 conflict: null,
+                lift,
             };
         }
         case 'rclone': {
+            let shut = false;
             const door = async (rel, status) => {
                 const want = `/${LIBRARY_FOLDER}/${rel}`;
-                let used = false;
+                shut = true;
                 await page.route(
                     (url) => decodeURIComponent(url.pathname) === want,
                     (route) => {
-                        if (used || route.request().method() !== 'PUT') return route.fallback();
-                        used = true;
+                        if (!shut || route.request().method() !== 'PUT') return route.fallback();
                         return route.fulfill({ status, body: '' });
                     },
                 );
@@ -174,6 +181,9 @@ export function writeFaults(rig, page) {
                 quota: (rel) => door(rel, 507),
                 rateLimit: null,
                 conflict: (rel) => door(rel, 412),
+                lift: async () => {
+                    shut = false;
+                },
             };
         }
         default:

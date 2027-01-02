@@ -533,9 +533,10 @@ alone, signed in as the smoke spec signs in (`interop/e2e/rig/cloud-direct.mjs`,
 also lists the cloud's files under `mokuro-reader/`: cloudsim's `/_sim/tree`, or
 rclone's served directory). A spec that faults a write first waits for the reader to
 settle (`__mokuroInterop.idle()`: no sync or listing in flight, the app's own after a
-sign-in or a reader opening included), then faults the NEXT write of
-`volume-data.json` once: Drive a PATCH of its id, Graph its `createUploadSession`, MEGA
-the next `u` by `fail_command` (or `eagain`), rclone at the browser's door
+sign-in or a reader opening included), then faults the writes of `volume-data.json`,
+a full account and a conflict until the spec lifts them (the app's own sync may write
+first), a rate limit once: Drive a PATCH of its id, Graph its `createUploadSession`,
+MEGA every `u` by `fail_command` (or `eagain`), rclone at the browser's door
 (`page.route`, rclone having no fault knobs). `anotherDevice()` (fixtures.mjs) is a
 second browser context in the same spec under the same rule, signed in afresh.
 - `direct/library`: a volume opened is downloaded from the cloud and a page of it

@@ -145,6 +145,61 @@ async fn a_fault_fires_its_times_then_stops() {
     assert_eq!(r().await.unwrap().status(), 200);
 }
 
+/// A fault planted for many requests stays until it is lifted, its account's alone.
+#[tokio::test]
+async fn a_fault_stays_until_it_is_lifted() {
+    let sim = bunko_cloudsim::start().await;
+    let lift = |body: Value| {
+        http()
+            .delete(format!("{}/_sim/fault", sim.base))
+            .json(&body)
+            .send()
+    };
+    for (p, path) in [("google", "/drive/v3/about"), ("microsoft", "/me/drive")] {
+        let t = token(&sim.base, p, "default").await;
+        let url = match p {
+            "google" => format!("{}{path}", sim.drive_api_base()),
+            _ => format!("{}{path}", sim.graph_api_base()),
+        };
+        let status = || async {
+            let r = http().get(&url).bearer_auth(&t).send().await.unwrap();
+            r.status().as_u16()
+        };
+        post(
+            &sim.base,
+            "fault",
+            json!({"provider": p, "path_has": path, "status": 507, "times": 1000}),
+        )
+        .await;
+        assert_eq!((status().await, status().await), (507, 507), "{p}");
+        let other = lift(json!({"provider": p, "account": "other"})).await;
+        assert_eq!(other.unwrap().status(), 200);
+        assert_eq!(status().await, 507, "{p}");
+        assert_eq!(lift(json!({"provider": p})).await.unwrap().status(), 200);
+        assert_eq!(status().await, 200, "{p}");
+    }
+
+    sim.mega_account("m", "m@cloudsim.test", "pw");
+    let sid = mega_sid(&sim, "m@cloudsim.test").await;
+    let url = format!("{}cs?id=1&sid={sid}", sim.mega_origin());
+    let ug = || async {
+        let r = http().post(&url).body("[{\"a\":\"ug\"}]").send().await;
+        r.unwrap().text().await.unwrap()
+    };
+    let (s, v) = post(
+        &sim.base,
+        "knobs",
+        json!({"provider": "mega", "account": "m",
+               "fail_command": {"command": "ug", "code": -17, "times": 1000}}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((ug().await, ug().await), ("[-17]".into(), "[-17]".into()));
+    let r = lift(json!({"provider": "mega", "account": "m"})).await;
+    assert_eq!(r.unwrap().status(), 200);
+    assert!(ug().await.starts_with("[{"));
+}
+
 #[tokio::test]
 async fn knobs_change_behaviour_and_unknown_ones_are_refused() {
     let sim = bunko_cloudsim::start().await;

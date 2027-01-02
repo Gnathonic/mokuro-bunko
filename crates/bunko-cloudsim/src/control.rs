@@ -70,7 +70,7 @@ pub fn router() -> Router<SimState> {
         .route("/node", post(node))
         .route("/tree", get(tree))
         .route("/content", get(content))
-        .route("/fault", post(fault))
+        .route("/fault", post(fault).delete(lift_faults))
         .route("/knobs", post(knobs))
         .route("/log", get(log).delete(clear_log))
         .route("/violations", get(violations).delete(clear_violations))
@@ -276,6 +276,17 @@ async fn fault(State(sim): State<SimState>, b: Body) -> Answer {
                 "MEGA answers with error codes, not HTTP faults: use /_sim/knobs",
             ));
         }
+    }
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+/// Lift what is left of an account's faults (MEGA: of its `fail_command`s).
+async fn lift_faults(State(sim): State<SimState>, b: Body) -> Answer {
+    let v = body(b)?;
+    match provider(&v)? {
+        Provider::Google => sim.drive(&account(&v)).lock().faults.clear(),
+        Provider::Microsoft => sim.onedrive(&account(&v)).lock().faults.clear(),
+        Provider::Mega => sim.mega(&account(&v)).lift_commands(),
     }
     Ok(Json(json!({"ok": true})).into_response())
 }

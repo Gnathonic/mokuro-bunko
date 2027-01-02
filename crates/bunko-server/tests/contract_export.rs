@@ -962,16 +962,24 @@ async fn markers(c: &mut Contract, seed: &Seed) {
     // marker's block shows the queue's hold (no processor) once the scheduler's first
     // walk is over, and the series that owes OCR has its file.
     let series_file = "Contract Series/.mokuro-series-queue.json";
-    eventually(
-        "the queue in the marker and the series' file",
-        Duration::from_secs(30),
-        || {
-            cloud_json(&server, ".mokuro-bunko.json")
-                .is_some_and(|m| m["series_queue"]["held"]["reason"] == "no-processor")
-                && cloud_json(&server, series_file).is_some()
-        },
-    )
-    .await;
+    // The sink looks at the queue every 30 s and writes once per window (120 s). When
+    // the walk ends while the claim is still being saved, the marker gets the hold only
+    // at the next look: the limit is a window and a look.
+    let sink = store.series_queue().expect("the series-file sink");
+    let until = std::time::Instant::now() + Duration::from_secs(150);
+    loop {
+        let marker = cloud_json(&server, ".mokuro-bunko.json").unwrap_or_default();
+        let file = cloud_json(&server, series_file).is_some();
+        if file && marker["series_queue"]["held"]["reason"] == "no-processor" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "no queue in the marker or no series' file ({file}): {} {marker}",
+            sink.status_json()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let active = cloud_json(&server, ".mokuro-bunko.json").unwrap();
     assert_eq!(active["queue"], Value::Null, "{active}");
     c.golden(

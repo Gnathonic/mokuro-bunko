@@ -190,7 +190,8 @@ test('quota: a full account fails the write as storage full, not a sign-in, and 
     const target = await turn(reader, id);
     const before = await cloudFile(rig, VOLUME_DATA);
     expect(before, `${VOLUME_DATA} in the cloud`).toBeTruthy();
-    await writeFaults(rig, page).quota(VOLUME_DATA);
+    const faults = writeFaults(rig, page);
+    await faults.quota(VOLUME_DATA);
 
     const failed = await reader.sync();
     expect(failed.ok).toBe(false);
@@ -208,6 +209,7 @@ test('quota: a full account fails the write as storage full, not a sign-in, and 
     }
 
     // Space again: the next sync lands it.
+    await faults.lift();
     expect(await reader.sync()).toEqual({ ok: true, errors: [] });
     await seenElsewhere(anotherDevice, rig, id, target);
 });
@@ -222,9 +224,10 @@ test('429: a rate-limited write waits Retry-After and lands in the same sync', a
     test.skip(!faults.rateLimit, `${rig.provider} has no rate limit to wait out (no Retry-After rule for WebDAV)`);
     const id = await ready(reader, rig);
     const target = await turn(reader, id);
-    await faults.rateLimit(VOLUME_DATA);
+    // Counted from before the limit: the app's own sync may be the first to meet it.
     const from = await lastSeq(rig);
     const t0 = Date.now();
+    await faults.rateLimit(VOLUME_DATA);
     expect(await reader.sync()).toEqual({ ok: true, errors: [] });
     const log = await logSince(rig, from);
     if (rig.provider === 'mega') {
@@ -249,6 +252,7 @@ test('412: a conflicted write loses neither device progress', async ({ reader, r
     expect(failed.ok).toBe(false);
     expect(failed.errors.join('\n')).toMatch(/412/);
     expect(await attention(reader)).toBe(false);
+    await faults.lift();
 
     // Meanwhile another device writes its own reading of the other volume.
     const other = await anotherDevice();

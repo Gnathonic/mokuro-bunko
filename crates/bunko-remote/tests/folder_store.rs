@@ -581,6 +581,11 @@ fn a_series_folder_that_takes_no_writes_is_listed_once_for_each_file() {
 #[test]
 fn an_entry_about_a_queue_file_goes_at_the_next_start() {
     let mut t = T::new(&[("S/Vol 1.cbz", b"zip"), ("T/Vol 1.cbz", b"zip")]);
+    // Not watched: once a look has found S gone, a write into it is refused.
+    t.stop();
+    t.watch = false;
+    t.start();
+    t.settle_feed();
     let aside = t.tmp.path().join("S aside");
     std::fs::rename(t.disk("S"), &aside).unwrap();
     t.derived("S/.mokuro-series-queue.json", Origin::Status, b"{}");
