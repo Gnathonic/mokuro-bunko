@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Fixed
+- **When the server's disk is full, Bunko shows a page explaining how to make room.**
+  You can still read volumes in Mokuro Reader and usually delete them. Bunko refuses
+  uploads and new sign-ins and waits to start new OCR jobs. Normal service resumes
+  automatically when there's enough space. Bunko can usually start on a full disk if
+  it can open the database. If there's too little space to start, Bunko's log says the
+  disk is full and names the affected folder.
 - **If OneDrive refuses to delete one of a volume's files permanently (409),**
   Bunko tries up to two more times. If OneDrive still refuses, the delete ends
   with an error, and you can try it again.

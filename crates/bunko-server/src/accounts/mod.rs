@@ -32,6 +32,7 @@ pub use setup::{
     SESSION_COOKIE, SETUP_CODE_HEADER, SetupEnv, SetupFlag, normalize_code, remove_legacy_token,
     store_purpose, stored_purpose, take_admin_password_env,
 };
+pub(crate) use util::json_error;
 
 use crate::core::Core;
 use axum::Router;

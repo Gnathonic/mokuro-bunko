@@ -10,15 +10,21 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 
 pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Result<()> {
-    if let Err(msg) = app::validate_startup(&config) {
-        // Logging is not up yet: the config's warnings would otherwise go unsaid.
-        for w in &config.warnings {
-            eprintln!("Warning: {w}");
+    let no_room = match app::validate_startup(&config) {
+        Ok(no_room) => no_room,
+        Err(msg) => {
+            // Logging is not up yet: the config's warnings would otherwise go unsaid.
+            for w in &config.warnings {
+                crate::out::say_err(format_args!("Warning: {w}"));
+            }
+            crate::out::say(format_args!("Startup validation failed: {msg}"));
+            std::process::exit(2);
         }
-        println!("Startup validation failed: {msg}");
-        std::process::exit(2);
-    }
+    };
     crate::logging::init_server(&config.storage.base_path, args.verbose);
+    if let Some(w) = no_room {
+        warn!("{w}");
+    }
     for w in &config.warnings {
         warn!("{w}");
     }
@@ -219,12 +225,15 @@ pub fn run(mut args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow:
                 _ => None,
             };
             if services.core.app_interface() && control_server.is_none() {
+                if control.is_some() && services.core.full_disk.is_full() {
+                    anyhow::bail!(services.core.full_disk.no_start());
+                }
                 tracing::error!(
                     "This Bunko's setup and admin pages are the desktop app's (admin.in_app), but its control channel did not start, so they cannot be opened. Start it without MOKURO_CONTROL=off, or remove `in_app: true` from the admin section of {} to serve them on the network port.",
                     config_path_shown(&services)
                 );
             }
-            println!("Press Ctrl+C to stop");
+            crate::out::say("Press Ctrl+C to stop");
             let served = app::serve_router_with(&services, routers.main, Some(installer)).await;
             let restarting = services
                 .restart_requested
